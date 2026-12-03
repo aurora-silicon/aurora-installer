@@ -113,6 +113,31 @@
         firmware: firmware, usesLegacyStage1: legacy)
     }
 
+    /// Developer mode's custom Mach-O Stage 1 in place of the release's. It
+    /// gets the fill and Mach-O checks `NativeBootChain.admit` gives the
+    /// bundled object, so the preflight refuses a bad one before any disk change.
+    ///
+    /// The release's secure-flavour object goes too, with its ESP file, which
+    /// Recovery would otherwise put in its payload: it carries the bundled
+    /// Stage 1, so an owner-key setup would enroll that instead of the one the
+    /// developer chose. Recovery then gives the owner's key only to a custom
+    /// object with its own key block, and refuses that choice otherwise.
+    mutating func useCustomStage1(_ object: Data) throws {
+      guard !usesLegacyStage1 else { throw NativeBootChainError.invalidStage1 }
+      let raw = try MachOBootObject.extractRaw(object)
+      let expanded = try NativeBootChain.checkStage1Object(
+        object, raw: raw, path: stage2Path, windowMilliseconds: windowMilliseconds,
+        executeWindow: executeWindow)
+      stage1 = raw
+      stage1MachO = object
+      expandedStage1Bytes = expanded
+      secureStage1MachO = nil
+      let secure = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+      entries.removeAll {
+        $0.member.name == NativeBootChain.secureStage1MachO || $0.path == secure
+      }
+    }
+
     static func safeFATPath(_ path: String) -> Bool {
       let forbidden = CharacterSet(charactersIn: "<>:\"\\|?*")
       return NativeHandoffEvidence.safeRelative(path)
@@ -207,13 +232,7 @@
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
       if let customURL = package.customStage1URL {
-        let customMachO = try tree.read(customURL.lastPathComponent, maximum: 64 << 20)
-        plan.stage1 = try MachOBootObject.extractRaw(customMachO)
-        plan.stage1MachO = customMachO
-        plan.secureStage1MachO = nil
-        if plan.executeWindow {
-          plan.expandedStage1Bytes = try MachOBootObject.expandExecuteWindow(customMachO).size
-        }
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
       }
       return NativeESPFilesExecution(
         package: package, approved: approved, plan: plan,

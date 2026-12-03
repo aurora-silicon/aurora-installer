@@ -519,13 +519,7 @@
           firmware: firmware.version.components(separatedBy: " ")[0], executeWindow: executeWindow)
       else { throw NativeStage1UpdateError.unsupportedStage1 }
       if let customURL = package.customStage1URL {
-        let customMachO = try tree.read(customURL.lastPathComponent, maximum: 64 << 20)
-        plan.stage1 = try MachOBootObject.extractRaw(customMachO)
-        plan.stage1MachO = customMachO
-        plan.secureStage1MachO = nil
-        if plan.executeWindow {
-          plan.expandedStage1Bytes = try MachOBootObject.expandExecuteWindow(customMachO).size
-        }
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
       }
       let candidate = try NativeStage1UpdateCandidate(plan: plan, espUUID: target.esp.uuid)
 

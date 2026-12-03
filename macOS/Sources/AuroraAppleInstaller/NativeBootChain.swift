@@ -167,17 +167,14 @@
       var expandedStage1: UInt64?
       guard let member = members[commonStage1] else { throw NativeBootChainError.missingStage1 }
       let bytes = try await archive.read(member, maximumBytes: 64 << 20)
-      let filled = try fillStage1(
-        bytes, uuid: "00000000-0000-0000-0000-000000000000",
-        path: executeWindow
-          ? AuraStage1Format.confinedStage2Path
-          : template["next_object"] as? String ?? AuraStage1Format.standardStage2Path,
-        windowMilliseconds: window)
+      let objectBytes = try await archive.read(object, maximumBytes: 64 << 20)
       do {
-        // Recovery enrolls this object after partitioning, so refuse here what it would refuse.
-        let carried = try MachOBootObject.fill(
-          try await archive.read(object, maximumBytes: 64 << 20), raw: bytes, filled: filled)
-        if executeWindow { expandedStage1 = try MachOBootObject.expandExecuteWindow(carried).size }
+        expandedStage1 = try checkStage1Object(
+          objectBytes, raw: bytes,
+          path: executeWindow
+            ? AuraStage1Format.confinedStage2Path
+            : template["next_object"] as? String ?? AuraStage1Format.standardStage2Path,
+          windowMilliseconds: window, executeWindow: executeWindow)
       } catch is MachOBootObject.Invalid {
         throw NativeBootChainError.invalidStage1
       }
@@ -237,6 +234,20 @@
         Set(boardMembers.values).count == boardMembers.count
       else { throw NativeBootChainError.invalidQualification }
       return (boardMembers[board] ?? standard, Set(boardMembers.values).union([standard]))
+    }
+
+    /// Fills `raw` for a placeholder ESP and carries it in `object`, padded for
+    /// the execute window where asked: what Recovery does when it enrolls the
+    /// object after partitioning, so a preflight refuses here what it would
+    /// refuse. Returns the padded object's whole size, or nil when unpadded.
+    static func checkStage1Object(
+      _ object: Data, raw: Data, path: String, windowMilliseconds: UInt32, executeWindow: Bool
+    ) throws -> UInt64? {
+      let filled = try fillStage1(
+        raw, uuid: "00000000-0000-0000-0000-000000000000", path: path,
+        windowMilliseconds: windowMilliseconds)
+      let carried = try MachOBootObject.fill(object, raw: raw, filled: filled)
+      return executeWindow ? try MachOBootObject.expandExecuteWindow(carried).size : nil
     }
 
     static func fillStage1(

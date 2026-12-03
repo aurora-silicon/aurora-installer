@@ -8,8 +8,12 @@
   final class NativeMachOStage1Tests: XCTestCase, @unchecked Sendable {
     /// A minimal boot object laid out as aura's tools/macho_boot_object.py lays
     /// one out: `raw` at the start of __TEXT_EXEC, entered at its offset 0x800.
-    static func object(wrapping raw: Data) -> Data {
-      let base: UInt64 = 0xFFFF_FE00_0700_4000
+    /// `base`, `entryOffset` and `emptyAfterCode` (the segments after
+    /// __TEXT_EXEC left empty) shape malformed objects.
+    static func object(
+      wrapping raw: Data, base: UInt64 = 0xFFFF_FE00_0700_4000, entryOffset: UInt64 = 0x800,
+      emptyAfterCode: Bool = false
+    ) -> Data {
       let code = UInt64((raw.count + 0x3FFF) & ~0x3FFF)
       let segments: [(String, UInt64, UInt64)] = [
         ("__TEXT", 0, 0x8000), ("__PRELINK_TEXT", 0x8000, 0x8000), ("__TEXT_EXEC", 0x10000, code),
@@ -20,14 +24,19 @@
         withUnsafeBytes(of: value.littleEndian, Array.init)
       }
       var commands: [UInt8] = []
-      for (name, offset, size) in segments {
+      for (index, (name, offset, size)) in segments.enumerated() {
+        let empty = emptyAfterCode && index > 2
         commands += le(UInt32(0x19)) + le(UInt32(72))
         commands += Array(name.utf8) + [UInt8](repeating: 0, count: 16 - name.utf8.count)
-        commands += le(base + offset) + le(size) + le(offset) + le(size)
+        if empty {
+          commands += le(base) + le(UInt64(0)) + le(UInt64(0)) + le(UInt64(0))
+        } else {
+          commands += le(base + offset) + le(size) + le(offset) + le(size)
+        }
         commands += le(UInt32(1)) + le(UInt32(1)) + le(UInt32(0)) + le(UInt32(0))
       }
       var registers = [UInt64](repeating: 0, count: 34)
-      registers[32] = base + 0x10800
+      registers[32] = base + 0x10000 + entryOffset
       commands += le(UInt32(5)) + le(UInt32(16 + 34 * 8)) + le(UInt32(6)) + le(UInt32(0x44))
       for register in registers { commands += le(register) }
       var bytes = le(UInt32(0xFEED_FACF)) + le(UInt32(0x0100_000C)) + le(UInt32(0xC000_0002))
@@ -38,10 +47,31 @@
       return result
     }
 
+    static let configurationMagic = Data("AURORA-S1-CFG01\0".utf8)
+
     /// A raw Stage 1 as Developer setup accepts one inside a custom object:
-    /// code, a configuration block and the `STACKBOT` trailer last.
+    /// code, one complete version 1 configuration block (version word, the
+    /// rest of its 240 bytes of fields, CRC-32) and the `STACKBOT` trailer last.
     static func customRaw(code: String = "custom stage 1 code") -> Data {
-      Data(code.utf8) + Data("AURORA-S1-CFG01\0".utf8) + Data(count: 96) + Data("STACKBOT".utf8)
+      Data(code.utf8) + configurationBlock() + Data("STACKBOT".utf8)
+    }
+
+    /// The magic and version word, then `fieldBytes` bytes for the other
+    /// fields and the CRC-32: 240 for a complete block.
+    static func configurationBlock(version: UInt8 = 1, fieldBytes: Int = 240) -> Data {
+      configurationMagic + Data([version, 0, 0, 0]) + Data(count: fieldBytes)
+    }
+
+    /// Raw images whose configuration block the installer could not fill:
+    /// truncated, duplicated, and of an unsupported version.
+    static func malformedCustomRaws() -> [(String, Data)] {
+      let code = Data("custom stage 1 code".utf8)
+      let trailer = Data("STACKBOT".utf8)
+      return [
+        ("truncated", code + configurationBlock(fieldBytes: 96) + trailer),
+        ("duplicated", code + configurationBlock() + configurationBlock() + trailer),
+        ("version 2", code + configurationBlock(version: 2) + trailer),
+      ]
     }
 
     func testACustomObjectGivesBackItsRawStage1AndFillsAgain() throws {
@@ -95,6 +125,53 @@
         entry,
         with: Data(withUnsafeBytes(of: UInt64(0xFFFF_FE00_0701_4000).littleEndian, Array.init)))
       XCTAssertThrowsError(try MachOBootObject.extractRaw(entered))
+    }
+
+    func testACustomObjectWhoseBlockCannotBeFilledIsRefusedAtSelection() throws {
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-custom-stage1-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      for (label, raw) in Self.malformedCustomRaws() {
+        let object = Self.object(wrapping: raw)
+        XCTAssertThrowsError(try MachOBootObject.extractRaw(object), label)
+        // Developer setup's check and the handoff staging both load it this way.
+        let file = directory.appendingPathComponent(label + ".macho")
+        try object.write(to: file)
+        XCTAssertThrowsError(try MachOBootObject.loadCustomStage1(at: file), label)
+        // The installer's own fill refuses the same images.
+        XCTAssertThrowsError(
+          try NativeBootChain.fillStage1(
+            raw, uuid: "3ce364b1-1de6-4418-a00d-5b2d95884ad7", path: "m1n1/boot.bin",
+            windowMilliseconds: 0), label)
+      }
+      // A well-formed one passes both.
+      let raw = Self.customRaw()
+      XCTAssertEqual(try MachOBootObject.extractRaw(Self.object(wrapping: raw)), raw)
+      _ = try NativeBootChain.fillStage1(
+        raw, uuid: "3ce364b1-1de6-4418-a00d-5b2d95884ad7", path: "m1n1/boot.bin",
+        windowMilliseconds: 0)
+    }
+
+    func testACustomObjectAtTheTopOfTheAddressSpaceIsRefusedWithoutTrapping() throws {
+      // __TEXT_EXEC 0x400 bytes below the top: its entry 0x10 into it lies
+      // inside it, but the expected entry, 0x800 past its start, would not fit
+      // in 64 bits. The segments after it are empty so their addresses fit.
+      let raw = Self.customRaw()
+      let codeAddress = UInt64.max - 0x3FF
+      let object = Self.object(
+        wrapping: raw, base: codeAddress - 0x10000, entryOffset: 0x10, emptyAfterCode: true)
+      try MachOBootObject.check(object)
+      XCTAssertThrowsError(try MachOBootObject.extractRaw(object))
+      XCTAssertThrowsError(try MachOBootObject.fill(object, raw: raw, filled: raw))
+      XCTAssertThrowsError(try MachOBootObject.expandExecuteWindow(object))
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-custom-stage1-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let file = directory.appendingPathComponent("high.macho")
+      try object.write(to: file)
+      XCTAssertThrowsError(try MachOBootObject.loadCustomStage1(at: file))
     }
 
     func testACustomStage1FileMustBeARegularFileOfAtMost64MiB() throws {
@@ -604,6 +681,37 @@
         metadata: metadata, archive: archive, deviceIdentifier: "apple,j700", firmware: "26.6.2",
         executeWindow: true, requireConfinedStage2: false)
       XCTAssertEqual(reported.stage1MachOMember, NativeBootChain.commonStage1MachO)
+    }
+
+    func testRecoveryGetsTheChosenCustomStage1AndNotTheBundledSecureObject() async throws {
+      let raw = Self.customRaw()
+      let object = Self.object(wrapping: raw)
+      for custom in [nil, object] {
+        let fixture = try await NativeInstallationFinishingTests.Fixture(
+          secureStage1StandIn: true, customStage1: custom)
+        _ = try await fixture.prepareVendor()
+        try await fixture.prepareRecovery()
+        let data = fixture.system.appendingPathComponent("Aurora/Recovery/InstallData")
+        let manifest =
+          try JSONSerialization.jsonObject(
+            with: Data(contentsOf: data.appendingPathComponent("AuraPayloads/manifest.json")))
+          as! [String: Any]
+        let files = try XCTUnwrap(manifest["files"] as? [String: Any])
+        // Recovery enrolls this secure object for an owner key when its
+        // standard object has no key block, so it must not stand in for a
+        // custom Stage 1: without it Recovery refuses that key choice.
+        XCTAssertEqual(files["macho/aura-secure-boot.macho"] != nil, custom == nil)
+        guard let custom else { continue }
+        let staged = try Data(
+          contentsOf: data.appendingPathComponent("AuraPayloads/macho/aura-boot.macho"))
+        XCTAssertFalse(Stage1KeyBlock.isPresent(in: staged))
+        // The enrolled object is the chosen one, filled for this installation.
+        XCTAssertEqual(staged.count, custom.count)
+        let enrolled = try MachOBootObject.extractRaw(staged)
+        XCTAssertEqual(enrolled.count, raw.count)
+        XCTAssertEqual(enrolled.prefix(19), raw.prefix(19))
+        XCTAssertEqual(try Stage1Configuration.read(enrolled).stage2Path, "m1n1/boot.bin")
+      }
     }
 
     func testRecoveryPayloadRecordsTheChipsBootMode() async throws {

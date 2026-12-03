@@ -338,7 +338,8 @@ public enum MachOBootObject {
     guard !raw.isEmpty, filled.count == raw.count, UInt64(raw.count) <= code.filesize else {
       throw Invalid(reason: "it does not carry this Stage 1")
     }
-    guard entry == code.vmaddr + rawEntryOffset else {
+    // `layout` checked `entry >= code.vmaddr`; the sum could overflow.
+    guard entry - code.vmaddr == rawEntryOffset else {
       throw Invalid(reason: "it does not enter this Stage 1 at its entry point")
     }
     let start = Int(code.fileoff)
@@ -356,12 +357,16 @@ public enum MachOBootObject {
   public static let maximumCustomStage1Bytes: UInt64 = 64 << 20
 
   /// Extracts the embedded raw Aura Stage 1 image from `__TEXT_EXEC` of a
-  /// Mach-O Stage 1 boot object, checking that its configuration block is
-  /// present and only zero padding follows its `STACKBOT` trailer.
+  /// Mach-O Stage 1 boot object, checking that it holds one complete version 1
+  /// configuration block and only zero padding follows its `STACKBOT` trailer.
+  /// The installer still fills it and the object before any disk change
+  /// (`NativeESPPayloadPlan.useCustomStage1`), as it does the bundled ones.
   public static func extractRaw(_ object: Data) throws -> Data {
     let (segments, entry) = try layout(object)
     let code = segments["__TEXT_EXEC"]!
-    guard entry == code.vmaddr + rawEntryOffset else {
+    // `layout` checked `entry >= code.vmaddr`; the sum could overflow for an
+    // untrusted segment address.
+    guard entry - code.vmaddr == rawEntryOffset else {
       throw Invalid(reason: "it does not enter Stage 1 at its expected entry point")
     }
     let start = Int(code.fileoff)
@@ -379,8 +384,18 @@ public enum MachOBootObject {
       throw Invalid(reason: "unexpected non-zero bytes after Stage 1 trailer")
     }
     let raw = Data(slice.prefix(rawEnd))
-    guard raw.range(of: Data("AURORA-S1-CFG01\0".utf8)) != nil else {
-      throw Invalid(reason: "Stage 1 configuration block not found")
+    // The single, complete version 1 block the installer fills
+    // (`NativeBootChain.fillStage1`): magic, 240 bytes of fields and a CRC-32,
+    // all before the trailer.
+    let magic = Stage1Configuration.magic
+    let blockBytes = magic.count + Stage1Configuration.pathRange.upperBound + 4
+    guard let block = raw.range(of: magic),
+      raw.range(of: magic, in: (block.lowerBound + 1)..<raw.endIndex) == nil,
+      raw.count >= trailer.count + blockBytes,
+      block.lowerBound <= raw.count - trailer.count - blockBytes
+    else { throw Invalid(reason: "it has no single complete Stage 1 configuration block") }
+    guard raw[block.upperBound..<(block.upperBound + 4)].elementsEqual([1, 0, 0, 0]) else {
+      throw Invalid(reason: "its Stage 1 configuration block version is not supported")
     }
     return raw
   }
@@ -605,7 +620,7 @@ extension MachOBootObject {
     }
     let (segments, entry) = try layout(object)
     let code = segments["__TEXT_EXEC"]!
-    guard entry == code.vmaddr + rawEntryOffset else {
+    guard entry - code.vmaddr == rawEntryOffset else {
       throw Invalid(reason: "it does not enter aura at its entry point")
     }
     var bytes = [UInt8](object)
