@@ -103,11 +103,16 @@
       XCTAssertEqual(build, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: true))
     }
 
-    func testTheLiveCheckAsksForTheTickOnEveryPickButTheDefault() async {
+    func testTheLiveCheckAsksForTheTickOnEveryPickButTheDefault() async throws {
       let live = LiveDeveloperSetup()
       let options = live.stubOptions
       let fallback = await live.check(request(options[0]))
       XCTAssertEqual(fallback, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false))
+      // Resolving a stub reads this Mac's board against the sealed policy,
+      // which refuses a virtual Mac (unsupportedDevice).
+      let model = (try? AppleSiliconHostInspector().inspectIdentity().model) ?? "VirtualMac"
+      try XCTSkipIf(
+        model.hasPrefix("VirtualMac"), "Resolving a stub needs a supported physical Mac.")
       let edge = await live.check(request(.custom, custom: "27.2"))
       XCTAssertNil(edge.refusal)
       XCTAssertTrue(edge.needsConfirm)
