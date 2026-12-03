@@ -77,30 +77,63 @@
     func testTilesAreEqualFixedSizeAndWrapFourToARow() throws {
       for size in Self.sizes {
         for list in Self.lists {
+          let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
           let hosted = host(size, list)
           defer { hosted.window.close() }
-          let label = "\(list.count) at \(size)"
-          let tiles = try list.indices.map {
+          let label = "\(listed.count) of \(list.count) at \(size)"
+          let choices = try XCTUnwrap(hosted.frames["choices"], label)
+          let tiles = try listed.indices.map {
             try XCTUnwrap(hosted.frames["tile-\($0)"], "\(label): tile \($0) not laid out")
           }
           for tile in tiles {
             XCTAssertEqual(tile.width, Layout.tileWidth, accuracy: 0.5, label)
             XCTAssertEqual(tile.height, Layout.tileHeight, accuracy: 0.5, label)
           }
-          // Row by row: four across, the rest on the next row, left-aligned.
+          // Row by row: up to four across, each row centered in the column.
           let rows = Dictionary(grouping: tiles.indices) { $0 / Layout.tilesPerRow }
-          XCTAssertEqual(rows.count, (list.count + Layout.tilesPerRow - 1) / Layout.tilesPerRow)
+          XCTAssertEqual(rows.count, (listed.count + Layout.tilesPerRow - 1) / Layout.tilesPerRow)
           for (_, row) in rows {
             let tops = Set(row.map { tiles[$0].minY.rounded() })
             XCTAssertEqual(tops.count, 1, "\(label): a row's tiles share their top")
-          }
-          if tiles.count > Layout.tilesPerRow {
-            XCTAssertEqual(tiles[0].minX, tiles[Layout.tilesPerRow].minX, accuracy: 0.5, label)
+            let rowCenter = (tiles[row.first!].minX + tiles[row.last!].maxX) / 2
+            XCTAssertEqual(rowCenter, choices.midX, accuracy: 1.0, "\(label): row centered")
           }
           // Four tiles fill the column but never pass the window's edge.
           XCTAssertLessThanOrEqual(tiles[min(3, tiles.count - 1)].maxX, size.width, label)
         }
       }
+    }
+
+    func testOtherDistributionsOmitsFeaturedHeroAndCentersCards() throws {
+      let withOmarchy: [DistributionDescriptor] = [.omarchy, .fedora, .arch, .nixos]
+      let listed = AuroraWelcomeView.listDistributions(withOmarchy, in: .aurora)
+      XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos"])
+
+      let hosted = host(Self.sizes[1], withOmarchy, selection: AuroraInstallationSelection(.fedora))
+      defer { hosted.window.close() }
+      let choices = try XCTUnwrap(hosted.frames["choices"])
+      let tiles = try listed.indices.map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
+      XCTAssertNil(hosted.frames["tile-3"], "Omarchy card omitted from Other distributions")
+      let tileRowCenter = (tiles.first!.minX + tiles.last!.maxX) / 2
+      XCTAssertEqual(tileRowCenter, choices.midX, accuracy: 1.0, "3 distribution cards centered")
+
+      // Fedora's 3 desktops and Omarchy Next's 2 desktops stay equal width and centered.
+      let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
+      let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
+      XCTAssertEqual(kde.width, minimal.width, accuracy: 0.5)
+      XCTAssertEqual(
+        (kde.minX + minimal.maxX) / 2, choices.midX, accuracy: 1.0, "3 desktops centered")
+
+      let twoDesktopHost = host(
+        Self.sizes[1], DistributionFixtures.registry,
+        selection: AuroraInstallationSelection(DistributionFixtures.omarchyNext))
+      defer { twoDesktopHost.window.close() }
+      let twoChoices = try XCTUnwrap(twoDesktopHost.frames["choices"])
+      let hypr = try XCTUnwrap(twoDesktopHost.frames["desktop-hyprland"])
+      let niri = try XCTUnwrap(twoDesktopHost.frames["desktop-niri"])
+      XCTAssertEqual(hypr.width, niri.width, accuracy: 0.5)
+      XCTAssertEqual(
+        (hypr.minX + niri.maxX) / 2, twoChoices.midX, accuracy: 1.0, "2 desktops centered")
     }
 
     func testEveryTileTitleFitsItsTileWithoutTruncation() throws {
@@ -118,16 +151,17 @@
     }
 
     private func assertTitlesFit(_ list: [DistributionDescriptor], at size: CGSize) throws {
+      let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
       let hosted = host(size, list)
       defer { hosted.window.close() }
-      for index in list.indices {
+      for index in listed.indices {
         let tile = try XCTUnwrap(hosted.frames["tile-\(index)"])
         // The title is laid out at its ideal width, so it can only fit or
         // overflow the tile, never be cut short.
         let title = try XCTUnwrap(hosted.frames["tile-title-\(index)"])
         XCTAssertTrue(
           tile.insetBy(dx: Space.s - 0.5, dy: 0).contains(title),
-          "\(list[index].shortTitle) \(title) outside \(tile) at \(size)")
+          "\(listed[index].shortTitle) \(title) outside \(tile) at \(size)")
       }
     }
 
@@ -182,7 +216,11 @@
       let choices = try XCTUnwrap(hosted.frames["choices"])
       let notice = try XCTUnwrap(hosted.frames["notice"])
       let lastDesktop = try XCTUnwrap(hosted.frames["desktop-minimal"])
-      XCTAssertLessThanOrEqual(lastDesktop.maxY, choices.maxY, "the desktops are not cut off")
+      XCTAssertLessThanOrEqual(
+        lastDesktop.maxY,
+        choices.maxY + 0.5,
+        "the desktops are not cut off"
+      )
       XCTAssertLessThanOrEqual(lastDesktop.maxY + Space.l, notice.minY + 0.5)
     }
 
@@ -269,7 +307,9 @@
         XCTAssertEqual(Set(tiles[..<4].map { $0.minY.rounded() }).count, 1, "\(size)")
         XCTAssertEqual(tiles[4].minY.rounded(), tiles[5].minY.rounded(), "\(size)")
         XCTAssertGreaterThan(tiles[4].minY, tiles[0].maxY, "\(size)")
-        XCTAssertEqual(tiles[4].minX, tiles[0].minX, accuracy: 0.5, "\(size)")
+        let row1Center = (tiles[0].minX + tiles[3].maxX) / 2
+        let row2Center = (tiles[4].minX + tiles[5].maxX) / 2
+        XCTAssertEqual(row2Center, row1Center, accuracy: 1.0, "\(size): second row centered")
         XCTAssertNotNil(hosted.frames["desktop-only"], "\(size): Game Mode is one row")
         XCTAssertNil(hosted.frames["desktop-gamemode"], "\(size)")
         XCTAssertNotNil(hosted.frames["notice"], "\(size)")

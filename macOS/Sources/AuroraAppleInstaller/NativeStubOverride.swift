@@ -132,7 +132,123 @@
     }
   }
 
+  /// Per-board stub policy derived from `NativeInspectionPolicy.sealed()`,
+  /// shared by both the live Developer setup screen and the simulation preview.
+  public struct BoardStubPolicy: Equatable, Sendable {
+    /// Lowest macOS version this board (and its chip) can start.
+    public let minimumVersion: String
+    /// Compatible board-listed firmware entries in policy order.
+    public let qualifiedChoices: [StubOverrideChoice]
+    /// Qualified default stub for this board (last compatible listed entry).
+    public let defaultChoice: StubOverrideChoice?
+    /// Edge firmware choice when newer than `defaultChoice` and at or above
+    /// `minimumVersion`.
+    public let edgeChoice: StubOverrideChoice?
+    /// Expected stub partition size in bytes for `defaultChoice`.
+    public let defaultStubBytes: UInt64
+
+    public var defaultStubSizeLabel: String {
+      defaultStubBytes >= 5_000_000_000 ? "6.0 GB" : "2.5 GB"
+    }
+  }
+
   public enum NativeStubOverride {
+    /// Derives the board's real stub policy (minimum macOS floor, qualified
+    /// default, Edge candidate, and expected stub size) from the sealed policy.
+    /// When `respectingHostFloors` is true and live host firmware facts can be
+    /// read for the same board, entries whose boot/macOS/Recovery floors exceed
+    /// the running host are excluded so the default matches `NativeFirmwareSelection`.
+    public static func boardPolicy(
+      for deviceIdentifier: String, respectingHostFloors: Bool = false
+    ) -> BoardStubPolicy? {
+      guard deviceIdentifier.hasPrefix("apple,"),
+        let policy = try? NativeInspectionPolicy.sealed()
+      else { return nil }
+      let model = String(deviceIdentifier.dropFirst(6))
+      guard let device = policy.devices[model], !device.expert else { return nil }
+      let liveHardware: NativeInspectionHardware? =
+        if respectingHostFloors,
+          let identity = try? AppleSiliconHostInspector().inspectIdentity(),
+          identity.deviceIdentifier == deviceIdentifier,
+          let hw = try? NativeInspectionHardware.live()
+        {
+          hw
+        } else {
+          nil
+        }
+      let chipMin = liveHardware.flatMap { policy.chipMinimum[String($0.chipID)] }
+      let minimum: String
+      if let chipMin,
+        (try? NativeInspectionPolicy.Version.atLeast(chipMin, device.minimum)) == true
+      {
+        minimum = chipMin
+      } else {
+        minimum = device.minimum
+      }
+      let eligible = policy.firmware.filter { entry in
+        guard !entry.expert,
+          (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
+        else { return false }
+        if let hw = liveHardware {
+          guard let boot = hw.bootVersion, let macOS = hw.macOSVersion,
+            let recovery = hw.recoveryVersion,
+            (try? NativeInspectionPolicy.Version.bootAtLeast(boot, entry.minimumBoot)) == true,
+            (try? NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)) == true,
+            (try? NativeInspectionPolicy.Version.atLeast(recovery, entry.minimumRecovery)) == true
+          else { return false }
+        }
+        return true
+      }
+      let boardEntries = eligible.filter { $0.models?.contains(model) ?? true }
+      var seen = Set<StubOverrideChoice>()
+      let qualifiedChoices = boardEntries.map {
+        StubOverrideChoice(version: $0.version, build: $0.build)
+      }.filter { seen.insert($0).inserted }
+      let defaultChoice = qualifiedChoices.last
+      let edgeEntry = eligible.last { entry in
+        entry.version == "27.2"
+          && (defaultChoice.map { $0.version != entry.version } ?? true)
+      }
+      let edgeChoice = edgeEntry.map {
+        StubOverrideChoice(version: $0.version, build: $0.build)
+      }
+      let defaultVersion = defaultChoice?.version ?? minimum
+      let stubBytes: UInt64 =
+        (try? NativeInspectionPolicy.Version.atLeast(defaultVersion, "26.0")) == true
+        ? 5_999_951_872 : 2_499_805_184
+      return BoardStubPolicy(
+        minimumVersion: minimum, qualifiedChoices: qualifiedChoices,
+        defaultChoice: defaultChoice, edgeChoice: edgeChoice,
+        defaultStubBytes: stubBytes)
+    }
+
+    /// True when `requested` is a dotted numeric macOS version strictly below
+    /// `deviceIdentifier`'s minimum supported macOS version. Build identifiers
+    /// (containing letters, e.g. `"24D60"`) return false.
+    public static func isVersionBelowMinimum(_ requested: String, deviceIdentifier: String) -> Bool
+    {
+      let trimmed = requested.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty,
+        trimmed.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }),
+        let policy = boardPolicy(for: deviceIdentifier),
+        let ok = try? NativeInspectionPolicy.Version.atLeast(trimmed, policy.minimumVersion)
+      else { return false }
+      return !ok
+    }
+
+    /// True when `requested` is a dotted numeric macOS version strictly below
+    /// `referenceVersion` (e.g. below the board's qualified default).
+    public static func isVersionBelow(_ requested: String, reference referenceVersion: String)
+      -> Bool
+    {
+      let trimmed = requested.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty,
+        trimmed.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }),
+        let ok = try? NativeInspectionPolicy.Version.atLeast(trimmed, referenceVersion)
+      else { return false }
+      return !ok
+    }
+
     /// The stubs the Developer mode menu offers: every stub an override may
     /// name on this Mac (`bypassCandidates`), listed for this board or not,
     /// in policy order. Empty when there are fewer than two, so there is

@@ -1,10 +1,57 @@
 # Aurora Installer
 
-A native macOS app for installing Aurora Linux on Apple Silicon Macs.
+A native macOS app for installing Aurora Linux on Apple Silicon Macs alongside macOS.
 
-Choose **Aurora Fedora Remix** (defaulting to **GNOME**), **Aurora ALARM** or **Aurora NixOS**, with **KDE Plasma**, **GNOME** or a **minimal shell** system.
+Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, or **Aurora NixOS**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
 
 The app and privileged helper use a built-in Swift engine for disk planning, partitioning, image writing, firmware extraction and Recovery setup. Installation runs without a Python runtime or a downloaded engine.
+
+## Screenshots
+
+Screenshots automatically adapt to your GitHub light or dark theme.
+
+### Start
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-start-dark.png">
+  <img alt="Aurora Installer start screen featuring Omarchy with Fedora Remix, Arch Linux ARM, and NixOS chips" src="docs/images/aurora-start-light.png" width="760">
+</picture>
+
+### Distribution and desktop choice
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-distributions-dark.png">
+  <img alt="Aurora Installer distribution and desktop chooser showing Arch Linux ARM with KDE Plasma, GNOME, and Minimal options" src="docs/images/aurora-distributions-light.png" width="760">
+</picture>
+
+### Disk space
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-space-dark.png">
+  <img alt="Aurora Installer disk space split between macOS and Linux" src="docs/images/aurora-space-light.png" width="760">
+</picture>
+
+### Installing
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-install-dark.png">
+  <img alt="Aurora Installer live installation progress" src="docs/images/aurora-install-light.png" width="760">
+</picture>
+
+### Done
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-done-dark.png">
+  <img alt="Aurora Installer finish screen confirming Linux starts by default with macOS untouched" src="docs/images/aurora-done-light.png" width="760">
+</picture>
+
+## Omarchy Mac flavour
+
+The same codebase and step engine also build the dedicated **Omarchy Mac Installer** (`AURORA_FLAVOUR=omarchy`, see [making a flavour](macOS/docs/making-a-flavour.md)) — a single-target installer with no distribution picker and Omarchy's own Osaka Jade visual theme and progress trace.
+
+| Welcome | Installing | Done |
+| :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-welcome-dark.png"><img alt="Omarchy Mac Installer welcome screen" src="docs/images/omarchy-welcome-light.png" width="260"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-install-dark.png"><img alt="Omarchy Mac Installer progress screen" src="docs/images/omarchy-install-light.png" width="260"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-done-dark.png"><img alt="Omarchy Mac Installer finish screen" src="docs/images/omarchy-done-light.png" width="260"></picture> |
 
 ## Downloads
 

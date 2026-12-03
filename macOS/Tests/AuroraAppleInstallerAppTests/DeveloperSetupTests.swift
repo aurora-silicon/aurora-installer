@@ -17,10 +17,30 @@
         stubSize: "2.5 GB", customStage1Path: stage1)
     }
 
-    func testTheSelectorShowsOnlyEachChannelsQualifiedDefaultAndCustom() {
-      let options = SimulatedDeveloperSetup().stubOptions
-      XCTAssertEqual(options.map(\.title), ["13.5 (Qualified Default)", "27.2 (Edge)", "Custom"])
-      XCTAssertEqual(options.filter(\.isDefault).count, 1)
+    func testTheSelectorMatchesEachBoardsRealPolicyAndNeverOffersUnsupportedStubs() {
+      // Simulated MacBook Neo (apple,j700): minimum 26.6, never offers 13.5, 6.0 GB stub.
+      let neo = SimulatedDeveloperSetup()
+      XCTAssertEqual(
+        neo.stubOptions.map(\.title), ["26.6.2 (Qualified Default)", "27.2 (Edge)", "Custom"])
+      XCTAssertFalse(neo.stubOptions.contains { $0.request == "13.5" })
+      XCTAssertEqual(neo.stubOptions.filter(\.isDefault).count, 1)
+      XCTAssertEqual(neo.defaultStubSize, "6.0 GB")
+
+      // M2 MacBook Air (apple,j413): qualified default 13.5, 2.5 GB stub, Edge 27.2.
+      let j413 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j413")
+      XCTAssertEqual(
+        j413.stubOptions.map(\.title), ["13.5 (Qualified Default)", "27.2 (Edge)", "Custom"])
+      XCTAssertEqual(j413.defaultStubSize, "2.5 GB")
+
+      // 27.2-only board (apple,j704): qualified default 27.2, no 13.5, no duplicate Edge row.
+      let j704 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j704")
+      XCTAssertEqual(j704.stubOptions.map(\.title), ["27.2 (Qualified Default)", "Custom"])
+      XCTAssertEqual(j704.defaultStubSize, "6.0 GB")
+
+      // Live backend also uses the board policy when given a board id, and ends in Custom.
+      let liveNeo = LiveDeveloperSetup(deviceIdentifier: "apple,j700")
+      XCTAssertEqual(
+        liveNeo.stubOptions.map(\.title), ["26.6.2 (Qualified Default)", "27.2 (Edge)", "Custom"])
       XCTAssertEqual(LiveDeveloperSetup().stubOptions.last, DeveloperStubOption.custom)
     }
 
@@ -62,20 +82,23 @@
     }
 
     func testTheSimulatedCheckRefusesCautionsAndAsksForTheTick() async {
+      // Simulated MacBook Neo (apple,j700): minimum 26.6, qualified default 26.6.2.
       let backend = SimulatedDeveloperSetup()
       let options = backend.stubOptions
       let qualified = await backend.check(request(options[0]))
       XCTAssertEqual(qualified, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false))
       let edge = await backend.check(request(options[1]))
       XCTAssertEqual(edge, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: true))
-      let refused = await backend.check(request(.custom, custom: "15.0"))
-      XCTAssertEqual(refused.refusal, PlainLanguage.developerStubRefusal("15.0"))
-      let old = await backend.check(request(.custom, custom: "12.7"))
-      XCTAssertNotNil(old.refusal)
-      let caution = await backend.check(request(.custom, custom: "26.0"))
+      for tooOld in ["13.5", "15.0", "26.0"] {
+        let refused = await backend.check(request(.custom, custom: tooOld))
+        XCTAssertEqual(refused.refusal, PlainLanguage.developerStubRefusal(tooOld), tooOld)
+      }
+      // 26.6 meets Neo's floor but is below qualified default 26.6.2: caution, not refusal.
+      let caution = await backend.check(request(.custom, custom: "26.6"))
       XCTAssertNil(caution.refusal)
       XCTAssertEqual(caution.caution, PlainLanguage.developerStubCaution)
       XCTAssertTrue(caution.needsConfirm)
+      // A build identifier ("24D60") has no numeric major to judge; it only needs the tick.
       let build = await backend.check(request(.custom, custom: "24D60"))
       XCTAssertEqual(build, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: true))
     }
@@ -102,7 +125,7 @@
 
     func testEdgeAndCustomWaitForTheTick() async {
       let backend = SimulatedDeveloperSetup()
-      for pick in [request(backend.stubOptions[1]), request(.custom, custom: "26.0")] {
+      for pick in [request(backend.stubOptions[1]), request(.custom, custom: "26.6")] {
         var gate = DeveloperStubGate()
         // Pending: the provisional check already asks for the tick.
         XCTAssertEqual(gate.blockedReason(for: pick), PlainLanguage.developerStubConfirmReason)
@@ -213,6 +236,28 @@
         XCTAssertNotEqual(flavour.palette.developer, flavour.palette.accent)
         XCTAssertTrue(flavour.allowsDeveloperMode)
       }
+    }
+
+    func testPalettesFollowSystemAppearanceAndAccentColour() {
+      for flavour in [InstallerFlavour.aurora, .omarchy] {
+        let palette = flavour.palette
+        XCTAssertEqual(palette.primary, .system(.accent))
+        XCTAssertEqual(palette.accent, .system(.accent))
+        XCTAssertEqual(palette.link, .system(.link))
+        XCTAssertEqual(palette.background, .system(.windowBackground))
+        XCTAssertEqual(palette.surface, .system(.controlBackground))
+        XCTAssertEqual(palette.border, .system(.separator))
+        XCTAssertEqual(palette.text, .system(.label))
+        XCTAssertEqual(palette.secondaryText, .system(.secondaryLabel))
+        XCTAssertEqual(palette.tertiaryText, .system(.tertiaryLabel))
+        XCTAssertEqual(palette.danger, .system(.systemRed))
+        XCTAssertEqual(palette.developer, .system(.systemOrange))
+      }
+      #if DEBUG || AURORA_PLAYGROUND
+        let controls = SimulationControls()
+        XCTAssertEqual(controls.appearance, .system)
+        XCTAssertNil(controls.appearance.colorScheme)
+      #endif
     }
 
     private func readyHeight(developerMode: Bool) -> CGFloat {

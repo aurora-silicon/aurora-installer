@@ -7,12 +7,16 @@ struct MacHeaderDisplay {
   let chip: String?
   let symbol: String
   let powerButtonGuide: MacPowerButtonGuide
+  let deviceIdentifier: String?
+
+  static let simulationDeviceIdentifier = "apple,j700"
 
   static let unknown = MacHeaderDisplay(
-    name: "Mac", chip: nil, symbol: "desktopcomputer", powerButtonGuide: .generic)
+    name: "Mac", chip: nil, symbol: "desktopcomputer", powerButtonGuide: .generic,
+    deviceIdentifier: nil)
   static let simulation = MacHeaderDisplay(
     name: "MacBook Neo", chip: "Apple A18 Pro", symbol: "laptopcomputer",
-    powerButtonGuide: .notebook)
+    powerButtonGuide: .notebook, deviceIdentifier: simulationDeviceIdentifier)
 
   static func inspect(isSimulation: Bool) -> MacHeaderDisplay {
     if isSimulation { return .simulation }
@@ -28,7 +32,8 @@ struct MacHeaderDisplay {
     return MacHeaderDisplay(
       name: family ?? "Mac", chip: identity.chip, symbol: symbol,
       powerButtonGuide: MacPowerButtonGuide(
-        deviceIdentifier: identity.deviceIdentifier, modelIdentifier: identity.model))
+        deviceIdentifier: identity.deviceIdentifier, modelIdentifier: identity.model),
+      deviceIdentifier: identity.deviceIdentifier)
   }
 }
 

@@ -227,8 +227,10 @@ struct DeveloperStubGate: Equatable, Sendable {
 @MainActor
 protocol DeveloperSetupBackend {
   /// The selector's rows: this Mac's qualified default per channel, then
-  /// Custom (Ryan 23:57).
+  /// Custom (derived from the board's sealed policy).
   var stubOptions: [DeveloperStubOption] { get }
+  /// Default stub partition size label for this Mac's qualified default.
+  var defaultStubSize: String { get }
   func supports(_ mode: DeveloperBootMode) -> Bool
   /// Whether the stub's Startup Options name and size can be set.
   var setsStubLayout: Bool { get }
@@ -239,31 +241,72 @@ protocol DeveloperSetupBackend {
   func apply(_ request: DeveloperSetupRequest)
 }
 
-/// The playground and previews: every mode and field, nothing applied.
+extension DeveloperSetupBackend {
+  var defaultStubSize: String { "2.5 GB" }
+}
+
+/// Builds Developer setup's stub rows directly from `NativeStubOverride.boardPolicy`.
+enum DeveloperStubOptions {
+  static func rows(
+    for deviceIdentifier: String?, respectingHostFloors: Bool = false
+  ) -> (options: [DeveloperStubOption], defaultStubSize: String) {
+    guard let deviceIdentifier,
+      let policy = NativeStubOverride.boardPolicy(
+        for: deviceIdentifier, respectingHostFloors: respectingHostFloors)
+    else {
+      return (
+        [
+          DeveloperStubOption(
+            request: PlainLanguage.developerStubDefault,
+            note: PlainLanguage.developerStubQualifiedNote, isDefault: true),
+          .custom,
+        ], "2.5 GB"
+      )
+    }
+    var rows = [DeveloperStubOption]()
+    let defaultVersion = policy.defaultChoice?.version ?? policy.minimumVersion
+    rows.append(
+      DeveloperStubOption(
+        request: defaultVersion, note: PlainLanguage.developerStubQualifiedNote, isDefault: true))
+    if let edge = policy.edgeChoice, edge.version != defaultVersion {
+      rows.append(DeveloperStubOption(request: edge.version, note: "Edge", isDefault: false))
+    }
+    rows.append(.custom)
+    return (rows, policy.defaultStubSizeLabel)
+  }
+}
+
+/// The playground and previews: every mode and field, driven by the simulated
+/// board's real sealed policy (default: MacBook Neo, `apple,j700`).
 struct SimulatedDeveloperSetup: DeveloperSetupBackend {
-  var stubOptions: [DeveloperStubOption] = [
-    DeveloperStubOption(
-      request: "13.5", note: PlainLanguage.developerStubQualifiedNote, isDefault: true),
-    DeveloperStubOption(request: "27.2", note: "Edge", isDefault: false),
-    .custom,
-  ]
+  let deviceIdentifier: String
+
+  init(deviceIdentifier: String = MacHeaderDisplay.simulationDeviceIdentifier) {
+    self.deviceIdentifier = deviceIdentifier
+  }
+
+  var stubOptions: [DeveloperStubOption] {
+    DeveloperStubOptions.rows(for: deviceIdentifier, respectingHostFloors: false).options
+  }
+
+  var defaultStubSize: String {
+    DeveloperStubOptions.rows(for: deviceIdentifier, respectingHostFloors: false).defaultStubSize
+  }
+
   func supports(_ mode: DeveloperBootMode) -> Bool { true }
   var setsStubLayout: Bool { true }
-  /// Versions the simulated Mac can't start, besides every major below 13.
-  static let refusedVersions: Set<String> = ["15.0"]
-  /// Majors below the simulated Mac's recommended startup firmware.
-  static let cautionMajors = 14..<27
 
   func check(_ request: DeveloperSetupRequest) async -> DeveloperStubCheck {
     guard let requested = request.requestedStub else {
       return DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false)
     }
     var check = DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: true)
-    // A build ("24D60") has no major to judge; it only needs the tick.
-    let major = requested.split(separator: ".").first.flatMap { Int($0) }
-    if Self.refusedVersions.contains(requested) || major.map({ $0 < 13 }) == true {
+    if NativeStubOverride.isVersionBelowMinimum(requested, deviceIdentifier: deviceIdentifier) {
       check.refusal = PlainLanguage.developerStubRefusal(requested)
-    } else if let major, Self.cautionMajors.contains(major) {
+    } else if let policy = NativeStubOverride.boardPolicy(for: deviceIdentifier),
+      let defaultVersion = policy.defaultChoice?.version,
+      NativeStubOverride.isVersionBelow(requested, reference: defaultVersion)
+    {
       check.caution = PlainLanguage.developerStubCaution
     }
     return check
@@ -272,22 +315,25 @@ struct SimulatedDeveloperSetup: DeveloperSetupBackend {
 }
 
 /// The live app backend, wired directly onto `NativeStubOverride` (#278/#285)
-/// and `DeveloperMode` (Follow-up C: Proxy only / Chainload / Install +
-/// `aura-proxy` marker + `"Aurora Developer"` stub name).
+/// and `DeveloperMode`.
 struct LiveDeveloperSetup: DeveloperSetupBackend {
+  let deviceIdentifier: String?
+
+  init(deviceIdentifier: String? = nil) {
+    self.deviceIdentifier = deviceIdentifier
+  }
+
+  private var resolvedDeviceIdentifier: String? {
+    deviceIdentifier ?? (try? AppleSiliconHostInspector().inspectIdentity().deviceIdentifier)
+  }
+
   var stubOptions: [DeveloperStubOption] {
-    var rows = [
-      DeveloperStubOption(
-        request: PlainLanguage.developerStubDefault,
-        note: PlainLanguage.developerStubQualifiedNote,
-        isDefault: true)
-    ]
-    let candidates = NativeStubOverride.candidatesForThisMac()
-    if let edge = candidates.last(where: { $0.version == "27.2" }) {
-      rows.append(DeveloperStubOption(request: edge.version, note: "Edge", isDefault: false))
-    }
-    rows.append(.custom)
-    return rows
+    DeveloperStubOptions.rows(for: resolvedDeviceIdentifier, respectingHostFloors: true).options
+  }
+
+  var defaultStubSize: String {
+    DeveloperStubOptions.rows(for: resolvedDeviceIdentifier, respectingHostFloors: true)
+      .defaultStubSize
   }
 
   func supports(_ mode: DeveloperBootMode) -> Bool { true }
@@ -309,10 +355,13 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
     guard let requested = request.requestedStub else {
       return DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false)
     }
-    guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else {
+    guard let device = resolvedDeviceIdentifier else {
       return .provisional(for: request)
     }
-    let device = identity.deviceIdentifier
+    if NativeStubOverride.isVersionBelowMinimum(requested, deviceIdentifier: device) {
+      return DeveloperStubCheck(
+        refusal: PlainLanguage.developerStubRefusal(requested), caution: nil, needsConfirm: false)
+    }
     let choice: StubOverrideChoice
     do {
       choice = try NativeStubOverride.resolve(requested, deviceIdentifier: device)

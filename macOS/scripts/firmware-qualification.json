@@ -1,6 +1,22 @@
 {
   "schema_version": 1,
   "pins": {
+    "25G83": {
+      "version": "26.6.2",
+      "source_url": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+      "source_bytes": 19772231540,
+      "manifest_sha256": "sha256:e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
+      "boards": {
+        "j613": {
+          "kernel": "7.3.0-48",
+          "distributions": [
+            "arch",
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/pull/3590"
+        }
+      }
+    },
     "26B123": {
       "version": "27.2",
       "source_url": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",

@@ -28,9 +28,11 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var strings: OmarchyStrings = .current
   @ViewBuilder var acknowledgement: () -> Acknowledgement
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   /// Width reserved for the left Field column in the summary table.
-  private static var fieldColumnWidth: CGFloat { 156 }
+  @ScaledMetric(relativeTo: .body) private var fieldColumnWidth: CGFloat = 156
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
@@ -48,7 +50,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
         // Table column header (Field | Value), matching upstream Omarchy.
         HStack(spacing: Space.m) {
           Text(strings.summaryField.uppercased())
-            .frame(width: Self.fieldColumnWidth, alignment: .leading)
+            .frame(width: fieldColumnWidth, alignment: .leading)
           Text(strings.summaryValue.uppercased())
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -58,10 +60,13 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
             : .caption2.weight(.semibold)
         )
         .tracking(0.6)
-        .foregroundStyle(flavour.palette.tertiaryText.color)
+        .foregroundStyle(flavour.palette.secondaryText.color)
         .padding(.horizontal, Space.l)
         .padding(.vertical, Space.xs + 2)
-        .background(flavour.palette.raised.color.opacity(0.45))
+        .background(
+          flavour.palette.raised.color.opacity(reduceTransparency ? 1 : 0.45)
+        )
+        .accessibilityHidden(true)
 
         Divider()
 
@@ -149,7 +154,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
           .font(InstallerTheme.detail)
           .foregroundStyle(flavour.palette.secondaryText.color)
       }
-      .frame(width: Self.fieldColumnWidth, alignment: .leading)
+      .frame(width: fieldColumnWidth, alignment: .leading)
 
       VStack(alignment: .leading, spacing: 2) {
         Text(PlainLanguage.developerStartupSecurityValue)
@@ -164,7 +169,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
     }
     .padding(.horizontal, Space.l)
     .padding(.vertical, Space.xs + 2)
-    .background(flavour.palette.developer.color.opacity(0.08))
+    .background(flavour.palette.developer.color.opacity(contrast == .increased ? 0.16 : 0.08))
     .accessibilityElement(children: .combine)
   }
 
@@ -175,17 +180,18 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
       Text(field)
         .font(InstallerTheme.detail)
         .foregroundStyle(flavour.palette.secondaryText.color)
-        .frame(width: Self.fieldColumnWidth, alignment: .leading)
+        .frame(width: fieldColumnWidth, alignment: .leading)
       content()
         .frame(maxWidth: .infinity, alignment: .leading)
       if let change {
         Button("Change", action: change)
           .buttonStyle(InstallerLinkButtonStyle())
+          .accessibilityLabel("Change \(field)")
       }
     }
     .padding(.horizontal, Space.l)
     .padding(.vertical, Space.s)
-    .accessibilityElement(children: .contain)
+    .accessibilityElement(children: change == nil ? .combine : .contain)
   }
 
   private var approvalNotice: some View {
@@ -208,8 +214,10 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
     )
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .strokeBorder(flavour.palette.noticeBorder.color)
+        .strokeBorder(
+          flavour.palette.noticeBorder.color, lineWidth: contrast == .increased ? 1.5 : 1)
     )
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -227,5 +235,6 @@ struct DeveloperStartupSecurityLine: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
   }
 }

@@ -66,6 +66,20 @@ In the macOS app, the Partitions screen's ⋯ menu offers Update Boot Loader… 
 
 Recovery then opens on Update startup software instead of Restore. Update runs setup's environment and owner checks, verifies the staged object's checksum and layout, that it chainloads this installation's ESP and `stage2Path`, and that the ESP holds that file, then pads and checks the object as setup does. After the owner's password it runs the same `bputil` and `kmutil configure-boot` commands. Only after enrollment succeeds does it record the new Stage 1 in the receipt, update the stub's `Finish Installation.app` copies that a later Reset compares, and disarm the launcher. A failure before then changes nothing Recovery records, so opening Recovery again offers the update again. Restart after an update doesn't compare the ESP's Stage 2 with Recovery's copy, because the distribution may have updated it. While an update waits, `aura recover` refuses, since Recovery's Stage 2 belongs to the Stage 1 not yet enrolled.
 
+## Manual 1TR enrollment
+
+Before shutting down into paired 1TR, the macOS installer selects the new Aurora stub volume as the default startup disk so that holding Touch ID / Power opens the stub's paired Recovery environment. If the Mac is restarted normally instead of shut down, or if another volume was left selected as the default startup disk, `bputil -nc -v <volume-group>` can fail with a pairing error (`pairing (17)` / `Not Paired`).
+
+Both initial setup and `Update Boot Loader…` handle that automatically: if the first `bputil` call fails with a pairing error, Recovery runs `bless --setBoot --mount <stub>` to select the target stub volume and retries `bputil` once. If you ever need to enroll Stage 1 manually from paired 1TR Terminal (for example, after an interrupted handoff), select the stub volume first and then apply permissive security and enroll the staged Mach-O boot object:
+
+```sh
+bless --setBoot --mount "/Volumes/<stub>"
+bputil -nc -v <stub-volume-group-uuid>
+kmutil configure-boot -c <stage1.macho> -v "/Volumes/<stub>"
+```
+
+On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, shut down completely and re-enter 1TR via Startup Options by holding the power button and selecting the Aurora stub's Options icon so iBoot pairs 1TR with the stub.
+
 ## Removing macOS
 
 `aura remove-macos [--dry-run]`, or Utilities → Remove macOS… in the app, deletes the Mac's macOS container so Aurora can use the whole disk ([design](../docs/whole-disk.md)). Both run the same checks and deletion; the app's confirmation has Cancel as its default button. Without a finalized recovery account the removal stops first and, when no account was started, the app offers Create Recovery Account…. It runs only in this installation's paired Recovery and only when the recovery account is finalized, is an APFS volume owner of the startup container now, and its password verifies at the prompt: with macOS gone, that account is the only owner who can change this installation's startup security. It also requires this installation as the default startup disk and Find My off. `MacOSRemoval` plans from one reading of the disk (Apple's iSC first and System Recovery last, this installation found by its System volume and group, exactly one container with a full macOS), the dry run prints that plan, and the deletion asks for the phrase `remove macos and all its data`, reads the disk again, runs `diskutil apfs deleteContainer`, verifies that every other partition is unchanged and leaves `aurora/whole-disk/removed.json` on the ESP for Linux (`aurora-whole-disk claim`). `Tests/MacOSRemovalCheck.swift` covers the planner and its refusals; no deletion has run on a Mac yet.

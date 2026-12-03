@@ -101,6 +101,7 @@ public struct AuroraDesktop: RawRepresentable, Hashable, Codable, Identifiable, 
 
   public var id: String { rawValue }
   public var description: String { rawValue }
+  public var descriptor: DesktopDescriptor? { DistributionRegistry.desktop(for: self) }
   public var title: String {
     DistributionRegistry.desktops.first { $0.desktop == self }?.title ?? rawValue
   }

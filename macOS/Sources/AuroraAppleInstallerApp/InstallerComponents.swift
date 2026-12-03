@@ -340,25 +340,34 @@ extension EnvironmentValues {
   @Entry var installerDrawsBorderedButtons = false
 }
 
-/// The installer's buttons in the flavour's colours (`InstallerButtonStyle`).
-/// A prominent button is the one default action on its page or sheet.
+/// Native macOS buttons tinted by the user's system accent colour (or the
+/// Developer mode tint while Developer mode is active).
 struct AuroraButtonChrome: ViewModifier {
   var prominent = false
+  @Environment(\.installerFlavour) private var flavour
 
-  func body(content: Content) -> some View {
-    content.buttonStyle(InstallerButtonStyle(role: prominent ? .primary : .secondary))
+  @ViewBuilder func body(content: Content) -> some View {
+    if prominent {
+      if flavour.palette.primary.isSystemAccent {
+        content.buttonStyle(.borderedProminent)
+      } else {
+        content.buttonStyle(.borderedProminent).tint(flavour.palette.primary.color)
+      }
+    } else {
+      content.buttonStyle(.bordered)
+    }
   }
 }
 
 extension View {
-  func auroraPrimaryButton(size: ControlSize = .extraLarge) -> some View {
-    controlSize(size).buttonStyle(InstallerButtonStyle(role: .primary))
+  func auroraPrimaryButton(size: ControlSize = .large) -> some View {
+    controlSize(size).modifier(AuroraButtonChrome(prominent: true))
   }
-  func auroraSecondaryButton(size: ControlSize = .extraLarge) -> some View {
-    controlSize(size).buttonStyle(InstallerButtonStyle(role: .secondary))
+  func auroraSecondaryButton(size: ControlSize = .large) -> some View {
+    controlSize(size).modifier(AuroraButtonChrome(prominent: false))
   }
-  func auroraDangerButton(size: ControlSize = .extraLarge) -> some View {
-    controlSize(size).buttonStyle(InstallerButtonStyle(role: .destructive))
+  func auroraDangerButton(size: ControlSize = .large) -> some View {
+    controlSize(size).buttonStyle(.bordered).tint(Color(nsColor: .systemRed))
   }
 }
 

@@ -176,6 +176,23 @@ jobs:
               assert all(model.get('installationProfile') in (None,profile) for model in models),profile
           assert (release/'catalog.json').read_bytes()==(profiles/'fedora-gnome/catalog.json').read_bytes()
           PYPROFILES
+          python3 - "$app/Contents/Resources" "$PWD/Resources" <<'PYRESOURCES'
+          import json, sys
+          from pathlib import Path
+          bundled = Path(sys.argv[1])
+          source = Path(sys.argv[2])
+          expected_logos = sorted(p.name for p in (source / 'DistributionLogos').glob('*.png'))
+          bundled_logos = sorted(p.name for p in (bundled / 'DistributionLogos').glob('*.png'))
+          assert bundled_logos == expected_logos and bundled_logos, (bundled_logos, expected_logos)
+          expected_i18n = sorted(p.name for p in (source / 'OmarchyI18n').glob('*.json'))
+          bundled_i18n = sorted(p.name for p in (bundled / 'OmarchyI18n').glob('*.json'))
+          assert bundled_i18n == expected_i18n and len(bundled_i18n) == 40, (len(bundled_i18n), len(expected_i18n))
+          en = json.loads((bundled / 'OmarchyI18n/en.json').read_text())
+          assert 'greeter.tagline' in en and 'progress.tipLine' in en
+          expected_flavour = sorted(p.name for p in (source / 'Flavours/Omarchy').iterdir())
+          bundled_flavour = sorted(p.name for p in (bundled / 'Flavours/Omarchy').iterdir())
+          assert bundled_flavour == expected_flavour and 'THIRD_PARTY_NOTICES-Omarchy.txt' in bundled_flavour
+          PYRESOURCES
           bash Packaging/check-download-size.sh "$app" \
             | tee "$RUNNER_TEMP/installer-ci/app-size.log"
           python3 Packaging/check-local-payload-policy.py --expected disabled "$app"

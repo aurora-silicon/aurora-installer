@@ -6,6 +6,7 @@ import SwiftUI
 struct StepBar: View {
   let step: InstallerFlowStep
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
 
   private var current: Int { flavour.stepBarIndex(for: step) ?? 0 }
 
@@ -42,7 +43,11 @@ struct StepBar: View {
       )
       .frame(height: 4)
     } else {
-      shape.fill(flavour.palette.border.color).frame(height: 4)
+      shape.fill(
+        contrast == .increased
+          ? flavour.palette.strongBorder.color : flavour.palette.border.color
+      )
+      .frame(height: 4)
     }
   }
 

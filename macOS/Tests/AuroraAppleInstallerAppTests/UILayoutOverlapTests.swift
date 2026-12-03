@@ -170,24 +170,41 @@
                 onContinue: {})
             }
 
-            // 2. Space
-            audit(
-              "space", size: size, flavour: flavour, dark: dark,
-              requireNoScrollOverflow: mustFitWithoutScroll
-            ) {
-              InstallerPage(
-                header: InstallerPageHeader(device: .simulation, channel: .testing),
-                step: .space, title: "How much space for \(target.shortTitle)?",
-                scrolls: true, grows: true
+            // 2. Space (macOS resize, other-container resize, and fixed free-space)
+            let freePlan = PlanDisplay(
+              diskTotalBytes: 512_000_000_000, auroraBytes: 192_000_000_000,
+              bindingDigest: "sha256:" + String(repeating: "b", count: 64),
+              isResizable: false, minimumBytes: 192_000_000_000, maximumBytes: 192_000_000_000,
+              targetDescription: "Internal storage · Use free space",
+              fixedMacOSBytes: 256_000_000_000, allocationSource: .freeExtent,
+              baselineMacOSBytes: 256_000_000_000, otherAllocatedBytes: 64_000_000_000)
+            let otherPlan = PlanDisplay(
+              diskTotalBytes: 512_000_000_000, auroraBytes: 128_000_000_000,
+              bindingDigest: "sha256:" + String(repeating: "c", count: 64),
+              isResizable: true, minimumBytes: 32_000_000_000, maximumBytes: 160_000_000_000,
+              targetDescription: "Internal storage · Resize Work",
+              fixedMacOSBytes: 256_000_000_000, allocationSource: .otherContainerResize,
+              baselineMacOSBytes: 256_000_000_000, otherAllocatedBytes: 208_000_000_000)
+            for (spaceLabel, spacePlan) in [
+              ("space", plan), ("space-free", freePlan), ("space-other", otherPlan),
+            ] {
+              audit(
+                spaceLabel, size: size, flavour: flavour, dark: dark,
+                requireNoScrollOverflow: true
               ) {
-                SpaceSplitCard(
-                  plan: plan, targetName: target.shortTitle, isBusy: false,
-                  onSizeChosen: { _ in })
-              } note: {
-                Text(OmarchyStrings.current.diskIntro)
-              } actions: {
-                Button(OmarchyStrings.current.back) {}.auroraSecondaryButton()
-                Button("Continue") {}.auroraPrimaryButton()
+                InstallerPage(
+                  header: InstallerPageHeader(device: .simulation, channel: .testing),
+                  step: .space, title: "How much space for \(target.shortTitle)?"
+                ) {
+                  SpaceSplitCard(
+                    plan: spacePlan, targetName: target.shortTitle, isBusy: false,
+                    onSizeChosen: { _ in })
+                } note: {
+                  Text(OmarchyStrings.current.diskIntro)
+                } actions: {
+                  Button(OmarchyStrings.current.back) {}.auroraSecondaryButton()
+                  Button("Continue") {}.auroraPrimaryButton()
+                }
               }
             }
 

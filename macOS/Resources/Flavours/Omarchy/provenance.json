@@ -132,6 +132,14 @@
   ],
   "text": [
     {
+      "what": "40 installer translation catalogs (macOS/Resources/OmarchyI18n/*.json), copied verbatim",
+      "source_repo": "https://github.com/omacom/omarchy-iso",
+      "source_path": "configs/airootfs/usr/share/omarchy-iso/i18n/*.json",
+      "source_commit": "04f2de3a636b08cd2418b373de3cfa1325786c56",
+      "licence": "MIT (Copyright (c) 2026 Anton Hvornum), repository LICENSE",
+      "modified": false
+    },
+    {
       "what": "Credit line 'Made with ♥ by Omarchy Team M & The Community'",
       "source": "Omarchy Mac's credit wording, as given in the installer UI brief (2026-12-01); not found in omarchy-mac-installer at fd8155233be5e503d59c598d3dc7aadef10208e8"
     }

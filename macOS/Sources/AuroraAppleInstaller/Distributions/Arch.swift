@@ -1,7 +1,7 @@
 extension DistributionDescriptor {
-  /// Named as Asahi Alarm is, with no Arch mark; the notice says "based on".
-  /// No logo: Arch's trademark policy needs the Project Lead's permission for
-  /// a modified product, and none is recorded.
+  /// Named as Asahi Alarm is, with the notice saying "based on".
+  /// Shows the Arch Linux ARM logo on the Arch Linux ARM chooser chip only,
+  /// under written permission from Arch Linux ARM (2026-12-02).
   public static let arch = DistributionDescriptor(
     distribution: .arch, title: "Aurora Alarm", shortTitle: "Arch Linux ARM",
     desktops: [.kde, .gnome, .minimal],
@@ -13,5 +13,5 @@ extension DistributionDescriptor {
       .init("alarm-ext4-v1", filesystem: "ext4"), .init("alarm-btrfs-v1", filesystem: "btrfs"),
     ],
     availability: .everyone,
-    summary: "Rolling, hands on")
+    summary: "Rolling, hands on", logo: "arch")
 }

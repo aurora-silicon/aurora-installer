@@ -28,6 +28,7 @@ struct InstallerCard<Content: View>: View {
   var radius: CGFloat = 14
   @ViewBuilder var content: () -> Content
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
     content()
@@ -39,7 +40,10 @@ struct InstallerCard<Content: View>: View {
       )
       .overlay(
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-          .strokeBorder(flavour.palette.border.color)
+          .strokeBorder(
+            contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+            lineWidth: contrast == .increased ? 1.5 : 1)
       )
   }
 }
@@ -68,6 +72,8 @@ struct PresetChip: View {
   let action: () -> Void
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
   @State private var hovered = false
 
   var body: some View {
@@ -86,13 +92,15 @@ struct PresetChip: View {
         )
         .overlay(
           Capsule().strokeBorder(
-            selected ? flavour.palette.accent.color : flavour.palette.strongBorder.color)
+            selected ? flavour.palette.accent.color : flavour.palette.strongBorder.color,
+            lineWidth: selected || contrast == .increased ? 1.5 : 1)
         )
         .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .contentShape(.focusEffect, Capsule())
     .onHover { hovered = $0 }
+    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
@@ -218,7 +226,8 @@ private struct ToastPresenter: ViewModifier {
           }
       }
     }
-    .animation(.easeOut(duration: InstallerMotion.standard), value: message)
+    .animation(
+      reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard), value: message)
   }
 }
 

@@ -30,10 +30,6 @@
      "chip_id": "0x8132",
      "n1_images": 0
     },
-    "j613": {
-     "chip_id": "0x8122",
-     "n1_images": 0
-    },
     "j614c": {
      "chip_id": "0x6041",
      "n1_images": 0
@@ -383,6 +379,17 @@
      "n1_images": 0
     },
     "j615": {
+     "chip_id": "0x8122",
+     "n1_images": 0
+    }
+   }
+  },
+  {
+   "build": "25G83",
+   "url": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+   "manifest_sha256": "e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
+   "identities": {
+    "j613": {
      "chip_id": "0x8122",
      "n1_images": 0
     }

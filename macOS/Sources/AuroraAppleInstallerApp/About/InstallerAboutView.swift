@@ -18,6 +18,7 @@ struct InstallerAboutView: View {
 
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.dismissWindow) private var dismissWindow
   @State private var egg: String?
   @State private var canaryTaps = RepeatTapCounter(
     needed: InstallerEasterEgg.canaryClicks, window: InstallerEasterEgg.canaryWindow)
@@ -54,6 +55,7 @@ struct InstallerAboutView: View {
         ForEach(flavour.aboutLinks) { link in
           Link(link.title, destination: link.url)
             .foregroundStyle(flavour.palette.link.color)
+            .pointerStyle(.link)
         }
       }
       if let credit = flavour.credit {
@@ -75,6 +77,7 @@ struct InstallerAboutView: View {
     .background(alignment: .top) { InstallerBackdrop() }
     .background(flavour.palette.background.color)
     .installerEggToast($egg, bottomPadding: Space.xxl * 2)
+    .onExitCommand { dismissWindow(id: Self.windowID) }
   }
 }
 
@@ -117,6 +120,7 @@ struct LegalNoticesView: View {
     .padding(Space.xxl)
     .frame(width: Self.size.width, height: Self.size.height)
     .background(flavour.palette.background.color)
+    .onExitCommand { dismissWindow(id: Self.windowID) }
   }
 }
 

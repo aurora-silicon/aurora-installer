@@ -28,7 +28,7 @@
   "DistributionLogos/omarchy.png": {
     "source": "aurora-silicon/omarchy-mac Packaging/IconPack-Original-Osaka-Jade (512 px export)",
     "attribution": "Omarchy Mac (Aurora Silicon)",
-    "license": "Aurora Silicon's own Omarchy Mac artwork; usage confirmed by Ryan on 2026-12-01 (INSTALLER-UI lane, ORCH5 00:04)",
+    "license": "Aurora Silicon's own Omarchy Mac artwork",
     "sha256": "5b8bebb201e3dcfc74376ff49bb0f68eb4a0c6fcc7fe7b6aa5ca13a518f04b46",
     "description": "Omarchy's mark on its chooser card."
   },
@@ -39,7 +39,7 @@
     "license": "Fedora Remix secondary mark: may be used without permission to mark content derived in part from Fedora",
     "license_basis": "https://fedoraproject.org/wiki/Legal:Secondary_trademark_usage_guidelines and https://fedoraproject.org/wiki/Remix (\"you don't need any special permission to use the Fedora Remix mark\"); design sheet https://fedoraproject.org/w/uploads/a/a6/Fedora_Remix_design_guidelines.png",
     "condition": "Only for Aurora Fedora Remix, whose content is derived in part from Fedora. Lozenge colour from the approved palette; keep proportions, spacing and element positions; no distortion; not on a similar-coloured background; 'Fedora' and 'Remix' never separated. Never the Fedora logo itself.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): top-left variant of the sheet (cell 128x64), fills set to the light treatment: Fedora Blue #3c6eb4 lozenge (palette colour), Fedora Blue 'fedora', white 'remix': the guideline sheet's first light-background treatment. Trimmed and fitted into 64x64 with transparent margins; proportions kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: top-left variant of the sheet (cell 128x64), fills set to the light treatment: Fedora Blue #3c6eb4 lozenge (palette colour), Fedora Blue 'fedora', white 'remix': the guideline sheet's first light-background treatment. Trimmed and fitted into 64x64 with transparent margins; proportions kept.",
     "sha256": "f128f2ec55fed10236e458308e357842d70bda2d94d79ae7c1cfad202fb7f4d0"
   },
   "DistributionLogos/fedora@2x.png": {
@@ -49,7 +49,7 @@
     "license": "Fedora Remix secondary mark: may be used without permission to mark content derived in part from Fedora",
     "license_basis": "https://fedoraproject.org/wiki/Legal:Secondary_trademark_usage_guidelines and https://fedoraproject.org/wiki/Remix (\"you don't need any special permission to use the Fedora Remix mark\"); design sheet https://fedoraproject.org/w/uploads/a/a6/Fedora_Remix_design_guidelines.png",
     "condition": "Only for Aurora Fedora Remix, whose content is derived in part from Fedora. Lozenge colour from the approved palette; keep proportions, spacing and element positions; no distortion; not on a similar-coloured background; 'Fedora' and 'Remix' never separated. Never the Fedora logo itself.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): top-left variant of the sheet (cell 128x64), fills set to the light treatment: Fedora Blue #3c6eb4 lozenge (palette colour), Fedora Blue 'fedora', white 'remix': the guideline sheet's first light-background treatment. Trimmed and fitted into 128x128 with transparent margins; proportions kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: top-left variant of the sheet (cell 128x64), fills set to the light treatment: Fedora Blue #3c6eb4 lozenge (palette colour), Fedora Blue 'fedora', white 'remix': the guideline sheet's first light-background treatment. Trimmed and fitted into 128x128 with transparent margins; proportions kept.",
     "sha256": "8bb4972b23630709d2cc969d8cef5b277a932a63da02efb136700f1d8721d20a"
   },
   "DistributionLogos/fedora-dark.png": {
@@ -59,7 +59,7 @@
     "license": "Fedora Remix secondary mark: may be used without permission to mark content derived in part from Fedora",
     "license_basis": "https://fedoraproject.org/wiki/Legal:Secondary_trademark_usage_guidelines and https://fedoraproject.org/wiki/Remix (\"you don't need any special permission to use the Fedora Remix mark\"); design sheet https://fedoraproject.org/w/uploads/a/a6/Fedora_Remix_design_guidelines.png",
     "condition": "Only for Aurora Fedora Remix, whose content is derived in part from Fedora. Lozenge colour from the approved palette; keep proportions, spacing and element positions; no distortion; not on a similar-coloured background; 'Fedora' and 'Remix' never separated. Never the Fedora logo itself.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): top-left variant of the sheet (cell 128x64), fills set to the dark treatment: Fedora Blue #3c6eb4 lozenge, white 'fedora', white 'remix': the sheet's treatment for backgrounds darker than 50% grey; use it in the dark appearance. Trimmed and fitted into 64x64 with transparent margins; proportions kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: top-left variant of the sheet (cell 128x64), fills set to the dark treatment: Fedora Blue #3c6eb4 lozenge, white 'fedora', white 'remix': the sheet's treatment for backgrounds darker than 50% grey; use it in the dark appearance. Trimmed and fitted into 64x64 with transparent margins; proportions kept.",
     "sha256": "c95bfe08e343fdd72a009e7bbda491eb5f218db00ecc67a5051a519c6c84f68a"
   },
   "DistributionLogos/fedora-dark@2x.png": {
@@ -69,7 +69,7 @@
     "license": "Fedora Remix secondary mark: may be used without permission to mark content derived in part from Fedora",
     "license_basis": "https://fedoraproject.org/wiki/Legal:Secondary_trademark_usage_guidelines and https://fedoraproject.org/wiki/Remix (\"you don't need any special permission to use the Fedora Remix mark\"); design sheet https://fedoraproject.org/w/uploads/a/a6/Fedora_Remix_design_guidelines.png",
     "condition": "Only for Aurora Fedora Remix, whose content is derived in part from Fedora. Lozenge colour from the approved palette; keep proportions, spacing and element positions; no distortion; not on a similar-coloured background; 'Fedora' and 'Remix' never separated. Never the Fedora logo itself.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): top-left variant of the sheet (cell 128x64), fills set to the dark treatment: Fedora Blue #3c6eb4 lozenge, white 'fedora', white 'remix': the sheet's treatment for backgrounds darker than 50% grey; use it in the dark appearance. Trimmed and fitted into 128x128 with transparent margins; proportions kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: top-left variant of the sheet (cell 128x64), fills set to the dark treatment: Fedora Blue #3c6eb4 lozenge, white 'fedora', white 'remix': the sheet's treatment for backgrounds darker than 50% grey; use it in the dark appearance. Trimmed and fitted into 128x128 with transparent margins; proportions kept.",
     "sha256": "ee5c4ea28327d2dc7f01f526059e7afc2a52d67f9cee9e190b7a54f7afb3eb4e"
   },
   "DistributionLogos/nixos.png": {
@@ -79,7 +79,7 @@
     "license": "https://creativecommons.org/licenses/by/4.0/",
     "license_basis": "https://github.com/NixOS/branding README \"License and Attribution\" (design assets incl. logos CC BY 4.0, TASL credit) at 5680445945a2b7dc2dbdc1e183f5b59af0f3233e; usage per the NixOS Branding Guide https://brand.nixos.org/documents/nixos-branding-guide.pdf",
     "condition": "Credit in TASL form (About > Legal and Trademarks). Default gradient logomark with at least the guide's minimal clear space; no cropping, distortion, recolouring, rotation or mirroring; at least 24 px tall on screen; not on a similar-coloured background. NixOS is an EU registered trademark (EUTM 019287613) with no published trademark policy yet: used only to identify the NixOS base, with the not-endorsed notice.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): rsvg-convert of the source, scaled to 64x64; no other change.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the source, scaled to 64x64; no other change.",
     "sha256": "0ec891000c15d1dedd705bd13ba5475663f6aea25f509aa4487c92de6d3af3ea"
   },
   "DistributionLogos/nixos@2x.png": {
@@ -89,7 +89,7 @@
     "license": "https://creativecommons.org/licenses/by/4.0/",
     "license_basis": "https://github.com/NixOS/branding README \"License and Attribution\" (design assets incl. logos CC BY 4.0, TASL credit) at 5680445945a2b7dc2dbdc1e183f5b59af0f3233e; usage per the NixOS Branding Guide https://brand.nixos.org/documents/nixos-branding-guide.pdf",
     "condition": "Credit in TASL form (About > Legal and Trademarks). Default gradient logomark with at least the guide's minimal clear space; no cropping, distortion, recolouring, rotation or mirroring; at least 24 px tall on screen; not on a similar-coloured background. NixOS is an EU registered trademark (EUTM 019287613) with no published trademark policy yet: used only to identify the NixOS base, with the not-endorsed notice.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): rsvg-convert of the source, scaled to 128x128; no other change.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the source, scaled to 128x128; no other change.",
     "sha256": "c9f0195e867dc17b1bb5ef2e6d5e404ddeb7093d4f14f7acfa913d35db6e4d1a"
   },
   "DistributionLogos/debian.png": {
@@ -99,7 +99,7 @@
     "license": "LGPL-3.0-or-later or, at our option, CC BY-SA 3.0 Unported (https://creativecommons.org/licenses/by-sa/3.0/); the resized copy is shared under the same terms",
     "license_basis": "https://www.debian.org/logos/ (Open Use Logo licence) and https://www.debian.org/trademark (logo guidelines)",
     "condition": "Only on the chooser to say the entry installs a Debian-based system, beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's product logo or branding (app icon, masthead, startup volume icon), never in a product name; scaling keeps the original proportions.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): rsvg-convert of the swirl-only open use logo, trimmed and fitted into 64x64 with transparent margins; proportions and colours kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the swirl-only open use logo, trimmed and fitted into 64x64 with transparent margins; proportions and colours kept.",
     "sha256": "2a8d60b23c258d779e723aa17b7be710a8bb0886427a8a12c99a5c0a3829864f"
   },
   "DistributionLogos/debian@2x.png": {
@@ -109,11 +109,54 @@
     "license": "LGPL-3.0-or-later or, at our option, CC BY-SA 3.0 Unported (https://creativecommons.org/licenses/by-sa/3.0/); the resized copy is shared under the same terms",
     "license_basis": "https://www.debian.org/logos/ (Open Use Logo licence) and https://www.debian.org/trademark (logo guidelines)",
     "condition": "Only on the chooser to say the entry installs a Debian-based system, beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's product logo or branding (app icon, masthead, startup volume icon), never in a product name; scaling keeps the original proportions.",
-    "transformation": "Rendered by work/aurora-installer/INSTALLER-UI-notes/logos/scripts/render.sh (rsvg-convert 2.62.3, ImageMagick 7): rsvg-convert of the swirl-only open use logo, trimmed and fitted into 128x128 with transparent margins; proportions and colours kept.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the swirl-only open use logo, trimmed and fitted into 128x128 with transparent margins; proportions and colours kept.",
     "sha256": "a478b8da02d841b7ae19aa46abbe3895dd30b07c6ec6d6643db55a34bb3a044a"
   },
+  "DistributionLogos/arch.png": {
+    "source": "https://gitlab.archlinux.org/archlinux/packaging/packages/filesystem/-/raw/main/archlinux-logo.svg",
+    "source_sha256": "3ffe8ea4e98db43a3ec4dcca55fd4009cd8b8d220f0996aef7a5b427fdf65234",
+    "attribution": "Arch Linux / Arch Linux ARM logo (official #1793d1 crystal mark used by archlinuxarm.org)",
+    "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
+    "condition": "Chooser chip only to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 64x64 with transparent margins; colours and proportions unchanged.",
+    "sha256": "7d29a13ec01fa07105ec4a7c95d4698c21f4e5069523265d743b713da3acb2d9"
+  },
+  "DistributionLogos/arch@2x.png": {
+    "source": "https://gitlab.archlinux.org/archlinux/packaging/packages/filesystem/-/raw/main/archlinux-logo.svg",
+    "source_sha256": "3ffe8ea4e98db43a3ec4dcca55fd4009cd8b8d220f0996aef7a5b427fdf65234",
+    "attribution": "Arch Linux / Arch Linux ARM logo (official #1793d1 crystal mark used by archlinuxarm.org)",
+    "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
+    "condition": "Chooser chip only (@2x) to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 128x128 with transparent margins; colours and proportions unchanged.",
+    "sha256": "7879e513bc7f0c576ee4070c6de89be1de4f2ed62011300eac77f552f1feb34b"
+  },
+  "DistributionLogos/arch-dark.png": {
+    "source": "https://gitlab.archlinux.org/archlinux/packaging/packages/filesystem/-/raw/main/archlinux-logo.svg",
+    "source_sha256": "3ffe8ea4e98db43a3ec4dcca55fd4009cd8b8d220f0996aef7a5b427fdf65234",
+    "attribution": "Arch Linux / Arch Linux ARM logo (official #1793d1 crystal mark used by archlinuxarm.org; dark appearance keeps the same #1793d1 crystal mark)",
+    "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
+    "condition": "Chooser chip only (dark appearance) to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 64x64 with transparent margins; colours and proportions unchanged.",
+    "sha256": "7d29a13ec01fa07105ec4a7c95d4698c21f4e5069523265d743b713da3acb2d9"
+  },
+  "DistributionLogos/arch-dark@2x.png": {
+    "source": "https://gitlab.archlinux.org/archlinux/packaging/packages/filesystem/-/raw/main/archlinux-logo.svg",
+    "source_sha256": "3ffe8ea4e98db43a3ec4dcca55fd4009cd8b8d220f0996aef7a5b427fdf65234",
+    "attribution": "Arch Linux / Arch Linux ARM logo (official #1793d1 crystal mark used by archlinuxarm.org; dark appearance keeps the same #1793d1 crystal mark)",
+    "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
+    "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
+    "condition": "Chooser chip only (dark appearance @2x) to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 128x128 with transparent margins; colours and proportions unchanged.",
+    "sha256": "7879e513bc7f0c576ee4070c6de89be1de4f2ed62011300eac77f552f1feb34b"
+  },
   "DistributionLogos: not used": {
-    "arch": "No logo for Arch Linux ARM / Aurora Alarm: https://terms.archlinux.org/docs/trademark-policy/ needs the Arch Linux Project Lead's explicit permission for a substantially modified product or use beside other marks; none is recorded. Monogram.",
     "steamos": "No Valve or SteamOS marks until Valve allows them; text only (Ryan, 2026-12-01)."
   }
 }

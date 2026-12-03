@@ -45,4 +45,8 @@ public enum DistributionRegistry {
     var seen = Set<AuroraDesktop>()
     return all.flatMap(\.desktops).filter { seen.insert($0.desktop).inserted }
   }
+
+  public static func desktop(for desktop: AuroraDesktop) -> DesktopDescriptor? {
+    desktops.first { $0.desktop == desktop }
+  }
 }

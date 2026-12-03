@@ -174,7 +174,7 @@ def main(argv=None):
         if args.identity_cache:
             with open(args.identity_cache, "w") as f:
                 json.dump(cache, f, indent=1, sort_keys=True)
-        boards = image.wifi_boards(adt, img4, set(models) if models else None)
+        boards = image.wifi_boards(adt, img4, None)
         recipes = {}
         for board in sorted(set(boards.values())):
             if not image.board_files(board):

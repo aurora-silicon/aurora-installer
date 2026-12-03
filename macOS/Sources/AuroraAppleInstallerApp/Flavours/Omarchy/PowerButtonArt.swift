@@ -15,9 +15,11 @@ import SwiftUI
 struct PowerButtonArt: View {
   let family: MacPowerButtonGuide
   /// The halo's colour; the flavour's accent.
-  var glow: Color = OmarchyPalette.jade
+  var glow: Color = .accentColor
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.installerArtworkSettled) private var settled
+  @ScaledMetric(relativeTo: .largeTitle) private var fallbackSymbolSize: CGFloat = 56
 
   /// One illustration and its key.
   struct Asset: Sendable, Equatable {
@@ -26,8 +28,7 @@ struct PowerButtonArt: View {
     /// The image's size in pixels.
     let pixelSize: CGSize
     /// The key's highlight as a fraction of the image (x, y, width, height
-    /// from the top left), measured from the gold outline's pixels by
-    /// INSTALLER-UI-notes/omarchy/find-power-button-rect.py.
+    /// from the top left), measured from the gold outline's pixels.
     let key: CGRect
     /// The key's corner radius as a fraction of the key's height; 0.5 with
     /// a square rect is a circle.
@@ -69,7 +70,8 @@ struct PowerButtonArt: View {
         .aspectRatio(asset.aspectRatio, contentMode: .fit)
         .overlay {
           GeometryReader { proxy in
-            KeyHalo(asset: asset, size: proxy.size, color: glow, still: reduceMotion)
+            KeyHalo(
+              asset: asset, size: proxy.size, color: glow, still: reduceMotion || settled)
           }
           .allowsHitTesting(false)
         }
@@ -79,7 +81,7 @@ struct PowerButtonArt: View {
     } else {
       VStack(spacing: 12) {
         Image(systemName: "power")
-          .font(.system(size: 56, weight: .light))
+          .font(.system(size: fallbackSymbolSize, weight: .light))
           .foregroundStyle(glow)
           .accessibilityHidden(true)
         Text(family.location)
@@ -87,6 +89,7 @@ struct PowerButtonArt: View {
           .multilineTextAlignment(.center)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .accessibilityElement(children: .combine)
     }
   }
 }

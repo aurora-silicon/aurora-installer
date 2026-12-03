@@ -359,7 +359,6 @@
               "j575c",
               "j575d",
               "j604",
-              "j613",
               "j614c",
               "j614s",
               "j615",
@@ -459,6 +458,22 @@
             ],
             "sourceURL": "https://updates.cdn-apple.com/2025FallFCS/patches/089-71124/49AD260A-D47F-4B5E-A793-30446187196E/com_apple_MobileAsset_MacSoftwareUpdate/f6d1ac9149f6a06401ff87fae5b262c420bfc5f7.zip",
             "version": "14.8.3"
+          },
+          {
+            "expert": false,
+            "minimumBoot": "mBoot-18000.161.10",
+            "minimumMacOS": "26.6.2",
+            "minimumRecovery": "25.7.83.0.0,0",
+            "models": [
+              "j613"
+            ],
+            "pin": {
+              "build": "25G83",
+              "manifestSHA256": "sha256:e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
+              "sourceBytes": 19772231540
+            },
+            "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+            "version": "26.6.2"
           },
           {
             "expert": false,

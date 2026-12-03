@@ -1305,5 +1305,23 @@ class SelectionTest(Case):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             awf.main(["check", "--macos", "/mnt"])
 
+    def test_parse_manifest_accepts_optional_source_field(self):
+        parsed = awf.parse_manifest(
+            "FILE brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SHA256 " + ("a" * 64) + " SOURCE ipsw:26B123\n"
+            "LINK brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin "
+            "brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SOURCE ipsw:26B123\n"
+            "FILE asmedia/asm2214a-apple.bin SHA256 " + ("b" * 64) + "\n"
+        )
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin"], "a" * 64)
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin"], "a" * 64)
+        self.assertEqual(parsed["asmedia/asm2214a-apple.bin"], "b" * 64)
+        for bad in (
+            "FILE a.bin SHA256 " + ("a" * 64) + " FROM ipsw:26B123\n",
+            "LINK b.bin a.bin FROM ipsw:26B123\n",
+            "FILE a.bin SHA256 " + ("a" * 64) + " SOURCE\n",
+        ):
+            with self.assertRaises(awf.Refused):
+                awf.parse_manifest(bad)
+
 if __name__ == "__main__":
     unittest.main()

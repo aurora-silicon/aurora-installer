@@ -250,10 +250,8 @@ struct OnePageInstallerView: View {
         existingInstallation: session.existingInstallationChannel != nil),
       step: flowStep, title: pageTitle,
       centersContent: pageContentAlignment == .center,
-      scrolls: isPartitions || isReview || isSpace || isInstalling,
-      // Space fills the room between the title and the footer (the bar
-      // grows), so the page has no empty half (ORCH5 12-01 09:33).
-      grows: isSpace || isInstalling
+      scrolls: isPartitions || isReview || isInstalling,
+      grows: isInstalling
     ) {
       VStack(alignment: .leading, spacing: Space.l) { stage }
         .id(pageKey)
@@ -303,18 +301,12 @@ struct OnePageInstallerView: View {
     session.setEncryptLinuxDisk(descriptor.encryptsByDefault)
   }
 
-  /// Space's Continue: on to Ready to install, or, in a flavour without that
-  /// screen, approve this plan and ask for the password.
+  /// Space's Continue: always advances to the review/overview confirmation
+  /// screen (never auto-approving on Space, and with no extra checkboxes on
+  /// Space).
   private func continueFromSpace() async {
     if session.planNeedsCheck { await session.checkDraftAllocation() }
     guard !session.planNeedsCheck else { return }
-    guard flavour.has(.review) else {
-      applyEncryptionDefault()
-      session.setAcknowledged(true)
-      session.approve()
-      if session.canStartInstallation { session.presentInstallCredentials() }
-      return
-    }
     showsReview = true
   }
 
@@ -365,10 +357,11 @@ struct OnePageInstallerView: View {
     }
   }
 
-  /// A new installation's plan gets its own Space screen; a reset or a boot
-  /// loader update has nothing to size and goes straight to the review.
+  /// Every fresh installation gets the Space screen (interactive for a resize,
+  /// read-only for a fixed free-space extent); a reset or a boot loader update
+  /// has nothing to size and goes straight to the review.
   static func usesSpaceScreen(_ plan: PlanDisplay) -> Bool {
-    plan.isResizable && !plan.preservesStage1 && !plan.updatesBootLoader
+    !plan.preservesStage1 && !plan.updatesBootLoader
   }
 
   /// Ready to install is on screen.
@@ -527,6 +520,9 @@ struct OnePageInstallerView: View {
           onEditingChange: { session.setSizeEditing($0) }
         )
         .onAppear(perform: applyEncryptionDefault)
+        if let notice = session.allocationNotice {
+          CautionCallout(text: notice)
+        }
         if !flavour.has(.review), session.prefetchState != .verified {
           PrefetchStrip(
             state: session.prefetchState,
@@ -666,7 +662,11 @@ struct OnePageInstallerView: View {
       .keyboardShortcut(.defaultAction)
 
     case .planReview(let plan, _) where Self.usesSpaceScreen(plan) && !showsReview:
-      if session.canReturnToPartitions {
+      if session.canCancelPlanPreparation {
+        Button("Stop checking", action: session.cancelPlanPreparation)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      } else if session.canReturnToPartitions {
         Button(OmarchyStrings.current.back, action: session.returnToPartitions)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
@@ -675,14 +675,11 @@ struct OnePageInstallerView: View {
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       }
-      Button(flavour.has(.review) ? "Continue" : planAction(plan)) {
+      Button("Continue") {
         Task { await continueFromSpace() }
       }
       .auroraPrimaryButton()
-      .disabled(
-        session.isBusy || session.isEditingSize
-          || (!flavour.has(.review) && session.prefetchState != .verified)
-      )
+      .disabled(session.isBusy || session.isEditingSize)
       .keyboardShortcut(.defaultAction)
 
     case .planReview(let plan, let acknowledged):
@@ -1029,6 +1026,7 @@ struct OnePageInstallerView: View {
 struct PrefetchStrip: View {
   let state: PayloadPrefetchState
   var onRetry: (() -> Void)?
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
     if showsStrip {
@@ -1037,11 +1035,13 @@ struct PrefetchStrip: View {
           HStack {
             Text(PlainLanguage.prefetchTitle(for: state))
               .font(InstallerTheme.heading)
+              .foregroundStyle(flavour.palette.text.color)
             Spacer(minLength: 8)
             if let accessory {
               Text(accessory)
                 .font(InstallerTheme.detail)
-                .foregroundStyle(InstallerTheme.secondaryText)
+                .monospacedDigit()
+                .foregroundStyle(flavour.palette.secondaryText.color)
             }
           }
           if case .failed(let reason) = state {
@@ -1050,6 +1050,7 @@ struct PrefetchStrip: View {
               .textSelection(.enabled)
             if let onRetry {
               Button(PlainLanguage.prefetchRetry, action: onRetry)
+                .auroraSecondaryButton(size: .regular)
             }
           } else {
             ProgressTrack(fraction: fraction)
@@ -1057,6 +1058,7 @@ struct PrefetchStrip: View {
         }
       }
       .padding(.vertical, Space.s)
+      .accessibilityElement(children: .contain)
     }
   }
 
@@ -1141,14 +1143,20 @@ struct EncryptDiskToggle: View {
 /// planning) keep the last position instead of resetting.
 struct DownloadPanel: View {
   let update: AssetProgressUpdate
+  @Environment(\.installerFlavour) private var flavour
 
   private var package: AssetProgressRow? { update.rows.first { $0.role == "payload" } }
 
   var body: some View {
     VStack(spacing: Space.xl) {
       VStack(spacing: Space.s) {
-        Text("Preparing to install").font(InstallerTheme.title)
-        Text(title).font(InstallerTheme.body).foregroundStyle(.secondary)
+        Text("Preparing to install")
+          .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
+          .accessibilityAddTraits(.isHeader)
+        Text(title)
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
       }
       VStack(spacing: Space.s) {
         ProgressTrack(fraction: fraction)
@@ -1157,11 +1165,13 @@ struct DownloadPanel: View {
             Text(
               "\(PlainLanguage.bytes(package.bytesCompleted)) of \(PlainLanguage.bytes(package.totalBytes))"
             )
+            .monospacedDigit()
           }
           Spacer()
           if let fraction { Text("\(Int(fraction * 100))%").monospacedDigit() }
         }
-        .font(InstallerTheme.detail).foregroundStyle(.secondary)
+        .font(InstallerTheme.detail)
+        .foregroundStyle(flavour.palette.secondaryText.color)
       }
     }
     .frame(maxWidth: 420)
@@ -1341,6 +1351,7 @@ struct DiskSplitPanel: View {
 
 struct DiskSizePrompt: View {
   @Binding var input: DiskSizeInput
+  var targetName = "Aurora"
   let minimumBytes: UInt64
   let maximumBytes: UInt64
   let onApply: () -> Void
@@ -1349,12 +1360,12 @@ struct DiskSizePrompt: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      Text("Space for Aurora").font(InstallerTheme.sheetTitle)
+      Text("Space for \(targetName)").font(InstallerTheme.sheetTitle)
       HStack(spacing: Space.s) {
         TextField("Size", text: $input.text)
           .textFieldStyle(.roundedBorder).font(InstallerTheme.control)
           .frame(width: 110).focused($focused).autocorrectionDisabled()
-          .accessibilityLabel("Aurora size in gigabytes")
+          .accessibilityLabel("\(targetName) size in gigabytes")
           .onSubmit { if input.requestedBytes != nil { onApply() } }
         Text("GB").font(InstallerTheme.body).foregroundStyle(.secondary)
       }
@@ -1393,6 +1404,7 @@ struct InstallPanel: View {
   var targetName = "Linux"
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
     if flavour.id == .omarchy {
@@ -1407,23 +1419,30 @@ struct InstallPanel: View {
       flavour.artwork.installing()
         .frame(maxHeight: 96)
       VStack(spacing: Space.xs) {
-        Text("Installing \(targetName)").font(InstallerTheme.title)
+        Text("Installing \(targetName)")
+          .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
           .accessibilityAddTraits(.isHeader)
-        Text(Self.phaseLine(progress.phaseTitle)).font(InstallerTheme.body)
-          .foregroundStyle(InstallerTheme.secondaryText)
+        Text(Self.phaseLine(progress.phaseTitle))
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
           .multilineTextAlignment(.center)
       }
       VStack(alignment: .leading, spacing: Space.s) {
         bar
         HStack {
-          Text("\(Int((fraction * 100).rounded()))% · \(stepCount)")
+          let percent = Int((fraction * 100).rounded())
+          Text("\(percent)% · \(stepCount)")
+            .accessibilityLabel("\(percent) percent, \(stepCount)")
           Spacer(minLength: Space.m)
           TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
             Text("\(elapsed(at: context.date)) elapsed")
+              .accessibilityAddTraits(.updatesFrequently)
           }
         }
         .monospacedDigit()
-        .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+        .font(InstallerTheme.detail)
+        .foregroundStyle(flavour.palette.secondaryText.color)
         LazyVGrid(
           columns: [
             GridItem(.flexible(minimum: 0), alignment: .leading),
@@ -1441,7 +1460,7 @@ struct InstallPanel: View {
                 )
                 .foregroundStyle(
                   index <= progress.stepIndex
-                    ? InstallerTheme.text : InstallerTheme.secondaryText
+                    ? flavour.palette.text.color : flavour.palette.secondaryText.color
                 )
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1501,12 +1520,18 @@ struct InstallPanel: View {
           )
           .frame(width: max(8, proxy.size.width * fraction))
       }
+      .overlay {
+        if contrast == .increased {
+          Capsule().strokeBorder(flavour.palette.strongBorder.color, lineWidth: 1)
+        }
+      }
     }
     .frame(height: 8)
     .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard), value: fraction)
     .accessibilityElement()
     .accessibilityLabel("Progress")
     .accessibilityValue("\(Int((fraction * 100).rounded())) percent")
+    .accessibilityAddTraits(.updatesFrequently)
   }
 
   private var stepCount: String {

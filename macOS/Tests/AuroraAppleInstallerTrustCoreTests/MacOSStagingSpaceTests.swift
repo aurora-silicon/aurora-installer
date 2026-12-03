@@ -462,9 +462,9 @@
           fileName: "metadata.json", expectedDigest: SHA256Digest(hashing: data).rawValue,
           expectedSizeBytes: UInt64(data.count)),
         fileURL: url, reusedExistingFile: false)
-      // An M3 MacBook Air on macOS 15 and on macOS 26.6.2: the policy's last
-      // compatible firmware for both is 14.8.3, which Apple ships only as an
-      // update archive. Planning reads that archive like a restore image.
+      // M3 MacBook Airs that still take the 14.8.3 update archive: J615 on
+      // macOS 15 or 26.6.2 (not yet qualified for 25G83) and J613 below 26.6.2.
+      // Planning reads that archive like a restore image.
       let vectors = try NativeUpdateArchiveTests.vectors()
       let source = try NativeUpdateArchiveTests.updateArchive()
       for (device, board, hardware) in [
@@ -475,10 +475,16 @@
             recoveryVersion: "24.1.0.0.0,0")
         ),
         (
-          "apple,j613", UInt64(0x30),
+          "apple,j615", UInt64(0x32),
           NativeInspectionHardware(
             chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
             recoveryVersion: "25.7.83.0.0,0")
+        ),
+        (
+          "apple,j613", UInt64(0x30),
+          NativeInspectionHardware(
+            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
+            recoveryVersion: "24.1.0.0.0,0")
         ),
       ] {
         for name in ["full", "delta", "no-image", "delta-incomplete"] {
@@ -584,7 +590,7 @@
         }, boardID: { 0x30 }, open: { _ in throw Opened() })
       let m3Qualified: [String: Any] = [
         "aurora_stage1": [
-          "kind": "common-raw-v1", "qualified_machines": ["j613ap": ["14.8.3"]],
+          "kind": "common-raw-v1", "qualified_machines": ["j613ap": ["14.8.3", "26.6.2"]],
         ]
       ]
       for (extra, refused) in [

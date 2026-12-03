@@ -144,6 +144,16 @@
       var shortfall: NativeFirmwareShortfall?
       var verdicts = [String]()
       var overrideKnown = false
+      let model = String(deviceIdentifier.dropFirst(6))
+      let overrideHasModelMatch: Bool = {
+        guard let stubOverride else { return false }
+        return policy.firmware.contains { entry in
+          guard entry.stubChoice == stubOverride, !entry.expert,
+            (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
+          else { return false }
+          return entry.models?.contains(model) ?? true
+        }
+      }()
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
       for entry in policy.firmware {
@@ -153,17 +163,21 @@
           // minimum (older firmware can't start this Mac at all) and the
           // entry's own boot firmware, macOS and Recovery floors below still
           // apply; the restore image must still carry this board's identity
-          // and match its pin.
+          // and match its pin. When this board already has its own entry for
+          // the requested build, keep that entry rather than letting another
+          // board's entry for the same build overwrite it or add a duplicate
+          // caution.
           guard entry.stubChoice == stubOverride,
             try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
-            !entry.expert
+            !entry.expert,
+            !overrideHasModelMatch || (entry.models?.contains(model) ?? true)
           else { continue }
           overrideKnown = true
         }
         guard try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
-            || (entry.models?.contains(String(deviceIdentifier.dropFirst(6))) ?? true),
+            || (entry.models?.contains(model) ?? true),
           !entry.expert
         else { continue }
         // The lowest version this Mac and release may use at all names the

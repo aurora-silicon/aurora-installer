@@ -48,8 +48,8 @@
     func testTheSealedPinNamesTheUniversal26B123ImageAndItsExperimentalBoards() throws {
       let sealed = try NativeInspectionPolicy.sealed()
       let pinned = sealed.firmware.filter { $0.pin != nil }
-      XCTAssertEqual(pinned.count, 1)
-      let entry = try XCTUnwrap(pinned.first)
+      XCTAssertEqual(pinned.map { $0.pin?.build }, ["25G83", Self.build])
+      let entry = try XCTUnwrap(pinned.first { $0.pin?.build == Self.build })
       XCTAssertEqual(entry.version, "27.2")
       XCTAssertEqual(entry.pin?.build, Self.build)
       XCTAssertEqual(entry.pin?.sourceBytes, 25_595_669_503)
@@ -69,6 +69,49 @@
       XCTAssertEqual(sealed.firmware.last?.pin?.build, Self.build)
       // Experimental J516s, J704, J813, J815 and T6050 admission keeps the M2 firmware choice.
       XCTAssertEqual(try choose("apple,j413", air272, policy: sealed).version, "13.5")
+    }
+
+    func testJ613TakesThePinned25G83StubOnMacOS26AndKeeps1483Below() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let entry = try XCTUnwrap(sealed.firmware.first { $0.pin?.build == "25G83" })
+      XCTAssertEqual(entry.version, "26.6.2")
+      XCTAssertEqual(entry.models, ["j613"])
+      XCTAssertEqual(entry.pin?.sourceBytes, 19_772_231_540)
+      for (boot, macOS, recovery) in [
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.41.3", "27.2", "26.2.123.0.0,0"),
+      ] {
+        let j613 = NativeInspectionHardware(
+          chipID: 0x8122, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertTrue(sealed.supports("apple,j613", hardware: j613), macOS)
+        let selection = try choose("apple,j613", j613, policy: sealed)
+        XCTAssertEqual(selection.version, "26.6.2", macOS)
+        XCTAssertEqual(selection.pin?.build, "25G83", macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_26.6.2_25G83_Restore.ipsw", macOS)
+        // A release that restricts supported_fw to 14.8.3 keeps 14.8.3.
+        XCTAssertEqual(
+          try choose("apple,j613", j613, policy: sealed, supported: ["14.8.3"]).version, "14.8.3",
+          macOS)
+        // The 15-inch M3 Air (J615) stays on 14.8.3.
+        let j615Selection = try choose("apple,j615", j613, policy: sealed)
+        XCTAssertEqual(j615Selection.version, "14.8.3", macOS)
+        XCTAssertNil(j615Selection.pin, macOS)
+      }
+      // Below macOS 26.6.2 (or older boot/Recovery) J613 keeps the 14.8.3 stub.
+      for (boot, macOS, recovery) in [
+        ("iBoot-10151.140.19", "14.8.3", "23.10.220.0.0,0"),
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.120.36", "26.5.1", "25.6.80.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8122, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j613", older, policy: sealed)
+        XCTAssertEqual(selection.version, "14.8.3", macOS)
+        XCTAssertNil(selection.pin, macOS)
+        XCTAssertEqual(selection.stubBytes, 2_499_805_184, macOS)
+      }
     }
 
     func testBootFirmwareComparesByNumberWhateverTheLoaderIsCalled() throws {
@@ -294,7 +337,8 @@
         try JSONSerialization.jsonObject(with: Data(NativeInspectionPolicySource.json.utf8))
         as! [String: Any]
       var entries = object["firmware"] as! [[String: Any]]
-      let index = try XCTUnwrap(entries.firstIndex { $0["pin"] != nil })
+      let index = try XCTUnwrap(
+        entries.firstIndex { ($0["pin"] as? [String: Any])?["build"] as? String == Self.build })
       entries[index]["models"] = ["j413"]
       entries[index]["sourceURL"] =
         "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
@@ -539,6 +583,21 @@
         let manifest = try XCTUnwrap(info["manifest_info"] as? [String: Any])
         XCTAssertEqual(manifest["build_number"] as? String, Self.build, device)
       }
+      let entry25G83 = try XCTUnwrap(policy.firmware.first { $0.pin?.build == "25G83" })
+      let pin25G83 = try XCTUnwrap(entry25G83.pin)
+      let url25G83 = try XCTUnwrap(URL(string: entry25G83.sourceURL))
+      let source25G83 = try await IPSWHTTPRangeReader.discover(url: url25G83)
+      XCTAssertEqual(UInt64(source25G83.sizeBytes), pin25G83.sourceBytes)
+      let archive25G83 = try await IPSWArchive.open(NativeWindowedRangeReader(source25G83))
+      let selection25G83 = NativeFirmwareSelection(
+        version: entry25G83.version, sourceURL: url25G83, stubBytes: 5_999_951_872, pin: pin25G83)
+      let planJ613 = try await NativeStubFilePlan(
+        archive: archive25G83, source: selection25G83, deviceClass: "j613ap", boardID: 0x30,
+        chipID: 0x8122, admitRecords: false)
+      let infoJ613 = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: planJ613.stubInfo) as? [String: Any])
+      let manifestJ613 = try XCTUnwrap(infoJ613["manifest_info"] as? [String: Any])
+      XCTAssertEqual(manifestJ613["build_number"] as? String, "25G83")
     }
   }
 #endif

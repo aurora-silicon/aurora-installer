@@ -108,9 +108,18 @@ struct RadioFirmwareRestoreImagesTests {
     }
     if let image26B123 = pin.images.first(where: { $0.build == "26B123" }) {
       let url26B123 = try #require(URL(string: image26B123.url))
-      // J413 is not listed on 26B123 in the policy, so a 27.2 stub override
-      // falls back to 26B123's Recovery image (which carries its Wi-Fi set).
-      #expect(try !RadioFirmwareRestoreImages.covers(stubSource: url26B123, machine: "j413"))
+      // Every Broadcom Mac in 26B123 (including J413 hokkaido and J473 miyake)
+      // extracts Wi-Fi firmware from the 27.2 IPSW directly, never Recovery.
+      #expect(try RadioFirmwareRestoreImages.covers(stubSource: url26B123, machine: "j413"))
+      #expect(
+        try RadioFirmwareRestoreImages.source(
+          stubSource: url26B123, machine: "j413", board: "hokkaido"
+        ).build == "26B123")
+      #expect(try RadioFirmwareRestoreImages.covers(stubSource: url26B123, machine: "j473"))
+      #expect(
+        try RadioFirmwareRestoreImages.source(
+          stubSource: url26B123, machine: "j473", board: "miyake"
+        ).build == "26B123")
     }
     print("radio firmware list: \(pin.images.count) images, \(count) models")
   }

@@ -12,6 +12,7 @@ struct OmarchyWelcome: View {
   var strings: OmarchyStrings = .current
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
 
   static let terminalWidth: CGFloat = 290
   static let terminalHeight: CGFloat = 210
@@ -56,10 +57,13 @@ struct OmarchyWelcome: View {
 
   private func fact(_ text: String) -> some View {
     HStack(spacing: Space.s) {
-      Rectangle().fill(flavour.palette.accent.color).frame(width: 8, height: 8)
+      Image(systemName: "checkmark.circle.fill")
+        .imageScale(.small)
+        .foregroundStyle(flavour.palette.accent.color)
         .accessibilityHidden(true)
       Text(text).font(InstallerTheme.body).foregroundStyle(flavour.palette.text.color)
     }
+    .accessibilityElement(children: .combine)
   }
 
   /// "~ omarchy / arch · hyprland / theme: osaka jade / > ready when you are_",
@@ -91,7 +95,10 @@ struct OmarchyWelcome: View {
     )
     .overlay {
       RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-        .strokeBorder(flavour.palette.border.color)
+        .strokeBorder(
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
     }
     .accessibilityHidden(true)
   }
