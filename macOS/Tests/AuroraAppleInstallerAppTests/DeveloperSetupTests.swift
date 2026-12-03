@@ -25,11 +25,10 @@
       XCTAssertEqual(neo.stubOptions.filter(\.isDefault).count, 1)
       XCTAssertEqual(neo.defaultStubSize, "6.0 GB")
 
-      // M2 MacBook Air (apple,j413): qualified default 13.5, 2.5 GB stub, Edge 27.2.
+      // M2 MacBook Air (apple,j413): qualified default 27.2 since #336, 6.0 GB stub.
       let j413 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j413")
-      XCTAssertEqual(
-        j413.stubOptions.map(\.title), ["13.5 (Qualified Default)", "27.2 (Edge)", "Custom"])
-      XCTAssertEqual(j413.defaultStubSize, "2.5 GB")
+      XCTAssertEqual(j413.stubOptions.map(\.title), ["27.2 (Qualified Default)", "Custom"])
+      XCTAssertEqual(j413.defaultStubSize, "6.0 GB")
 
       // 27.2-only board (apple,j704): qualified default 27.2, no 13.5, no duplicate Edge row.
       let j704 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j704")
@@ -99,11 +98,16 @@
       XCTAssertEqual(build, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: true))
     }
 
-    func testTheLiveCheckAsksForTheTickOnEveryPickButTheDefault() async {
+    func testTheLiveCheckAsksForTheTickOnEveryPickButTheDefault() async throws {
       let live = LiveDeveloperSetup()
       let options = live.stubOptions
       let fallback = await live.check(request(options[0]))
       XCTAssertEqual(fallback, DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false))
+      // Resolving a stub reads this Mac's board against the sealed policy,
+      // which refuses a virtual Mac (unsupportedDevice).
+      let model = (try? AppleSiliconHostInspector().inspectIdentity().model) ?? "VirtualMac"
+      try XCTSkipIf(
+        model.hasPrefix("VirtualMac"), "Resolving a stub needs a supported physical Mac.")
       let edge = await live.check(request(.custom, custom: "27.2"))
       XCTAssertNil(edge.refusal)
       XCTAssertTrue(edge.needsConfirm)
