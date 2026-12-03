@@ -1,3 +1,4 @@
+import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
@@ -20,7 +21,10 @@ struct DeveloperSetupView: View {
   /// The backend's stub check and the "at my own risk" tick.
   @State private var stubGate = DeveloperStubGate()
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @FocusState private var focusedStub: DeveloperStubOption?
   @FocusState private var focusedMode: DeveloperBootMode?
+  @State private var copiedCommand = false
 
   init(
     device: MacHeaderDisplay, channel: ReleaseChannel? = nil,
@@ -118,6 +122,20 @@ struct DeveloperSetupView: View {
         ) {
           request.stub = option
         }
+        .focused($focusedStub, equals: option)
+      }
+      .onMoveCommand { direction in
+        let options = backend.stubOptions
+        guard let current = options.firstIndex(of: focusedStub ?? request.stub) else { return }
+        let next =
+          switch direction {
+          case .up, .left: current - 1
+          case .down, .right: current + 1
+          @unknown default: current
+          }
+        guard next != current, options.indices.contains(next) else { return }
+        request.stub = options[next]
+        focusedStub = options[next]
       }
       if request.stub.isCustom {
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -130,6 +148,7 @@ struct DeveloperSetupView: View {
           )
           .textFieldStyle(.roundedBorder)
           .labelsHidden()
+          .accessibilityLabel(PlainLanguage.developerStubCustomLabel)
           .autocorrectionDisabled()
         }
         .padding(.top, Space.xs)
@@ -206,6 +225,8 @@ struct DeveloperSetupView: View {
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
     }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(Text(PlainLanguage.developerBootSection))
   }
 
   private var layoutSection: some View {
@@ -227,24 +248,85 @@ struct DeveloperSetupView: View {
       TextField(label, text: text)
         .textFieldStyle(.roundedBorder)
         .labelsHidden()
+        .accessibilityLabel(label)
         .autocorrectionDisabled()
     }
   }
 
+  /// POSIX single-quote escaping for clipboard copy, preserving quotes, spaces,
+  /// and shell metacharacters in custom stub names and versions.
+  nonisolated static func shellQuoted(_ argument: String) -> String {
+    let isSafe =
+      !argument.isEmpty
+      && argument.allSatisfy { char in
+        char.isASCII && (char.isLetter || char.isNumber || "-./:@_".contains(char))
+      }
+    if isSafe { return argument }
+    return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
+  /// Shell-quoted `aurora-installer …` invocation copied to the clipboard.
+  nonisolated static func copyableCommandLine(for request: DeveloperSetupRequest) -> String {
+    var parts = ["aurora-installer"]
+    if let requestedStub = request.requestedStub {
+      parts.append("--stub-version")
+      parts.append(shellQuoted(requestedStub))
+    }
+    parts.append(request.mode.commandLineFlags)
+    if let cleaned = DeveloperStubLayout.sanitizedStubName(request.stubName),
+      cleaned != DeveloperStubLayout.defaultStubName
+    {
+      parts.append("--stub-name")
+      parts.append(shellQuoted(cleaned))
+    }
+    return parts.joined(separator: " ")
+  }
+
   /// "Same as: aurora-installer …", for scripting the same setup.
   private var commandLine: some View {
-    Text(verbatim: "\(PlainLanguage.developerSameAs) aurora-installer \(request.commandLine)")
-      .font(InstallerTheme.technical)
-      .foregroundStyle(flavour.palette.secondaryText.color)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(Space.m)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay(
-        RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
-          .strokeBorder(
-            flavour.palette.strongBorder.color, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+    let display = "\(PlainLanguage.developerSameAs) aurora-installer \(request.commandLine)"
+    return HStack(alignment: .top, spacing: Space.s) {
+      Text(verbatim: display)
+        .font(InstallerTheme.technical)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      Button {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.copyableCommandLine(for: request), forType: .string)
+        copiedCommand = true
+        AccessibilityNotification.Announcement("Copied command").post()
+      } label: {
+        Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+          .imageScale(.small)
+      }
+      .buttonStyle(.borderless)
+      .foregroundStyle(
+        copiedCommand ? flavour.palette.accent.color : flavour.palette.secondaryText.color
       )
+      .help("Copy command")
+      .accessibilityLabel(copiedCommand ? "Copied command" : "Copy command")
+      .task(id: copiedCommand) {
+        guard copiedCommand else { return }
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled else { return }
+        copiedCommand = false
+      }
+    }
+    .padding(Space.m)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+        .fill(flavour.palette.surface.color)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+        .strokeBorder(
+          flavour.palette.strongBorder.color,
+          style: StrokeStyle(lineWidth: contrast == .increased ? 1.5 : 1, dash: [4, 3]))
+    )
+    .accessibilityElement(children: .contain)
   }
 
   private var toolsSection: some View {
@@ -277,6 +359,7 @@ private struct DeveloperOptionButton: View {
   let action: () -> Void
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
   @State private var hovered = false
   private let shape = RoundedRectangle(
     cornerRadius: InstallerTheme.controlRadius, style: .continuous)
@@ -303,13 +386,16 @@ private struct DeveloperOptionButton: View {
       .background(
         shape.fill(
           selected
-            ? flavour.palette.accent.color.opacity(0.12)
+            ? flavour.palette.accent.color.opacity(contrast == .increased ? 0.18 : 0.12)
             : (hovered ? flavour.palette.raised.color : flavour.palette.surface.color))
       )
       .overlay(
         shape.strokeBorder(
-          selected ? flavour.palette.accent.color : flavour.palette.border.color,
-          lineWidth: selected ? 2 : 1)
+          selected
+            ? flavour.palette.accent.color
+            : (contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color),
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
       )
       .contentShape(shape)
     }
