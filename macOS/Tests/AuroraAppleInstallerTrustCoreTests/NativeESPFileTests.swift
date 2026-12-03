@@ -85,10 +85,15 @@
     static let secureStage1Path = String(NativeBootChain.secureStage1MachO.dropFirst(4))
 
     /// The release's secure-flavour Stage 1 object, as a payload that ships one
-    /// has it: on the ESP and in the plan. Any installed member stands in for
-    /// its bytes.
+    /// has it: on the ESP and in the plan. A payload file the plan doesn't
+    /// otherwise install stands in for its bytes (the ESP stage keys its
+    /// evidence by member, so it can't be one already installed).
     static func addSecureStage1StandIn(to plan: inout NativeESPPayloadPlan) throws {
-      let member = try XCTUnwrap(plan.entries.first?.member)
+      let installed = Set(plan.entries.map(\.member.name))
+      let member = try XCTUnwrap(
+        plan.archive.members.first {
+          !$0.isDirectory && $0.sizeBytes > 0 && !installed.contains($0.name)
+        })
       plan.entries.append(.init(member: member, path: secureStage1Path))
       plan.secureStage1MachO = Data("secure stand-in".utf8)
     }
@@ -113,11 +118,12 @@
       let raw = NativeMachOStage1Tests.customRaw()
       let object = NativeMachOStage1Tests.object(wrapping: raw)
       // On an execute-window Mac it is padded as the bundled one is, so the
-      // stub's room for it is checked in the preflight too. Padding needs aura's
-      // own code at the start, so a rebuild of the release's Stage 1 stands in.
+      // stub's room for it is checked in the preflight too. Padding needs
+      // aura's load header, which the loadable fixture image carries.
       var padded = plan
       padded.executeWindow = true
-      let rebuilt = NativeMachOStage1Tests.object(wrapping: bundled)
+      let rebuilt = NativeMachOStage1Tests.object(
+        wrapping: NativeMachOStage1Tests.loadable(bundled))
       try padded.useCustomStage1(rebuilt)
       XCTAssertEqual(
         padded.expandedStage1Bytes, try MachOBootObject.expandExecuteWindow(rebuilt).size)
