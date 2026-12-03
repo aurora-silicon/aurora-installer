@@ -304,14 +304,29 @@
     /// Opens the Shut Down confirmation, hence the ellipsis.
     public static let recoveryShutDown = "Shut Down…"
     public static let shutdownConfirmationTitle = "Shut down now?"
+    /// Formats the Startup Options volume name with optional size/ID details.
+    public static func recoveryTargetLabel(
+      volumeName: String = "Aurora", targetDetail: String? = nil
+    ) -> String {
+      guard let detail = targetDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !detail.isEmpty
+      else {
+        return volumeName
+      }
+      return "\(volumeName) (\(detail))"
+    }
+
     /// One short line per step: the page is gone once the Mac is off.
-    public static func shutdownConfirmationBody(volumeName: String = "Aurora") -> String {
-      """
-      Save your work first.
-      When the Mac is off, hold the power button until “Loading startup options” appears.
-      Choose \(volumeName), then Finish Installation.
-      Sign in with your macOS account.
-      """
+    public static func shutdownConfirmationBody(
+      volumeName: String = "Aurora", targetDetail: String? = nil
+    ) -> String {
+      let target = recoveryTargetLabel(volumeName: volumeName, targetDetail: targetDetail)
+      return """
+        Save your work first.
+        When the Mac is off, hold the power button until “Loading startup options” appears.
+        Choose \(target), then Finish Installation.
+        Sign in with your macOS account.
+        """
     }
     public static let shutdownConfirmationAction = "Shut Down"
     public static let mediaHeadline = "Connect the installation media"
@@ -319,8 +334,10 @@
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
     /// tokens. Unknown tokens are surfaced rather than dropped.
     public static func recoverySteps(
-      for requiredHumanSteps: [String], volumeName: String = "Aurora"
+      for requiredHumanSteps: [String], volumeName: String = "Aurora",
+      targetDetail: String? = nil
     ) -> [RecoveryStep] {
+      let target = recoveryTargetLabel(volumeName: volumeName, targetDetail: targetDetail)
       var steps = [RecoveryStep]()
       var number = 1
       func append(_ title: String, _ detail: String) {
@@ -337,7 +354,7 @@
       func authenticate() {
         append(
           "Finish installation",
-          "Choose \(volumeName), then Finish Installation, and sign in with your macOS account.")
+          "Choose \(target), then Finish Installation, and sign in with your macOS account.")
       }
       for token in requiredHumanSteps {
         switch token {

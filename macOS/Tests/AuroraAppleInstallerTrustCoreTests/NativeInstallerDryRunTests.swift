@@ -90,9 +90,9 @@
       return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    func testM2PlansFreeSpaceAfterMacOSWithThe13Point5Stub() async throws {
+    func testM2ProPlansFreeSpaceAfterMacOSWithThe13Point5Stub() async throws {
       let result = try await run(
-        machine(device: "apple,j413", chip: 0x8112, macOS: "26.6.2", boot: "mBoot-18000.161.10"))
+        machine(device: "apple,j414s", chip: 0x6020, macOS: "26.6.2", boot: "mBoot-18000.161.10"))
       XCTAssertEqual(result["supported"] as? Bool, true)
       let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
       XCTAssertEqual(firmware["version"] as? String, "13.5")
@@ -107,6 +107,29 @@
         plan["required_human_steps"] as? [String],
         ["enterOneTrueRecovery", "authenticateMachineOwner"])
       XCTAssertEqual(result["one_true_recovery_boot_policy"] as? [String], ["-nc"])
+    }
+
+    func testT8112PlansThePinnedMacOS272StubAndAsksOlderMacOSToUpdate() async throws {
+      for device in ["apple,j413", "apple,j473"] {
+        let result = try await run(
+          machine(
+            device: device, chip: 0x8112, macOS: "27.2", boot: "mBoot-20457.41.3",
+            recovery: "26.2.123.0.0,0"))
+        XCTAssertEqual(result["supported"] as? Bool, true, device)
+        let firmware = try XCTUnwrap(result["firmware"] as? [String: Any], device)
+        XCTAssertEqual(firmware["version"] as? String, "27.2", device)
+        XCTAssertEqual(
+          (firmware["source_url"] as? String)?.hasSuffix("UniversalMac_27.2_26B123_Restore.ipsw"),
+          true, device)
+        XCTAssertEqual(firmware["stub_bytes"] as? UInt64, 5_999_951_872, device)
+        XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872, device)
+        XCTAssertEqual(result["uses_execute_window"] as? Bool, false, device)
+        let older = try await run(
+          machine(device: device, chip: 0x8112, macOS: "26.6.2", boot: "mBoot-18000.161.10"))
+        XCTAssertEqual(older["supported"] as? Bool, true, device)
+        XCTAssertNil(older["firmware"], device)
+        XCTAssertNotNil(older["firmware_error"], device)
+      }
     }
 
     func testM2MiniResizeUsesTheAppAllocationOnMacOS27Point2() async throws {
@@ -156,6 +179,72 @@
         machine(
           device: "apple,j516s", chip: 0x6030, macOS: "26.5.1", boot: "mBoot-18000.120.36",
           recovery: "25.6.80.0.0,0"))
+      XCTAssertEqual(older["supported"] as? Bool, true)
+      XCTAssertNil(older["firmware"])
+      XCTAssertNotNil(older["firmware_error"])
+    }
+
+    func testJ616cPlansThePinnedMacOS272StubAndAsksOlderMacOSToUpdate() async throws {
+      let result = try await run(
+        machine(
+          device: "apple,j616c", chip: 0x6041, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0"))
+      XCTAssertEqual(result["supported"] as? Bool, true)
+      let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
+      XCTAssertEqual(firmware["version"] as? String, "27.2")
+      XCTAssertEqual(
+        (firmware["source_url"] as? String)?.hasSuffix("UniversalMac_27.2_26B123_Restore.ipsw"),
+        true)
+      XCTAssertEqual(firmware["stub_bytes"] as? UInt64, 5_999_951_872)
+      XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872)
+      // M4 Max CPUs run Stage 1 inside the execute window.
+      XCTAssertEqual(result["uses_execute_window"] as? Bool, true)
+      let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+      let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+      let plan = try XCTUnwrap(free["plan"] as? [String: Any])
+      XCTAssertEqual(plan["stub_bytes"] as? UInt64, 5_999_951_872)
+      XCTAssertEqual(
+        plan["required_human_steps"] as? [String],
+        ["enterOneTrueRecovery", "authenticateMachineOwner"])
+      XCTAssertEqual(result["one_true_recovery_boot_policy"] as? [String], ["-nc"])
+      // On macOS 26.6.2 it is asked to update macOS first, not given the 26.6.2 stub.
+      let older = try await run(
+        machine(
+          device: "apple,j616c", chip: 0x6041, macOS: "26.6.2", boot: "mBoot-18000.161.10",
+          recovery: "25.7.83.0.0,0"))
+      XCTAssertEqual(older["supported"] as? Bool, true)
+      XCTAssertNil(older["firmware"])
+      XCTAssertNotNil(older["firmware_error"])
+    }
+
+    func testJ873gPlansThePinnedMacOS272StubAndAsksOlderMacOSToUpdate() async throws {
+      let result = try await run(
+        machine(
+          device: "apple,j873g", chip: 0x8152, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0"))
+      XCTAssertEqual(result["supported"] as? Bool, true)
+      let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
+      XCTAssertEqual(firmware["version"] as? String, "27.2")
+      XCTAssertEqual(
+        (firmware["source_url"] as? String)?.hasSuffix("UniversalMac_27.2_26B123_Restore.ipsw"),
+        true)
+      XCTAssertEqual(firmware["stub_bytes"] as? UInt64, 5_999_951_872)
+      XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872)
+      // M6 CPUs run Stage 1 inside the execute window.
+      XCTAssertEqual(result["uses_execute_window"] as? Bool, true)
+      let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+      let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+      let plan = try XCTUnwrap(free["plan"] as? [String: Any])
+      XCTAssertEqual(plan["stub_bytes"] as? UInt64, 5_999_951_872)
+      XCTAssertEqual(
+        plan["required_human_steps"] as? [String],
+        ["enterOneTrueRecovery", "authenticateMachineOwner"])
+      XCTAssertEqual(result["one_true_recovery_boot_policy"] as? [String], ["-nc"])
+      // On macOS 27.0 it is asked to update macOS first, not given the 27.0 stub.
+      let older = try await run(
+        machine(
+          device: "apple,j873g", chip: 0x8152, macOS: "27.0", boot: "mBoot-20457.1.29",
+          recovery: "26.1.428.0.0,0"))
       XCTAssertEqual(older["supported"] as? Bool, true)
       XCTAssertNil(older["firmware"])
       XCTAssertNotNil(older["firmware_error"])

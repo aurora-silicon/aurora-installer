@@ -15,7 +15,7 @@ let digest = "40686fb3b064e35205cae8dc7061f0406c154326301f9e8dcb17d82df3e9c4b3"
 /// and restore images speaker tuning is read from.
 /// SHA-256 of Resources/radio-firmware/index.json: the stub restore images
 /// Wi-Fi firmware is read from.
-let radioFirmwareIndexDigest = "ad02fef9e9f55ad5dc6c036d3fc17bc559f04e2d22332acb2b850858bb0140e1"
+let radioFirmwareIndexDigest = "eb1d2d606a11c3f02494ead0b67d262323ea9c468b97e71ed8b2efcabc4d49a5"
 let speakerTuningIndexDigest = "2f1dd2b7020e2ea5a8a216104519bde762681fbfaeb42c8953c5f4c50849c322"
 
 func sha256(_ bytes: Data) -> String {

@@ -75,6 +75,23 @@ enum EnrollmentGate {
     guard paired else { return .cannotVerify }
     return environment == "one true recoveryos" ? nil : .powerButtonRequired
   }
+
+  /// Non-secret summary of environment and pairing fields from `bputil -d -v`
+  /// for diagnosing Recovery pairing rejections in the installer log.
+  static func diagnosticSummary(policy: String) -> String {
+    let lines = policy.split(whereSeparator: { $0.isNewline }).compactMap { line -> String? in
+      guard let colon = line.firstIndex(of: ":") else { return nil }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+      let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "Current OS environment" || name == "OS Type"
+        || ["Paired", "Unpaired", "Not Paired"].contains(value)
+      {
+        return "\(name)=\(value)"
+      }
+      return nil
+    }
+    return lines.isEmpty ? "no environment/pairing fields" : lines.joined(separator: ", ")
+  }
 }
 
 // Do not shut down after a failed selection or an unverified readback.

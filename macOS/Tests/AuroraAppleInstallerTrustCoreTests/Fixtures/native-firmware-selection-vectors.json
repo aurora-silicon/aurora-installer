@@ -1317,15 +1317,15 @@
     {
       "device": "apple,j413",
       "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/UniversalMac_13.5_22G74_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "13.5"
+        "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+        "stubBytes": 5999951872,
+        "version": "27.2"
       },
       "hardware": {
-        "bootVersion": "mBoot-18000.161.10",
+        "bootVersion": "mBoot-20457.41.3",
         "chipID": 33042,
-        "macOSVersion": "26.6.2",
-        "recoveryVersion": "25.7.83.0.0,0"
+        "macOSVersion": "27.2",
+        "recoveryVersion": "26.2.123.0.0,0"
       },
       "metadata": "{\"os_list\":[{\"default_os_name\":\"Fixture\",\"omarchy_target\":\"apple-silicon-full-os\",\"partitions\":[{\"size\":\"1GiB\"}]}]}",
       "name": "j413-0-current"
@@ -1608,11 +1608,7 @@
     },
     {
       "device": "apple,j413",
-      "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/UniversalMac_13.5_22G74_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "13.5"
-      },
+      "expected": null,
       "hardware": {
         "bootVersion": "mBoot-18000.161.10",
         "chipID": 33042,

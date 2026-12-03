@@ -170,6 +170,8 @@ struct OnePageInstallerView: View {
     }
     .sheet(isPresented: $showsShutdownConfirmation) {
       ConfirmationSheet.shutDown(
+        volumeName: session.recoveryTargetVolumeName,
+        targetDetail: session.recoveryTargetDetail,
         updatingBootLoader: session.updatingBootLoader,
         onConfirm: {
           showsShutdownConfirmation = false

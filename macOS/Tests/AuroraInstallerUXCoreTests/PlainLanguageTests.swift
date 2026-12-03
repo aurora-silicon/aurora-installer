@@ -787,6 +787,22 @@
       XCTAssertTrue(PlainLanguage.shutdownConfirmationBody().contains("Choose Aurora, then"))
     }
 
+    func testShutdownConfirmationIncludesTargetSizeAndIDWhenProvided() {
+      let lines = PlainLanguage.shutdownConfirmationBody(
+        volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA"
+      ).split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(
+        lines[2],
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation.")
+      let steps = PlainLanguage.recoverySteps(
+        for: [], volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation, and sign in with your macOS account."
+      )
+    }
+
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {
       let errors: [any Error] = [
         EngineXPCSubmissionError.machineOwnerCredentialsRejected,

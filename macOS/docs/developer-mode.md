@@ -8,7 +8,7 @@ Developer mode shows options that regular users never need. Press **Command-D** 
 | --- | --- | --- |
 | Release channels | Stable, Nightly | Stable, Release candidate, Nightly, Edge |
 | Edge as the launch default where the Mac is family-qualified (#176) | no | yes |
-| Aurora, based on Debian testing (until its signed catalog is live) | hidden | shown |
+| Distributions marked developer-only (no signed catalog yet) | hidden | shown |
 | macOS stub override (Installation > macOS Stub) | hidden | shown when an override could pick more than one stub on this Mac |
 
 ## Rules

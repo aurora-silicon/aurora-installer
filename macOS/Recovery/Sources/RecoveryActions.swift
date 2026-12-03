@@ -142,12 +142,13 @@ enum RecoveryActions {
     do { report = try run("/usr/bin/bputil", ["-d", "-v", groupUUID]) } catch {
       throw EnrollmentGateIssue.cannotVerify
     }
-    if let issue = EnrollmentGate.issue(
-      isRecovery: true, isRoot: true,
-      policy: String(decoding: report, as: UTF8.self))
-    {
+    let policyText = String(decoding: report, as: UTF8.self)
+    if let issue = EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policyText) {
+      let summary = EnrollmentGate.diagnosticSummary(policy: policyText)
+      let reason = "\(issue.rawValue), target=\(groupUUID), \(summary)"
       InstallerLog.shared.append(
-        "Recovery environment rejected: \(issue.title). \(issue.message)", level: .error)
+        "Recovery environment rejected (\(reason)): \(issue.title). \(issue.message)",
+        level: .error)
       throw issue
     }
   }
