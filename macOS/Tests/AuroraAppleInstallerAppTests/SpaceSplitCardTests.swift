@@ -235,37 +235,41 @@
       }
     }
 
-    func testOnePageSpaceScreenHasNoConfirmationCheckboxesInEitherFlavour() async {
-      for scenario: InstallerSimulationScenario in [.success, .freeSpace, .tightDisk] {
-        let session = InstallerSession(
-          environment: InstallerSimulationEnvironment(scenario: scenario, delay: .zero))
-        await session.inspect()
-        if case .welcome = session.phase { await session.continueToPlan() }
-        if case .planPrepared = session.phase { session.continueToPlanReview() }
-        guard case .planReview(let plan, _) = session.phase else {
-          XCTFail("Expected planReview for \(scenario.rawValue), got \(session.phase)")
-          continue
-        }
-        XCTAssertTrue(
-          OnePageInstallerView.usesSpaceScreen(plan),
-          "\(scenario.rawValue) must route through SpaceSplitCard")
+    // The simulation environment and OnePageInstallerView(renderingSession:)
+    // exist only in debug builds; the release test run compiles without them.
+    #if DEBUG
+      func testOnePageSpaceScreenHasNoConfirmationCheckboxesInEitherFlavour() async {
+        for scenario: InstallerSimulationScenario in [.success, .freeSpace, .tightDisk] {
+          let session = InstallerSession(
+            environment: InstallerSimulationEnvironment(scenario: scenario, delay: .zero))
+          await session.inspect()
+          if case .welcome = session.phase { await session.continueToPlan() }
+          if case .planPrepared = session.phase { session.continueToPlanReview() }
+          guard case .planReview(let plan, _) = session.phase else {
+            XCTFail("Expected planReview for \(scenario.rawValue), got \(session.phase)")
+            continue
+          }
+          XCTAssertTrue(
+            OnePageInstallerView.usesSpaceScreen(plan),
+            "\(scenario.rawValue) must route through SpaceSplitCard")
 
-        for flavour in [InstallerFlavour.aurora, InstallerFlavour.omarchy] {
-          let selection = AuroraInstallationSelection(
-            flavour.id == .omarchy ? DistributionDescriptor.omarchy : .fedora)
-          let view = OnePageInstallerView(
-            renderingSession: session, selection: selection, showsReview: false
-          )
-          .environment(\.installerFlavour, flavour)
-          .environment(\.installerDrawsBorderedButtons, true)
-          .frame(width: 840, height: 680)
+          for flavour in [InstallerFlavour.aurora, InstallerFlavour.omarchy] {
+            let selection = AuroraInstallationSelection(
+              flavour.id == .omarchy ? DistributionDescriptor.omarchy : .fedora)
+            let view = OnePageInstallerView(
+              renderingSession: session, selection: selection, showsReview: false
+            )
+            .environment(\.installerFlavour, flavour)
+            .environment(\.installerDrawsBorderedButtons, true)
+            .frame(width: 840, height: 680)
 
-          let checkboxes = Self.hostAndCountCheckboxes(view)
-          XCTAssertEqual(
-            checkboxes, 0,
-            "\(flavour.id.rawValue) \(scenario.rawValue) Space must have no checkboxes")
+            let checkboxes = Self.hostAndCountCheckboxes(view)
+            XCTAssertEqual(
+              checkboxes, 0,
+              "\(flavour.id.rawValue) \(scenario.rawValue) Space must have no checkboxes")
+          }
         }
       }
-    }
+    #endif
   }
 #endif
