@@ -232,6 +232,8 @@
       /// Whether it is padded for the execute window. Receipts from before every
       /// Mac enrolled the object leave it out; their object was always padded.
       var executeWindow: Bool? = nil
+      /// Present only when a Developer mode install wrote `aura-proxy` at the ESP root.
+      var auraProxyMarker: NativeStubFileIdentity? = nil
     }
     static let stage1Path = "Finish Installation.app/Contents/Resources/boot.bin"
     static let stage1MachOPath = "Finish Installation.app/Contents/Resources/boot.macho"
@@ -320,6 +322,9 @@
         admitFilesystem: admitESPFilesystem)
       let systemStore = try store(systemURL, device: system.identifier)
       var entries = [Entry]()
+      // Keep the ESP layout written in every Developer boot mode (including
+      // proxy-only) so NativeRecoveryInstallation and Recovery's manifest stay
+      // consistent with Stage 1's stage2Path while aura-proxy opens the proxy.
       for entry in plan.entries {
         let receiptName =
           "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
@@ -331,10 +336,15 @@
             try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
           else { throw NativeHandoffValidationError.changedContent }
         } else {
-          identity = try await espStore.member(entry.member, archive: plan.archive, at: entry.path)
+          identity = try await espStore.member(
+            entry.member, archive: plan.archive, at: entry.path)
           try file.publishEvidence(encode(identity), identifier: receiptName)
         }
         entries.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+      }
+      var proxyMarkerIdentity: NativeStubFileIdentity?
+      if package.developerInstallMode?.writesAuraProxyMarker == true {
+        proxyMarkerIdentity = try await espStore.data(Data(), at: AuraProxyMarker.fileName)
       }
       let icon = try await systemStore.member(
         plan.icon, archive: plan.archive, at: ".VolumeIcon.icns")
@@ -373,7 +383,8 @@
             plan: approved.planDigest, firmware: plan.firmware,
             groupUUID: group, espUUID: esp.uuid, files: entries, icon: icon, stage1: stage1Identity,
             legacyStage1: legacy, stage1MachO: machOIdentity,
-            executeWindow: machOIdentity == nil ? nil : plan.executeWindow)
+            executeWindow: machOIdentity == nil ? nil : plan.executeWindow,
+            auraProxyMarker: proxyMarkerIdentity)
         ),
         identifier: "native-esp-files")
     }

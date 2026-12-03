@@ -17,6 +17,17 @@ enum TrademarkNotice {
       + "registered in the U.S. and other countries.",
     "KDE Plasma screenshot by the KDE Community, CC BY 4.0. GNOME screenshot by the GNOME "
       + "Project, CC BY-SA 4.0; the resized copy is shared under the same licence.",
+    "The Fedora Remix mark is used as the Fedora Project's secondary trademark guidelines "
+      + "allow for content derived in part from Fedora.",
+    "\u{201C}NixOS Logo\u{201D} by Simon Frankau, Tim Cuthbertson and Daniel Baker, maintained by "
+      + "the NixOS Marketing Team, from github.com/NixOS/branding, CC BY 4.0; resized.",
+    "Debian Open Use Logo, Copyright (c) 1999 Software in the Public Interest, Inc., "
+      + "CC BY-SA 3.0 or LGPL 3.0 or later; the resized copy is shared under the same terms.",
+    "Omarchy artwork from Omarchy Mac by Aurora Silicon.",
+    "Omarchy progress icon (progress-icon.sh) and ASCII wordmark (logo.txt) ported from "
+      + "omacom/omarchy, Copyright (c) David Heinemeier Hansson, licensed under the MIT License.",
+    "Omarchy install dashboard design, progress tips and i18n catalogs ported from "
+      + "omacom/omarchy-iso, Copyright (c) Anton Hvornum, licensed under the MIT License.",
     "Other names are trademarks of their respective owners.",
   ]
 

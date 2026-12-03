@@ -11,6 +11,9 @@ func keyURL(_ raw: String) throws -> URL {
   return url
 }
 func appleRangeURL(_ raw: String) -> Bool {
+  // A full macOS installer package from Apple's Software Update CDN is read
+  // in ranges too (a custom stub's source); nothing else on that host.
+  if AppleFullInstallerCatalog.packageURL(raw) != nil { return true }
   guard raw.hasPrefix("https://updates.cdn-apple.com/"), let u = URLComponents(string: raw) else {
     return false
   }

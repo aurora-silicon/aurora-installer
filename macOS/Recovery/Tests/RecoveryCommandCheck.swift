@@ -4,6 +4,9 @@
     precondition(RecoveryCommand(["setup"]) == .setup)
     precondition(RecoveryCommand(["update"]) == .update)
     precondition(RecoveryCommand(["restart"]) == .restart)
+    precondition(RecoveryCommand(["remove-macos"]) == .removeMacOS(dryRun: false))
+    precondition(RecoveryCommand(["remove-macos", "--dry-run"]) == .removeMacOS(dryRun: true))
+    precondition(RecoveryCommand(["remove-macos", "--force"]) == nil)
     precondition(
       RecoveryCommand(["debug", "on"]) == .bootArgument(flag: "aura-debug", enabled: true))
     precondition(

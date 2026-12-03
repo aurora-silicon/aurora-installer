@@ -90,3 +90,46 @@ enum RecoveryBootRepair {
     try shutDown()
   }
 }
+
+// Recover once if bputil fails with a pairing (17) error by selecting the
+// target installation as the startup volume and retrying bputil once.
+enum RecoveryBootPolicyAuthorization {
+  struct CommandFailure: Error, Equatable {
+    let status: Int32
+    let output: String
+  }
+  enum Failure: Error, Equatable {
+    case pairingRetryFailed(status: Int32, output: String)
+  }
+
+  static func isPairingFailure(status: Int32, output: String) -> Bool {
+    if status == 17 { return true }
+    let lowered = output.lowercased()
+    return lowered.contains("pairing (17)")
+      || lowered.contains("pairing error")
+      || lowered.contains("not paired")
+  }
+
+  static func run(
+    authorize: () throws -> Void,
+    isTargetDefault: () throws -> Bool,
+    selectTarget: () throws -> Void
+  ) throws {
+    do {
+      try authorize()
+    } catch let error as CommandFailure
+      where isPairingFailure(status: error.status, output: error.output)
+    {
+      if try !isTargetDefault() {
+        try selectTarget()
+      }
+      do {
+        try authorize()
+      } catch let retryError as CommandFailure
+        where isPairingFailure(status: retryError.status, output: retryError.output)
+      {
+        throw Failure.pairingRetryFailed(status: retryError.status, output: retryError.output)
+      }
+    }
+  }
+}

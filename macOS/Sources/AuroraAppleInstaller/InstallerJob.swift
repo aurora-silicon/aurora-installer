@@ -455,7 +455,7 @@
     func begin(_ request: InstallerJobStartRequest, initiatingUID: UInt32) throws -> Bool {
       try request.ticket.validate()
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
-        request.installConf.count <= 256
+        request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
       _ = try InstallConf.parse(request.installConf)
       return try lock.withLock {

@@ -21,6 +21,8 @@
     private var on = false
     private var stub: StubOverrideChoice?
     private var stubs = [StubOverrideChoice]()
+    private var mode: DeveloperInstallMode?
+    private var customStubName: String?
 
     public init() {}
 
@@ -29,9 +31,73 @@
       set {
         lock.withLock {
           on = newValue
-          if !newValue { stub = nil }
+          if !newValue {
+            stub = nil
+            mode = nil
+            customStubName = nil
+          }
         }
       }
+    }
+
+    /// The Developer boot mode chosen in Developer setup, or `nil` outside
+    /// Developer mode.
+    public var installMode: DeveloperInstallMode? {
+      get { lock.withLock { on ? mode : nil } }
+      set { lock.withLock { mode = on ? newValue : nil } }
+    }
+
+    /// Custom Startup Options stub name in Developer mode (defaults to
+    /// "Aurora Developer" when a developer boot mode is active).
+    public var stubName: String? {
+      get { lock.withLock { on ? customStubName : nil } }
+      set {
+        lock.withLock {
+          customStubName = on ? DeveloperStubLayout.sanitizedStubName(newValue) : nil
+        }
+      }
+    }
+
+    /// Effective developer boot mode: CLI flag (`--proxy`, `--chainload`,
+    /// `--proxy-marker`) wins, else Developer setup's choice.
+    public var effectiveInstallMode: DeveloperInstallMode? {
+      Self.installModeArgument() ?? installMode
+    }
+
+    /// Effective developer stub name: `--stub-name` CLI argument, else
+    /// Developer setup's name, else `"Aurora Developer"` when a developer mode
+    /// is active.
+    public var effectiveStubName: String? {
+      if let cli = Self.stubNameArgument() { return cli }
+      if let stubName { return stubName }
+      return effectiveInstallMode != nil ? DeveloperStubLayout.defaultStubName : nil
+    }
+
+    /// `--proxy-marker` (install + `aura-proxy` ESP marker).
+    /// `--proxy` and `--chainload` (no-Linux-root ESP-only partition layouts)
+    /// stay private until their partition/payload executor lands.
+    public static func installModeArgument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> DeveloperInstallMode? {
+      if arguments.contains("--proxy-marker") { return .installWithProxyMarker }
+      return nil
+    }
+
+    /// `--stub-name NAME` or `--stub-name=NAME`.
+    public static func stubNameArgument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> String? {
+      for (index, argument) in arguments.enumerated() {
+        if argument.hasPrefix("--stub-name=") {
+          return DeveloperStubLayout.sanitizedStubName(
+            String(argument.dropFirst("--stub-name=".count)))
+        }
+        if argument == "--stub-name", index + 1 < arguments.count {
+          let value = arguments[index + 1]
+          return value.hasPrefix("--") ? nil : DeveloperStubLayout.sanitizedStubName(value)
+        }
+      }
+      return nil
     }
 
     /// The stub picked instead of the qualified default, or `nil` for the

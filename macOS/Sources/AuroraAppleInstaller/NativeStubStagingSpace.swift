@@ -53,7 +53,8 @@
   /// decoder's two copies. See docs/native-stub-files.md.
   struct NativeStubStagingRequirement: Equatable, Sendable {
     static let floorBytes = NativeStubRestoreCache.reserveBytes
-    static let decodeHeadroomBytes: UInt64 = 8 << 30
+    /// Headroom for concurrent macOS writes while an encrypted member decodes.
+    static let decodeHeadroomBytes: UInt64 = 1 << 30
     /// The largest single range the cache fetches.
     static let largestRangeBytes: UInt64 = 8 << 20
     /// The ZIP directory's own cap and the end-of-directory read.
@@ -116,9 +117,11 @@
       }
     }
 
-    /// The free space a decode needs once its member is staged.
+    /// The free space a decode needs once its member is staged: the floor, the
+    /// decoder's input copy and decrypted output (about `2 * memberBytes`),
+    /// plus headroom for other macOS writes during the decode.
     static func decodeFreeBytes(memberBytes: UInt64) -> UInt64 {
-      floorBytes + memberBytes + decodeHeadroomBytes
+      floorBytes + memberBytes * 2 + decodeHeadroomBytes
     }
 
     init(cacheBytes: UInt64, largestDecodeBytes: UInt64) {
@@ -286,7 +289,7 @@
     public init(stubOverride: StubOverrideChoice? = nil) {
       facts = { try .live() }
       boardID = { try NativeStubFilePlatform.live.boardID() }
-      open = { try await IPSWHTTPRangeReader.discover(url: $0) }
+      open = { try await FullInstallerArchive.stubSource($0) }
       self.stubOverride = stubOverride
     }
 

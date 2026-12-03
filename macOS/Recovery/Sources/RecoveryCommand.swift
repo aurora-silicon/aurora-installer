@@ -15,9 +15,11 @@ enum RecoveryCommand: Equatable {
   case restart
   /// Turn an `aura-debug` or `aura-proxy` boot argument on or off.
   case bootArgument(flag: String, enabled: Bool)
+  /// Remove macOS using the existing paired-Recovery action.
+  case removeMacOS(dryRun: Bool)
 
   static let usage =
-    "Usage: aura [recover | setup | update | restart | debug on/off | proxy on/off]"
+    "Usage: aura [recover | setup | update | restart | debug on/off | proxy on/off | remove-macos [--dry-run]]"
 
   init?(_ arguments: [String]) {
     switch arguments {
@@ -25,6 +27,8 @@ enum RecoveryCommand: Equatable {
     case ["setup"]: self = .setup
     case ["update"]: self = .update
     case ["restart"]: self = .restart
+    case ["remove-macos"]: self = .removeMacOS(dryRun: false)
+    case ["remove-macos", "--dry-run"]: self = .removeMacOS(dryRun: true)
     case ["debug", "on"], ["debug", "off"], ["proxy", "on"], ["proxy", "off"]:
       self = .bootArgument(flag: "aura-" + arguments[0], enabled: arguments[1] == "on")
     default: return nil

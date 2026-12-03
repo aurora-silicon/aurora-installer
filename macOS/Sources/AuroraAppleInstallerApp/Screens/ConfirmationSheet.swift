@@ -4,12 +4,23 @@ import SwiftUI
 /// The app's own confirmation: roomier than the system dialog, with the
 /// wording, the buttons, and the space between them under the app's control.
 /// Every confirmation in the installer uses this so they all look alike.
+///
+/// A destructive confirmation draws its action in red and never binds it to
+/// Return: Return and Escape both choose Cancel, as in a destructive alert.
 struct ConfirmationSheet: View {
+  enum Choice: Equatable {
+    case cancel, action
+  }
+
   let title: String
   let message: String
   let action: String
+  var destructive = false
   let onConfirm: () -> Void
   let onCancel: () -> Void
+
+  /// The button Return presses.
+  var returnKeyChoice: Choice { destructive ? .cancel : .action }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -24,12 +35,33 @@ struct ConfirmationSheet: View {
         .padding(.bottom, Space.xxl)
       HStack(spacing: Space.l) {
         Spacer(minLength: 0)
-        Button(PlainLanguage.cancel, action: onCancel)
-          .auroraSecondaryButton(size: .large)
-          .keyboardShortcut(.cancelAction)
-        Button(action, action: onConfirm)
-          .auroraPrimaryButton(size: .large)
-          .keyboardShortcut(.defaultAction)
+        if returnKeyChoice == .cancel {
+          Button(PlainLanguage.cancel, action: onCancel)
+            .auroraPrimaryButton(size: .large)
+            .keyboardShortcut(.defaultAction)
+        } else {
+          Button(PlainLanguage.cancel, action: onCancel)
+            .auroraSecondaryButton(size: .large)
+            .keyboardShortcut(.cancelAction)
+        }
+        if destructive {
+          Button(action, role: .destructive, action: onConfirm)
+            .auroraDangerButton(size: .large)
+        } else {
+          Button(action, action: onConfirm)
+            .auroraPrimaryButton(size: .large)
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+      .background {
+        // Cancel holds Return here, so Escape needs its own (unseen) button.
+        if returnKeyChoice == .cancel {
+          Button(PlainLanguage.cancel, action: onCancel)
+            .keyboardShortcut(.cancelAction)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
       }
     }
     .padding(Space.xxl)
@@ -37,5 +69,35 @@ struct ConfirmationSheet: View {
     .auroraTypography()
     .foregroundStyle(InstallerTheme.text)
     .background(InstallerTheme.window)
+  }
+}
+
+extension ConfirmationSheet {
+  /// The one Shut Down confirmation, for an installation's Recovery hand-off
+  /// and for a boot loader update alike. Shutting down isn't destructive, so
+  /// Shut Down stays the Return default.
+  static func shutDown(
+    volumeName: String = "Aurora", updatingBootLoader: Bool = false,
+    onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void
+  ) -> ConfirmationSheet {
+    ConfirmationSheet(
+      title: PlainLanguage.shutdownConfirmationTitle,
+      message: updatingBootLoader
+        ? PlainLanguage.bootLoaderShutdownBody
+        : PlainLanguage.shutdownConfirmationBody(volumeName: volumeName),
+      action: PlainLanguage.shutdownConfirmationAction,
+      onConfirm: onConfirm, onCancel: onCancel)
+  }
+
+  /// Start over can leave Linux unable to start, so it is destructive.
+  static func startOver(
+    onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void
+  ) -> ConfirmationSheet {
+    ConfirmationSheet(
+      title: PlainLanguage.startOverConfirmationTitle,
+      message: PlainLanguage.startOverConfirmationBody,
+      action: PlainLanguage.startOverConfirmationAction,
+      destructive: true,
+      onConfirm: onConfirm, onCancel: onCancel)
   }
 }

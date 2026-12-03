@@ -277,24 +277,24 @@ struct AuroraAppleInstallerApp: App {
 
   var body: some Scene {
     WindowGroup(PlainLanguage.windowTitle) {
-      Group {
-        if removalNeedsReview {
-          VStack {
-            ContentUnavailableView(
-              "Removal needs a check", systemImage: "externaldrive.badge.exclamationmark",
-              description: Text(
-                "Check the removal record and the disk layout before you change any disk."))
+      InstallerWindowChrome(
+        developerMode: developerMode, onTurnOffDeveloperMode: { setDeveloperMode(false) },
+        showsMasthead: showsMasthead
+      ) {
+        Group {
+          if removalNeedsReview {
+            VStack {
+              ContentUnavailableView(
+                "Removal needs a check", systemImage: "externaldrive.badge.exclamationmark",
+                description: Text(
+                  "Check the removal record and the disk layout before you change any disk."))
 
+            }
+          } else {
+            installerContent
           }
-        } else {
-          installerContent
         }
-      }
-      .id(generation)
-      .overlay(alignment: .top) {
-        if developerMode {
-          DeveloperModeBadge { setDeveloperMode(false) }.padding(.top, Space.s)
-        }
+        .id(generation)
       }
       .task(id: selection.profileID + channelCheck.uuidString) {
         guard !isSimulation else { return }
@@ -344,12 +344,7 @@ struct AuroraAppleInstallerApp: App {
           eraseTarget: removalTarget)
       }
       .preferredColorScheme(previewColorScheme)
-      .frame(minWidth: 800, maxWidth: .infinity, minHeight: 580, maxHeight: .infinity)
-      .ignoresSafeArea(.container, edges: .top)
-      .auroraTypography()
-      // The window itself takes the theme colour, title bar included, so the
-      // translucent system title bar never tints from the wallpaper behind.
-      .containerBackground(InstallerTheme.window, for: .window)
+      .installerWindowStyle()
     }
     .defaultSize(width: 840, height: 680)
     .windowResizability(.contentMinSize)
@@ -515,6 +510,18 @@ struct AuroraAppleInstallerApp: App {
   private var canToggleDeveloperMode: Bool {
     !removalNeedsReview && !showsRemoval && !removalBusy
       && (choosingSystem || liveSession?.canChangeChannel == true)
+  }
+
+  /// Whether the screen on show draws an `InstallerMasthead`, and with it
+  /// the Developer mode badge.
+  private var showsMasthead: Bool {
+    if removalNeedsReview { return false }
+    #if DEBUG
+      if !simulation.heldScreen.isEmpty { return isSimulation }
+      return true
+    #else
+      return choosingSystem || !ProcessInfo.processInfo.arguments.contains("--simulate")
+    #endif
   }
 
   private var developerModeBinding: Binding<Bool> {

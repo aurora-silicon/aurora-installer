@@ -47,7 +47,7 @@
       guard facts.deviceIdentifier == package.deviceIdentifier,
         facts.disk.snapshot.disk == approved.storeIdentifier
       else { throw NativePreservedInstallError.changedLayout }
-      let firmware = try NativeFirmwareSelection.choose(
+      let firmware = try NativeFirmwareSelection.chooseForPreservedInstall(
         deviceIdentifier: package.deviceIdentifier,
         facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
         metadata: NativeInstallationMetadata(data: metadata),

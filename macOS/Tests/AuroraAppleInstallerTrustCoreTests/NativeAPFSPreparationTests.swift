@@ -43,6 +43,18 @@
 
     /// Installing next to an earlier installation: free space before it, or
     /// space taken from macOS, never touches the installation that stays.
+    func testDeveloperStubNameOverridesAPFSStubLabel() throws {
+      let fixture = try InputFixture(kind: "free", developerStubName: "Aurora Developer")
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertEqual(
+        fixture.commands[0],
+        [
+          "addPartition", "disk0s2", "apfs", "Aurora Developer",
+          String(fixture.firmware.stubBytes),
+        ])
+    }
+
     func testFreeAndResizePlansNextToAnExistingInstallationNeverReachIt() throws {
       for kind in ["free", "resize"] {
         let fixture = try InputFixture(kind: kind, existingInstallation: true)
@@ -426,7 +438,10 @@
       var stopAtCommand: Int?
       var targetReadbacks = 0
 
-      init(kind: String, label: String = "Omarchy", existingInstallation: Bool = false) throws {
+      init(
+        kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
+        developerStubName: String? = nil
+      ) throws {
         let file = try XCTUnwrap(
           Bundle.module.url(
             forResource: "native-inspection-vectors", withExtension: "json",
@@ -493,7 +508,8 @@
           restoreImageURL: imported.appendingPathComponent(RestoreImageHelper.fileName),
           bindingDigest: binding, planDigest: approved.planDigest,
           deviceIdentifier: approved.deviceIdentifier,
-          storeIdentifier: approved.storeIdentifier)
+          storeIdentifier: approved.storeIdentifier,
+          developerStubName: developerStubName)
         authorization = try MachineOwnerAuthorization(
           username: "mina", password: Data("synthetic-owner".utf8))
         sourceBootstrap = try NativeSourceBootstrap(

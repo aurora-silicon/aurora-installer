@@ -422,11 +422,18 @@ enum RecoveryActions {
       JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
       to: path)
   }
-  static func authorized(
+  private final class AuthorizedOutputBuffer {
+    let log: CommandLog
+    var output = ""
+    init(log: CommandLog) { self.log = log }
+  }
+  @discardableResult
+  private static func runAuthorized(
     _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
-  ) throws {
+  ) -> (status: Int32, output: String) {
     let log = CommandLog(executable, arguments, secrets: [password])
-    let context = Unmanaged.passUnretained(log).toOpaque()
+    let buffer = AuthorizedOutputBuffer(log: log)
+    let context = Unmanaged.passUnretained(buffer).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
     defer { for p in argv { if let p { free(p) } } }
     let result = argv.withUnsafeBufferPointer { pointers in
@@ -437,8 +444,12 @@ enum RecoveryActions {
               command, pointers.baseAddress, user, secret,
               { text, context in
                 guard let text, let context else { return }
-                Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
-                  String(cString: text))
+                let chunk = String(cString: text)
+                let box = Unmanaged<AuthorizedOutputBuffer>
+                  .fromOpaque(context)
+                  .takeUnretainedValue()
+                box.log.output(chunk)
+                box.output += chunk
               }, context)
           }
         }
@@ -450,9 +461,55 @@ enum RecoveryActions {
     log.finish(status: result, reason: result < 0 ? "Authorization failed: " + reason : nil)
     InstallerLog.shared.append(
       "\(name): \(result == 0 ? "completed" : reason)", level: result == 0 ? .progress : .error)
+    return (result, buffer.output)
+  }
+  static func authorized(
+    _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
+  ) throws {
+    let (result, _) = runAuthorized(executable, arguments, owner: owner, password: password)
+    let name = URL(fileURLWithPath: executable).lastPathComponent
+    let reason =
+      result < 0 ? String(cString: aurora_authorization_failure(result)) : "exit status \(result)"
     try check(
       result == 0,
       "\(name) failed: \(reason). Open Window → Installer Log for the command output.")
+  }
+  static func authorizeBootPolicy(
+    groupUUID: String, allowCustomBootArguments: Bool, owner: RecoveryOwner, password: String
+  ) throws {
+    let args = RecoveryBootPolicy.authorizationArguments(
+      groupUUID: groupUUID, allowCustomBootArguments: allowCustomBootArguments)
+    do {
+      try RecoveryBootPolicyAuthorization.run(
+        authorize: {
+          let (result, output) = runAuthorized(
+            "/usr/bin/bputil", args, owner: owner, password: password)
+          if result != 0 {
+            throw RecoveryBootPolicyAuthorization.CommandFailure(status: result, output: output)
+          }
+        },
+        isTargetDefault: targetIsDefaultBoot,
+        selectTarget: {
+          InstallerLog.shared.append(
+            "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
+          )
+          try authorized(
+            "/usr/sbin/bless", ["--mount", volume.path, "--setBoot", "--user", owner.username],
+            owner: owner, password: password)
+        })
+    } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {
+      throw RecoveryFailure(
+        message:
+          "bputil could not authorize this installation because this Recovery session is not paired with it (pairing 17), even after selecting it as the startup disk. Shut down, hold the power button continuously until Startup Options appears, select this installation, and try again."
+      )
+    } catch let error as RecoveryBootPolicyAuthorization.CommandFailure {
+      let reason =
+        error.status < 0
+        ? String(cString: aurora_authorization_failure(error.status))
+        : "exit status \(error.status)"
+      throw RecoveryFailure(
+        message: "bputil failed: \(reason). Open Window → Installer Log for the command output.")
+    }
   }
   static func install(
     selection: BootSelection, keys choice: StartupKeyOwner = .aurora, owner: RecoveryOwner,
@@ -651,10 +708,8 @@ enum RecoveryActions {
         authorizePolicy: {
           try transaction.clearImmutableFlags()
           progress(0.3, "Authorizing the boot environment")
-          try authorized(
-            "/usr/bin/bputil",
-            RecoveryBootPolicy.authorizationArguments(
-              groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments),
+          try authorizeBootPolicy(
+            groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
             owner: owner, password: password)
         },
         installBundle: {
@@ -1041,6 +1096,9 @@ extension RecoveryActions {
       try run("/usr/sbin/nvram", ["boot-args=" + after])
       try check(try readBootArguments() == after, "Firmware boot arguments did not verify.")
       print("Aura \(arguments[0]) \(arguments[1]) for the next boot.")
+    case .removeMacOS(let dryRun):
+      try run("/sbin/mount", ["-u", "-w", volume.path])
+      try removeMacOS(dryRun: dryRun)
     }
   }
 
@@ -1276,10 +1334,8 @@ extension RecoveryActions {
       },
       authorizePolicy: {
         progress(0.3, "Authorizing the boot environment")
-        try authorized(
-          "/usr/bin/bputil",
-          RecoveryBootPolicy.authorizationArguments(
-            groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments),
+        try authorizeBootPolicy(
+          groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
           owner: owner, password: password)
       },
       enroll: {

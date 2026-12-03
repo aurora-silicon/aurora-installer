@@ -193,6 +193,10 @@ class Case(unittest.TestCase):
         self.state = self.root / "state"
         self.backups = self.root / "backups"
         self.out = []
+        # Never this host's aurora-secboot.
+        patcher = mock.patch.object(awf, "SECBOOT", str(self.root / "no-aurora-secboot"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -204,8 +208,9 @@ class Case(unittest.TestCase):
     def update(self, esp, macos, **kw):
         kw.setdefault("probe", lambda name, text: False)
         kw.setdefault("log_text", "")
+        kw.setdefault("swap", lambda a, b: False)
         return awf.update(esp, macos, BOARD, backup_root=self.backups, state_dir=self.state,
-                          out=self.out.append, swap=lambda a, b: False, **kw)
+                          out=self.out.append, **kw)
 
     def manifest(self, esp):
         return awf.parse_manifest((esp / "vendorfw" / "manifest.txt").read_text("ascii"))
@@ -256,6 +261,20 @@ class UpdateTest(Case):
         self.assertEqual(st["pending"]["probes"], ["brcmfmac"])
         # Running again changes nothing.
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
+
+    def test_ignores_macos_appledouble_metadata_in_vendorfw(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        vfw = esp / "vendorfw"
+        (vfw / "._firmware.tar").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / "._manifest.txt").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / ".DS_Store").write_bytes(b"dsstore")
+        (vfw / "u-boot" / "._asmedia").write_bytes(b"\x00\x05\x16\x07appledouble")
+        old_extras = awf.package_extras(vfw)
+        self.assertNotIn("._firmware.tar", old_extras)
+        self.assertNotIn(".DS_Store", old_extras)
+        self.assertNotIn("u-boot/._asmedia", old_extras)
+        self.assertEqual(self.update(esp, self.macos(wifi_tree("new"))), "updated")
+        self.assertEqual(awf.package_extras(vfw), old_extras)
 
     def test_files_no_converter_reads_are_not_a_change(self):
         # The installer takes its raw trees from the Recovery image, which
@@ -609,6 +628,355 @@ class VerifyRevertTest(Case):
         self.assertEqual(awf.tree_hashes(esp), old)
 
 
+KVER = "6.18.4-400.aurora.fc44.aarch64"
+KVER2 = "6.18.5-400.aurora.fc44.aarch64"
+FAKE_SECBOOT = """#!/bin/sh
+d=$(dirname "$0")
+case "$1" in
+  status) cat "$d/status.json" ;;
+  hook) echo "$*" >> "$d/hooks"
+        if [ "$(cat "$d/hook-status")" != 0 ] || grep -qxF "$3" "$d/hook-fail" 2>/dev/null; then exit 1; fi ;;
+  *) exit 2 ;;
+esac
+"""
+
+
+class FakeSecboot:
+    """aurora-secboot's status --json and hook add, set up for an ESP."""
+
+    def __init__(self, case, esp):
+        self.dir = case.root / "secboot"
+        self.keys = self.dir / "keys"
+        self.keys.mkdir(parents=True, mode=0o700)
+        self.pin = self.keys / "vendorfw.sha256"
+        self.pin.write_text(archive_pin(esp))
+        cli = self.dir / "aurora-secboot"
+        cli.write_text(FAKE_SECBOOT)
+        cli.chmod(0o755)
+        self.status(esp=str(esp))
+        self.fail_hooks(False)
+        patcher = mock.patch.object(awf, "SECBOOT", str(cli))
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+    def status(self, esp, present=True, kernels=(KVER,)):
+        (self.dir / "status.json").write_text(json.dumps({
+            "config_present": present, "key_dir": str(self.keys), "esp": esp,
+            "ukis": [{"kernel": k, "path": f"{k}.efi"} for k in kernels]
+            + [{"kernel": None, "path": "other.efi"}]}))
+
+    def fail_hook(self, kver):
+        """Only kver's rebuild fails (None: none does)."""
+        (self.dir / "hook-fail").write_text(f"{kver}\n" if kver else "")
+
+    def fail_hooks(self, fail):
+        (self.dir / "hook-status").write_text("1" if fail else "0")
+
+    def hooks(self):
+        log = self.dir / "hooks"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def pinned(self):
+        return self.pin.read_text()
+
+
+def archive_pin(esp):
+    return "sha256:" + awf.file_sha256(esp / "vendorfw" / "firmware.cpio") + "\n"
+
+
+def edit_tar(path, name, data):
+    """Rewrite one member of a tar in place, as someone with the ESP could."""
+    with tarfile.open(path) as tar:
+        members = [(m, tar.extractfile(m).read() if m.isfile() else None) for m in tar.getmembers()]
+    with tarfile.open(path, "w") as tar:
+        for m, body in members:
+            if m.name == name:
+                body, m.size = data, len(data)
+            tar.addfile(m, io.BytesIO(body) if body is not None else None)
+
+
+class SecureBootTest(Case):
+    """A signed boot uses only the archive its UKI names; a change must follow there."""
+
+    def setUp(self):
+        super().setUp()
+        self.esp = make_esp(self.root, wifi_tree("old"))
+        self.old = archive_pin(self.esp)
+        self.secboot = FakeSecboot(self, self.esp)
+
+    def test_update_pins_the_new_archive_and_rebuilds_each_uki(self):
+        self.assertEqual(self.update(self.esp, self.macos(wifi_tree("new"))), "updated")
+        self.assertNotEqual(archive_pin(self.esp), self.old)
+        self.assertEqual(self.secboot.pinned(), archive_pin(self.esp))
+        self.assertEqual(self.secboot.pin.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in self.secboot.keys.iterdir()), ["vendorfw.sha256"])
+        self.assertEqual(self.secboot.hooks(), [f"hook add {KVER}"])
+        backups = list(self.backups.glob("*/vendorfw.sha256"))
+        self.assertEqual([b.read_text() for b in backups], [self.old], "the backup keeps the pin it matched")
+
+    def refused(self, why):
+        before = awf.tree_hashes(self.esp)
+        with self.assertRaisesRegex(awf.Refused, why):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+        self.assertEqual(self.secboot.hooks(), [])
+
+    def test_an_edited_firmware_tar_is_not_built_on(self):
+        # Boots use only firmware.cpio, so an edited firmware.tar goes unnoticed
+        # until a rebuild keeps its files; then the pin would bless them.
+        edit_tar(self.esp / "vendorfw" / "firmware.tar", "asmedia/asm2214a-apple.bin", b"planted")
+        self.refused("firmware.tar does not hold what the pinned firmware.cpio holds")
+        self.assertEqual(self.secboot.pinned(), self.old)
+
+    def test_an_archive_signed_boots_refuse_is_not_built_on(self):
+        with open(self.esp / "vendorfw" / "firmware.cpio", "ab") as f:
+            f.write(bytes(4))
+        self.refused("is not the archive aurora-secboot's pin names")
+        self.assertEqual(self.secboot.pinned(), self.old)
+
+    def test_an_edited_manifest_is_not_built_on(self):
+        manifest = self.esp / "vendorfw" / "manifest.txt"
+        manifest.write_text(manifest.read_text() + "FILE planted.bin SHA256 " + "0" * 64 + "\n")
+        self.refused("is not the manifest in the pinned firmware.cpio")
+
+    def test_a_pinned_none_is_not_replaced(self):
+        # The owner pinned no archive; a new one needs them to remove the pin.
+        self.secboot.pin.write_text("none\n")
+        self.refused("not an archive digest")
+        self.assertEqual(self.secboot.pinned(), "none\n")
+
+    def test_an_esp_that_changes_after_the_commit_is_not_pinned(self):
+        cpio = self.esp / "vendorfw" / "firmware.cpio"
+        with mock.patch.object(awf, "prune_backups", side_effect=lambda *a, **k: cpio.write_bytes(b"swapped")), \
+                self.assertRaisesRegex(awf.Unbound, "not the one this tool built or checked"):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        self.assertEqual(self.secboot.pinned(), self.old)
+        self.assertEqual(self.secboot.hooks(), [])
+
+    def changed(self):
+        self.update(self.esp, self.macos(wifi_tree("new")))
+        st = awf.read_state(self.state)
+        st["pending"]["boot_id"] = "an earlier boot"
+        return st, pathlib.Path(st["pending"]["backup"])
+
+    def dead_boot(self, st):
+        return awf.verify(st, self.esp, out=self.out.append, log_text="", wait=0,
+                          unpacked_sha=lambda n: st["pending"]["expect"][n], state_dir=self.state,
+                          swap=lambda a, b: False)
+
+    def test_a_tampered_backup_is_not_restored(self):
+        st, backup = self.changed()
+        new, pinned = awf.tree_hashes(self.esp), self.secboot.pinned()
+        edit_tar(backup / "vendorfw" / "firmware.tar", "asmedia/asm2214a-apple.bin", b"planted")
+        with self.assertRaisesRegex(awf.Refused, "does not hold what the pinned firmware.cpio holds"):
+            self.dead_boot(st)
+        self.assertEqual(awf.tree_hashes(self.esp), new)
+        self.assertEqual(self.secboot.pinned(), pinned)
+
+    def test_a_backup_without_its_pin_is_restored_but_not_pinned(self):
+        st, backup = self.changed()
+        pinned = self.secboot.pinned()
+        (backup / "vendorfw.sha256").unlink()
+        with self.assertRaisesRegex(awf.Unbound, "backed up without a secure boot pin"):
+            self.dead_boot(st)
+        self.assertEqual(archive_pin(self.esp), self.old, "the files are back")
+        self.assertEqual(self.secboot.pinned(), pinned, "but not pinned")
+        self.assertEqual(awf.read_state(self.state)["result"], "reverted")
+
+    def test_failed_rebuild_names_the_command_and_keeps_the_boot_check(self):
+        self.secboot.fail_hooks(True)
+        with self.assertRaisesRegex(awf.Unbound, f"'aurora-secboot hook add {KVER}' succeeds") as cm:
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        self.assertFalse(awf.remembered(cm.exception))
+        self.assertEqual(self.secboot.pinned(), archive_pin(self.esp))
+        # The next boot still checks the change and can put it back.
+        self.assertIn("pending", awf.read_state(self.state))
+
+    def test_boot_check_revert_pins_the_previous_archive(self):
+        self.update(self.esp, self.macos(wifi_tree("new")))
+        st = awf.read_state(self.state)
+        st["pending"]["boot_id"] = "an earlier boot"
+        r = awf.verify(st, self.esp, out=self.out.append, log_text="", wait=0,
+                       unpacked_sha=lambda n: st["pending"]["expect"][n], state_dir=self.state,
+                       swap=lambda a, b: False)
+        self.assertEqual(r, "reverted")
+        self.assertEqual(archive_pin(self.esp), self.old)
+        self.assertEqual(self.secboot.pinned(), self.old)
+        self.assertEqual(self.secboot.hooks(), [f"hook add {KVER}"] * 2)
+
+    def test_a_failed_second_uki_rebuild_is_finished_by_the_next_run(self):
+        self.secboot.status(esp=str(self.esp), kernels=(KVER, KVER2))
+        self.secboot.fail_hook(KVER2)
+        with self.assertRaisesRegex(awf.Unbound, f"'aurora-secboot hook add {KVER2}' succeeds"):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        new = archive_pin(self.esp)
+        st = awf.read_state(self.state)
+        # Not complete: the entry names the archive the pin and UKIs must follow.
+        self.assertEqual((st["rebind"]["digest"], st["rebind"]["previous"]),
+                         (new.strip()[len("sha256:"):], self.old.strip()[len("sha256:"):]))
+        self.assertEqual(st["result"], "updated")
+        self.assertIn("pending", st)
+        self.assertEqual(self.secboot.hooks(), [f"hook add {KVER}", f"hook add {KVER2}"])
+        # Still failing: the entry stays.
+        with self.assertRaises(awf.Unbound):
+            awf.resume_rebind(self.esp, st, self.state, self.out.append)
+        self.assertIn("rebind", awf.read_state(self.state))
+        # Fixed: the next run finishes it, and the boot check starts at the next boot.
+        self.secboot.fail_hook(None)
+        with mock.patch.object(awf, "boot_id", return_value="the boot that finished it"):
+            st = awf.resume_rebind(self.esp, awf.read_state(self.state), self.state, self.out.append)
+        self.assertNotIn("rebind", st)
+        self.assertNotIn("rebind", awf.read_state(self.state))
+        self.assertEqual(st["pending"]["boot_id"], "the boot that finished it")
+        self.assertEqual(self.secboot.pinned(), new)
+        self.assertEqual(self.secboot.hooks()[-2:], [f"hook add {KVER}", f"hook add {KVER2}"])
+
+    def test_finishing_a_rebind_commits_the_boot_check_with_it(self):
+        self.secboot.status(esp=str(self.esp), kernels=(KVER, KVER2))
+        self.secboot.fail_hook(KVER2)
+        with self.assertRaises(awf.Unbound):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        st = awf.read_state(self.state)
+        st["pending"]["boot_id"] = "an earlier boot"
+        awf.write_state(st, self.state)
+        self.secboot.fail_hook(None)
+        writes = []
+        real = awf.write_state
+        def record(state, state_dir=None):
+            writes.append(json.loads(json.dumps(state)))
+            real(state, state_dir)
+        with mock.patch.object(awf, "boot_id", return_value="the boot that finished it"), \
+                mock.patch.object(awf, "write_state", side_effect=record):
+            awf.resume_rebind(self.esp, awf.read_state(self.state), self.state, self.out.append)
+        # No write leaves the record cleared with the earlier boot still named.
+        for w in writes:
+            if "rebind" not in w and w.get("pending"):
+                self.assertEqual(w["pending"]["boot_id"], "the boot that finished it")
+        self.assertEqual(len(writes), 1, "cleared and restarted in one durable write")
+
+    def test_a_failed_rollback_rebind_is_retried_until_it_succeeds(self):
+        self.secboot.status(esp=str(self.esp), kernels=(KVER, KVER2))
+        st, backup = self.changed()
+        self.assertNotIn("rebind", awf.read_state(self.state), "the update completed")
+        self.secboot.fail_hook(KVER2)
+        with self.assertRaisesRegex(awf.Unbound, f"hook add {KVER2}"):
+            self.dead_boot(st)
+        st = awf.read_state(self.state)
+        self.assertEqual(archive_pin(self.esp), self.old, "the previous files are back")
+        self.assertEqual(st["result"], "reverted")
+        self.assertNotIn("pending", st)
+        # The retry state survives: the pin and UKIs must follow the restored archive.
+        self.assertEqual(st["rebind"]["digest"], self.old.strip()[len("sha256:"):])
+        self.secboot.fail_hook(None)
+        st = awf.resume_rebind(self.esp, st, self.state, self.out.append)
+        self.assertNotIn("rebind", st)
+        self.assertEqual(self.secboot.pinned(), self.old)
+        self.assertEqual(self.secboot.hooks()[-2:], [f"hook add {KVER}", f"hook add {KVER2}"])
+
+    def test_the_intent_is_recorded_before_the_esp_changes(self):
+        seen = []
+        swap = lambda a, b: seen.append(awf.read_state(self.state).get("rebind")) or False
+        self.assertEqual(self.update(self.esp, self.macos(wifi_tree("new")), swap=swap), "updated")
+        new = archive_pin(self.esp).strip()[len("sha256:"):]
+        self.assertTrue(seen)
+        self.assertTrue(all(r and r["digest"] == new and r["previous"] == self.old.strip()[7:] for r in seen))
+        # The boot check's revert, too.
+        st = awf.read_state(self.state)
+        st["pending"]["boot_id"] = "an earlier boot"
+        seen.clear()
+        awf.verify(st, self.esp, out=self.out.append, log_text="", wait=0,
+                   unpacked_sha=lambda n: st["pending"]["expect"][n], state_dir=self.state, swap=swap)
+        self.assertTrue(seen)
+        self.assertTrue(all(r and r["digest"] == self.old.strip()[7:] and r["previous"] == new for r in seen))
+
+    def test_a_state_write_cut_off_after_the_swap_is_reconciled(self):
+        # The ESP holds the new archive, but the state write that records the
+        # change never happened: the intent written before the swap remains.
+        real = awf.write_state
+        calls = []
+
+        def cut(state, state_dir=None):
+            calls.append(1)
+            if len(calls) == 2:     # 1: the intent; 2: the change's record
+                raise OSError("power lost")
+            real(state, state_dir)
+        with mock.patch.object(awf, "write_state", cut), self.assertRaises(OSError):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        new = archive_pin(self.esp)
+        self.assertNotEqual(new, self.old)
+        self.assertEqual(self.secboot.pinned(), self.old, "nothing pinned yet")
+        self.assertNotIn("pending", awf.read_state(self.state), "the change was never recorded")
+        with mock.patch.object(awf, "boot_id", return_value="the boot that resumed"):
+            st = awf.resume_rebind(self.esp, awf.read_state(self.state), self.state, self.out.append)
+        self.assertNotIn("rebind", st)
+        self.assertEqual(self.secboot.pinned(), new)
+        self.assertEqual(self.secboot.hooks(), [f"hook add {KVER}"])
+        # The change is recorded as if the write had happened: its boot check
+        # runs at the next boot and can put the backup back.
+        self.assertEqual(st["result"], "updated")
+        pend = st["pending"]
+        self.assertEqual(pend["boot_id"], "the boot that resumed")
+        self.assertEqual(archive_pin(pathlib.Path(pend["backup"])), self.old)
+        self.assertTrue(pend["expect"])
+        self.assertEqual(st, awf.read_state(self.state))
+        pend["boot_id"] = "an earlier boot"
+        self.assertEqual(self.dead_boot(st), "reverted")
+        self.assertEqual(archive_pin(self.esp), self.old)
+        self.assertEqual(self.secboot.pinned(), self.old)
+
+    def test_a_revert_whose_state_write_was_cut_off_is_recorded(self):
+        st, backup = self.changed()
+        real = awf.write_state
+        calls = []
+
+        def cut(state, state_dir=None):
+            calls.append(1)
+            if len(calls) == 2:     # 1: the intent; 2: the revert's record
+                raise OSError("power lost")
+            real(state, state_dir)
+        with mock.patch.object(awf, "write_state", cut), self.assertRaises(OSError):
+            self.dead_boot(st)
+        self.assertEqual(archive_pin(self.esp), self.old, "the previous files are back")
+        self.assertIn("pending", awf.read_state(self.state))
+        st = awf.resume_rebind(self.esp, awf.read_state(self.state), self.state, self.out.append)
+        self.assertNotIn("pending", st, "no boot check for files that are gone")
+        self.assertEqual(st["result"], "reverted")
+        self.assertEqual(st["refused_build"], "25C56")
+        self.assertEqual(self.secboot.pinned(), self.old)
+        self.assertEqual(self.secboot.hooks()[-1], f"hook add {KVER}")
+
+    def test_the_state_file_is_synced(self):
+        synced = []
+        real = os.fsync
+        with mock.patch.object(awf.os, "fsync", side_effect=lambda fd: synced.append(fd) or real(fd)):
+            awf.write_state({"x": 1}, self.state)
+        self.assertGreaterEqual(len(synced), 2, "the file and its directory")
+
+    def test_a_swap_that_failed_binds_the_previous_archive(self):
+        def boom(*a, **k):
+            raise OSError("ESP write failed")
+        with mock.patch.object(awf, "commit", boom), self.assertRaises(OSError):
+            self.update(self.esp, self.macos(wifi_tree("new")))
+        self.assertEqual(archive_pin(self.esp), self.old)
+        self.assertIn("rebind", awf.read_state(self.state))
+        st = awf.resume_rebind(self.esp, awf.read_state(self.state), self.state, self.out.append)
+        self.assertNotIn("rebind", st)
+        self.assertEqual(self.secboot.pinned(), self.old)
+
+    def test_unconfigured_secure_boot_or_another_esp_is_left_alone(self):
+        self.secboot.status(esp=str(self.esp), present=False)
+        self.update(self.esp, self.macos(wifi_tree("new")))
+        self.assertEqual(self.secboot.pinned(), self.old)
+        other = self.root / "other-esp"
+        other.mkdir()
+        self.secboot.status(esp=str(other))
+        awf.rebind_secure_boot(self.esp, None, self.out.append)
+        self.assertEqual(self.secboot.pinned(), self.old)
+        self.assertEqual(self.secboot.hooks(), [])
+        self.assertIn(f"aurora-secboot uses another ESP ({other}); its vendor firmware pin is left alone",
+                      self.out)
+
+
 class MainTest(Case):
     """The commands as the boot unit and a person run them."""
 
@@ -852,6 +1220,40 @@ class MainTest(Case):
             f"{k} {v}\n" for k, v in sorted(manifest.items())).encode()))
         self.assertIsNone(awf.read_state().get("refused_build"))
 
+    def test_secure_boot_follows_update_and_hand_revert(self):
+        old = archive_pin(self.esp)
+        secboot = FakeSecboot(self, self.esp)
+        secboot.fail_hooks(True)
+        # The firmware changed but signed boots would refuse it: say so.
+        self.assertEqual(self.run_main("update"), 1)
+        self.assertEqual(secboot.pinned(), archive_pin(self.esp))
+        secboot.fail_hooks(False)
+        self.assertEqual(self.run_main("revert"), 0)
+        self.assertEqual(archive_pin(self.esp), old)
+        self.assertEqual(secboot.pinned(), old)
+        self.assertEqual(secboot.hooks(), [f"hook add {KVER}"] * 2)
+
+    def test_boot_finishes_an_unfinished_rebind_first(self):
+        secboot = FakeSecboot(self, self.esp)
+        secboot.status(esp=str(self.esp), kernels=(KVER, KVER2))
+        secboot.fail_hook(KVER2)
+        self.assertEqual(self.run_main("update"), 1)
+        self.assertIn("rebind", awf.read_state())
+        # Still failing at boot: say so, and change nothing else.
+        verify = awf.verify
+        awf.verify = lambda *a, **k: self.fail("the boot check ran before the rebind finished")
+        try:
+            self.assertEqual(self.run_main("boot"), 1)
+        finally:
+            awf.verify = verify
+        self.assertIn("rebind", awf.read_state())
+        secboot.fail_hook(None)
+        self.assertEqual(self.run_main("boot"), 0)
+        st = awf.read_state()
+        self.assertNotIn("rebind", st)
+        self.assertEqual(st["pending"]["boot_id"], awf.boot_id(), "checked at the next boot")
+        self.assertEqual(secboot.pinned(), archive_pin(self.esp))
+
     def staged_new(self):
         raw = self.root / "raw-new"
         if not raw.exists():
@@ -916,6 +1318,24 @@ class SelectionTest(Case):
             self.assertFalse(hasattr(awf, name), name)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             awf.main(["check", "--macos", "/mnt"])
+
+    def test_parse_manifest_accepts_optional_source_field(self):
+        parsed = awf.parse_manifest(
+            "FILE brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SHA256 " + ("a" * 64) + " SOURCE ipsw:26B123\n"
+            "LINK brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin "
+            "brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SOURCE ipsw:26B123\n"
+            "FILE asmedia/asm2214a-apple.bin SHA256 " + ("b" * 64) + "\n"
+        )
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin"], "a" * 64)
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin"], "a" * 64)
+        self.assertEqual(parsed["asmedia/asm2214a-apple.bin"], "b" * 64)
+        for bad in (
+            "FILE a.bin SHA256 " + ("a" * 64) + " FROM ipsw:26B123\n",
+            "LINK b.bin a.bin FROM ipsw:26B123\n",
+            "FILE a.bin SHA256 " + ("a" * 64) + " SOURCE\n",
+        ):
+            with self.assertRaises(awf.Refused):
+                awf.parse_manifest(bad)
 
 if __name__ == "__main__":
     unittest.main()
