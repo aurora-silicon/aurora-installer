@@ -15,9 +15,11 @@ import SwiftUI
 struct PowerButtonArt: View {
   let family: MacPowerButtonGuide
   /// The halo's colour; the flavour's accent.
-  var glow: Color = OmarchyPalette.jade
+  var glow: Color = .accentColor
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.installerArtworkSettled) private var settled
+  @ScaledMetric(relativeTo: .largeTitle) private var fallbackSymbolSize: CGFloat = 56
 
   /// One illustration and its key.
   struct Asset: Sendable, Equatable {
@@ -68,7 +70,8 @@ struct PowerButtonArt: View {
         .aspectRatio(asset.aspectRatio, contentMode: .fit)
         .overlay {
           GeometryReader { proxy in
-            KeyHalo(asset: asset, size: proxy.size, color: glow, still: reduceMotion)
+            KeyHalo(
+              asset: asset, size: proxy.size, color: glow, still: reduceMotion || settled)
           }
           .allowsHitTesting(false)
         }
@@ -78,7 +81,7 @@ struct PowerButtonArt: View {
     } else {
       VStack(spacing: 12) {
         Image(systemName: "power")
-          .font(.system(size: 56, weight: .light))
+          .font(.system(size: fallbackSymbolSize, weight: .light))
           .foregroundStyle(glow)
           .accessibilityHidden(true)
         Text(family.location)
@@ -86,6 +89,7 @@ struct PowerButtonArt: View {
           .multilineTextAlignment(.center)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .accessibilityElement(children: .combine)
     }
   }
 }
