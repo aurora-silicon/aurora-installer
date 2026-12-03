@@ -293,38 +293,20 @@ struct DeveloperSetupView: View {
     }
   }
 
-  /// POSIX single-quote escaping for clipboard copy, preserving quotes, spaces,
-  /// and shell metacharacters in custom stub names and versions.
+  /// POSIX single-quote escaping for one argument (`DeveloperSetupRequest.shellQuoted`).
   nonisolated static func shellQuoted(_ argument: String) -> String {
-    let isSafe =
-      !argument.isEmpty
-      && argument.allSatisfy { char in
-        char.isASCII && (char.isLetter || char.isNumber || "-./:@_".contains(char))
-      }
-    if isSafe { return argument }
-    return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    DeveloperSetupRequest.shellQuoted(argument)
   }
 
-  /// Shell-quoted `aurora-installer …` invocation copied to the clipboard.
+  /// Shell-quoted `aurora-installer …` invocation: what the screen shows and
+  /// Copy puts on the clipboard, from the request's one argument serialization.
   nonisolated static func copyableCommandLine(for request: DeveloperSetupRequest) -> String {
-    var parts = ["aurora-installer"]
-    if let requestedStub = request.requestedStub {
-      parts.append("--stub-version")
-      parts.append(shellQuoted(requestedStub))
-    }
-    parts.append(request.mode.commandLineFlags)
-    if let cleaned = DeveloperStubLayout.sanitizedStubName(request.stubName),
-      cleaned != DeveloperStubLayout.defaultStubName
-    {
-      parts.append("--stub-name")
-      parts.append(shellQuoted(cleaned))
-    }
-    return parts.joined(separator: " ")
+    "aurora-installer " + request.commandLine
   }
 
   /// "Same as: aurora-installer …", for scripting the same setup.
   private var commandLine: some View {
-    let display = "\(PlainLanguage.developerSameAs) aurora-installer \(request.commandLine)"
+    let display = "\(PlainLanguage.developerSameAs) \(Self.copyableCommandLine(for: request))"
     return HStack(alignment: .top, spacing: Space.s) {
       Text(verbatim: display)
         .font(InstallerTheme.technical)

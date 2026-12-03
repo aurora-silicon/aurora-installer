@@ -30,5 +30,35 @@
         #"aurora-installer --stub-version '26.6 "test"' --chainload --stub-name 'Lab "A" Setup'"#
       )
     }
+
+    func testCopyableCommandLineCarriesTheChosenStage1LikeTheScreen() {
+      let request = DeveloperSetupRequest(
+        stub: .custom,
+        customStub: "27.2",
+        mode: .chainload,
+        stubName: "Aurora Developer",
+        stubSize: "6.0 GB",
+        customStage1Path: " /Users/dev/aura builds/dev's stage1.macho "
+      )
+      let copied = DeveloperSetupView.copyableCommandLine(for: request)
+      XCTAssertEqual(
+        copied,
+        #"aurora-installer --stub-version 27.2 --chainload --stage1 '/Users/dev/aura builds/dev'\''s stage1.macho'"#
+      )
+      // The screen shows the same serialization the Copy action puts on the clipboard.
+      XCTAssertEqual(copied, "aurora-installer " + request.commandLine)
+      XCTAssertEqual(
+        request.commandArguments,
+        [
+          "--stub-version", "27.2", "--chainload", "--stage1",
+          "/Users/dev/aura builds/dev's stage1.macho",
+        ])
+      // The bundled Stage 1 adds no flag.
+      var bundled = request
+      bundled.customStage1Path = "  "
+      XCTAssertEqual(
+        DeveloperSetupView.copyableCommandLine(for: bundled),
+        "aurora-installer --stub-version 27.2 --chainload")
+    }
   }
 #endif

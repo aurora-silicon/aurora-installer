@@ -130,20 +130,37 @@ struct DeveloperSetupRequest: Equatable, Sendable {
     return trimmed.isEmpty ? nil : trimmed
   }
 
-  /// "aurora-installer …": the real command line that asks for the same setup.
-  var commandLine: String {
-    var parts = [String]()
-    if let requestedStub { parts.append("--stub-version \(requestedStub)") }
-    parts.append(mode.commandLineFlags)
-    if let stage1 = requestedStage1Path {
-      parts.append("--stage1 \"\(stage1)\"")
-    }
+  /// The real `aurora-installer` arguments that ask for the same setup, unquoted.
+  var commandArguments: [String] {
+    var arguments = [String]()
+    if let requestedStub { arguments += ["--stub-version", requestedStub] }
+    arguments.append(mode.commandLineFlags)
+    if let stage1 = requestedStage1Path { arguments += ["--stage1", stage1] }
     if let cleaned = DeveloperStubLayout.sanitizedStubName(stubName),
       cleaned != DeveloperStubLayout.defaultStubName
     {
-      parts.append("--stub-name \"\(cleaned)\"")
+      arguments += ["--stub-name", cleaned]
     }
-    return parts.joined(separator: " ")
+    return arguments
+  }
+
+  /// "aurora-installer …" after the program name: the arguments as one POSIX
+  /// shell line. The screen shows it and Copy puts it on the clipboard, so
+  /// both always carry the same arguments.
+  var commandLine: String {
+    commandArguments.map(Self.shellQuoted).joined(separator: " ")
+  }
+
+  /// POSIX single-quote escaping, preserving quotes, spaces and shell
+  /// metacharacters in custom stub names, versions and Stage 1 paths.
+  static func shellQuoted(_ argument: String) -> String {
+    let isSafe =
+      !argument.isEmpty
+      && argument.allSatisfy { char in
+        char.isASCII && (char.isLetter || char.isNumber || "-./:@_".contains(char))
+      }
+    if isSafe { return argument }
+    return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 
   /// The stub and optional custom Stage 1 this request picks.

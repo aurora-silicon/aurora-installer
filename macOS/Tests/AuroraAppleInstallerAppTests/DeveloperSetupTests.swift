@@ -62,7 +62,7 @@
         "--stub-version 26.6 --proxy-marker")
       XCTAssertEqual(
         request(options[0], mode: .chainload, stage1: "/tmp/aura-boot.macho").commandLine,
-        "--chainload --stage1 \"/tmp/aura-boot.macho\"")
+        "--chainload --stage1 /tmp/aura-boot.macho")
     }
 
     func testOnlyInstallGoesOnToTheChooserAndHasASpaceStep() {
