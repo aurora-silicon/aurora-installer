@@ -121,7 +121,8 @@
           "Omarchy\u{2019}s tiling desktop", "Steam\u{2019}s full-screen interface",
         ].map { Array($0.utf8) })
       XCTAssertEqual(desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, nil, nil])
-      XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling, .gameLibrary])
+      XCTAssertEqual(
+        desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling, .gameLibrary])
       XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland, .gamemode])
       for desktop in desktops {
         XCTAssertEqual(desktop.desktop.title, desktop.title)
