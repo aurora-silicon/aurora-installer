@@ -1019,10 +1019,16 @@ def rebuild_vendorfw(old_dir, new_dir, files, owns=None):
 
 
 def package_extras(vendorfw):
-    """Files in vendorfw/ besides the package itself (u-boot/...): {rel: sha}."""
+    """Files in vendorfw/ besides the package itself (u-boot/...): {rel: sha}.
+
+    Ignores macOS AppleDouble (._*) and .DS_Store metadata files created when
+    macOS writes to the FAT32 ESP.
+    """
     out = {}
     for parent, _, names in os.walk(vendorfw):
         for n in names:
+            if n.startswith("._") or n == ".DS_Store":
+                continue
             full = os.path.join(parent, n)
             rel = os.path.relpath(full, vendorfw)
             if rel not in ("firmware.tar", "firmware.cpio", "manifest.txt"):

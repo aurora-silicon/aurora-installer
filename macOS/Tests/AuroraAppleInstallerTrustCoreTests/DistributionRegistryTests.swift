@@ -57,7 +57,7 @@
         notice:
           "Aurora, based on Debian testing, is not provided or endorsed by the Debian project. "
           + "Debian is a registered trademark owned by Software in the Public Interest, Inc.",
-        legacyTitles: [], layouts: ["debian-btrfs-v1": "btrfs"], availability: .developerOnly),
+        legacyTitles: [], layouts: ["debian-btrfs-v1": "btrfs"], availability: .everyone),
       Expected(
         id: "omarchy", title: "Omarchy Aurora", shortTitle: "Omarchy", tileSubtitle: nil,
         desktops: ["hyprland"], defaultDesktop: "hyprland",

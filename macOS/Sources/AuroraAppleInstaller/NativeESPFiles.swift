@@ -151,14 +151,22 @@
 
     /// Reuse the existing boot-policy target only when its installed Stage 1
     /// exactly matches the selected authenticated payload after ESP binding.
+    /// `enrolledExecuteWindow` is the window Recovery's receipt records for the
+    /// enrolled object (NativePreservedEnrolledWindow), nil when it records none.
+    /// A Reset keeps that object, so on an execute-window chip it must be padded
+    /// for the whole window or every new Stage 2 refuses to start.
     func admitPreservedStage1(
-      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false
+      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false,
+      enrolledExecuteWindow: UInt64?
     ) throws
       -> NativeStubFileIdentity
     {
       guard !installed.isEmpty, installed.count <= 64 << 20,
         UUID(uuidString: espUUID) != nil
       else { throw NativeBootChainError.invalidStage1 }
+      if executeWindow, (enrolledExecuteWindow ?? 0) < ExecuteWindow.size {
+        throw NativePreservedInstallError.earlierStage1
+      }
       let expected =
         usesLegacyStage1
         ? try NativeLegacyStage1.fill(stage1, uuid: espUUID.lowercased(), path: stage2Path)
@@ -181,6 +189,39 @@
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
+    }
+  }
+
+  /// The execute window Recovery recorded when it enrolled the kept Stage 1
+  /// (Aurora/Recovery/State/installation.json). Only a finished padded
+  /// enrollment records one; an unpadded or unfinished one reads as nil.
+  enum NativePreservedEnrolledWindow {
+    static let receiptPath = "Aurora/Recovery/State/installation.json"
+
+    /// The enrolled window for an admission. Only execute-window chips read
+    /// Recovery's receipt: M1 to M3 never open it, so a receipt the protected
+    /// tree cannot read does not block their Reset.
+    static func load(
+      executeWindow: Bool, receipt: () throws -> Data?
+    ) throws -> UInt64? {
+      guard executeWindow else { return nil }
+      return read(receipt: try receipt())
+    }
+
+    static func read(receipt: Data?) -> UInt64? {
+      guard let receipt,
+        let object = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
+        object["status"] as? String == "installed", object["mode"] as? String == "macho"
+      else { return nil }
+      return recorded(in: object)
+    }
+
+    /// The receipt's `executeWindowSize`, nil when absent or not a positive number.
+    static func recorded(in receipt: [String: Any]) -> UInt64? {
+      guard let size = receipt["executeWindowSize"] as? NSNumber,
+        CFGetTypeID(size) != CFBooleanGetTypeID(), size.int64Value > 0
+      else { return nil }
+      return UInt64(size.int64Value)
     }
   }
 

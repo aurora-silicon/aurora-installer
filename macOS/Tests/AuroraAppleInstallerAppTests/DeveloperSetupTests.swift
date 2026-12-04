@@ -26,11 +26,10 @@
       XCTAssertEqual(neo.stubOptions.filter(\.isDefault).count, 1)
       XCTAssertEqual(neo.defaultStubSize, "6.0 GB")
 
-      // M2 MacBook Air (apple,j413): qualified default 13.5, 2.5 GB stub, Edge 27.2.
+      // M2 MacBook Air (apple,j413): qualified default 27.2 since #336, 6.0 GB stub.
       let j413 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j413")
-      XCTAssertEqual(
-        j413.stubOptions.map(\.title), ["13.5 (Qualified Default)", "27.2 (Edge)", "Custom"])
-      XCTAssertEqual(j413.defaultStubSize, "2.5 GB")
+      XCTAssertEqual(j413.stubOptions.map(\.title), ["27.2 (Qualified Default)", "Custom"])
+      XCTAssertEqual(j413.defaultStubSize, "6.0 GB")
 
       // 27.2-only board (apple,j704): qualified default 27.2, no 13.5, no duplicate Edge row.
       let j704 = SimulatedDeveloperSetup(deviceIdentifier: "apple,j704")

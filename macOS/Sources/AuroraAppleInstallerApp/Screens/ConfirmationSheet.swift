@@ -82,14 +82,15 @@ extension ConfirmationSheet {
   /// and for a boot loader update alike. Shutting down isn't destructive, so
   /// Shut Down stays the Return default.
   static func shutDown(
-    volumeName: String = "Aurora", updatingBootLoader: Bool = false,
+    volumeName: String = "Aurora", targetDetail: String? = nil, updatingBootLoader: Bool = false,
     onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void
   ) -> ConfirmationSheet {
     ConfirmationSheet(
       title: PlainLanguage.shutdownConfirmationTitle,
       message: updatingBootLoader
         ? PlainLanguage.bootLoaderShutdownBody
-        : PlainLanguage.shutdownConfirmationBody(volumeName: volumeName),
+        : PlainLanguage.shutdownConfirmationBody(
+          volumeName: volumeName, targetDetail: targetDetail),
       action: PlainLanguage.shutdownConfirmationAction,
       onConfirm: onConfirm, onCancel: onCancel)
   }

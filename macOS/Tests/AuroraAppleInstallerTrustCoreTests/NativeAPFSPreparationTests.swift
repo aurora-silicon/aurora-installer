@@ -80,6 +80,32 @@
       }
     }
 
+    func testDuplicateStubLabelIsDisambiguatedBeforeCreatingAPFSContainer() throws {
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["Macintosh HD"]),
+        "Aurora Fedora Remix")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["aurora fedora remix"]),
+        "Aurora Fedora Remix 2")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix",
+          existingNames: ["Aurora Fedora Remix", "Aurora Fedora Remix 2 - Data"]),
+        "Aurora Fedora Remix 3")
+
+      let fixture = try InputFixture(
+        kind: "free", label: "Aurora Alarm", existingInstallation: true)
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertTrue(
+        fixture.commands.contains {
+          $0.first == "addPartition" && $0.contains("Aurora Alarm 2")
+        },
+        "Expected addPartition to disambiguate colliding stub name: \(fixture.commands)")
+    }
+
     func testAKnownInstallationOverlapsOnlyTheBytesItOccupies() {
       let known = NativeKnownInstallation(
         sourceIdentifier: "disk0s4", offsetBytes: 1_000, lengthBytes: 500)
