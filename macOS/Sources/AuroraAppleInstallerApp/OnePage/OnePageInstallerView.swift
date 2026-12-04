@@ -146,11 +146,10 @@ struct OnePageInstallerView: View {
       }
     }
     .sheet(isPresented: $showsShutdownConfirmation) {
-      ConfirmationSheet(
-        title: PlainLanguage.shutdownConfirmationTitle,
-        message: session.updatingBootLoader
-          ? PlainLanguage.bootLoaderShutdownBody : PlainLanguage.shutdownConfirmationBody,
-        action: PlainLanguage.shutdownConfirmationAction,
+      ConfirmationSheet.shutDown(
+        volumeName: session.recoveryTargetVolumeName,
+        targetDetail: session.recoveryTargetDetail,
+        updatingBootLoader: session.updatingBootLoader,
         onConfirm: {
           showsShutdownConfirmation = false
           session.shutDown()
@@ -197,10 +196,7 @@ struct OnePageInstallerView: View {
       }
     }
     .sheet(isPresented: $showsStartOverConfirmation) {
-      ConfirmationSheet(
-        title: PlainLanguage.startOverConfirmationTitle,
-        message: PlainLanguage.startOverConfirmationBody,
-        action: PlainLanguage.startOverConfirmationAction,
+      ConfirmationSheet.startOver(
         onConfirm: {
           showsStartOverConfirmation = false
           Task {
@@ -222,7 +218,8 @@ struct OnePageInstallerView: View {
 
   private var installerPage: some View {
     InstallerPageLayout(
-      showsFooter: session.phase != .inspecting, contentAlignment: pageContentAlignment,
+      showsFooter: session.phase != .inspecting && !showsActionsInline,
+      contentAlignment: pageContentAlignment,
       footerAlignment: footerAlignment, scrollsContent: isPartitions
     ) {
       header
@@ -243,12 +240,38 @@ struct OnePageInstallerView: View {
     if case .installing = session.phase { .leading } else { .trailing }
   }
 
+  /// Short pages sit in the middle of the window as one group, so no empty
+  /// band opens between their few lines and their buttons. Pages with a
+  /// form, a disk layout or a list of steps read from the top.
   private var pageContentAlignment: Alignment {
-    switch session.phase {
-    case .inspecting, .welcome, .preparingPlan, .planPrepared: .center
-    case .done(let completion) where completion.nextAction == .verifyInstalledSystem: .center
+    Self.contentAlignment(for: session.phase)
+  }
+
+  static func contentAlignment(for phase: InstallerSessionPhase) -> Alignment {
+    switch phase {
+    case .inspecting, .welcome, .preparingPlan, .planPrepared, .unsupported,
+      .existingInstallRefused, .done, .failed:
+      .center
     default: .top
     }
+  }
+
+  /// A short page draws its buttons right under its text, as an alert or an
+  /// empty state does, instead of in the footer at the bottom of the window.
+  private var showsActionsInline: Bool {
+    Self.showsActionsInline(for: session.phase)
+  }
+
+  static func showsActionsInline(for phase: InstallerSessionPhase) -> Bool {
+    switch phase {
+    case .welcome, .preparingPlan, .unsupported, .existingInstallRefused, .done, .failed: true
+    default: false
+    }
+  }
+
+  /// The page's buttons, centred under a short page's text.
+  private var inlineActions: some View {
+    HStack(spacing: Space.l) { actions }.frame(maxWidth: .infinity)
   }
 
   // MARK: Header — this Mac in one line
@@ -291,9 +314,11 @@ struct OnePageInstallerView: View {
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
         .padding(.top, Space.xs)
+      inlineActions.padding(.top, Space.l)
 
     case .existingInstallRefused:
       existingInstallRefusedPanel()
+      inlineActions.padding(.top, Space.l)
 
     case .partitions(_, let layout):
       PartitionsPanel(
@@ -305,7 +330,11 @@ struct OnePageInstallerView: View {
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
         onOpenStartupDisk: { _ = session.openStartupDisk() })
 
-    case .preparingPlan(let update), .planPrepared(_, let update):
+    case .preparingPlan(let update):
+      DownloadPanel(update: update)
+      inlineActions.padding(.top, Space.s)
+
+    case .planPrepared(_, let update):
       DownloadPanel(update: update)
 
     case .planReview(let plan, let acknowledged):
@@ -402,10 +431,19 @@ struct OnePageInstallerView: View {
         .auroraSecondaryButton()
         .disabled(!session.canCancelPlanPreparation)
 
-    case .unsupported:
-      Button(PlainLanguage.checkAgain) { Task { await recheck() } }
-        .auroraSecondaryButton()
-        .disabled(session.isBusy)
+    case .unsupported(let failure):
+      // A refusal is never a dead end: the person can always go back and
+      // choose another system. Check again shows only where it can help.
+      if let onChooseSystem {
+        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+          .auroraSecondaryButton()
+          .disabled(session.isBusy)
+      }
+      if onChooseSystem == nil || PlainLanguage.checkAgainCanHelp(failure) {
+        Button(PlainLanguage.checkAgain) { Task { await recheck() } }
+          .auroraSecondaryButton()
+          .disabled(session.isBusy)
+      }
 
     case .welcome:
       Button(PlainLanguage.checkContinue) { Task { await session.continueToPlan() } }
@@ -419,7 +457,7 @@ struct OnePageInstallerView: View {
         .auroraDangerButton()
         .disabled(session.isBusy)
       if let onChooseSystem {
-        Button("Choose a system", action: onChooseSystem)
+        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
           .auroraSecondaryButton()
           .disabled(session.isBusy)
       }
@@ -435,7 +473,7 @@ struct OnePageInstallerView: View {
 
     case .partitions(_, let layout):
       if let onChooseSystem {
-        Button("Choose a system", action: onChooseSystem)
+        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
           .auroraSecondaryButton()
           .disabled(session.isBusy)
       }
@@ -514,8 +552,15 @@ struct OnePageInstallerView: View {
       }
 
     case .failed(let failure):
-      if session.canInspect {
-        Button("Check again") { Task { await recheck() } }
+      // Until the disk changes, the person can go back and choose another
+      // system; after that, Start over is the way back.
+      if let onChooseSystem, !session.hasExecutionStarted {
+        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+          .auroraSecondaryButton()
+          .disabled(!session.canInspect)
+      }
+      if session.canInspect, onChooseSystem == nil || PlainLanguage.checkAgainCanHelp(failure) {
+        Button(PlainLanguage.checkAgain) { Task { await recheck() } }
           .auroraSecondaryButton()
       }
       if session.canStartOver {
@@ -551,47 +596,36 @@ struct OnePageInstallerView: View {
     headline: String, detail: String, remedy: String?, technical: String?, isError: Bool,
     retryAvailable: Bool = false
   ) -> some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      VStack(alignment: .leading, spacing: Space.s) {
-        Text(headline)
-          .font(InstallerTheme.heading)
-          .foregroundStyle(isError ? InstallerTheme.danger : InstallerTheme.text)
-        Text(detail)
-          .font(InstallerTheme.body)
-          .foregroundStyle(InstallerTheme.secondaryText)
-          .fixedSize(horizontal: false, vertical: true)
-        if let remedy {
-          Text(remedy)
-            .font(InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, Space.xxs)
-        }
-        if let technical {
-          InstallerDetailsButton(title: "Details", text: technical).padding(
-            .top, Space.xs)
-        }
-        if session.hasExecutionStarted && !retryAvailable {
-          Text(
-            "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
-          )
-          .font(InstallerTheme.body)
-          InstallerDetailsButton(
-            title: "Completed steps",
-            text: ([headline, detail, technical ?? ""]
-              + (session.journal.feed.isEmpty
-                ? ["No disk step was confirmed as finished. Disk changes may have started."]
-                : session.journal.feed.map(\.text)))
-              .joined(separator: "\n"))
-        }
-        if let message = session.startOverMessage {
-          Text(message)
-            .font(InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.danger)
-            .fixedSize(horizontal: false, vertical: true)
-        }
+    // Red marks the symbol only; the words stay in the text colours.
+    InstallerMessage(
+      symbol: isError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill",
+      tint: isError ? InstallerTheme.danger : InstallerTheme.caution,
+      headline: headline,
+      lines: PlainLanguage.messageLines(detail),
+      remedy: remedy.map(PlainLanguage.messageLines) ?? []
+    ) {
+      if let technical {
+        InstallerDetailsButton(title: "Details", text: technical)
       }
-      .padding(.vertical, Space.xxs)
+      if session.hasExecutionStarted && !retryAvailable {
+        CautionCallout(
+          text:
+            "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
+        )
+        .multilineTextAlignment(.leading)
+        InstallerDetailsButton(
+          title: "Completed steps",
+          text: ([headline, detail, technical ?? ""]
+            + (session.journal.feed.isEmpty
+              ? ["No disk step was confirmed as finished. Disk changes may have started."]
+              : session.journal.feed.map(\.text)))
+            .joined(separator: "\n"))
+      }
+      if let message = session.startOverMessage {
+        CautionCallout(text: message).multilineTextAlignment(.leading)
+      }
+    } actions: {
+      actions
     }
   }
 
@@ -691,18 +725,21 @@ struct OnePageInstallerView: View {
           .font(InstallerTheme.body)
           .foregroundStyle(InstallerTheme.secondaryText)
         if let message = session.restartMessage {
-          CautionCallout(text: message)
+          CautionCallout(text: message).multilineTextAlignment(.leading)
         }
+        inlineActions.padding(.top, Space.l)
       }
       .multilineTextAlignment(.center)
       .frame(maxWidth: .infinity)
     } else {
-      VStack(alignment: .leading, spacing: Space.s) {
-        Text(completion.headline).font(InstallerTheme.heading)
-        Text(completion.subheadline)
-          .font(InstallerTheme.body)
-          .foregroundStyle(InstallerTheme.secondaryText)
-          .fixedSize(horizontal: false, vertical: true)
+      InstallerMessage(
+        symbol: "checkmark.circle.fill", tint: InstallerTheme.success,
+        headline: completion.headline,
+        lines: PlainLanguage.messageLines(completion.subheadline)
+      ) {
+        EmptyView()
+      } actions: {
+        actions
       }
     }
   }
@@ -791,19 +828,19 @@ struct ExistingInstallationContent: View {
   var partial = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
-      Text(partial ? PlainLanguage.partialInstallHeadline : PlainLanguage.existingInstallHeadline)
-        .font(InstallerTheme.heading)
-      Text(
+    InstallerMessage(
+      headline: partial
+        ? PlainLanguage.partialInstallHeadline : PlainLanguage.existingInstallHeadline,
+      lines: PlainLanguage.messageLines(
         partial
           ? PlainLanguage.partialInstallDetail
           : "Reset Linux in place and keep Stage 1. Or erase Linux and give its space back to macOS."
       )
-      .font(InstallerTheme.body)
-      .foregroundStyle(InstallerTheme.secondaryText)
-      .fixedSize(horizontal: false, vertical: true)
+    ) {
+      EmptyView()
+    } actions: {
+      EmptyView()
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 

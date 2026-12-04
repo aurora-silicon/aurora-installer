@@ -215,6 +215,9 @@
         receipt["stage1SHA256"] as? String == candidate.enrolledSHA256
         && receipt["stage2Path"] as? String == candidate.stage2Path
         && receipt["mode"] as? String == candidate.mode.rawValue
+        // A padded mode recorded without its window was enrolled before padding.
+        && NativePreservedEnrolledWindow.recorded(in: receipt)
+          == (candidate.mode.executeWindow ? ExecuteWindow.size : nil)
       let files = records.manifest["files"] as? [String: [String: Any]] ?? [:]
       let modes = records.manifest["modes"] as? [String: [String: Any]]
       let staged =

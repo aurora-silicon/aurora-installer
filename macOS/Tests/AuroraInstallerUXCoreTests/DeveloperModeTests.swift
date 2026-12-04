@@ -43,9 +43,12 @@
         XCTAssertFalse(DeveloperMode.distributions(isOn: false).contains(distribution))
         XCTAssertTrue(DeveloperMode.distributions(isOn: true).contains(distribution))
       }
+      XCTAssertTrue(DeveloperMode.distributions(isOn: false).contains(.debian))
       XCTAssertEqual(DeveloperMode.distributions(isOn: true), AuroraDistribution.installable)
       let regular = AuroraInstallationSelection()
       XCTAssertEqual(DeveloperMode.selectionAfterLeaving(regular), regular)
+      let debian = AuroraInstallationSelection(distribution: .debian, desktop: .minimal)
+      XCTAssertEqual(DeveloperMode.selectionAfterLeaving(debian), debian)
     }
 
     func testAStubOverrideExistsOnlyInDeveloperMode() {

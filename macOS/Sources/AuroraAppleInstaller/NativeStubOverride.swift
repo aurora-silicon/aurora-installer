@@ -1,23 +1,40 @@
 #if os(macOS)
+  import AuroraFirmware
   import Foundation
 
   /// A macOS stub picked instead of the default the policy chooses for this
-  /// Mac. It names one firmware entry the sealed policy already lists for
-  /// this Mac, by version and build; the engine never makes up an entry.
-  /// The picked entry must still pass its own boot firmware, macOS and
-  /// Recovery minimums, and the restore image is still checked against the
-  /// entry's pin like any other.
+  /// Mac. It names one firmware entry the sealed policy lists, by version
+  /// and build, whether or not the entry lists this board: it is a bypass of
+  /// the qualified default. The engine never makes up an entry. The picked
+  /// entry must still be at or above the chip's and board's minimum and pass
+  /// its own boot firmware, macOS and Recovery minimums; its restore image
+  /// must carry this board's identity and is checked against the entry's pin
+  /// like any other.
   public struct StubOverrideChoice: Hashable, Sendable, Identifiable, Codable {
     /// The macOS version, for example "26.6".
     public let version: String
     /// The macOS build, for example "25G83". Empty only for an entry whose
     /// source names no build (an update archive).
     public let build: String
+    /// Set only for a Custom stub the policy doesn't list: the full macOS
+    /// installer Apple's Software Update catalog serves for this Mac
+    /// (`https://swcdn.apple.com/.../InstallAssistant.pkg`). The engine
+    /// still requires its BuildManifest to carry this board and this build.
+    public let sourceURL: String?
 
-    public init(version: String, build: String) {
+    public init(version: String, build: String, sourceURL: String? = nil) {
       self.version = version
       self.build = build
+      self.sourceURL = sourceURL
     }
+
+    enum CodingKeys: String, CodingKey {
+      case version, build
+      case sourceURL = "source_url"
+    }
+
+    /// A Custom stub resolved from Apple's catalog rather than the policy.
+    public var isCustom: Bool { sourceURL != nil }
 
     public var id: String { version + " " + build }
     public var title: String { build.isEmpty ? "macOS \(version)" : "macOS \(version) (\(build))" }
@@ -30,24 +47,29 @@
     }
 
     var isWellFormed: Bool {
-      Self.isWellFormed(version, allowsEmpty: false) && Self.isWellFormed(build, allowsEmpty: true)
+      Self.isWellFormed(version, allowsEmpty: false)
+        && Self.isWellFormed(build, allowsEmpty: sourceURL == nil)
+        && (sourceURL.map { AppleFullInstallerCatalog.packageURL($0) != nil } ?? true)
     }
   }
 
   /// Why a requested stub override can't be used. Nothing is installed.
   public enum NativeStubOverrideError: Error, Equatable, Sendable {
-    /// The request names no firmware entry the policy lists for this Mac.
+    /// The request names no firmware entry the policy lists that this Mac
+    /// can start.
     case unknown(requested: String, known: [String])
     /// The version names more than one entry for this Mac; name the build.
     case ambiguous(requested: String, builds: [String])
     /// The entry is known for this Mac, but the signed release doesn't list
     /// its version as firmware for its images.
     case notInRelease(String)
+    /// Older than this Mac's chip and board can start at all.
+    case belowMinimum(requested: String, minimum: String)
 
     public var message: String {
       switch self {
       case .unknown(let requested, let known):
-        return "macOS stub \(requested) is not one this Mac’s policy knows. "
+        return "macOS stub \(requested) is not one this installer knows for this Mac’s chip. "
           + (known.isEmpty
             ? "The policy lists no stub for this Mac."
             : "Choose one of: \(known.joined(separator: ", ")).")
@@ -56,6 +78,8 @@
           + "Name the build instead: \(builds.joined(separator: ", "))."
       case .notInRelease(let title):
         return "This release doesn’t list \(title) as firmware for this Mac."
+      case .belowMinimum(let requested, let minimum):
+        return "\(requested) can’t start this Mac: it needs macOS \(minimum) or later."
       }
     }
   }
@@ -77,14 +101,46 @@
     }
   }
 
+  /// One Custom stub lookup per session: every caller that asks while it
+  /// runs, or after, gets the same result, so overlapping inspection and
+  /// planning never publish different stubs.
+  public final class CustomStubResolution: @unchecked Sendable {
+    public let request: String
+    private let resolve: @Sendable (String) async throws -> StubOverrideChoice
+    private let lock = NSLock()
+    private var task: Task<Result<StubOverrideChoice, any Error>, Never>?
+
+    public init(
+      request: String, resolve: @escaping @Sendable (String) async throws -> StubOverrideChoice
+    ) {
+      self.request = request
+      self.resolve = resolve
+    }
+
+    public func value() async -> Result<StubOverrideChoice, any Error> {
+      let running = lock.withLock { () -> Task<Result<StubOverrideChoice, any Error>, Never> in
+        if let task { return task }
+        let request = self.request
+        let resolve = self.resolve
+        let started = Task { () -> Result<StubOverrideChoice, any Error> in
+          do { return .success(try await resolve(request)) } catch { return .failure(error) }
+        }
+        task = started
+        return started
+      }
+      return await running.value
+    }
+  }
+
   public enum NativeStubOverride {
-    /// The stubs the sealed policy knows for this Mac, in policy order.
-    /// Empty when this Mac has fewer than two, so there is nothing to pick,
-    /// or when its facts can't be read.
+    /// The stubs the Developer mode menu offers: every stub an override may
+    /// name on this Mac (`bypassCandidates`), listed for this board or not,
+    /// in policy order. Empty when there are fewer than two, so there is
+    /// nothing to pick, or when this Mac's facts can't be read.
     public static func candidates(deviceIdentifier: String) -> [StubOverrideChoice] {
       guard let hardware = try? NativeInspectionHardware.live(),
         let policy = try? NativeInspectionPolicy.sealed(),
-        let known = try? candidates(
+        let known = try? bypassCandidates(
           deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy),
         known.count > 1
       else { return [] }
@@ -122,7 +178,7 @@
       _ requested: String, deviceIdentifier: String, hardware: NativeInspectionHardware,
       policy: NativeInspectionPolicy
     ) throws -> StubOverrideChoice {
-      let known = try candidates(
+      let known = try bypassCandidates(
         deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy)
       let wanted = requested.trimmingCharacters(in: .whitespaces)
       let byBuild = known.filter {
@@ -133,10 +189,33 @@
       guard let choice = byVersion.first else {
         throw NativeStubOverrideError.unknown(requested: wanted, known: known.map(\.title))
       }
-      guard byVersion.count == 1 else {
-        throw NativeStubOverrideError.ambiguous(requested: wanted, builds: byVersion.map(\.build))
+      guard byVersion.count > 1 else { return choice }
+      // A version with several builds names the one this board's own entries
+      // list. If none lists it, the last in policy order wins, as the engine
+      // picks the last compatible entry: the general image after the
+      // model-specific ones (27.2 is 26B123, not 26B7124 or 26B8125). The
+      // warning line names the build either way.
+      let listed = Set(
+        try knownEntries(deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy)
+          .map(\.stubChoice))
+      let own = byVersion.filter { listed.contains($0) }
+      guard own.count <= 1 else {
+        throw NativeStubOverrideError.ambiguous(requested: wanted, builds: own.map(\.build))
       }
-      return choice
+      return own.first ?? byVersion[byVersion.count - 1]
+    }
+
+    /// A Custom stub: the full macOS installer Apple's Software Update
+    /// catalog serves for this board under that version or build. Only for a
+    /// request the policy doesn't know; the chip and board minimum is checked
+    /// when the stub is chosen.
+    public static func customChoice(_ requested: String, deviceIdentifier: String) async throws
+      -> StubOverrideChoice
+    {
+      let found = try await AppleFullInstallerCatalog.resolve(
+        requested, deviceClass: String(deviceIdentifier.dropFirst(6)) + "ap")
+      return StubOverrideChoice(
+        version: found.version, build: found.build, sourceURL: found.packageURL.absoluteString)
     }
 
     /// The stub this Mac gets with no override, for the release's signed
@@ -153,22 +232,136 @@
       return selection.stubChoice
     }
 
+    /// What the Developer setup screen shows for a typed stub before the
+    /// owner continues: the stub it resolves to, a refusal (only for a stub
+    /// that provably can't start this Mac, or one nobody serves), or an
+    /// amber caution that needs an explicit confirm.
+    public struct StubCheck: Equatable, Sendable {
+      public let choice: StubOverrideChoice?
+      public let refusal: String?
+      public let caution: String?
+      /// True when the pick isn't the qualified default: the owner confirms.
+      public let needsConfirm: Bool
+    }
+
+    /// Resolves `requested` as `--stub-version` would (policy first, then
+    /// Apple's catalog) and checks it against this Mac's chip and board
+    /// minimum and floors.
+    public static func check(
+      _ requested: String, deviceIdentifier: String, metadata: StagedInstallerArtifact
+    ) async -> StubCheck {
+      let choice: StubOverrideChoice
+      do {
+        choice = try resolve(requested, deviceIdentifier: deviceIdentifier)
+      } catch NativeStubOverrideError.unknown {
+        do {
+          choice = try await customChoice(requested, deviceIdentifier: deviceIdentifier)
+        } catch {
+          return StubCheck(
+            choice: nil, refusal: (error as? LocalizedError)?.errorDescription ?? "\(error)",
+            caution: nil, needsConfirm: false)
+        }
+      } catch {
+        return StubCheck(
+          choice: nil,
+          refusal: (error as? NativeStubOverrideError)?.message ?? "\(error)",
+          caution: nil, needsConfirm: false)
+      }
+      let standard = defaultChoice(deviceIdentifier: deviceIdentifier, metadata: metadata)
+      if let standard, standard == choice {
+        return StubCheck(choice: choice, refusal: nil, caution: nil, needsConfirm: false)
+      }
+      guard let facts = try? NativeFirmwareSelection.Facts.live(),
+        let installation = try? NativeInstallationMetadata.authenticated(metadata),
+        let policy = try? NativeInspectionPolicy.sealed()
+      else {
+        return StubCheck(
+          choice: choice, refusal: "This Mac’s firmware versions can’t be read.", caution: nil,
+          needsConfirm: false)
+      }
+      do {
+        let selection = try NativeFirmwareSelection.choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy, stubOverride: choice)
+        let qualified = isListedForThisBoard(choice, deviceIdentifier: deviceIdentifier)
+        let lines =
+          (qualified ? [] : ["\(choice.title) is not qualified for this Mac"])
+          + selection.cautions
+        return StubCheck(
+          choice: choice, refusal: nil,
+          caution: lines.isEmpty ? nil : lines.joined(separator: "; "), needsConfirm: true)
+      } catch let error as NativeFirmwareSelectionError {
+        if case .stubOverride(let refusal) = error {
+          return StubCheck(
+            choice: choice, refusal: refusal.message, caution: nil, needsConfirm: false)
+        }
+        return StubCheck(choice: choice, refusal: "\(error)", caution: nil, needsConfirm: false)
+      } catch {
+        return StubCheck(choice: choice, refusal: "\(error)", caution: nil, needsConfirm: false)
+      }
+    }
+
+    /// Why an override may not start this Mac (its missed floors, or that a
+    /// Custom stub's floors aren't checked), for the amber warning.
+    public static func cautions(
+      for choice: StubOverrideChoice, deviceIdentifier: String, metadata: StagedInstallerArtifact
+    ) -> [String] {
+      guard let facts = try? NativeFirmwareSelection.Facts.live(),
+        let installation = try? NativeInstallationMetadata.authenticated(metadata),
+        let policy = try? NativeInspectionPolicy.sealed(),
+        let selection = try? NativeFirmwareSelection.choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy, stubOverride: choice)
+      else { return [] }
+      return selection.cautions
+    }
+
     /// The one line the install log and the plan show while an override is
-    /// in effect.
-    public static func warning(chosen: StubOverrideChoice, default standard: StubOverrideChoice?)
-      -> String
-    {
+    /// in effect. `qualified` is false when the policy doesn't list the stub
+    /// for this board at all.
+    public static func warning(
+      chosen: StubOverrideChoice, default standard: StubOverrideChoice?, qualified: Bool = true
+    ) -> String {
       "macOS stub override: \(describe(chosen)) instead of the default "
         + (standard.map(describe) ?? "(none fits this Mac)")
-        + "; this combination is untested"
+        + (qualified
+          ? "; this combination is untested"
+          : "; this stub is not qualified for this Mac, use it at your own risk")
+    }
+
+    /// Whether the sealed policy lists `choice` for this board itself, as
+    /// opposed to a stub the bypass reaches on another board's entry.
+    public static func isListedForThisBoard(_ choice: StubOverrideChoice, deviceIdentifier: String)
+      -> Bool
+    {
+      guard let hardware = try? NativeInspectionHardware.live(),
+        let policy = try? NativeInspectionPolicy.sealed(),
+        let known = try? knownEntries(
+          deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy)
+      else { return false }
+      return known.contains { $0.stubChoice == choice }
     }
 
     private static func describe(_ choice: StubOverrideChoice) -> String {
       choice.build.isEmpty ? choice.version : "\(choice.version) (\(choice.build))"
     }
 
-    static func knownEntries(
+    /// Every stub an override may name on this Mac: each entry the policy
+    /// knows at or above the chip's and board's minimum, listed for this
+    /// board or not, in policy order, one per version and build.
+    static func bypassCandidates(
       deviceIdentifier: String, hardware: NativeInspectionHardware, policy: NativeInspectionPolicy
+    ) throws -> [StubOverrideChoice] {
+      var seen = Set<StubOverrideChoice>()
+      return try knownEntries(
+        deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy, anyBoard: true
+      )
+      .map(\.stubChoice).filter { seen.insert($0).inserted }
+    }
+
+    static func knownEntries(
+      deviceIdentifier: String, hardware: NativeInspectionHardware, policy: NativeInspectionPolicy,
+      anyBoard: Bool = false
     ) throws -> [NativeInspectionPolicy.Firmware] {
       guard policy.supports(deviceIdentifier, hardware: hardware),
         let chip = policy.chipMinimum[String(hardware.chipID)],
@@ -179,7 +372,7 @@
       let model = String(deviceIdentifier.dropFirst(6))
       return try policy.firmware.filter {
         try NativeInspectionPolicy.Version.atLeast($0.version, minimum)
-          && ($0.models?.contains(model) ?? true) && !$0.expert
+          && (anyBoard || ($0.models?.contains(model) ?? true)) && !$0.expert
       }
     }
 

@@ -43,6 +43,18 @@
 
     /// Installing next to an earlier installation: free space before it, or
     /// space taken from macOS, never touches the installation that stays.
+    func testDeveloperStubNameOverridesAPFSStubLabel() throws {
+      let fixture = try InputFixture(kind: "free", developerStubName: "Aurora Developer")
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertEqual(
+        fixture.commands[0],
+        [
+          "addPartition", "disk0s2", "apfs", "Aurora Developer",
+          String(fixture.firmware.stubBytes),
+        ])
+    }
+
     func testFreeAndResizePlansNextToAnExistingInstallationNeverReachIt() throws {
       for kind in ["free", "resize"] {
         let fixture = try InputFixture(kind: kind, existingInstallation: true)
@@ -66,6 +78,32 @@
             fixture.snapshot.partitions.contains { $0 == part && $0.identifier == part.identifier })
         }
       }
+    }
+
+    func testDuplicateStubLabelIsDisambiguatedBeforeCreatingAPFSContainer() throws {
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["Macintosh HD"]),
+        "Aurora Fedora Remix")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["aurora fedora remix"]),
+        "Aurora Fedora Remix 2")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix",
+          existingNames: ["Aurora Fedora Remix", "Aurora Fedora Remix 2 - Data"]),
+        "Aurora Fedora Remix 3")
+
+      let fixture = try InputFixture(
+        kind: "free", label: "Aurora Alarm", existingInstallation: true)
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertTrue(
+        fixture.commands.contains {
+          $0.first == "addPartition" && $0.contains("Aurora Alarm 2")
+        },
+        "Expected addPartition to disambiguate colliding stub name: \(fixture.commands)")
     }
 
     func testAKnownInstallationOverlapsOnlyTheBytesItOccupies() {
@@ -426,7 +464,10 @@
       var stopAtCommand: Int?
       var targetReadbacks = 0
 
-      init(kind: String, label: String = "Omarchy", existingInstallation: Bool = false) throws {
+      init(
+        kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
+        developerStubName: String? = nil
+      ) throws {
         let file = try XCTUnwrap(
           Bundle.module.url(
             forResource: "native-inspection-vectors", withExtension: "json",
@@ -493,7 +534,8 @@
           restoreImageURL: imported.appendingPathComponent(RestoreImageHelper.fileName),
           bindingDigest: binding, planDigest: approved.planDigest,
           deviceIdentifier: approved.deviceIdentifier,
-          storeIdentifier: approved.storeIdentifier)
+          storeIdentifier: approved.storeIdentifier,
+          developerStubName: developerStubName)
         authorization = try MachineOwnerAuthorization(
           username: "mina", password: Data("synthetic-owner".utf8))
         sourceBootstrap = try NativeSourceBootstrap(

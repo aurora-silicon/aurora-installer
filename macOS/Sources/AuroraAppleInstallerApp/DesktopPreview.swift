@@ -7,12 +7,16 @@ import SwiftUI
 struct DesktopPreview: View {
   let desktop: AuroraDesktop
 
+  private var illustration: DesktopIllustration {
+    desktop.descriptor?.illustration ?? .shell
+  }
+
   var body: some View {
     Group {
-      switch desktop {
-      case .kde: screenshot("KDE-Desktop")
-      case .gnome: screenshot("GNOME-Desktop")
-      case .minimal, .hyprland, .gamemode: IllustratedDesktop(desktop: desktop)
+      if let name = desktop.descriptor?.screenshot {
+        screenshot(name)
+      } else {
+        IllustratedDesktop(illustration: illustration)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -33,24 +37,24 @@ struct DesktopPreview: View {
           .clipped()
       }
     } else {
-      IllustratedDesktop(desktop: desktop)
+      IllustratedDesktop(illustration: illustration)
     }
   }
 }
 
 private struct IllustratedDesktop: View {
-  let desktop: AuroraDesktop
+  let illustration: DesktopIllustration
 
   var body: some View {
     Canvas { context, size in
       var context = context
       context.scaleBy(x: size.width / 320, y: size.height / 200)
-      switch desktop {
-      case .kde: drawPanelDesktop(in: &context)
-      case .gnome: drawTopBarDesktop(in: &context)
-      case .minimal: drawShell(in: &context)
-      case .hyprland: drawTilingDesktop(in: &context)
-      case .gamemode: drawGameLibrary(in: &context)
+      switch illustration {
+      case .panel: drawPanelDesktop(in: &context)
+      case .topBar: drawTopBarDesktop(in: &context)
+      case .shell: drawShell(in: &context)
+      case .tiling: drawTilingDesktop(in: &context)
+      case .gameLibrary: drawGameLibrary(in: &context)
       }
     }
     .aspectRatio(1.6, contentMode: .fit)

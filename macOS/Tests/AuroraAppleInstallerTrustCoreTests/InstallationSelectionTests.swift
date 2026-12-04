@@ -24,7 +24,8 @@ final class InstallationSelectionTests: XCTestCase {
   }
 
   func testEveryDistributionListsKDEThenGNOMEThenMinimal() {
-    for distribution in AuroraDistribution.allCases where distribution != .omarchy {
+    let oneDesktop: [AuroraDistribution] = [.omarchy, .steamos]
+    for distribution in AuroraDistribution.allCases where !oneDesktop.contains(distribution) {
       XCTAssertEqual(
         distribution.availableDesktops, [.kde, .gnome, .minimal], distribution.rawValue)
       XCTAssertTrue(distribution.availableDesktops.contains(distribution.defaultDesktop))
@@ -64,7 +65,7 @@ final class InstallationSelectionTests: XCTestCase {
       XCTAssertThrowsError(try selection.requireMatchingProfile("steamos-gamemode"))
     }
     selection.selectDistribution(.fedora)
-    XCTAssertEqual(selection.profileID, "fedora-kde")
+    XCTAssertEqual(selection.profileID, "fedora-gnome")
     for pair in [(AuroraDistribution.steamos, AuroraDesktop.kde), (.arch, .gamemode)] {
       let invalid = AuroraInstallationSelection(distribution: pair.0, desktop: pair.1)
       XCTAssertThrowsError(try invalid.requireMatchingProfile(invalid.profileID))

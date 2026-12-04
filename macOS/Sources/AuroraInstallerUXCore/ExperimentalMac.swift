@@ -39,6 +39,8 @@
       "apple,k114s",
       "apple,k116c",
       "apple,k116s",
+      "apple,j415",
+      "apple,j493",
     ]
 
     public static func isExperimental(_ deviceIdentifier: String) -> Bool {

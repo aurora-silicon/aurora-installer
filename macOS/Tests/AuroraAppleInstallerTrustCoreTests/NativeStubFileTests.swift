@@ -964,7 +964,7 @@
       var execution = NativeStubFilesExecution(
         package: fixture.package, approved: fixture.approved, plan: plan, owner: geteuid(),
         platform: fixture.platform, cache: nil, staging: staging)
-      let free: UInt64 = 8_944_269_393
+      let free: UInt64 = 3_944_269_393
       execution.freeBytes = { _ in free }
       // A resumed journal (APFS prepared) and a first attempt's empty one.
       let resumed = try Data(contentsOf: fixture.journal)
