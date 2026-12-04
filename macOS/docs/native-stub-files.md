@@ -20,11 +20,11 @@ For 14.8.3 the image is 2,149,321,569 bytes (SHA-256 `0f26d213aef5a7c3db095be45b
 
 The cache and the decode directory live in the helper's working directory on the macOS data volume, so the stage needs free space there. `NativeStubStagingRequirement` mirrors the stage's own checks:
 
-- Every cached range needs a 10 GiB floor plus twice its size free. The floor keeps macOS usable while files are staged. It belongs to this engine: the reference engine keeps its range cache in memory (128 one-megabyte blocks) and writes only small firmware files on macOS. So the stage needs the floor, everything it caches, and its largest range (8 MiB).
+- Every cached range needs a 4 GiB floor plus twice its size free. The floor keeps macOS usable while files are staged. It belongs to this engine: the reference engine keeps its range cache in memory (128 one-megabyte blocks) and writes only small firmware files on macOS. So the stage needs the floor, everything it caches, and its largest range (8 MiB).
 - What it caches is each read member's stored size, its 64 KiB prefix read, and every 1 MiB window that the member's local record and the body's last short range can touch, counted once.
-- A decode of an Apple Encrypted Archive member of size `s` needs the floor plus `s` plus 8 GiB free once the member is staged. The decoder then writes its own copy of the input and the decrypted image, about `2s`, while it keeps the floor free. The 8 GiB is the largest member a stub plan admits, so it always covers that copy. Counted from the stage's start, a decode needs `10 GiB + 8 GiB + cached + 2s`. That is conservative by `8 GiB - s` against the decoder's exact need; the headroom also absorbs other macOS writes during a decode, which can take up to 30 minutes.
+- A decode of an Apple Encrypted Archive member of size `s` needs the floor plus `2s` plus 1 GiB free once the member is staged. The decoder then writes its own copy of the input and the decrypted image, about `2s`, while it keeps the floor free, and the 1 GiB headroom absorbs other macOS writes during a decode, which can take up to 30 minutes. Counted from the stage's start, a decode needs `4 GiB + 1 GiB + cached + 3s`.
 
-For the images in the sealed policy the stage needs about 11.5 GB for macOS 13.5 on a J414s (no encrypted members, about 0.73 GB cached), about 11.4 GB for the 14.8.3 update archive on an M3 Mac (nothing to decrypt, about 0.66 GB cached, 12.5 GB at planning), and about 23 GB for 26.6 and 26.6.2 (a 1.14 GB encrypted Recovery image).
+For the images in the sealed policy the stage needs about 5.0 GB for macOS 13.5 on a J414s (no encrypted members, about 0.73 GB cached), about 5.0 GB for the 14.8.3 update archive on an M3 Mac (nothing to decrypt, about 0.66 GB cached, 6.0 GB at planning), and about 10.2 GB for 26.6 and 26.6.2 (a 1.14 GB encrypted Recovery image, 11.3 GB at planning).
 
 The requirement is checked twice, both before the first disk change:
 

@@ -196,11 +196,13 @@
           // The ProRes engine's power-up rows (chips with the T6041 engine),
           // read from the stub's kernel like the rest and never shipped. A
           // kernel the reader does not understand leaves ProRes off.
-          if ProResInitFirmware.applies(toChipID: source.chipID) {
+          if let proresName = ProResInitFirmware.name(forChipID: source.chipID) {
             do {
-              if let rows = try ProResInitFirmware.extract(from: decoded.bytes) {
+              if let rows = try ProResInitFirmware.extract(
+                from: decoded.bytes, chipID: source.chipID)
+              {
                 try merge(
-                  [ProResInitFirmware.name: rows], source: "stub:kernel", into: &outputs,
+                  [proresName: rows], source: "stub:kernel", into: &outputs,
                   sources: &sources)
               } else {
                 InstallerLog.record(.error, "ProRes initialization rows not in this kernel.")

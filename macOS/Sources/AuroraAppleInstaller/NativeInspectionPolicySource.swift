@@ -119,7 +119,7 @@
           },
           "j413": {
             "expert": false,
-            "minimum": "12.4"
+            "minimum": "27.2"
           },
           "j414c": {
             "expert": false,
@@ -131,7 +131,7 @@
           },
           "j415": {
             "expert": false,
-            "minimum": "13.4"
+            "minimum": "27.2"
           },
           "j416c": {
             "expert": false,
@@ -159,7 +159,7 @@
           },
           "j473": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "27.2"
           },
           "j474s": {
             "expert": false,
@@ -175,7 +175,7 @@
           },
           "j493": {
             "expert": false,
-            "minimum": "12.4"
+            "minimum": "27.2"
           },
           "j504": {
             "expert": false,
@@ -235,7 +235,7 @@
           },
           "j616c": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "27.2"
           },
           "j616s": {
             "expert": false,
@@ -315,7 +315,7 @@
           },
           "j873g": {
             "expert": false,
-            "minimum": "27.0"
+            "minimum": "27.2"
           },
           "j873s": {
             "expert": false,
@@ -362,7 +362,6 @@
               "j614c",
               "j614s",
               "j615",
-              "j616c",
               "j616s",
               "j623",
               "j624",
@@ -374,17 +373,6 @@
             ],
             "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
             "version": "26.6.2"
-          },
-          {
-            "expert": false,
-            "minimumBoot": "mBoot-20457.1.29",
-            "minimumMacOS": "27.0",
-            "minimumRecovery": "26.1.428.0.0,0",
-            "models": [
-              "j873g"
-            ],
-            "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/afcfc88e-bbe6-44bf-a5da-07c56eebc06c/UniversalMac_27.0_26A428_Restore.ipsw",
-            "version": "27.0"
           },
           {
             "expert": false,
@@ -481,7 +469,14 @@
             "minimumMacOS": "27.2",
             "minimumRecovery": "26.2.123.0.0,0",
             "models": [
+              "j274",
+              "j313",
+              "j413",
+              "j415",
+              "j473",
+              "j493",
               "j516s",
+              "j616c",
               "j704",
               "j714c",
               "j714s",
@@ -491,6 +486,7 @@
               "j775d",
               "j813",
               "j815",
+              "j873g",
               "j873s"
             ],
             "pin": {

@@ -70,14 +70,17 @@
       ])
     }
 
-    static func receipt(stage1: Data = earlierObject, stage2Path: String = "m1n1/boot.bin")
-      throws -> Data
-    {
-      try json([
+    static func receipt(
+      stage1: Data = earlierObject, stage2Path: String = "m1n1/boot.bin",
+      executeWindowSize: UInt64? = nil
+    ) throws -> Data {
+      var fields: [String: Any] = [
         "schema": 1, "status": "installed", "mode": "macho", "stage2Path": stage2Path,
         "stage1SHA256": NativeStubFileStore.hash(stage1),
         "stage2SHA256": NativeStubFileStore.hash(stage2), "recoveryAccountRequired": true,
-      ])
+      ]
+      if let executeWindowSize { fields["executeWindowSize"] = executeWindowSize }
+      return try json(fields)
     }
 
     static func records(
@@ -298,15 +301,26 @@
       var manifest =
         try JSONSerialization.jsonObject(with: Self.manifest(files: files)) as! [String: Any]
       manifest["modes"] = ["macho": ["espPath": "m1n1/boot-ctxr.bin"]]
-      let current = try Self.records(
-        configuration: Self.configuration(stage2Path: "m1n1/boot-ctxr.bin"),
-        manifest: Self.json(manifest),
-        receipt: Self.receipt(stage1: candidate.enrolled, stage2Path: "m1n1/boot-ctxr.bin"))
+      func records(manifest: Data? = nil, window: UInt64? = ExecuteWindow.size) throws
+        -> NativeStage1UpdateRecords
+      {
+        try Self.records(
+          configuration: Self.configuration(stage2Path: "m1n1/boot-ctxr.bin"),
+          manifest: manifest,
+          receipt: Self.receipt(
+            stage1: candidate.enrolled, stage2Path: "m1n1/boot-ctxr.bin",
+            executeWindowSize: window))
+      }
+      let current = try records(manifest: Self.json(manifest))
       XCTAssertEqual(NativeStage1Update.decide(candidate, records: current), .unchanged)
+      // The same object recorded without the whole window was enrolled unpadded,
+      // so a Reset refuses it: enroll it again, padded.
+      for window: UInt64? in [nil, 4 << 20] {
+        let unpadded = try records(manifest: Self.json(manifest), window: window)
+        XCTAssertEqual(NativeStage1Update.decide(candidate, records: unpadded), .update)
+      }
       // Enrolled, but an unfinished update left another object for Recovery.
-      let leftover = try Self.records(
-        configuration: Self.configuration(stage2Path: "m1n1/boot-ctxr.bin"),
-        receipt: Self.receipt(stage1: candidate.enrolled, stage2Path: "m1n1/boot-ctxr.bin"))
+      let leftover = try records()
       XCTAssertEqual(NativeStage1Update.decide(candidate, records: leftover), .restage)
     }
 

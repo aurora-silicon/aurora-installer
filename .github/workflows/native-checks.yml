@@ -177,7 +177,7 @@ jobs:
           assert (release/'catalog.json').read_bytes()==(profiles/'fedora-gnome/catalog.json').read_bytes()
           PYPROFILES
           python3 - "$app/Contents/Resources" "$PWD/Resources" <<'PYRESOURCES'
-          import json, sys
+          import json, os, sys
           from pathlib import Path
           bundled = Path(sys.argv[1])
           source = Path(sys.argv[2])
@@ -189,9 +189,13 @@ jobs:
           assert bundled_i18n == expected_i18n and len(bundled_i18n) == 40, (len(bundled_i18n), len(expected_i18n))
           en = json.loads((bundled / 'OmarchyI18n/en.json').read_text())
           assert 'greeter.tagline' in en and 'progress.tipLine' in en
-          expected_flavour = sorted(p.name for p in (source / 'Flavours/Omarchy').iterdir())
-          bundled_flavour = sorted(p.name for p in (bundled / 'Flavours/Omarchy').iterdir())
-          assert bundled_flavour == expected_flavour and 'THIRD_PARTY_NOTICES-Omarchy.txt' in bundled_flavour
+          # build-app.sh bundles Flavours/<Name> only for that flavour's build.
+          if os.environ.get('AURORA_FLAVOUR', 'aurora') == 'omarchy':
+              expected_flavour = sorted(p.name for p in (source / 'Flavours/Omarchy').iterdir())
+              bundled_flavour = sorted(p.name for p in (bundled / 'Flavours/Omarchy').iterdir())
+              assert bundled_flavour == expected_flavour and 'THIRD_PARTY_NOTICES-Omarchy.txt' in bundled_flavour
+          else:
+              assert not (bundled / 'Flavours').exists(), sorted((bundled / 'Flavours').iterdir())
           PYRESOURCES
           bash Packaging/check-download-size.sh "$app" \
             | tee "$RUNNER_TEMP/installer-ci/app-size.log"

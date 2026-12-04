@@ -1,6 +1,6 @@
 {
  "captured": "2026-11-01",
- "description": "The M2 capture of 2026-11-01 with its Linux root partition shrunk by 17 GB from Linux (38 GB used of 60.9 GB), leaving a free extent before the Recovery container: side by side without touching macOS",
+ "description": "The M2 capture of 2026-11-01 with its Linux root partition shrunk by 21 GB from Linux (38 GB used of 60.9 GB), leaving a free extent before the Recovery container: side by side without touching macOS",
  "device_identifier": "apple,j413",
  "disk": {
   "block_size": 4096,
@@ -177,7 +177,7 @@
    {
     "index": 6,
     "offset": 184733048832,
-    "size": 43898150912,
+    "size": 39603183616,
     "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
     "uuid": "00000000-0000-4000-8000-000000000017"
    },
@@ -217,8 +217,8 @@
  "firmware": {
   "stub_iboot": "iBoot-8422.141.2",
   "stub_os": "13.5",
-  "system_iboot": "mBoot-18000.161.10",
-  "system_os": "26.6.2"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple MacBook Air (13-inch, M2, 2022)",
  "name": "m2-shrunk-synthetic",

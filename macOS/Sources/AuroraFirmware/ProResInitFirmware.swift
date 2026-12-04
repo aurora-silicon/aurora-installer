@@ -31,15 +31,15 @@ import Foundation
 /// One with a selector but missing, damaged or duplicate tables is an error,
 /// with no fallback table. Errors never carry offsets, masks or values.
 public enum ProResInitFirmware {
-  /// The vendor firmware path the driver requests.
+  /// The default vendor firmware path (T6041).
   public static let name = "apple/prores-t6041-init.bin"
-  /// The chips whose SoC carries the T6041 ProRes engine these rows set up:
-  /// T6040 (M4 Pro) and T6041 (M4 Max) share it. Kernel caches for other
-  /// chips carry the T6041 tables too, so the installer collects them only on
-  /// a Mac with one of these chips, from the chip ID it already reads, never
-  /// from a board list. asahi_firmware/prores.py `CHIPS` is the same set;
-  /// ProResInitFirmwareTests fails if the two drift.
-  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041]
+  /// The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
+  /// (M4 Pro/Max) share the T6041 layout, and T8132 (M4) has its own 82/80/48
+  /// layout. Kernel caches carry tables for multiple chips, so rows are
+  /// collected only on a Mac with one of these chips, from the chip ID it
+  /// already reads, never from a board list. asahi_firmware/prores.py `CHIPS`
+  /// is the same set; ProResInitFirmwareTests fails if the two drift.
+  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x8132]
 
   public static func applies(toChipID chipID: UInt64) -> Bool { chipIDs.contains(chipID) }
   static let filesetEntry = "com.apple.driver.AppleProResHW"
@@ -54,7 +54,13 @@ public enum ProResInitFirmware {
     let offsetLimit: UInt64
   }
 
-  /// The APRI v1 blocks, in the order the driver applies them.
+  struct Profile {
+    let name: String
+    let soc: UInt32
+    let blocks: [Block]
+  }
+
+  /// The APRI v1 blocks for T6041, in the order the driver applies them.
   static let blocks = [
     Block(
       identifier: 1, label: "SCODEC-system", family: "scodec_sys", count: 82, offsetLimit: 0x4000),
@@ -64,6 +70,30 @@ public enum ProResInitFirmware {
       offsetLimit: 0x100_0000),
   ]
 
+  static let t8132Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", family: "scodec_sys", count: 82, offsetLimit: 0x4000),
+    Block(identifier: 2, label: "ProRes core", family: "prores", count: 80, offsetLimit: 0x4000),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", family: "af_scodecaxi2af", count: 48,
+      offsetLimit: 0x100_0000),
+  ]
+
+  static func profile(forChipID chipID: UInt64) -> Profile? {
+    switch chipID {
+    case 0x6040, 0x6041:
+      return Profile(name: "apple/prores-t6041-init.bin", soc: 0x6041, blocks: blocks)
+    case 0x8132:
+      return Profile(name: "apple/prores-t8132-init.bin", soc: 0x8132, blocks: t8132Blocks)
+    default:
+      return nil
+    }
+  }
+
+  public static func name(forChipID chipID: UInt64) -> String? {
+    profile(forChipID: chipID)?.name
+  }
+
   public enum Failure: Error, Equatable, CustomStringConvertible {
     case malformed(String)
     case candidates(block: String, found: Int)
@@ -72,7 +102,7 @@ public enum ProResInitFirmware {
       switch self {
       case .malformed(let what): "malformed AppleProResHW image: \(what)"
       case .candidates(let block, let found):
-        "\(block): expected one T6041 table, found \(found)"
+        "\(block): expected one ProRes table, found \(found)"
       }
     }
   }
@@ -84,15 +114,17 @@ public enum ProResInitFirmware {
   }
 
   /// The APRI container for `kernel` (an unwrapped kernel collection or a
-  /// thin AppleProResHW image), or nil when it has no T6041 ProRes engine.
-  public static func extract(from kernel: Data) throws -> Data? {
+  /// thin AppleProResHW image) for `chipID`, or nil when it has no matching
+  /// ProRes engine.
+  public static func extract(from kernel: Data, chipID: UInt64 = 0x6041) throws -> Data? {
+    guard let profile = profile(forChipID: chipID) else { return nil }
     let bytes = [UInt8](kernel)
     guard let image = try appleProResHW(bytes) else { return nil }
     let figs = image.figs()
     var selected = [[Row]]()
     var selectors = 0
-    for block in blocks {
-      let (found, tables) = try candidates(image, block, figs)
+    for block in profile.blocks {
+      let (found, tables) = try candidates(image, block, figs, soc: profile.soc)
       selectors += found
       selected.append(contentsOf: tables.prefix(1))
       if found > 0 && tables.count != 1 {
@@ -100,22 +132,22 @@ public enum ProResInitFirmware {
       }
     }
     if selectors == 0 { return nil }
-    guard selected.count == blocks.count else {
-      let missing = blocks.count - selected.count
-      throw Failure.malformed("\(missing) T6041 block(s) without a selector")
+    guard selected.count == profile.blocks.count else {
+      let missing = profile.blocks.count - selected.count
+      throw Failure.malformed("\(missing) ProRes block(s) without a selector")
     }
-    return container(selected)
+    return container(selected, profile: profile)
   }
 
-  static func container(_ tables: [[Row]]) -> Data {
+  static func container(_ tables: [[Row]], profile: Profile) -> Data {
     var out = Data("APRI".utf8)
     func put(_ value: UInt32) {
       withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
     }
     put(1)
-    put(soc)
-    put(UInt32(blocks.count))
-    for (block, rows) in zip(blocks, tables) {
+    put(profile.soc)
+    put(UInt32(profile.blocks.count))
+    for (block, rows) in zip(profile.blocks, tables) {
       put(block.identifier)
       put(UInt32(rows.count))
       for row in rows {
@@ -383,11 +415,12 @@ public enum ProResInitFirmware {
     return decoded.count == 1 ? decoded.first : nil
   }
 
-  /// How many T6041 selectors the family has, and the distinct tables they
+  /// How many selectors for `soc` the family has, and the distinct tables they
   /// select that decode cleanly.
   static func candidates(
     _ image: Image, _ block: Block,
-    _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)]
+    _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)],
+    soc: UInt32 = Self.soc
   ) throws -> (selectors: Int, tables: [[Row]]) {
     var tables = [UInt64: Symbol]()
     for symbol in image.symbols where matches(symbol.name, family: block.family, suffix: ".figs") {
