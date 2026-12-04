@@ -1,13 +1,12 @@
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import Foundation
+import RecoveryAccountCore
 
-/// How a Developer mode stub boots, as the Developer setup screen offers it
-/// (Ryan 12-01 23:58).
+/// How a Developer mode stub boots, as the Developer setup screen offers it.
 enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
-  /// Aura Stage 1 only: it waits in the Aura proxy for a host.
-  case proxyOnly
-  /// Aura Stage 1 and Stage 2: the host chainloads its own build.
+  /// Aura Stage 1 and Stage 2: drops into the Aura proxy or chainloads your
+  /// own build from the host.
   case chainload
   /// A regular distribution install, plus aura's `aura-proxy` marker so the
   /// developer can drop into the proxy at any boot.
@@ -17,7 +16,6 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
 
   var title: String {
     switch self {
-    case .proxyOnly: "Proxy only (Stage 1)"
     case .chainload: "Chainload (+ Stage 2)"
     case .install: "Install"
     }
@@ -25,8 +23,8 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
 
   var help: String {
     switch self {
-    case .proxyOnly: "Stage 1 only. Boots into the Aura proxy and waits for a host."
-    case .chainload: "Stage 1 + Stage 2. Chainloads your own build from the host."
+    case .chainload:
+      "Stage 1 + Stage 2. Drops into the Aura proxy or chainloads your own build from the host."
     case .install:
       "A regular install, plus the aura-proxy marker so you can drop into the proxy any time."
     }
@@ -35,7 +33,6 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
   /// The engine's `DeveloperInstallMode` value for this boot mode.
   var installMode: DeveloperInstallMode {
     switch self {
-    case .proxyOnly: .proxyOnly
     case .chainload: .chainload
     case .install: .installWithProxyMarker
     }
@@ -49,7 +46,6 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
 
   func primaryAction(allowsDistributionPicker: Bool) -> String {
     switch self {
-    case .proxyOnly: "Set Up Proxy Stub"
     case .chainload: "Set Up Chainload Stub"
     case .install: allowsDistributionPicker ? "Choose a Distribution" : "Continue to Omarchy"
     }
@@ -58,7 +54,6 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
   /// The real `aurora-installer` arguments parsed by `DeveloperMode`.
   var commandLineFlags: String {
     switch self {
-    case .proxyOnly: "--proxy"
     case .chainload: "--chainload"
     case .install: "--proxy-marker"
     }
@@ -71,7 +66,7 @@ enum DeveloperBootMode: String, CaseIterable, Identifiable, Sendable {
   /// The step bar for this task.
   var stepBar: [StepBarItem] {
     switch self {
-    case .proxyOnly, .chainload:
+    case .chainload:
       [
         StepBarItem(title: PlainLanguage.developerStepSetUp, steps: [.choose]),
         StepBarItem(title: PlainLanguage.developerStepInstall, steps: [.review, .install]),
@@ -116,6 +111,9 @@ struct DeveloperSetupRequest: Equatable, Sendable {
   var mode: DeveloperBootMode
   var stubName: String
   var stubSize: String
+  /// Optional path to a custom Aura Stage 1 Mach-O boot object, or empty to
+  /// use the release's bundled Stage 1.
+  var customStage1Path: String = ""
 
   /// The version or build the engine is asked for, or nil for the default.
   var requestedStub: String? {
@@ -126,29 +124,57 @@ struct DeveloperSetupRequest: Equatable, Sendable {
     return stub.isDefault ? nil : stub.request
   }
 
-  /// "aurora-installer …": the real command line that asks for the same setup.
-  var commandLine: String {
-    var parts = [String]()
-    if let requestedStub { parts.append("--stub-version \(requestedStub)") }
-    parts.append(mode.commandLineFlags)
+  /// Trimmed custom Aura Stage 1 path, or nil for the bundled Stage 1.
+  var requestedStage1Path: String? {
+    let trimmed = customStage1Path.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  /// The real `aurora-installer` arguments that ask for the same setup, unquoted.
+  var commandArguments: [String] {
+    var arguments = [String]()
+    if let requestedStub { arguments += ["--stub-version", requestedStub] }
+    arguments.append(mode.commandLineFlags)
+    if let stage1 = requestedStage1Path { arguments += ["--stage1", stage1] }
     if let cleaned = DeveloperStubLayout.sanitizedStubName(stubName),
       cleaned != DeveloperStubLayout.defaultStubName
     {
-      parts.append("--stub-name \"\(cleaned)\"")
+      arguments += ["--stub-name", cleaned]
     }
-    return parts.joined(separator: " ")
+    return arguments
   }
 
-  /// The stub this request picks: the row and, for Custom, what was typed.
+  /// "aurora-installer …" after the program name: the arguments as one POSIX
+  /// shell line. The screen shows it and Copy puts it on the clipboard, so
+  /// both always carry the same arguments.
+  var commandLine: String {
+    commandArguments.map(Self.shellQuoted).joined(separator: " ")
+  }
+
+  /// POSIX single-quote escaping, preserving quotes, spaces and shell
+  /// metacharacters in custom stub names, versions and Stage 1 paths.
+  static func shellQuoted(_ argument: String) -> String {
+    let isSafe =
+      !argument.isEmpty
+      && argument.allSatisfy { char in
+        char.isASCII && (char.isLetter || char.isNumber || "-./:@_".contains(char))
+      }
+    if isSafe { return argument }
+    return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
+  /// The stub and optional custom Stage 1 this request picks.
   var stubPick: DeveloperStubPick {
-    DeveloperStubPick(option: stub.id, requested: requestedStub)
+    DeveloperStubPick(
+      option: stub.id, requested: requestedStub, stage1: requestedStage1Path)
   }
 }
 
-/// A stub pick. A check and the "at my own risk" tick each belong to one.
+/// A stub and Stage 1 pick. A check and the "at my own risk" tick belong to one.
 struct DeveloperStubPick: Hashable, Sendable {
   var option: String
   var requested: String?
+  var stage1: String? = nil
 }
 
 /// What the backend says about a stub pick, in the screen's words.
@@ -334,6 +360,15 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
   /// Software Update catalog (`NativeStubOverride.customChoice`), matching
   /// `#285`'s warn-before-block contract.
   func check(_ request: DeveloperSetupRequest) async -> DeveloperStubCheck {
+    if let stage1 = request.requestedStage1Path {
+      do {
+        _ = try MachOBootObject.loadCustomStage1(at: URL(fileURLWithPath: stage1))
+      } catch {
+        return DeveloperStubCheck(
+          refusal: (error as? LocalizedError)?.errorDescription ?? "\(error)",
+          caution: nil, needsConfirm: false)
+      }
+    }
     guard let requested = request.requestedStub else {
       return DeveloperStubCheck(refusal: nil, caution: nil, needsConfirm: false)
     }
@@ -376,5 +411,6 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
     DeveloperMode.shared.stubName =
       DeveloperStubLayout.sanitizedStubName(request.stubName)
       ?? DeveloperStubLayout.defaultStubName
+    DeveloperMode.shared.customStage1Path = request.requestedStage1Path
   }
 }

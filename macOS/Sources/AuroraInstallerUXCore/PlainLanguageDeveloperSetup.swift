@@ -35,6 +35,10 @@
     public static let developerStubNameLabel = "Startup Options name"
     public static let developerStubNameDefault = "Aurora Developer"
     public static let developerStubSizeLabel = "Stub size"
+    public static let developerStage1Label = "Aura Stage 1"
+    public static let developerStage1Prompt = "Bundled default (.macho)"
+    public static let developerStage1Choose = "Choose…"
+    public static let developerStage1Clear = "Use bundled"
     public static let developerSameAs = "Same as:"
     public static let developerFooter =
       "Not for daily use. You can remove it later from Installation."
@@ -43,6 +47,7 @@
     public static let developerToolsSection = "Developer tools"
     public static let developerChannelTool = "Release channel"
     public static let developerChannelToolDetail = "Change it in the Release Channel menu."
+    public static let developerReplaceStage1Tool = "Replace or Update Aura Stage 1…"
     public static let developerEraseTool = "Erase a Stub or Installation…"
 
     /// The step bar's names for each developer task.

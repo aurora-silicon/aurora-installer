@@ -2,6 +2,7 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import RecoveryAccountCore
   import XCTest
 
   @testable import AuroraAppleInstallerTrustCore
@@ -82,6 +83,74 @@
           "digest": SHA256Digest.prefixedHex(SHA256.hash(data: fixture.restoreImageBytes)),
           "size_bytes": fixture.restoreImageBytes.count,
         ])
+    }
+
+    func testADeveloperStage1TravelsAsAPrivateArtifactNamedInTheManifest() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      let source = fixture.root.appendingPathComponent("my-stage1.macho")
+      try object.write(to: source)
+      let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+      _ = try await ClosedEngineProcessAdapter().execute(
+        fixture.request,
+        approval: fixture.approval,
+        authorization: GrantedEngineAuthorization(),
+        process: ClosedEngineHandoffProcess(
+          assets: fixture.assets,
+          handoffDirectory: fixture.handoffDirectory,
+          submitter: submitter,
+          authorization: try machineOwnerAuthorization(),
+          restoreImage: fixture.restoreImage,
+          recoveryTemplate: nil,
+          developerStage1URL: source
+        )
+      )
+      let recordedSnapshot = await submitter.snapshot
+      let snapshot = try XCTUnwrap(recordedSnapshot)
+      XCTAssertTrue(snapshot.packageFileNames.contains(MachOBootObject.customStage1FileName))
+      XCTAssertEqual(snapshot.customStage1, object)
+      XCTAssertEqual(snapshot.customStage1Mode, 0o400)
+      let manifest = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: snapshot.manifest) as? [String: Any])
+      XCTAssertEqual(
+        manifest["custom_stage1"] as? [String: AnyHashable],
+        [
+          "file_name": MachOBootObject.customStage1FileName,
+          "digest": SHA256Digest.prefixedHex(SHA256.hash(data: object)),
+          "size_bytes": object.count,
+        ])
+    }
+
+    func testADeveloperStage1ThatIsNotAStage1ObjectStopsBeforeSubmission() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let raw = fixture.root.appendingPathComponent("boot.bin")
+      try NativeMachOStage1Tests.customRaw().write(to: raw)
+      for stage1 in [raw, fixture.root.appendingPathComponent("missing.macho")] {
+        let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+        await assertThrows(
+          try await ClosedEngineProcessAdapter().execute(
+            fixture.request,
+            approval: fixture.approval,
+            authorization: GrantedEngineAuthorization(),
+            process: ClosedEngineHandoffProcess(
+              assets: fixture.assets,
+              handoffDirectory: fixture.handoffDirectory,
+              submitter: submitter,
+              authorization: try machineOwnerAuthorization(),
+              restoreImage: fixture.restoreImage,
+              recoveryTemplate: nil,
+              developerStage1URL: stage1
+            )
+          )
+        ) { _ in }
+        let submissionCount = await submitter.submissionCount
+        XCTAssertEqual(submissionCount, 0)
+        XCTAssertTrue(
+          try FileManager.default.contentsOfDirectory(atPath: fixture.handoffDirectory.path).isEmpty
+        )
+      }
     }
 
     func testAMissingOrLinkedDecoderStopsBeforeSubmission() async throws {
@@ -616,6 +685,8 @@
     let packageFileNames: [String]
     let restoreImage: Data
     let restoreImageMode: mode_t
+    let customStage1: Data?
+    let customStage1Mode: mode_t?
 
     init(handoff: PreparedEngineHandoff) throws {
       packageURL = handoff.packageURL
@@ -638,6 +709,10 @@
       ).sorted()
       restoreImage = try Data(contentsOf: handoff.restoreImageURL)
       restoreImageMode = try Self.mode(handoff.restoreImageURL)
+      let custom = handoff.packageURL.appendingPathComponent(
+        MachOBootObject.customStage1FileName)
+      customStage1 = try? Data(contentsOf: custom)
+      customStage1Mode = customStage1 == nil ? nil : try Self.mode(custom)
     }
 
     private static func mode(_ url: URL) throws -> mode_t {

@@ -116,7 +116,8 @@
         recoveryTemplate: recoveryTemplate,
         stubOverride: prepared.stubOverride,
         developerInstallMode: prepared.developerInstallMode,
-        developerStubName: prepared.developerStubName
+        developerStubName: prepared.developerStubName,
+        developerStage1URL: prepared.developerStage1URL
       )
       return try await execute(
         prepared,

@@ -9,11 +9,12 @@
   @MainActor
   final class DeveloperSetupTests: XCTestCase {
     private func request(
-      _ stub: DeveloperStubOption, custom: String = "", mode: DeveloperBootMode = .proxyOnly
+      _ stub: DeveloperStubOption, custom: String = "", mode: DeveloperBootMode = .chainload,
+      stage1: String = ""
     ) -> DeveloperSetupRequest {
       DeveloperSetupRequest(
         stub: stub, customStub: custom, mode: mode, stubName: "Aurora Developer",
-        stubSize: "2.5 GB")
+        stubSize: "2.5 GB", customStage1Path: stage1)
     }
 
     func testTheSelectorMatchesEachBoardsRealPolicyAndNeverOffersUnsupportedStubs() {
@@ -52,12 +53,15 @@
 
     func testTheCommandLineMatchesTheChoice() {
       let options = SimulatedDeveloperSetup().stubOptions
-      XCTAssertEqual(request(options[0]).commandLine, "--proxy")
+      XCTAssertEqual(request(options[0]).commandLine, "--chainload")
       XCTAssertEqual(
         request(options[1], mode: .chainload).commandLine, "--stub-version 27.2 --chainload")
       XCTAssertEqual(
         request(.custom, custom: "26.6", mode: .install).commandLine,
         "--stub-version 26.6 --proxy-marker")
+      XCTAssertEqual(
+        request(options[0], mode: .chainload, stage1: "/tmp/aura-boot.macho").commandLine,
+        "--chainload --stage1 /tmp/aura-boot.macho")
     }
 
     func testOnlyInstallGoesOnToTheChooserAndHasASpaceStep() {
@@ -68,12 +72,12 @@
       }
     }
 
-    func testTheLiveInstallerSupportsAllThreeDeveloperModesAndStubLayout() {
+    func testTheLiveInstallerSupportsBothDeveloperModesAndStubLayout() {
       let live = LiveDeveloperSetup()
-      XCTAssertEqual(DeveloperBootMode.allCases.filter { live.supports($0) }.count, 3)
+      XCTAssertEqual(DeveloperBootMode.allCases.filter { live.supports($0) }.count, 2)
       XCTAssertTrue(live.setsStubLayout)
       let simulated = SimulatedDeveloperSetup()
-      XCTAssertEqual(DeveloperBootMode.allCases.filter { simulated.supports($0) }.count, 3)
+      XCTAssertEqual(DeveloperBootMode.allCases.filter { simulated.supports($0) }.count, 2)
     }
 
     func testTheSimulatedCheckRefusesCautionsAndAsksForTheTick() async {
@@ -198,9 +202,33 @@
     func testTheModesUseRyansNames() {
       XCTAssertEqual(
         DeveloperBootMode.allCases.map(\.title),
-        ["Proxy only (Stage 1)", "Chainload (+ Stage 2)", "Install"])
+        ["Chainload (+ Stage 2)", "Install"])
       XCTAssertEqual(PlainLanguage.developerStubNameDefault, "Aurora Developer")
       XCTAssertEqual(AuraProxyMarker.fileName, "aura-proxy")
+    }
+
+    func testCustomStage1PathAndCopyRules() {
+      let mode = DeveloperMode()
+      mode.isOn = true
+      mode.customStage1Path = " /tmp/custom-stage1.macho "
+      XCTAssertEqual(mode.customStage1Path, "/tmp/custom-stage1.macho")
+      XCTAssertEqual(
+        DeveloperMode.stage1Argument(["aurora-installer", "--stage1", "/tmp/a.macho"]),
+        "/tmp/a.macho")
+      XCTAssertEqual(
+        DeveloperMode.stage1Argument(["aurora-installer", "--stage1=/tmp/b.bin"]),
+        "/tmp/b.bin")
+      mode.isOn = false
+      XCTAssertNil(mode.customStage1Path)
+      for text in [
+        PlainLanguage.developerStage1Label, PlainLanguage.developerStage1Prompt,
+        PlainLanguage.developerStage1Choose, PlainLanguage.developerStage1Clear,
+        PlainLanguage.developerReplaceStage1Tool,
+      ] {
+        XCTAssertFalse(text.contains("!"), text)
+        XCTAssertFalse(text.contains("'"), text)
+        XCTAssertFalse(text.contains("\n"), text)
+      }
     }
 
     func testDeveloperModeUsesTheDeveloperColourInEveryFlavour() {

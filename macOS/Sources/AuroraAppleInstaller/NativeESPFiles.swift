@@ -12,7 +12,7 @@
     let archive: IPSWArchive
     var entries: [Entry]
     let icon: IPSWArchiveMember
-    let stage1: Data
+    var stage1: Data
     /// aura's Mach-O boot object for `stage1`, enrolled instead of it. Every
     /// plan that installs a new Stage 1 has one.
     var stage1MachO: Data? = nil
@@ -111,6 +111,31 @@
         executeWindow: boot.executeWindow, expandedStage1Bytes: boot.expandedStage1Bytes,
         secureStage1MachO: secureMachO, windowMilliseconds: boot.windowMilliseconds,
         firmware: firmware, usesLegacyStage1: legacy)
+    }
+
+    /// Developer mode's custom Mach-O Stage 1 in place of the release's. It
+    /// gets the fill and Mach-O checks `NativeBootChain.admit` gives the
+    /// bundled object, so the preflight refuses a bad one before any disk change.
+    ///
+    /// The release's secure-flavour object goes too, with its ESP file, which
+    /// Recovery would otherwise put in its payload: it carries the bundled
+    /// Stage 1, so an owner-key setup would enroll that instead of the one the
+    /// developer chose. Recovery then gives the owner's key only to a custom
+    /// object with its own key block, and refuses that choice otherwise.
+    mutating func useCustomStage1(_ object: Data) throws {
+      guard !usesLegacyStage1 else { throw NativeBootChainError.invalidStage1 }
+      let raw = try MachOBootObject.extractRaw(object)
+      let expanded = try NativeBootChain.checkStage1Object(
+        object, raw: raw, path: stage2Path, windowMilliseconds: windowMilliseconds,
+        executeWindow: executeWindow)
+      stage1 = raw
+      stage1MachO = object
+      expandedStage1Bytes = expanded
+      secureStage1MachO = nil
+      let secure = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+      entries.removeAll {
+        $0.member.name == NativeBootChain.secureStage1MachO || $0.path == secure
+      }
     }
 
     static func safeFATPath(_ path: String) -> Bool {
@@ -241,12 +266,15 @@
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
       guard
-        let plan = try await NativeESPPayloadPlan.make(
+        var plan = try await NativeESPPayloadPlan.make(
           metadata: metadata, archive: archive,
           device: package.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0],
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
+      if let customURL = package.customStage1URL {
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
+      }
       return NativeESPFilesExecution(
         package: package, approved: approved, plan: plan,
         owner: owner, environment: environment, disks: disks)

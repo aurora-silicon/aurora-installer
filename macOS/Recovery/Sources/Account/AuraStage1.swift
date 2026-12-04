@@ -338,7 +338,8 @@ public enum MachOBootObject {
     guard !raw.isEmpty, filled.count == raw.count, UInt64(raw.count) <= code.filesize else {
       throw Invalid(reason: "it does not carry this Stage 1")
     }
-    guard entry == code.vmaddr + rawEntryOffset else {
+    // `layout` checked `entry >= code.vmaddr`; the sum could overflow.
+    guard entry - code.vmaddr == rawEntryOffset else {
       throw Invalid(reason: "it does not enter this Stage 1 at its entry point")
     }
     let start = Int(code.fileoff)
@@ -349,6 +350,72 @@ public enum MachOBootObject {
     var result = object
     result.replaceSubrange(start..<end, with: filled)
     return result
+  }
+
+  /// File name used when a Developer mode handoff carries a custom Stage 1.
+  public static let customStage1FileName = "custom-stage1.macho"
+  public static let maximumCustomStage1Bytes: UInt64 = 64 << 20
+
+  /// Extracts the embedded raw Aura Stage 1 image from `__TEXT_EXEC` of a
+  /// Mach-O Stage 1 boot object, checking that it holds one complete version 1
+  /// configuration block and only zero padding follows its `STACKBOT` trailer.
+  /// The installer still fills it and the object before any disk change
+  /// (`NativeESPPayloadPlan.useCustomStage1`), as it does the bundled ones.
+  public static func extractRaw(_ object: Data) throws -> Data {
+    let (segments, entry) = try layout(object)
+    let code = segments["__TEXT_EXEC"]!
+    // `layout` checked `entry >= code.vmaddr`; the sum could overflow for an
+    // untrusted segment address.
+    guard entry - code.vmaddr == rawEntryOffset else {
+      throw Invalid(reason: "it does not enter Stage 1 at its expected entry point")
+    }
+    let start = Int(code.fileoff)
+    let length = Int(code.filesize)
+    guard start >= 0, length > 8, start + length <= object.count else {
+      throw Invalid(reason: "__TEXT_EXEC is truncated")
+    }
+    let slice = object.subdata(in: start..<(start + length))
+    let trailer = Data("STACKBOT".utf8)
+    guard let range = slice.range(of: trailer, options: .backwards) else {
+      throw Invalid(reason: "Stage 1 trailer not found in __TEXT_EXEC")
+    }
+    let rawEnd = range.upperBound
+    guard slice[rawEnd..<slice.endIndex].allSatisfy({ $0 == 0 }) else {
+      throw Invalid(reason: "unexpected non-zero bytes after Stage 1 trailer")
+    }
+    let raw = Data(slice.prefix(rawEnd))
+    // The single, complete version 1 block the installer fills
+    // (`NativeBootChain.fillStage1`): magic, 240 bytes of fields and a CRC-32,
+    // all before the trailer.
+    let magic = Stage1Configuration.magic
+    let blockBytes = magic.count + Stage1Configuration.pathRange.upperBound + 4
+    guard let block = raw.range(of: magic),
+      raw.range(of: magic, in: (block.lowerBound + 1)..<raw.endIndex) == nil,
+      raw.count >= trailer.count + blockBytes,
+      block.lowerBound <= raw.count - trailer.count - blockBytes
+    else { throw Invalid(reason: "it has no single complete Stage 1 configuration block") }
+    guard raw[block.upperBound..<(block.upperBound + 4)].elementsEqual([1, 0, 0, 0]) else {
+      throw Invalid(reason: "its Stage 1 configuration block version is not supported")
+    }
+    return raw
+  }
+
+  /// Reads and validates a local custom Mach-O Stage 1 file (`<= 64 MiB`).
+  public static func loadCustomStage1(at url: URL) throws -> (machO: Data, raw: Data) {
+    let values = try url.resourceValues(
+      forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard values.isRegularFile == true, values.isSymbolicLink != true else {
+      throw Invalid(reason: "custom Stage 1 must be a regular file")
+    }
+    if let size = values.fileSize, UInt64(max(0, size)) > maximumCustomStage1Bytes {
+      throw Invalid(reason: "custom Stage 1 exceeds 64 MiB")
+    }
+    let data = try Data(contentsOf: url)
+    guard UInt64(data.count) <= maximumCustomStage1Bytes else {
+      throw Invalid(reason: "custom Stage 1 exceeds 64 MiB")
+    }
+    let raw = try extractRaw(data)
+    return (data, raw)
   }
 
   /// The kcrz kmutil should derive for an unpadded object: load address to the
@@ -553,7 +620,7 @@ extension MachOBootObject {
     }
     let (segments, entry) = try layout(object)
     let code = segments["__TEXT_EXEC"]!
-    guard entry == code.vmaddr + rawEntryOffset else {
+    guard entry - code.vmaddr == rawEntryOffset else {
       throw Invalid(reason: "it does not enter aura at its entry point")
     }
     var bytes = [UInt8](object)

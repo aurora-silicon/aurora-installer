@@ -57,6 +57,8 @@
     public let developerInstallMode: DeveloperInstallMode?
     /// Optional Startup Options stub name for a developer install.
     public let developerStubName: String?
+    /// Optional local custom Mach-O Aura Stage 1 binary for Developer mode.
+    public let developerStage1URL: URL?
 
     public init(
       host: AppleSiliconHostInspection,
@@ -69,11 +71,13 @@
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
-      developerStubName: String? = nil
+      developerStubName: String? = nil,
+      developerStage1URL: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
+      self.developerStage1URL = developerStage1URL
       self.host = host
       self.release = release
       self.configuration = configuration
@@ -94,19 +98,23 @@
     public let developerInstallMode: DeveloperInstallMode?
     /// Developer stub Startup Options name (`nil` for normal).
     public let developerStubName: String?
+    /// Custom Mach-O Aura Stage 1 binary carried into the handoff package.
+    public let developerStage1URL: URL?
 
     fileprivate init(
       review: InstallerPlanReview,
       candidateRequest: ClosedEngineCandidateRequest,
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
-      developerStubName: String? = nil
+      developerStubName: String? = nil,
+      developerStage1URL: URL? = nil
     ) {
       self.review = review
       self.candidateRequest = candidateRequest
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
+      self.developerStage1URL = developerStage1URL
     }
   }
 
@@ -194,7 +202,8 @@
         candidateRequest: candidateRequest,
         stubOverride: isFresh ? request.stubOverride : nil,
         developerInstallMode: isFresh ? request.developerInstallMode : nil,
-        developerStubName: isFresh ? request.developerStubName : nil
+        developerStubName: isFresh ? request.developerStubName : nil,
+        developerStage1URL: request.developerStage1URL
       )
     }
   }

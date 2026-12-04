@@ -2,18 +2,21 @@ import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Developer mode's first screen, in place of the chooser: the macOS stub,
-/// how the Mac boots (proxy only, chainload or a regular install with the
-/// `aura-proxy` marker), the stub's name and size, and the developer tools.
-/// Proxy only and Chainload have no distribution picker; Install goes on to
-/// the chooser. The window draws it in the flavour's developer colour.
+/// how the Mac boots (chainload or a regular install with the `aura-proxy`
+/// marker), the stub's name and size, optional custom Aura Stage 1 binary, and
+/// the developer tools. Chainload has no distribution picker; Install goes on
+/// to the chooser. The window draws it in the flavour's developer colour.
 struct DeveloperSetupView: View {
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
   var backend: any DeveloperSetupBackend
-  /// Install continues to the chooser; the others set up the stub.
+  /// Install continues to the chooser; Chainload sets up the stub.
   var onContinue: (DeveloperSetupRequest) -> Void
+  /// Opens the existing-installations flow to replace or update Aura Stage 1.
+  var onReplaceStage1: (() -> Void)?
   /// Opens the removal sheet; nil leaves the tool out.
   var onErase: (() -> Void)?
 
@@ -28,14 +31,16 @@ struct DeveloperSetupView: View {
 
   init(
     device: MacHeaderDisplay, channel: ReleaseChannel? = nil,
-    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .proxyOnly,
+    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .chainload,
     initialStub: DeveloperStubOption? = nil, initialCustomStub: String = "",
-    onContinue: @escaping (DeveloperSetupRequest) -> Void, onErase: (() -> Void)? = nil
+    onContinue: @escaping (DeveloperSetupRequest) -> Void,
+    onReplaceStage1: (() -> Void)? = nil, onErase: (() -> Void)? = nil
   ) {
     self.device = device
     self.channel = channel
     self.backend = backend
     self.onContinue = onContinue
+    self.onReplaceStage1 = onReplaceStage1
     self.onErase = onErase
     _request = State(
       initialValue: DeveloperSetupRequest(
@@ -233,6 +238,7 @@ struct DeveloperSetupView: View {
     VStack(alignment: .leading, spacing: Space.m) {
       labelledField(PlainLanguage.developerStubNameLabel, text: $request.stubName)
       labelledField(PlainLanguage.developerStubSizeLabel, text: $request.stubSize)
+      stage1Field
       if !backend.setsStubLayout {
         Text(PlainLanguage.developerNotAvailable)
           .font(InstallerTheme.caption)
@@ -240,6 +246,40 @@ struct DeveloperSetupView: View {
       }
     }
     .disabled(!backend.setsStubLayout)
+  }
+
+  private var stage1Field: some View {
+    VStack(alignment: .leading, spacing: Space.xs) {
+      SectionLabel(text: PlainLanguage.developerStage1Label)
+      HStack(spacing: Space.s) {
+        TextField(
+          PlainLanguage.developerStage1Label, text: $request.customStage1Path,
+          prompt: Text(PlainLanguage.developerStage1Prompt)
+        )
+        .textFieldStyle(.roundedBorder)
+        .labelsHidden()
+        .autocorrectionDisabled()
+        Button(PlainLanguage.developerStage1Choose) { chooseCustomStage1() }
+          .buttonStyle(.bordered)
+        if request.requestedStage1Path != nil {
+          Button(PlainLanguage.developerStage1Clear) { request.customStage1Path = "" }
+            .buttonStyle(.bordered)
+        }
+      }
+    }
+  }
+
+  private func chooseCustomStage1() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    if let macho = UTType(filenameExtension: "macho") {
+      panel.allowedContentTypes = [macho]
+    }
+    if panel.runModal() == .OK, let url = panel.url {
+      request.customStage1Path = url.path
+    }
   }
 
   private func labelledField(_ label: String, text: Binding<String>) -> some View {
@@ -253,38 +293,20 @@ struct DeveloperSetupView: View {
     }
   }
 
-  /// POSIX single-quote escaping for clipboard copy, preserving quotes, spaces,
-  /// and shell metacharacters in custom stub names and versions.
+  /// POSIX single-quote escaping for one argument (`DeveloperSetupRequest.shellQuoted`).
   nonisolated static func shellQuoted(_ argument: String) -> String {
-    let isSafe =
-      !argument.isEmpty
-      && argument.allSatisfy { char in
-        char.isASCII && (char.isLetter || char.isNumber || "-./:@_".contains(char))
-      }
-    if isSafe { return argument }
-    return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    DeveloperSetupRequest.shellQuoted(argument)
   }
 
-  /// Shell-quoted `aurora-installer …` invocation copied to the clipboard.
+  /// Shell-quoted `aurora-installer …` invocation: what the screen shows and
+  /// Copy puts on the clipboard, from the request's one argument serialization.
   nonisolated static func copyableCommandLine(for request: DeveloperSetupRequest) -> String {
-    var parts = ["aurora-installer"]
-    if let requestedStub = request.requestedStub {
-      parts.append("--stub-version")
-      parts.append(shellQuoted(requestedStub))
-    }
-    parts.append(request.mode.commandLineFlags)
-    if let cleaned = DeveloperStubLayout.sanitizedStubName(request.stubName),
-      cleaned != DeveloperStubLayout.defaultStubName
-    {
-      parts.append("--stub-name")
-      parts.append(shellQuoted(cleaned))
-    }
-    return parts.joined(separator: " ")
+    "aurora-installer " + request.commandLine
   }
 
   /// "Same as: aurora-installer …", for scripting the same setup.
   private var commandLine: some View {
-    let display = "\(PlainLanguage.developerSameAs) aurora-installer \(request.commandLine)"
+    let display = "\(PlainLanguage.developerSameAs) \(Self.copyableCommandLine(for: request))"
     return HStack(alignment: .top, spacing: Space.s) {
       Text(verbatim: display)
         .font(InstallerTheme.technical)
@@ -340,6 +362,15 @@ struct DeveloperSetupView: View {
             .foregroundStyle(flavour.palette.secondaryText.color)
         }
         .accessibilityElement(children: .combine)
+      }
+      if let onReplaceStage1 {
+        Button(PlainLanguage.developerReplaceStage1Tool) {
+          backend.apply(request)
+          onReplaceStage1()
+        }
+        .buttonStyle(InstallerLinkButtonStyle())
+        .disabled(
+          request.requestedStage1Path != nil && stubGate.check(for: request).refusal != nil)
       }
       if let onErase {
         Button(PlainLanguage.developerEraseTool, action: onErase)
@@ -412,7 +443,7 @@ private struct DeveloperOptionButton: View {
   InstallerWindowChrome(developerMode: true, onTurnOffDeveloperMode: {}) {
     DeveloperSetupView(
       device: .simulation, channel: .edge, backend: SimulatedDeveloperSetup(),
-      onContinue: { _ in }, onErase: {})
+      onContinue: { _ in }, onReplaceStage1: {}, onErase: {})
   }
   .installerWindowStyle()
   .frame(width: 840, height: 680)

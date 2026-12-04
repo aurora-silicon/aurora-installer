@@ -268,6 +268,13 @@ struct AuroraAppleInstallerApp: App {
             choosingSystem = false
             generation = UUID()
           }
+        },
+        onReplaceStage1: {
+          // Jump to the installer plan/existing-installations view so the
+          // developer can update or replace an existing stub's Aura Stage 1.
+          selection = InstallerFlavour.current.clampSelection(selection)
+          choosingSystem = false
+          generation = UUID()
         }, onErase: developerErase)
     } else if choosingSystem {
       AuroraWelcomeView(

@@ -2,6 +2,7 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import RecoveryAccountCore
 
   public struct PreparedEngineHandoff: Sendable {
     public let packageURL: URL
@@ -42,6 +43,7 @@
     private let stubOverride: StubOverrideChoice?
     private let developerInstallMode: DeveloperInstallMode?
     private let developerStubName: String?
+    private let developerStage1URL: URL?
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
@@ -58,11 +60,13 @@
         "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName),
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
-      developerStubName: String? = nil
+      developerStubName: String? = nil,
+      developerStage1URL: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
+      self.developerStage1URL = developerStage1URL
       self.assets = assets
       self.handoffDirectory = handoffDirectory
       self.submitter = submitter
@@ -84,6 +88,7 @@
             stubOverride: stubOverride,
             developerInstallMode: developerInstallMode,
             developerStubName: developerStubName,
+            developerStage1URL: developerStage1URL,
             in: handoffDirectory
           )
         }
@@ -106,6 +111,7 @@
       "identity.json",
       RestoreImageHelper.fileName,
       NativeRecoveryTemplate.archiveFileName,
+      MachOBootObject.customStage1FileName,
     ]
 
     func prepare(
@@ -116,6 +122,7 @@
       stubOverride: StubOverrideChoice?,
       developerInstallMode: DeveloperInstallMode?,
       developerStubName: String?,
+      developerStage1URL: URL?,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -172,6 +179,19 @@
       } else {
         recoveryArtifact = nil
       }
+      let customStage1Artifact: EngineHandoffArtifact?
+      if let developerStage1URL {
+        let (machO, _) = try MachOBootObject.loadCustomStage1(at: developerStage1URL)
+        let file = pending.appendingPathComponent(MachOBootObject.customStage1FileName)
+        try machO.write(to: file, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        customStage1Artifact = EngineHandoffArtifact(
+          fileName: MachOBootObject.customStage1FileName,
+          digest: "sha256:" + SHA256.hash(data: machO).map { String(format: "%02x", $0) }.joined(),
+          sizeBytes: UInt64(machO.count))
+      } else {
+        customStage1Artifact = nil
+      }
       try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
       try copyVerified(assets.payload, role: "payload", to: payloadURL)
 
@@ -193,7 +213,8 @@
           invocation: invocation,
           assets: assets,
           restoreImage: restoreImageArtifact,
-          recoveryTemplate: recoveryArtifact
+          recoveryTemplate: recoveryArtifact,
+          customStage1: customStage1Artifact
         ),
         to: manifestURL
       )
@@ -526,18 +547,21 @@
     let payload: EngineHandoffArtifact
     let restoreImage: EngineHandoffArtifact
     let recoveryTemplate: EngineHandoffArtifact?
+    let customStage1: EngineHandoffArtifact?
 
     init(
       invocation: ClosedEngineInvocation,
       assets: PreparedInstallerAssets,
       restoreImage: EngineHandoffArtifact,
-      recoveryTemplate: EngineHandoffArtifact?
+      recoveryTemplate: EngineHandoffArtifact?,
+      customStage1: EngineHandoffArtifact? = nil
     ) {
       bindingDigest = invocation.candidateIdentity.bindingDigest
       metadata = EngineHandoffArtifact(staged: assets.metadata)
       payload = EngineHandoffArtifact(staged: assets.payload)
       self.restoreImage = restoreImage
       self.recoveryTemplate = recoveryTemplate
+      self.customStage1 = customStage1
     }
 
     enum CodingKeys: String, CodingKey {
@@ -549,6 +573,7 @@
       case payload
       case restoreImage = "restore_image"
       case recoveryTemplate = "recovery_template"
+      case customStage1 = "custom_stage1"
     }
   }
 
