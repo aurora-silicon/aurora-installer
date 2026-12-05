@@ -947,6 +947,35 @@
       await operation.value
     }
 
+    func testStatusDetailPropagatesToInstallScreenWithoutChangingJournalState() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await ready(environment)
+      let gate = OperationGate()
+      environment.executeGate = gate
+      environment.statusDetails = [
+        "Checking macOS container…",
+        "Shrinking macOS container (40%)…",
+      ]
+      session.presentInstallCredentials()
+      let authorization = try authorization()
+      let operation = Task { await session.submit(authorization) }
+      await gate.waitUntilEntered()
+      await waitUntil {
+        guard case .installing(let progress) = session.phase else { return false }
+        return progress.statusDetail == "Shrinking macOS container (40%)…"
+      }
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertEqual(progress.statusDetail, "Shrinking macOS container (40%)…")
+      XCTAssertTrue(session.journal.checkpoints.isEmpty)
+      XCTAssertNil(session.journal.completion)
+      XCTAssertFalse(session.journal.degraded)
+      XCTAssertTrue(session.journal.feed.isEmpty)
+      await gate.release()
+      await operation.value
+    }
+
     func testCredentialRejectionReopensTheSheet() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [
@@ -2218,6 +2247,22 @@
     }
 
     var preparationSteps: [String] = []
+    var statusDetails: [String?] = []
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      for step in preparationSteps { preparation(step) }
+      for detail in statusDetails { statusDetail(detail) }
+      return try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal)
+    }
+
     func execute(
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
@@ -2225,10 +2270,9 @@
       journal: @escaping @Sendable (Data) -> Void,
       preparation: @escaping @Sendable (String) -> Void
     ) async throws -> CompletionDisplay {
-      for step in preparationSteps { preparation(step) }
-      return try await execute(
+      try await execute(
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
-        journal: journal)
+        journal: journal, preparation: preparation, statusDetail: { _ in })
     }
 
     func execute(

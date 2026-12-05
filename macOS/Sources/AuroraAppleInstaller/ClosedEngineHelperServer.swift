@@ -488,12 +488,17 @@
     ) async throws -> (Data, InstallConfHandoff) {
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
+      let observeDetail: @Sendable (String?) -> Void = {
+        registry.noteDetail(identifier, detail: $0)
+      }
       // The job's log takes every line logged while it runs, without the
       // password even where a tool or library repeats it.
       return try await InstallerLog.logging(
         into: registry.log(for: identifier), secrets: [authorization.password]
       ) {
-        try await InstallerTimingRecorder.attempt(operation.rawValue, observe: observe) {
+        try await InstallerTimingRecorder.attempt(
+          operation.rawValue, observe: observe, observeDetail: observeDetail
+        ) {
           try await executeSubmittedPackage(
             packageDirectory: packageDirectory, authorization: authorization,
             operation: operation, progress: nil, jobIdentifier: identifier,
@@ -543,11 +548,15 @@
     {
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
+      let observeDetail: @Sendable (String?) -> Void = {
+        registry.noteDetail(identifier, detail: $0)
+      }
       return try await InstallerLog.logging(
         into: registry.log(for: identifier), secrets: [authorization.password]
       ) {
         try await InstallerTimingRecorder.attempt(
-          EngineHandoffOperation.retryRecoveryAuthorization.rawValue, observe: observe
+          EngineHandoffOperation.retryRecoveryAuthorization.rawValue, observe: observe,
+          observeDetail: observeDetail
         ) {
           try await retryRegisteredJobAttempt(identifier: identifier, authorization: authorization)
         }

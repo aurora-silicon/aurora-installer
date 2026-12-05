@@ -37,8 +37,17 @@
     /// The preparation step under way, an index into
     /// `PlainLanguage.installPreparationSteps`.
     public private(set) var preparationStep = 0
+    /// Short live detail for the active step, such as APFS resize progress.
+    /// Advisory display text only: it never alters trust-validated journal state.
+    public private(set) var statusDetail: String?
 
     public init() {}
+
+    /// Updates the advisory secondary detail shown under the active step.
+    public mutating func updateStatusDetail(_ detail: String?) {
+      let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+      statusDetail = trimmed?.isEmpty == false ? trimmed : nil
+    }
 
     /// Moves the preparation on to `step`. Steps only move forward, so a late
     /// report never undoes a later step.
@@ -120,6 +129,7 @@
       lastEventName = nil
       feed = []
       preparationStep = 0
+      statusDetail = nil
       preservesStage1 = false
       updatesBootLoader = false
     }
@@ -179,7 +189,8 @@
         stepLabels: stepLabels,
         feed: feed,
         degraded: degraded,
-        startedAt: startedAt
+        startedAt: startedAt,
+        statusDetail: completion == nil ? statusDetail : nil
       )
     }
 

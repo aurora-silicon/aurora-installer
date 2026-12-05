@@ -104,7 +104,8 @@
           try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
         },
       prepareRecoveryTemplate:
-        @escaping @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate =
+        @escaping @Sendable (ImportedEngineHandoffPackage) throws ->
+        PreparedNativeRecoveryTemplate =
         { try NativeRecoveryTemplate.prepare(package: $0) }
     ) {
       self.effectiveUserID = effectiveUserID
@@ -355,8 +356,11 @@
         }
         do {
           try InstallerPerformance.measure("apfs_preparation") {
+            let recorder = InstallerTimingRecorder.current
+            defer { recorder?.detail(nil) }
             try preparedAPFS.prepareTarget(
-              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+              onProgress: { recorder?.detail($0) })
           }
           try await InstallerPerformance.measuring("stub_files") {
             try await preparedStubFiles.prepare(
