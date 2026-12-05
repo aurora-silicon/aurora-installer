@@ -32,25 +32,39 @@ struct RecoveryHandoffView: View {
     return restoredGuide == .generic ? device.powerButtonGuide : restoredGuide
   }
 
-  /// The volume's name in Startup Options: the one the install resolved
-  /// (a unique name when "Aurora" was taken), else the one passed in.
-  private var displayVolumeName: String {
-    if let resolved = session?.recoveryAccount?.target?.volumeName, !resolved.isEmpty {
-      return resolved
+  /// The Startup Options label for Recovery handoff.
+  ///
+  /// Uses the resolved target volume name whenever present (including an actual
+  /// `"Aurora"` volume), reserving the distribution-title fallback for an
+  /// unknown target.
+  static func resolvedPickName(
+    resolvedTargetVolumeName: String?,
+    fallbackVolumeName: String,
+    distributionName: String,
+    targetDetail: String?
+  ) -> String {
+    let name: String
+    if let resolved = resolvedTargetVolumeName, !resolved.isEmpty {
+      name = resolved
+    } else if !fallbackVolumeName.isEmpty, fallbackVolumeName != "Aurora" {
+      name = fallbackVolumeName
+    } else {
+      name = distributionName
     }
-    return volumeName
+    return PlainLanguage.recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
   }
 
   /// The name to pick in Startup Options: the volume's own name, or the
   /// selected system's when the volume name isn't known yet, followed by the
   /// target's size and short ID when known, so the right volume is clear.
   private var pickName: String {
-    let name =
-      displayVolumeName == "Aurora"
-      ? (selection.distribution.descriptor?.shortTitle ?? selection.distribution.title)
-      : displayVolumeName
-    return PlainLanguage.recoveryTargetLabel(
-      volumeName: name, targetDetail: session?.recoveryTargetDetail)
+    let distributionName =
+      selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+    return Self.resolvedPickName(
+      resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
+      fallbackVolumeName: volumeName,
+      distributionName: distributionName,
+      targetDetail: session?.recoveryTargetDetail)
   }
 
   /// The mockups' words (Restart, OmarchyRestart).
