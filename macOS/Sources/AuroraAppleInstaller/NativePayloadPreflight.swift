@@ -32,10 +32,18 @@
       try await validate(
         metadata: metadata, payloadName: package.payloadURL.lastPathComponent, archive: archive)
       let facts = try firmwareFacts()
-      let firmware = try NativeFirmwareSelection.choose(
-        deviceIdentifier: package.deviceIdentifier, facts: facts,
-        metadata: NativeInstallationMetadata(data: metadata),
-        policy: NativeInspectionPolicy.sealed(), stubOverride: package.stubOverride)
+      let installation = try NativeInstallationMetadata(data: metadata)
+      let policy = try NativeInspectionPolicy.sealed()
+      let firmware: NativeFirmwareSelection
+      if package.installationIntent == .reinstall {
+        firmware = try NativeFirmwareSelection.chooseForPreservedInstall(
+          deviceIdentifier: package.deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy)
+      } else {
+        firmware = try NativeFirmwareSelection.choose(
+          deviceIdentifier: package.deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy, stubOverride: package.stubOverride)
+      }
       _ = try await NativeBootChain.admit(
         metadata: metadata, archive: archive, deviceIdentifier: package.deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],

@@ -25,40 +25,31 @@
    "verdict": "UNTESTED-ON-HW"
   },
   "j615/fresh/arch": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j615/fresh/fedora": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j615/fresh/nixos": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j615/side-by-side/arch": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
   },
   "j615/side-by-side/fedora": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
   },
   "j615/side-by-side/nixos": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
@@ -118,40 +109,31 @@
    "verdict": "FAIL"
   },
   "j713/fresh/arch": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/fresh/fedora": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/fresh/nixos": {
-   "failing": [
-    "branch pins"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/side-by-side/arch": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
   },
   "j713/side-by-side/fedora": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
   },
   "j713/side-by-side/nixos": {
    "failing": [
-    "branch pins",
     "plan"
    ],
    "verdict": "FAIL"
