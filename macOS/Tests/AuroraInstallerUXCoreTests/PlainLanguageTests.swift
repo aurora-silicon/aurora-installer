@@ -614,13 +614,13 @@
       let grow = try XCTUnwrap(afterErase.remedy)
       XCTAssertTrue(grow.contains("sudo diskutil apfs resizeContainer disk0s2 0"), grow)
       XCTAssertTrue(grow.contains("Check again"), grow)
-      XCTAssertFalse(grow.contains("Empty the Trash"), grow)
+      XCTAssertFalse(grow.contains("empty the Trash"), grow)
       // No usable space after macOS (planning records none): the usual remedy.
       let none = PlainLanguage.failure(
         for: MacOSFreeSpaceShortfall(
           requiredBytes: 28_343_084_044, availableBytes: 14_541_205_504,
           freeSpaceAfterMacOSBytes: 0, macOSStoreIdentifier: "disk0s2"))
-      XCTAssertTrue(try XCTUnwrap(none.remedy).contains("Empty the Trash"))
+      XCTAssertTrue(try XCTUnwrap(none.remedy).contains("empty the Trash"))
 
       let archive = PlainLanguage.failure(
         for: InstallerPlanPreparationError.firmwareArchiveUnsupported(version: "14.8.3"))
