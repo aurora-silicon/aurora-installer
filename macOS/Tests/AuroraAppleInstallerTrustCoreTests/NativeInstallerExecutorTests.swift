@@ -390,9 +390,23 @@
     private struct NativeAPFSFixture: NativeAPFSPreparing, NativeAPFSExecuting {
       let marker: URL
       var recordMutation = false
+      var retireCompleted = false
       func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
         any NativeAPFSExecuting
       )? { self }
+      func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+        -> Bool
+      {
+        guard retireCompleted else { return false }
+        do {
+          let file = try NativeInstallJournalFile(
+            url: journal, package: package, owner: geteuid())
+          try file.transaction { try file.retire() }
+          return true
+        } catch {
+          return false
+        }
+      }
       func prepareTarget(
         journal: URL, authorization: MachineOwnerAuthorization,
         sourceBootstrap: NativeSourceBootstrap
@@ -580,6 +594,46 @@
           XCTAssertEqual(report.notice.summary, summary)
         }
       }
+    }
+
+    func testExecutorRetiresRemovedCompletedJournalBeforePreflightSoPreDiskFailureReportsUnchanged()
+      async throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(stages: 3, completion: true),
+        evidence: [
+          "apfs-target-prepared": NativeAdmissionTestData.evidence,
+          "stub-and-esp-installed": NativeAdmissionTestData.evidence,
+          "recovery-handoff-prepared": NativeAdmissionTestData.evidence,
+        ],
+        for: fixture.package)
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: NativeAPFSFixture(marker: apfs, retireCompleted: true),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")))
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      let retired = fixture.root.appendingPathComponent("retired-execution-journals")
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: retired.path).count, 1)
     }
 
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
