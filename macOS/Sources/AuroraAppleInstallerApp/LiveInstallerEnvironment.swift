@@ -1257,12 +1257,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     let workspace = try installerWorkspace()
     let lane = lock.withLock { selectedLane }
+    let (keyboard, keymap) = await MainActor.run {
+      (currentKeyboardLayout(), currentKeyboardKeymap())
+    }
+    let conf: InstallConf
+    do {
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+    } catch InstallConfError.documentTooLarge {
+      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+    }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
       bindingDigest: prepared.review.identity.bindingDigest, selection: selection,
-      store: pendingStore,
-      installConf: try InstallConf(encrypt: encryptLinuxDisk, lane: lane),
-      preparation: preparation)
+      store: pendingStore, installConf: conf, preparation: preparation)
     let coordinator = InstallerExecutionCoordinator()
     let progress: InstallerExecutionProgress
     InstallerLog.progress(
