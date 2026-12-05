@@ -1,6 +1,7 @@
 #if os(macOS)
   import Foundation
   import Darwin
+  import IOKit.pwr_mgt
   import RecoveryAccountCore
 
   public enum EngineHandoffOperation: String, Equatable, Sendable {
@@ -486,6 +487,8 @@
       identifier: UUID,
       installConf: InstallConf
     ) async throws -> (Data, InstallConfHandoff) {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer running installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       // The job's log takes every line logged while it runs, without the
@@ -541,6 +544,8 @@
     func retryRegisteredJob(identifier: UUID, authorization: MachineOwnerAuthorization) async throws
       -> (Data, InstallConfHandoff)
     {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer retrying installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       return try await InstallerLog.logging(
@@ -1246,6 +1251,41 @@
         server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier)
       connection.activate()
       return true
+    }
+  }
+
+  /// Holds an IOKit no-idle-sleep assertion while the helper runs a long
+  /// installation job, so idle sleep cannot suspend disk operations even when
+  /// the GUI is not open.
+  private final class HelperIdleSleepAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var assertionID = IOPMAssertionID(0)
+    private var held = false
+
+    init(reason: String) {
+      var identifier = IOPMAssertionID(0)
+      let created = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypeNoIdleSleep as CFString,
+        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+        reason as CFString,
+        &identifier
+      )
+      guard created == kIOReturnSuccess else { return }
+      assertionID = identifier
+      held = true
+    }
+
+    deinit {
+      release()
+    }
+
+    func release() {
+      lock.lock()
+      defer { lock.unlock() }
+      guard held else { return }
+      IOPMAssertionRelease(assertionID)
+      held = false
+      assertionID = IOPMAssertionID(0)
     }
   }
 #endif

@@ -508,6 +508,80 @@
       XCTAssertEqual(older.phase, .running)
     }
 
+    func testSnapshotRoundTripsStartedAtAndDecodesOlderSnapshotsWithoutIt() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      let beforeBegin = Date()
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      let afterBegin = Date()
+      let status = try jobs.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501)
+      let startedAt = try XCTUnwrap(status.startedAt)
+      XCTAssertGreaterThanOrEqual(
+        startedAt.timeIntervalSince1970, beforeBegin.timeIntervalSince1970 - 1)
+      XCTAssertLessThanOrEqual(
+        startedAt.timeIntervalSince1970, afterBegin.timeIntervalSince1970 + 1)
+
+      let encoded = try JSONEncoder().encode(status)
+      let roundTripped = try JSONDecoder().decode(InstallerJobSnapshot.self, from: encoded)
+      XCTAssertEqual(
+        try XCTUnwrap(roundTripped.startedAt).timeIntervalSinceReferenceDate,
+        startedAt.timeIntervalSinceReferenceDate,
+        accuracy: 0.001)
+
+      var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertNotNil(fields["startedAt"])
+      fields.removeValue(forKey: "startedAt")
+      let older = try JSONDecoder().decode(
+        InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+      XCTAssertNil(older.startedAt)
+      XCTAssertEqual(older.identifier, request.ticket.identifier)
+    }
+
+    func testObserveJobForwardsPreparationStepAndStartedAtOnReattach() async throws {
+      let request = try request()
+      let hint = PendingInstallerJob(
+        ticket: request.ticket,
+        helperMachServiceName: "invalid.aurora.installer.helper",
+        helperCodeSigningRequirement: #"identifier "invalid.aurora.installer.helper""#)
+      let submitter = try AuthenticatedEngineXPCSubmitter(
+        machServiceName: hint.helperMachServiceName,
+        helperCodeSigningRequirement: hint.helperCodeSigningRequirement)
+      let originalStart = Date(timeIntervalSince1970: 1_760_000_000)
+
+      func snapshot(_ phase: InstallerJobPhase, step: String?) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil, preparationStep: step, startedAt: originalStart)
+      }
+
+      let source = JobObservationFixture(responses: [
+        .success(snapshot(.preparing, step: "source_owner")),
+        .success(snapshot(.preparing, step: "source_owner")),
+        .success(snapshot(.running, step: "stub_files_preflight")),
+        .success(snapshot(.succeeded, step: nil)),
+      ])
+      let reportedSteps = StepLog()
+      let reportedStarts = DateLog()
+
+      let terminal = try await submitter.observeJob(
+        hint,
+        otherBuild: true,
+        preparation: { reportedSteps.append($0) },
+        startedAt: { reportedStarts.append($0) },
+        fetchStatus: { _, _, _ in try await source.next() },
+        sleep: { _ in })
+
+      XCTAssertEqual(terminal.phase, .succeeded)
+      XCTAssertEqual(reportedSteps.steps, ["source_owner", "stub_files_preflight"])
+      XCTAssertEqual(reportedStarts.dates, [originalStart])
+    }
+
     func testTerminalResultSurvivesHelperRestartWithTheSameHandoffOutcome() throws {
       let root = try workspace()
       let first = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
@@ -753,5 +827,13 @@
     private var recorded: [String] = []
     var steps: [String] { lock.withLock { recorded } }
     func append(_ step: String) { lock.withLock { recorded.append(step) } }
+  }
+
+  /// Start timestamps an observation reported, in order.
+  private final class DateLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Date] = []
+    var dates: [Date] { lock.withLock { recorded } }
+    func append(_ date: Date) { lock.withLock { recorded.append(date) } }
   }
 #endif

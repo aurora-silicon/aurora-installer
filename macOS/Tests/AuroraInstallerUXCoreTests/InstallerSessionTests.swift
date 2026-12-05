@@ -46,6 +46,62 @@
       guard case .done = session.phase else { return XCTFail("Expected restored completion") }
     }
 
+    func testReattachPreservesStartedAtAndPreparationStep() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      let originalStart = Date(timeIntervalSinceNow: -420)
+      environment.resumeStartedAt = originalStart
+      environment.resumePreparationSteps = ["credential_validation", "owner_snapshot"]
+      let gate = OperationGate()
+      environment.resumeGate = gate
+      let session = InstallerSession(environment: environment)
+
+      let operation = Task { await session.inspect() }
+      await gate.waitUntilEntered()
+      await waitUntil {
+        guard case .installing(let progress) = session.phase else { return false }
+        return progress.startedAt == originalStart && session.journal.preparationStep == 2
+      }
+
+      XCTAssertTrue(session.isExecuting)
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing phase while reattached, got \(session.phase)")
+      }
+      XCTAssertEqual(progress.startedAt, originalStart)
+      XCTAssertEqual(session.journal.preparationStep, 2)
+
+      await gate.release()
+      await operation.value
+      XCTAssertFalse(session.isExecuting)
+      guard case .done = session.phase else { return XCTFail("Expected restored completion") }
+    }
+
+    func testReattachWithoutStartedAtFallsBackToCurrentTime() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.resumeStartedAt = nil
+      let gate = OperationGate()
+      environment.resumeGate = gate
+      let session = InstallerSession(environment: environment)
+
+      let before = Date()
+      let operation = Task { await session.inspect() }
+      await gate.waitUntilEntered()
+      let after = Date()
+
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing phase while reattached, got \(session.phase)")
+      }
+      XCTAssertGreaterThanOrEqual(
+        progress.startedAt.timeIntervalSince1970, before.timeIntervalSince1970 - 1)
+      XCTAssertLessThanOrEqual(
+        progress.startedAt.timeIntervalSince1970, after.timeIntervalSince1970 + 1)
+
+      await gate.release()
+      await operation.value
+      XCTAssertFalse(session.isExecuting)
+    }
+
     func testRestoredCredentialRejectionReleasesOnlyTheNoWorkLatch() async throws {
       let environment = MockInstallerEnvironment()
       environment.pendingInstallation = true
@@ -2037,6 +2093,9 @@
     var pendingRecoveryRetry = false
     var pendingInitialFailure: EngineXPCSubmissionError?
     var resumeError: (any Error)?
+    var resumeGate: OperationGate?
+    var resumeStartedAt: Date?
+    var resumePreparationSteps: [String] = []
     private(set) var resumeCount = 0
     var startOverAvailable = false
     var startOverError: (any Error)?
@@ -2056,7 +2115,17 @@
     func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
       -> InstallerRestorationResult
     {
+      try await resumeInstallation(journal: journal, preparation: { _ in }, startedAt: { _ in })
+    }
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult {
       resumeCount += 1
+      if let resumeStartedAt { startedAt(resumeStartedAt) }
+      for step in resumePreparationSteps { preparation(step) }
+      await resumeGate?.wait()
       if let resumeError { throw resumeError }
       if let pendingInitialFailure { return .failedBeforeDiskChanges(pendingInitialFailure) }
       if pendingRecoveryRetry { return .requiresRecoveryAuthorization }

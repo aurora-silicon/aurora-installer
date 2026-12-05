@@ -273,6 +273,8 @@
     /// The job's Installer Log lines after the cursor the app asked with.
     /// Older helpers, and requests without a cursor, never carry it.
     public var log: InstallerLogBatch? = nil
+    /// When the helper accepted this job. Older helpers never report it.
+    public var startedAt: Date? = nil
 
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
@@ -316,7 +318,7 @@
     enum CodingKeys: String, CodingKey {
       case identifier, bindingDigest, selection, phase, plan, transcript, installConf, failure
       case journal, journalOffset, recoveryAttempt, recoveryRetryAvailable, startOverAvailable
-      case preparationStep, log
+      case preparationStep, log, startedAt
     }
 
     /// As synthesized, except that the log is display only: a log this build
@@ -339,6 +341,7 @@
       startOverAvailable = try container.decodeIfPresent(Bool.self, forKey: .startOverAvailable)
       preparationStep = try container.decodeIfPresent(String.self, forKey: .preparationStep)
       log = try? container.decodeIfPresent(InstallerLogBatch.self, forKey: .log)
+      startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
     }
   }
 
@@ -650,7 +653,8 @@
         transcript: record.transcript, installConf: record.installConf, failure: record.failure,
         journal: journal, journalOffset: offset, recoveryAttempt: record.recoveryAttempt,
         recoveryRetryAvailable: retryAvailable(record),
-        startOverAvailable: abandonAvailable(record), preparationStep: step)
+        startOverAvailable: abandonAvailable(record), preparationStep: step,
+        startedAt: record.createdAt)
       snapshot.log = log
       return snapshot
     }
@@ -984,16 +988,22 @@
       fetch: @escaping @Sendable (UInt64) async throws -> InstallerJobSnapshot,
       journal: (@Sendable (Data) -> Void)? = nil,
       preparation: (@Sendable (String) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil,
       sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> InstallerJobSnapshot {
       var offset: UInt64 = 0
       var lostConnections = 0
       var step: String?
+      var reportedStart = false
       while true {
         do {
           let snapshot = try await fetch(offset)
           lostConnections = 0
           offset = snapshot.journalOffset
+          if !reportedStart, let started = snapshot.startedAt {
+            reportedStart = true
+            startedAt?(started)
+          }
           if let current = snapshot.preparationStep, current != step {
             step = current
             preparation?(current)
