@@ -9,9 +9,24 @@ let localPayloadTestSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_LOCAL_PAYLOAD_TEST_BUILD"] == "1"
   ? [.define("AURORA_LOCAL_PAYLOAD_TEST_BUILD", .when(configuration: .debug))] : []
 
+/// The Omarchy flavour offers Omarchy, so it builds with Omarchy enabled.
 let omarchySettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1"
+    || ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
   ? [.define("AURORA_ENABLE_OMARCHY")] : []
+
+/// Which front end the app builds as: `AURORA_FLAVOUR=omarchy` builds the
+/// Omarchy Mac Installer; anything else, or unset, the Aurora Installer. See
+/// docs/making-a-flavour.md.
+let flavourSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
+  ? [.define("AURORA_FLAVOUR_OMARCHY")] : []
+
+/// A playable build: `AURORA_PLAYGROUND=1` compiles the simulation into a
+/// release build and starts in it. Never set for a shipping release.
+let playgroundSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_PLAYGROUND"] == "1"
+  ? [.define("AURORA_PLAYGROUND")] : []
 
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
@@ -36,6 +51,10 @@ let package = Package(
     .executable(
       name: "AuroraAppleInstallerHelper",
       targets: ["AuroraAppleInstallerHelper"]
+    ),
+    .executable(
+      name: "AuroraInstallerCLI",
+      targets: ["AuroraInstallerCLI"]
     ),
   ],
   targets: [
@@ -99,7 +118,8 @@ let package = Package(
     .target(
       name: "AuroraInstallerUXCore",
       dependencies: ["AuroraAppleInstallerTrustCore", "RecoveryAccountCore"],
-      path: "Sources/AuroraInstallerUXCore"
+      path: "Sources/AuroraInstallerUXCore",
+      swiftSettings: playgroundSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerApp",
@@ -108,12 +128,18 @@ let package = Package(
         "AuroraInstallerUXCore",
         "RecoveryAccountCore",
       ],
-      path: "Sources/AuroraAppleInstallerApp"
+      path: "Sources/AuroraAppleInstallerApp",
+      swiftSettings: flavourSettings + playgroundSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerHelper",
       dependencies: ["AuroraAppleInstallerTrustCore"],
       path: "Sources/AuroraAppleInstallerHelper"
+    ),
+    .executableTarget(
+      name: "AuroraInstallerCLI",
+      dependencies: ["AuroraAppleInstallerTrustCore"],
+      path: "Sources/AuroraInstallerCLI"
     ),
     .testTarget(
       name: "AuroraAppleInstallerTrustCoreTests",
@@ -132,7 +158,8 @@ let package = Package(
     .testTarget(
       name: "AuroraAppleInstallerAppTests",
       dependencies: ["AuroraAppleInstallerApp"],
-      path: "Tests/AuroraAppleInstallerAppTests"
+      path: "Tests/AuroraAppleInstallerAppTests",
+      swiftSettings: flavourSettings + playgroundSettings
     ),
     .testTarget(
       name: "AuroraInstallerUXCoreTests",

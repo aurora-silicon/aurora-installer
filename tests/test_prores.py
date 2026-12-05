@@ -172,6 +172,19 @@ class ProResTest(unittest.TestCase):
         with self.assertRaises(P.ProResError):
             P.extract(b"\1\2\3")
 
+    def test_section_past_the_address_space(self):
+        # The native reader has the same two cases
+        # (ProResInitFirmwareTests.swift): a function that runs to the end of
+        # a section which wraps is no selector, and code further into a
+        # section than any file offset is not read.
+        address = 32 + 72 + 32  # the __text section header: address, then size
+        data = bytearray(image(standard(), [("prores", 5, 0x6041, 1)]))
+        struct.pack_into("<Q", data, address + 8, 2**64 - 1 - 0x1000)
+        self.assertIsNone(P.extract(bytes(data)))
+        data = bytearray(image(standard(), SELECTORS))
+        struct.pack_into("<QQ", data, address, 0, 2**64 - 1)
+        self.assertIsNone(P.extract(bytes(data)))
+
     def test_failures_carry_no_row_data(self):
         tables = standard()
         tables[0][2][0] = (0x100, 0xFF, 0x12345678)
@@ -180,9 +193,32 @@ class ProResTest(unittest.TestCase):
         self.assertNotIn("12345678", str(caught.exception))
 
     def test_chips(self):
-        self.assertEqual(P.CHIPS, {0x6040, 0x6041})
-        for chip in (0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8132, 0x8140, 0x8142):
+        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x8132})
+        self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
+        self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
+        self.assertEqual(P.name_for(0x8132), "apple/prores-t8132-init.bin")
+        self.assertIsNone(P.name_for(0x6000))
+        for chip in (0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142):
             self.assertNotIn(chip, P.CHIPS)
+
+    def test_t8132_thin_and_collection(self):
+        tables = [["scodec_sys", 4, rows(82, 3), True],
+                  ["prores", 6, rows(80, 11), False],
+                  ["af_scodecaxi2af", 10, rows(48, 19), True]]
+        selectors = [("scodec_sys", 4, 0x8132, 0),
+                     ("prores", 6, 0x8132, 1),
+                     ("af_scodecaxi2af", 10, 0x8132, 2)]
+        raw = image(tables, selectors)
+        blob = P.extract(raw, chip=0x8132)
+        exp = bytearray(struct.pack("<4sIII", b"APRI", 1, 0x8132, 3))
+        for idx, tbl in enumerate(tables):
+            exp += struct.pack("<II", idx + 1, len(tbl[2]))
+            for row in tbl[2]:
+                exp += struct.pack("<III", *row)
+        self.assertEqual(blob, bytes(exp))
+        self.assertEqual(len(blob), 2560)
+        self.assertEqual(P.extract(collection(raw), chip=0x8132), bytes(exp))
+        self.assertIsNone(P.extract(raw, chip=0x6041))
 
     def test_chip_comes_from_the_root_compatible(self):
         from unittest import mock
