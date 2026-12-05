@@ -26,6 +26,13 @@
     public let deviceIdentifier: String
     public let storeIdentifier: String
     public let installationIntent: ImportedInstallationIntent
+    /// A developer's macOS stub pick for a fresh installation, from
+    /// request.json. Each stage checks it against the sealed policy itself.
+    public let stubOverride: StubOverrideChoice?
+    /// Developer boot mode (`proxy-only`, `chainload`, `install-proxy-marker`).
+    public let developerInstallMode: DeveloperInstallMode?
+    /// Developer Startup Options stub volume name (`nil` for normal installs).
+    public let developerStubName: String?
 
     public init(
       packageURL: URL,
@@ -40,8 +47,14 @@
       planDigest: String,
       deviceIdentifier: String,
       storeIdentifier: String,
-      installationIntent: ImportedInstallationIntent = .fresh
+      installationIntent: ImportedInstallationIntent = .fresh,
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
+      self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = developerStubName
       self.packageURL = packageURL
       self.manifestURL = manifestURL
       self.requestURL = requestURL
@@ -273,7 +286,10 @@
         planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier,
         storeIdentifier: request.storeIdentifier,
-        installationIntent: intent(for: request)
+        installationIntent: intent(for: request),
+        stubOverride: request.stubOverride,
+        developerInstallMode: request.developerInstallMode,
+        developerStubName: request.developerStubName
       )
     }
 
@@ -336,7 +352,9 @@
         },
         bindingDigest: identity.bindingDigest, planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier, storeIdentifier: request.storeIdentifier,
-        installationIntent: intent(for: request))
+        installationIntent: intent(for: request), stubOverride: request.stubOverride,
+        developerInstallMode: request.developerInstallMode,
+        developerStubName: request.developerStubName)
     }
 
     private func readRetainedFile(
@@ -630,17 +648,42 @@
 
     private func decodeRequest(_ data: Data) throws -> ImportedRequest {
       do {
+        let keys: Set<String> = [
+          "format", "operation", "plan_digest", "device_identifier",
+          "store_identifier", "layout_digest", "candidate_kind",
+          "source_identifier", "offset_bytes", "length_bytes",
+          "engine_version", "required_human_steps",
+        ]
+        // Only a fresh installation may carry developer stub/mode options.
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        var allowedKeys = keys
+        if object?["stub_override"] != nil { allowedKeys.insert("stub_override") }
+        if object?["developer_install_mode"] != nil { allowedKeys.insert("developer_install_mode") }
+        if object?["developer_stub_name"] != nil { allowedKeys.insert("developer_stub_name") }
         _ = try exactObject(
           data,
-          keys: [
-            "format", "operation", "plan_digest", "device_identifier",
-            "store_identifier", "layout_digest", "candidate_kind",
-            "source_identifier", "offset_bytes", "length_bytes",
-            "engine_version", "required_human_steps",
-          ],
+          keys: allowedKeys,
           error: .invalidRequest
         )
         let request = try JSONDecoder().decode(ImportedRequest.self, from: data)
+        if let stubOverride = request.stubOverride {
+          guard stubOverride.isWellFormed, request.operation == "install",
+            ["free", "resize"].contains(request.candidateKind)
+          else { throw EngineHandoffImportError.invalidRequest }
+        }
+        if request.developerInstallMode != nil || request.developerStubName != nil {
+          guard request.operation == "install",
+            ["free", "resize"].contains(request.candidateKind)
+          else { throw EngineHandoffImportError.invalidRequest }
+          if let mode = request.developerInstallMode, mode != .installWithProxyMarker {
+            throw EngineHandoffImportError.invalidRequest
+          }
+          if let name = request.developerStubName,
+            DeveloperStubLayout.sanitizedStubName(name) != name
+          {
+            throw EngineHandoffImportError.invalidRequest
+          }
+        }
         guard request.format == 1,
           (request.operation == "install"
             && ["free", "resize", "replace"].contains(request.candidateKind))
@@ -904,6 +947,9 @@
     let lengthBytes: UInt64
     let engineVersion: String
     let requiredHumanSteps: [String]
+    let stubOverride: StubOverrideChoice?
+    let developerInstallMode: DeveloperInstallMode?
+    let developerStubName: String?
 
     enum CodingKeys: String, CodingKey {
       case format
@@ -918,6 +964,9 @@
       case lengthBytes = "length_bytes"
       case engineVersion = "engine_version"
       case requiredHumanSteps = "required_human_steps"
+      case stubOverride = "stub_override"
+      case developerInstallMode = "developer_install_mode"
+      case developerStubName = "developer_stub_name"
     }
   }
 

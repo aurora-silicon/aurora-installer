@@ -217,8 +217,8 @@
  "firmware": {
   "stub_iboot": "iBoot-8422.141.2",
   "stub_os": "13.5",
-  "system_iboot": "mBoot-18000.161.10",
-  "system_os": "26.6.2"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple MacBook Air (13-inch, M2, 2022)",
  "name": "m2",

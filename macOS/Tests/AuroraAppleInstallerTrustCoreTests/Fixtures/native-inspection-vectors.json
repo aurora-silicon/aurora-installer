@@ -1724,20 +1724,20 @@
             "kind": "resize",
             "length_bytes": 171798691840,
             "minimum_container_bytes": 102424903680,
-            "minimum_install_bytes": 39531315200,
+            "minimum_install_bytes": 43031461888,
             "offset_bytes": 538968064,
             "recommended_container_bytes": 102424903680,
-            "recommended_install_bytes": 76562825216,
+            "recommended_install_bytes": 80062971904,
             "source_identifier": "disk0s2"
           },
           {
             "kind": "free",
             "length_bytes": 97171537920,
             "minimum_container_bytes": 0,
-            "minimum_install_bytes": 76562825216,
+            "minimum_install_bytes": 80062971904,
             "offset_bytes": 172337659904,
             "recommended_container_bytes": 0,
-            "recommended_install_bytes": 76562825216,
+            "recommended_install_bytes": 80062971904,
             "source_identifier": "disk0s2"
           }
         ],
@@ -1827,7 +1827,7 @@
           }
         ]
       },
-      "stubBytes": 2499805184
+      "stubBytes": 5999951872
     },
     {
       "containers": [

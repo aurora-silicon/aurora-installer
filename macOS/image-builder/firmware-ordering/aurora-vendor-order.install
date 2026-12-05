@@ -6,8 +6,12 @@ build() {
   add_binary grep
   add_module aop
   add_module aop_als
-  add_module mt7932-fullmac
-  add_file /usr/lib/firmware/mediatek/mt7932/policy/world-XZ.bin
+  # The Neo's Wi-Fi driver and its world regulatory policy, where this kernel and Mac have them:
+  # a kernel without the driver, or a Mac without the Neo vendor firmware, packs without them.
+  add_module 'mt7932-fullmac?'
+  if [[ -f /usr/lib/firmware/mediatek/mt7932/policy/world-XZ.bin ]]; then
+    add_file /usr/lib/firmware/mediatek/mt7932/policy/world-XZ.bin
+  fi
   add_file /usr/lib/modprobe.d/aurora-firmware-order.conf
   add_file /usr/lib/omarchy/initcpio/aurora-peripheral-firmware.sh
   add_file /usr/lib/systemd/system/aurora-peripheral-firmware.service

@@ -43,6 +43,18 @@
 
     /// Installing next to an earlier installation: free space before it, or
     /// space taken from macOS, never touches the installation that stays.
+    func testDeveloperStubNameOverridesAPFSStubLabel() throws {
+      let fixture = try InputFixture(kind: "free", developerStubName: "Aurora Developer")
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertEqual(
+        fixture.commands[0],
+        [
+          "addPartition", "disk0s2", "apfs", "Aurora Developer",
+          String(fixture.firmware.stubBytes),
+        ])
+    }
+
     func testFreeAndResizePlansNextToAnExistingInstallationNeverReachIt() throws {
       for kind in ["free", "resize"] {
         let fixture = try InputFixture(kind: kind, existingInstallation: true)
@@ -66,6 +78,32 @@
             fixture.snapshot.partitions.contains { $0 == part && $0.identifier == part.identifier })
         }
       }
+    }
+
+    func testDuplicateStubLabelIsDisambiguatedBeforeCreatingAPFSContainer() throws {
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["Macintosh HD"]),
+        "Aurora Fedora Remix")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix", existingNames: ["aurora fedora remix"]),
+        "Aurora Fedora Remix 2")
+      XCTAssertEqual(
+        NativeAPFSExecution.uniqueStubLabel(
+          base: "Aurora Fedora Remix",
+          existingNames: ["Aurora Fedora Remix", "Aurora Fedora Remix 2 - Data"]),
+        "Aurora Fedora Remix 3")
+
+      let fixture = try InputFixture(
+        kind: "free", label: "Aurora Alarm", existingInstallation: true)
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertTrue(
+        fixture.commands.contains {
+          $0.first == "addPartition" && $0.contains("Aurora Alarm 2")
+        },
+        "Expected addPartition to disambiguate colliding stub name: \(fixture.commands)")
     }
 
     func testAKnownInstallationOverlapsOnlyTheBytesItOccupies() {
@@ -347,9 +385,27 @@
       }
     }
 
+    /// macOS 27.2 can give the new container an Update volume; it stays as it is.
+    func testTheUpdateVolumeMacOS27AddsToTheNewContainerIsKept() throws {
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      fixture.fault = "update-volume"
+      try fixture.prepare()
+      XCTAssertEqual(fixture.commands.count, 6)
+      let receipt = try NativeStubVolumes.read(
+        Data(
+          contentsOf: URL(
+            fileURLWithPath: fixture.journal.path + ".native-stub-volumes.evidence")))
+      XCTAssertEqual(receipt.volumes.count, 5)
+      XCTAssertEqual(receipt.volumes.filter { $0.roles == ["Update"] }.map(\.group), [nil])
+      try fixture.prepare()
+      XCTAssertEqual(fixture.commands.count, 6)
+    }
+
     func testWrongVolumeGraphAndUnrelatedChangesCannotPublishAnAPFSCheckpoint() throws {
       for fault in [
         "duplicate-preboot", "wrong-group", "unrelated-volume", "renumber-before-command",
+        "duplicate-update", "grouped-update",
       ] {
         let fixture = try InputFixture(kind: "free")
         defer { fixture.remove() }
@@ -408,7 +464,10 @@
       var stopAtCommand: Int?
       var targetReadbacks = 0
 
-      init(kind: String, label: String = "Omarchy", existingInstallation: Bool = false) throws {
+      init(
+        kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
+        developerStubName: String? = nil
+      ) throws {
         let file = try XCTUnwrap(
           Bundle.module.url(
             forResource: "native-inspection-vectors", withExtension: "json",
@@ -481,7 +540,8 @@
           restoreImageURL: imported.appendingPathComponent(RestoreImageHelper.fileName),
           bindingDigest: binding, planDigest: approved.planDigest,
           deviceIdentifier: approved.deviceIdentifier,
-          storeIdentifier: approved.storeIdentifier)
+          storeIdentifier: approved.storeIdentifier,
+          developerStubName: developerStubName)
         authorization = try MachineOwnerAuthorization(
           username: "mina", password: Data("synthetic-owner".utf8))
         sourceBootstrap = try NativeSourceBootstrap(
@@ -629,6 +689,24 @@
                       identifier: "disk8s1")
                   ]))
               if self.fault == "unrelated" { self.snapshot.partitions[0].size -= 4096 }
+              // macOS 27.2 can give the new container an Update volume.
+              if let updates = ["update-volume": 1, "grouped-update": 1, "duplicate-update": 2][
+                self.fault ?? ""]
+              {
+                let created = self.snapshot.containers.removeLast()
+                self.snapshot.containers.append(
+                  RemovalContainer(
+                    uuid: created.uuid, storeUUID: created.storeUUID,
+                    volumes: created.volumes
+                      + (0..<updates).map {
+                        RemovalVolume(
+                          uuid: "00000000-0000-0000-0000-00000000047" + String($0),
+                          name: "Update", roles: ["Update"],
+                          group: self.fault == "grouped-update"
+                            ? "00000000-0000-0000-0000-000000000900" : nil,
+                          identifier: "disk8s" + String(2 + $0))
+                      }))
+              }
               if self.fault == "automatic-volumes" || self.fault == "duplicate-preboot" {
                 try self.mutateVolume([
                   "apfs", "addVolume", "disk8", "apfs", "Preboot", "-role", "B",
@@ -673,7 +751,7 @@
           let number = volumes.count + 1
           volumes.append(
             RemovalVolume(
-              uuid: "00000000-0000-0000-0000-00000000045" + String(number + 5),
+              uuid: "00000000-0000-0000-0000-000000000" + String(455 + number),
               name: arguments[4], roles: [role],
               group: role == "System"
                 ? (fault == "wrong-group" ? "00000000-0000-0000-0000-000000000901" : group) : nil,

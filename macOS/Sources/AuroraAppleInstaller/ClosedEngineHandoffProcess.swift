@@ -42,9 +42,14 @@
     private let operation: EngineHandoffOperation
     private let restoreImage: URL
     private let recoveryTemplate: URL?
+    private let stubOverride: StubOverrideChoice?
+    private let developerInstallMode: DeveloperInstallMode?
+    private let developerStubName: String?
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
+    /// `stubOverride` is a fresh installation's developer stub pick; the
+    /// helper checks it against its own sealed policy again.
     public init(
       assets: PreparedInstallerAssets,
       handoffDirectory: URL,
@@ -53,8 +58,14 @@
       operation: EngineHandoffOperation = .install,
       restoreImage: URL = RestoreImageHelper.bundledURL(),
       recoveryTemplate: URL? = Bundle.main.bundleURL.appendingPathComponent(
-        "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName)
+        "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName),
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
+      self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.assets = assets
       self.handoffDirectory = handoffDirectory
       self.submitter = submitter
@@ -73,6 +84,9 @@
             assets: assets,
             restoreImage: restoreImage,
             recoveryTemplate: recoveryTemplate,
+            stubOverride: stubOverride,
+            developerInstallMode: developerInstallMode,
+            developerStubName: developerStubName,
             in: handoffDirectory
           )
         }
@@ -102,6 +116,9 @@
       assets: PreparedInstallerAssets,
       restoreImage: URL,
       recoveryTemplate: URL?,
+      stubOverride: StubOverrideChoice?,
+      developerInstallMode: DeveloperInstallMode?,
+      developerStubName: String?,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -165,7 +182,9 @@
       let identityURL = pending.appendingPathComponent("identity.json")
       let manifestURL = pending.appendingPathComponent("manifest.json")
       try writePrivateJSON(
-        EngineExecutionRequest(invocation: invocation),
+        EngineExecutionRequest(
+          invocation: invocation, stubOverride: stubOverride,
+          developerInstallMode: developerInstallMode, developerStubName: developerStubName),
         to: requestURL
       )
       try writePrivateJSON(
@@ -414,8 +433,16 @@
     let lengthBytes: UInt64
     let engineVersion: String
     let requiredHumanSteps: [String]
+    /// Present only for a fresh installation with a developer stub pick, so
+    /// every other request keeps its exact keys.
+    let stubOverride: StubOverrideChoice?
+    let developerInstallMode: DeveloperInstallMode?
+    let developerStubName: String?
 
-    init(invocation: ClosedEngineInvocation) {
+    init(
+      invocation: ClosedEngineInvocation, stubOverride: StubOverrideChoice?,
+      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil
+    ) {
       let plan = invocation.plan
       operation =
         plan.candidateKind == "reinstall"
@@ -430,6 +457,9 @@
       lengthBytes = plan.lengthBytes
       engineVersion = plan.engineVersion
       requiredHumanSteps = plan.requiredHumanSteps
+      self.stubOverride = operation == "install" ? stubOverride : nil
+      self.developerInstallMode = operation == "install" ? developerInstallMode : nil
+      self.developerStubName = operation == "install" ? developerStubName : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -445,6 +475,9 @@
       case lengthBytes = "length_bytes"
       case engineVersion = "engine_version"
       case requiredHumanSteps = "required_human_steps"
+      case stubOverride = "stub_override"
+      case developerInstallMode = "developer_install_mode"
+      case developerStubName = "developer_stub_name"
     }
   }
 

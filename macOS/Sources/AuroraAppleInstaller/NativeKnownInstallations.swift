@@ -29,11 +29,11 @@
   }
 
   enum NativeKnownInstallations {
-    /// "Omarchy" and the legacy Aurora titles are what earlier installers gave
-    /// their installations; keeping them lets Erase Linux and Reset still find
-    /// and remove them.
-    static let recognizedTitles = Set(
-      AuroraDistribution.allCases.map(\.title) + AuroraDistribution.legacyTitles + ["Omarchy"])
+    /// Every registered distribution's full and legacy titles ("Omarchy" and
+    /// the earlier Aurora names are what earlier installers gave their
+    /// installations); keeping them lets Erase Linux and Reset still find and
+    /// remove them.
+    static let recognizedTitles = Set(DistributionRegistry.recognizedTitles)
 
     static func recognize(_ disk: NativeCollectedDisk) throws -> [NativeKnownInstallation] {
       let rows = try NativeDiskInventory.extents(disk.snapshot)
