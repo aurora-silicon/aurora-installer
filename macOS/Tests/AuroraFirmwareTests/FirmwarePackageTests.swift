@@ -154,6 +154,37 @@ final class FirmwarePackageTests: XCTestCase {
     }
   }
 
+  func testManifestRecordsOptionalSourcePerFileAndRejectsInvalidSources() throws {
+    let shared = Data("same wifi bytes".utf8)
+    let result = try FirmwarePackageBuilder.build([
+      FirmwarePackageInput(
+        name: "brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin", bytes: shared, source: "ipsw:26B123"),
+      FirmwarePackageInput(
+        name: "brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin", bytes: shared,
+        source: "ipsw:26B123"),
+      FirmwarePackageInput(
+        name: "asmedia/asm2214a-apple.bin", bytes: Data("usb".utf8), source: "stub:kernel"),
+    ])
+    let lines = String(decoding: result.manifest, as: UTF8.self).split(separator: "\n")
+    XCTAssertEqual(lines.count, 3)
+    XCTAssertTrue(
+      lines[0].hasPrefix("FILE brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SHA256 ")
+        && lines[0].hasSuffix(" SOURCE ipsw:26B123"))
+    XCTAssertEqual(
+      lines[1],
+      "LINK brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin "
+        + "brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SOURCE ipsw:26B123")
+    XCTAssertTrue(
+      lines[2].hasPrefix("FILE asmedia/asm2214a-apple.bin SHA256 ")
+        && lines[2].hasSuffix(" SOURCE stub:kernel"))
+    for bad in ["", "ipsw 26B123", "ipsw\n26B123", "é", String(repeating: "s", count: 129)] {
+      XCTAssertThrowsError(
+        try FirmwarePackageBuilder.build([
+          FirmwarePackageInput(name: "a.bin", bytes: Data(), source: bad)
+        ]), bad)
+    }
+  }
+
   /// Each USTAR member's permission bits; every member must be owned by root.
   private static func tarModes(_ archive: Data) throws -> [String: Int] {
     var modes = [String: Int]()

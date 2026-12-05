@@ -118,6 +118,16 @@ class CatalogGeneratorTests(unittest.TestCase):
             document = dict(self.inputs, installation_profile=profile)
             self.assertRejected(document, "not an Aurora installer profile")
 
+    def test_debian_has_the_three_standard_desktop_profiles(self):
+        for desktop in ("kde", "gnome", "minimal"):
+            profile = "debian-" + desktop
+            result = self.generate(dict(self.inputs, installation_profile=profile))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog = json.loads((self.directory / "catalog.json").read_text())
+            self.assertTrue(all(m["installationProfile"] == profile for m in catalog["models"]))
+        self.assertRejected(dict(self.inputs, installation_profile="debian-hyprland"),
+                            "not an Aurora installer profile")
+
     def test_unknown_installation_profile_is_rejected(self):
         self.inputs["installation_profile"] = "fedora-unknown"
         self.assertRejected(self.inputs, "not an Aurora installer profile")
@@ -131,6 +141,13 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(catalog["issuedAt"], NOW)
         self.assertEqual(catalog["sequence"], 1788480000)
         self.assertEqual(len(catalog["models"]), len(self.inputs["device_identifiers"]))
+
+    def test_every_catalog_declares_the_testing_channel(self) -> None:
+        # The signature covers the channel only when the catalog declares it.
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads((self.directory / "catalog.json").read_text())
+        self.assertEqual(catalog["channel"], "testing")
 
     def test_schema_five_binds_only_native_delivery_assets(self) -> None:
         document = self.with_neo()

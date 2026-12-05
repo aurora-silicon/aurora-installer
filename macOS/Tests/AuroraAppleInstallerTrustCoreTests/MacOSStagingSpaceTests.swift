@@ -194,20 +194,21 @@
       Read(name: "SystemVersion.plist", recordOffset: 12_772_036_359, compressedSize: 301),
     ]
 
-    func testThirteenFiveNeedsMoreThanEightGigabytesFree() {
+    func testThirteenFiveNeedsMoreThanFourGigabytesFree() {
       // No AEA member: only the cache's floor, its ranges and the last range.
       let stage = NativeStubStagingRequirement(
         cacheBytes: NativeStubStagingRequirement.cacheBytes(reading: Self.thirteenFiveReads),
         largestDecodeBytes: 0)
       XCTAssertEqual(stage.cacheBytes, 728_376_625)
-      XCTAssertEqual(stage.requiredFreeBytes, 11_474_183_473)
-      XCTAssertGreaterThan(stage.requiredFreeBytes, lowFree)
+      XCTAssertEqual(stage.requiredFreeBytes, 5_031_732_529)
+      let tightFree: UInt64 = 3_944_269_393
+      XCTAssertGreaterThan(stage.requiredFreeBytes, tightFree)
       let shortfall = MacOSFreeSpaceShortfall(
-        requiredBytes: stage.requiredFreeBytes, availableBytes: lowFree)
+        requiredBytes: stage.requiredFreeBytes, availableBytes: tightFree)
       XCTAssertEqual(
         shortfall.summary,
-        "macOS needs 11.5 GB free to prepare the installation and has 8.9 GB. "
-          + "Free up 2.6 GB, then try again.")
+        "macOS needs 5.1 GB free to prepare the installation and has 3.9 GB. "
+          + "Free up 1.2 GB, then try again.")
 
       // Planning counts the reads that build the plan and keeps a margin for
       // what is written to macOS before the stage starts.
@@ -217,7 +218,7 @@
           + NativeStubStagingRequirement.directoryBytes,
         largestDecodeBytes: 0)
       let planned = planning.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes
-      XCTAssertEqual(planned, 12_557_937_290)
+      XCTAssertEqual(planned, 6_115_486_346)
       XCTAssertGreaterThan(planned, stage.requiredFreeBytes)
     }
 
@@ -236,25 +237,25 @@
           (
             "2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/"
               + "UniversalMac_13.5_22G74_Restore.ipsw", "13.5", "apple,j414s", 0x04, 0x6020,
-            12_893_195_726, 0, 12_557_937_290
+            12_893_195_726, 0, 6_115_486_346
           ),
           (
             "2026SummerFCS/fullrestores/140-65618/10445B26-DE2C-43EC-9149-0A831602E74B/"
               + "UniversalMac_26.6_25G72_Restore.ipsw", "26.6", "apple,j700", 0x64, 0x8140,
-            19_772_077_142, 1_140_850_688, 24_134_721_063
+            19_772_077_142, 1_140_850_688, 11_316_928_039
           ),
           // The update archive every M3 Mac uses: nothing to decrypt.
           (
             "2025FallFCS/patches/089-71124/49AD260A-D47F-4B5E-A793-30446187196E/"
               + "com_apple_MobileAsset_MacSoftwareUpdate/"
               + "f6d1ac9149f6a06401ff87fae5b262c420bfc5f7.zip", "14.8.3", "apple,j613", 0x30,
-            0x8122, 13_637_436_385, 0, 12_480_289_559
+            0x8122, 13_637_436_385, 0, 6_037_838_615
           ),
           (
             "2025FallFCS/patches/089-71124/49AD260A-D47F-4B5E-A793-30446187196E/"
               + "com_apple_MobileAsset_MacSoftwareUpdate/"
               + "f6d1ac9149f6a06401ff87fae5b262c420bfc5f7.zip", "14.8.3", "apple,j514s", 0x04,
-            0x6030, 13_637_436_385, 0, 12_475_888_172
+            0x6030, 13_637_436_385, 0, 6_033_437_228
           ),
         ]
       {
@@ -358,7 +359,7 @@
         other)
     }
 
-    func testDecodingAnEncryptedRecoveryImageNeedsItTwiceAboveTheDecodeFloor() {
+    func testDecodingAnEncryptedRecoveryImageNeedsThreeCopiesAboveTheDecodeFloor() throws {
       // A 1.14 GB encrypted Recovery image.
       let recovery: UInt64 = 1_140_850_688
       let stage = NativeStubStagingRequirement(
@@ -366,12 +367,23 @@
       XCTAssertEqual(
         stage.requiredFreeBytes,
         NativeStubStagingRequirement.floorBytes + NativeStubStagingRequirement.decodeHeadroomBytes
-          + 1_440_999_687 + 2 * recovery)
-      XCTAssertEqual(stage.requiredFreeBytes, 23_050_053_895)
-      // Once the member is staged, the decoder's own check is what is left.
+          + 1_440_999_687 + 3 * recovery)
+      XCTAssertEqual(stage.requiredFreeBytes, 10_232_260_871)
+      // Once the member is staged, the decoder's own check covers its two
+      // copies plus headroom above the floor.
       XCTAssertEqual(
         NativeStubStagingRequirement.decodeFreeBytes(memberBytes: recovery),
-        (10 << 30) + recovery + (8 << 30))
+        (4 << 30) + 2 * recovery + (1 << 30))
+      // An 80 GB macOS container with ~26.5 GB free installing a 5.31 GB
+      // payload into free space next to macOS is admitted with room to spare.
+      let free = candidate(kind: "free", source: "disk0", length: 50_000_000_000)
+      let recommendation = try InstallerAllocationRecommendation(inventory: inventory([free]))
+      let planned = stage.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes
+      XCTAssertEqual(
+        try MacOSStagingAdmission.admit(
+          recommendation, macOSStoreIdentifier: "disk0s2", macOSFreeBytes: 26_500_000_000,
+          outstandingDownloadBytes: 5_310_000_000, stagingBytes: planned),
+        recommendation)
     }
 
     func testRecordAndShortTailWindowsAreCountedOnceWhereMembersShareThem() {
@@ -462,9 +474,9 @@
           fileName: "metadata.json", expectedDigest: SHA256Digest(hashing: data).rawValue,
           expectedSizeBytes: UInt64(data.count)),
         fileURL: url, reusedExistingFile: false)
-      // An M3 MacBook Air on macOS 15 and on macOS 26.6.2: the policy's last
-      // compatible firmware for both is 14.8.3, which Apple ships only as an
-      // update archive. Planning reads that archive like a restore image.
+      // M3 MacBook Airs that still take the 14.8.3 update archive: J615 on
+      // macOS 15 or 26.6.2 (not yet qualified for 25G83) and J613 below 26.6.2.
+      // Planning reads that archive like a restore image.
       let vectors = try NativeUpdateArchiveTests.vectors()
       let source = try NativeUpdateArchiveTests.updateArchive()
       for (device, board, hardware) in [
@@ -475,10 +487,16 @@
             recoveryVersion: "24.1.0.0.0,0")
         ),
         (
-          "apple,j613", UInt64(0x30),
+          "apple,j615", UInt64(0x32),
           NativeInspectionHardware(
             chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
             recoveryVersion: "25.7.83.0.0,0")
+        ),
+        (
+          "apple,j613", UInt64(0x30),
+          NativeInspectionHardware(
+            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
+            recoveryVersion: "24.1.0.0.0,0")
         ),
       ] {
         for name in ["full", "delta", "no-image", "delta-incomplete"] {
@@ -584,7 +602,7 @@
         }, boardID: { 0x30 }, open: { _ in throw Opened() })
       let m3Qualified: [String: Any] = [
         "aurora_stage1": [
-          "kind": "common-raw-v1", "qualified_machines": ["j613ap": ["14.8.3"]],
+          "kind": "common-raw-v1", "qualified_machines": ["j613ap": ["14.8.3", "26.6.2"]],
         ]
       ]
       for (extra, refused) in [

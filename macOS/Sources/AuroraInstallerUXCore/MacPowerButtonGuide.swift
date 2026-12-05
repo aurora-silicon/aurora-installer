@@ -3,13 +3,19 @@
     case notebook, desktopRear, desktopUnderside, generic
 
     public init(deviceIdentifier: String, modelIdentifier: String) {
-      switch MacModelNames.entry(for: deviceIdentifier)?.family {
-      case "MacBook Air", "MacBook Pro", "MacBook Neo": self = .notebook
-      case "Mac mini", "Mac Studio": self = .desktopRear
-      default:
-        // Apple's 2024 mini moved its power button to the underside.
-        // This is presentation metadata, not an installation support gate.
-        self = ["Mac16,10", "Mac16,11"].contains(modelIdentifier) ? .desktopUnderside : .generic
+      // Apple's 2024+ Mac mini (M4 and later) moved its power button to the underside.
+      // This is presentation metadata, not an installation support gate.
+      if ["Mac16,10", "Mac16,11"].contains(modelIdentifier) {
+        self = .desktopUnderside
+        return
+      }
+      let entry = MacModelNames.entry(for: deviceIdentifier)
+      switch (entry?.family, entry?.chipGeneration) {
+      case ("MacBook Air", _), ("MacBook Pro", _), ("MacBook Neo", _): self = .notebook
+      case ("Mac mini", "M1"), ("Mac mini", "M2"): self = .desktopRear
+      case ("Mac mini", _): self = .desktopUnderside
+      case ("Mac Studio", _): self = .desktopRear
+      default: self = .generic
       }
     }
 
@@ -23,7 +29,7 @@
 
     public var location: String {
       switch self {
-      case .notebook: "The power button is at the top-right of the keyboard."
+      case .notebook: "The power button is at the top right of the keyboard."
       case .desktopRear: "The power button is on the back of your Mac."
       case .desktopUnderside: "The power button is on the underside of your Mac mini."
       case .generic: "Use the power button on your Mac."

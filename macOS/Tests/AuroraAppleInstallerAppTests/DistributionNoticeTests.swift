@@ -27,6 +27,9 @@
       XCTAssertTrue(
         credits.contains("GNOME is a registered trademark or trademark of the GNOME Foundation"))
       XCTAssertTrue(credits.contains("KDE® is a registered trademark of KDE e.V."))
+      XCTAssertTrue(
+        credits.contains(
+          "Debian is a registered trademark owned by Software in the Public Interest, Inc."))
       XCTAssertTrue(credits.contains("not provided, supported or endorsed"))
     }
 
@@ -60,10 +63,31 @@
     func testTheChooserNamesUpstreamsOnlyAsTheirTermsAllow() {
       // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); Arch is
       // named as Asahi Alarm is, with no Arch mark; the notices say "based on".
+      // Debian's marks may not be part of a product name, so its entry is Aurora
+      // with a factual description.
       XCTAssertEqual(AuroraDistribution.fedora.title, "Aurora Fedora Remix")
       XCTAssertEqual(AuroraDistribution.arch.title, "Aurora Alarm")
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
-      XCTAssertEqual(AuroraDistribution.legacyTitles, ["Fedora Aurora Remix", "Aurora ALARM"])
+      XCTAssertEqual(AuroraDistribution.debian.title, "Aurora, based on Debian testing")
+      XCTAssertEqual(
+        DistributionRegistry.all.flatMap(\.legacyTitles),
+        ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
+    }
+
+    func testTilesNameTheBaseWhileTheFullNameStaysForHeadersAndVoiceOver() {
+      // The tile names only the base; the installation keeps its full name,
+      // which the tile's accessibility label, the notice and the masthead use.
+      XCTAssertEqual(
+        AuroraDistribution.installable.filter { $0 != .omarchy }.map(\.shortTitle),
+        ["Fedora Remix", "Arch Linux ARM", "NixOS", "Debian"])
+      XCTAssertEqual(AuroraDistribution.omarchy.shortTitle, "Omarchy")
+      for distribution in AuroraDistribution.allCases {
+        XCTAssertFalse(distribution.shortTitle.contains("Aurora"), distribution.rawValue)
+        XCTAssertEqual(
+          AuroraWelcomeView.tileAccessibilityLabel(for: distribution), distribution.title)
+      }
+      XCTAssertEqual(AuroraDistribution.debian.tileSubtitle, "Testing")
+      XCTAssertNil(AuroraDistribution.fedora.tileSubtitle)
     }
   }
 #endif
