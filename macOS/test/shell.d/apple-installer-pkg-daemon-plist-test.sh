@@ -129,4 +129,10 @@ grep -Fq 'check-helper-bom' "$ROOT/Packaging/build-developer-pkg.sh" ||
   fail "build-developer-pkg.sh checks the helper's Bom entry"
 grep -Fq 'codesign --verify --strict -R="$helper_requirement" "$root$helper_program"' "$pkg_dir/build-pkg.sh" ||
   fail "build-pkg.sh verifies the staged helper's signature"
+grep -Fq 'derive-daemon-plist' "$ROOT/Packaging/private-test/build-tester-pkg.sh" ||
+  fail "build-tester-pkg.sh derives its daemon plist so recovery and restore-image requirements survive"
+grep -Fq '"$release_dir/Profiles/"*/release.json' "$ROOT/Packaging/private-test/build-adhoc-app.sh" ||
+  fail "build-adhoc-app.sh updates profile release descriptors with the private helper requirement"
+grep -Fq '"$release_dir/Profiles/"*/release.json' "$ROOT/Packaging/private-test/build-tester-pkg.sh" ||
+  fail "build-tester-pkg.sh verifies profile release descriptors match the private helper requirement"
 pass "the packages' Bom must install the helper root:wheel 0755"

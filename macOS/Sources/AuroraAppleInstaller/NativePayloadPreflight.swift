@@ -47,22 +47,18 @@
     /// are never used by this execution path.
     static func validate(metadata: Data, payloadName: String, archive: IPSWArchive) async throws {
       let template = try target(metadata)
-      let contracts = [
-        "fedora-btrfs-v1": ("fedora", "btrfs"), "alarm-ext4-v1": ("arch", "ext4"),
-        "alarm-btrfs-v1": ("arch", "btrfs"), "nixos-ext4-v1": ("nixos", "ext4"),
-        "nixos-btrfs-v1": ("nixos", "btrfs"), "debian-btrfs-v1": ("debian", "btrfs"),
-      ]
       var icon = PublishedContractNames.legacyVolumeIcon
       var filesystem: String?
       if let layout = template["layout_kind"], !(layout is NSNull) {
-        guard let layout = layout as? String, let contract = contracts[layout],
+        // Each layout binds the profiles of the distributions that declare it.
+        guard let layout = layout as? String,
+          let contract = DistributionRegistry.payloadLayout(layout),
           let profile = template["installation_profile"] as? String,
-          (["kde", "gnome", "minimal"].map({ contract.0 + "-" + $0 })
-            + (layout == "alarm-btrfs-v1" ? ["omarchy-hyprland"] : [])).contains(profile),
+          contract.profileIDs.contains(profile),
           AuroraInstallationSelection.allProfileIDs.contains(profile)
         else { throw NativePayloadPreflightError.invalidMetadata }
         icon = "aurora-volume.icns"
-        filesystem = contract.1
+        filesystem = contract.filesystem
       }
       guard template["package"] as? String == payloadName,
         // aura.bin names aura's Stage 1; payloads made before aura name it
@@ -116,7 +112,9 @@
           if index == 0 { bootHeader = header }
         }
       }
-      if (template["installation_profile"] as? String)?.hasPrefix("nixos-") == true {
+      if let profile = template["installation_profile"] as? String,
+        DistributionRegistry.requiresPortableGRUB(profile)
+      {
         // Installation moves Boot to another GPT slot. Its EFI loader must
         // locate the filesystem by UUID, not the source image's slot number.
         guard let bootHeader, let member = members["esp/EFI/BOOT/BOOTAA64.EFI"],

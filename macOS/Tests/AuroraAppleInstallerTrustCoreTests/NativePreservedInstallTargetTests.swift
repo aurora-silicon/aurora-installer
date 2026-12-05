@@ -267,7 +267,8 @@
       let prepared = try await NativePreservedInstallAdmission.check(
         approved: approved, metadata: metadata, archive: archive, disk: disk,
         stubBytes: 2_499_805_184, firmwareVersion: "26.6.2",
-        installedStage1: installed, legacyStage1: { NativeESPFileTests.legacyBase })
+        installedStage1: installed, enrolledExecuteWindow: nil,
+        legacyStage1: { NativeESPFileTests.legacyBase })
       XCTAssertEqual(prepared.target.identityDigest, target.identityDigest)
       XCTAssertEqual(prepared.transcript, transcript)
       XCTAssertEqual(prepared.boot.name, "boot.img")
@@ -281,7 +282,8 @@
         _ = try await NativePreservedInstallAdmission.check(
           approved: approved, metadata: metadata, archive: archive, disk: disk,
           stubBytes: 2_499_805_184, firmwareVersion: "26.6.2",
-          installedStage1: changed, legacyStage1: { NativeESPFileTests.legacyBase })
+          installedStage1: changed, enrolledExecuteWindow: nil,
+          legacyStage1: { NativeESPFileTests.legacyBase })
         XCTFail("Changed Stage 1 was admitted")
       } catch {}
     }
@@ -332,7 +334,8 @@
         return try await NativePreservedInstallAdmission.check(
           approved: approved, metadata: metadata, archive: archive, disk: disk,
           stubBytes: 2_499_805_184, firmwareVersion: "26.6.2",
-          installedStage1: installed, legacyStage1: { NativeESPFileTests.legacyBase })
+          installedStage1: installed, enrolledExecuteWindow: nil,
+          legacyStage1: { NativeESPFileTests.legacyBase })
       }
       let fedora = try await admit("0x4866d833")
       XCTAssertEqual(fedora.espVolumeID, 0x4866_D833)

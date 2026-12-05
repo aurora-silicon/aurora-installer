@@ -6,6 +6,49 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testAMessageShowsOneSentencePerLineAndKeepsEveryWord() {
+      let detail =
+        "macOS stub 27.2 is not one this Mac’s policy knows. Choose one of: macOS 13.5 (22G74). The disk wasn’t changed."
+      XCTAssertEqual(
+        PlainLanguage.messageLines(detail),
+        [
+          "macOS stub 27.2 is not one this Mac’s policy knows.",
+          "Choose one of: macOS 13.5 (22G74).", "The disk wasn’t changed.",
+        ])
+      XCTAssertEqual(PlainLanguage.messageLines(detail).joined(separator: " "), detail)
+      XCTAssertEqual(
+        PlainLanguage.messageLines(
+          "Install any update in Software Update. If there’s none, reinstall macOS 13.5 from Recovery."
+        ),
+        [
+          "Install any update in Software Update.",
+          "If there’s none, reinstall macOS 13.5 from Recovery.",
+        ])
+      // Version numbers, a lowercase continuation and one sentence stay whole.
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Free up 3.7 GB, then try again."),
+        ["Free up 3.7 GB, then try again."])
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Update to 26.6.2. macOS keeps your files."),
+        ["Update to 26.6.2. macOS keeps your files."])
+      XCTAssertEqual(PlainLanguage.messageLines(""), [])
+    }
+
+    func testCheckAgainIsOfferedOnlyWhereItCanEndDifferently() {
+      XCTAssertTrue(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(headline: "macOS needs more free space", plainDetail: "Free up space.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: PlainLanguage.stubOverrideRefusedHeadline, plainDetail: "Not known.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
+            isBlockedModel: true)))
+    }
+
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
       let billion: UInt64 = 1_000_000_000
       for (source, macOS, other, free) in [
@@ -171,14 +214,16 @@
     }
 
     func testTheMastheadNamesAPreservedPlansChannelWhicheverItIs() {
-      // A new installation is labelled only when it reads Nightly. A Reset or
-      // boot loader update names its channel, Edge included, because it may
-      // differ from what the installation has been following.
+      // A new installation is labelled for every channel but Stable. A Reset
+      // or boot loader update names its channel, Stable included, because it
+      // may differ from what the installation has been following.
       func label(_ channel: ReleaseChannel?, existing: Bool) -> String? {
         PlainLanguage.mastheadChannelLabel(channel, existingInstallation: existing)
       }
       XCTAssertEqual(label(.testing, existing: false), "Nightly")
-      XCTAssertNil(label(.edge, existing: false))
+      XCTAssertEqual(label(.edge, existing: false), "Edge")
+      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertNil(label(.stable, existing: false))
       XCTAssertNil(label(nil, existing: false))
       XCTAssertEqual(label(.testing, existing: true), "Nightly")
       XCTAssertEqual(label(.edge, existing: true), "Edge")
@@ -722,6 +767,40 @@
       )
 
       XCTAssertEqual(PlainLanguage.recoverySteps(for: []), steps)
+    }
+
+    func testRecoveryStepsNameTheInstalledVolume() {
+      let steps = PlainLanguage.recoverySteps(for: [], volumeName: "Aurora Fedora Remix")
+      XCTAssertEqual(steps.map(\.title), PlainLanguage.recoverySteps(for: []).map(\.title))
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix, then Finish Installation, and sign in with your macOS account."
+      )
+    }
+
+    func testShutdownConfirmationIsOneShortLinePerStep() {
+      let lines = PlainLanguage.shutdownConfirmationBody(volumeName: "Aurora Fedora Remix")
+        .split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(lines.first, "Save your work first.")
+      XCTAssertEqual(lines[2], "Choose Aurora Fedora Remix, then Finish Installation.")
+      XCTAssertTrue(PlainLanguage.shutdownConfirmationBody().contains("Choose Aurora, then"))
+    }
+
+    func testShutdownConfirmationIncludesTargetSizeAndIDWhenProvided() {
+      let lines = PlainLanguage.shutdownConfirmationBody(
+        volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA"
+      ).split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(
+        lines[2],
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation.")
+      let steps = PlainLanguage.recoverySteps(
+        for: [], volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation, and sign in with your macOS account."
+      )
     }
 
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {

@@ -262,6 +262,20 @@ class UpdateTest(Case):
         # Running again changes nothing.
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
 
+    def test_ignores_macos_appledouble_metadata_in_vendorfw(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        vfw = esp / "vendorfw"
+        (vfw / "._firmware.tar").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / "._manifest.txt").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / ".DS_Store").write_bytes(b"dsstore")
+        (vfw / "u-boot" / "._asmedia").write_bytes(b"\x00\x05\x16\x07appledouble")
+        old_extras = awf.package_extras(vfw)
+        self.assertNotIn("._firmware.tar", old_extras)
+        self.assertNotIn(".DS_Store", old_extras)
+        self.assertNotIn("u-boot/._asmedia", old_extras)
+        self.assertEqual(self.update(esp, self.macos(wifi_tree("new"))), "updated")
+        self.assertEqual(awf.package_extras(vfw), old_extras)
+
     def test_files_no_converter_reads_are_not_a_change(self):
         # The installer takes its raw trees from the Recovery image, which
         # lacks files the System volume has and no converter reads.
@@ -1304,6 +1318,24 @@ class SelectionTest(Case):
             self.assertFalse(hasattr(awf, name), name)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             awf.main(["check", "--macos", "/mnt"])
+
+    def test_parse_manifest_accepts_optional_source_field(self):
+        parsed = awf.parse_manifest(
+            "FILE brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SHA256 " + ("a" * 64) + " SOURCE ipsw:26B123\n"
+            "LINK brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin "
+            "brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin SOURCE ipsw:26B123\n"
+            "FILE asmedia/asm2214a-apple.bin SHA256 " + ("b" * 64) + "\n"
+        )
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin"], "a" * 64)
+        self.assertEqual(parsed["brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin"], "a" * 64)
+        self.assertEqual(parsed["asmedia/asm2214a-apple.bin"], "b" * 64)
+        for bad in (
+            "FILE a.bin SHA256 " + ("a" * 64) + " FROM ipsw:26B123\n",
+            "LINK b.bin a.bin FROM ipsw:26B123\n",
+            "FILE a.bin SHA256 " + ("a" * 64) + " SOURCE\n",
+        ):
+            with self.assertRaises(awf.Refused):
+                awf.parse_manifest(bad)
 
 if __name__ == "__main__":
     unittest.main()

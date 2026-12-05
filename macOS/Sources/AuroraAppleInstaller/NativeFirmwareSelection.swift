@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraFirmware
   import Foundation
 
   enum NativeFirmwareSelectionError: Error, Equatable {
@@ -61,6 +62,11 @@
     let stubBytes: UInt64
     /// Set when the policy names one exact build for this version.
     var pin: NativeFirmwarePin? = nil
+    /// A Custom stub's build: the source's BuildManifest must name it.
+    var expectedBuild: String? = nil
+    /// Why this override may not start this Mac, for the plan's amber
+    /// warning. Empty for a stub that meets every floor.
+    var cautions: [String] = []
 
     /// The image the server offers must be the pinned one, byte count first:
     /// it is known before any member is read.
@@ -73,6 +79,11 @@
 
     /// The selected manifest and build identity must be the pinned ones.
     func requirePinnedManifest(_ manifest: Data, buildNumber: String) throws {
+      if let expectedBuild {
+        guard buildNumber.caseInsensitiveCompare(expectedBuild) == .orderedSame else {
+          throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: expectedBuild)
+        }
+      }
       guard let pin else { return }
       guard SHA256Digest(hashing: manifest).rawValue == pin.manifestSHA256,
         buildNumber == pin.build
@@ -89,7 +100,8 @@
     /// choice, unchanged.
     static func choose(
       deviceIdentifier: String, facts: Facts, metadata: NativeInstallationMetadata,
-      policy: NativeInspectionPolicy, stubOverride: StubOverrideChoice? = nil
+      policy: NativeInspectionPolicy, stubOverride: StubOverrideChoice? = nil,
+      enforceDeviceMinimum: Bool = true
     ) throws -> Self {
       guard facts.deviceIdentifier == deviceIdentifier else {
         throw NativeFirmwareSelectionError.deviceChanged
@@ -103,34 +115,86 @@
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
       let target = try metadata.target()
-      let minimum =
-        try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
-        ? chip : device.minimum
-      let board = String(deviceIdentifier.dropFirst(6))
-      var selected: (index: Int, entry: NativeInspectionPolicy.Firmware)?
+      let minimum: String
+      if enforceDeviceMinimum {
+        minimum =
+          try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
+          ? chip : device.minimum
+      } else {
+        minimum = chip
+      }
+      if let stubOverride, let raw = stubOverride.sourceURL {
+        // A Custom stub from Apple's catalog. Only a stub older than this
+        // chip's and board's minimum provably can't start this Mac; its
+        // other floors aren't known before its manifest is read, so it is an
+        // amber warning, never a refusal.
+        guard let url = AppleFullInstallerCatalog.packageURL(raw), !stubOverride.build.isEmpty
+        else { throw NativeFirmwareSelectionError.invalidSource }
+        guard try NativeInspectionPolicy.Version.atLeast(stubOverride.version, minimum) else {
+          throw NativeFirmwareSelectionError.stubOverride(
+            .belowMinimum(requested: stubOverride.title, minimum: minimum))
+        }
+        return Self(
+          version: stubOverride.version, sourceURL: url,
+          stubBytes: try NativeInspectionPolicy.Version.atLeast(stubOverride.version, "26.0")
+            ? 5_999_951_872 : 2_499_805_184,
+          expectedBuild: stubOverride.build,
+          cautions: [
+            "\(stubOverride.title) is an unqualified build from Apple's catalog: its boot "
+              + "firmware and Recovery floors are not checked before installing"
+          ])
+      }
+      var selected: NativeInspectionPolicy.Firmware?
+      var cautions = [String]()
       var lowest: NativeInspectionPolicy.Firmware?
       var shortfall: NativeFirmwareShortfall?
-      // The last pinned build that names this board, and what this Mac lacks
-      // for it when it already runs that build's macOS.
-      var pinned: (index: Int, entry: NativeInspectionPolicy.Firmware)?
-      var pinnedShortfall: NativeFirmwareShortfall?
       var verdicts = [String]()
       var overrideKnown = false
+      let model = String(deviceIdentifier.dropFirst(6))
+      let overrideHasModelMatch: Bool = {
+        guard let stubOverride else { return false }
+        return policy.firmware.contains { entry in
+          guard entry.stubChoice == stubOverride, !entry.expert,
+            (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
+          else { return false }
+          return entry.models?.contains(model) ?? true
+        }
+      }()
+      let requiredDefaultBuild: String? = {
+        guard enforceDeviceMinimum, stubOverride == nil, let required = device.requiredDefaultBuild,
+          policy.firmware.contains(where: {
+            $0.pin?.build == required && ($0.models?.contains(model) ?? true)
+              && (target.supportedFirmware?.contains($0.version) ?? true)
+          })
+        else { return nil }
+        return required
+      }()
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
-      for (index, entry) in policy.firmware.enumerated() {
+      for entry in policy.firmware {
         if let stubOverride {
+          // An override is a bypass: it may name any stub the policy knows,
+          // listed for this board or not. Only the chip's and board's
+          // minimum (older firmware can't start this Mac at all) and the
+          // entry's own boot firmware, macOS and Recovery floors below still
+          // apply; the restore image must still carry this board's identity
+          // and match its pin. When this board already has its own entry for
+          // the requested build, keep that entry rather than letting another
+          // board's entry for the same build overwrite it or add a duplicate
+          // caution.
           guard entry.stubChoice == stubOverride,
             try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
-            entry.models?.contains(board) ?? true,
-            !entry.expert
+            !entry.expert,
+            !overrideHasModelMatch || (entry.models?.contains(model) ?? true)
           else { continue }
           overrideKnown = true
         }
         guard try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
-          target.supportedFirmware?.contains(entry.version) ?? true,
-          entry.models?.contains(board) ?? true,
-          !entry.expert
+          stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
+          stubOverride != nil
+            || (entry.models?.contains(model) ?? true),
+          !entry.expert,
+          requiredDefaultBuild == nil || entry.pin?.build == requiredDefaultBuild
         else { continue }
         // The lowest version this Mac and release may use at all names the
         // macOS update that makes one installable, as the backend's message does.
@@ -143,56 +207,40 @@
           "Firmware \(entry.version)\(entry.pin.map { " (\($0.build))" } ?? ""): boot \(boot) >= "
             + "\(entry.minimumBoot) \(bootOK), macOS \(macOS) >= \(entry.minimumMacOS) \(macOSOK), "
             + "Recovery \(recovery) >= \(entry.minimumRecovery) \(recoveryOK)")
-        var entryShortfall: NativeFirmwareShortfall?
         if bootOK, macOSOK, recoveryOK {
-          selected = (index, entry)
+          selected = entry
+        } else if stubOverride != nil {
+          // Warn before block: a developer's pick that misses a floor is
+          // installed after an amber warning, not refused.
+          selected = entry
+          cautions.append(
+            "\(entry.stubChoice.title) wants boot firmware \(entry.minimumBoot), macOS "
+              + "\(entry.minimumMacOS) and Recovery \(entry.minimumRecovery); this Mac has "
+              + "\(boot), \(macOS) and \(recovery), so it may not start")
         } else if macOSOK, try NativeInspectionPolicy.Version.atLeast(macOS, entry.version) {
           // This Mac already runs this entry's macOS, so updating to it can't
           // help: say which of its other minimums is short. Below the entry's
           // version, installing that macOS brings its firmware and Recovery.
-          entryShortfall =
+          shortfall =
             bootOK
             ? NativeFirmwareShortfall(
               version: entry.version, check: .recovery, detected: recovery,
               required: entry.minimumRecovery)
             : NativeFirmwareShortfall(
               version: entry.version, check: .boot, detected: boot, required: entry.minimumBoot)
-          shortfall = entryShortfall
-        }
-        // A pinned build that names this board is the startup firmware the
-        // board is admitted to.
-        if entry.pin != nil, entry.models?.contains(board) == true {
-          pinned = (index, entry)
-          pinnedShortfall = entryShortfall
         }
       }
       if let stubOverride, lowest == nil {
         guard overrideKnown else {
           let known =
-            (try? NativeStubOverride.candidates(
+            (try? NativeStubOverride.bypassCandidates(
               deviceIdentifier: deviceIdentifier, hardware: facts.hardware, policy: policy)) ?? []
           throw NativeFirmwareSelectionError.stubOverride(
             .unknown(requested: stubOverride.title, known: known.map(\.title)))
         }
         throw NativeFirmwareSelectionError.stubOverride(.notInRelease(stubOverride.title))
       }
-      // A board admitted to a pinned build doesn't fall back to an older entry
-      // because this Mac is below the build's minimums: below its macOS, the
-      // owner updates macOS first; already on it, the message names the short
-      // boot firmware or Recovery. A release that leaves the build out of
-      // `supported_fw`, and every board the build doesn't name, keeps its
-      // older entry. An expert stub override is the owner's explicit choice
-      // and is not stopped here.
-      if stubOverride == nil, let pinned, (selected?.index ?? -1) < pinned.index {
-        InstallerLog.error(
-          "This Mac is below the pinned boot firmware it is admitted to. "
-            + verdicts.joined(separator: "; "))
-        if let pinnedShortfall {
-          throw NativeFirmwareSelectionError.firmwareBelowRelease(pinnedShortfall)
-        }
-        throw NativeFirmwareSelectionError.macOSUpdateRequired(version: pinned.entry.version)
-      }
-      guard let selected = selected?.entry else {
+      guard let selected else {
         // Named once, only when nothing fits: each entry's three checks.
         if !verdicts.isEmpty {
           InstallerLog.error("No boot firmware fits this Mac. " + verdicts.joined(separator: "; "))
@@ -213,7 +261,30 @@
         version: selected.version, sourceURL: url,
         stubBytes: try NativeInspectionPolicy.Version.atLeast(selected.version, "26.0")
           ? 5_999_951_872 : 2_499_805_184,
-        pin: selected.pin)
+        pin: selected.pin, cautions: cautions)
+    }
+
+    /// Firmware context for Reset, which preserves the existing stub rather
+    /// than installing a new one. Keeps the normal selection whenever the host
+    /// satisfies the board's current floor; when a raised fresh-install device
+    /// floor would refuse Reset on an older macOS, falls back to the chip floor
+    /// so existing installations remain resettable with the same stub size that
+    /// inspection recorded.
+    static func chooseForPreservedInstall(
+      deviceIdentifier: String, facts: Facts, metadata: NativeInstallationMetadata,
+      policy: NativeInspectionPolicy
+    ) throws -> Self {
+      do {
+        return try choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: metadata, policy: policy)
+      } catch NativeFirmwareSelectionError.macOSUpdateRequired,
+        NativeFirmwareSelectionError.noCompatibleFirmware,
+        NativeFirmwareSelectionError.firmwareBelowRelease
+      {
+        return try choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: metadata, policy: policy,
+          enforceDeviceMinimum: false)
+      }
     }
   }
 

@@ -358,7 +358,11 @@ final class ProResInitFirmwareTests: XCTestCase {
   func testChips() throws {
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6040))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6041))
-    for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8132, 0x8140, 0x8142] {
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8132))
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6040), "apple/prores-t6041-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8132), "apple/prores-t8132-init.bin")
+    for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142] {
       XCTAssertFalse(ProResInitFirmware.applies(toChipID: chip), String(chip, radix: 16))
     }
     // asahi_firmware/prores.py keys the Linux-side collection on the same chips.

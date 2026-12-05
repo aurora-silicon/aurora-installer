@@ -455,6 +455,113 @@ def fat_image():
     return bytes(boot) + table * fats + b"".join(bytes(block) for block in data)
 
 
+def installer_package_seeds():
+    """A synthetic full-installer chain: xar -> UDIF -> GPT -> HFS+ -> zip."""
+    import uuid
+
+    block = 4096
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(zipfile.ZipInfo("AssetData/boot/BuildManifest.plist", (2026, 1, 1, 0, 0, 0)), b"<plist/>")
+    archive = archive.getvalue()
+
+    def node(kind, height, records, flink=0):
+        body = bytearray(block)
+        struct.pack_into(">IIbBH", body, 0, flink, 0, kind, height, len(records))
+        offsets, at = [], 14
+        for record in records:
+            offsets.append(at)
+            body[at : at + len(record)] = record
+            at += len(record)
+        offsets.append(at)
+        for index, offset in enumerate(offsets):
+            struct.pack_into(">H", body, block - 2 * (index + 1), offset)
+        return bytes(body)
+
+    def header_node(depth, root, first, nodes):
+        record = struct.pack(">HIIIIHHII", depth, root, 2 if first else 0, first, first, block, 516, nodes, 0)
+        return node(1, 0, [record + bytes(106 - len(record)), bytes(128), bytes(256)])
+
+    def key(parent, name):
+        text = name.encode("utf-16-be")
+        return struct.pack(">HIH", 6 + len(text), parent, len(name)) + text
+
+    folder = struct.pack(">hHII", 1, 0, 1, 16) + bytes(88 - 12)
+    data_fork = struct.pack(">QII", len(archive), 0, 1) + struct.pack(">II", 4, 1) + bytes(56)
+    file = struct.pack(">hHII", 2, 0, 0, 17) + bytes(88 - 12) + data_fork + bytes(80)
+    asset = "com_apple_MobileAsset_MacSoftwareUpdate"
+    leaf = node(-1, 1, [key(2, asset) + folder, key(16, "a.zip") + file])
+    catalog = header_node(1, 1, 1, 2) + leaf
+    extents = header_node(0, 0, 0, 1)
+
+    def fork(start, count):
+        return struct.pack(">QII", count * block, 0, count) + struct.pack(">II", start, count) + bytes(56)
+
+    volume = bytearray(5 * block)
+    struct.pack_into(">2sH", volume, 1024, b"H+", 4)
+    struct.pack_into(">II", volume, 1024 + 40, block, 5)
+    volume[1024 + 192 : 1024 + 272] = fork(1, 1)
+    volume[1024 + 272 : 1024 + 352] = fork(2, 2)
+    volume[block : 2 * block] = extents
+    volume[2 * block : 4 * block] = catalog
+    volume[4 * block : 4 * block + len(archive)] = archive
+    volume = bytes(volume)
+
+    first = 40
+    sectors = len(volume) // 512
+    disk = bytearray((first + sectors) * 512)
+    struct.pack_into("<8sIIIIQQQQ16sQIII", disk, 512, b"EFI PART", 0x10000, 92, 0, 0, 1, 0, first, first + sectors - 1, bytes(16), 2, 4, 128, 0)
+    entry = uuid.UUID("48465300-0000-11AA-AA11-00306543ECAC").bytes_le + bytes(16)
+    entry += struct.pack("<QQQ", first, first + sectors - 1, 0) + "disk image".encode("utf-16-le").ljust(72, b"\0")
+    disk[1024 : 1024 + 128] = entry
+    disk[first * 512 :] = volume
+    disk = bytes(disk)
+
+    def udif(data, compress):
+        count = len(data) // 512
+        if compress:
+            fork = zlib.compress(data)
+            chunk = struct.pack(">IIQQQQ", 0x80000005, 0, 0, count, 0, len(fork))
+        else:
+            fork = data
+            chunk = struct.pack(">IIQQQQ", 1, 0, 0, count, 0, len(data))
+        mish = struct.pack(">4sIQQQII", b"mish", 1, 0, count, 0, 0, 0) + bytes(200 - 40)
+        mish = mish[:200] + struct.pack(">I", 2) + chunk + struct.pack(">IIQQQQ", 0xFFFFFFFF, 0, count, 0, 0, 0)
+        import plistlib
+
+        xml = plistlib.dumps({"resource-fork": {"blkx": [{"Data": mish, "Name": "whole disk"}]}})
+        koly = bytearray(512)
+        struct.pack_into(">4sIII", koly, 0, b"koly", 4, 512, 1)
+        struct.pack_into(">QQ", koly, 0x18, 0, len(fork))
+        struct.pack_into(">QQ", koly, 0xD8, len(fork), len(xml))
+        return fork + xml + bytes(koly)
+
+    image = udif(disk, compress=False)
+
+    def xar(name, body):
+        toc = (
+            "<?xml version='1.0'?><xar><toc><file id='1'><name>%s</name><data><offset>0</offset>"
+            "<length>%d</length><size>%d</size><encoding style='application/octet-stream'/></data>"
+            "</file></toc></xar>" % (name, len(body), len(body))
+        ).encode()
+        packed = zlib.compress(toc)
+        return struct.pack(">4sHHQQI", b"xar!", 28, 1, len(packed), len(toc), 0) + packed + body
+
+    dist = (
+        b"<installer-gui-script><auxinfo><dict><key>BUILD</key><string>00A000</string>"
+        b"<key>VERSION</key><string>99.0</string></dict></auxinfo><script>"
+        b"var supportedDeviceIDs = ['J000AP', 'J001AP'];</script></installer-gui-script>"
+    )
+    return {
+        "package": xar("SharedSupport.dmg", image),
+        "udif-raw": image,
+        "udif-zlib": udif(disk, compress=True),
+        "gpt-disk": disk,
+        "hfs-volume": volume,
+        "distribution": dist,
+    }
+
+
 def main():
     out = Path(sys.argv[1])
     for target, seeds in [
@@ -468,6 +575,7 @@ def main():
         ("recovery_template", template_seeds()),
         ("fat_volume", {"esp": fat_image()}),
         ("engine_transcript", transcript_seeds()),
+        ("installer_package", installer_package_seeds()),
     ]:
         for name, data in seeds.items():
             write(out, target, name, data)

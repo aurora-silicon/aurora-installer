@@ -137,7 +137,7 @@
       guard NativeRestoreSourceLayout(sourceURL: firmware.sourceURL) != nil else {
         throw NativeFirmwareSelectionError.invalidSource
       }
-      let source = try await IPSWHTTPRangeReader.discover(url: firmware.sourceURL)
+      let source = try await FullInstallerArchive.stubSource(firmware.sourceURL)
       let identity = try NativeStubRestoreCache.identity(
         url: firmware.sourceURL, bytes: source.sizeBytes)
       let directory = package.packageURL.deletingLastPathComponent()

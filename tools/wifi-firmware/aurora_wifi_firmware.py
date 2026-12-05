@@ -307,13 +307,28 @@ def converted(raw_dir):
 # ---------------------------------------------------------------- the ESP side
 
 def parse_manifest(text):
-    """vendorfw manifest.txt -> {name: sha256}, LINK entries resolved."""
+    """vendorfw manifest.txt -> {name: sha256}, LINK entries resolved.
+
+    Accepts optional trailing `SOURCE <provenance>` metadata on FILE and LINK
+    lines (recorded by the installer per file).
+    """
     out, links = {}, {}
     for n, line in enumerate(text.splitlines(), 1):
         parts = line.split()
-        if len(parts) == 4 and parts[0] == "FILE" and parts[2] == "SHA256":
+        if (
+            parts
+            and parts[0] == "FILE"
+            and len(parts) in (4, 6)
+            and parts[2] == "SHA256"
+            and (len(parts) == 4 or parts[4] == "SOURCE")
+        ):
             out[parts[1]] = parts[3]
-        elif len(parts) == 3 and parts[0] == "LINK":
+        elif (
+            parts
+            and parts[0] == "LINK"
+            and len(parts) in (3, 5)
+            and (len(parts) == 3 or parts[3] == "SOURCE")
+        ):
             links[parts[1]] = parts[2]
         elif line.strip():
             raise Refused(f"unreadable vendorfw manifest line {n}: {line!r}")
@@ -1004,10 +1019,16 @@ def rebuild_vendorfw(old_dir, new_dir, files, owns=None):
 
 
 def package_extras(vendorfw):
-    """Files in vendorfw/ besides the package itself (u-boot/...): {rel: sha}."""
+    """Files in vendorfw/ besides the package itself (u-boot/...): {rel: sha}.
+
+    Ignores macOS AppleDouble (._*) and .DS_Store metadata files created when
+    macOS writes to the FAT32 ESP.
+    """
     out = {}
     for parent, _, names in os.walk(vendorfw):
         for n in names:
+            if n.startswith("._") or n == ".DS_Store":
+                continue
             full = os.path.join(parent, n)
             rel = os.path.relpath(full, vendorfw)
             if rel not in ("firmware.tar", "firmware.cpio", "manifest.txt"):

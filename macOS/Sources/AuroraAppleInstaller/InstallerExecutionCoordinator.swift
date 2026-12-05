@@ -114,7 +114,9 @@
         authorization: machineOwnerAuthorization,
         operation: operation,
         recoveryTemplate: recoveryTemplate,
-        stubOverride: prepared.stubOverride
+        stubOverride: prepared.stubOverride,
+        developerInstallMode: prepared.developerInstallMode,
+        developerStubName: prepared.developerStubName
       )
       return try await execute(
         prepared,

@@ -8,9 +8,7 @@
   // digest. Its models are the qualified and explicitly experimental boards
   // in scripts/firmware-qualification.json. Experimental admission requires
   // a kernel device tree, a matching restore identity and an owner caution.
-  // It does not claim a hardware qualification result. A board a pinned
-  // entry names must meet that entry's floors: below them the owner is told
-  // to update macOS rather than given an older entry.
+  // It does not claim a hardware qualification result.
   enum NativeInspectionPolicySource {
     static let json = #"""
       {
@@ -121,7 +119,7 @@
           },
           "j413": {
             "expert": false,
-            "minimum": "12.4"
+            "minimum": "27.2"
           },
           "j414c": {
             "expert": false,
@@ -133,7 +131,7 @@
           },
           "j415": {
             "expert": false,
-            "minimum": "13.4"
+            "minimum": "27.2"
           },
           "j416c": {
             "expert": false,
@@ -161,7 +159,7 @@
           },
           "j473": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "27.2"
           },
           "j474s": {
             "expert": false,
@@ -177,7 +175,7 @@
           },
           "j493": {
             "expert": false,
-            "minimum": "12.4"
+            "minimum": "27.2"
           },
           "j504": {
             "expert": false,
@@ -233,11 +231,12 @@
           },
           "j615": {
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.8.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j616c": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "27.2"
           },
           "j616s": {
             "expert": false,
@@ -261,7 +260,8 @@
           },
           "j713": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "26.6.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j714c": {
             "expert": false,
@@ -317,7 +317,7 @@
           },
           "j873g": {
             "expert": false,
-            "minimum": "27.0"
+            "minimum": "27.2"
           },
           "j873s": {
             "expert": false,
@@ -361,11 +361,9 @@
               "j575c",
               "j575d",
               "j604",
-              "j613",
               "j614c",
               "j614s",
               "j615",
-              "j616c",
               "j616s",
               "j623",
               "j624",
@@ -377,17 +375,6 @@
             ],
             "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
             "version": "26.6.2"
-          },
-          {
-            "expert": false,
-            "minimumBoot": "mBoot-20457.1.29",
-            "minimumMacOS": "27.0",
-            "minimumRecovery": "26.1.428.0.0,0",
-            "models": [
-              "j873g"
-            ],
-            "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/afcfc88e-bbe6-44bf-a5da-07c56eebc06c/UniversalMac_27.0_26A428_Restore.ipsw",
-            "version": "27.0"
           },
           {
             "expert": false,
@@ -464,12 +451,35 @@
           },
           {
             "expert": false,
+            "minimumBoot": "mBoot-18000.161.10",
+            "minimumMacOS": "26.6.2",
+            "minimumRecovery": "25.7.83.0.0,0",
+            "models": [
+              "j613"
+            ],
+            "pin": {
+              "build": "25G83",
+              "manifestSHA256": "sha256:e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
+              "sourceBytes": 19772231540
+            },
+            "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+            "version": "26.6.2"
+          },
+          {
+            "expert": false,
             "minimumBoot": "mBoot-20457.41.3",
             "minimumMacOS": "27.2",
             "minimumRecovery": "26.2.123.0.0,0",
             "models": [
+              "j274",
+              "j313",
+              "j413",
+              "j415",
+              "j473",
+              "j493",
               "j516s",
               "j615",
+              "j616c",
               "j704",
               "j713",
               "j714c",
@@ -480,6 +490,7 @@
               "j775d",
               "j813",
               "j815",
+              "j873g",
               "j873s"
             ],
             "pin": {

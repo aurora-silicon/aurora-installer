@@ -16,6 +16,7 @@ libFuzzer harnesses for the readers that parse data the installer did not produc
 | `recovery_template` | Recovery template JSON container, reconstruction and inventory | `NativeRecoveryTemplate.swift` |
 | `fat_volume` | Unmounted FAT32 reader (boot sector, FAT chains, 8.3 and VFAT names), then `install.conf` | `AuroraRemovalFATVolume.swift`, `InstallConf.swift` |
 | `engine_transcript` | Engine JSON-lines transcript read back from a journal | `EngineContract.swift` |
+| `installer_package` | Full macOS installer layers: xar, UDIF (raw/zero/zlib), GPT, HFS+ catalog and extents, the chain to the update archive, and a Software Update distribution's facts | `InstallerPackageReaders.swift`, `AppleFullInstallerCatalog.swift` |
 
 ## How the build works
 

@@ -1,9 +1,10 @@
 import AuroraInstallerUXCore
 import SwiftUI
 
-/// Shown at the top of the window while Developer mode is on, so nobody
+/// Shown under the masthead's title while Developer mode is on, so nobody
 /// installs from a developer channel without knowing it. Its button, or
-/// Command-D again, turns Developer mode off.
+/// Command-D again, turns Developer mode off. `InstallerMasthead` lays it
+/// out from the `developerModeTurnOff` environment value.
 struct DeveloperModeBadge: View {
   var onTurnOff: () -> Void
 

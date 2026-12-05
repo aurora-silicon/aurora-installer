@@ -532,6 +532,43 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testDeveloperModeImportAdmitsInstallProxyMarkerAndRejectsUnimplementedModes() throws {
+      let okFixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: okFixture.root) }
+      let okRequest = try String(contentsOf: okFixture.requestURL, encoding: .utf8)
+        .replacingOccurrences(
+          of: "\"format\":1,",
+          with:
+            "\"format\":1,\"developer_install_mode\":\"install-proxy-marker\","
+            + "\"developer_stub_name\":\"Aurora Developer\",")
+      try FileManager.default.removeItem(at: okFixture.requestURL)
+      try writePrivate(Data(okRequest.utf8), to: okFixture.requestURL)
+      let okSource = try openDirectory(okFixture.source)
+      defer { try? okSource.close() }
+      let imported = try EngineHandoffPackageImporter().prepare(
+        from: okSource, in: okFixture.destination)
+      XCTAssertEqual(imported.developerInstallMode, .installWithProxyMarker)
+      XCTAssertEqual(imported.developerStubName, "Aurora Developer")
+
+      for mode in ["proxy-only", "chainload"] {
+        let badFixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: badFixture.root) }
+        let badRequest = try String(contentsOf: badFixture.requestURL, encoding: .utf8)
+          .replacingOccurrences(
+            of: "\"format\":1,",
+            with: "\"format\":1,\"developer_install_mode\":\"\(mode)\",")
+        try FileManager.default.removeItem(at: badFixture.requestURL)
+        try writePrivate(Data(badRequest.utf8), to: badFixture.requestURL)
+        let badSource = try openDirectory(badFixture.source)
+        defer { try? badSource.close() }
+        XCTAssertThrowsError(
+          try EngineHandoffPackageImporter().prepare(from: badSource, in: badFixture.destination)
+        ) {
+          XCTAssertEqual($0 as? EngineHandoffImportError, .invalidRequest)
+        }
+      }
+    }
+
     func testSymlinkedMetadataIsRejectedAndPartialImportIsRemoved() throws {
       let fixture = try makeFixture(symlinkMetadata: true)
       defer { try? FileManager.default.removeItem(at: fixture.root) }

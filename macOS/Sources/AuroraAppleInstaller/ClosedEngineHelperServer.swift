@@ -782,12 +782,12 @@
 
     /// - Parameter version: the helper's build version, or empty when it
     ///   carries none.
-    /// - Parameter mayRetirePackageApps: only a helper SMJobBless installed
-    ///   removes the package's app, which that install makes redundant. A
-    ///   package installs the same helper at the same path, but its app in
-    ///   /Applications is the one that drives that helper, so a package's
-    ///   helper leaves it alone. The install kind comes from the helper's
-    ///   launchd job, not from where the helper runs.
+    /// - Parameter mayRetirePackageApps: only a helper the app started under
+    ///   its embedded launchd job removes the package's app, which that
+    ///   install makes redundant. A package installs the same helper at the
+    ///   same path, but its app in /Applications is the one that drives that
+    ///   helper, so a package's helper leaves it alone. The install kind
+    ///   comes from the helper's launchd job, not from where the helper runs.
     public init(
       server: ClosedEngineHelperServer, version: String = "",
       retirement: PackageInstalledAppRetirement = PackageInstalledAppRetirement(),
@@ -877,7 +877,7 @@
       let server = server
       let retirement = retirement
       guard mayRetirePackageApps else {
-        return reply("not installed by SMJobBless; nothing changed")
+        return reply("not started by the app; nothing changed")
       }
       Task.detached {
         guard !server.isRetiring else {
