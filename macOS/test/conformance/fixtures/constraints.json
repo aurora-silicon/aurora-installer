@@ -54,7 +54,8 @@
   "26.2": "25.2.0.0.0,0",
   "26.6": "25.7.72.0.0,0",
   "26.6.2": "25.7.83.0.0,0",
-  "27.0": "26.1.0.0.0,0"
+  "27.0": "26.1.0.0.0,0",
+  "27.2": "26.2.123.0.0,0"
  },
  "recovery_long_versions_note": "The paired recoveryOS version the installer reads on the Mac, by system macOS. 27.0 is a lower bound: 27A builds are Darwin 26 and the exact build is not readable from Linux. Any 27.0 recovery is above the 26.6.2 stub's 25.7.83 minimum. 26.2 (the M1 Pro's system firmware) is a lower bound the same way: any 26.2 recovery is Darwin 25.2 or later, above the 13.5 stub's 22.7.74 minimum.",
  "chip_ids": {
@@ -94,6 +95,26 @@
   "5dcf62d0bf28e42c0e3f4ece44908643ffd40837": {
    "bytes": 1703936,
    "evidence": "aura v1.0.0b13.1 (5dcf62d0) built 2026-11-13 by fedora-aurora#343 CI (Fedora 45 aura 1.0.0~b13.1-1 RPM, run 43419786452, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 27bf122064cd6cd87139b0b1c272ccf95562641e4dcbdef5b72c61de5a69a4d6, marker 1.0.0b13-g5dcf62d0"
+  },
+  "3ff77894567239362a116e7fcbb214c55dccf5a4": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b14.1 (3ff77894) built 2026-11-21 by fedora-aurora#461 CI (Fedora 45 aura 1.0.0~b14.1-1 RPM, run 44869045203, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 b06442579e345d4b51b5a3291a016456dfdcf8c28416c80925b3226783f45f27, marker 1.0.0b14-g3ff77894"
+  },
+  "56299352d9f4e4569de188700ead26544a2b37b4": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b15 (56299352) built 2026-11-23 by fedora-aurora#481 CI (Fedora 45 aura 1.0.0~b15-1 RPM, run 45047000687, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 11e67a0dc566c927e3dd7a980ff082ddd257e010d47cc887de77a403ea080dae, marker 1.0.0b15-g56299352"
+  },
+  "da8bc83bfe4a67ddfbfe301b0b23bf58f957e36d": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b16 (da8bc83b), native Fedora 45 aarch64 RPM, run 45402040982. /usr/share/aura/stage1/aura-raw.bin SHA-256 17cc02b47ee609b49a5ae7e0646a7156374b477215779d041fbfb7cbfa2c939f, marker 1.0.0b16-gda8bc83b"
+  },
+  "5a244b5bcbaf4a2751abea18dc0dd8e71c325e46": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b17 (5a244b5b), native ALARM aarch64 package, run 45444386727, artifact 14945328076. /usr/share/aura/stage1/aura-raw.bin SHA-256 807ae0d2f7a53fb7d68499cd7423888a74365d76637092c642cf84f77c8a6515, marker 1.0.0b17-g5a244b5b"
+  },
+  "d8eb8ad4ae70c2a76accdefb6a603e6241683f41": {
+   "bytes": 1507328,
+   "evidence": "aura 1.0.0b18-gd8eb8ad4 (d8eb8ad4) built 2026-12-01 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Homebrew clang 23.1.6; rustc 1.100.0); build/aura.bin sha256 ece7e0c38eb7957eb7871dfac766166b184e25a251836a297ad08fc04567621b, marker 1.0.0b18-gd8eb8ad4"
   }
  },
  "pinned_stage1_bytes_note": "The raw Stage 1 size of a pinned aura commit, measured from a build, so the iBoot size limits apply to the pin before its payloads exist. Ignored for any other commit.",

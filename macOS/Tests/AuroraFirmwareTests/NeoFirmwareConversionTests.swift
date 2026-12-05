@@ -31,7 +31,7 @@ final class NeoFirmwareConversionTests: XCTestCase, @unchecked Sendable {
   func testOriginalSevenCameraEntriesMatchTheAuthenticatedRegistry() throws {
     let fixture = try fixture()
     XCTAssertEqual(fixture.registry.count, 7)
-    XCTAssertEqual(NeoFirmwareConversions.cameraRegistry.count, 8)
+    XCTAssertEqual(NeoFirmwareConversions.cameraRegistry.count, 10)
     XCTAssertEqual(
       NeoFirmwareConversions.cameraRegistry.prefix(7).map(\.magic), fixture.registry.map(\.magic))
     XCTAssertEqual(
@@ -44,6 +44,8 @@ final class NeoFirmwareConversionTests: XCTestCase, @unchecked Sendable {
     for (magic, name, size, fileSize) in [
       (0x1925_0306, "1925_03XX", 0xcbc0, 0xcba6),
       (0x2224_0106, "2224_01XX", 0x6ff4, 0x6ff4),
+      (0x2226_0101, "2226_01XX", 0x7040, 0x7040),
+      (0x2226_0201, "2226_02XX", 0x7000, 0x7000),
     ] {
       var input = Data(repeating: 0, count: fileSize)
       let header = [magic, 0x2100_0000, 0, 0, 0x0100_0000, 0x0100_0000, 0, 0x03c0_0000]
@@ -67,6 +69,10 @@ final class NeoFirmwareConversionTests: XCTestCase, @unchecked Sendable {
   func testConvertersMatchTheLockedReferenceBytesAndRejections() throws {
     let fixture = try fixture()
     XCTAssertEqual(fixture.vectors.count, 41)
+    // The reference refuses an LSCI record with a zero gain; the
+    // installer goes ahead without the ALS file instead (issue #170).
+    let uncalibrated = Set(stride(from: 58, through: 68, by: 2).map { "bad-lsci-\($0)" })
+    var leftUncalibrated = Set<String>()
     for vector in fixture.vectors {
       var accepted = false
       do {
@@ -86,7 +92,13 @@ final class NeoFirmwareConversionTests: XCTestCase, @unchecked Sendable {
           try NeoFirmwareConversions.validatePTX(vector.data)
           bytes = vector.data
         case "address": bytes = try NeoFirmwareConversions.bluetoothAddress(vector.data)
-        case "als": bytes = try NeoFirmwareConversions.alsCalibration(vector.data)
+        case "als":
+          guard let calibration = try NeoFirmwareConversions.alsCalibration(vector.data) else {
+            XCTAssertFalse(vector.success, vector.name)
+            leftUncalibrated.insert(vector.name)
+            continue
+          }
+          bytes = calibration
         case "policy":
           bytes = try NeoFirmwareConversions.policy(vector.data, country: vector.country)
         default:
@@ -99,6 +111,27 @@ final class NeoFirmwareConversionTests: XCTestCase, @unchecked Sendable {
       } catch {}
       XCTAssertEqual(accepted, vector.success, vector.name)
     }
+    XCTAssertEqual(leftUncalibrated, uncalibrated)
+  }
+
+  func testLSCIGainsAboveSigned16BitRangeAreConverted() throws {
+    var lsci = try XCTUnwrap(fixture().local["lsci"])
+    // Gains from the MacBook Neo reported in omacom/omarchy-mac-installer#214.
+    let offsets = [58, 62, 66, 60, 64, 68]
+    let gains = [2026, 4111, 32460, 2040, 4143, 32793]
+    for (offset, gain) in zip(offsets, gains) {
+      lsci.replaceSubrange(offset..<(offset + 2), with: littleBytes(gain, count: 2))
+    }
+
+    let calibration = try XCTUnwrap(NeoFirmwareConversions.alsCalibration(lsci))
+    XCTAssertEqual(calibration.count, 80)
+    let expected: [Float] = [
+      1, 2026 / 255, 4111 / 255, 32460 / 255, 1, 2040 / 255, 4143 / 255, 32793 / 255,
+    ]
+    let ratios = try expected.indices.map { index in
+      Float(bitPattern: UInt32(try calibration.little(40 + index * 4, 4)))
+    }
+    XCTAssertEqual(ratios, expected)
   }
 
   func testCompleteRadioOutputPreservesEveryRequiredCalibrationAndAddressByte() throws {

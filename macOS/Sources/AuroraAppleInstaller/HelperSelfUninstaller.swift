@@ -87,9 +87,7 @@
     public init(
       label: String = InstallerProductIdentity.helperIdentifier,
       jobFile: URL = URL(fileURLWithPath: InstallerProductIdentity.systemLaunchDaemonPath),
-      binary: URL = URL(
-        fileURLWithPath: "/Library/PrivilegedHelperTools/"
-          + InstallerProductIdentity.helperIdentifier),
+      binary: URL = URL(fileURLWithPath: InstallerProductIdentity.installedHelperPath),
       deliveryDeadline: Duration = LaunchdHelperSelfUninstaller.defaultDeliveryDeadline,
       unload: @escaping @Sendable (String) -> Void = LaunchdHelperSelfUninstaller.bootout,
       exitProcess: @escaping @Sendable () -> Void = { exit(0) }
@@ -151,9 +149,10 @@
       }
     }
 
-    /// Asks launchd to unload the helper's own job. launchd stops this
-    /// process as part of the bootout, so normally the wait never returns;
-    /// when the bootout fails, launchctl exits and the helper exits itself.
+    /// Asks launchd to unload the helper's own job, whether the app submitted
+    /// it or a startup job file loaded it. launchd stops this process as part
+    /// of the bootout, so normally the wait never returns; when the bootout
+    /// fails, launchctl exits and the helper exits itself.
     public static func bootout(_ label: String) {
       let process = Process()
       process.executableURL = URL(fileURLWithPath: "/bin/launchctl")

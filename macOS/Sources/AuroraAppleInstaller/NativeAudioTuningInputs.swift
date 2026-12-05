@@ -25,22 +25,29 @@
 // SOFTWARE.
 
 #if os(macOS)
+  import AuroraFirmware
   import Darwin
   import Foundation
-  import IOKit
 
-  /// This Mac's own speaker tuning, read only from the running macOS.
+  /// This Mac's speaker tuning: the model's tuning from Apple's pinned
+  /// restore image, with this unit's own calibration.
   ///
   /// The device tree's audio node names the tuning folder (`acoustic-id`
   /// 35 selects `AID35`) and, on Macs with speaker calibration, carries the
-  /// per-unit `speaker-thiele-small` record. Both are copied unchanged into
-  /// the per-machine vendor firmware, beside Wi-Fi, Bluetooth and camera
-  /// firmware, for the Linux speaker protection to read. Nothing here is
-  /// shipped by the installer: the data comes from the user's own system
-  /// volume and stays on the user's own ESP.
+  /// per-unit `speaker-thiele-small` record (`NativeMachineUnitInputs`). The
+  /// folder, the selection files and the AudioDSP component are read only
+  /// from the restore image of the speaker safety stack's pinned macOS
+  /// release that carries this Mac's board (`SpeakerTuningRestoreImages`),
+  /// by authenticated ranges, whatever macOS the Mac runs: never from the
+  /// running macOS. Without that image's data there is no bundle, and Linux
+  /// keeps the speakers muted. Everything goes into the per-machine vendor
+  /// firmware, beside Wi-Fi, Bluetooth and camera firmware, for the Linux
+  /// speaker protection to read. Nothing here is shipped by the installer:
+  /// the files are fetched on the user's Mac and stay on the user's ESP.
   enum NativeAudioTuningInputs {
-    /// Where the tuning folders live on the sealed system volume.
-    static let tuningsPrefix = "System/Library/Audio/Tunings"
+    /// Where the tuning folders live in the image's System volume, and so
+    /// in the extracted tree.
+    static let tuningsPrefix = SpeakerTuningSource.tuningsPath
     /// Names in the firmware package (`/lib/firmware/vendor/` on Linux).
     static let packagePrefix = "apple/audio-tuning/"
     /// Names in the raw fallback archive (`asahi/all_firmware.tar.gz`).
@@ -61,7 +68,7 @@
       var thieleSmall: Data?
       /// Files of the `AID<n>` folder, by path relative to it.
       var files: [String: Data]
-      /// The macOS build the files came from, e.g. 25G83.
+      /// The restore image build the files came from, e.g. 26B123.
       var build: String
       /// The machine's selection data from the Tunings root, by bundle path:
       /// `DeviceDSPDatabase.plist` holding only this Mac's `AID<n>` entry
@@ -85,7 +92,7 @@
       var sharedFiles: [String: Data] = [:]
       /// `DRC/loudness-manager.plist`, only when it lists this AID.
       var loudnessManager: Data? = nil
-      /// The lsm2 masker's bucket lattice from this Mac's AudioDSP
+      /// The lsm2 masker's bucket lattice from the restore image's AudioDSP
       /// component (`NativeLSM2Lattice`). Required: without it there is no
       /// bundle.
       var maskLattice: Data? = nil
@@ -96,6 +103,17 @@
       /// whose speaker calibration this is. Never the serial itself. Nil
       /// when unknown; Linux then does not use the calibration.
       var unitID: String? = nil
+    }
+
+    /// This unit (`NativeMachineUnitInputs`) and the restore image build
+    /// its tuning is read from.
+    struct Device: Sendable, Equatable {
+      var acousticID: UInt32
+      var thieleSmall: Data?
+      var build: String
+      var speakerID: UInt32?
+      var board: String?
+      var unitID: String?
     }
 
     /// The selection data read from the Tunings root for one Mac.
@@ -137,7 +155,7 @@
       let deviceDSPDatabase: String?
       /// Bundle path of `Config/AID<n>.plist`, when present.
       let config: String?
-      /// The speaker ID (`spid`); omitted when unknown.
+      /// The speaker ID (`spid`); null when unknown.
       let speakerID: UInt32?
       /// Where the entry was read (see `Snapshot.databaseSource`).
       /// Optional for readers; missing means the shared database.
@@ -145,15 +163,14 @@
       /// Files outside `AID<n>/` the speaker modes reference. Kept apart
       /// from `files` so schema 2 readers still accept the bundle.
       let sharedFiles: [File]?
-      /// The loudness manager, only when it lists this AID; omitted
-      /// otherwise.
+      /// The loudness manager, only when it lists this AID; null otherwise.
       let loudnessManager: File?
       /// The lsm2 masker's bucket lattice: 100 little-endian u64 exclusive
       /// bucket ends (version 1). Optional for readers: bundles collected
       /// before it have none.
       let lsm2MaskLattice: Lattice?
       /// The Mac the bundle was collected on: its board and unit ID.
-      /// Omitted when unknown.
+      /// Null when unknown.
       let board: String?
       let unitID: String?
       let files: [File]
@@ -182,17 +199,21 @@
       "Config/" + folder(acousticID) + ".plist"
     }
 
-    /// This Mac's entry of the DSP database, as a property list with that
-    /// one key. Nil when the database has no entry for it.
+    /// This Mac's entry of the DSP database, as an XML property list with
+    /// that one key, encoded as the Python collector's `plistlib` encodes it
+    /// (so both write the same bytes). Nil when the database has no entry
+    /// for it.
     static func databaseEntry(_ database: Data, acousticID: UInt32) throws -> Data? {
       guard
         let root = try PropertyListSerialization.propertyList(from: database, format: nil)
-          as? [String: Any]
+          as? NSDictionary
       else { throw NativePeripheralInputError.localInput }
       let key = folder(acousticID)
       guard let entry = root[key] else { return nil }
-      return try PropertyListSerialization.data(
-        fromPropertyList: [key: entry], format: .xml, options: 0)
+      return try NativePythonEncoding.xml(
+        .dictionary([
+          NativePythonEncoding.PlistMember(key: key, value: try NativePythonEncoding.plist(entry))
+        ]))
     }
 
     /// macOS 27 keeps each Mac's entry in its own folder, with the same
@@ -236,7 +257,7 @@
       guard let first = path.split(separator: "/", omittingEmptySubsequences: false).first,
         sharedRoots.contains(String(first))
       else { return false }
-      return path.contains("/")
+      return path.utf8.contains(UInt8(ascii: "/"))
     }
 
     /// The paths below `AID<n>/` (relative to it) and the shared paths
@@ -281,7 +302,7 @@
     }
 
     /// The selection data from the Tunings root, read through `tree` below
-    /// `prefix` (`System/Library/Audio/Tunings` on the system volume), as
+    /// `prefix` (`System/Library/Audio/Tunings` in the image's tree), as
     /// the Python collector reads it: the folder's own
     /// `AID<n>/DSP/DSPDatabase.plist` when it exists (macOS 27), else the
     /// shared `DeviceDSPDatabase.plist`. A per-folder database that already
@@ -317,9 +338,11 @@
         guard own.allSatisfy({ files[$0] != nil }) else {
           throw NativePeripheralInputError.localInput
         }
-        for path in shared.sorted() {
+        for path in shared.sorted(by: NativePythonEncoding.precedes) {
+          // An empty shared file is kept, as in the folder.
           result.sharedFiles[path] = try NativeFirmwareInputFiles.read(
-            tree, path: prefix + "/" + path, maximum: maximumBytes, owner: owner)
+            tree, path: prefix + "/" + path, maximum: maximumBytes, owner: owner,
+            allowsEmpty: true)
         }
       }
       let loudness = prefix + "/" + loudnessName
@@ -365,19 +388,6 @@
       value.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil
     }
 
-    /// `(board, unit ID)` from the device tree root, read only; either is
-    /// nil when unknown, which never fails the collection.
-    static func identity() -> (String?, String?) {
-      let root = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/")
-      guard root != 0 else { return (nil, nil) }
-      defer { IOObjectRelease(root) }
-      func data(_ key: String) -> Data? {
-        IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?
-          .takeRetainedValue() as? Data
-      }
-      return (data("target-type").flatMap(board), data("serial-number").flatMap(unitID))
-    }
-
     /// The device tree stores `acoustic-id` as one little-endian 32-bit word.
     static func acousticID(_ bytes: Data) -> UInt32? {
       guard bytes.count == 4 else { return nil }
@@ -399,30 +409,53 @@
       }
     }
 
-    /// The live snapshot, or nil on a Mac without an audio node or without a
-    /// tuning folder for it.
-    static func live(owner: uid_t) throws -> Snapshot? {
-      guard let (acoustic, thieleSmall) = try properties(),
-        let acousticID = acousticID(acoustic)
-      else { return nil }
-      let root = URL(fileURLWithPath: "/", isDirectory: true)
-      let prefix = tuningsPrefix + "/" + folder(acousticID)
-      var info = stat()
-      guard lstat(root.appendingPathComponent(prefix).path, &info) == 0,
-        info.st_mode & S_IFMT == S_IFDIR
-      else { return nil }
-      let tree = try NativeHandoffFileTree(
-        root, protected: true, owner: owner, readOnlyVolume: true)
-      let descriptor = try tree.fileDescriptor(prefix)
-      defer { close(descriptor) }
-      guard NativeHandoffFileTree.isReadOnly(descriptor) else {
+    /// The snapshot for this Mac, or nil on a Mac without an audio node.
+    /// The model's files are extracted from the pinned restore image that
+    /// carries this Mac's board into `workingDirectory` (authenticated
+    /// ranges, kept for a retry like other sealed recipes); only this
+    /// unit's values come from the machine. Every failure is an error:
+    /// there is no other source.
+    static func live(owner: uid_t, workingDirectory: URL) async throws -> Snapshot? {
+      guard var device = try NativeMachineUnitInputs.audio() else { return nil }
+      guard let board = device.board else {
         throw NativeFirmwareInputFailure.invalidSource
       }
+      let source = try SpeakerTuningRestoreImages.source(
+        board: board, acousticID: device.acousticID)
+      device.build = source.build
+      let root = try await NativeFirmwarePreparer(expectedOwnerID: owner).extract(
+        source.plan, in: workingDirectory)
+      let tree = try NativeHandoffFileTree(root, protected: true, owner: owner)
+      return try snapshot(root: root, tree: tree, owner: owner, device: device)
+    }
+
+    /// The snapshot for `device` from the restore image's files at `root`
+    /// (the System volume layout), read through `tree`: the `AID<n>` folder
+    /// under `tuningsPrefix`, the selection data and the lsm2 masker lattice
+    /// from the AudioDSP component. Nil when the folder is absent. The same
+    /// steps, in the same order, as the Python collector's
+    /// `AudioTuningFWCollection.load`.
+    ///
+    /// The installer never reads lsm2 parameters on macOS: a short lsm2
+    /// preset is completed on Linux, from the same pinned restore image, by
+    /// the speaker upgrader, so the bundle never carries a parameter fill.
+    static func snapshot(
+      root: URL, tree: NativeHandoffFileTree, owner: uid_t, device: Device
+    ) throws -> Snapshot? {
+      let acousticID = device.acousticID
+      let prefix = tuningsPrefix + "/" + folder(acousticID)
+      guard try !tree.isAbsent(prefix) else { return nil }
       let snapshot = try NativeFirmwareInputFiles.snapshot(
-        root: root, prefix: prefix, tree: tree, owner: owner)
+        root: root, prefix: prefix, tree: tree, owner: owner, admit: admitted)
       let (files, count) = try admittedFiles(snapshot)
       let selected = try selection(
         tree, prefix: tuningsPrefix, acousticID: acousticID, files: files, owner: owner)
+      if device.unitID == nil, device.thieleSmall != nil {
+        InstallerLog.record(
+          .progress,
+          "This Mac's serial-number is unreadable: the speaker tuning is collected without its "
+            + "unit, and Linux will not use its speaker calibration")
+      }
       // Exactly one valid lattice, or no bundle: never a guessed table.
       let component: Data
       do {
@@ -435,28 +468,25 @@
         throw NativeLSM2Lattice.Failure.malformed("cannot read it: \(error)")
       }
       let lattice = try NativeLSM2Lattice.extract(component)
-      let (board, unit) = identity()
-      if unit == nil, thieleSmall != nil {
-        InstallerLog.record(
-          .progress,
-          "This Mac's serial-number is unreadable: the speaker tuning is collected without its "
-            + "unit, and Linux will not use its speaker calibration")
-      }
       return Snapshot(
-        acousticID: acousticID, thieleSmall: thieleSmall, files: files, build: build(),
-        selection: selected.selection, sourceFileCount: count, speakerID: liveSpeakerID(),
-        databaseSource: selected.databaseSource, sharedFiles: selected.sharedFiles,
-        loudnessManager: selected.loudnessManager, maskLattice: lattice, board: board,
-        unitID: unit)
+        acousticID: acousticID, thieleSmall: device.thieleSmall, files: files,
+        build: device.build, selection: selected.selection, sourceFileCount: count,
+        speakerID: device.speakerID, databaseSource: selected.databaseSource,
+        sharedFiles: selected.sharedFiles, loudnessManager: selected.loudnessManager,
+        maskLattice: lattice, board: device.board, unitID: device.unitID)
     }
 
     static let speakerServiceClass = "AppleEmbeddedAudioDevice"
 
     /// The speaker ID from registry entries' `device UID` and `speakerID`:
-    /// exactly one entry must be the `Speaker` device, and its value an
-    /// integral CFNumber that fits a UInt32. Anything else is unknown.
+    /// among the entries that carry a `speakerID` (as `ioreg -k speakerID`
+    /// lists them for the Python collector), exactly one must be the
+    /// `Speaker` device, and its value an integral CFNumber that fits a
+    /// UInt32. Anything else is unknown.
     static func speakerID(_ services: [[String: Any]]) -> UInt32? {
-      let speakers = services.filter { ($0["device UID"] as? String) == "Speaker" }
+      let speakers = services.filter {
+        $0["speakerID"] != nil && ($0["device UID"] as? String) == "Speaker"
+      }
       guard speakers.count == 1, let value = speakers[0]["speakerID"] else { return nil }
       let object = value as AnyObject
       guard CFGetTypeID(object) == CFNumberGetTypeID() else { return nil }
@@ -470,37 +500,10 @@
 
     /// The live speaker ID. `read` returns the registry entries; it is a
     /// parameter so tests need no IOKit. Absence never fails collection.
-    static func liveSpeakerID(_ read: () -> [[String: Any]] = speakerServices) -> UInt32? {
+    static func liveSpeakerID(
+      _ read: () -> [[String: Any]] = NativeMachineUnitInputs.speakerServices
+    ) -> UInt32? {
       speakerID(read())
-    }
-
-    /// `device UID` and `speakerID` of every `AppleEmbeddedAudioDevice` in
-    /// the service plane. Read only: no user client is opened and nothing
-    /// is written. Empty on any failure.
-    static func speakerServices() -> [[String: Any]] {
-      guard let matching = IOServiceMatching(speakerServiceClass) else { return [] }
-      var iterator: io_iterator_t = 0
-      guard
-        IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS
-      else { return [] }
-      defer { IOObjectRelease(iterator) }
-      var services = [[String: Any]]()
-      while true {
-        let entry = IOIteratorNext(iterator)
-        if entry == 0 { break }
-        defer { IOObjectRelease(entry) }
-        guard services.count < 256 else { return [] }
-        var properties = [String: Any]()
-        for key in ["device UID", "speakerID"] {
-          if let value = IORegistryEntryCreateCFProperty(
-            entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-          {
-            properties[key] = value
-          }
-        }
-        services.append(properties)
-      }
-      return services
     }
 
     /// The folder's admitted files, with each admitted link kept as a copy
@@ -529,68 +532,6 @@
       return (files, count)
     }
 
-    /// `acoustic-id` and `speaker-thiele-small` of the one device-tree audio
-    /// node that carries an acoustic ID. Nil when there is none.
-    static func properties() throws -> (Data, Data?)? {
-      func read(_ entry: io_registry_entry_t) -> (Data, Data?)? {
-        guard
-          let acoustic = IORegistryEntryCreateCFProperty(
-            entry, "acoustic-id" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-            as? Data
-        else { return nil }
-        let spts =
-          IORegistryEntryCreateCFProperty(
-            entry, "speaker-thiele-small" as CFString, kCFAllocatorDefault, 0)?
-          .takeRetainedValue() as? Data
-        return (acoustic, spts)
-      }
-      let product = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product/audio")
-      if product != 0 {
-        defer { IOObjectRelease(product) }
-        if let found = read(product) { return found }
-      }
-      var iterator: io_iterator_t = 0
-      guard
-        IORegistryCreateIterator(
-          kIOMainPortDefault, kIODeviceTreePlane, IOOptionBits(kIORegistryIterateRecursively),
-          &iterator) == KERN_SUCCESS
-      else { return nil }
-      defer { IOObjectRelease(iterator) }
-      var found: (Data, Data?)?
-      var count = 0
-      while true {
-        try Task.checkCancellation()
-        let entry = IOIteratorNext(iterator)
-        if entry == 0 { break }
-        defer { IOObjectRelease(entry) }
-        count += 1
-        guard count <= 65_536 else { return nil }
-        var name = [CChar](repeating: 0, count: 128)
-        guard IORegistryEntryGetNameInPlane(entry, kIODeviceTreePlane, &name) == KERN_SUCCESS,
-          String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            == "audio",
-          let properties = read(entry)
-        else { continue }
-        // Two audio nodes with acoustic IDs leave the folder ambiguous.
-        guard found == nil else { throw NativePeripheralInputError.localInput }
-        found = properties
-      }
-      return found
-    }
-
-    static func build() -> String {
-      var size = 0
-      guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 0, size < 64 else {
-        return "unknown"
-      }
-      var bytes = [CChar](repeating: 0, count: size)
-      guard sysctlbyname("kern.osversion", &bytes, &size, nil, 0) == 0 else { return "unknown" }
-      let value = String(
-        decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-      return value.range(of: #"\A[0-9A-Za-z]{1,16}\z"#, options: .regularExpression) == nil
-        ? "unknown" : value
-    }
-
     /// The package files for a snapshot, under `prefix`: the folder's files
     /// below `AID<n>/`, the calibration record and a manifest with every
     /// file's size and SHA-256. Empty for no snapshot.
@@ -607,97 +548,110 @@
         snapshot.selection[configName(snapshot.acousticID)] != nil
       else { throw NativePeripheralInputError.localInput }
       let aid = folder(snapshot.acousticID)
+      typealias JSON = NativePythonEncoding.JSON
+      func record(_ path: String, _ data: Data) -> JSON {
+        .object([
+          "path": .string(path), "bytes": .int(data.count),
+          "sha256": .string(NativeStubFileStore.hash(data)),
+        ])
+      }
       var result = [String: Data]()
-      var records = [Manifest.File]()
+      var records = [JSON]()
       var total = 0
-      for name in snapshot.files.keys.sorted() {
+      for name in snapshot.files.keys.sorted(by: NativePythonEncoding.precedes) {
         let data = snapshot.files[name]!
         guard admitted(name), data.count <= maximumBytes - total else {
           throw NativePeripheralInputError.localInput
         }
         total += data.count
         result[prefix + aid + "/" + name] = data
-        records.append(
-          Manifest.File(
-            path: aid + "/" + name, bytes: data.count, sha256: NativeStubFileStore.hash(data)))
+        records.append(record(aid + "/" + name, data))
       }
-      for name in snapshot.selection.keys.sorted() {
+      for name in snapshot.selection.keys.sorted(by: NativePythonEncoding.precedes) {
         let data = snapshot.selection[name]!
         guard name == databaseName || name == configName(snapshot.acousticID),
           !data.isEmpty, data.count <= maximumBytes - total
         else { throw NativePeripheralInputError.localInput }
         total += data.count
         result[prefix + name] = data
-        records.append(
-          Manifest.File(path: name, bytes: data.count, sha256: NativeStubFileStore.hash(data)))
+        records.append(record(name, data))
       }
       guard
         snapshot.databaseSource == databaseName
           || snapshot.databaseSource == folderDatabase(snapshot.acousticID)
       else { throw NativePeripheralInputError.localInput }
-      var shared = [Manifest.File]()
-      for name in snapshot.sharedFiles.keys.sorted() {
+      var shared = [JSON]()
+      for name in snapshot.sharedFiles.keys.sorted(by: NativePythonEncoding.precedes) {
         let data = snapshot.sharedFiles[name]!
         guard admitted(name), isShared(name), data.count <= maximumBytes - total else {
           throw NativePeripheralInputError.localInput
         }
         total += data.count
         result[prefix + name] = data
-        shared.append(
-          Manifest.File(path: name, bytes: data.count, sha256: NativeStubFileStore.hash(data)))
+        shared.append(record(name, data))
       }
-      var loudness: Manifest.File?
+      var loudness = JSON.null
       if let data = snapshot.loudnessManager {
         guard !data.isEmpty, data.count <= maximumConfigBytes, data.count <= maximumBytes - total
         else { throw NativePeripheralInputError.localInput }
         total += data.count
         result[prefix + loudnessName] = data
-        loudness = Manifest.File(
-          path: loudnessName, bytes: data.count, sha256: NativeStubFileStore.hash(data))
+        loudness = record(loudnessName, data)
       }
       guard let lattice = snapshot.maskLattice, NativeLSM2Lattice.valid(lattice) else {
         throw NativeLSM2Lattice.Failure.malformed("no valid lsm2 masker lattice")
       }
       result[prefix + NativeLSM2Lattice.bundleName] = lattice
-      let latticeRecord = Manifest.Lattice(
-        path: NativeLSM2Lattice.bundleName, bytes: lattice.count,
-        sha256: NativeStubFileStore.hash(lattice), version: NativeLSM2Lattice.version,
-        format: NativeLSM2Lattice.format, entries: NativeLSM2Lattice.entries)
+      guard case .object(var latticeRecord) = record(NativeLSM2Lattice.bundleName, lattice) else {
+        throw NativePeripheralInputError.localInput
+      }
+      latticeRecord["version"] = .int(NativeLSM2Lattice.version)
+      latticeRecord["format"] = .string(NativeLSM2Lattice.format)
+      latticeRecord["entries"] = .int(NativeLSM2Lattice.entries)
       if let board = snapshot.board, Self.board(Data(board.utf8)) != board {
         throw NativePeripheralInputError.localInput
       }
       if let unit = snapshot.unitID, !validUnitID(unit) {
         throw NativePeripheralInputError.localInput
       }
-      var thieleSmall: Manifest.File?
+      var thieleSmall = JSON.null
       if let spts = snapshot.thieleSmall {
         guard !spts.isEmpty, spts.count <= 4096 else {
           throw NativePeripheralInputError.localInput
         }
         result[prefix + thieleSmallName] = spts
-        thieleSmall = Manifest.File(
-          path: thieleSmallName, bytes: spts.count, sha256: NativeStubFileStore.hash(spts))
+        thieleSmall = record(thieleSmallName, spts)
       }
-      let manifest = Manifest(
-        schema: schema, kind: "aurora-audio-tuning", sourceFileCount: snapshot.files.count,
-        complete: true, acousticID: snapshot.acousticID, aid: aid,
-        macOSBuild: snapshot.build, speakerThieleSmall: thieleSmall,
-        deviceDSPDatabase: databaseName, config: configName(snapshot.acousticID),
-        speakerID: snapshot.speakerID,
-        deviceDSPDatabaseSource: snapshot.databaseSource, sharedFiles: shared,
-        loudnessManager: loudness,
-        lsm2MaskLattice: latticeRecord,
-        board: snapshot.board, unitID: snapshot.unitID,
-        files: records,
-        basedOn: "aurora-audio-dsp by saku (MIT)")
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-      result[prefix + manifestName] = try encoder.encode(manifest)
+      // The same document, key for key, as the Python collector's
+      // `audio_tuning.manifest`, encoded as its `json.dumps(indent=2,
+      // sort_keys=True)`: unknown values are null.
+      let manifest: [String: JSON] = [
+        "board": .optional(snapshot.board),
+        "unit_id": .optional(snapshot.unitID),
+        "speaker_id": snapshot.speakerID.map { JSON.int($0) } ?? .null,
+        "schema": .int(schema),
+        "kind": .string("aurora-audio-tuning"),
+        "source_file_count": .int(snapshot.files.count),
+        "complete": .bool(true),
+        "acoustic_id": .int(snapshot.acousticID),
+        "aid": .string(aid),
+        "macos_build": .string(snapshot.build),
+        "speaker_thiele_small": thieleSmall,
+        "device_dsp_database": .string(databaseName),
+        "device_dsp_database_source": .string(snapshot.databaseSource),
+        "shared_files": .array(shared),
+        "loudness_manager": loudness,
+        "lsm2_mask_lattice": .object(latticeRecord),
+        "config": .string(configName(snapshot.acousticID)),
+        "files": .array(records),
+        "based_on": .string("aurora-audio-dsp by saku (MIT)"),
+      ]
+      result[prefix + manifestName] = NativePythonEncoding.json(.object(manifest), pretty: true)
       return result
     }
 
-    /// Collection never stops an installation: Linux falls back to its
-    /// family profiles without it. A cancellation still ends the step. A
+    /// Collection never stops an installation: without a bundle Linux keeps
+    /// the speakers muted. A cancellation still ends the step. A
     /// failure is recorded in the Installer Log, as an error when the lsm2
     /// masker lattice is what failed.
     static func collect(

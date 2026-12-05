@@ -1,17 +1,11 @@
 name: Native Swift firmware extractor
 on:
-  push:
-    branches: [feat/swift-native-installer, feat/native-firmware-resume, feat/native-ipsw-zip]
-    paths:
-      - macOS/Sources/AuroraFirmware/**
-      - macOS/Tests/AuroraFirmwareTests/**
-      - macOS/Sources/AuroraAppleInstaller/NativeNeoPeripheralInputs.swift
-      - macOS/Tests/AuroraAppleInstallerTrustCoreTests/NativeNeoPeripheralInputTests.swift
-      - macOS/Development/NativeFirmwareCheck/**
-      - macOS/Package.swift
-      - .github/workflows/native-firmware.yml
   workflow_dispatch:
     inputs:
+      live-restore-pin:
+        description: Plan the sealed 26B123 restore image for the five lab board identities
+        type: boolean
+        default: false
       live-apple-extraction:
         description: Fetch only the sealed J700 firmware ranges from Apple (16 MB)
         type: boolean
@@ -43,6 +37,14 @@ jobs:
       - name: Record source and native toolchain
         run: |
           { git rev-parse HEAD; sw_vers; uname -m; xcrun swift --version; xcodebuild -version; } > "$RUNNER_TEMP/evidence/toolchain.txt"
+      - name: Plan the live pinned restore image
+        if: inputs.live-restore-pin
+        env:
+          AURORA_LIVE_FIRMWARE_PIN: '1'
+        run: |
+          set -euo pipefail
+          xcrun swift test --jobs 6 --filter NativeStartupFirmwareTests/testOptInLivePinnedImagePlansEveryLabBoard \
+            2>&1 | tee "$RUNNER_TEMP/evidence/restore-pin.log"
       - name: Check formatting and retain any correction
         id: format
         continue-on-error: true
@@ -59,7 +61,7 @@ jobs:
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug --filter 'AuroraFirmwareTests|NativeNeoPeripheralInputTests' 2>&1 | tee "$RUNNER_TEMP/evidence/debug.log"
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration release --filter 'AuroraFirmwareTests|NativeNeoPeripheralInputTests' 2>&1 | tee "$RUNNER_TEMP/evidence/release.log"
       - name: Exercise real partial extraction and independent reuse
-        if: inputs.live-apple-extraction || github.event_name == 'push' 
+        if: inputs.live-apple-extraction
         run: |
           set -euo pipefail
           xcrun swift build --configuration release --product AuroraFirmwareCheck

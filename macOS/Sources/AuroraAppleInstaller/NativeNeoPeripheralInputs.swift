@@ -82,7 +82,7 @@
         "Touch ID is present, but this Mac’s signed sensor root-key record is missing or ambiguous."
       case .sensorCalibrationMissing:
         "Touch ID is present, but its factory calibration cannot be paired with its root-key record."
-      default: "Required device firmware inputs could not be verified."
+      default: "Couldn’t verify this Mac’s device firmware."
       }
     }
   }
@@ -265,6 +265,8 @@
           ptx: read("bluetooth/" + NeoFirmwareConversions.ptxName), factory: local.factory,
           address: local.address))
       outputs.merge(radio) { _, new in new }
+      // Without a usable calibration only the light sensor stays off; the raw
+      // record is still kept below so a later release can convert it.
       outputs[NeoFirmwareConversions.alsName] = try NeoFirmwareConversions.alsCalibration(
         local.lsci)
       outputs["fallback/lsci.bin"] = local.lsci

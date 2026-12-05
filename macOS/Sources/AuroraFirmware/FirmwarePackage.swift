@@ -5,10 +5,14 @@ import zlib
 public struct FirmwarePackageInput: Sendable {
   public let name: String
   public let bytes: Data
+  /// Optional provenance recorded in `.vendorfw.manifest` / `manifest.txt`
+  /// (`SOURCE <source>`), e.g. `ipsw:26B123`, `stub:kernel`, `machine:calibration`.
+  public let source: String?
 
-  public init(name: String, bytes: Data) {
+  public init(name: String, bytes: Data, source: String? = nil) {
     self.name = name
     self.bytes = bytes
+    self.source = source
   }
 }
 
@@ -34,6 +38,12 @@ public enum FirmwarePackageBuilder {
           && !names.contains(input.name)
           && !names.contains { input.name.hasPrefix($0 + "/") || $0.hasPrefix(input.name + "/") },
         "Invalid or conflicting firmware package path.")
+      if let source = input.source {
+        try require(
+          !source.isEmpty && source.utf8.count <= 128
+            && source.utf8.allSatisfy { (33...126).contains($0) },
+          "Invalid firmware package source.")
+      }
       try require(input.bytes.count <= maxFileBytes, "Firmware package file exceeds its budget.")
       total += input.bytes.count
       try require(total <= 256 * 1024 * 1024, "Firmware package exceeds its memory budget.")
@@ -52,10 +62,11 @@ public enum FirmwarePackageBuilder {
       // USTAR hardlink names have no prefix field. A long target is emitted
       // as another regular file, preserving contents without a PAX dependency.
       let target = first[key].flatMap { $0.utf8.count <= 100 ? $0 : nil }
+      let provenance = input.source.map { " SOURCE \($0)" } ?? ""
       if let target {
-        manifest += "LINK \(input.name) \(target)\n"
+        manifest += "LINK \(input.name) \(target)\(provenance)\n"
       } else {
-        manifest += "FILE \(input.name) SHA256 \(digest)\n"
+        manifest += "FILE \(input.name) SHA256 \(digest)\(provenance)\n"
         first[key] = input.name
       }
       try appendTar(&tar, name: input.name, bytes: input.bytes, target: target, mode: mode)
@@ -99,7 +110,7 @@ public enum FirmwarePackageBuilder {
       try require(
         safeRelative(name) && name.utf8.count <= 255 && names.insert(name).inserted
           && name.split(separator: "/").count >= 2
-          && safeRelative(leaf) && (parent || !leaf.contains("/"))
+          && safeRelative(leaf) && (parent || !leaf.utf8.contains(UInt8(ascii: "/")))
           && target.utf8.count <= 100, "Invalid fallback alias.")
       let components = name.split(separator: "/").dropLast(parent ? 2 : 1).map(String.init)
       let resolved = (components + [leaf]).joined(separator: "/")
