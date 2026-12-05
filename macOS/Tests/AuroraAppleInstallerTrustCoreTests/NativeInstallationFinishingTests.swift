@@ -495,5 +495,24 @@
         })
       XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
     }
+
+    func testVendorFirmwareArchiveSatisfiesWindowsStagingContractForGenericMac() async throws {
+      let fixture = try await Fixture(machine: "j314s")
+      _ = try await fixture.prepareVendor()
+      let tar = try Data(
+        contentsOf: fixture.esp.esp.appendingPathComponent(
+          WindowsVendorFirmwareContract.espArchivePath))
+      let manifest = try Data(
+        contentsOf: fixture.esp.esp.appendingPathComponent(
+          WindowsVendorFirmwareContract.espManifestPath))
+      let plan = try WindowsVendorFirmwareContract.verify(tar: tar, manifest: manifest)
+      XCTAssertTrue(plan.ispSetfiles.contains { $0.relativePath == "apple/isp_2224_01XX.dat" })
+      XCTAssertEqual(plan.alsCalibration?.relativePath, "apple/aop-als-cal.bin")
+      XCTAssertEqual(
+        plan.alsCalibration?.ntPath,
+        #"\SystemRoot\System32\drivers\aurora-firmware\apple\aop-als-cal.bin"#)
+      XCTAssertFalse(plan.broadcomFirmware.isEmpty)
+      XCTAssertEqual(plan.multitouchFirmware.map(\.relativePath), ["apple/tpmtfw-j314s.bin"])
+    }
   }
 #endif

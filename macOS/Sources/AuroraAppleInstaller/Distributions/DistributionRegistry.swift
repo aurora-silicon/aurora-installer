@@ -42,6 +42,14 @@ public enum DistributionRegistry {
     }
   }
 
+  /// The operating system family for a declared `<distribution>-<desktop>`
+  /// profile id, or nil when no registered distribution declares that profile.
+  public static func targetFamily(forProfile profileID: String)
+    -> DistributionDescriptor.TargetFamily?
+  {
+    all.first { $0.profileIDs.contains(profileID) }?.targetFamily
+  }
+
   /// Every desktop any entry offers, first appearance first.
   static var desktops: [DesktopDescriptor] {
     var seen = Set<AuroraDesktop>()

@@ -302,7 +302,8 @@
               }
             }
           }
-          guard usesPreparedPeripherals || (!wifi.isEmpty && !bluetooth.isEmpty) else {
+          guard usesPreparedPeripherals || centauri != nil || (!wifi.isEmpty && !bluetooth.isEmpty)
+          else {
             InstallerLog.record(
               .error,
               "Stub radio firmware set is empty (wifi=\(wifi.count), bluetooth=\(bluetooth.count))."
@@ -389,6 +390,12 @@
               FirmwarePackageInput(name: $0, bytes: outputs[$0]!, source: sources[$0])
             })
         }
+        if try targetFamily() == .windows {
+          _ = try InstallerPerformance.measure("vendor_windows_contract") {
+            try WindowsVendorFirmwareContract.verify(
+              tar: archives.tar, manifest: archives.manifest)
+          }
+        }
         let published: [String: Data] = [
           "vendorfw/firmware.tar": archives.tar, "vendorfw/firmware.cpio": archives.cpio,
           "vendorfw/manifest.txt": archives.manifest,
@@ -473,6 +480,16 @@
         try file.publishEvidence(encoder.encode(receipt), identifier: "native-vendor-firmware")
         return receipt
       }
+    }
+
+    private func targetFamily() throws -> DistributionDescriptor.TargetFamily? {
+      let packageTree = try NativeHandoffFileTree(
+        package.packageURL, protected: true, owner: owner)
+      let metadata = try packageTree.read(package.metadataURL.lastPathComponent, maximum: 65536)
+      guard SHA256Digest(hashing: metadata).rawValue == approved.metadataDigest,
+        let profile = try NativePayloadPreflight.target(metadata)["installation_profile"] as? String
+      else { return nil }
+      return DistributionRegistry.targetFamily(forProfile: profile)
     }
 
     private func sourceRecords(
