@@ -19,7 +19,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "whole-disk"))
-sys.path.insert(0, os.path.join(HERE, "..", "tools", "wifi-firmware"))
+sys.path.insert(0, os.path.join(HERE, "..", "asahi_firmware"))
 import apfs_ro  # noqa: E402
 import aurora_whole_disk as wd  # noqa: E402
 import whole_disk_fixtures as fx  # noqa: E402
