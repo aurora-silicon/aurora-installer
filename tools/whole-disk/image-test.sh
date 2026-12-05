@@ -105,7 +105,7 @@ fi
 gptraw() {
   python3 -I - "$here" "$@" <<'EOF'
 import json, os, struct, sys
-sys.path[:0] = [sys.argv[1], os.path.join(sys.argv[1], "..", "wifi-firmware")]
+sys.path[:0] = [sys.argv[1], os.path.join(sys.argv[1], "..", "..", "asahi_firmware")]
 import aurora_whole_disk as wd
 cmd, disk = sys.argv[2], sys.argv[3]
 if cmd == "set-attrs":
@@ -167,7 +167,7 @@ if [[ $mode == gpt-cut ]]; then
     put_tab "$work/tab"
     python3 -I - "$here" "$loop" "$after" >> "$logs/gpt-cut.txt" 2>&1 <<'EOF2' || true
 import os, sys
-sys.path[:0] = [sys.argv[1], os.path.join(sys.argv[1], "..", "wifi-firmware")]
+sys.path[:0] = [sys.argv[1], os.path.join(sys.argv[1], "..", "..", "asahi_firmware")]
 import aurora_whole_disk as wd
 after, n = int(sys.argv[3]), [0]
 real = wd.Direct.write
