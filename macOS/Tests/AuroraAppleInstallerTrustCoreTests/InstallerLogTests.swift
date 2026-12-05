@@ -194,6 +194,7 @@
       XCTAssertTrue(lines[3].hasPrefix("info Finished apfs_preflight in "))
       XCTAssertEqual(lines[4], "info Started stub_files (changing the disk: stub files)")
       XCTAssertTrue(lines[5].hasPrefix("error Stopped stub_files after "))
+      XCTAssertTrue(lines[5].contains("Refusal"))
       let metrics = entries.filter { $0.source == "performance" }
       XCTAssertEqual(metrics.count, 3)
       XCTAssertTrue(metrics.allSatisfy { $0.level == .debug && $0.message.contains("wall_ns=") })
@@ -201,6 +202,25 @@
       XCTAssertTrue(metrics[0].message.contains("process_cpu_ns="))
       XCTAssertTrue(metrics[0].message.contains("expected_bytes=4096"))
       XCTAssertTrue(metrics[2].message.contains("completed=false"))
+    }
+
+    func testStoppedStepLogsFailureReason() async {
+      let buffer = InstallerLogBuffer(capacity: 100)
+      await InstallerLog.logging(into: buffer) {
+        _ = try? InstallerPerformance.measure("vendor_stub_wifi") { () throws -> Void in
+          throw RestoreFailure("no Wi-Fi recipe for j413")
+        }
+        _ = try? await InstallerPerformance.measuring("vendor_firmware") {
+          () async throws -> Void in
+          throw CancellationError()
+        }
+      }
+      let errors = buffer.snapshot().filter { $0.level == .error }.map(\.message)
+      XCTAssertEqual(errors.count, 2)
+      XCTAssertTrue(errors[0].hasPrefix("Stopped vendor_stub_wifi after "))
+      XCTAssertTrue(errors[0].hasSuffix(": no Wi-Fi recipe for j413"))
+      XCTAssertTrue(errors[1].hasPrefix("Stopped vendor_firmware after "))
+      XCTAssertTrue(errors[1].hasSuffix(": cancelled"))
     }
 
     func testDownloadLinesShowHostSizeRateAndVerification() throws {

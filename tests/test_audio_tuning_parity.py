@@ -41,11 +41,13 @@ class ParityFixtureTest(unittest.TestCase):
                 bundle = parity.collect(parity.ROOT, name)
                 self.assertEqual(parity.digests(bundle), expected[name])
 
-    def test_the_cases_cover_both_layouts_and_the_fill(self):
+    def test_the_cases_cover_both_layouts_and_no_fill(self):
         bundles = {name: parity.collect(parity.ROOT, name) for name in parity.CASES}
         manifests = {name: json.loads(b["manifest.json"]) for name, b in bundles.items()}
-        self.assertIn("lsm2-param-fill.bin", bundles["aid97"])
-        self.assertNotIn("lsm2_param_fill", manifests["aid98"])
+        # No lsm2 parameter fill, not even for aid97's short preset.
+        for name in parity.CASES:
+            self.assertNotIn("lsm2-param-fill.bin", bundles[name])
+            self.assertNotIn("lsm2_param_fill", manifests[name])
         self.assertEqual(manifests["aid97"]["device_dsp_database_source"],
                          "DeviceDSPDatabase.plist")
         self.assertEqual(manifests["aid98"]["device_dsp_database_source"],

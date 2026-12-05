@@ -8,42 +8,60 @@ on:
   pull_request:
     branches: [ main ]
     paths: [ .github/workflows/uefi-only-build.yaml ]
+  pull_request_target:
+    branches: [ main ]
+    paths: [ .github/workflows/uefi-only-build.yaml ]
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
   # Allow being called from other workflows to deploy the artifact.
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
   uefi-only-boot-bin:
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
 
     env:
       UEFI_ONLY_VERSION: uefi-only-${{ vars.UEFI_DATE }}-${{ vars.UEFI_LINUX_TAG }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           submodules: recursive
+        name: Checkout
 
-      - name: Checkout linux
-        uses: actions/checkout@v5
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+      - uses: actions/checkout@v5
         with:
           repository: AsahiLinux/linux
+          persist-credentials: false
           ref: ${{ vars.UEFI_LINUX_TAG }}
           path: linux
           sparse-checkout: 'arch/arm64/boot/dts/apple/'
+        name: Checkout linux
 
       # Aurora U-Boot 2026.07-g250385f8c8aa (aurora-wip, u-boot PRs 32, 36, 45, 30, 21 and 46 merged).
       # It loads the kernel into the CTXR window on M4 and later, a zboot kernel
       # included (it decompresses the inner Image into the window).
-      - name: Checkout u-boot
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           repository: aurora-silicon/u-boot
+          persist-credentials: false
           ref: 250385f8c8aaafd47a8f7990f6efe0443c28d0b5
           path: u-boot
+        name: Checkout u-boot
 
       - name: Install aarch64-linux-gnu- toolchain
         run: |

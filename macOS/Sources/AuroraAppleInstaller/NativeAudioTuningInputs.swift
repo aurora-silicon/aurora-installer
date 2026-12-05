@@ -103,11 +103,6 @@
       /// whose speaker calibration this is. Never the serial itself. Nil
       /// when unknown; Linux then does not use the calibration.
       var unitID: String? = nil
-      /// The lsm2 parameter fill for short presets (`NativeLSM2Fill`), read
-      /// back from this Mac's lsm2 unit only when its AudioDSP component is
-      /// byte for byte the restore image's. Nil when no preset is short or
-      /// there is no such readback; short presets then stay muted on Linux.
-      var paramFill: Data? = nil
     }
 
     /// This unit (`NativeMachineUnitInputs`) and the restore image build
@@ -144,25 +139,6 @@
         let format: String
         let entries: Int
       }
-      /// The lsm2 parameter fill record: a file record plus its identity.
-      struct Fill: Codable, Equatable {
-        let path: String
-        let bytes: Int
-        let sha256: String
-        let version: Int
-        let format: String
-        let aid: String
-        let macOSBuild: String
-        let unitID: String
-        let unitVersions: [UInt32]
-
-        enum CodingKeys: String, CodingKey {
-          case path, bytes, sha256, version, format, aid
-          case macOSBuild = "macos_build"
-          case unitID = "unit_id"
-          case unitVersions = "unit_versions"
-        }
-      }
       let schema: Int
       let kind: String
       /// Entries of the source `AID<n>` folder; equals the `AID<n>/`
@@ -193,9 +169,6 @@
       /// bucket ends (version 1). Optional for readers: bundles collected
       /// before it have none.
       let lsm2MaskLattice: Lattice?
-      /// The lsm2 parameter fill; present only when a preset is short and
-      /// the readback succeeded.
-      let lsm2ParamFill: Fill?
       /// The Mac the bundle was collected on: its board and unit ID.
       /// Null when unknown.
       let board: String?
@@ -215,7 +188,6 @@
         case sharedFiles = "shared_files"
         case loudnessManager = "loudness_manager"
         case lsm2MaskLattice = "lsm2_mask_lattice"
-        case lsm2ParamFill = "lsm2_param_fill"
         case board
         case unitID = "unit_id"
         case basedOn = "based_on"
@@ -454,27 +426,21 @@
       let root = try await NativeFirmwarePreparer(expectedOwnerID: owner).extract(
         source.plan, in: workingDirectory)
       let tree = try NativeHandoffFileTree(root, protected: true, owner: owner)
-      var readback: NativeLSM2Fill.Reader = { _, _, _ in
-        throw NativeLSM2Fill.Failure("no readback worker in this process")
-      }
-      if let worker = NativeLSM2Fill.workerExecutable {
-        readback = NativeLSM2Fill.isolated(worker)
-      }
-      return try snapshot(
-        root: root, tree: tree, owner: owner, device: device,
-        readback: NativeLSM2Fill.pinned(readback, componentSHA256: source.componentSHA256))
+      return try snapshot(root: root, tree: tree, owner: owner, device: device)
     }
 
     /// The snapshot for `device` from the restore image's files at `root`
     /// (the System volume layout), read through `tree`: the `AID<n>` folder
-    /// under `tuningsPrefix`, the selection data, the lsm2 masker lattice
-    /// from the AudioDSP component and, for short lsm2 presets, the
-    /// parameter fill from `readback`.
-    /// Nil when the folder is absent. The same steps, in the same order, as
-    /// the Python collector's `AudioTuningFWCollection.load`.
+    /// under `tuningsPrefix`, the selection data and the lsm2 masker lattice
+    /// from the AudioDSP component. Nil when the folder is absent. The same
+    /// steps, in the same order, as the Python collector's
+    /// `AudioTuningFWCollection.load`.
+    ///
+    /// The installer never reads lsm2 parameters on macOS: a short lsm2
+    /// preset is completed on Linux, from the same pinned restore image, by
+    /// the speaker upgrader, so the bundle never carries a parameter fill.
     static func snapshot(
-      root: URL, tree: NativeHandoffFileTree, owner: uid_t, device: Device,
-      readback: NativeLSM2Fill.Reader
+      root: URL, tree: NativeHandoffFileTree, owner: uid_t, device: Device
     ) throws -> Snapshot? {
       let acousticID = device.acousticID
       let prefix = tuningsPrefix + "/" + folder(acousticID)
@@ -502,30 +468,12 @@
         throw NativeLSM2Lattice.Failure.malformed("cannot read it: \(error)")
       }
       let lattice = try NativeLSM2Lattice.extract(component)
-      // Only a unit whose code is the restore image's can fill a short
-      // preset (`NativeLSM2Fill.pinned`); otherwise the fill is left out
-      // and the short presets stay muted on Linux.
-      var fill: Data?
-      do {
-        var capture = [String: Data]()
-        for (name, data) in files { capture[folder(acousticID) + "/" + name] = data }
-        capture.merge(selected.sharedFiles) { first, _ in first }
-        fill = try NativeLSM2Fill.collect(
-          capture, aid: folder(acousticID), build: device.build, unit: device.unitID,
-          readback: readback)
-      } catch is CancellationError {
-        throw CancellationError()
-      } catch {
-        InstallerLog.record(
-          .progress,
-          "lsm2 fill not collected: \(error); the short lsm2 presets stay muted on Linux")
-      }
       return Snapshot(
         acousticID: acousticID, thieleSmall: device.thieleSmall, files: files,
         build: device.build, selection: selected.selection, sourceFileCount: count,
         speakerID: device.speakerID, databaseSource: selected.databaseSource,
         sharedFiles: selected.sharedFiles, loudnessManager: selected.loudnessManager,
-        maskLattice: lattice, board: device.board, unitID: device.unitID, paramFill: fill)
+        maskLattice: lattice, board: device.board, unitID: device.unitID)
     }
 
     static let speakerServiceClass = "AppleEmbeddedAudioDevice"
@@ -677,7 +625,7 @@
       // The same document, key for key, as the Python collector's
       // `audio_tuning.manifest`, encoded as its `json.dumps(indent=2,
       // sort_keys=True)`: unknown values are null.
-      var manifest: [String: JSON] = [
+      let manifest: [String: JSON] = [
         "board": .optional(snapshot.board),
         "unit_id": .optional(snapshot.unitID),
         "speaker_id": snapshot.speakerID.map { JSON.int($0) } ?? .null,
@@ -698,15 +646,6 @@
         "files": .array(records),
         "based_on": .string("aurora-audio-dsp by saku (MIT)"),
       ]
-      if let fill = snapshot.paramFill {
-        // The fill is bound to the AID and Common files it was read for.
-        var sources = [String: Data]()
-        for (name, data) in snapshot.files { sources[aid + "/" + name] = data }
-        sources.merge(snapshot.sharedFiles) { first, _ in first }
-        manifest["lsm2_param_fill"] = try NativeLSM2Fill.record(
-          fill, aid: aid, build: snapshot.build, unit: snapshot.unitID, files: sources)
-        result[prefix + NativeLSM2Fill.name] = fill
-      }
       result[prefix + manifestName] = NativePythonEncoding.json(.object(manifest), pretty: true)
       return result
     }

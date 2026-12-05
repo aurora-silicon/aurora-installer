@@ -28,7 +28,7 @@
       guard case .failed(let failure) = session.phase else {
         return XCTFail("Expected pre-submission failure")
       }
-      XCTAssertTrue(failure.plainDetail.contains("No disk changes"))
+      XCTAssertTrue(failure.plainDetail.contains("the disk wasn’t changed"))
     }
 
     func testPendingJobResumesBeforeFreshInspectionAndNeverExecutesAgain() async throws {
@@ -450,7 +450,7 @@
       guard case .failed(let failure) = session.phase else {
         return XCTFail("A historical completion must not show the Recovery handoff")
       }
-      XCTAssertEqual(failure.headline, "Installation could not be verified")
+      XCTAssertEqual(failure.headline, "Couldn’t verify the installation")
       XCTAssertFalse(session.shutDown())
       XCTAssertEqual(environment.requestShutdownCount, 0)
     }
@@ -497,7 +497,7 @@
       guard case .failed(let failure) = other.phase else {
         return XCTFail("Expected the account failure, got \(other.phase)")
       }
-      XCTAssertEqual(failure.headline, "Installation could not be verified")
+      XCTAssertEqual(failure.headline, "Couldn’t verify the installation")
     }
 
     func testHappyPathFollowsTheTransitionTable() async throws {
@@ -606,7 +606,7 @@
         failure.headline, "Free up at least 4 GB to install Aurora")
       XCTAssertEqual(
         failure.remedy,
-        "Remove files you no longer need in macOS and empty the Trash, then choose Check again. If this Mac already has a Linux installation you no longer need, Erase Linux returns its space to macOS first. The installer will check the available space again before allowing installation."
+        "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
       )
 
       await session.continueToPlan()
@@ -1084,19 +1084,18 @@
 
       XCTAssertTrue(session.canStartInstallation)
       session.presentInstallCredentials()
-      XCTAssertEqual(session.credentialSheet.context?.mentionsBackgroundItem, true)
+      XCTAssertNotNil(session.credentialSheet.context)
 
       await session.submit(try authorization())
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
     }
 
-    func testACurrentHelperNeedsNoBackgroundItemNotice() async throws {
+    func testACurrentHelperIsStillCheckedBeforeInstalling() async throws {
       let environment = MockInstallerEnvironment()
       environment.helper = HelperDisplay(status: .current, canInstall: true)
       let session = try await approvedSession(environment)
 
       session.presentInstallCredentials()
-      XCTAssertEqual(session.credentialSheet.context?.mentionsBackgroundItem, false)
       await session.submit(try authorization())
       // Setup still runs: it confirms the helper answers and is current.
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
@@ -1112,7 +1111,6 @@
       await session.submit(try authorization())
 
       XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
-      XCTAssertEqual(session.credentialSheet.context?.mentionsBackgroundItem, true)
       XCTAssertEqual(environment.executeCount, 0)
       XCTAssertTrue(session.canStartInstallation)
     }
@@ -1171,7 +1169,6 @@
       await session.checkWhetherHelperIsSwitchedOff()
 
       XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
-      XCTAssertEqual(session.credentialSheet.context?.mentionsBackgroundItem, true)
       await session.submit(try authorization())
       XCTAssertEqual(environment.calls, ["ensureHelper:owner:reenable", "execute"])
     }

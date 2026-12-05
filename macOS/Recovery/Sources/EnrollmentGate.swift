@@ -75,6 +75,23 @@ enum EnrollmentGate {
     guard paired else { return .cannotVerify }
     return environment == "one true recoveryos" ? nil : .powerButtonRequired
   }
+
+  /// Non-secret summary of environment and pairing fields from `bputil -d -v`
+  /// for diagnosing Recovery pairing rejections in the installer log.
+  static func diagnosticSummary(policy: String) -> String {
+    let lines = policy.split(whereSeparator: { $0.isNewline }).compactMap { line -> String? in
+      guard let colon = line.firstIndex(of: ":") else { return nil }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+      let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "Current OS environment" || name == "OS Type"
+        || ["Paired", "Unpaired", "Not Paired"].contains(value)
+      {
+        return "\(name)=\(value)"
+      }
+      return nil
+    }
+    return lines.isEmpty ? "no environment/pairing fields" : lines.joined(separator: ", ")
+  }
 }
 
 // Do not shut down after a failed selection or an unverified readback.
@@ -88,5 +105,48 @@ enum RecoveryBootRepair {
     if try !isTargetDefault() { try selectTarget() }
     guard try isTargetDefault() else { throw Failure.selectionNotVerified }
     try shutDown()
+  }
+}
+
+// Recover once if bputil fails with a pairing (17) error by selecting the
+// target installation as the startup volume and retrying bputil once.
+enum RecoveryBootPolicyAuthorization {
+  struct CommandFailure: Error, Equatable {
+    let status: Int32
+    let output: String
+  }
+  enum Failure: Error, Equatable {
+    case pairingRetryFailed(status: Int32, output: String)
+  }
+
+  static func isPairingFailure(status: Int32, output: String) -> Bool {
+    if status == 17 { return true }
+    let lowered = output.lowercased()
+    return lowered.contains("pairing (17)")
+      || lowered.contains("pairing error")
+      || lowered.contains("not paired")
+  }
+
+  static func run(
+    authorize: () throws -> Void,
+    isTargetDefault: () throws -> Bool,
+    selectTarget: () throws -> Void
+  ) throws {
+    do {
+      try authorize()
+    } catch let error as CommandFailure
+      where isPairingFailure(status: error.status, output: error.output)
+    {
+      if try !isTargetDefault() {
+        try selectTarget()
+      }
+      do {
+        try authorize()
+      } catch let retryError as CommandFailure
+        where isPairingFailure(status: retryError.status, output: retryError.output)
+      {
+        throw Failure.pairingRetryFailed(status: retryError.status, output: retryError.output)
+      }
+    }
   }
 }

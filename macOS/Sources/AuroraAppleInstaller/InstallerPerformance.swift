@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraFirmware
   import Darwin
   import Foundation
   import OSLog
@@ -19,14 +20,16 @@
       let level = started(phase)
       let start = InstallerTimingRecorder.now()
       let cpuStart = processCPUTime()
-      var completed = false
-      defer {
+      do {
+        let result = try $depth.withValue(depth + 1) { try action() }
         finish(
-          phase, start: start, cpuStart: cpuStart, bytes: bytes, completed: completed, level: level)
+          phase, start: start, cpuStart: cpuStart, bytes: bytes, failure: nil, level: level)
+        return result
+      } catch {
+        finish(
+          phase, start: start, cpuStart: cpuStart, bytes: bytes, failure: error, level: level)
+        throw error
       }
-      let result = try $depth.withValue(depth + 1) { try action() }
-      completed = true
-      return result
     }
 
     @discardableResult
@@ -37,14 +40,16 @@
       let level = started(phase)
       let start = InstallerTimingRecorder.now()
       let cpuStart = processCPUTime()
-      var completed = false
-      defer {
+      do {
+        let result = try await $depth.withValue(depth + 1) { try await action() }
         finish(
-          phase, start: start, cpuStart: cpuStart, bytes: bytes, completed: completed, level: level)
+          phase, start: start, cpuStart: cpuStart, bytes: bytes, failure: nil, level: level)
+        return result
+      } catch {
+        finish(
+          phase, start: start, cpuStart: cpuStart, bytes: bytes, failure: error, level: level)
+        throw error
       }
-      let result = try await $depth.withValue(depth + 1) { try await action() }
-      completed = true
-      return result
     }
 
     private static func started(_ phase: String) -> InstallerLogLevel {
@@ -61,12 +66,13 @@
     }
 
     private static func finish(
-      _ phase: String, start: UInt64, cpuStart: UInt64?, bytes: UInt64?, completed: Bool,
+      _ phase: String, start: UInt64, cpuStart: UInt64?, bytes: UInt64?, failure: (any Error)?,
       level: InstallerLogLevel
     ) {
       let end = InstallerTimingRecorder.now()
       let wall = end - min(start, end)
       let seconds = Double(wall) / 1_000_000_000
+      let completed = failure == nil
       var metrics = "phase=\(phase) wall_ns=\(wall) completed=\(completed)"
       // Concurrent and nested spans can include the same CPU work.
       if let cpuStart, let cpuEnd = processCPUTime(), cpuEnd >= cpuStart {
@@ -77,11 +83,22 @@
       logger.notice("phase=\(phase, privacy: .public) seconds=\(seconds) completed=\(completed)")
       InstallerTimingRecorder.current?.step(phase, start: start, end: end, completed: completed)
       let elapsed = InstallerLog.duration(nanoseconds: end - min(start, end))
-      if completed {
-        InstallerLog.record(level, "Finished \(phase) in \(elapsed)")
+      if let failure {
+        InstallerLog.record(.error, "Stopped \(phase) after \(elapsed): \(reason(for: failure))")
       } else {
-        InstallerLog.record(.error, "Stopped \(phase) after \(elapsed)")
+        InstallerLog.record(level, "Finished \(phase) in \(elapsed)")
       }
+    }
+
+    static func reason(for error: any Error) -> String {
+      if error is CancellationError { return "cancelled" }
+      if let failure = error as? RestoreFailure { return failure.message }
+      if let localized = error as? any LocalizedError,
+        let description = localized.errorDescription, !description.isEmpty
+      {
+        return description
+      }
+      return String(describing: error)
     }
   }
 
