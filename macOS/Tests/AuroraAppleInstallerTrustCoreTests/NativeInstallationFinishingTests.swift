@@ -185,9 +185,10 @@
           stubWiFi: { owner, _, _, _, _ in
             if self.stubLacksBoard { throw NativeFirmwareInputFailure.invalidSource }
             guard let root = self.systemFirmware else { return nil }
-            return try NativeFirmwareInputFiles.snapshot(
+            let snapshot = try NativeFirmwareInputFiles.snapshot(
               root: root, prefix: "wifi",
               tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
+            return NativeSystemWiFiFirmware.Extracted(build: "26B123", snapshot: snapshot)
           },
           audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
@@ -321,16 +322,25 @@
       fixture.systemFirmware = try Self.stubWiFi(in: fixture.base.directory, board: "hostomel")
       _ = try await fixture.prepareVendor()
       let (manifest, fallback) = try vendorOutputs(fixture)
-      // Every other board keeps the stub's Recovery image's firmware.
-      XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
+      // When the IPSW provides this board's Wi-Fi, no Wi-Fi files come from
+      // the stub's Recovery image and every Wi-Fi line records the IPSW build.
+      XCTAssertFalse(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
+      let wifiLines = manifest.split(separator: "\n").filter { $0.contains("brcm/brcmfmac") }
+      XCTAssertFalse(wifiLines.isEmpty)
+      XCTAssertTrue(wifiLines.allSatisfy { $0.hasSuffix(" SOURCE ipsw:26B123") })
       for ext in ["bin", "clm_blob"] {
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple,hostomel." + ext))
       }
       XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple,hostomel-WLMT-u.txt"))
       XCTAssertFalse(manifest.contains("mriya"))
       XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
-      // A later conversion on Linux reads the same files.
+      XCTAssertTrue(
+        manifest.split(separator: "\n").contains {
+          $0.contains("asmedia/asm2214a-apple.bin") && $0.hasSuffix(" SOURCE stub:kernel")
+        })
+      // A later conversion on Linux reads only the IPSW Wi-Fi files.
       XCTAssertTrue(fallback.contains { $0.hasSuffix("firmware/wifi/C-4388__s-C2/hostomel.trx") })
+      XCTAssertFalse(fallback.contains { $0.contains("firmware/wifi/") && $0.contains("j314s") })
       XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/") })
     }
 

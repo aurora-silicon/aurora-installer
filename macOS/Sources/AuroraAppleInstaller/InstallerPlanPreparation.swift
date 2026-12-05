@@ -28,6 +28,8 @@
     /// This Mac boots a Mach-O Stage 1, and the release's metadata says its
     /// images don't carry one, or the Stage 2 it loads, for this Mac.
     case releaseLacksMachOStartup
+    /// A developer's macOS stub override can't be used on this Mac.
+    case stubOverrideRefused(String)
   }
 
   public protocol InstallerPlanExecuting: Sendable {
@@ -47,6 +49,14 @@
     public let requestedLengthBytes: UInt64
     public let validationTime: Date
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
+    /// A developer's macOS stub pick for a fresh installation, or `nil` for
+    /// the policy's default.
+    public let stubOverride: StubOverrideChoice?
+    /// A developer's boot mode (`proxy-only`, `chainload`, or
+    /// `install-proxy-marker`), or `nil` for a normal user installation.
+    public let developerInstallMode: DeveloperInstallMode?
+    /// Optional Startup Options stub name for a developer install.
+    public let developerStubName: String?
 
     public init(
       host: AppleSiliconHostInspection,
@@ -56,8 +66,14 @@
       candidate: ValidatedEngineCandidate,
       requestedLengthBytes: UInt64,
       validationTime: Date,
-      previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil
+      previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
+      self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.host = host
       self.release = release
       self.configuration = configuration
@@ -72,13 +88,25 @@
   public struct PreparedInstallerPlanExecution: Sendable {
     public let review: InstallerPlanReview
     public let candidateRequest: ClosedEngineCandidateRequest
+    /// The developer stub pick the plan was made with; the handoff carries it.
+    public let stubOverride: StubOverrideChoice?
+    /// Developer boot mode carried into the handoff package (`nil` for normal).
+    public let developerInstallMode: DeveloperInstallMode?
+    /// Developer stub Startup Options name (`nil` for normal).
+    public let developerStubName: String?
 
     fileprivate init(
       review: InstallerPlanReview,
-      candidateRequest: ClosedEngineCandidateRequest
+      candidateRequest: ClosedEngineCandidateRequest,
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
       self.review = review
       self.candidateRequest = candidateRequest
+      self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = developerStubName
     }
   }
 
@@ -160,9 +188,13 @@
         previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
         minimumCatalogSequence: request.release.minimumCatalogSequence
       )
+      let isFresh = planRequest.candidateKind != "reinstall"
       return PreparedInstallerPlanExecution(
         review: review,
-        candidateRequest: candidateRequest
+        candidateRequest: candidateRequest,
+        stubOverride: isFresh ? request.stubOverride : nil,
+        developerInstallMode: isFresh ? request.developerInstallMode : nil,
+        developerStubName: isFresh ? request.developerStubName : nil
       )
     }
   }
