@@ -231,7 +231,8 @@
           },
           "j615": {
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.8.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j616c": {
             "expert": false,
@@ -259,7 +260,8 @@
           },
           "j713": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "26.6.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j714c": {
             "expert": false,
@@ -476,8 +478,10 @@
               "j473",
               "j493",
               "j516s",
+              "j615",
               "j616c",
               "j704",
+              "j713",
               "j714c",
               "j714s",
               "j716c",

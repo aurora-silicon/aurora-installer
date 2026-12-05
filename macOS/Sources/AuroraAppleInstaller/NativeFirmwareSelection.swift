@@ -160,6 +160,15 @@
           return entry.models?.contains(model) ?? true
         }
       }()
+      let requiredDefaultBuild: String? = {
+        guard enforceDeviceMinimum, stubOverride == nil, let required = device.requiredDefaultBuild,
+          policy.firmware.contains(where: {
+            $0.pin?.build == required && ($0.models?.contains(model) ?? true)
+              && (target.supportedFirmware?.contains($0.version) ?? true)
+          })
+        else { return nil }
+        return required
+      }()
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
       for entry in policy.firmware {
@@ -184,7 +193,8 @@
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
             || (entry.models?.contains(model) ?? true),
-          !entry.expert
+          !entry.expert,
+          requiredDefaultBuild == nil || entry.pin?.build == requiredDefaultBuild
         else { continue }
         // The lowest version this Mac and release may use at all names the
         // macOS update that makes one installable, as the backend's message does.

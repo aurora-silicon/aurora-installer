@@ -188,6 +188,8 @@
     struct Device: Decodable, Sendable {
       let minimum: String
       let expert: Bool
+      /// A qualified default may have a higher floor than an explicit override.
+      let requiredDefaultBuild: String?
     }
     struct Firmware: Decodable, Sendable {
       let version: String
