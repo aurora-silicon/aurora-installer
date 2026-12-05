@@ -23,6 +23,7 @@
     private var stubs = [StubOverrideChoice]()
     private var mode: DeveloperInstallMode?
     private var customStubName: String?
+    private var stage1Path: String?
 
     public init() {}
 
@@ -35,6 +36,7 @@
             stub = nil
             mode = nil
             customStubName = nil
+            stage1Path = nil
           }
         }
       }
@@ -56,6 +58,42 @@
           customStubName = on ? DeveloperStubLayout.sanitizedStubName(newValue) : nil
         }
       }
+    }
+
+    /// Custom Aura Stage 1 Mach-O boot object path in Developer mode, or
+    /// `nil` to use the release's bundled Stage 1.
+    public var customStage1Path: String? {
+      get { lock.withLock { on ? stage1Path : nil } }
+      set {
+        lock.withLock {
+          let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          stage1Path = on && !trimmed.isEmpty ? trimmed : nil
+        }
+      }
+    }
+
+    /// Effective custom Stage 1 path: CLI `--stage1` wins, else Developer
+    /// setup's choice.
+    public var effectiveStage1Path: String? {
+      Self.stage1Argument() ?? customStage1Path
+    }
+
+    /// `--stage1 PATH` or `--stage1=PATH`.
+    public static func stage1Argument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> String? {
+      for (index, argument) in arguments.enumerated() {
+        if argument.hasPrefix("--stage1=") {
+          let value = String(argument.dropFirst("--stage1=".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty ? nil : value
+        }
+        if argument == "--stage1", index + 1 < arguments.count {
+          let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty || value.hasPrefix("--") ? nil : value
+        }
+      }
+      return nil
     }
 
     /// Effective developer boot mode: CLI flag (`--proxy`, `--chainload`,

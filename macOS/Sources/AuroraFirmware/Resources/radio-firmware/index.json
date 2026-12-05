@@ -94,14 +94,6 @@
   },
   {
    "boards": {},
-   "build": "26A428",
-   "recipes": {},
-   "sha256": "2a5d3c695d501022b7fad9adaffcf2627bcb867d993fb5662dcd41bac99a2836",
-   "size_bytes": 26626436228,
-   "url": "https://updates.cdn-apple.com/2026FallFCS/afcfc88e-bbe6-44bf-a5da-07c56eebc06c/UniversalMac_27.0_26A428_Restore.ipsw"
-  },
-  {
-   "boards": {},
    "build": "26B7124",
    "recipes": {},
    "sha256": "44f88c404b409847bd164f1e87a7e3d3968b9c68376a76c913c4902ca0fb4bfc",

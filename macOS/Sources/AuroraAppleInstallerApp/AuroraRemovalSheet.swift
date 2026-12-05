@@ -33,6 +33,7 @@ struct AuroraRemovalSheet: View {
   @State private var reviewHeight: CGFloat = 1
   @State private var footerHeight: CGFloat = 0
   @State private var measuredHeightCap: CGFloat?
+  @Environment(\.installerFlavour) private var flavour
   private var fixedHeightCap: CGFloat?
   private var preloaded = false
   private var onControlFrame: ((String, CGRect) -> Void)?
@@ -112,8 +113,8 @@ struct AuroraRemovalSheet: View {
     .frame(width: 600)
     .coordinateSpace(.named(RemovalSheetLayout.coordinateSpace))
     .auroraTypography()
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
     .background {
       if fixedHeightCap == nil {
         RemovalSheetHeightCapReader { measuredHeightCap = $0 }
@@ -139,7 +140,9 @@ struct AuroraRemovalSheet: View {
 
   private var reviewContent: some View {
     VStack(alignment: .leading, spacing: Space.m) {
-      Text(heading).font(InstallerTheme.sheetTitle)
+      Text(heading)
+        .font(InstallerTheme.sheetTitle)
+        .accessibilityAddTraits(.isHeader)
       Text(ticket != nil && !submitted && !showsApproval ? reviewSummary : message)
         .font(InstallerTheme.body).fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("removal-message")
@@ -156,7 +159,9 @@ struct AuroraRemovalSheet: View {
         }
         if let step = ticket.startupDisk {
           VStack(alignment: .leading, spacing: Space.xs) {
-            Text(step.title).font(InstallerTheme.heading)
+            Text(step.title)
+              .font(InstallerTheme.heading)
+              .accessibilityAddTraits(.isHeader)
             Text(step.detail).font(InstallerTheme.body).fixedSize(horizontal: false, vertical: true)
           }.accessibilityIdentifier("removal-startup-disk")
         }
@@ -188,13 +193,14 @@ struct AuroraRemovalSheet: View {
         )
         .font(InstallerTheme.body).fixedSize(horizontal: false, vertical: true)
         if let actionError {
-          Text(actionError).font(InstallerTheme.body).foregroundStyle(InstallerTheme.danger)
+          Text(actionError).font(InstallerTheme.body)
+            .foregroundStyle(flavour.palette.danger.color)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("removal-action-error")
         }
         VStack(alignment: .leading, spacing: Space.s) {
           Text("To confirm, type:")
-            .foregroundStyle(InstallerTheme.secondaryText)
+            .foregroundStyle(flavour.palette.secondaryText.color)
           Text(ticket.confirmation)
             .font(InstallerTheme.heading)
             .textSelection(.enabled)
@@ -209,6 +215,7 @@ struct AuroraRemovalSheet: View {
           )
           .textFieldStyle(.roundedBorder)
           .autocorrectionDisabled()
+          .accessibilityLabel("Confirmation phrase")
           .accessibilityIdentifier("removal-confirmation")
           .reportsFrame("removal-confirmation", to: onControlFrame)
         }
@@ -220,10 +227,12 @@ struct AuroraRemovalSheet: View {
       if busy {
         HStack(spacing: Space.s) {
           NativeSpinner().controlSize(.small)
+            .accessibilityHidden(true)
           Text(progressText)
             .font(InstallerTheme.detail)
         }
-        .foregroundStyle(InstallerTheme.secondaryText)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .accessibilityElement(children: .combine)
       }
       HStack(spacing: Space.m) {
         Spacer()
@@ -334,15 +343,18 @@ struct AuroraRemovalSheet: View {
 
   private func planSection(_ title: String, items: [AuroraRemovalItem]) -> some View {
     VStack(alignment: .leading, spacing: Space.xs) {
-      Text(title).foregroundStyle(InstallerTheme.secondaryText)
+      Text(title)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .accessibilityAddTraits(.isHeader)
       ForEach(Array(items.enumerated()), id: \.offset) { _, item in
         HStack(alignment: .firstTextBaseline) {
           VStack(alignment: .leading, spacing: Space.xxs) {
             Text(item.title).fixedSize(horizontal: false, vertical: true)
           }
           Spacer()
-          Text(PlainLanguage.bytes(item.bytes)).fontWeight(.medium)
+          Text(PlainLanguage.bytes(item.bytes)).fontWeight(.medium).monospacedDigit()
         }
+        .accessibilityElement(children: .combine)
       }
     }
     .font(InstallerTheme.body)
@@ -350,10 +362,12 @@ struct AuroraRemovalSheet: View {
 
   private func summaryRow(_ label: String, value: String) -> some View {
     HStack {
-      Text(label).foregroundStyle(InstallerTheme.secondaryText)
+      Text(label).foregroundStyle(flavour.palette.secondaryText.color)
       Spacer()
-      Text(value).fontWeight(.medium)
-    }.font(InstallerTheme.body)
+      Text(value).fontWeight(.medium).monospacedDigit()
+    }
+    .font(InstallerTheme.body)
+    .accessibilityElement(children: .combine)
   }
 
   /// - Parameter keepingAccount: true right after the helper was set up with

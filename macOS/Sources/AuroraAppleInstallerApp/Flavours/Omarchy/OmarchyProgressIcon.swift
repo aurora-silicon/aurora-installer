@@ -316,22 +316,32 @@ struct OmarchyInstallingView: View {
           .font(.system(.title2, design: .monospaced).weight(.bold))
           .monospacedDigit()
           .foregroundStyle(flavour.palette.accent.color)
+          .accessibilityAddTraits(.updatesFrequently)
 
         Text(currentStatusLine)
           .font(InstallerTheme.body)
           .foregroundStyle(flavour.palette.secondaryText.color)
           .lineLimit(1)
           .truncationMode(.tail)
+          .accessibilityAddTraits(.isHeader)
 
-        TimelineView(.periodic(from: progress.startedAt, by: 8)) { context in
-          let elapsed =
-            settled ? 0 : max(0, Int(context.date.timeIntervalSince(progress.startedAt)))
-          Text(strings.tipLine(at: elapsed))
+        if reduceMotion || settled {
+          Text(strings.tipLine(at: 0))
             .font(InstallerTheme.detail)
             .foregroundStyle(flavour.palette.tertiaryText.color)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 560)
+        } else {
+          TimelineView(.periodic(from: progress.startedAt, by: 8)) { context in
+            let elapsed = max(0, Int(context.date.timeIntervalSince(progress.startedAt)))
+            Text(strings.tipLine(at: elapsed))
+              .font(InstallerTheme.detail)
+              .foregroundStyle(flavour.palette.tertiaryText.color)
+              .multilineTextAlignment(.center)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: 560)
+          }
         }
       }
 

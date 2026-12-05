@@ -284,11 +284,13 @@
         }
         // A changed or partially written disk intent cannot match this header.
         let before = facts.disk.snapshot
-        let label = try package.developerStubName ?? metadata.target().name
-        guard (1...80).contains(label.unicodeScalars.count),
-          !label.utf8.contains(UInt8(ascii: "/")),
-          !label.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+        let requestedLabel = try package.developerStubName ?? metadata.target().name
+        guard (1...80).contains(requestedLabel.unicodeScalars.count),
+          !requestedLabel.utf8.contains(UInt8(ascii: "/")),
+          !requestedLabel.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
         else { throw NativeAPFSError.invalidLabel }
+        let existingNames = Set(before.containers.flatMap { $0.volumes.map(\.name) })
+        let label = Self.uniqueStubLabel(base: requestedLabel, existingNames: existingNames)
         var source: RemovalPartition?
         if approved.candidateKind == "resize" {
           let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
@@ -496,6 +498,31 @@
       let volumes = try NativeStubVolumes.read(
         file.readEvidence(NativeStubVolumes.evidenceIdentifier))
       try volumes.validate(plan: approved.planDigest, target: matching[0], snapshot: snapshot)
+    }
+
+    /// Ensures a newly created stub volume never collides with an existing APFS
+    /// volume name (case-insensitive), so Startup Options never shows twins.
+    static func uniqueStubLabel(base: String, existingNames: Set<String>) -> String {
+      let taken = Set(existingNames.map { $0.lowercased() })
+      func isTaken(_ candidate: String) -> Bool {
+        if taken.contains(candidate.lowercased()) { return true }
+        return taken.contains("\(candidate) - Data".lowercased())
+      }
+      if !isTaken(base) {
+        return base
+      }
+      var suffix = 2
+      while true {
+        let tail = " \(suffix)"
+        let limit = max(1, 80 - tail.unicodeScalars.count)
+        let prefix = String(base.unicodeScalars.prefix(limit))
+          .trimmingCharacters(in: .whitespaces)
+        let candidate = (prefix.isEmpty ? "Aurora" : prefix) + tail
+        if !isTaken(candidate) {
+          return candidate
+        }
+        suffix += 1
+      }
     }
   }
 #endif

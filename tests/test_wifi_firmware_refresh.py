@@ -262,6 +262,20 @@ class UpdateTest(Case):
         # Running again changes nothing.
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
 
+    def test_ignores_macos_appledouble_metadata_in_vendorfw(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        vfw = esp / "vendorfw"
+        (vfw / "._firmware.tar").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / "._manifest.txt").write_bytes(b"\x00\x05\x16\x07appledouble")
+        (vfw / ".DS_Store").write_bytes(b"dsstore")
+        (vfw / "u-boot" / "._asmedia").write_bytes(b"\x00\x05\x16\x07appledouble")
+        old_extras = awf.package_extras(vfw)
+        self.assertNotIn("._firmware.tar", old_extras)
+        self.assertNotIn(".DS_Store", old_extras)
+        self.assertNotIn("u-boot/._asmedia", old_extras)
+        self.assertEqual(self.update(esp, self.macos(wifi_tree("new"))), "updated")
+        self.assertEqual(awf.package_extras(vfw), old_extras)
+
     def test_files_no_converter_reads_are_not_a_change(self):
         # The installer takes its raw trees from the Recovery image, which
         # lacks files the System volume has and no converter reads.

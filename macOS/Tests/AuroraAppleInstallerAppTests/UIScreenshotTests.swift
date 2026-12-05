@@ -133,7 +133,8 @@
                 Self.window(developerMode: true) {
                   DeveloperSetupView(
                     device: .simulation, channel: InstallerSimulationEnvironment.launchChannel,
-                    backend: backend, initialMode: mode, onContinue: { _ in }, onErase: {})
+                    backend: backend, initialMode: mode, onContinue: { _ in },
+                    onReplaceStage1: {}, onErase: {})
                 })
             })
         }
@@ -152,7 +153,7 @@
       // The stub check: a caution, a refusal, and Edge waiting for the tick.
       let simulatedStubs = SimulatedDeveloperSetup().stubOptions
       let stubChecks: [(String, DeveloperStubOption, String)] = [
-        ("developer-setup-custom-caution", .custom, "26.0"),
+        ("developer-setup-custom-caution", .custom, "26.6"),
         ("developer-setup-custom-refused", .custom, "15.0"),
         ("developer-setup-edge-confirm", simulatedStubs[1], ""),
       ]

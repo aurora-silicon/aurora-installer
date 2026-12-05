@@ -23,9 +23,14 @@ enum OmarchyResources {
 
 /// The masthead's mark: the Omarchy icon and "omarchy/mac" in the mono face.
 struct OmarchyProductMark: View {
-  var iconSize: CGFloat = 36
-  var fontSize: CGFloat = 16
+  @ScaledMetric private var iconSize: CGFloat
+  @ScaledMetric private var fontSize: CGFloat
   @Environment(\.colorScheme) private var colorScheme
+
+  init(iconSize: CGFloat = 36, fontSize: CGFloat = 16) {
+    _iconSize = ScaledMetric(wrappedValue: iconSize, relativeTo: .title3)
+    _fontSize = ScaledMetric(wrappedValue: fontSize, relativeTo: .title3)
+  }
 
   var body: some View {
     HStack(spacing: 12) {
@@ -53,12 +58,11 @@ struct OmarchyCredit: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text(
-        "Made with \(Text("♥").foregroundStyle(OmarchyPalette.heart)) by Omarchy Team M & The Community"
-      )
-      .font(.system(size: 12))
-      .foregroundStyle(.secondary)
-      .accessibilityLabel("Made with love by Omarchy Team M and The Community")
+      let heart = Text(Image(systemName: "heart.fill")).foregroundStyle(OmarchyPalette.heart)
+      Text("Made with \(heart) by Omarchy Team M & The Community")
+        .font(InstallerTheme.detail)
+        .foregroundStyle(.secondary)
+        .accessibilityLabel("Made with love by Omarchy Team M and The Community")
       PoweredByAurora(action: onAurora)
     }
   }
@@ -89,8 +93,8 @@ struct PoweredByAurora: View {
       }
       Text("Powered by Aurora")
     }
-    .font(.system(size: 11))
-    .foregroundStyle(.tertiary)
+    .font(InstallerTheme.caption)
+    .foregroundStyle(.secondary)
   }
 }
 
@@ -100,11 +104,8 @@ struct PoweredByAurora: View {
 /// is, and a link to aurorasilicon.org.
 struct BuiltOnAuroraCard: View {
   var website = URL(string: "https://aurorasilicon.org")!
-  @Environment(\.colorScheme) private var colorScheme
-
-  private var accent: Color {
-    colorScheme == .dark ? OmarchyPalette.jade : OmarchyPalette.jadeInk
-  }
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
     HStack(spacing: 12) {
@@ -114,26 +115,30 @@ struct BuiltOnAuroraCard: View {
           .accessibilityHidden(true)
       }
       VStack(alignment: .leading, spacing: 2) {
-        Text("Built on Aurora").font(.system(size: 13, weight: .semibold))
+        Text("Built on Aurora").font(InstallerTheme.heading)
+          .foregroundStyle(flavour.palette.text.color)
         Text("The Linux-on-Apple-silicon platform underneath.")
-          .font(.system(size: 12))
-          .foregroundStyle(accent)
+          .font(InstallerTheme.detail)
+          .foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       Link(website.host() ?? "aurorasilicon.org", destination: website)
-        .font(.system(size: 12, weight: .semibold))
-        .tint(accent)
+        .font(InstallerTheme.detail.weight(.semibold))
+        .foregroundStyle(flavour.palette.link.color)
+        .pointerStyle(.link)
     }
     .padding(.horizontal, 14).padding(.vertical, 12)
     .background(
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .fill(colorScheme == .dark ? OmarchyPalette.ink : Color(nsColor: .controlBackgroundColor))
+        .fill(flavour.palette.surface.color)
     )
     .overlay(
       RoundedRectangle(cornerRadius: 10, style: .continuous)
         .strokeBorder(
-          colorScheme == .dark ? OmarchyPalette.line : Color(nsColor: .separatorColor))
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
     )
     .accessibilityElement(children: .combine)
   }
@@ -145,22 +150,39 @@ struct BuiltOnAuroraCard: View {
 /// encryption option off screen: "Encryption on" or "Encryption off".
 struct EncryptionToast: View {
   let isOn: Bool
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorSchemeContrast) private var contrast
 
   static func message(isOn: Bool) -> String { isOn ? "Encryption on" : "Encryption off" }
 
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: isOn ? "lock.fill" : "lock.open")
-        .foregroundStyle(isOn ? OmarchyPalette.jade : OmarchyPalette.secondaryText)
+        .foregroundStyle(
+          isOn ? flavour.palette.accent.color : flavour.palette.secondaryText.color
+        )
         .accessibilityHidden(true)
       Text(Self.message(isOn: isOn))
-        .foregroundStyle(OmarchyPalette.text)
+        .foregroundStyle(flavour.palette.text.color)
     }
-    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+    .font(.system(.callout, design: .monospaced).weight(.semibold))
     .padding(.horizontal, 14).padding(.vertical, 8)
-    .background(Capsule().fill(OmarchyPalette.panel))
-    .overlay(Capsule().strokeBorder(isOn ? OmarchyPalette.jade.opacity(0.6) : OmarchyPalette.line))
-    .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+    .background {
+      if reduceTransparency {
+        Capsule().fill(flavour.palette.surface.color)
+      } else {
+        Capsule().fill(.regularMaterial)
+      }
+    }
+    .overlay(
+      Capsule().strokeBorder(
+        isOn
+          ? flavour.palette.accent.color.opacity(contrast == .increased ? 0.9 : 0.6)
+          : flavour.palette.strongBorder.color,
+        lineWidth: contrast == .increased ? 1.5 : 1)
+    )
+    .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
     .accessibilityElement(children: .combine)
   }
 }
@@ -206,7 +228,7 @@ private struct EncryptionShortcut: ViewModifier {
             }
         }
       }
-      .animation(.easeOut(duration: 0.2), value: shown)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: shown)
   }
 }
 

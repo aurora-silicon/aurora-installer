@@ -55,8 +55,8 @@ private struct InstallerButtonBody: View {
       .contentShape(shape)
       .contentShape(.focusEffect, shape)
       .onHover { hovered = $0 }
-      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-      .animation(.easeOut(duration: 0.12), value: hovered)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
   }
 
   private var fill: Color {
@@ -109,6 +109,8 @@ private struct InstallerLinkBody: View {
       .underline(hovered && isEnabled)
       .opacity(configuration.isPressed ? 0.7 : 1)
       .contentShape(Rectangle())
+      .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 4, style: .continuous))
+      .pointerStyle(isEnabled ? .link : .default)
       .onHover { hovered = $0 }
   }
 }

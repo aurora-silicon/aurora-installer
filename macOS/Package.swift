@@ -52,6 +52,10 @@ let package = Package(
       name: "AuroraAppleInstallerHelper",
       targets: ["AuroraAppleInstallerHelper"]
     ),
+    .executable(
+      name: "AuroraInstallerCLI",
+      targets: ["AuroraInstallerCLI"]
+    ),
   ],
   targets: [
     .executableTarget(name: "AuroraFirmwareRecipeGenerator"),
@@ -131,6 +135,11 @@ let package = Package(
       name: "AuroraAppleInstallerHelper",
       dependencies: ["AuroraAppleInstallerTrustCore"],
       path: "Sources/AuroraAppleInstallerHelper"
+    ),
+    .executableTarget(
+      name: "AuroraInstallerCLI",
+      dependencies: ["AuroraAppleInstallerTrustCore"],
+      path: "Sources/AuroraInstallerCLI"
     ),
     .testTarget(
       name: "AuroraAppleInstallerTrustCoreTests",

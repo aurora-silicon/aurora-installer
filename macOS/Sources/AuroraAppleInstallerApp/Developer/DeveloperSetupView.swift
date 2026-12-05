@@ -1,18 +1,22 @@
+import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Developer mode's first screen, in place of the chooser: the macOS stub,
-/// how the Mac boots (proxy only, chainload or a regular install with the
-/// `aura-proxy` marker), the stub's name and size, and the developer tools.
-/// Proxy only and Chainload have no distribution picker; Install goes on to
-/// the chooser. The window draws it in the flavour's developer colour.
+/// how the Mac boots (chainload or a regular install with the `aura-proxy`
+/// marker), the stub's name and size, optional custom Aura Stage 1 binary, and
+/// the developer tools. Chainload has no distribution picker; Install goes on
+/// to the chooser. The window draws it in the flavour's developer colour.
 struct DeveloperSetupView: View {
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
   var backend: any DeveloperSetupBackend
-  /// Install continues to the chooser; the others set up the stub.
+  /// Install continues to the chooser; Chainload sets up the stub.
   var onContinue: (DeveloperSetupRequest) -> Void
+  /// Opens the existing-installations flow to replace or update Aura Stage 1.
+  var onReplaceStage1: (() -> Void)?
   /// Opens the removal sheet; nil leaves the tool out.
   var onErase: (() -> Void)?
 
@@ -20,24 +24,29 @@ struct DeveloperSetupView: View {
   /// The backend's stub check and the "at my own risk" tick.
   @State private var stubGate = DeveloperStubGate()
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @FocusState private var focusedStub: DeveloperStubOption?
   @FocusState private var focusedMode: DeveloperBootMode?
+  @State private var copiedCommand = false
 
   init(
     device: MacHeaderDisplay, channel: ReleaseChannel? = nil,
-    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .proxyOnly,
+    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .chainload,
     initialStub: DeveloperStubOption? = nil, initialCustomStub: String = "",
-    onContinue: @escaping (DeveloperSetupRequest) -> Void, onErase: (() -> Void)? = nil
+    onContinue: @escaping (DeveloperSetupRequest) -> Void,
+    onReplaceStage1: (() -> Void)? = nil, onErase: (() -> Void)? = nil
   ) {
     self.device = device
     self.channel = channel
     self.backend = backend
     self.onContinue = onContinue
+    self.onReplaceStage1 = onReplaceStage1
     self.onErase = onErase
     _request = State(
       initialValue: DeveloperSetupRequest(
         stub: initialStub ?? backend.stubOptions.first ?? .custom,
         customStub: initialCustomStub, mode: initialMode,
-        stubName: PlainLanguage.developerStubNameDefault, stubSize: "2.5 GB"))
+        stubName: PlainLanguage.developerStubNameDefault, stubSize: backend.defaultStubSize))
   }
 
   /// Why the primary action can't run, shown next to it; nil when it can.
@@ -118,6 +127,20 @@ struct DeveloperSetupView: View {
         ) {
           request.stub = option
         }
+        .focused($focusedStub, equals: option)
+      }
+      .onMoveCommand { direction in
+        let options = backend.stubOptions
+        guard let current = options.firstIndex(of: focusedStub ?? request.stub) else { return }
+        let next =
+          switch direction {
+          case .up, .left: current - 1
+          case .down, .right: current + 1
+          @unknown default: current
+          }
+        guard next != current, options.indices.contains(next) else { return }
+        request.stub = options[next]
+        focusedStub = options[next]
       }
       if request.stub.isCustom {
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -130,6 +153,7 @@ struct DeveloperSetupView: View {
           )
           .textFieldStyle(.roundedBorder)
           .labelsHidden()
+          .accessibilityLabel(PlainLanguage.developerStubCustomLabel)
           .autocorrectionDisabled()
         }
         .padding(.top, Space.xs)
@@ -206,12 +230,15 @@ struct DeveloperSetupView: View {
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
     }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(Text(PlainLanguage.developerBootSection))
   }
 
   private var layoutSection: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       labelledField(PlainLanguage.developerStubNameLabel, text: $request.stubName)
       labelledField(PlainLanguage.developerStubSizeLabel, text: $request.stubSize)
+      stage1Field
       if !backend.setsStubLayout {
         Text(PlainLanguage.developerNotAvailable)
           .font(InstallerTheme.caption)
@@ -221,30 +248,107 @@ struct DeveloperSetupView: View {
     .disabled(!backend.setsStubLayout)
   }
 
+  private var stage1Field: some View {
+    VStack(alignment: .leading, spacing: Space.xs) {
+      SectionLabel(text: PlainLanguage.developerStage1Label)
+      HStack(spacing: Space.s) {
+        TextField(
+          PlainLanguage.developerStage1Label, text: $request.customStage1Path,
+          prompt: Text(PlainLanguage.developerStage1Prompt)
+        )
+        .textFieldStyle(.roundedBorder)
+        .labelsHidden()
+        .autocorrectionDisabled()
+        Button(PlainLanguage.developerStage1Choose) { chooseCustomStage1() }
+          .buttonStyle(.bordered)
+        if request.requestedStage1Path != nil {
+          Button(PlainLanguage.developerStage1Clear) { request.customStage1Path = "" }
+            .buttonStyle(.bordered)
+        }
+      }
+    }
+  }
+
+  private func chooseCustomStage1() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    if let macho = UTType(filenameExtension: "macho") {
+      panel.allowedContentTypes = [macho]
+    }
+    if panel.runModal() == .OK, let url = panel.url {
+      request.customStage1Path = url.path
+    }
+  }
+
   private func labelledField(_ label: String, text: Binding<String>) -> some View {
     VStack(alignment: .leading, spacing: Space.xs) {
       SectionLabel(text: label)
       TextField(label, text: text)
         .textFieldStyle(.roundedBorder)
         .labelsHidden()
+        .accessibilityLabel(label)
         .autocorrectionDisabled()
     }
   }
 
+  /// POSIX single-quote escaping for one argument (`DeveloperSetupRequest.shellQuoted`).
+  nonisolated static func shellQuoted(_ argument: String) -> String {
+    DeveloperSetupRequest.shellQuoted(argument)
+  }
+
+  /// Shell-quoted `aurora-installer …` invocation: what the screen shows and
+  /// Copy puts on the clipboard, from the request's one argument serialization.
+  nonisolated static func copyableCommandLine(for request: DeveloperSetupRequest) -> String {
+    "aurora-installer " + request.commandLine
+  }
+
   /// "Same as: aurora-installer …", for scripting the same setup.
   private var commandLine: some View {
-    Text(verbatim: "\(PlainLanguage.developerSameAs) aurora-installer \(request.commandLine)")
-      .font(InstallerTheme.technical)
-      .foregroundStyle(flavour.palette.secondaryText.color)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(Space.m)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay(
-        RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
-          .strokeBorder(
-            flavour.palette.strongBorder.color, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+    let display = "\(PlainLanguage.developerSameAs) \(Self.copyableCommandLine(for: request))"
+    return HStack(alignment: .top, spacing: Space.s) {
+      Text(verbatim: display)
+        .font(InstallerTheme.technical)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      Button {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.copyableCommandLine(for: request), forType: .string)
+        copiedCommand = true
+        AccessibilityNotification.Announcement("Copied command").post()
+      } label: {
+        Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+          .imageScale(.small)
+      }
+      .buttonStyle(.borderless)
+      .foregroundStyle(
+        copiedCommand ? flavour.palette.accent.color : flavour.palette.secondaryText.color
       )
+      .help("Copy command")
+      .accessibilityLabel(copiedCommand ? "Copied command" : "Copy command")
+      .task(id: copiedCommand) {
+        guard copiedCommand else { return }
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled else { return }
+        copiedCommand = false
+      }
+    }
+    .padding(Space.m)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+        .fill(flavour.palette.surface.color)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+        .strokeBorder(
+          flavour.palette.strongBorder.color,
+          style: StrokeStyle(lineWidth: contrast == .increased ? 1.5 : 1, dash: [4, 3]))
+    )
+    .accessibilityElement(children: .contain)
   }
 
   private var toolsSection: some View {
@@ -258,6 +362,15 @@ struct DeveloperSetupView: View {
             .foregroundStyle(flavour.palette.secondaryText.color)
         }
         .accessibilityElement(children: .combine)
+      }
+      if let onReplaceStage1 {
+        Button(PlainLanguage.developerReplaceStage1Tool) {
+          backend.apply(request)
+          onReplaceStage1()
+        }
+        .buttonStyle(InstallerLinkButtonStyle())
+        .disabled(
+          request.requestedStage1Path != nil && stubGate.check(for: request).refusal != nil)
       }
       if let onErase {
         Button(PlainLanguage.developerEraseTool, action: onErase)
@@ -277,6 +390,7 @@ private struct DeveloperOptionButton: View {
   let action: () -> Void
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
   @State private var hovered = false
   private let shape = RoundedRectangle(
     cornerRadius: InstallerTheme.controlRadius, style: .continuous)
@@ -303,13 +417,16 @@ private struct DeveloperOptionButton: View {
       .background(
         shape.fill(
           selected
-            ? flavour.palette.accent.color.opacity(0.12)
+            ? flavour.palette.accent.color.opacity(contrast == .increased ? 0.18 : 0.12)
             : (hovered ? flavour.palette.raised.color : flavour.palette.surface.color))
       )
       .overlay(
         shape.strokeBorder(
-          selected ? flavour.palette.accent.color : flavour.palette.border.color,
-          lineWidth: selected ? 2 : 1)
+          selected
+            ? flavour.palette.accent.color
+            : (contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color),
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
       )
       .contentShape(shape)
     }
@@ -326,7 +443,7 @@ private struct DeveloperOptionButton: View {
   InstallerWindowChrome(developerMode: true, onTurnOffDeveloperMode: {}) {
     DeveloperSetupView(
       device: .simulation, channel: .edge, backend: SimulatedDeveloperSetup(),
-      onContinue: { _ in }, onErase: {})
+      onContinue: { _ in }, onReplaceStage1: {}, onErase: {})
   }
   .installerWindowStyle()
   .frame(width: 840, height: 680)

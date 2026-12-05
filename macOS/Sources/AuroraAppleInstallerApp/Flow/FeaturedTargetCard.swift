@@ -9,8 +9,19 @@ struct FeaturedTargetCard: View {
   let target: DistributionDescriptor
   var note: String?
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   private static let radius: CGFloat = 16
+
+  nonisolated static func accessibilitySummary(
+    target: DistributionDescriptor, note: String?
+  ) -> String {
+    ["\(target.shortTitle), recommended", target.pitch, note]
+      .compactMap { $0 }
+      .filter { !$0.isEmpty }
+      .joined(separator: ". ")
+  }
 
   var body: some View {
     InstallerCard(padding: 0, radius: Self.radius) {
@@ -28,10 +39,12 @@ struct FeaturedTargetCard: View {
     }
     .overlay(
       RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-        .strokeBorder(flavour.palette.accent.color.opacity(0.55), lineWidth: 1.5)
+        .strokeBorder(
+          flavour.palette.accent.color.opacity(contrast == .increased ? 0.9 : 0.55),
+          lineWidth: contrast == .increased ? 2 : 1.5)
     )
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(target.shortTitle), recommended")
+    .accessibilityLabel(Self.accessibilitySummary(target: target, note: note))
     .accessibilityAddTraits(.isSelected)
   }
 
@@ -77,11 +90,15 @@ struct FeaturedTargetCard: View {
         )
         .padding(Space.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-          LinearGradient(
-            colors: flavour.palette.gradientColors.map { $0.opacity(0.18) },
-            startPoint: .topLeading, endPoint: .bottomTrailing)
-        )
+        .background {
+          if reduceTransparency {
+            flavour.palette.raised.color.opacity(0.45)
+          } else {
+            LinearGradient(
+              colors: flavour.palette.gradientColors.map { $0.opacity(0.18) },
+              startPoint: .topLeading, endPoint: .bottomTrailing)
+          }
+        }
         .accessibilityHidden(true)
     }
   }
@@ -114,6 +131,8 @@ struct InstallerChipButtonStyle: ButtonStyle {
 private struct InstallerChipBody: View {
   let configuration: ButtonStyleConfiguration
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered = false
 
   var body: some View {
@@ -124,11 +143,15 @@ private struct InstallerChipBody: View {
       .background(
         Capsule().fill(hovered ? flavour.palette.raised.color : flavour.palette.surface.color)
       )
-      .overlay(Capsule().strokeBorder(flavour.palette.strongBorder.color))
+      .overlay(
+        Capsule().strokeBorder(
+          flavour.palette.strongBorder.color, lineWidth: contrast == .increased ? 1.5 : 1)
+      )
       .opacity(configuration.isPressed ? 0.7 : 1)
       .contentShape(Capsule())
       .contentShape(.focusEffect, Capsule())
       .onHover { hovered = $0 }
+      .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
   }
 }
 

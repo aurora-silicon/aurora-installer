@@ -8,6 +8,7 @@ import SwiftUI
 struct DeveloperModeBadge: View {
   var onTurnOff: () -> Void
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
   private var tint: Color { flavour.palette.developer.color }
 
   var body: some View {
@@ -17,14 +18,19 @@ struct DeveloperModeBadge: View {
       Text(PlainLanguage.developerModeBadge).font(InstallerTheme.badge)
       Button(PlainLanguage.developerModeLeave, action: onTurnOff)
         .buttonStyle(.borderless).controlSize(.small).font(InstallerTheme.badge)
+        .contentShape(.focusEffect, Capsule())
         .accessibilityLabel(
           PlainLanguage.developerModeLeave + " " + PlainLanguage.developerModeBadge)
     }
     // Primary-colour text: orange text fails contrast in the light appearance.
     .foregroundStyle(flavour.palette.text.color)
     .padding(.horizontal, Space.m).padding(.vertical, Space.xs)
-    .background(Capsule().fill(tint.opacity(0.14)))
-    .overlay(Capsule().strokeBorder(tint.opacity(0.5)))
+    .background(Capsule().fill(tint.opacity(contrast == .increased ? 0.22 : 0.14)))
+    .overlay(
+      Capsule().strokeBorder(
+        tint.opacity(contrast == .increased ? 0.9 : 0.5),
+        lineWidth: contrast == .increased ? 1.5 : 1)
+    )
     .help(PlainLanguage.developerModeBadgeHelp)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(PlainLanguage.developerModeBadge)

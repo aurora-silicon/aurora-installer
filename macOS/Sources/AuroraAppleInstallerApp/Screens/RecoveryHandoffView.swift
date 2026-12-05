@@ -22,18 +22,35 @@ struct RecoveryHandoffView: View {
   @State private var showingDetails = false
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorSchemeContrast) private var contrast
   @AccessibilityFocusState private var dialogFocused: Bool
+  @FocusState private var shutDownButtonFocused: Bool
 
   private var guide: MacPowerButtonGuide {
     let restoredGuide = session?.powerButtonGuide ?? .generic
     return restoredGuide == .generic ? device.powerButtonGuide : restoredGuide
   }
 
+  /// The volume's name in Startup Options: the one the install resolved
+  /// (a unique name when "Aurora" was taken), else the one passed in.
+  private var displayVolumeName: String {
+    if let resolved = session?.recoveryAccount?.target?.volumeName, !resolved.isEmpty {
+      return resolved
+    }
+    return volumeName
+  }
+
   /// The name to pick in Startup Options: the volume's own name, or the
-  /// selected system's when the volume name isn't known yet.
+  /// selected system's when the volume name isn't known yet, followed by the
+  /// target's size and short ID when known, so the right volume is clear.
   private var pickName: String {
-    guard volumeName == "Aurora" else { return volumeName }
-    return selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+    let name =
+      displayVolumeName == "Aurora"
+      ? (selection.distribution.descriptor?.shortTitle ?? selection.distribution.title)
+      : displayVolumeName
+    return PlainLanguage.recoveryTargetLabel(
+      volumeName: name, targetDetail: session?.recoveryTargetDetail)
   }
 
   /// The mockups' words (Restart, OmarchyRestart).
@@ -77,6 +94,7 @@ struct RecoveryHandoffView: View {
         // Return brings the dialog back; the dialog guards the shutdown.
         Button(PlainLanguage.recoveryShutDown) { presentDialog() }
           .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
+          .focused($shutDownButtonFocused)
       }
     }
     .overlay(alignment: .bottom) {
@@ -95,7 +113,7 @@ struct RecoveryHandoffView: View {
       reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard),
       value: showingShutdownConfirmation
     )
-    .foregroundStyle(InstallerTheme.text)
+    .foregroundStyle(flavour.palette.text.color)
     .onAppear { dialogFocused = showingShutdownConfirmation }
     .alert("Shutdown skipped", isPresented: $showingShutdownPreview) {
       Button("OK", role: .cancel) {}
@@ -124,7 +142,10 @@ struct RecoveryHandoffView: View {
       .clipShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous))
       .overlay(
         RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-          .strokeBorder(flavour.palette.border.color)
+          .strokeBorder(
+            contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+            lineWidth: contrast == .increased ? 1.5 : 1)
       )
       .frame(maxWidth: 470)
       .layoutPriority(1)
@@ -172,9 +193,12 @@ struct RecoveryHandoffView: View {
           .fixedSize(horizontal: false, vertical: true)
         HStack(spacing: Space.s) {
           Spacer(minLength: 0)
-          Button(PlainLanguage.cancel) { showingShutdownConfirmation = false }
-            .auroraSecondaryButton(size: .regular)
-            .keyboardShortcut(.cancelAction)
+          Button(PlainLanguage.cancel) {
+            showingShutdownConfirmation = false
+            shutDownButtonFocused = true
+          }
+          .auroraSecondaryButton(size: .regular)
+          .keyboardShortcut(.cancelAction)
           // Not bound to Return: the dialog is open when the page appears,
           // so a stray key press must never shut the Mac down.
           Button(PlainLanguage.shutdownConfirmationAction) { confirmShutdown() }
@@ -186,14 +210,22 @@ struct RecoveryHandoffView: View {
     }
     .padding(Space.l + Space.xs)
     .frame(width: 460)
-    .background(
-      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-        .fill(flavour.palette.surface.color)
-        .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
-    )
+    .background {
+      let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+      if reduceTransparency {
+        shape
+          .fill(flavour.palette.surface.color)
+          .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+      } else {
+        shape
+          .fill(.regularMaterial)
+          .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+      }
+    }
     .overlay(
       RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-        .strokeBorder(flavour.palette.strongBorder.color)
+        .strokeBorder(
+          flavour.palette.strongBorder.color, lineWidth: contrast == .increased ? 1.5 : 1)
     )
     .accessibilityElement(children: .contain)
     .accessibilityLabel(Copy.dialogTitle)

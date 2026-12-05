@@ -15,7 +15,10 @@ struct InstallerDoneView<Actions: View>: View {
 
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.installerArtworkSettled) private var settled
+  @AccessibilityFocusState private var headlineFocused: Bool
   @State private var celebrated = false
 
   init(
@@ -51,6 +54,7 @@ struct InstallerDoneView<Actions: View>: View {
           .font(Font.largeTitle.weight(.bold))
           .foregroundStyle(flavour.palette.text.color)
           .accessibilityAddTraits(.isHeader)
+          .accessibilityFocused($headlineFocused)
         Text(detail)
           .font(InstallerTheme.body)
           .foregroundStyle(flavour.palette.secondaryText.color)
@@ -83,6 +87,7 @@ struct InstallerDoneView<Actions: View>: View {
     .background(alignment: .top) { InstallerBackdrop(strength: celebrated ? 1.4 : 1) }
     .background(flavour.palette.background.color)
     .onAppear {
+      headlineFocused = true
       guard !reduceMotion && !settled else {
         celebrated = true
         return
@@ -104,16 +109,18 @@ struct InstallerDoneView<Actions: View>: View {
       }
     }
     .background {
-      Circle()
-        .fill(
-          RadialGradient(
-            colors: flavour.palette.glow.map { $0.color.opacity(0.35) } + [.clear],
-            center: .center, startRadius: 0, endRadius: 100)
-        )
-        .frame(width: 200, height: 200)
-        .scaleEffect(celebrated || reduceMotion || settled ? 1 : 0.6)
-        .opacity(celebrated || reduceMotion || settled ? 1 : 0)
-        .accessibilityHidden(true)
+      if !reduceTransparency {
+        Circle()
+          .fill(
+            RadialGradient(
+              colors: flavour.palette.glow.map { $0.color.opacity(0.35) } + [.clear],
+              center: .center, startRadius: 0, endRadius: 100)
+          )
+          .frame(width: 200, height: 200)
+          .scaleEffect(celebrated || reduceMotion || settled ? 1 : 0.6)
+          .opacity(celebrated || reduceMotion || settled ? 1 : 0)
+          .accessibilityHidden(true)
+      }
     }
     .accessibilityHidden(true)
   }
@@ -122,7 +129,7 @@ struct InstallerDoneView<Actions: View>: View {
     VStack(alignment: .leading, spacing: Space.xs) {
       Text(title)
         .font(InstallerTheme.caption)
-        .foregroundStyle(flavour.palette.tertiaryText.color)
+        .foregroundStyle(flavour.palette.secondaryText.color)
       HStack(spacing: Space.s) {
         if logo, let target {
           TargetLogo(target: target, size: 20)
@@ -142,9 +149,13 @@ struct InstallerDoneView<Actions: View>: View {
     )
     .overlay(
       RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-        .strokeBorder(flavour.palette.border.color)
+        .strokeBorder(
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
     )
     .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(title): \(value)")
   }
 }
 

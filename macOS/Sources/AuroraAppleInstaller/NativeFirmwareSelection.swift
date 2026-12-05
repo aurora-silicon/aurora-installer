@@ -100,7 +100,8 @@
     /// choice, unchanged.
     static func choose(
       deviceIdentifier: String, facts: Facts, metadata: NativeInstallationMetadata,
-      policy: NativeInspectionPolicy, stubOverride: StubOverrideChoice? = nil
+      policy: NativeInspectionPolicy, stubOverride: StubOverrideChoice? = nil,
+      enforceDeviceMinimum: Bool = true
     ) throws -> Self {
       guard facts.deviceIdentifier == deviceIdentifier else {
         throw NativeFirmwareSelectionError.deviceChanged
@@ -114,9 +115,14 @@
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
       let target = try metadata.target()
-      let minimum =
-        try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
-        ? chip : device.minimum
+      let minimum: String
+      if enforceDeviceMinimum {
+        minimum =
+          try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
+          ? chip : device.minimum
+      } else {
+        minimum = chip
+      }
       if let stubOverride, let raw = stubOverride.sourceURL {
         // A Custom stub from Apple's catalog. Only a stub older than this
         // chip's and board's minimum provably can't start this Mac; its
@@ -246,6 +252,29 @@
         stubBytes: try NativeInspectionPolicy.Version.atLeast(selected.version, "26.0")
           ? 5_999_951_872 : 2_499_805_184,
         pin: selected.pin, cautions: cautions)
+    }
+
+    /// Firmware context for Reset, which preserves the existing stub rather
+    /// than installing a new one. Keeps the normal selection whenever the host
+    /// satisfies the board's current floor; when a raised fresh-install device
+    /// floor would refuse Reset on an older macOS, falls back to the chip floor
+    /// so existing installations remain resettable with the same stub size that
+    /// inspection recorded.
+    static func chooseForPreservedInstall(
+      deviceIdentifier: String, facts: Facts, metadata: NativeInstallationMetadata,
+      policy: NativeInspectionPolicy
+    ) throws -> Self {
+      do {
+        return try choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: metadata, policy: policy)
+      } catch NativeFirmwareSelectionError.macOSUpdateRequired,
+        NativeFirmwareSelectionError.noCompatibleFirmware,
+        NativeFirmwareSelectionError.firmwareBelowRelease
+      {
+        return try choose(
+          deviceIdentifier: deviceIdentifier, facts: facts, metadata: metadata, policy: policy,
+          enforceDeviceMinimum: false)
+      }
     }
   }
 

@@ -12,7 +12,7 @@
     let archive: IPSWArchive
     var entries: [Entry]
     let icon: IPSWArchiveMember
-    let stage1: Data
+    var stage1: Data
     /// aura's Mach-O boot object for `stage1`, enrolled instead of it. Every
     /// plan that installs a new Stage 1 has one.
     var stage1MachO: Data? = nil
@@ -113,6 +113,31 @@
         firmware: firmware, usesLegacyStage1: legacy)
     }
 
+    /// Developer mode's custom Mach-O Stage 1 in place of the release's. It
+    /// gets the fill and Mach-O checks `NativeBootChain.admit` gives the
+    /// bundled object, so the preflight refuses a bad one before any disk change.
+    ///
+    /// The release's secure-flavour object goes too, with its ESP file, which
+    /// Recovery would otherwise put in its payload: it carries the bundled
+    /// Stage 1, so an owner-key setup would enroll that instead of the one the
+    /// developer chose. Recovery then gives the owner's key only to a custom
+    /// object with its own key block, and refuses that choice otherwise.
+    mutating func useCustomStage1(_ object: Data) throws {
+      guard !usesLegacyStage1 else { throw NativeBootChainError.invalidStage1 }
+      let raw = try MachOBootObject.extractRaw(object)
+      let expanded = try NativeBootChain.checkStage1Object(
+        object, raw: raw, path: stage2Path, windowMilliseconds: windowMilliseconds,
+        executeWindow: executeWindow)
+      stage1 = raw
+      stage1MachO = object
+      expandedStage1Bytes = expanded
+      secureStage1MachO = nil
+      let secure = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+      entries.removeAll {
+        $0.member.name == NativeBootChain.secureStage1MachO || $0.path == secure
+      }
+    }
+
     static func safeFATPath(_ path: String) -> Bool {
       let forbidden = CharacterSet(charactersIn: "<>:\"\\|?*")
       return NativeHandoffEvidence.safeRelative(path)
@@ -126,14 +151,22 @@
 
     /// Reuse the existing boot-policy target only when its installed Stage 1
     /// exactly matches the selected authenticated payload after ESP binding.
+    /// `enrolledExecuteWindow` is the window Recovery's receipt records for the
+    /// enrolled object (NativePreservedEnrolledWindow), nil when it records none.
+    /// A Reset keeps that object, so on an execute-window chip it must be padded
+    /// for the whole window or every new Stage 2 refuses to start.
     func admitPreservedStage1(
-      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false
+      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false,
+      enrolledExecuteWindow: UInt64?
     ) throws
       -> NativeStubFileIdentity
     {
       guard !installed.isEmpty, installed.count <= 64 << 20,
         UUID(uuidString: espUUID) != nil
       else { throw NativeBootChainError.invalidStage1 }
+      if executeWindow, (enrolledExecuteWindow ?? 0) < ExecuteWindow.size {
+        throw NativePreservedInstallError.earlierStage1
+      }
       let expected =
         usesLegacyStage1
         ? try NativeLegacyStage1.fill(stage1, uuid: espUUID.lowercased(), path: stage2Path)
@@ -156,6 +189,39 @@
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
+    }
+  }
+
+  /// The execute window Recovery recorded when it enrolled the kept Stage 1
+  /// (Aurora/Recovery/State/installation.json). Only a finished padded
+  /// enrollment records one; an unpadded or unfinished one reads as nil.
+  enum NativePreservedEnrolledWindow {
+    static let receiptPath = "Aurora/Recovery/State/installation.json"
+
+    /// The enrolled window for an admission. Only execute-window chips read
+    /// Recovery's receipt: M1 to M3 never open it, so a receipt the protected
+    /// tree cannot read does not block their Reset.
+    static func load(
+      executeWindow: Bool, receipt: () throws -> Data?
+    ) throws -> UInt64? {
+      guard executeWindow else { return nil }
+      return read(receipt: try receipt())
+    }
+
+    static func read(receipt: Data?) -> UInt64? {
+      guard let receipt,
+        let object = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
+        object["status"] as? String == "installed", object["mode"] as? String == "macho"
+      else { return nil }
+      return recorded(in: object)
+    }
+
+    /// The receipt's `executeWindowSize`, nil when absent or not a positive number.
+    static func recorded(in receipt: [String: Any]) -> UInt64? {
+      guard let size = receipt["executeWindowSize"] as? NSNumber,
+        CFGetTypeID(size) != CFBooleanGetTypeID(), size.int64Value > 0
+      else { return nil }
+      return UInt64(size.int64Value)
     }
   }
 
@@ -200,12 +266,15 @@
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
       guard
-        let plan = try await NativeESPPayloadPlan.make(
+        var plan = try await NativeESPPayloadPlan.make(
           metadata: metadata, archive: archive,
           device: package.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0],
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
+      if let customURL = package.customStage1URL {
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
+      }
       return NativeESPFilesExecution(
         package: package, approved: approved, plan: plan,
         owner: owner, environment: environment, disks: disks)

@@ -15,10 +15,10 @@ enum InstallerTheme {
   static let track = palette.raised.color
   static let accent = palette.accent.color
   static let accentText = palette.onAccent.color
-  static let success = Color.green
+  static let success = Color(nsColor: .systemGreen)
   static let danger = palette.danger.color
   /// For icons and tinted backgrounds only, never for running text.
-  static let caution = Color.orange
+  static let caution = Color(nsColor: .systemOrange)
 
   // Shape and size.
   static let cardRadius: CGFloat = 12
