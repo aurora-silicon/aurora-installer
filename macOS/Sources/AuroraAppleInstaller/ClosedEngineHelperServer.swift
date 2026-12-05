@@ -1,6 +1,7 @@
 #if os(macOS)
   import Foundation
   import Darwin
+  import IOKit.pwr_mgt
   import RecoveryAccountCore
 
   public enum EngineHandoffOperation: String, Equatable, Sendable {
@@ -140,6 +141,13 @@
         if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
       }
     }
+
+    var isIdle: Bool {
+      lock.withLock {
+        if case .idle = phase { return true }
+        return false
+      }
+    }
   }
 
   /// Whether the helper has started retiring; read without the server's actor.
@@ -209,7 +217,9 @@
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
       work: HelperWorkState = HelperWorkState(),
-      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil
+      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
+      currentBootSessionUUID: (@Sendable () -> String?)? = nil,
+      currentBootTime: (@Sendable () -> Date?)? = nil
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
@@ -217,7 +227,8 @@
       self.selfUninstaller = selfUninstaller
       self.work = work
       jobs = InstallerJobRegistry(
-        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility)
+        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility,
+        currentBootSessionUUID: currentBootSessionUUID, currentBootTime: currentBootTime)
       importer = EngineHandoffPackageImporter()
       self.removalDisks = removalDisks
       self.removalCollect = removalCollect
@@ -230,6 +241,14 @@
     /// removed. Each holds a full payload.
     public nonisolated func removeUnusedImports() {
       jobs.removeUnusedPackages()
+    }
+
+    /// Run once when the helper starts, before it accepts a connection:
+    /// orphaned `native-recovery-*` staging directories are removed only when
+    /// no active or same-boot interrupted job holds the helper's work state.
+    public nonisolated func removeOrphanedRecoveryStaging() {
+      guard work.isIdle else { return }
+      NativeRecoveryTemplate.removeOrphanedStagingDirectories(in: workingDirectory)
     }
 
     /// Called only after a successful completion reply has been sent;
@@ -487,6 +506,8 @@
       identifier: UUID,
       installConf: InstallConf
     ) async throws -> (Data, InstallConfHandoff) {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer running installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       // The job's log takes every line logged while it runs, without the
@@ -542,6 +563,8 @@
     func retryRegisteredJob(identifier: UUID, authorization: MachineOwnerAuthorization) async throws
       -> (Data, InstallConfHandoff)
     {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer retrying installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       return try await InstallerLog.logging(
@@ -1257,6 +1280,41 @@
         delivery: delivery)
       connection.activate()
       return true
+    }
+  }
+
+  /// Holds an IOKit no-idle-sleep assertion while the helper runs a long
+  /// installation job, so idle sleep cannot suspend disk operations even when
+  /// the GUI is not open.
+  private final class HelperIdleSleepAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var assertionID = IOPMAssertionID(0)
+    private var held = false
+
+    init(reason: String) {
+      var identifier = IOPMAssertionID(0)
+      let created = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypeNoIdleSleep as CFString,
+        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+        reason as CFString,
+        &identifier
+      )
+      guard created == kIOReturnSuccess else { return }
+      assertionID = identifier
+      held = true
+    }
+
+    deinit {
+      release()
+    }
+
+    func release() {
+      lock.lock()
+      defer { lock.unlock() }
+      guard held else { return }
+      IOPMAssertionRelease(assertionID)
+      held = false
+      assertionID = IOPMAssertionID(0)
     }
   }
 #endif

@@ -52,7 +52,7 @@
     public private(set) var stagingProgress = [String: ArtifactStagingProgress]()
     public private(set) var journal = LiveInstallJournalModel()
     public private(set) var isBusy = false
-    private var isExecuting = false
+    public private(set) var isExecuting = false
     private var preservingStage1 = false
     /// The space chosen on the Partitions screen; kept across size changes.
     private var planTarget: InstallerPlanTarget?
@@ -313,16 +313,36 @@
 
       do {
         if try environment.hasPendingInstallation() {
+          let currentOperation = operationID
           hasExecutionStarted = true
           isExecuting = true
           defer { isExecuting = false }
           installStartedAt = Date()
           phase = .installing(journal.display(startedAt: installStartedAt))
           let received = SessionJournalBuffer()
-          let restoration = try await environment.resumeInstallation { [weak self] chunk in
-            received.append(chunk)
-            Task { @MainActor in self?.drainJournal(received) }
-          }
+          let restoration = try await environment.resumeInstallation(
+            journal: { [weak self] chunk in
+              received.append(chunk)
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.drainJournal(received)
+              }
+            },
+            preparation: { [weak self] step in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.journal.prepare(helperStep: step)
+                self.showPreparation()
+              }
+            },
+            startedAt: { [weak self] started in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.installStartedAt = started
+                self.showPreparation()
+              }
+            }
+          )
           drainJournal(received)
           switch restoration {
           case .completed(let completion):

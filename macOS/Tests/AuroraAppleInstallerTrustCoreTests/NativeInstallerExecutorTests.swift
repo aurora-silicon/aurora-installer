@@ -799,6 +799,45 @@
           identity, in: fixture.package.packageURL.deletingLastPathComponent()))
     }
 
+    func testZeroByteAndPreMutationJournalsCanBeAbandonedOnlyWhenUnlocked() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let workingDirectory = fixture.package.packageURL.deletingLastPathComponent()
+      let identity = InstallerJobPlanIdentity(package: fixture.package)
+      let executor = fixtureExecutor(effectiveUserID: { 0 })
+
+      // 0-byte journal: provably unmutated once flock confirms no live writer.
+      try writeRetainedJournal(Data(), evidence: [:], for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory, bindingDigest: fixture.package.bindingDigest))
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      let descriptor = open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(descriptor, 0)
+      defer { close(descriptor) }
+      XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(identity, in: workingDirectory),
+        "held journal lease must refuse abandon even when 0 bytes")
+      XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      // Pre-mutation journal (inspection/inventory/plan only) verifies identity and flock.
+      let preMutation = try NativeAdmissionTestData.journal()
+      try preMutation.write(to: journal)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(
+          InstallerJobPlanIdentity(
+            bindingDigest: identity.bindingDigest,
+            planDigest: String(repeating: "c", count: 64),
+            deviceIdentifier: identity.deviceIdentifier,
+            storeIdentifier: identity.storeIdentifier),
+          in: workingDirectory))
+    }
+
     func testUnsafeExistingJournalDirectoryIsRejected() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

@@ -768,32 +768,54 @@
     /// `otherBuild` observes a job another build of this installer recorded.
     /// While it watches, the helper's log lines for the job join this app's
     /// Installer Log.
-    public func observeJob(_ hint: PendingInstallerJob, otherBuild: Bool = false) async throws
+    public func observeJob(
+      _ hint: PendingInstallerJob,
+      otherBuild: Bool = false,
+      preparation: (@Sendable (String) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil
+    ) async throws
       -> InstallerJobSnapshot
     {
+      try await observeJob(
+        hint, otherBuild: otherBuild, preparation: preparation, startedAt: startedAt,
+        fetchStatus: { offset, logSequence, logRing in
+          try await self.jobStatus(
+            hint, journalOffset: offset, otherBuild: otherBuild, logSequence: logSequence,
+            logRing: logRing)
+        })
+    }
+
+    func observeJob(
+      _ hint: PendingInstallerJob,
+      otherBuild: Bool = false,
+      preparation: (@Sendable (String) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil,
+      fetchStatus:
+        @escaping @Sendable (UInt64, UInt64?, UUID?) async throws -> InstallerJobSnapshot,
+      sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> InstallerJobSnapshot {
       let log = InstallerLog.current.map {
         HelperLogReader.reader(for: hint.ticket.identifier, into: $0)
       }
+      let preparationHandler = preparation ?? jobContext?.preparation
       return try await InstallerJobObservation.wait(
         fetch: { offset in
-          let snapshot = try await self.jobStatus(
-            hint, journalOffset: offset, otherBuild: otherBuild, logSequence: log?.cursor,
-            logRing: log?.ring)
+          let snapshot = try await fetchStatus(offset, log?.cursor, log?.ring)
           log?.read(snapshot.log)
           if let log, snapshot.phase != .preparing, snapshot.phase != .running {
             // The job is over: fetch the lines still waiting, its failure
             // among them, then end what it was running.
             try await log.drain {
-              try await self.jobStatus(
-                hint, journalOffset: snapshot.journalOffset, otherBuild: otherBuild,
-                logSequence: log.cursor, logRing: log.ring
-              ).log
+              try await fetchStatus(snapshot.journalOffset, log.cursor, log.ring).log
             }
             log.finish()
           }
           return snapshot
         },
-        journal: journalProgress, preparation: jobContext?.preparation)
+        journal: journalProgress,
+        preparation: preparationHandler,
+        startedAt: startedAt,
+        sleep: sleep)
     }
 
     public func writeInstallConf(

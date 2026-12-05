@@ -101,7 +101,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: aurora-silicon/aurora-distributions
-          ref: a4c8d984aae32487370ffee4d80ddc05c5cc3c55
+          ref: 46eff0fd2a50d79eb3e69d38ac77645aec4a27c9
           path: packaging-delivery
           sparse-checkout: site/installer/Profiles
           persist-credentials: false
@@ -169,7 +169,7 @@ jobs:
           from pathlib import Path
           release=Path(sys.argv[1])
           profiles=release/'Profiles'
-          expected={f'{d}-{s}' for d in ('fedora','arch','nixos') for s in ('kde','gnome','minimal')}
+          expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
           assert {p.name for p in profiles.iterdir()}==expected
           for profile in expected:
               models=json.loads((profiles/profile/'catalog.json').read_bytes())['models']
