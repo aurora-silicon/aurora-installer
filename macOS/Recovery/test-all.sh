@@ -37,3 +37,4 @@ compile_run account-restart Sources/RecoveryAccountRestart.swift Tests/RecoveryA
 compile_run account-step Sources/RecoveryPrimaryAction.swift Sources/RecoveryAccountStep.swift Tests/RecoveryAccountStepCheck.swift
 compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Sources/RecoveryDirectorySwap.swift Tests/RecoveryDirectorySwapCheck.swift
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
+compile_run macos-removal Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift

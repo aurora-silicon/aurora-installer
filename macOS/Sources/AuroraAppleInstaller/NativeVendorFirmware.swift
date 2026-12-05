@@ -29,12 +29,21 @@
     }
     var admitESPFilesystem: @Sendable (Int32) throws -> Void = NativeESPFileStore.requireFAT
     var wifiBoard: @Sendable () throws -> String? = { try NativeSystemWiFiFirmware.board() }
-    var systemWiFi: @Sendable (uid_t) throws -> NativeFirmwareInputFiles.Snapshot = {
-      try NativeSystemWiFiFirmware.live(owner: $0)
+    /// This board's Wi-Fi files from the stub restore image's System volume:
+    /// (owner, stub source, machine, board, working directory). Nil only when
+    /// the stub's image is not one the sealed range recipes cover.
+    typealias StubWiFi =
+      @Sendable (uid_t, URL, String, String, URL) async throws ->
+      NativeSystemWiFiFirmware.Extracted?
+    var stubWiFi: StubWiFi = {
+      try await NativeSystemWiFiFirmware.stub(
+        source: $1, machine: $2, board: $3, owner: $0, workingDirectory: $4)
     }
-    /// This Mac's own speaker tuning (`AID<n>` and `speaker-thiele-small`).
-    var audioTuning: @Sendable (uid_t) throws -> NativeAudioTuningInputs.Snapshot? = {
-      try NativeAudioTuningInputs.live(owner: $0)
+    /// This Mac's speaker tuning: the model's `AID<n>` files from the pinned
+    /// restore image, extracted under the working directory, and this
+    /// unit's `speaker-thiele-small`.
+    var audioTuning: @Sendable (uid_t, URL) async throws -> NativeAudioTuningInputs.Snapshot? = {
+      try await NativeAudioTuningInputs.live(owner: $0, workingDirectory: $1)
     }
 
     func prepare(
@@ -48,6 +57,8 @@
       guard source.machine == String(package.deviceIdentifier.dropFirst(6)) else {
         throw NativeFirmwareInputFailure.invalidSource
       }
+      let usesPreparedPeripherals = NativePeripheralInputPath.needsPreparation(
+        deviceIdentifier: package.deviceIdentifier)
       let binding = try file.readEvidence("native-stub-file-binding")
       let espStore = try NativeESPFileStore(
         root: target.espRoot(), volumeDevice: target.esp.identifier,
@@ -73,8 +84,9 @@
         return receipt
       }
       var outputs = [String: Data]()
+      var sources = [String: String]()
       var lsci: Data?
-      if package.deviceIdentifier == "apple,j700" {
+      if usesPreparedPeripherals {
         guard let peripherals else { throw NativeFirmwareInputFailure.invalidSource }
         let tree = try NativeHandoffFileTree(peripherals.directory, protected: true, owner: owner)
         let peripheralManifest = try JSONDecoder().decode(
@@ -94,7 +106,12 @@
           guard data.count == record.bytes, NativeStubFileStore.hash(data) == record.sha256 else {
             throw NativeFirmwareInputFailure.invalidSource
           }
-          if name == "fallback/lsci.bin" { lsci = data } else { outputs[name] = data }
+          if name == "fallback/lsci.bin" {
+            lsci = data
+          } else {
+            outputs[name] = data
+            sources[name] = "peripherals:neo-v1"
+          }
         }
         guard NeoFirmwareConversions.requiredCameraNames.isSubset(of: Set(outputs.keys)),
           NeoFirmwareConversions.requiredRadioNames.isSubset(of: Set(outputs.keys)),
@@ -129,6 +146,7 @@
             path: path, maximum: maximum, owner: owner, expected: record.identity)
         }
         let restore = target.group + "/" + plan.restorePath + "/"
+        var touchscreen: Data?
         for item in source.fud {
           let data: Data
           if let existing = fallback["fud_firmware/" + item.member] {
@@ -140,31 +158,52 @@
           if item.component == "Multitouch" {
             let converted = try MultitouchFirmware.convert(data, machine: source.machine)
             guard !converted.isEmpty else { throw NativeFirmwareInputFailure.invalidSource }
-            try merge(converted, into: &outputs)
+            try merge(converted, source: "stub:preboot", into: &outputs, sources: &sources)
           }
-          // The touchscreen firmware of the OLED MacBook Pros (K114/K116).
-          // How Linux loads it is not specified yet, so the package keeps
-          // this Mac's own copy as macOS ships it, for a later converter.
-          if item.component == "Ap,TouchASICFW", source.machine.hasPrefix("k") {
-            try merge(["apple/kiwi/" + source.machine + ".im4p": data], into: &outputs)
+          // The touchscreen firmware (the MTP's kiwi interface). It is
+          // converted below, once this Mac's calibration has been read.
+          if item.component == "Ap,TouchASICFW" {
+            guard touchscreen == nil else { throw NativeFirmwareInputFailure.invalidSource }
+            touchscreen = data
           }
         }
-        if source.machine == "j700" {
+        if NativePeripheralInputPath.needsPreparation(machine: source.machine) {
           guard let trackpad = outputs[NeoFirmwareConversions.trackpadName], !trackpad.isEmpty
           else { throw NativeFirmwareInputFailure.invalidSource }
+        }
+        // The N1's Wi-Fi and Bluetooth firmware: the image this Mac's build
+        // identity names, with its model's ticket. The fallback archive keeps
+        // both inputs, so a later conversion on Linux makes the same file.
+        let centauri = try InstallerPerformance.measure("vendor_centauri") {
+          try NativeCentauriFirmware.prepare(source) { path, maximum in
+            let copied = restore + path
+            guard sourceRecords.contains(where: { $0.role == "Preboot" && $0.path == copied })
+            else { return nil }
+            return try read("Preboot", copied, maximum: maximum)
+          }
+        }
+        if let centauri {
+          try merge(centauri.package, source: "stub:preboot", into: &outputs, sources: &sources)
+          try merge(centauri.fallback, into: &fallback)
         }
         try InstallerPerformance.measure("vendor_kernel") {
           let kernel = try read("Preboot", restore + source.kernel, maximum: 256 << 20)
           let decoded = try FirmwareImage.decode(kernel)
           guard decoded.type == "krnl" else { throw NativeFirmwareInputFailure.invalidSource }
-          try merge(FirmwareImage.controllerFirmware(in: decoded.bytes), into: &outputs)
+          try merge(
+            FirmwareImage.controllerFirmware(in: decoded.bytes), source: "stub:kernel",
+            into: &outputs, sources: &sources)
           // The ProRes engine's power-up rows (chips with the T6041 engine),
-          // read from this Mac's own kernel like the rest and never shipped. A
+          // read from the stub's kernel like the rest and never shipped. A
           // kernel the reader does not understand leaves ProRes off.
-          if ProResInitFirmware.applies(toChipID: source.chipID) {
+          if let proresName = ProResInitFirmware.name(forChipID: source.chipID) {
             do {
-              if let rows = try ProResInitFirmware.extract(from: decoded.bytes) {
-                try merge([ProResInitFirmware.name: rows], into: &outputs)
+              if let rows = try ProResInitFirmware.extract(
+                from: decoded.bytes, chipID: source.chipID)
+              {
+                try merge(
+                  [proresName: rows], source: "stub:kernel", into: &outputs,
+                  sources: &sources)
               } else {
                 InstallerLog.record(.error, "ProRes initialization rows not in this kernel.")
               }
@@ -206,28 +245,37 @@
           }
           var wifi = try BroadcomFirmware.wifi(
             subtree(radio.files, "wifi/"), links: sublinks(radio.links, "wifi/"))
+          var wifiSource = "stub:recovery"
           let bluetooth = try BroadcomFirmware.bluetooth(
             subtree(radio.files, "bluetooth/"), links: sublinks(radio.links, "bluetooth/"))
-          if package.deviceIdentifier != "apple,j700" {
+          if !usesPreparedPeripherals {
             let board = try wifiBoard()
-            // An unreadable system volume leaves Recovery as the only source.
-            var system: NativeFirmwareInputFiles.Snapshot?
-            do {
-              system = try InstallerPerformance.measure("vendor_system_wifi") {
-                try systemWiFi(owner)
-              }
-            } catch is CancellationError {
-              throw CancellationError()
-            } catch {
-              system = nil
-            }
-            let systemSet = try system.map { try BroadcomFirmware.wifi($0.files, links: $0.links) }
-            if BroadcomFirmware.wifiSource(board: board, system: systemSet) == .system,
-              let system, let systemSet
+            // For every covered IPSW (26B123, 25G83, ...), Wi-Fi firmware
+            // comes exclusively from the IPSW System volume by its sealed
+            // range recipe — never from the stub's Recovery volume or the
+            // running macOS. Uncovered legacy stubs (plain 12.x/13.x disk
+            // images) keep their own Recovery image's Wi-Fi set.
+            if let board,
+              let extracted = try await InstallerPerformance.measuring(
+                "vendor_stub_wifi",
+                {
+                  try await stubWiFi(
+                    owner, plan.source.sourceURL, source.machine, board,
+                    package.packageURL.deletingLastPathComponent())
+                })
             {
-              // The fallback archive keeps the tree the package came from, so
-              // a later conversion on Linux reproduces the same Wi-Fi set.
-              wifi = systemSet
+              let system = extracted.snapshot
+              let systemSet = try BroadcomFirmware.wifi(system.files, links: system.links)
+              guard BroadcomFirmware.carriesWiFi(systemSet, board: board) else {
+                InstallerLog.record(
+                  .error,
+                  "Stub System volume Wi-Fi extraction carried no firmware for board \(board).")
+                throw NativeFirmwareInputFailure.invalidSource
+              }
+              wifi = try BroadcomFirmware.replacingWiFi([:], board: board, with: systemSet)
+              wifiSource = "ipsw:" + extracted.build
+              // Keep only the IPSW Wi-Fi inputs in the fallback archive so a
+              // later rebuild on Linux reproduces the same IPSW-sourced set.
               fallback = fallback.filter { !$0.key.hasPrefix("firmware/wifi/") }
               radioLinks = radioLinks.filter { !$0.key.hasPrefix("firmware/wifi/") }
               for (name, data) in system.files { fallback["firmware/wifi/" + name] = data }
@@ -237,17 +285,34 @@
             }
             // An M4 Pro or M4 Max package must bring up its own board's radios.
             if let required = BroadcomFirmware.m4ProMaxWiFi[source.machine] {
-              guard let board,
-                BroadcomFirmware.missingWiFi(wifi, chip: required.chip, board: board).isEmpty,
-                BroadcomFirmware.missingBluetooth(bluetooth, chip: required.chip, board: board)
-                  .isEmpty
-              else { throw NativeFirmwareInputFailure.invalidSource }
+              guard let board else {
+                InstallerLog.record(
+                  .error,
+                  "No Wi-Fi board identified for \(source.machine) (\(required.chip)).")
+                throw NativeFirmwareInputFailure.invalidSource
+              }
+              let missingWiFi = BroadcomFirmware.missingWiFi(
+                wifi, chip: required.chip, board: board)
+              let missingBT = BroadcomFirmware.missingBluetooth(
+                bluetooth, chip: required.chip, board: board)
+              guard missingWiFi.isEmpty && missingBT.isEmpty else {
+                InstallerLog.record(
+                  .error,
+                  "Stub radio firmware for \(source.machine) (\(board)) is incomplete: "
+                    + "missing Wi-Fi \(missingWiFi.count), Bluetooth \(missingBT.count).")
+                throw NativeFirmwareInputFailure.invalidSource
+              }
             }
           }
-          guard package.deviceIdentifier == "apple,j700" || (!wifi.isEmpty && !bluetooth.isEmpty)
-          else { throw NativeFirmwareInputFailure.invalidSource }
-          try merge(wifi, into: &outputs)
-          try merge(bluetooth, into: &outputs)
+          guard usesPreparedPeripherals || (!wifi.isEmpty && !bluetooth.isEmpty) else {
+            InstallerLog.record(
+              .error,
+              "Stub radio firmware set is empty (wifi=\(wifi.count), bluetooth=\(bluetooth.count))."
+            )
+            throw NativeFirmwareInputFailure.invalidSource
+          }
+          try merge(wifi, source: wifiSource, into: &outputs, sources: &sources)
+          try merge(bluetooth, source: "stub:recovery", into: &outputs, sources: &sources)
           try InstallerPerformance.measure("vendor_cameras") {
             for path in [
               "usr/sbin/appleh13camerad", "usr/sbin/appleh16camerad",
@@ -257,9 +322,10 @@
                 let data = try imageTree.read(path, maximum: 16 << 20)
                 let name = String(path.split(separator: "/").last!)
                 try merge([name: data], into: &fallback)
-                if package.deviceIdentifier != "apple,j700" {
+                if !usesPreparedPeripherals {
                   try merge(
-                    NeoFirmwareConversions.camera(data, requireNeoSet: false), into: &outputs)
+                    NeoFirmwareConversions.camera(data, requireNeoSet: false),
+                    source: "stub:recovery", into: &outputs, sources: &sources)
                 }
               }
             }
@@ -271,25 +337,59 @@
         for (name, data) in factory {
           fallback["com.apple.factorydata/" + name] = data
         }
-        if package.deviceIdentifier == "apple,j700" {
+        // A touch image this converter does not understand leaves the touch
+        // screen off; the rest of the firmware is unaffected.
+        if let touchscreen {
+          do {
+            let converted = try KiwiFirmware.convert(
+              touchscreen, machine: source.machine, factory: factory)
+            try merge(converted.files, source: "stub:preboot", into: &outputs, sources: &sources)
+          } catch let failure as RestoreFailure {
+            InstallerLog.record(.error, "Touch screen firmware not converted: \(failure.message)")
+          }
+        }
+        if usesPreparedPeripherals {
           fallback[NeoFirmwareConversions.alsName] = outputs[NeoFirmwareConversions.alsName]
           fallback["j700-exbright-LSCI.bin"] = lsci
         } else {
           let calibration = try NativeAmbientLightInputs.files(
             calibration: ambientLight(), factory: factory)
-          try merge(calibration, into: &outputs)
+          try merge(calibration, source: "machine:calibration", into: &outputs, sources: &sources)
           try merge(calibration, into: &fallback)
+          try merge(
+            NativeBluetoothCalibrationInputs.files(factory: factory),
+            source: "machine:calibration", into: &outputs, sources: &sources)
         }
-        // The speaker protection's parameters: this Mac's own Apple tuning,
-        // stored like the other per-machine firmware and never shipped.
-        let tuning = try InstallerPerformance.measure("vendor_audio_tuning") {
-          try NativeAudioTuningInputs.collect(audioTuning, owner: owner)
+        // The speaker protection's parameters: the model's Apple tuning from
+        // the pinned restore image and this unit's calibration, stored like
+        // the other per-machine firmware and never shipped.
+        let (tuning, audioBuild) = try await InstallerPerformance.measuring("vendor_audio_tuning") {
+          let snapshot: Result<NativeAudioTuningInputs.Snapshot?, any Error>
+          do {
+            snapshot = .success(
+              try await audioTuning(owner, package.packageURL.deletingLastPathComponent()))
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch {
+            snapshot = .failure(error)
+          }
+          let collected = try NativeAudioTuningInputs.collect(
+            { _ in try snapshot.get() }, owner: owner)
+          return (collected, (try? snapshot.get())?.build)
         }
-        try merge(tuning.package, into: &outputs)
+        let audioSource = audioBuild.map { "ipsw:" + $0 } ?? "ipsw:speaker-tuning"
+        for (name, data) in tuning.package {
+          let provenance =
+            name == NativeAudioTuningInputs.packagePrefix + NativeAudioTuningInputs.thieleSmallName
+            ? "machine:devicetree" : audioSource
+          try merge([name: data], source: provenance, into: &outputs, sources: &sources)
+        }
         try merge(tuning.fallback, into: &fallback)
         let archives = try InstallerPerformance.measure("vendor_package") {
           try FirmwarePackageBuilder.build(
-            outputs.keys.sorted().map { FirmwarePackageInput(name: $0, bytes: outputs[$0]!) })
+            outputs.keys.sorted().map {
+              FirmwarePackageInput(name: $0, bytes: outputs[$0]!, source: sources[$0])
+            })
         }
         let published: [String: Data] = [
           "vendorfw/firmware.tar": archives.tar, "vendorfw/firmware.cpio": archives.cpio,
@@ -338,7 +438,8 @@
         try await InstallerPerformance.measuring("vendor_installer_data") {
           for record in sourceRecords where record.installerDataName != nil {
             let name = record.installerDataName!
-            guard NativeHandoffEvidence.safeRelative(name), !name.contains("/") else {
+            guard NativeHandoffEvidence.safeRelative(name), !name.utf8.contains(UInt8(ascii: "/"))
+            else {
               throw NativeFirmwareInputFailure.invalidSource
             }
             let inputTree = try target.tree(record.role)
@@ -416,6 +517,19 @@
           throw NativeFirmwareInputFailure.invalidSource
         }
         outputs[name] = data
+      }
+    }
+
+    private func merge(
+      _ added: [String: Data], source: String, into outputs: inout [String: Data],
+      sources: inout [String: String]
+    ) throws {
+      for (name, data) in added {
+        guard outputs[name] == nil || outputs[name] == data else {
+          throw NativeFirmwareInputFailure.invalidSource
+        }
+        outputs[name] = data
+        if sources[name] == nil { sources[name] = source }
       }
     }
   }

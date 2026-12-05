@@ -23,6 +23,9 @@
         sourceURL.pathComponents.contains("com_apple_MobileAsset_MacSoftwareUpdate")
       {
         self = .updateArchive
+      } else if AppleFullInstallerCatalog.packageURL(sourceURL.absoluteString) != nil {
+        // A full installer: its update archive is read from inside it.
+        self = .updateArchive
       } else {
         return nil
       }
@@ -299,7 +302,7 @@
     /// Encrypted Archive.
     func isTopLevelRestore(_ copy: Copy) -> Bool {
       copy.role == "Preboot" && copy.path.hasPrefix(restorePath + "/")
-        && !String(copy.path.dropFirst(restorePath.count + 1)).contains("/")
+        && !String(copy.path.dropFirst(restorePath.count + 1)).utf8.contains(UInt8(ascii: "/"))
     }
 
     /// Every member the stub stage restores through `restore`, which decodes
