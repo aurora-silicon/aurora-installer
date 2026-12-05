@@ -573,13 +573,17 @@
     ) async throws -> InstallerJobSnapshot {
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
-      let timer = Task {
-        try await Task.sleep(for: .seconds(8))
-        handle.invalidate()
-      }
-      defer { timer.cancel() }
+      var timer: Task<Void, any Error>?
+      defer { timer?.cancel() }
       let bytes: Data = try await withCheckedThrowingContinuation { continuation in
         let gate = EngineXPCReplyGate(continuation: continuation)
+        // A helper that accepts no peer in time is busy or stalled, not gone:
+        // a helper that is gone fails the connection at once.
+        timer = Task {
+          try await Task.sleep(for: .seconds(8))
+          gate.resume(throwing: EngineXPCSubmissionError.helperUnresponsive)
+          handle.invalidate()
+        }
         connection.interruptionHandler = {
           gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
         }
@@ -632,7 +636,9 @@
             request: request, packageDirectory: directoryHandle,
             machineOwner: authorization.username, password: authorization.password, reply: reply)
         }
-      } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+      } catch let error as EngineXPCSubmissionError
+        where error == .connectionFailed || error == .helperUnresponsive
+      {
         // Observe only. Never resend credentials or replay a possibly admitted job.
       } catch let error as InstallerJobError where error == .notAdmitted {
         try? context.store.clear()
@@ -748,7 +754,9 @@
             request: request, machineOwner: authorization.username,
             password: authorization.password, reply: reply)
         }
-      } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+      } catch let error as EngineXPCSubmissionError
+        where error == .connectionFailed || error == .helperUnresponsive
+      {
         // Observe this exact attempt; credentials are never resent automatically.
       } catch let error as InstallerJobError where error == .notAdmitted {
         try store.save(hint)
