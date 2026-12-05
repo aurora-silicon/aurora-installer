@@ -63,8 +63,8 @@
         entry.models,
         [
           "j274", "j313", "j413", "j415", "j473", "j493", "j516s", "j615", "j616c", "j704",
-          "j713", "j714c", "j714s", "j716c", "j716s", "j775c", "j775d", "j813", "j815", "j873g",
-          "j873s",
+          "j713", "j714c", "j714s", "j716c", "j716s", "j773g", "j775c", "j775d", "j813", "j815",
+          "j873g", "j873s",
         ])
       // It is last, so it wins wherever a board qualifies for it.
       XCTAssertEqual(sealed.firmware.last?.pin?.build, Self.build)
@@ -187,8 +187,10 @@
 
     func testAdmittedBoardsOnMacOS272TakeTheSealedPin() throws {
       let sealed = try NativeInspectionPolicy.sealed()
-      // 15-inch M3 Air and 13-inch M4 Air, which boot on the 26B123 stub.
-      for (board, chip): (String, UInt64) in [("apple,j615", 0x8122), ("apple,j713", 0x8132)] {
+      let boards: [(String, UInt64)] = [
+        ("apple,j615", 0x8122), ("apple,j713", 0x8132), ("apple,j773g", 0x8132),
+      ]
+      for (board, chip) in boards {
         for (macOS, recovery) in [("27.2", "26.2.123.0.0,0"), ("27.2.1", "26.2.131.0.0,0")] {
           let mac = NativeInspectionHardware(
             chipID: chip, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
@@ -259,6 +261,11 @@
       }
       assertUpdate(
         "apple,j713",
+        NativeInspectionHardware(
+          chipID: 0x8132, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+          recoveryVersion: "25.7.83.0.0,0"))
+      assertUpdate(
+        "apple,j773g",
         NativeInspectionHardware(
           chipID: 0x8132, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
           recoveryVersion: "25.7.83.0.0,0"))
