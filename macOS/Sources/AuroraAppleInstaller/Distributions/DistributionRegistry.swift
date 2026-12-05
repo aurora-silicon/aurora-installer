@@ -1,7 +1,9 @@
 /// The single list of distributions. Array order is chooser order; a
 /// new distribution is one line here plus its descriptor file.
 public enum DistributionRegistry {
-  public static let all: [DistributionDescriptor] = [.fedora, .arch, .nixos, .debian, .omarchy]
+  public static let all: [DistributionDescriptor] = [
+    .fedora, .arch, .nixos, .debian, .omarchy, .steamos,
+  ]
 
   /// What this build can install: every entry that is not hidden.
   public static var installable: [DistributionDescriptor] {

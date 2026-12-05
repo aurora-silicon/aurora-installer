@@ -8,7 +8,7 @@ extension DistributionDescriptor {
     payloadLayouts: [
       .init("nixos-ext4-v1", filesystem: "ext4"), .init("nixos-btrfs-v1", filesystem: "btrfs"),
     ],
-    capabilities: [.desktopChoice, .requiresPortableGRUB],
+    capabilities: [.desktopChoice, .requiresPortableGRUB, .encryption],
     availability: .everyone,
     summary: "Declarative", logo: "nixos")
 }

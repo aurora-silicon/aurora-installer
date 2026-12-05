@@ -192,7 +192,9 @@
       importer = EngineHandoffPackageImporter()
       removalDisks = MacRemovalDiskOperator()
       removalCollect = {
-        try NativeDiskCollector().collect(host: AppleSiliconHostInspector().inspect())
+        var disk = try NativeDiskCollector().collect(host: AppleSiliconHostInspector().inspect())
+        disk.replacedRoots = MacRemovalDiskOperator().replacedRoots(in: disk.snapshot)
+        return disk
       }
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
@@ -831,6 +833,17 @@
 
     public func helperVersion(reply: @escaping @Sendable (String) -> Void) {
       reply(server.isRetiring ? "" : version)
+    }
+
+    /// Read-only and unauthenticated, like inspection: every ESP's record is
+    /// a small file the installed system wrote for the installer to find.
+    public func replacedRoots(reply: @escaping @Sendable (Data) -> Void) {
+      Task.detached {
+        let disks = MacRemovalDiskOperator()
+        let snapshot = try? disks.snapshot(maximumPartitions: 4096)
+        let records = snapshot.map { disks.replacedRoots(in: $0) } ?? [:]
+        reply((try? JSONEncoder().encode(records)) ?? Data())
+      }
     }
 
     public func recoveryAccount(

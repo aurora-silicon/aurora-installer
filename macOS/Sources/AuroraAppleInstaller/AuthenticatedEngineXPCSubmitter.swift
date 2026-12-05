@@ -15,6 +15,11 @@
     /// answer it.
     func helperVersion(reply: @escaping @Sendable (String) -> Void)
 
+    /// JSON of each EFI partition's `aurora/replaced-root.json` record, by
+    /// partition UUID; see `MacRemovalDiskOperator.replacedRoots`. Helpers
+    /// older than this call never answer it.
+    func replacedRoots(reply: @escaping @Sendable (Data) -> Void)
+
     func recoveryAccount(
       action: String, ticket: String, username: String, password: Data,
       recoveryTemplate: Data,
@@ -307,7 +312,7 @@
       }
       defer { timer.cancel() }
       let summary: String = await withCheckedContinuation { continuation in
-        let gate = EngineXPCStringGate(continuation: continuation)
+        let gate = EngineXPCValueGate(continuation: continuation)
         connection.interruptionHandler = { gate.resume(returning: "") }
         connection.invalidationHandler = { gate.resume(returning: "") }
         connection.activate()
@@ -340,7 +345,7 @@
       }
       defer { timer.cancel() }
       let version: String = await withCheckedContinuation { continuation in
-        let gate = EngineXPCStringGate(continuation: continuation)
+        let gate = EngineXPCValueGate(continuation: continuation)
         connection.interruptionHandler = { gate.resume(returning: "") }
         connection.invalidationHandler = { gate.resume(returning: "") }
         connection.activate()
@@ -359,6 +364,40 @@
         }
       }
       return version.isEmpty ? nil : version
+    }
+
+    /// Each EFI partition's Root-replacement record, by uppercase partition
+    /// UUID, as the helper reads them; only it can read a raw device. Empty
+    /// when it cannot be reached, can't read them, or predates the call.
+    func replacedRoots(timeout: Duration = .seconds(10)) async -> [String: RemovalReplacedRoot] {
+      let connection = makeConnection()
+      let connectionHandle = SendableXPCConnection(connection)
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        connectionHandle.invalidate()
+      }
+      defer { timer.cancel() }
+      let json: Data = await withCheckedContinuation { continuation in
+        let gate = EngineXPCValueGate(continuation: continuation)
+        connection.interruptionHandler = { gate.resume(returning: Data()) }
+        connection.invalidationHandler = { gate.resume(returning: Data()) }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(returning: Data())
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(returning: Data())
+          connectionHandle.invalidate()
+          return
+        }
+        proxy.replacedRoots { reply in
+          gate.resume(returning: reply)
+          connectionHandle.invalidate()
+        }
+      }
+      let records = try? JSONDecoder().decode([String: RemovalReplacedRoot].self, from: json)
+      return records ?? [:]
     }
 
     /// - Parameter erasing: Erase on the Partitions screen: the chosen row's
@@ -1083,15 +1122,15 @@
     }
   }
 
-  private final class EngineXPCStringGate: @unchecked Sendable {
+  private final class EngineXPCValueGate<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<String, Never>?
+    private var continuation: CheckedContinuation<Value, Never>?
 
-    init(continuation: CheckedContinuation<String, Never>) {
+    init(continuation: CheckedContinuation<Value, Never>) {
       self.continuation = continuation
     }
 
-    func resume(returning value: String) {
+    func resume(returning value: Value) {
       lock.lock()
       let candidate = continuation
       continuation = nil

@@ -164,7 +164,8 @@
         (
           try tree.read(["m1n1", "boot.bin"], limit: 64 << 20),
           try tree.read(["asahi", "stub_info.json"], limit: 1 << 20),
-          try tree.read(["asahi", "installer.log"], limit: 32 << 20)
+          try tree.read(["asahi", "installer.log"], limit: 32 << 20),
+          try tree.read(["aurora", "replaced-root.json"], limit: 64 << 10)
         )
       }
       let stub = try withVolume(installation.system.identifier, uuid: installation.system.uuid) {
@@ -183,7 +184,29 @@
       return RemovalEvidence(
         files: RemovalInstallFiles(
           espBootObject: esp.0, stubInfo: esp.1, installerLog: esp.2, stubHasLibrary: stub.0,
-          stubBootObject: stub.1))
+          stubBootObject: stub.1, replacedRoot: esp.3))
+    }
+
+    /// The Root-replacement record on each EFI partition that directly follows
+    /// an APFS container, by uppercase UUID. A partition that can't be read or
+    /// has no valid record is left out: its installation then ends at Root.
+    /// Reading the raw device needs root.
+    func replacedRoots(in snapshot: RemovalSnapshot) -> [String: RemovalReplacedRoot] {
+      let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
+      var result = [String: RemovalReplacedRoot]()
+      for (container, esp) in zip(parts, parts.dropFirst()) {
+        guard container.type == "Apple_APFS", esp.type == "EFI" else { continue }
+        let record = try? withEFIPartition(esp.identifier, uuid: esp.uuid) { info in
+          try string(info, "ParentWholeDisk") == snapshot.disk
+            && info["Content"] as? String == "EFI"
+        } read: { tree in
+          try tree.read(["aurora", "replaced-root.json"], limit: 64 << 10)
+        }
+        if let record, let parsed = RemovalReplacedRoot(json: record) {
+          result[esp.uuid.uppercased()] = parsed
+        }
+      }
+      return result
     }
 
     /// Reads an EFI partition in place when macOS already mounted it, otherwise

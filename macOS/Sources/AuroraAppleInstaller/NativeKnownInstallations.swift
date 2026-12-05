@@ -55,20 +55,45 @@
         let systems = container.systems.filter { $0.stub && recognizedTitles.contains($0.label) }
         guard !systems.isEmpty else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
+        let replaced =
+          members.count == 4
+          ? replacedRoot(rows, after: index + 2, disk.replacedRoots[members[1].uuid.uppercased()])
+          : nil
         guard members.count == 4, members[1].type == "EFI",
-          members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem",
+          members[2].type == "Linux Filesystem",
+          replaced != nil || members[3].type == "Linux Filesystem",
           systems.contains(where: { members[1].name == espLabel(for: $0.label) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }
           continue
         }
-        let end = try NativeInspectionMath.add(members[3].offset, members[3].size)
+        // The installation ends with Root, or with the partitions its ESP
+        // records in Root's place. A Linux partition right after it proves
+        // nothing: an install that shrank macOS always ends where the next
+        // partition, often another system's, begins.
+        let last = replaced?.last ?? members[3]
+        let end = try NativeInspectionMath.add(last.offset, last.size)
         result.append(
           NativeKnownInstallation(
             sourceIdentifier: stub.identifier,
             offsetBytes: stub.offset, lengthBytes: end - stub.offset))
       }
       return result
+    }
+
+    /// The partitions an installed system's first boot made in Root's place,
+    /// as SteamOS's A/B layout does: exactly those its ESP's record names,
+    /// directly after Boot, with no free space or other partition among them.
+    private static func replacedRoot(
+      _ rows: [NativeDiskInventory.Extent], after boot: Int, _ record: RemovalReplacedRoot?
+    ) -> [RemovalPartition]? {
+      guard let record else { return nil }
+      let next = rows.dropFirst(boot + 1).prefix(record.partitions.count)
+      let parts = next.compactMap(\.partition)
+      guard parts.count == record.partitions.count,
+        Set(parts.map { $0.uuid.uppercased() }) == Set(record.partitions.map { $0.uppercased() })
+      else { return nil }
+      return parts
     }
 
     /// A fresh install that stopped right after creating its startup
