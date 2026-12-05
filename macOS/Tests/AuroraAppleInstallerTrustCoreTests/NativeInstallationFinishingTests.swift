@@ -190,6 +190,11 @@
               tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
             return NativeSystemWiFiFirmware.Extracted(build: "26B123", snapshot: snapshot)
           },
+          stubISPANE: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeISPANEInputs.Extracted(
+              build: "26B123", board: machine, data: Data("synthetic ispane".utf8))
+          },
           audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
             // desktop without it that still gets its tuning folder.
@@ -242,6 +247,8 @@
           encoding: .utf8)
         XCTAssertTrue(manifest.contains("apple/isp_1921_01XX.dat"))
         XCTAssertTrue(manifest.contains("apple/isp_2224_01XX.dat"))
+        XCTAssertEqual(manifest.contains("apple/ispane-j314s.afpp"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/ispane-j274.afpp"))
         XCTAssertTrue(manifest.contains("asmedia/asm2214a-apple.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
@@ -258,6 +265,9 @@
         XCTAssertEqual(
           manifest.contains("apple/audio-tuning/speaker-thiele-small.bin"), machine == "j314s")
         let outputs = try vendorOutputs(fixture)
+        XCTAssertEqual(
+          outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
         XCTAssertTrue(
           outputs.fallback.contains(

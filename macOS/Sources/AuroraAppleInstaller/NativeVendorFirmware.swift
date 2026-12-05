@@ -39,6 +39,15 @@
       try await NativeSystemWiFiFirmware.stub(
         source: $1, machine: $2, board: $3, owner: $0, workingDirectory: $4)
     }
+    /// This Mac's camera ANE networks (`ispane.afpp`) from the stub restore
+    /// image's System volume: (owner, stub source, machine, working directory).
+    /// Nil when the image or board carries no camera ANE networks.
+    typealias StubISPANE =
+      @Sendable (uid_t, URL, String, URL) async throws -> NativeISPANEInputs.Extracted?
+    var stubISPANE: StubISPANE = {
+      try await NativeISPANEInputs.stub(
+        source: $1, machine: $2, owner: $0, workingDirectory: $3)
+    }
     /// This Mac's speaker tuning: the model's `AID<n>` files from the pinned
     /// restore image, extracted under the working directory, and this
     /// unit's `speaker-thiele-small`.
@@ -330,6 +339,29 @@
               }
             }
           }
+        }
+        // Camera ANE networks (MLVNR) from the stub restore image's System
+        // volume. Without it the camera still works without MLVNR, so a
+        // non-cancellation extraction failure is logged without aborting.
+        let ispANE: NativeISPANEInputs.Extracted? = try await InstallerPerformance.measuring(
+          "vendor_isp_ane",
+          {
+            do {
+              return try await stubISPANE(
+                owner, plan.source.sourceURL, source.machine,
+                package.packageURL.deletingLastPathComponent())
+            } catch is CancellationError {
+              throw CancellationError()
+            } catch {
+              InstallerLog.record(.error, "Camera ANE networks not collected: \(error)")
+              return nil
+            }
+          })
+        if let ispANE {
+          try merge(
+            [ispANE.packageName: ispANE.data], source: "ipsw:" + ispANE.build,
+            into: &outputs, sources: &sources)
+          try merge([ispANE.fallbackName: ispANE.data], into: &fallback)
         }
         let factory = try InstallerPerformance.measure("vendor_factory") {
           try factoryFiles(package.storeIdentifier)
