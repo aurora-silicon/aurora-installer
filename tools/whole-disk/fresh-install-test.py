@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Runs aurora-fresh-install (the Recovery disk stage, built with
 -D FRESH_WHOLE_DISK_TEST) against disk images, with fresh_fake_diskutil.py
-playing diskutil and newfs_msdos on the J473's factory table.
+playing diskutil, newfs_msdos, nvram and bputil on the J473's factory table.
 
 Checks: the dry run changes nothing; without the typed phrase nothing
 changes; a full run lays out iSC/stub/EFI/Boot/Root/System Recovery with the
 EFI formatted FAT32 and both images written and verified; the installation
-stopped right after every command it runs (and with its journal deleted)
-resumes to the same layout; a wrong image digest stops it, and a corrected
-run finishes; the image test's Apple-container checks hold throughout.
+stopped right after every command it runs resumes to the same layout with
+its journal kept, and after a restart of recoveryOS (working journal gone,
+volumes unmounted) from the copy on the startup container; with every copy
+gone it refuses, and the documented clean-up works; a wrong image digest
+stops it, and a corrected run after a restart finishes; macOS's own Recovery,
+an unconfirmed Recovery, Find My on and unreadable NVRAM refuse before the
+phrase; the image test's Apple-container checks hold throughout.
 
 usage: fresh-install-test.py TOOL GPT WORKDIR   (GPT as for fresh-image-test.py)
 """
@@ -49,7 +53,7 @@ def setup(workdir, name, lba):
     json.dump(state, open(os.path.join(d, "state.json"), "w"))
     tools = os.path.join(d, "tools")
     os.makedirs(tools, exist_ok=True)
-    for prog in ("diskutil", "newfs_msdos"):
+    for prog in ("diskutil", "newfs_msdos", "nvram", "bputil"):
         p = os.path.join(tools, prog)
         with open(p, "w") as f:
             f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
@@ -69,10 +73,30 @@ def setup(workdir, name, lba):
     return d, disk
 
 
-def install(binary, d, disk, phrase="remove macos and all its data", dry=False, journal=True):
+def durable(d):
+    """The journal's copy on the startup container's volume, if any."""
+    vols = os.path.join(d, "vols")
+    found = [os.path.join(vols, v, "Aurora/Recovery/State/fresh-whole-disk.json")
+             for v in (os.listdir(vols) if os.path.isdir(vols) else [])]
+    return [f for f in found if os.path.exists(f)]
+
+
+def restart(d, keep_durable=True):
+    """recoveryOS restarted: its own files (the working journal) are gone and
+    nothing is mounted. The startup container's files stay unless told."""
     j = os.path.join(d, "journal.json")
-    if not journal and os.path.exists(j):
+    if os.path.exists(j):
         os.unlink(j)
+    s = state(d)
+    s["mounted"] = []
+    json.dump(s, open(os.path.join(d, "state.json"), "w"))
+    if not keep_durable:
+        for f in durable(d):
+            os.unlink(f)
+
+
+def install(binary, d, disk, phrase="remove macos and all its data", dry=False):
+    j = os.path.join(d, "journal.json")
     cmd = [binary, "--request", os.path.join(d, "request.json"), "--journal", j,
            "--test-tools", os.path.join(d, "tools"), "--test-image", disk.path]
     if dry:
@@ -84,10 +108,14 @@ def state(d):
     return json.load(open(os.path.join(d, "state.json")))
 
 
-def set_crash(d, word):
+def set_state(d, key, value):
     s = state(d)
-    s["crash"] = word
+    s[key] = value
     json.dump(s, open(os.path.join(d, "state.json"), "w"), indent=0)
+
+
+def set_crash(d, word):
+    set_state(d, "crash", word)
 
 
 def check_done(disk, label):
@@ -145,58 +173,116 @@ def main():
     if p.returncode or state(d)["log"] != commands:
         fail(f"second run changed something: {state(d)['log']}")
     lines.append("run again on the finished disk: nothing to do, no command run")
-    # A finished (or used) disk with no journal: nothing may be formatted or
-    # written, and no phrase was asked. Mark root and check it survives.
+    if len(durable(d)) != 1:
+        fail(f"journal not kept on the startup container: {durable(d)}")
+    # A finished (or used) disk: nothing may be formatted or written, and no
+    # phrase is asked. Mark root and check it survives.
     root = sorted((x for _, x in disk.entries()), key=lambda x: x["first"])[4]
     disk.pwrite(root["first"] * SS, b"USED ROOT".ljust(SS, b"\0"))
-    p = install(binary, d, disk, journal=False, phrase="")
+    restart(d)
+    p = install(binary, d, disk, phrase="")
+    if p.returncode or state(d)["log"] != commands or \
+            disk.pread(root["first"] * SS, 9) != b"USED ROOT":
+        fail(f"finished disk after a restart: {p.returncode} {p.stderr}")
+    lines.append("finished, used disk after a restart: journal read from the startup container, "
+                 "nothing to do, root untouched")
+    # A journal on the startup container that names another container.
+    j = json.load(open(durable(d)[0]))
+    real = j["created"]["stub"]
+    j["created"]["stub"] = "0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F"
+    json.dump(j, open(durable(d)[0], "w"))
+    restart(d)
+    p = install(binary, d, disk, phrase="")
+    if p.returncode != 2 or state(d)["log"] != commands or \
+            disk.pread(root["first"] * SS, 9) != b"USED ROOT":
+        fail(f"foreign journal on the startup container: {p.returncode} {p.stderr}")
+    lines.append("journal on the startup container naming another container: refused (exit 2), "
+                 "no command run")
+    j["created"]["stub"] = real
+    json.dump(j, open(durable(d)[0], "w"))
+    restart(d, keep_durable=False)
+    p = install(binary, d, disk, phrase="")
     if p.returncode != 2 or state(d)["log"] != commands or \
             disk.pread(root["first"] * SS, 9) != b"USED ROOT":
         fail(f"finished disk without journal: {p.returncode} {p.stderr}")
-    lines.append("finished, used disk with no journal: refused (exit 2), nothing formatted or written")
+    lines.append("finished, used disk with no journal anywhere: refused (exit 2), "
+                 "nothing formatted or written")
 
-    # Stop right after each command, then resume (with and without journal).
+    # Stop right after each command, then resume: with the journal kept,
+    # after a restart of recoveryOS, and with every copy of it gone.
     words = ["deleteContainer", "addPartition apfs", "addPartition %EFI%",
              "addPartition %Linux%", "newfs_msdos"]
     for word in words:
-        for journal in (True, False):
-            d, disk = setup(workdir, f"crash-{word.replace(' ', '-').replace('%', '')}-{journal}", lba)
+        for how in ("kept", "restart", "lost"):
+            d, disk = setup(workdir, f"crash-{word.replace(' ', '-').replace('%', '')}-{how}", lba)
             set_crash(d, word)
             p = install(binary, d, disk)
             if p.returncode == 0:
                 fail(f"crash at {word} not seen")
             before_log = list(state(d)["log"])
-            p = install(binary, d, disk, journal=journal)
-            if not journal and word != "deleteContainer":
-                # A partition on the disk that no journal says this
-                # installation made is never written: refused, nothing run.
-                if p.returncode != 2 or state(d)["log"] != before_log:
-                    fail(f"no journal after {word}: {p.returncode} {state(d)['log']} {p.stderr}")
-                lines.append(f"stopped right after {word}, journal lost: refused (exit 2), "
-                             "no command run")
+            if how != "kept":
+                restart(d, keep_durable=how == "restart")
+            p = install(binary, d, disk)
+            # The stub's addPartition is the one command after which no copy
+            # of the journal is on the disk yet.
+            refused = word != "deleteContainer" and (how == "lost" or word == "addPartition apfs")
+            if how == "kept" or not refused:
+                if p.returncode:
+                    fail(f"resume after {word} ({how}): {p.stdout}\n{p.stderr}")
+                got = check_done(disk, f"resume after {word}")
+                if got != golden:
+                    fail(f"resume after {word}: layout differs")
+                log = state(d)["log"]
+                deletes = [c for c in log if c.startswith("deleteContainer")]
+                if len(deletes) != 1:
+                    fail(f"resume after {word}: macOS deleted {len(deletes)} times")
+                what = {"kept": "with its journal", "restart": "after a restart",
+                        "lost": "with every journal gone"}[how]
+                lines.append(f"stopped right after {word}, resumed {what}: same layout, "
+                             f"macOS deleted once ({len(log)} commands)")
                 continue
-            if p.returncode:
-                fail(f"resume after {word} (journal={journal}): {p.stdout}\n{p.stderr}")
-            got = check_done(disk, f"resume after {word}")
-            if got != golden:
-                fail(f"resume after {word}: layout differs")
-            log = state(d)["log"]
-            deletes = [c for c in log if c.startswith("deleteContainer")]
-            if len(deletes) != 1:
-                fail(f"resume after {word}: macOS deleted {len(deletes)} times")
-            lines.append(f"stopped right after {word}, resumed {'with' if journal else 'without'} "
-                         f"journal: same layout, macOS deleted once ({len(log)} commands)")
+            # A partition on the disk that no journal says this installation
+            # made is never written: refused, nothing run.
+            if p.returncode != 2 or state(d)["log"] != before_log:
+                fail(f"no journal after {word} ({how}): {p.returncode} {state(d)['log']} {p.stderr}")
+            what = "restart" if how == "restart" else "every journal gone"
+            if word != "addPartition apfs":
+                lines.append(f"stopped right after {word}, {what}: refused (exit 2), no command run")
+                continue
+            # The clean-up the refusal names, then a fresh run finishes.
+            stub = next(x for _, x in disk.entries() if x["type"] == wd.APFS)
+            hint = f"diskutil apfs deleteContainer {stub['uuid']}"
+            if hint not in p.stderr:
+                fail(f"refusal after the stub's addPartition doesn't name the clean-up: {p.stderr}")
+            tools = os.path.join(d, "tools", "diskutil")
+            c = subprocess.run([tools, "apfs", "deleteContainer", stub["uuid"]],
+                               capture_output=True, text=True)
+            if c.returncode:
+                fail(f"clean-up: {c.stderr}")
+            p = install(binary, d, disk)
+            if p.returncode or check_done(disk, f"after clean-up ({how})") != golden:
+                fail(f"run after the clean-up ({how}): {p.stdout}\n{p.stderr}")
+            lines.append(f"stopped right after {word}, {what}: refused (exit 2), no command run, "
+                         "names the clean-up; after it a new run finishes, same layout")
 
-    # macOS's own Recovery lives in the container that would go: refused.
-    d, disk = setup(workdir, "from-macos-recovery", lba)
-    st = state(d)
-    st["root"] = "macos"
-    json.dump(st, open(os.path.join(d, "state.json"), "w"))
-    before = disk.pread(0, 8 * SS)
-    p = install(binary, d, disk)
-    if p.returncode != 2 or disk.pread(0, 8 * SS) != before or state(d).get("log"):
-        fail(f"run from macOS's Recovery: {p.returncode} {p.stderr}")
-    lines.append("run from macOS's own Recovery: refused (exit 2), no command run")
+    # Before the phrase, with nothing run: macOS's own Recovery (paired with
+    # macOS), a Recovery bputil can't vouch for, Find My on, unreadable NVRAM.
+    for key, value, label, needle in (
+            ("recovery", "macos", "run from macOS's own Recovery", "macOS’s own Recovery"),
+            ("recovery", "garbled", "bputil without a pairing answer", "didn’t confirm"),
+            ("recovery", "fail", "bputil failing", "couldn’t report"),
+            ("nvram", {"fmm-mobileme-token-FMM": "token"}, "Find My on", "Find My is on"),
+            ("nvram", {"7C436110-AB2A-4BBB-A880-FE41995C9F82:fmm-mobileme-token-FMM": "token"},
+             "Find My on (GUID-prefixed variable)", "Find My is on"),
+            ("nvram", "fail", "NVRAM unreadable", "isn’t known whether Find My")):
+        d, disk = setup(workdir, "refuse-" + "".join(c if c.isalnum() else "-" for c in label), lba)
+        set_state(d, key, value)
+        before = disk.pread(0, 8 * SS)
+        p = install(binary, d, disk)
+        if p.returncode != 2 or disk.pread(0, 8 * SS) != before or state(d).get("log") \
+                or needle not in p.stderr or "to continue" in p.stdout:
+            fail(f"{label}: {p.returncode} {p.stdout} {p.stderr}")
+        lines.append(f"{label}: refused before the phrase (exit 2), no command run")
 
     # A wrong digest stops before the journal marks root as written.
     d, disk = setup(workdir, "bad-digest", lba)
@@ -207,16 +293,23 @@ def main():
     p = install(binary, d, disk)
     if p.returncode != 1 or "SHA-256" not in p.stderr:
         fail(f"bad digest: {p.returncode} {p.stderr}")
-    j = json.load(open(os.path.join(d, "journal.json")))
-    if "root" in j["written"]:
-        fail("bad digest marked written")
+    for f in [os.path.join(d, "journal.json")] + durable(d):
+        j = json.load(open(f))
+        if "root" in j["written"] or "boot" not in j["written"]:
+            fail(f"bad digest: journal {f} says written {j['written']}")
+    # As if the download failed and the Mac restarted: the journal on the
+    # startup container carries the run on.
+    restart(d)
     req["root"]["sha256"] = good
     json.dump(req, open(os.path.join(d, "request.json"), "w"))
     p = install(binary, d, disk)
     if p.returncode or check_done(disk, "after bad digest") != golden:
         fail(f"retry after bad digest: {p.stderr}")
-    lines.append("wrong root.img digest: stopped (exit 1, root not marked written); "
-                 "retry with the right pin finished, same layout")
+    if [c for c in state(d)["log"] if c.startswith("newfs_msdos")] != ["newfs_msdos disk0s3"]:
+        fail(f"retry after bad digest formatted again: {state(d)['log']}")
+    lines.append("wrong root.img digest: stopped (exit 1, root not marked written); after a "
+                 "restart, a retry with the right pin finished from the journal on the startup "
+                 "container, same layout, EFI not formatted again")
 
     # A disk that already holds Aurora beside macOS refuses.
     d, disk = setup(workdir, "refuse", lba)

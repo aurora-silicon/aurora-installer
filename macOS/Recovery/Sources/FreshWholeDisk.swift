@@ -105,7 +105,8 @@ enum FreshWholeDisk {
     WholeDiskPartition, WholeDiskPartition
   ) {
     guard let first = parts.first, let last = parts.last, parts.count >= 2 else {
-      throw refuse("This disk doesn’t have the layout of an Apple silicon Mac. Nothing was changed.")
+      throw refuse(
+        "This disk doesn’t have the layout of an Apple silicon Mac. Nothing was changed.")
     }
     for (a, b) in zip(parts, parts.dropFirst()) where a.end > b.offset {
       throw refuse("Partitions \(a.identifier) and \(b.identifier) overlap. Nothing was changed.")
@@ -251,7 +252,8 @@ enum FreshWholeDisk {
       )
     }
     let middle = Array(parts.dropFirst().dropLast())
-    if let macOSPartition = plan.macOSPartition, middle.contains(where: { same($0, macOSPartition) })
+    if let macOSPartition = plan.macOSPartition,
+      middle.contains(where: { same($0, macOSPartition) })
     {
       guard middle.count == 1,
         layout.containers.contains(where: { $0.uuid == plan.macOS?.uuid })
@@ -268,7 +270,8 @@ enum FreshWholeDisk {
         "The macOS container is half there. Nothing more was changed; save the Installer Log.")
     }
     guard middle.count <= plan.rows.count else {
-      throw refuse("The disk has partitions this installation didn’t plan. Nothing more was changed.")
+      throw refuse(
+        "The disk has partitions this installation didn’t plan. Nothing more was changed.")
     }
     for (made, row) in zip(middle, plan.rows) {
       guard made.type == row.role.type, made.offset == row.offset, made.size == row.size else {
@@ -342,7 +345,8 @@ enum FreshWholeDisk {
     lines.append(
       "  \(plan.isc.identifier)  \(gb(plan.isc.size))  Apple system container (iSC: LocalPolicy, xART, Hardware)"
     )
-    lines.append("  \(plan.systemRecovery.identifier)  \(gb(plan.systemRecovery.size))  Apple System Recovery")
+    lines.append(
+      "  \(plan.systemRecovery.identifier)  \(gb(plan.systemRecovery.size))  Apple System Recovery")
     lines.append("CREATED, in this order after the iSC:")
     let names: [FreshWholeDiskRole: String] = [
       .stub: "Aurora startup container and its Recovery", .esp: "EFI partition",
@@ -374,7 +378,9 @@ enum FreshWholeDisk {
   /// The record for the EFI partition at `aurora/whole-disk/fresh.json`,
   /// telling Linux the layout is final and there is nothing to claim. The
   /// stage that fills the EFI partition writes it; the disk stage doesn't.
-  static func linuxRecord(_ plan: FreshWholeDiskPlan, parts: [FreshWholeDiskRole: WholeDiskPartition], at: Date)
+  static func linuxRecord(
+    _ plan: FreshWholeDiskPlan, parts: [FreshWholeDiskRole: WholeDiskPartition], at: Date
+  )
     -> [String: Any]
   {
     var record: [String: Any] = [

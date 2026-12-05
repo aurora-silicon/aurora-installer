@@ -30,7 +30,9 @@ func object(_ path: String) -> [String: Any] {
 }
 
 func number(_ value: Any?) -> UInt64 {
-  guard let n = value as? NSNumber, n.int64Value >= 0 else { fail("bad number \(String(describing: value))") }
+  guard let n = value as? NSNumber, n.int64Value >= 0 else {
+    fail("bad number \(String(describing: value))")
+  }
   return n.uint64Value
 }
 
@@ -77,7 +79,8 @@ func emit(_ value: [String: Any], status: Int32 = 0) -> Never {
     do {
       let plan = try FreshWholeDisk.plan(
         args[3] == "-" ? current : layout(object(args[3])), request: request)
-      if args[3] != "-", plan.macOS != nil, try FreshWholeDisk.next(plan, now: current) == .removeMacOS
+      if args[3] != "-", plan.macOS != nil,
+        try FreshWholeDisk.next(plan, now: current) == .removeMacOS
       {
         try FreshWholeDisk.requireUnchanged(plan, now: current, request: request)
       }
@@ -98,7 +101,8 @@ func emit(_ value: [String: Any], status: Int32 = 0) -> Never {
       case .laidOut:
         out["step"] = "laidOut"
         let parts = try FreshWholeDisk.verifyLaidOut(plan, after: current)
-        out["verified"] = Dictionary(uniqueKeysWithValues: parts.map { ($0.key.rawValue, $0.value.uuid) })
+        out["verified"] = Dictionary(
+          uniqueKeysWithValues: parts.map { ($0.key.rawValue, $0.value.uuid) })
         out["record"] = FreshWholeDisk.linuxRecord(
           plan, parts: parts, at: Date(timeIntervalSince1970: 0))
       }

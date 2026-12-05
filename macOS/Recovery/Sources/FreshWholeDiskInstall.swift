@@ -13,9 +13,11 @@ import Foundation
 ///
 /// What the disk says decides the next partition step (`FreshWholeDisk.next`),
 /// so an installation that stopped anywhere resumes without repeating a
-/// deletion. What the disk can't say, whether a new partition's contents were
-/// written, the journal records; a partition whose contents aren't recorded
-/// is written again, which is safe because nothing uses it yet.
+/// deletion. What the disk can't say, which new partitions this installation
+/// made and whether their contents were written, the journal records; a
+/// partition whose contents aren't recorded is written again, which is safe
+/// because nothing uses it yet. From the moment the startup container exists
+/// the journal is kept on its volume, so it survives a restart of recoveryOS.
 ///
 /// Only Foundation, so the same code runs against a stand-in diskutil on
 /// disk images (tools/whole-disk/fresh-install-test.py).
@@ -23,6 +25,8 @@ struct FreshWholeDiskTools {
   var diskutil = "/usr/sbin/diskutil"
   var newfsMSDOS = "/sbin/newfs_msdos"
   var curl = "/usr/bin/curl"
+  var nvram = "/usr/sbin/nvram"
+  var bputil = "/usr/bin/bputil"
   /// Where a partition's bytes are written: its raw device, from its start.
   var device: (WholeDiskPartition) -> (path: String, offset: UInt64) = {
     ("/dev/r" + $0.identifier, 0)
@@ -84,7 +88,8 @@ struct FreshWholeDiskSHA256 {
       let s = b.startIndex
       for i in 0..<16 {
         w[i] =
-          UInt32(b[s + 4 * i]) << 24 | UInt32(b[s + 4 * i + 1]) << 16 | UInt32(b[s + 4 * i + 2]) << 8
+          UInt32(b[s + 4 * i]) << 24 | UInt32(b[s + 4 * i + 1]) << 16 | UInt32(b[s + 4 * i + 2])
+          << 8
           | UInt32(b[s + 4 * i + 3])
       }
       for i in 16..<64 {
@@ -94,7 +99,8 @@ struct FreshWholeDiskSHA256 {
       }
       var (a, b2, c, d, e, f, g, hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7])
       for i in 0..<64 {
-        let t1 = hh &+ (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) &+ ((e & f) ^ (~e & g)) &+ Self.k[i]
+        let t1 =
+          hh &+ (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) &+ ((e & f) ^ (~e & g)) &+ Self.k[i]
           &+ w[i]
         let t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) &+ ((a & b2) ^ (a & c) ^ (b2 & c))
         (hh, g, f, e, d, c, b2, a) = (g, f, e, d &+ t1, c, b2, a, t1 &+ t2)
@@ -122,7 +128,9 @@ struct FreshWholeDiskSHA256 {
       let bits = length * 8
       var tail: [UInt8] = [0x80]
       while (pending.count + tail.count) % 64 != 56 { tail.append(0) }
-      for i in (0..<8).reversed() { tail.append(UInt8(truncatingIfNeeded: bits >> (8 * UInt64(i)))) }
+      for i in (0..<8).reversed() {
+        tail.append(UInt8(truncatingIfNeeded: bits >> (8 * UInt64(i))))
+      }
       let saved = length
       update(Data(tail))
       length = saved
@@ -162,8 +170,9 @@ enum FreshWholeDiskInstall {
   }
 
   static func plist(_ data: Data) throws -> [String: Any] {
-    guard let value = try PropertyListSerialization.propertyList(from: data, format: nil)
-      as? [String: Any]
+    guard
+      let value = try PropertyListSerialization.propertyList(from: data, format: nil)
+        as? [String: Any]
     else { throw failure("diskutil printed something other than a property list.") }
     return value
   }
@@ -176,7 +185,8 @@ enum FreshWholeDiskInstall {
       throw failure("diskutil didn’t report the size of \(disk).")
     }
     guard whole["Internal"] as? Bool == true else {
-      throw FreshWholeDiskRefusal(message: "\(disk) isn’t this Mac’s internal disk. Nothing was changed.")
+      throw FreshWholeDiskRefusal(
+        message: "\(disk) isn’t this Mac’s internal disk. Nothing was changed.")
     }
     var infos = [String: [String: Any]]()
     let entries = (list["AllDisksAndPartitions"] as? [[String: Any]] ?? []).filter {
@@ -196,8 +206,9 @@ enum FreshWholeDiskInstall {
 
   // MARK: Journal
 
-  /// `phase`, the planned rows and which contents are written. 0600, written
-  /// whole with a rename, synced.
+  /// The disk, the macOS partition it removes, the planned rows, which
+  /// partitions this installation made and which contents are written.
+  /// 0600, written whole with a rename, synced with its directory.
   struct Journal: Codable, Equatable {
     var schema = 1
     var disk: String
@@ -231,21 +242,50 @@ enum FreshWholeDiskInstall {
     for (made, row) in zip(middle, plan.rows) where made.offset == row.offset {
       let role = row.role.rawValue
       if journal.created[role] == made.uuid { continue }
-      if journal.created[role] == nil, journal.intent == role, !journal.before.contains(made.uuid)
-      {
+      if journal.created[role] == nil, journal.intent == role, !journal.before.contains(made.uuid) {
         journal.created[role] = made.uuid
         journal.written.removeAll { $0 == role }
         continue
       }
+      // The journal moves onto the startup container as soon as it is
+      // made, so the one gap a restart can open is between that diskutil
+      // command and the first save there.
+      let cleanUp =
+        row.role == .stub && middle.count == 1
+        ? " If Recovery restarted just after an earlier run made this startup container, delete it with “diskutil apfs deleteContainer \(made.uuid)” and start again."
+        : ""
       throw FreshWholeDiskRefusal(
         message:
-          "\(made.identifier) is where this installation puts its \(role) partition, but this installation's journal didn't make it. Nothing was written to it. If an earlier run stopped and its journal is gone, erase the partitions Aurora made and start again."
-      )
+          "\(made.identifier) is where this installation puts its \(role) partition, but this installation’s journal didn’t make it. Nothing was written to it."
+          + cleanUp)
     }
   }
 
   static func rows(_ plan: FreshWholeDiskPlan) -> [[UInt64]] {
     plan.rows.map { [$0.offset, $0.size] }
+  }
+
+  /// Where the journal is kept on the startup container's volume. The rest
+  /// of Recovery keeps its state under the same directory.
+  static let durableJournalPath = "Aurora/Recovery/State/fresh-whole-disk.json"
+
+  /// The journal's places: `working`, given by the caller, is all there is
+  /// until the startup container exists (recoveryOS's own file system, which
+  /// a restart empties); `durable`, on the startup container's volume, is
+  /// written first from then on and is what a resumed run reads.
+  struct JournalPlaces {
+    let working: URL
+    var durable: URL?
+  }
+
+  static func save(_ journal: Journal, to places: JournalPlaces) throws {
+    if let durable = places.durable {
+      try FileManager.default.createDirectory(
+        at: durable.deletingLastPathComponent(), withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      try save(journal, to: durable)
+    }
+    try save(journal, to: places.working)
   }
 
   static func save(_ journal: Journal, to url: URL) throws {
@@ -262,12 +302,62 @@ enum FreshWholeDiskInstall {
     guard rename(temp.path, url.path) == 0 else {
       throw failure("The installation journal at \(url.path) can’t be saved (errno \(errno)).")
     }
+    // The rename itself reaches the disk only with its directory.
+    let directory = open(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+    guard directory >= 0 else {
+      throw failure("The installation journal at \(url.path) can’t be synced (errno \(errno)).")
+    }
+    defer { close(directory) }
+    guard fsync(directory) == 0 else {
+      throw failure("The installation journal at \(url.path) can’t be synced (errno \(errno)).")
+    }
+  }
+
+  /// The mount point of the startup container's one volume, mounting it if
+  /// needed, or nil while the disk has no startup container in its planned
+  /// place. Only read until this installation owns the container.
+  static func startupVolume(
+    _ plan: FreshWholeDiskPlan, layout: WholeDiskLayout, request: FreshWholeDiskRequest,
+    tools: FreshWholeDiskTools
+  ) throws -> URL? {
+    let row = plan.rows[0]
+    guard
+      let part = layout.partitions.first(where: {
+        $0.offset == row.offset && $0.size == row.size && $0.type == row.role.type
+          && $0.uuid != plan.macOSPartition?.uuid
+      })
+    else { return nil }
+    let containers = layout.containers.filter { $0.storeUUID == part.uuid }
+    let volumes = containers.first?.volumes.filter { $0.name == request.label } ?? []
+    guard containers.count == 1, containers[0].volumes.count == 1, volumes.count == 1 else {
+      throw FreshWholeDiskRefusal(
+        message:
+          "\(part.identifier) isn’t a startup container holding only the volume “\(request.label)”. Nothing more was changed."
+      )
+    }
+    let volume = volumes[0].uuid
+    func mountPoint() throws -> String? {
+      let info = try plist(run(tools.diskutil, ["info", "-plist", volume]))
+      guard (info["VolumeUUID"] as? String)?.uppercased() == volume.uppercased() else {
+        throw failure("diskutil didn’t report the startup container’s volume \(volume).")
+      }
+      guard let path = info["MountPoint"] as? String, path.hasPrefix("/") else { return nil }
+      return path
+    }
+    if let path = try mountPoint() { return URL(fileURLWithPath: path, isDirectory: true) }
+    _ = try run(tools.diskutil, ["mount", volume])
+    guard let path = try mountPoint() else {
+      throw failure("The startup container’s volume \(volume) can’t be mounted.")
+    }
+    return URL(fileURLWithPath: path, isDirectory: true)
   }
 
   static func load(_ url: URL) throws -> Journal? {
     guard let data = FileManager.default.contents(atPath: url.path) else { return nil }
     guard let journal = try? JSONDecoder().decode(Journal.self, from: data), journal.schema == 1
-    else { throw failure("The installation journal at \(url.path) is unreadable. Nothing was changed.") }
+    else {
+      throw failure("The installation journal at \(url.path) is unreadable. Nothing was changed.")
+    }
     return journal
   }
 
@@ -279,7 +369,8 @@ enum FreshWholeDiskInstall {
     try bytes.withUnsafeBytes { raw in
       var written = 0
       while written < raw.count {
-        let n = pwrite(fd, raw.baseAddress!.advanced(by: written), raw.count - written,
+        let n = pwrite(
+          fd, raw.baseAddress!.advanced(by: written), raw.count - written,
           off_t(offset) + off_t(written))
         if n < 0, errno == EINTR { continue }
         guard n > 0 else { throw failure("Writing the disk failed (errno \(errno)).") }
@@ -293,7 +384,8 @@ enum FreshWholeDiskInstall {
     try data.withUnsafeMutableBytes { raw in
       var done = 0
       while done < count {
-        let n = pread(fd, raw.baseAddress!.advanced(by: done), count - done,
+        let n = pread(
+          fd, raw.baseAddress!.advanced(by: done), count - done,
           off_t(offset) + off_t(done))
         if n < 0, errno == EINTR { continue }
         guard n > 0 else { throw failure("Reading the disk back failed (errno \(errno)).") }
@@ -372,7 +464,8 @@ enum FreshWholeDiskInstall {
       image.sha256.count == 64
     else {
       throw failure(
-        "The release’s image (\(image.size) bytes) doesn’t fit \(part.identifier) (\(part.size) bytes) in whole 4 KiB blocks.")
+        "The release’s image (\(image.size) bytes) doesn’t fit \(part.identifier) (\(part.size) bytes) in whole 4 KiB blocks."
+      )
     }
     let (fd, base) = try openTarget(part, tools: tools)
     defer { close(fd) }
@@ -382,7 +475,8 @@ enum FreshWholeDiskInstall {
       let p = Process()
       p.executableURL = URL(fileURLWithPath: tools.curl)
       p.arguments = [
-        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", image.source,
+        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir",
+        "=https", image.source,
       ]
       let pipe = Pipe()
       p.standardOutput = pipe
@@ -396,7 +490,14 @@ enum FreshWholeDiskInstall {
       }
       input = file
     }
-    defer { if process == nil { input.closeFile() } }
+    defer {
+      if let process, process.isRunning {
+        // A failed write leaves the download running; stop it.
+        process.terminate()
+        process.waitUntilExit()
+      }
+      if process == nil { input.closeFile() }
+    }
     var digest = FreshWholeDiskSHA256()
     var done: UInt64 = 0
     var pending = Data()
@@ -419,7 +520,8 @@ enum FreshWholeDiskInstall {
       guard received <= image.size else {
         process?.terminate()
         process?.waitUntilExit()
-        throw failure("The image is longer than the release says. \(part.identifier) is unfinished.")
+        throw failure(
+          "The image is longer than the release says. \(part.identifier) is unfinished.")
       }
       digest.update(data)
       pending.append(data)
@@ -429,15 +531,19 @@ enum FreshWholeDiskInstall {
       process.waitUntilExit()
       guard process.terminationStatus == 0 else {
         throw failure(
-          "The download of the image stopped (curl \(process.terminationStatus)). \(part.identifier) is unfinished.")
+          "The download of the image stopped (curl \(process.terminationStatus)). \(part.identifier) is unfinished."
+        )
       }
     }
     guard received == image.size else {
-      throw failure("The image ended after \(received) of \(image.size) bytes. \(part.identifier) is unfinished.")
+      throw failure(
+        "The image ended after \(received) of \(image.size) bytes. \(part.identifier) is unfinished."
+      )
     }
     try drain(final: true)
     guard digest.finish() == image.sha256.lowercased() else {
-      throw failure("The image’s SHA-256 doesn’t match the release. \(part.identifier) is unfinished.")
+      throw failure(
+        "The image’s SHA-256 doesn’t match the release. \(part.identifier) is unfinished.")
     }
     try flush(fd)
     // Read back what the disk now holds.
@@ -453,22 +559,61 @@ enum FreshWholeDiskInstall {
     }
   }
 
-  /// macOS's own Recovery lives in the container this installation deletes.
-  /// Refuse when the running system's root is in that container; run it from
-  /// System Recovery instead.
+  /// macOS's own Recovery lives in the container this installation deletes,
+  /// and only another recoveryOS (System Recovery) can finish the job. bputil
+  /// says whether the running recoveryOS is paired with macOS's boot policy:
+  /// paired is macOS's own Recovery. Only a recoveryOS that reports itself
+  /// as not paired with macOS goes on; anything else, including a bputil
+  /// that fails or prints something unexpected, refuses.
   static func refuseFromMacOSRecovery(_ plan: FreshWholeDiskPlan, tools: FreshWholeDiskTools)
     throws
   {
     guard let macOS = plan.macOS else { return }
-    let root = (try? plist(run(tools.diskutil, ["info", "-plist", "/"]))) ?? [:]
-    let container = root["APFSContainerReference"] as? String
-    let store = (root["APFSPhysicalStores"] as? [[String: Any]])?.compactMap {
-      $0["APFSPhysicalStore"] as? String
+    let instead =
+      "Start System Recovery instead: shut down, then press the power button twice and hold it. Nothing was changed."
+    guard let group = macOS.volumes.first(where: { $0.roles.contains("System") })?.group else {
+      throw FreshWholeDiskRefusal(
+        message: "macOS’s volume group couldn’t be found, so this Recovery can’t be checked. "
+          + instead)
     }
-    if container == macOS.reference || store?.contains(plan.macOSPartition!.identifier) == true {
+    let report: Data
+    do { report = try run(tools.bputil, ["-d", "-v", group]) } catch {
+      throw FreshWholeDiskRefusal(
+        message: "bputil couldn’t report which Recovery this is (\(error.localizedDescription)). "
+          + instead)
+    }
+    switch EnrollmentGate.issue(
+      isRecovery: true, isRoot: true, policy: String(decoding: report, as: UTF8.self))
+    {
+    case .wrongPair:
+      return
+    case nil, .powerButtonRequired:
+      throw FreshWholeDiskRefusal(
+        message: "This is macOS’s own Recovery, which is in the container that would be deleted. "
+          + instead)
+    default:
+      throw FreshWholeDiskRefusal(
+        message: "bputil didn’t confirm that this Recovery is separate from macOS. " + instead)
+    }
+  }
+
+  /// Find My keeps Activation Lock on the Mac after macOS is gone, and then
+  /// only that Apple Account can restore it. As for Remove macOS: refuse
+  /// while it is on, and when the firmware variables can't be read.
+  static func refuseWithFindMy(tools: FreshWholeDiskTools) throws {
+    guard let data = try? run(tools.nvram, ["-x", "-p"]),
+      let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
+        as? [String: Any], !values.isEmpty
+    else {
       throw FreshWholeDiskRefusal(
         message:
-          "This Recovery runs from the macOS container that would be deleted. Start System Recovery instead: shut down, then press the power button twice and hold it. Nothing was changed."
+          "This Mac’s firmware variables couldn’t be read, so it isn’t known whether Find My is on. Nothing was changed."
+      )
+    }
+    if MacOSRemoval.findMyOn(nvram: values) {
+      throw FreshWholeDiskRefusal(
+        message:
+          "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. Nothing was changed."
       )
     }
   }
@@ -488,25 +633,43 @@ enum FreshWholeDiskInstall {
   ) throws -> [FreshWholeDiskRole: WholeDiskPartition] {
     var layout = try read(disk, tools: tools)
     let plan = try FreshWholeDisk.plan(layout, request: request)
+    var places = JournalPlaces(working: journalURL, durable: nil)
+    // Once the startup container exists its copy is the newest: it is
+    // written first, and it is the one a restart leaves.
+    let volume = try startupVolume(plan, layout: layout, request: request, tools: tools)
+    places.durable = volume?.appendingPathComponent(durableJournalPath)
+    let durable = try places.durable.flatMap(load)
     var journal: Journal
-    if let saved = try load(journalURL) {
+    if let saved = try durable ?? load(journalURL) {
+      let place = durable == nil ? journalURL : places.durable!
       // Only this disk and these rows; a plan made after macOS went has no
       // macOS, so the macOS partition is compared only when both have one.
+      // A copy on a startup container must name that container as its own.
+      let stub = layout.partitions.first { $0.offset == plan.rows[0].offset }?.uuid
       guard saved.disk == disk, saved.rows == rows(plan),
-        plan.macOSPartition == nil || saved.macOSPartitionUUID == plan.macOSPartition?.uuid
+        plan.macOSPartition == nil || saved.macOSPartitionUUID == plan.macOSPartition?.uuid,
+        durable == nil || saved.created[FreshWholeDiskRole.stub.rawValue] == stub
       else {
-        throw failure(
-          "The installation journal at \(journalURL.path) is for another plan or disk. Nothing was changed.")
+        throw FreshWholeDiskRefusal(
+          message:
+            "The installation journal at \(place.path) is for another plan or disk. Nothing was changed."
+        )
       }
       journal = saved
-      log("Resuming the installation from its journal.")
+      log("Resuming the installation from its journal at \(place.path).")
     } else {
       journal = Journal(
         disk: disk, macOSPartitionUUID: plan.macOSPartition?.uuid, rows: rows(plan))
     }
     log(FreshWholeDisk.describe(plan))
     try adopt(&journal, plan: plan, layout: layout)
-    try refuseFromMacOSRecovery(plan, tools: tools)
+    // The startup container is this installation's own now: keep the
+    // journal on it before anything else changes.
+    if places.durable != nil, journal != durable { try save(journal, to: places) }
+    if plan.macOS != nil {
+      try refuseFromMacOSRecovery(plan, tools: tools)
+      try refuseWithFindMy(tools: tools)
+    }
     var guardSteps = 0
     while true {
       guardSteps += 1
@@ -515,9 +678,10 @@ enum FreshWholeDiskInstall {
       switch step {
       case .removeMacOS:
         guard confirmed(plan) else {
-          throw failure("macOS was not removed: the confirmation wasn’t given. Nothing was changed.")
+          throw failure(
+            "macOS was not removed: the confirmation wasn’t given. Nothing was changed.")
         }
-        try save(journal, to: journalURL)
+        try save(journal, to: places)
         let again = try read(disk, tools: tools)
         try FreshWholeDisk.requireUnchanged(plan, now: again, request: request)
         // By the partition's GPT UUID, as Remove macOS does: a BSD name or
@@ -527,7 +691,7 @@ enum FreshWholeDiskInstall {
       case .create(let role, let predecessor):
         journal.intent = role.rawValue
         journal.before = layout.partitions.map(\.uuid)
-        try save(journal, to: journalURL)
+        try save(journal, to: places)
         let arguments = FreshWholeDisk.createArguments(
           role, predecessor: predecessor, plan: plan, request: request)
         log("Creating the \(role.rawValue) partition: diskutil \(arguments.joined(separator: " "))")
@@ -540,12 +704,23 @@ enum FreshWholeDiskInstall {
           let part = parts[role]!
           guard journal.created[role.rawValue] == part.uuid else {
             throw FreshWholeDiskRefusal(
-              message: "\(part.identifier) wasn’t made by this installation. Nothing was written to it.")
+              message:
+                "\(part.identifier) wasn’t made by this installation. Nothing was written to it.")
           }
           switch role {
           case .esp:
             var arguments = ["-F", "32", "-v", espLabel]
             if let id = espVolumeID { arguments += ["-I", id] }
+            // The BSD name must still be this partition, as the raw writes
+            // check for theirs.
+            let info = try plist(run(tools.diskutil, ["info", "-plist", part.identifier]))
+            guard (info["DiskUUID"] as? String)?.uppercased() == part.uuid.uppercased(),
+              (info["Size"] as? NSNumber)?.uint64Value == part.size
+            else {
+              throw failure(
+                "\(part.identifier) isn’t the EFI partition this installation made. Nothing was written."
+              )
+            }
             log("Formatting \(part.identifier) as the EFI partition.")
             _ = try run(tools.newfsMSDOS, arguments + ["/dev/r" + part.identifier])
           case .boot, .root:
@@ -555,7 +730,7 @@ enum FreshWholeDiskInstall {
             break
           }
           journal.written.append(role.rawValue)
-          try save(journal, to: journalURL)
+          try save(journal, to: places)
         }
         // The table must still be exactly as laid out after the writes.
         let final = try read(disk, tools: tools)
@@ -563,20 +738,33 @@ enum FreshWholeDiskInstall {
         guard check.mapValues(\.uuid) == parts.mapValues(\.uuid) else {
           throw failure("The partitions changed while their contents were written.")
         }
-        log("Laid out: \(FreshWholeDiskRole.allCases.map { "\($0.rawValue) \(check[$0]!.identifier)" }.joined(separator: ", ")).")
+        log(
+          "Laid out: \(FreshWholeDiskRole.allCases.map { "\($0.rawValue) \(check[$0]!.identifier)" }.joined(separator: ", "))."
+        )
         return check
       }
       layout = try read(disk, tools: tools)
       // Each step must have moved the disk forward exactly one step.
       let after = try FreshWholeDisk.next(plan, now: layout)
       guard after != step else {
-        throw failure("diskutil reported success but the disk didn’t change. Stopped; nothing more was changed.")
+        throw failure(
+          "diskutil reported success but the disk didn’t change. Stopped; nothing more was changed."
+        )
       }
-      if case .create = step {
+      if case .create(let role, _) = step {
         try adopt(&journal, plan: plan, layout: layout)
         journal.intent = nil
         journal.before = []
-        try save(journal, to: journalURL)
+        if role == .stub {
+          places.durable = try startupVolume(
+            plan, layout: layout, request: request, tools: tools
+          )?.appendingPathComponent(durableJournalPath)
+          guard places.durable != nil else {
+            throw failure("The startup container this installation made can’t be found.")
+          }
+          log("The installation journal is now kept at \(places.durable!.path).")
+        }
+        try save(journal, to: places)
       }
     }
   }

@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
-"""A stand-in for diskutil and newfs_msdos on one disk image, for
-fresh-install-test.py. Only what aurora-fresh-install calls:
+"""A stand-in for diskutil, newfs_msdos, nvram and bputil on one disk image,
+for fresh-install-test.py. Only what aurora-fresh-install calls:
 
-  diskutil list -plist disk0 | info -plist ID | apfs list -plist
-           apfs listVolumeGroups -plist | apfs deleteContainer REF
+  diskutil list -plist disk0 | info -plist (ID | VOLUME-UUID) | apfs list -plist
+           apfs listVolumeGroups -plist | apfs deleteContainer REF | mount VOLUME-UUID
            addPartition PREDECESSOR (apfs LABEL | %EFI% %noformat% | %Linux% %noformat%) BYTES
   newfs_msdos -F 32 -v LABEL [-I ID] /dev/rdisk0sN
+  nvram -x -p
+  bputil -d -v GROUP
 
 Partition N is GPT entry N. The APFS view (which container holds which
-volumes) lives in STATE beside the image. STATE["crash"], when set to a
-command word, makes that command do its work and then exit 137, as if
-Recovery stopped right after the change; it is then cleared.
+volumes) lives in STATE beside the image. A startup container made by
+addPartition holds one volume named LABEL, mounted at once, whose files are
+the directory vols/VOLUME-UUID beside STATE; STATE["mounted"] lists the
+mounted volumes (a restart of recoveryOS empties it, the files stay).
+STATE["crash"], when set to a command word, makes that command do its work
+and then exit 137, as if Recovery stopped right after the change; it is then
+cleared. STATE["nvram"] is the firmware variables nvram prints ("fail": nvram
+fails). STATE["recovery"] is which recoveryOS bputil describes: "system"
+(the default; not paired with macOS), "macos" (macOS's own, paired),
+"garbled" (output without the fields) or "fail".
 
-usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos) ARGS...
+usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil) ARGS...
 """
 
 import json
@@ -32,9 +41,7 @@ ADD = {"apfs": wd.APFS, "%EFI%": wd.EFI, "%Linux%": wd.LINUX}
 VOLS = {"isc": [("iSCPreboot", "Preboot"), ("xART", "xART"), ("Hardware", "Hardware")],
         "sfr": [("Recovery", "Recovery")],
         "macos": [("Macintosh HD", "System"), ("Data", "Data"), ("Preboot", "Preboot"),
-                  ("Recovery", "Recovery"), ("Update", "Update"), ("VM", "VM")],
-        "stub": [("Aurora", "System"), ("Aurora - Data", "Data"), ("Preboot", "Preboot"),
-                 ("Recovery", "Recovery")]}
+                  ("Recovery", "Recovery"), ("Update", "Update"), ("VM", "VM")]}
 
 
 def die(msg, code=1):
@@ -116,6 +123,44 @@ def main():
         return
 
     kinds = state["kinds"]
+    if prog == "nvram":
+        if args != ["-x", "-p"] or state.get("nvram") == "fail":
+            die("nvram: can't read the firmware variables")
+        # Variables are strings in STATE; nvram prints most as data.
+        out({k: v.encode() for k, v in (state.get("nvram") or {"boot-args": "-v"}).items()})
+        return
+    if prog == "bputil":
+        mac = [x for x in by_id.values() if kinds.get(x["uuid"]) == "macos"]
+        if args[:2] != ["-d", "-v"] or not mac or args[2] != u5("data", mac[0]["uuid"]):
+            die(f"bputil: no policy for {args}")
+        which = state.get("recovery", "system")
+        if which == "fail":
+            die("bputil: failed to communicate with the policy service")
+        text = {"system": "Current OS environment: one true recoveryOS\n"
+                          "OS Type                                       : macOS\n"
+                          "OS Pairing Status                             : Not Paired\n",
+                "macos": "Current OS environment: one true recoveryOS\n"
+                         "OS Type                                       : macOS\n"
+                         "OS Pairing Status                             : Paired\n",
+                "garbled": "This build of bputil prints something else\n"}[which]
+        sys.stdout.write(text)
+        return
+    labels = state.setdefault("labels", {})
+    mounted = state.setdefault("mounted", [])
+
+    def volumes(ident, x):
+        kind = kinds.get(x["uuid"])
+        if kind == "stub":
+            return [{"APFSVolumeUUID": u5(labels[x["uuid"]], x["uuid"]),
+                     "Name": labels[x["uuid"]], "Roles": []}]
+        return [{"APFSVolumeUUID": u5("data", x["uuid"]) if role == "Data" else u5(name, x["uuid"]),
+                 "Name": name, "Roles": [role]} for name, role in VOLS[kind]]
+
+    def files(vid):
+        return os.path.join(os.path.dirname(os.path.abspath(state_path)), "vols", vid)
+
+    all_volumes = {v["APFSVolumeUUID"]: v for ident, x in by_id.items() if kinds.get(x["uuid"])
+                   for v in volumes(ident, x)}
     if args[:2] == ["list", "-plist"] and args[2:] == ["disk0"]:
         out({"AllDisksAndPartitions": [{
             "DeviceIdentifier": "disk0", "Content": "GUID_partition_scheme",
@@ -124,16 +169,9 @@ def main():
         ident = args[2]
         if ident == "disk0":
             out({"DeviceIdentifier": "disk0", "Size": table(image)[1], "Internal": True})
-        elif ident == "/":
-            # recoveryOS's root: a RAM disk, or (state "root" = "macos") a
-            # volume in the macOS container, as macOS's own Recovery would be.
-            mac = [i for i, x in by_id.items() if kinds.get(x["uuid"]) == "macos"]
-            if state.get("root") == "macos" and mac:
-                out({"DeviceIdentifier": "disk" + str(10 + int(mac[0].rsplit("s", 1)[1])) + "s3",
-                     "APFSContainerReference": "disk" + str(10 + int(mac[0].rsplit("s", 1)[1])),
-                     "APFSPhysicalStores": [{"APFSPhysicalStore": mac[0]}]})
-            else:
-                out({"DeviceIdentifier": "disk20", "Content": "", "Internal": False})
+        elif ident in all_volumes:
+            out({"VolumeUUID": ident, "DiskUUID": ident, "VolumeName": all_volumes[ident]["Name"],
+                 "MountPoint": files(ident) if ident in mounted else ""})
         elif ident in by_id:
             x = by_id[ident]
             out({"DeviceIdentifier": ident, "ParentWholeDisk": "disk0", "DiskUUID": x["uuid"],
@@ -147,10 +185,7 @@ def main():
             kind = kinds.get(x["uuid"])
             if not kind:
                 continue
-            vols = []
-            for name, role in VOLS[kind]:
-                vid = u5("data", x["uuid"]) if role == "Data" else u5(name, x["uuid"])
-                vols.append({"APFSVolumeUUID": vid, "Name": name, "Roles": [role]})
+            vols = volumes(ident, x)
             cs.append({"APFSContainerUUID": u5("c", x["uuid"]), "ContainerReference": "disk" + str(
                 10 + int(ident.rsplit("s", 1)[1])), "PhysicalStores": [{"DeviceIdentifier": ident}],
                 "Volumes": vols})
@@ -158,18 +193,18 @@ def main():
     elif args[:3] == ["apfs", "listVolumeGroups", "-plist"]:
         groups = []
         for ident, x in by_id.items():
-            if kinds.get(x["uuid"]) in ("macos", "stub"):
+            if kinds.get(x["uuid"]) == "macos":
                 groups.append({"APFSVolumeGroupUUID": u5("data", x["uuid"]), "Volumes": [
-                    {"DiskUUID": u5("Macintosh HD" if kinds[x["uuid"]] == "macos" else "Aurora",
-                                    x["uuid"])}, {"DiskUUID": u5("data", x["uuid"])}]})
+                    {"DiskUUID": u5("Macintosh HD", x["uuid"])},
+                    {"DiskUUID": u5("data", x["uuid"])}]})
         out({"Containers": [{"VolumeGroups": groups}]})
     elif args[:2] == ["apfs", "deleteContainer"]:
         ref = args[2]
         # A container reference (diskN) or the partition's GPT UUID.
         hit = [x for ident, x in by_id.items() if kinds.get(x["uuid"]) and (
             "disk" + str(10 + int(ident.rsplit("s", 1)[1])) == ref or x["uuid"] == ref.upper())]
-        if len(hit) != 1 or kinds[hit[0]["uuid"]] != "macos":
-            die(f"deleteContainer: {ref} is not the macOS container here")
+        if len(hit) != 1 or kinds[hit[0]["uuid"]] not in ("macos", "stub"):
+            die(f"deleteContainer: {ref} is not an APFS container here")
         target = hit[0]["uuid"]
         store(image, lambda ents, t: [bytes(wd.ENTRY) if e[:16] != wd.ZERO_GUID
                                       and wd.entry_info(e)["uuid"] == target else e for e in ents])
@@ -193,9 +228,19 @@ def main():
             t["primary"]["first"], t["primary"]["last"]))
         if kind == "apfs":
             kinds[uid] = "stub"
+            labels[uid] = args[3]
+            vid = u5(args[3], uid)
+            os.makedirs(files(vid), exist_ok=True)
+            mounted.append(vid)
         state.setdefault("log", []).append("addPartition " + kind)
         json.dump(state, open(state_path, "w"))
         crash("addPartition " + kind)
+    elif args[:1] == ["mount"] and len(args) == 2:
+        if args[1] not in all_volumes:
+            die(f"Unable to find disk for {args[1]}")
+        if args[1] not in mounted:
+            os.makedirs(files(args[1]), exist_ok=True)
+            mounted.append(args[1])
     else:
         die(f"diskutil stand-in: unsupported {args}")
     json.dump(state, open(state_path, "w"))

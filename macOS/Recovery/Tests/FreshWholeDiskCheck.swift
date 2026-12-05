@@ -178,7 +178,8 @@ import Foundation
       try FreshWholeDisk.next(direct, now: empty) == .create(.stub, predecessor: "disk0s1"),
       "empty disk starts with the stub")
     // Laid out: planning again accepts it and has nothing left to do.
-    check(try FreshWholeDisk.next(FreshWholeDisk.plan(disk, request: request), now: disk) == .laidOut,
+    check(
+      try FreshWholeDisk.next(FreshWholeDisk.plan(disk, request: request), now: disk) == .laidOut,
       "replan a finished disk")
 
     // The reviewed plan must still hold before deletion.
@@ -234,10 +235,12 @@ import Foundation
         layout([isc, shrunk, linux, sfr], [iscContainer, macOS, sfrContainer]), request: request)
     }
     refuses("no iSC first") {
-      _ = try FreshWholeDisk.plan(layout([macOSPart, sfr], [macOS, sfrContainer]), request: request)
+      _ = try FreshWholeDisk.plan(
+        layout([macOSPart, sfr], [macOS, sfrContainer]), request: request)
     }
     refuses("no System Recovery last") {
-      _ = try FreshWholeDisk.plan(layout([isc, macOSPart], [iscContainer, macOS]), request: request)
+      _ = try FreshWholeDisk.plan(
+        layout([isc, macOSPart], [iscContainer, macOS]), request: request)
     }
     refuses("overlap") {
       let wide = WholeDiskPartition(
@@ -284,7 +287,8 @@ import Foundation
         plan, now: layout(afterStub.partitions.dropLast() + [moved], afterStub.containers))
     }
     refuses("macOS half there") {
-      _ = try FreshWholeDisk.next(plan, now: layout([isc, sfr], [iscContainer, macOS, sfrContainer]))
+      _ = try FreshWholeDisk.next(
+        plan, now: layout([isc, sfr], [iscContainer, macOS, sfrContainer]))
     }
     refuses("a macOS where the stub goes") {
       let fake = WholeDiskContainer(
