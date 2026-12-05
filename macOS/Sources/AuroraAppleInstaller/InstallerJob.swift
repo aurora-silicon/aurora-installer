@@ -382,6 +382,8 @@
     let operation: String
     let installConfDocument: Data
     let createdAt: Date
+    var lastAttemptAt: Date? = nil
+    var bootSessionUUID: String?
     var phase: InstallerJobPhase
     var plan: InstallerJobPlanIdentity?
     var transcript: Data?
@@ -405,7 +407,12 @@
     private let retryEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
     private let interruptedRetryEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
     private let abandonEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
+    private let currentBootSessionUUID: @Sendable () -> String?
+    private let currentBootTime: @Sendable () -> Date?
     private var records = [UUID: InstallerJobRecord]()
+    /// Identifiers of same-boot interrupted jobs that currently own `work`'s
+    /// interrupted job hold.
+    private var interruptedWorkHoldJobIDs = Set<UUID>()
     /// The step each running job is on. Kept in memory only: a restarted
     /// helper has no running job.
     private var steps = [UUID: String]()
@@ -426,7 +433,9 @@
       workingDirectory: URL, work: HelperWorkState,
       retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
       interruptedRetryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
-      abandonEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil
+      abandonEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
+      currentBootSessionUUID: (@Sendable () -> String?)? = nil,
+      currentBootTime: (@Sendable () -> Date?)? = nil
     ) {
       self.workingDirectory = workingDirectory
       directory = workingDirectory.appendingPathComponent("installation-jobs", isDirectory: true)
@@ -444,11 +453,49 @@
         abandonEligibility ?? { identity in
           NativeInstallerExecutor().canAbandonFailedJob(identity, in: workingDirectory)
         }
+      self.currentBootSessionUUID = currentBootSessionUUID ?? { Self.systemBootSessionUUID() }
+      self.currentBootTime = currentBootTime ?? { Self.systemBootTime() }
       do { try load() } catch {
         loadError = error
         // Unknown persistent state cannot make an old executor safe to replace.
         try? work.beginJob()
       }
+    }
+
+    static func systemBootSessionUUID() -> String? {
+      var size = 0
+      guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,
+        size > 0, size <= 256
+      else { return nil }
+      var buffer = [UInt8](repeating: 0, count: size)
+      guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return nil }
+      let value = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return value.isEmpty ? nil : value
+    }
+
+    static func systemBootTime() -> Date? {
+      var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+      var boot = timeval()
+      var size = MemoryLayout<timeval>.stride
+      guard sysctl(&mib, UInt32(mib.count), &boot, &size, nil, 0) == 0,
+        size == MemoryLayout<timeval>.stride,
+        boot.tv_sec > 0
+      else { return nil }
+      return Date(timeIntervalSince1970: Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000)
+    }
+
+    private func isFromPriorBoot(_ record: InstallerJobRecord) -> Bool {
+      if let recorded = record.bootSessionUUID, !recorded.isEmpty,
+        let current = currentBootSessionUUID(), !current.isEmpty
+      {
+        return recorded != current
+      }
+      if let bootTime = currentBootTime() {
+        let latestActivity = record.lastAttemptAt ?? record.createdAt
+        return latestActivity < bootTime
+      }
+      return false
     }
 
     /// Returns false for an exact duplicate; no password is needed to observe it.
@@ -474,11 +521,13 @@
         try retireNonMutatingFailures()
         guard records.count < Self.maximumRecords else { throw InstallerJobError.historyFull }
         try work.beginJob()
+        let now = Date()
         let record = InstallerJobRecord(
           format: 1, identifier: request.ticket.identifier, initiatingUID: initiatingUID,
           tokenDigest: request.ticket.tokenDigest, bindingDigest: request.ticket.bindingDigest,
           selection: request.ticket.selection, operation: request.operation,
-          installConfDocument: request.installConf, createdAt: Date(), phase: .preparing)
+          installConfDocument: request.installConf, createdAt: now, lastAttemptAt: now,
+          bootSessionUUID: currentBootSessionUUID(), phase: .preparing)
         do {
           try persist(record)
           records[record.identifier] = record
@@ -578,7 +627,12 @@
           record.installConf = nil
         }
         records[identifier] = record
-        holdForInspection = record.phase == .interrupted
+        if record.phase == .interrupted {
+          interruptedWorkHoldJobIDs.insert(identifier)
+        } else {
+          interruptedWorkHoldJobIDs.remove(identifier)
+        }
+        holdForInspection = !interruptedWorkHoldJobIDs.isEmpty
         logOutcome(record)
       }
       return cleanup
@@ -655,13 +709,15 @@
       return snapshot
     }
 
-    /// Start over: sets a failed job aside once the person chose to. Only a
-    /// finished failure qualifies, and only one that never reached the disk
-    /// or whose journal verifies as this plan's and that no process still
-    /// holds. A preparing, running or interrupted job is never set aside. The
-    /// record moves to `abandoned-installation-jobs`; the journal and its
-    /// evidence stay where they are, so removal can still undo a partial
-    /// fresh install from them. Returns the retained package for cleanup.
+    /// Start over: sets a failed or provably dead interrupted job aside once
+    /// the person chose to. A failed job qualifies when it never reached the
+    /// disk or its journal verifies as this plan's and no process still holds
+    /// the journal lease. An interrupted job qualifies when it came from a
+    /// prior boot or its journal lease confirms no process still runs. A
+    /// preparing, running or succeeded job is never set aside. The record
+    /// moves to `abandoned-installation-jobs`; the journal and its evidence
+    /// stay where they are, so removal can still undo a partial fresh install
+    /// from them. Returns the retained package for cleanup.
     func abandon(_ request: InstallerJobAbandonRequest, initiatingUID: UInt32) throws -> URL? {
       try request.ticket.validate()
       return try lock.withLock {
@@ -681,6 +737,13 @@
         records.removeValue(forKey: record.identifier)
         logs.removeValue(forKey: record.identifier)
         logOrder.removeAll { $0 == record.identifier }
+        let hadInterruptedHold = !interruptedWorkHoldJobIDs.isEmpty
+        interruptedWorkHoldJobIDs.remove(record.identifier)
+        if hadInterruptedHold && interruptedWorkHoldJobIDs.isEmpty,
+          !records.values.contains(where: { $0.phase == .preparing || $0.phase == .running })
+        {
+          work.endJob()
+        }
         return record.retainedPackageName.map {
           workingDirectory.appendingPathComponent($0, isDirectory: true)
         }
@@ -707,8 +770,14 @@
         guard (record.recoveryAttempts?.count ?? 0) < 256 else {
           throw InstallerJobError.historyFull
         }
-        let retainsInterruptedHold = record.phase == .interrupted
-        if !retainsInterruptedHold { try work.beginJob() }
+        // Only consume the interrupted work hold if this record is its sole owner.
+        // If any other same-boot interrupted record owns a hold, `work.beginJob()`
+        // rejects this retry while preserving that other record's hold.
+        let consumesInterruptedHold =
+          record.phase == .interrupted && interruptedWorkHoldJobIDs == [record.identifier]
+        if !consumesInterruptedHold { try work.beginJob() }
+        record.lastAttemptAt = Date()
+        record.bootSessionUUID = currentBootSessionUUID()
         record.recoveryAttempt = request.attempt
         record.recoveryAttempts = (record.recoveryAttempts ?? []) + [request.attempt]
         record.phase = .preparing
@@ -718,12 +787,13 @@
         do {
           try persist(record)
           records[record.identifier] = record
+          if consumesInterruptedHold { interruptedWorkHoldJobIDs.remove(record.identifier) }
           openLog(record.identifier).append(
             .progress, source: "helper",
             "Retrying Recovery authorization for job \(Self.shortName(record.identifier))")
           return true
         } catch {
-          if !retainsInterruptedHold { work.endJob() }
+          if !consumesInterruptedHold { work.endJob() }
           throw error
         }
       }
@@ -788,9 +858,17 @@
     }
 
     private func abandonAvailable(_ record: InstallerJobRecord) -> Bool {
-      guard record.phase == .failed else { return false }
-      guard let identity = record.plan else { return true }
-      return abandonEligibility(identity)
+      switch record.phase {
+      case .failed:
+        guard let identity = record.plan else { return true }
+        return abandonEligibility(identity)
+      case .interrupted:
+        if isFromPriorBoot(record) { return true }
+        guard let identity = record.plan else { return false }
+        return abandonEligibility(identity)
+      case .preparing, .running, .succeeded:
+        return false
+      }
     }
 
     private func authorize(_ record: InstallerJobRecord, ticket: InstallerJobTicket, uid: UInt32)
@@ -832,10 +910,17 @@
       }
       records = restored
       loaded = true
-      if records.values.contains(where: { $0.phase == .interrupted }) {
-        // A child of the previous helper may still be alive. Keep every existing
-        // privileged operation and helper replacement blocked pending inspection.
+      let sameBootInterrupted = Set(
+        records.values
+          .filter { $0.phase == .interrupted && !isFromPriorBoot($0) }
+          .map(\.identifier)
+      )
+      if !sameBootInterrupted.isEmpty {
+        // A child of the previous helper from this boot may still be alive. Keep
+        // every existing privileged operation and helper replacement blocked
+        // pending inspection.
         try work.beginJob()
+        interruptedWorkHoldJobIDs = sameBootInterrupted
       }
     }
 

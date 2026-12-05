@@ -140,6 +140,13 @@
         if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
       }
     }
+
+    var isIdle: Bool {
+      lock.withLock {
+        if case .idle = phase { return true }
+        return false
+      }
+    }
   }
 
   /// Whether the helper has started retiring; read without the server's actor.
@@ -209,7 +216,9 @@
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
       work: HelperWorkState = HelperWorkState(),
-      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil
+      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
+      currentBootSessionUUID: (@Sendable () -> String?)? = nil,
+      currentBootTime: (@Sendable () -> Date?)? = nil
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
@@ -217,7 +226,8 @@
       self.selfUninstaller = selfUninstaller
       self.work = work
       jobs = InstallerJobRegistry(
-        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility)
+        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility,
+        currentBootSessionUUID: currentBootSessionUUID, currentBootTime: currentBootTime)
       importer = EngineHandoffPackageImporter()
       self.removalDisks = removalDisks
       self.removalCollect = removalCollect
@@ -230,6 +240,14 @@
     /// removed. Each holds a full payload.
     public nonisolated func removeUnusedImports() {
       jobs.removeUnusedPackages()
+    }
+
+    /// Run once when the helper starts, before it accepts a connection:
+    /// orphaned `native-recovery-*` staging directories are removed only when
+    /// no active or same-boot interrupted job holds the helper's work state.
+    public nonisolated func removeOrphanedRecoveryStaging() {
+      guard work.isIdle else { return }
+      NativeRecoveryTemplate.removeOrphanedStagingDirectories(in: workingDirectory)
     }
 
     /// Called only after a successful completion reply has been sent. A

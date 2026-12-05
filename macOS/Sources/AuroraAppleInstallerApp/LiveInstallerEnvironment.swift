@@ -1133,9 +1133,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       try await client.waitForHelper(attempts: 10)
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
-      if snapshot.recoveryRetryAvailable { _ = try requireMatchingJobDevice(snapshot) }
+      let retryAvailable =
+        snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: snapshot.recoveryRetryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)

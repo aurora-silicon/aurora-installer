@@ -192,6 +192,31 @@
       guard case .failed = other.phase else { return XCTFail("Expected the failure to remain") }
     }
 
+    func testPriorBootInterruptedJobOffersStartOverAndRecoversCleanly() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.startOverAvailable = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertTrue(session.hasExecutionStarted)
+      XCTAssertTrue(session.canStartOver)
+      guard case .failed = session.phase else {
+        return XCTFail("Expected failed interrupted job")
+      }
+      let started = await session.startOver()
+      XCTAssertTrue(started)
+      XCTAssertEqual(environment.startOverCount, 1)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertFalse(session.canStartOver)
+      XCTAssertTrue(session.canInspect)
+      environment.resumeError = nil
+      await session.inspect()
+      guard case .welcome = session.phase else {
+        return XCTFail("Expected clean inspection after abandoning interrupted job")
+      }
+    }
+
     func testInterruptedDownloadOffersTryAgainWhenTheHelperCanContinue() async throws {
       let environment = MockInstallerEnvironment()
       environment.retryAfterFailure = true
