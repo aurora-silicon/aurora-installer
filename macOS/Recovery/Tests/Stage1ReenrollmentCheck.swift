@@ -60,14 +60,17 @@ import Foundation
     return data
   }
 
-  static func receipt(stage1: Data, stage2Path: String = "m1n1/boot.bin", mode: String = "macho")
-    -> [String: Any]
-  {
-    [
+  static func receipt(
+    stage1: Data, stage2Path: String = "m1n1/boot.bin", mode: String = "macho",
+    executeWindowSize: UInt64? = nil
+  ) -> [String: Any] {
+    var fields: [String: Any] = [
       "schema": 1, "status": "installed", "mode": mode, "stage2Path": stage2Path,
       "stage1SHA256": RecoveryDigest.sha256(stage1), "recoveryAccountRequired": true,
       "operation": "/kept",
     ]
+    if let executeWindowSize { fields["executeWindowSize"] = executeWindowSize }
+    return fields
   }
 
   static func manifest(staged: Data, mode: AuraBootMode = .macho, espPath: String)
@@ -149,7 +152,8 @@ import Foundation
       rawUpdate!.receipt(after: rawReceipt, stage2SHA256: "")["executeWindowSize"] == nil)
 
     // An unchanged Stage 1 is a no-op: nothing is offered and nothing runs.
-    let current = receipt(stage1: staged, stage2Path: confined)
+    let current = receipt(
+      stage1: staged, stage2Path: confined, executeWindowSize: ExecuteWindow.size)
     precondition(
       Stage1Reenrollment.pending(
         receipt: current, hasPendingInstallation: false, bootMode: "macho", stage2Path: confined,
@@ -158,6 +162,19 @@ import Foundation
       stage1: staged, mode: .macho, chipID: t8140, espUUID: esp, stage2Path: confined,
       receipt: current, stage2Bytes: nil)
     precondition(unchanged == nil)
+    // The same object recorded without the whole window was enrolled unpadded:
+    // it is offered and enrolled again, padded, so a later Reset admits it.
+    for window: UInt64? in [nil, 4 << 20] {
+      let unpadded = receipt(stage1: staged, stage2Path: confined, executeWindowSize: window)
+      precondition(
+        Stage1Reenrollment.pending(
+          receipt: unpadded, hasPendingInstallation: false, bootMode: "macho",
+          stage2Path: confined, manifest: manifest(staged: staged, espPath: confined)) != nil)
+      let again = try Stage1Reenrollment.verify(
+        stage1: staged, mode: .macho, chipID: t8140, espUUID: esp, stage2Path: confined,
+        receipt: unpadded, stage2Bytes: 1 << 20)
+      precondition(again != nil)
+    }
 
     // A mismatched or changed installation is refused before anything runs.
     for (receipt, interrupted, mode, manifest, why) in [

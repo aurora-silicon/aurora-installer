@@ -126,8 +126,7 @@
     public static let volumeName = "EFI - OMARC"
     private static let recognizedVolumeNames: Set<String> =
       Set(
-        (AuroraDistribution.allCases.map(\.title) + AuroraDistribution.legacyTitles).map(
-          NativeKnownInstallations.espLabel(for:))
+        DistributionRegistry.recognizedTitles.map(NativeKnownInstallations.espLabel(for:))
       )
       .union([volumeName])
     private static let efiTypes: Set<String> = ["EFI", "EFI System Partition"]

@@ -170,7 +170,7 @@
         try NativeFirmwareSelection.Facts.live()
       },
       admitRestore: @escaping @Sendable (URL) async throws -> Void = { url in
-        _ = try await IPSWArchive.open(IPSWHTTPRangeReader.discover(url: url))
+        _ = try await IPSWArchive.open(FullInstallerArchive.stubSource(url))
       }
     ) {
       self.owner = owner
@@ -195,7 +195,8 @@
       let metadata = try NativeInstallationMetadata(data: bytes)
       let selection = try NativeFirmwareSelection.choose(
         deviceIdentifier: package.deviceIdentifier,
-        facts: firmwareFacts(), metadata: metadata, policy: NativeInspectionPolicy.sealed())
+        facts: firmwareFacts(), metadata: metadata, policy: NativeInspectionPolicy.sealed(),
+        stubOverride: package.stubOverride)
       // Preserve the early archive-opening gate that preceded APFS work in the
       // backend. This is a bounded ZIP index read, never a whole restore fetch.
       try await admitRestore(selection.sourceURL)
@@ -283,11 +284,13 @@
         }
         // A changed or partially written disk intent cannot match this header.
         let before = facts.disk.snapshot
-        let label = try metadata.target().name
-        guard (1...80).contains(label.unicodeScalars.count),
-          !label.utf8.contains(UInt8(ascii: "/")),
-          !label.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+        let requestedLabel = try package.developerStubName ?? metadata.target().name
+        guard (1...80).contains(requestedLabel.unicodeScalars.count),
+          !requestedLabel.utf8.contains(UInt8(ascii: "/")),
+          !requestedLabel.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
         else { throw NativeAPFSError.invalidLabel }
+        let existingNames = Set(before.containers.flatMap { $0.volumes.map(\.name) })
+        let label = Self.uniqueStubLabel(base: requestedLabel, existingNames: existingNames)
         var source: RemovalPartition?
         if approved.candidateKind == "resize" {
           let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
@@ -386,7 +389,8 @@
         try NativeFirmwareSelection.choose(
           deviceIdentifier: approved.deviceIdentifier,
           facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
-          metadata: metadata, policy: NativeInspectionPolicy.sealed()) == firmware
+          metadata: metadata, policy: NativeInspectionPolicy.sealed(),
+          stubOverride: package.stubOverride) == firmware
       else { throw NativeAPFSError.changedLayout }
       let inspection = try AppleInstallerTrustCore().validateEngineTranscript(
         NativeDiskInventory.transcript(
@@ -460,8 +464,10 @@
         let container = after.containers.first(where: { $0.storeUUID == target.uuid }),
         !before.containers.contains(where: { $0.uuid == container.uuid }),
         container.volumes.filter({ $0.roles.isEmpty && $0.name == label }).count == 1,
+        // macOS 27.2 can give the new container an Update volume.
         container.volumes.allSatisfy({
-          $0.group == nil && [[], ["Preboot"], ["Recovery"], ["VM"]].contains($0.roles)
+          $0.group == nil
+            && [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]].contains($0.roles)
         })
       else { throw NativeAPFSError.changedTarget }
       var remainder = after
@@ -492,6 +498,31 @@
       let volumes = try NativeStubVolumes.read(
         file.readEvidence(NativeStubVolumes.evidenceIdentifier))
       try volumes.validate(plan: approved.planDigest, target: matching[0], snapshot: snapshot)
+    }
+
+    /// Ensures a newly created stub volume never collides with an existing APFS
+    /// volume name (case-insensitive), so Startup Options never shows twins.
+    static func uniqueStubLabel(base: String, existingNames: Set<String>) -> String {
+      let taken = Set(existingNames.map { $0.lowercased() })
+      func isTaken(_ candidate: String) -> Bool {
+        if taken.contains(candidate.lowercased()) { return true }
+        return taken.contains("\(candidate) - Data".lowercased())
+      }
+      if !isTaken(base) {
+        return base
+      }
+      var suffix = 2
+      while true {
+        let tail = " \(suffix)"
+        let limit = max(1, 80 - tail.unicodeScalars.count)
+        let prefix = String(base.unicodeScalars.prefix(limit))
+          .trimmingCharacters(in: .whitespaces)
+        let candidate = (prefix.isEmpty ? "Aurora" : prefix) + tail
+        if !isTaken(candidate) {
+          return candidate
+        }
+        suffix += 1
+      }
     }
   }
 #endif
