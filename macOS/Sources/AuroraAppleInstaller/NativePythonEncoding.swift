@@ -3,13 +3,12 @@
   import Foundation
 
   /// Byte-exact encoders for the two formats the Python speaker tuning
-  /// collector (`asahi_firmware/audio_tuning.py`, `lsm2_fill.py`) writes, so
+  /// collector (`asahi_firmware/audio_tuning.py`) writes, so
   /// that the native installer's bundle for a Mac is byte for byte the one the
   /// Python collector writes for the same Mac:
   ///
   /// - `json.dumps(value, sort_keys=True)` with `ensure_ascii`, either with
-  ///   `indent=2` (the manifest) or with `separators=(",", ":")` (the lsm2
-  ///   fill); and
+  ///   `indent=2` (the manifest) or with `separators=(",", ":")`; and
   /// - `plistlib.dumps(value, fmt=plistlib.FMT_XML)` (the DSP database entry
   ///   reduced to this Mac's key).
   ///
