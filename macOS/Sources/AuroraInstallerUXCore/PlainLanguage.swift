@@ -730,6 +730,21 @@
             ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(engineDiagnosticsLocation)"
             : "Copy the details and check Completed steps before you try again."
         )
+      case .apfsVerificationFailed:
+        return FailureDisplay(
+          headline: "macOS couldn’t verify your disk before resizing",
+          plainDetail: notice.summary.isEmpty
+            ? "macOS found APFS errors while checking the startup volume, so the resize stopped. "
+              + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Then restart macOS and try installing again."
+            : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Copy the details and check Completed steps before "
+              + "you try again. \(engineDiagnosticsLocation)"
+        )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)
         let needed =
