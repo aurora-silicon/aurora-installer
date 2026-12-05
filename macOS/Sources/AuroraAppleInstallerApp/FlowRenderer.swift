@@ -39,7 +39,7 @@
       save(await page(session, selection), "partitions")
       save(await page(session, selection, dark: true), "partitions-dark")
 
-      // Shrink macOS → size → password → installing → Start in Recovery.
+      // Shrink macOS → size → password → installing → Finish setup in Recovery.
       if let shrink = layout.options.first(where: { $0.kind == .shrink }) {
         save(await page(session, selection, option: shrink.id), "partitions-shrink-selected")
         await session.install(into: shrink.target)
@@ -47,11 +47,10 @@
         save(await page(session, selection), "shrink-macos-size")
         session.setAcknowledged(true)
         session.approve()
-        if case .awaitingInstall(let plan, let helper, _) = session.phase {
+        if case .awaitingInstall(let plan, _, _) = session.phase {
           let sheet = CredentialSheet(
             context: CredentialSheetContext(
-              kind: .install, bindingDigest: plan.bindingDigest,
-              mentionsBackgroundItem: helper.willInstall),
+              kind: .install, bindingDigest: plan.bindingDigest),
             isSimulation: false, onCancel: {}, onSubmit: { _ in })
           save(
             await composite(page: page(session, selection), sheet: render(sheet, size: nil)),
@@ -281,7 +280,6 @@
         .frame(width: size?.width, height: size?.height)
         .environment(\.installerDrawsBorderedButtons, true)
         .auroraTypography()
-        .tint(.gray)
         .foregroundStyle(InstallerTheme.text)
         .background(InstallerTheme.window)
         .environment(\.colorScheme, dark ? .dark : .light)

@@ -34,12 +34,13 @@ import re
 import struct
 
 NAME = "apple/prores-t6041-init.bin"
-# The chips whose SoC carries the T6041 ProRes engine: T6040 (M4 Pro) and
-# T6041 (M4 Max) share it. Kernel caches for other chips carry the T6041
-# tables too, so the rows are collected only on these chips, keyed on this
-# Mac's chip ID, never on a board list. The native installer's
-# ProResInitFirmware.chipIDs is the same set; its tests fail if they drift.
-CHIPS = frozenset({0x6040, 0x6041})
+# The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
+# (M4 Pro/Max) share the T6041 layout, and T8132 (M4) has its own 82/80/48
+# layout. Kernel caches carry tables for multiple chips, so rows are collected
+# only on these chips, keyed on this Mac's chip ID, never on a board list. The
+# native installer's ProResInitFirmware.chipIDs is the same set; its tests fail
+# if they drift.
+CHIPS = frozenset({0x6040, 0x6041, 0x8132})
 FILESET_ENTRY = "com.apple.driver.AppleProResHW"
 SOC = 0x6041
 MAX_FUNCTION_BYTES = 0x4000
@@ -50,6 +51,24 @@ BLOCKS = (
     (2, "ProRes core", "prores", 80, 0x4000),
     (3, "SCODEC wrapper", "af_scodecaxi2af", 62, 0x1000000),
 )
+
+T8132_BLOCKS = (
+    (1, "SCODEC-system", "scodec_sys", 82, 0x4000),
+    (2, "ProRes core", "prores", 80, 0x4000),
+    (3, "SCODEC wrapper", "af_scodecaxi2af", 48, 0x1000000),
+)
+
+PROFILES = {
+    0x6040: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
+    0x6041: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
+    0x8132: ("apple/prores-t8132-init.bin", 0x8132, T8132_BLOCKS),
+}
+
+
+def name_for(chip_id):
+    """The vendor firmware path for `chip_id`, or None if unsupported."""
+    entry = PROFILES.get(chip_id)
+    return entry[0] if entry is not None else None
 
 FIG = re.compile(r"_?fig_([0-9a-fA-F]+)_([0-9]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)_([A-Za-z0-9_]+)")
 
@@ -258,7 +277,7 @@ def _decode(image, address, block, figs):
     return decoded.pop() if len(decoded) == 1 else None
 
 
-def _candidates(image, block, figs):
+def _candidates(image, block, figs, soc=SOC):
     _id, _label, family, _count, _limit = block
     tables = {value for name, value, _s in image.symbols if _matches(name, family, ".figs")}
     selectors, found = 0, {}
@@ -272,7 +291,7 @@ def _candidates(image, block, figs):
         if start is None:
             continue
         code = image.data[start:start + end - value]
-        if not _movz(code, SOC):
+        if not _movz(code, soc):
             continue
         selectors += 1
         for address in _references(code, value):
@@ -283,27 +302,33 @@ def _candidates(image, block, figs):
     return selectors, list(found.values())
 
 
-def extract(kernel):
+def extract(kernel, chip=SOC):
     """The APRI container for `kernel` (an unwrapped kernel collection or a
-    thin AppleProResHW image), or None when it has no T6041 ProRes engine."""
+    thin AppleProResHW image) for `chip`, or None when it has no matching
+    ProRes engine."""
+    profile = PROFILES.get(chip)
+    if profile is None:
+        return None
+    _name, soc, blocks = profile
+    tag = f"T{soc:04X}"
     image = _appleproreshw(kernel)
     if image is None:
         return None
     figs = image.figs()
     selected, selectors = [], 0
-    for block in BLOCKS:
-        found, tables = _candidates(image, block, figs)
+    for block in blocks:
+        found, tables = _candidates(image, block, figs, soc)
         selectors += found
         if found and len(tables) != 1:
-            raise ProResError(f"{block[1]}: expected one T6041 table, found {len(tables)}")
+            raise ProResError(f"{block[1]}: expected one {tag} table, found {len(tables)}")
         selected.extend(tables[:1])
     if not selectors:
         return None
-    if len(selected) != len(BLOCKS):
+    if len(selected) != len(blocks):
         raise ProResError(f"malformed AppleProResHW image: "
-                          f"{len(BLOCKS) - len(selected)} T6041 block(s) without a selector")
-    out = bytearray(struct.pack("<4sIII", b"APRI", 1, SOC, len(BLOCKS)))
-    for (block_id, _label, _family, _count, _limit), rows in zip(BLOCKS, selected):
+                          f"{len(blocks) - len(selected)} {tag} block(s) without a selector")
+    out = bytearray(struct.pack("<4sIII", b"APRI", 1, soc, len(blocks)))
+    for (block_id, _label, _family, _count, _limit), rows in zip(blocks, selected):
         out += struct.pack("<II", block_id, len(rows))
         for row in rows:
             out += struct.pack("<III", *row)

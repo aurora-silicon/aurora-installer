@@ -13,6 +13,11 @@ must write the same bundle for each case, byte for byte. expected.json holds
 each bundle's SHA-256 per file; both test suites check against it, and the
 Swift test also runs this script (`collect`) and compares every byte.
 
+The native installer never reads lsm2 parameters on macOS (short presets
+are completed on Linux from the pinned restore image), so the Python
+collector runs here without its macOS lsm2 readback: neither bundle carries
+lsm2-param-fill.bin.
+
     python3 -I tests/audio_tuning_parity.py build DIR     # write the fixture
     python3 -I tests/audio_tuning_parity.py collect ROOT CASE OUT
     python3 -I tests/audio_tuning_parity.py golden         # rewrite expected.json
@@ -46,12 +51,12 @@ TARGET = b"J999AP\0"
 # Each case is one Mac: acoustic-id, speaker-thiele-small, build, speaker ID
 # and whether the device tree root (board, unit) is readable.
 CASES = {
-    # macOS 26 layout: the shared database, a short lsm2 preset (fill),
+    # macOS 26 layout: the shared database, a short lsm2 preset (no fill),
     # calibration, shared files, the loudness manager, sidecars, a link.
     "aid97": {"acoustic": 97, "spts": bytes([2, 0, 22, 6, 1, 9]), "build": "00A001",
               "speaker": 3, "identity": True},
     # macOS 27 layout with another key in the folder's database (reduced),
-    # a full lsm2 preset (no fill), no calibration, nothing identified.
+    # a full lsm2 preset, no calibration, nothing identified.
     "aid98": {"acoustic": 98, "spts": None, "build": "00A002", "speaker": None,
               "identity": False},
     # macOS 27 layout holding only its entry (copied byte for byte),
@@ -59,22 +64,6 @@ CASES = {
     "aid99": {"acoustic": 99, "spts": bytes([7, 7, 7]), "build": "25Z999",
               "speaker": 65535, "identity": False},
 }
-
-# Generated readback: every base ID and the saved append-map IDs, in an
-# order the unit might use, with made-up values and names that exercise the
-# encoder (empty, non-ASCII, astral, escapes, the 1024-byte limit).
-COMPONENT_SHA256 = "5a" * 32
-UNIT_VERSION = 0x00010203
-NAMES = {0: "", 1: "Synthétique ✓ \"q\" \\ \U0001F600 \t", 2: "x" * 1024}
-
-
-def readback(path, effect, files):
-    saved = lsm2_fill.preset_ids(effect["aupreset"]["data"])
-    ids = sorted(lsm2_fill.base_ids() | (saved - lsm2_fill.base_ids()), reverse=True)
-    return {"unit_version": UNIT_VERSION, "component_sha256": COMPONENT_SHA256,
-            "published": [{"id": i, "name": NAMES.get(i, f"Synthetic {i}"),
-                           "bits": (i * 2654435761) & 0x3FFFFFFF} for i in ids]}
-
 
 def preset(ids):
     data = struct.pack(">III", 0, 0, len(ids))
@@ -159,7 +148,8 @@ def files():
         t + "AID97/ADM/.DS_Store": b"Bud1 synthetic finder data",
         t + "AID97/._ADM": b"\x00\x05\x16\x07 synthetic AppleDouble",
         t + "AID97/DSP/Graphs/builtin_speaker_out.dspg": b"synthetic graph 97",
-        # Short: 58 base IDs missing, one saved append-map ID (21512).
+        # Short: 58 base IDs missing, one saved append-map ID (21512); no
+        # fill is collected for it.
         t + "AID97/DSP/Strips/builtin_speaker_out_general.austrip": strip(base[58:] + [21512]),
         t + "AID97/DSP/Strips/builtin_speaker_out_general.propstrip": plistlib.dumps(
             {"Boxes": [{"Name": "Synthetic lsm2",
@@ -231,7 +221,7 @@ def collect(root, name):
     root = pathlib.Path(root)
     case = CASES[name]
     with mock.patch.object(audio_tuning.sys, "platform", "darwin"), \
-            mock.patch.object(lsm2_fill, "isolated_read_parameters", readback):
+            mock.patch.object(lsm2_fill, "collect", lambda *args, **kwargs: None):
         collection = audio_tuning.AudioTuningFWCollection(
             tunings_root=str(root / TUNINGS), run=fake_run(case),
             audiodsp=str(root / lsm2_lattice.AUDIODSP))
