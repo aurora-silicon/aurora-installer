@@ -47,6 +47,7 @@
         NativeSourceBootstrap
     private let prepareRecoveryTemplate:
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
+    private let retireAbandonedAPFSStartJournal: @Sendable (ImportedEngineHandoffPackage) -> Bool
 
     public init(
       restoreImageRequirement: String? = RestoreImageHelper.requirement(
@@ -73,6 +74,10 @@
         try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
       }
       prepareRecoveryTemplate = { try NativeRecoveryTemplate.prepare(package: $0) }
+      retireAbandonedAPFSStartJournal = { package in
+        NativeAPFSStartJournalRetirement.retireIfAbandonedAndUnmutated(
+          for: package, in: package.packageURL.deletingLastPathComponent())
+      }
     }
 
     init(
@@ -105,7 +110,9 @@
         },
       prepareRecoveryTemplate:
         @escaping @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate =
-        { try NativeRecoveryTemplate.prepare(package: $0) }
+        { try NativeRecoveryTemplate.prepare(package: $0) },
+      retireAbandonedAPFSStartJournal:
+        (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) {
       self.effectiveUserID = effectiveUserID
       self.expectedFileOwnerID = expectedFileOwnerID
@@ -125,6 +132,13 @@
       self.validatePayload = validatePayload
       self.validateSourceOwner = validateSourceOwner
       self.prepareRecoveryTemplate = prepareRecoveryTemplate
+      self.retireAbandonedAPFSStartJournal =
+        retireAbandonedAPFSStartJournal
+        ?? { package in
+          NativeAPFSStartJournalRetirement.retireIfAbandonedAndUnmutated(
+            for: package, in: package.packageURL.deletingLastPathComponent(),
+            owner: expectedFileOwnerID())
+        }
     }
 
     public func execute(
@@ -149,6 +163,9 @@
       // partitions, and the stub records its own state for Recovery.
       if operation == .updateStage1 {
         return try await updateStage1(package, authorization: authorization)
+      }
+      if operation == .install, package.installationIntent == .fresh {
+        _ = retireAbandonedAPFSStartJournal(package)
       }
       let journal = try preparePersistentJournal(for: package)
       // Only an older installer's retired engine could repair an installed

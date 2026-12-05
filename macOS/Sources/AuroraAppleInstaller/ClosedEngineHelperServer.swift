@@ -232,6 +232,13 @@
       jobs.removeUnusedPackages()
     }
 
+    nonisolated func retireUnmutatedAPFSStartJournal(
+      for identity: InstallerJobPlanIdentity, retirement: UUID
+    ) {
+      _ = NativeAPFSStartJournalRetirement.retireIfUnmutated(
+        identity: identity, in: workingDirectory, retirement: retirement)
+    }
+
     /// Called only after a successful completion reply has been sent. A
     /// replacement hold refuses new work until the helper unregisters.
     func retireAfterCompletion() {
@@ -1057,7 +1064,17 @@
         if let cleanup = try jobs.abandon(request, initiatingUID: initiatingUID) {
           try? FileManager.default.removeItem(at: cleanup)
         }
-        reply(try JSONEncoder().encode(snapshot), nil)
+        let encoded = try JSONEncoder().encode(snapshot)
+        if let identity = snapshot.plan {
+          let server = server
+          let retirement = request.ticket.identifier
+          Task.detached {
+            server.retireUnmutatedAPFSStartJournal(for: identity, retirement: retirement)
+            reply(encoded, nil)
+          }
+        } else {
+          reply(encoded, nil)
+        }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))
       }
