@@ -23,7 +23,7 @@
     static func check(
       approved: ValidatedEnginePlan, metadata: Data, archive: IPSWArchive,
       disk: NativeCollectedDisk, stubBytes: UInt64, firmwareVersion: String,
-      installedStage1: Data, executeWindow: Bool = false,
+      installedStage1: Data, enrolledExecuteWindow: UInt64?, executeWindow: Bool = false,
       legacyStage1: (@Sendable () throws -> Data)? = nil
     ) async throws -> Prepared {
       guard approved.candidateKind == "reinstall",
@@ -79,7 +79,8 @@
       }
       let stage1 = try esp.admitPreservedStage1(
         installedStage1, espUUID: target.esp.uuid,
-        allowDifferentStage1Code: target.title != selected.name)
+        allowDifferentStage1Code: target.title != selected.name,
+        enrolledExecuteWindow: enrolledExecuteWindow)
       let transcript = try approvedTranscript(
         approved: approved, metadata: metadata, disk: disk, stubBytes: stubBytes,
         identityDigest: target.identityDigest)

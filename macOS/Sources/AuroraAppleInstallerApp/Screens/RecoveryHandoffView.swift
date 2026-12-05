@@ -11,6 +11,9 @@ struct RecoveryHandoffView: View {
   var onReinstall: (() -> Void)? = nil
   @State private var busy = false
   @State private var failure: String?
+  /// A declined shutdown is an instruction, not a failure: a caption.
+  @State private var shutdownNote: String?
+  @State private var showingShutdownConfirmation = false
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
@@ -20,13 +23,24 @@ struct RecoveryHandoffView: View {
     return restoredGuide == .generic ? device.powerButtonGuide : restoredGuide
   }
 
+  private var displayVolumeName: String {
+    if let resolved = session?.recoveryAccount?.target?.volumeName, !resolved.isEmpty {
+      return resolved
+    }
+    return volumeName
+  }
+
+  private var displayTargetDetail: String? {
+    session?.recoveryTargetDetail
+  }
+
   var body: some View {
     InstallerPageLayout {
       InstallerMasthead(distribution: selection.distribution, device: device)
     } content: {
-      VStack(alignment: .leading, spacing: 20) {
-        Text("Start in Recovery").font(InstallerTheme.title)
-        HStack(spacing: 22) {
+      VStack(alignment: .leading, spacing: Space.l) {
+        Text("Finish setup in Recovery").font(InstallerTheme.title)
+        HStack(spacing: Space.xl) {
           if let name = guide.assetName,
             let url = Bundle.main.url(forResource: name, withExtension: "png"),
             let image = NSImage(contentsOf: url)
@@ -36,92 +50,104 @@ struct RecoveryHandoffView: View {
               .frame(width: 242, height: 160)
               .accessibilityLabel(guide.location)
           } else {
-            VStack(spacing: 12) {
+            VStack(spacing: Space.m) {
               Image(systemName: "power").font(.system(size: 64, weight: .light))
+                .accessibilityHidden(true)
               Text(guide.location).font(InstallerTheme.detail).multilineTextAlignment(.center)
             }.frame(width: 242, height: 160)
           }
-          VStack(alignment: .leading, spacing: 18) {
-            step(1, "Shut down completely.")
-            step(2, guide.holdInstruction)
-            step(3, "Choose “\(volumeName)” → Finish Installation.")
+          VStack(alignment: .leading, spacing: Space.s) {
+            ForEach(
+              PlainLanguage.recoverySteps(
+                for: [], volumeName: displayVolumeName, targetDetail: displayTargetDetail)
+            ) { step in
+              RecoveryStepRow(step: step)
+            }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
         }
-        Text("Don’t restart normally yet: unfinished setup can cause a boot loop.")
-          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.caution)
-        Text("Have your macOS owner’s password ready. You’ll create your recovery account there.")
-          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+        CautionCallout(text: "Don’t restart normally yet. Unfinished setup can cause a boot loop.")
+        Text(
+          "Have the Mac owner’s macOS password ready. You’ll create your recovery account in Recovery."
+        )
+        .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
       }.font(InstallerTheme.body)
     } actions: {
-      HStack(spacing: 12) {
-        if let onReinstall {
-          Button("Reset options…", action: onReinstall)
-            .auroraSecondaryButton()
-            .disabled(busy)
+      VStack(alignment: .trailing, spacing: Space.xs) {
+        HStack(spacing: Space.m) {
+          if let onReinstall {
+            Button("Reset or Erase…", action: onReinstall)
+              .auroraSecondaryButton()
+              .disabled(busy)
+          }
+          NativeSpinner().controlSize(.small)
+            .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
+            .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
+          // Return opens the confirmation; the sheet guards the shutdown.
+          Button(PlainLanguage.recoveryShutDown) { showingShutdownConfirmation = true }
+            .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
         }
-        NativeSpinner().controlSize(.small)
-          .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
-          .accessibilityHidden(!busy).accessibilityLabel("Preparing shutdown")
-        Button(shutdownConfirmed ? "Yes, I have read, shut down" : "Shut down", action: shutDown)
-          .auroraPrimaryButton().disabled(busy)
+        if let shutdownNote {
+          Text(shutdownNote)
+            .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+            .multilineTextAlignment(.trailing)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
     }
     .foregroundStyle(InstallerTheme.text)
-    .alert("Shut Down", isPresented: $showingShutdownPreview) {
-      Button("OK", role: .cancel) {}
-    } message: {
-      Text("The installed flow shuts down here. This simulation keeps your Mac running.")
+    // The same Shut Down confirmation as a boot loader update. The request
+    // starts once the sheet is gone, so a following alert can present.
+    .sheet(
+      isPresented: $showingShutdownConfirmation,
+      onDismiss: {
+        guard shutdownConfirmed else { return }
+        shutdownConfirmed = false
+        shutDown()
+      }
+    ) {
+      ConfirmationSheet.shutDown(
+        volumeName: displayVolumeName,
+        targetDetail: displayTargetDetail,
+        onConfirm: {
+          shutdownConfirmed = true
+          showingShutdownConfirmation = false
+        },
+        onCancel: { showingShutdownConfirmation = false })
     }
-    .alert("Couldn’t prepare shutdown", isPresented: $showingFailure) {
-      Button("Show details") { showingDetails = true }
+    .alert("Shutdown skipped", isPresented: $showingShutdownPreview) {
       Button("OK", role: .cancel) {}
     } message: {
-      Text("The startup setup needs attention before you shut down.")
+      Text("The installed app shuts down here.\nThis simulation keeps your Mac running.")
+    }
+    .alert("Couldn’t prepare to shut down", isPresented: $showingFailure) {
+      Button("Show Details") { showingDetails = true }
+      Button("Close", role: .cancel) {}
+    } message: {
+      Text("Don’t shut down yet.\nThe startup setup needs a fix first.")
     }
     .sheet(isPresented: $showingDetails) {
-      VStack(alignment: .leading, spacing: 16) {
-        Text("Shutdown details").font(.headline)
-        Text(failure ?? "").textSelection(.enabled).lineLimit(10).truncationMode(.middle)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        HStack {
-          Button("Copy details") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(failure ?? "", forType: .string)
-          }
-          Spacer()
-          Button("Done") { showingDetails = false }
-        }
-      }.padding(24).frame(width: 520, height: 280)
+      InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
     }
   }
 
-  private func step(_ number: Int, _ text: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Text(String(number)).font(InstallerTheme.detail.weight(.semibold))
-        .foregroundStyle(InstallerTheme.secondaryText)
-      Text(text).fixedSize(horizontal: false, vertical: true)
-    }
-  }
+  static let declinedShutdownNote =
+    "Your Mac didn’t shut down.\nSave your work, then choose Apple menu → Shut Down."
 
   private func shutDown() {
-    guard shutdownConfirmed else {
-      shutdownConfirmed = true
-      return
-    }
     guard let session else {
       showingShutdownPreview = true
       return
     }
     busy = true
     failure = nil
+    shutdownNote = nil
     Task { @MainActor in
       defer { busy = false }
       do {
         let accepted = try await session.prepareRecoveryHandoffAndShutdown()
         if !accepted {
-          failure = "Choose Apple menu → Shut Down after saving your work."
-          showingFailure = true
+          shutdownNote = Self.declinedShutdownNote
         }
       } catch {
         failure = error.localizedDescription

@@ -23,6 +23,9 @@
         sourceURL.pathComponents.contains("com_apple_MobileAsset_MacSoftwareUpdate")
       {
         self = .updateArchive
+      } else if AppleFullInstallerCatalog.packageURL(sourceURL.absoluteString) != nil {
+        // A full installer: its update archive is read from inside it.
+        self = .updateArchive
       } else {
         return nil
       }

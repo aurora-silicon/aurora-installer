@@ -11,6 +11,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/AuroraInstallerPreview"
 cp "$root/Resources/"*.png "$app/Contents/Resources/"
 cp -R "$root/Resources/BrandSources" "$app/Contents/Resources/BrandSources"
+cp -R "$root/Resources/DistributionLogos" "$app/Contents/Resources/DistributionLogos"
+cp -R "$root/Resources/OmarchyI18n" "$app/Contents/Resources/OmarchyI18n"
+mkdir -p "$app/Contents/Resources/Flavours"
+cp -R "$root/Resources/Flavours/Omarchy" "$app/Contents/Resources/Flavours/Omarchy"
 cp "$root/Packaging/AuroraInstaller.icns" "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
