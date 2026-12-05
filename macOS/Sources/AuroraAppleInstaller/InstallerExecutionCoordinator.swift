@@ -113,7 +113,10 @@
         submitter: submitter,
         authorization: machineOwnerAuthorization,
         operation: operation,
-        recoveryTemplate: recoveryTemplate
+        recoveryTemplate: recoveryTemplate,
+        stubOverride: prepared.stubOverride,
+        developerInstallMode: prepared.developerInstallMode,
+        developerStubName: prepared.developerStubName
       )
       return try await execute(
         prepared,
