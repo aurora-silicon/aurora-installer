@@ -548,5 +548,55 @@
       } catch NativeBootChainError.unsupportedBoard {}
       XCTAssertEqual(try Data(contentsOf: payload), machOArchive)
     }
+
+    func testProductionPreflightAppliesTheAirFloorOnlyToFreshInstall() async throws {
+      let fixture = try fixture()
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString)
+      try FileManager.default.createDirectory(
+        at: directory, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let metadata = directory.appendingPathComponent("metadata.json")
+      let payload = directory.appendingPathComponent("payload.zip")
+      var document =
+        try JSONSerialization.jsonObject(with: Data(fixture.completeMetadata.utf8))
+        as! [String: Any]
+      var templates = document["os_list"] as! [[String: Any]]
+      templates[0]["supported_fw"] = ["14.8.3", "27.2"]
+      document["os_list"] = templates
+      try JSONSerialization.data(withJSONObject: document).write(to: metadata)
+      try fixture.completeArchive.write(to: payload)
+
+      let facts = NativeFirmwareSelection.Facts(
+        deviceIdentifier: "apple,j615",
+        hardware: .init(
+          chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+          recoveryVersion: "25.7.83.0.0,0"))
+      func package(_ intent: ImportedInstallationIntent) -> ImportedEngineHandoffPackage {
+        .init(
+          packageURL: directory, manifestURL: directory.appendingPathComponent("manifest.json"),
+          requestURL: directory.appendingPathComponent("request.json"),
+          identityURL: directory.appendingPathComponent("identity.json"),
+          metadataURL: metadata, payloadURL: payload,
+          bindingDigest: "sha256:" + String(repeating: "a", count: 64),
+          planDigest: "sha256:" + String(repeating: "b", count: 64),
+          deviceIdentifier: facts.deviceIdentifier, storeIdentifier: "disk0",
+          installationIntent: intent)
+      }
+
+      do {
+        try await NativePayloadPreflight.check(package(.fresh), owner: geteuid()) { facts }
+        XCTFail("Fresh install admitted before the macOS update")
+      } catch NativeFirmwareSelectionError.macOSUpdateRequired(let version) {
+        XCTAssertEqual(version, "27.2")
+      }
+      do {
+        try await NativePayloadPreflight.check(package(.reinstall), owner: geteuid()) { facts }
+        XCTFail("Preserved install was admitted without the required boot object")
+      } catch NativeBootChainError.missingMachOStage1 {
+        // The preserved path passed firmware selection and still checked the payload.
+      }
+    }
   }
 #endif

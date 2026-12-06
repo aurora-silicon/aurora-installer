@@ -57,6 +57,20 @@
             "debian"
           ],
           "evidence": "https://github.com/aurora-silicon/linux/commit/1675a62307d2a1033e06be35d8b2a97b06600701"
+        },
+        "j615": {
+          "kernel": "7.3.0-53 (1675a62307d2)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/hardware-validation/blob/main/evidence/fleet/20261204-stub-versions.log"
+        },
+        "j713": {
+          "kernel": "7.3.0-53 (1675a62307d2)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/hardware-validation/blob/main/evidence/fleet/20261204-stub-versions.log"
         }
       },
       "experimental_boards": {
