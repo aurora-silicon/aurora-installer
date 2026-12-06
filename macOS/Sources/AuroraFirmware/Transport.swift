@@ -198,11 +198,18 @@ func fetchKey(_ raw: String) async throws -> Data {
   return key
 }
 
-func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async throws -> Data {
+/// One recipe range, retried like every other restore-image range: a lost
+/// connection, a timeout or a server error waits out `TransientTransport`'s
+/// backoff; any other failure (a wrong answer or a hash mismatch) gets two
+/// quick further tries. The last failure is thrown as it is, so a transient
+/// one still reads as a network problem.
+func fetchRange(
+  _ source: SourceRecord, record: RangeRecord, base: Int, exchange: HTTPExchange = .live
+) async throws -> Data {
   let start = base + record.offset
   let end = start + record.size - 1
-  var last: any Error = RestoreFailure("Firmware range could not be fetched.")
-  for attempt in 0..<3 {
+  var attempt = 0
+  while true {
     try Task.checkCancellation()
     do {
       guard let url = URL(string: source.url) else { throw RestoreFailure("Invalid range URL.") }
@@ -210,16 +217,26 @@ func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async th
       request.timeoutInterval = 45
       request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let data = try await httpBytes(request, maximum: record.size) { response in
-        let encoding = response.value(forHTTPHeaderField: "Content-Encoding") ?? ""
-        try require(
-          response.statusCode == 206
-            && response.value(forHTTPHeaderField: "Content-Range")
-              == "bytes \(start)-\(end)/\(source.sizeBytes)"
-            && response.value(forHTTPHeaderField: "Content-Length") == String(record.size)
-            && (encoding.isEmpty || encoding == "identity"),
-          "Apple did not return the exact requested firmware range.")
-      }
+      var data = Data()
+      data.reserveCapacity(record.size)
+      try await exchange.perform(
+        request,
+        { response in
+          try IPSWHTTPRangeReader.serverError(response)
+          let encoding = response.value(forHTTPHeaderField: "Content-Encoding") ?? ""
+          try require(
+            response.statusCode == 206
+              && response.value(forHTTPHeaderField: "Content-Range")
+                == "bytes \(start)-\(end)/\(source.sizeBytes)"
+              && response.value(forHTTPHeaderField: "Content-Length") == String(record.size)
+              && (encoding.isEmpty || encoding == "identity"),
+            "Apple did not return the exact requested firmware range.")
+        },
+        { chunk in
+          try require(
+            chunk.count <= record.size - data.count, "HTTP response exceeds its admitted length.")
+          data.append(chunk)
+        })
       try require(
         data.count == record.size && data.sha256 == record.sha256,
         "Firmware range size or SHA-256 mismatch.")
@@ -231,15 +248,19 @@ func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async th
       return data
     } catch {
       try Task.checkCancellation()
-      last = error
+      let transient = TransientTransport.isTransient(error)
+      let retries = transient ? TransientTransport.delays.count : 2
+      let retrying = attempt < retries
       FirmwareTransferLog.note(
-        attempt < 2 ? .progress : .error,
+        retrying ? .progress : .error,
         "Firmware range of \(URL(string: source.url).map(FirmwareTransferLog.name) ?? "a source") "
-          + "failed (\(error))" + (attempt < 2 ? "; retrying" : ""))
-      if attempt < 2 { try await Task.sleep(for: .milliseconds(250 * (attempt + 1))) }
+          + "failed (\(error))" + (retrying ? "; retrying" : ""))
+      guard retrying else { throw error }
+      try await exchange.sleep(
+        transient ? TransientTransport.delays[attempt] : .milliseconds(250 * (attempt + 1)))
+      attempt += 1
     }
   }
-  throw last
 }
 
 public func withDeadline<T: Sendable>(
