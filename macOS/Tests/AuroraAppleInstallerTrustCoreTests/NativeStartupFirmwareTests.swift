@@ -269,26 +269,41 @@
           recoveryVersion: "24.1.0.0.0,0"))
     }
 
-    func testAPinnedDefaultBoardSizesThePinnedStubBelowTheFloor() throws {
+    func testAPinnedDefaultBoardInspectsAsItsPreservedFlowsRevalidate() throws {
       let sealed = try NativeInspectionPolicy.sealed()
-      func metadata(_ supported: [String]?) throws -> NativeInstallationMetadata {
-        var template: [String: Any] = [
-          "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
-          "partitions": [["size": "1GiB"]],
-        ]
-        if let supported { template["supported_fw"] = supported }
-        return try NativeInstallationMetadata(
-          data: JSONSerialization.data(withJSONObject: ["os_list": [template]]))
+      let metadata = try NativeInstallationMetadata(
+        data: JSONSerialization.data(withJSONObject: [
+          "os_list": [
+            [
+              "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+              "partitions": [["size": "1GiB"]],
+            ]
+          ]
+        ]))
+      let j615On1483 = NativeInspectionHardware(
+        chipID: 0x8122, bootVersion: "iBoot-10151.140.19", macOSVersion: "14.8.3",
+        recoveryVersion: "23.10.220.0.0,0")
+      let j615On272 = NativeInspectionHardware(
+        chipID: 0x8122, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      for hardware in [j615On1483, j615On2662, j615On272] {
+        let mac = hardware.macOSVersion ?? ""
+        // Reset and Update Boot Loader revalidate with the preserved choice;
+        // inspection must size the same stub or the inventory digest differs.
+        let preserved = try NativeFirmwareSelection.chooseForPreservedInstall(
+          deviceIdentifier: "apple,j615",
+          facts: .init(deviceIdentifier: "apple,j615", hardware: hardware),
+          metadata: metadata, policy: sealed)
+        XCTAssertEqual(
+          try sealed.stubBytes("apple,j615", hardware: hardware, metadata: metadata),
+          preserved.stubBytes, mac)
       }
-      // J615 on macOS 26.6.2 is told to update before it installs 26B123, so
-      // the plan sizes the 26B123 stub, not the 14.8.3 one it could boot today.
       XCTAssertEqual(
-        try sealed.stubBytes("apple,j615", hardware: j615On2662, metadata: metadata(nil)),
-        5_999_951_872)
-      // A release that excludes 27.2 keeps the older stub and its size.
-      XCTAssertEqual(
-        try sealed.stubBytes("apple,j615", hardware: j615On2662, metadata: metadata(["14.8.3"])),
+        try sealed.stubBytes("apple,j615", hardware: j615On1483, metadata: metadata),
         2_499_805_184)
+      XCTAssertEqual(
+        try sealed.stubBytes("apple,j615", hardware: j615On272, metadata: metadata),
+        5_999_951_872)
     }
 
     func testJ514sTakesThePinned26B123StubOnMacOS272AndKeeps1483Below() throws {
