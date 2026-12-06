@@ -341,6 +341,13 @@
                 self.installStartedAt = started
                 self.showPreparation()
               }
+            },
+            statusDetail: { [weak self] detail in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.journal.updateStatusDetail(detail)
+                self.showPreparation()
+              }
             }
           )
           drainJournal(received)
@@ -1014,6 +1021,13 @@
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.journal.prepare(helperStep: step)
+              self.showPreparation()
+            }
+          },
+          statusDetail: { [weak self] detail in
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.journal.updateStatusDetail(detail)
               self.showPreparation()
             }
           }

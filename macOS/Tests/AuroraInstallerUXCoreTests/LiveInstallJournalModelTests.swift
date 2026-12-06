@@ -151,6 +151,76 @@
       XCTAssertTrue(model.checkpoints.isEmpty)
       XCTAssertTrue(model.feed.isEmpty)
       XCTAssertNil(model.completion)
+      XCTAssertNil(model.statusDetail)
+    }
+
+    func testStatusDetailPropagatesWithoutChangingTrustValidatedJournalState() throws {
+      let lines = try JournalFixture.lines()
+      var model = LiveInstallJournalModel()
+      for line in lines.prefix(4) {
+        model.consume(line)
+      }
+      let checkpointsBefore = model.checkpoints
+      let completionBefore = model.completion
+      let feedBefore = model.feed
+      let degradedBefore = model.degraded
+      let rawBefore = model.raw
+
+      model.updateStatusDetail("  Shrinking macOS container (40%)…  ")
+      XCTAssertEqual(model.statusDetail, "Shrinking macOS container (40%)…")
+      XCTAssertEqual(
+        model.display(startedAt: Date()).statusDetail, "Shrinking macOS container (40%)…")
+      XCTAssertEqual(model.checkpoints, checkpointsBefore)
+      XCTAssertEqual(model.completion, completionBefore)
+      XCTAssertEqual(model.feed, feedBefore)
+      XCTAssertEqual(model.degraded, degradedBefore)
+      XCTAssertEqual(model.raw, rawBefore)
+
+      model.updateStatusDetail("   ")
+      XCTAssertNil(model.statusDetail)
+      XCTAssertNil(model.display(startedAt: Date()).statusDetail)
+
+      model.updateStatusDetail("Shrinking macOS container (80%)…")
+      for line in lines.dropFirst(4) {
+        model.consume(line)
+      }
+      XCTAssertEqual(model.completion, .awaitingRecovery)
+      XCTAssertNil(model.display(startedAt: Date()).statusDetail)
+
+      model.reset()
+      XCTAssertNil(model.statusDetail)
+    }
+
+    func testResizeSlowReassuranceOnlyShowsDuringMakingRoomAfterOneMinute() throws {
+      let start = Date(timeIntervalSince1970: 1_000)
+      var model = LiveInstallJournalModel()
+      // During preparation ("Getting ready"), never shown even past 60 s.
+      XCTAssertFalse(model.display(startedAt: start).isMakingRoomOnDisk)
+      XCTAssertFalse(
+        model.display(startedAt: start).showsResizeSlowReassurance(
+          at: start.addingTimeInterval(120)))
+
+      // Once APFS preparation ("Making room on the disk") is active:
+      let lines = try JournalFixture.lines()
+      for line in lines.prefix(4) { model.consume(line) }
+      let duringResize = model.display(startedAt: start)
+      XCTAssertTrue(duringResize.isMakingRoomOnDisk)
+      XCTAssertFalse(duringResize.showsResizeSlowReassurance(at: start.addingTimeInterval(60)))
+      XCTAssertTrue(duringResize.showsResizeSlowReassurance(at: start.addingTimeInterval(61)))
+
+      // Once APFS checkpoint completes and moves to Copying Aurora, hidden again.
+      model.consume(lines[4])
+      let afterResize = model.display(startedAt: start)
+      XCTAssertFalse(afterResize.isMakingRoomOnDisk)
+      XCTAssertFalse(afterResize.showsResizeSlowReassurance(at: start.addingTimeInterval(120)))
+
+      // Reset Linux never shows the macOS shrink reassurance.
+      var resetModel = LiveInstallJournalModel()
+      resetModel.preservesStage1 = true
+      resetModel.consume(lines[0])
+      XCTAssertFalse(
+        resetModel.display(startedAt: start).showsResizeSlowReassurance(
+          at: start.addingTimeInterval(120)))
     }
   }
 

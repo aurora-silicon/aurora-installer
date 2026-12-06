@@ -8,6 +8,121 @@
     case invalidPlan, changedLayout, changedTarget, ambiguousMutation, invalidLabel
   }
 
+  /// Parses `diskutil apfs resizeContainer` standard output lines into short,
+  /// plain-language status updates and drops consecutive duplicates.
+  public struct APFSResizeProgressParser: Sendable {
+    private enum Phase: Sendable {
+      case idle
+      case verifying
+      case shrinking
+      case updatingPartitionMap
+      case finished
+    }
+
+    private var phase: Phase = .idle
+    private var lastStatus: String?
+    private var highestShrinkPercent: Int?
+
+    public init() {}
+
+    /// Consumes one output line (or a `\r`-delimited progress rewrite) and
+    /// returns the new human-readable status string when it changes.
+    public mutating func parse(_ line: String) -> String? {
+      var latest: String?
+      for segment in line.split(whereSeparator: { $0 == "\r" || $0 == "\n" }) {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let status = parseLine(trimmed) else { continue }
+        if status != lastStatus {
+          lastStatus = status
+          latest = status
+        }
+      }
+      return latest
+    }
+
+    private mutating func parseLine(_ line: String) -> String? {
+      if let percent = Self.progressBarPercent(line) {
+        if phase == .verifying {
+          return percent > 0
+            ? "Checking macOS container (\(percent)%)…" : "Checking macOS container…"
+        }
+        phase = .shrinking
+        if let highest = highestShrinkPercent, percent < highest {
+          return nil
+        }
+        if percent > 0 {
+          highestShrinkPercent = percent
+          return "Shrinking macOS container (\(percent)%)…"
+        }
+        return highestShrinkPercent == nil ? "Shrinking macOS container…" : nil
+      }
+
+      if line.hasPrefix("Started APFS operation") {
+        return "Preparing to resize macOS container…"
+      }
+      if line.hasPrefix("Aligning shrink delta") || line.hasPrefix("Determined the minimum size") {
+        return "Aligning container size…"
+      }
+      if line.hasPrefix("Verifying the startup volume")
+        || line.hasPrefix("Verifying storage system")
+        || line.hasPrefix("Verifying allocated space")
+        || line.hasPrefix("Performing fsck_apfs")
+        || line.hasPrefix("Checking the ")
+        || line.hasPrefix("Checking volume")
+      {
+        phase = .verifying
+        return "Checking macOS container…"
+      }
+      if line.hasPrefix("Shrinking APFS Physical Store")
+        || line.hasPrefix("Shrinking APFS data structures")
+        || line.hasPrefix("Shrinking APFS Container")
+      {
+        phase = .shrinking
+        return highestShrinkPercent == nil ? "Shrinking macOS container…" : nil
+      }
+      if line.hasPrefix("Modifying partition map") {
+        phase = .updatingPartitionMap
+        return "Updating partition map…"
+      }
+      if line.hasPrefix("Finished APFS operation") {
+        phase = .finished
+        return "Finished resizing macOS container"
+      }
+      return nil
+    }
+
+    private static func progressBarPercent(_ line: String) -> Int? {
+      guard line.hasPrefix("["), line.hasSuffix("]"), line.contains("%") else { return nil }
+      var highest: Int?
+      var index = line.startIndex
+      while index < line.endIndex {
+        guard line[index].isASCII, line[index].isNumber else {
+          index = line.index(after: index)
+          continue
+        }
+        let start = index
+        while index < line.endIndex, line[index].isASCII, line[index].isNumber {
+          index = line.index(after: index)
+        }
+        if index < line.endIndex, line[index] == "%",
+          let value = Int(line[start..<index]), (0...100).contains(value)
+        {
+          highest = max(highest ?? 0, value)
+        }
+      }
+      return highest
+    }
+  }
+
+  private final class LockedAPFSResizeProgressParser: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parser = APFSResizeProgressParser()
+
+    func parse(_ line: String) -> String? {
+      lock.withLock { parser.parse(line) }
+    }
+  }
+
   /// Right before the resize, macOS can no longer give up the size the person
   /// approved. The layout is the approved one; macOS's own minimum grew.
   public struct ApprovedSpaceShortfall: Error, Equatable, Sendable {
@@ -82,6 +197,8 @@
       ) throws -> Void
     var command: @Sendable ([String]) throws -> Void
     var containerReference: @Sendable (RemovalPartition, RemovalContainer) throws -> String
+    var streamingCommand:
+      (@Sendable ([String], @escaping @Sendable (String) -> Void) throws -> Void)? = nil
 
     static var live: Self {
       let disks = NativeDiskCollector().disks
@@ -133,6 +250,10 @@
             reference.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil
           else { throw NativeStubVolumeError.changedContainer }
           return reference
+        },
+        streamingCommand: { arguments, onLine in
+          _ = try MacRemovalDiskOperator.systemRun(
+            "/usr/sbin/diskutil", arguments, onOutputLine: onLine)
         })
     }
 
@@ -150,6 +271,21 @@
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
     ) throws
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress: (@Sendable (String) -> Void)?
+    ) throws
+  }
+
+  extension NativeAPFSExecuting {
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress _: (@Sendable (String) -> Void)?
+    ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+    }
   }
 
   protocol NativeAPFSPreparing: Sendable {
@@ -254,6 +390,16 @@
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
     ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+        onProgress: nil)
+    }
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap,
+      onProgress: (@Sendable (String) -> Void)?
+    ) throws {
       let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
       try file.transaction {
         let saved = try file.readJournal()
@@ -321,7 +467,24 @@
           try Task.checkCancellation()
           try platform.verifyPartition(source, before.disk)
           let size = source.size - approved.lengthBytes
-          try platform.command(["apfs", "resizeContainer", source.identifier, String(size)])
+          let arguments = ["apfs", "resizeContainer", source.identifier, String(size)]
+          if let streamingCommand = platform.streamingCommand {
+            let parser = LockedAPFSResizeProgressParser()
+            // Capture the task-local log buffer before entering the pipe's GCD callback.
+            let logBuffer = InstallerLog.current
+            let logSecrets = InstallerLog.secrets
+            try streamingCommand(arguments) { line in
+              guard let status = parser.parse(line) else { return }
+              if let logBuffer {
+                logBuffer.append(.progress, source: "diskutil", status, secrets: logSecrets)
+              } else {
+                InstallerLog.progress(status, source: "diskutil")
+              }
+              onProgress?(status)
+            }
+          } else {
+            try platform.command(arguments)
+          }
           available = try platform.snapshot()
           var expected = before
           guard let index = expected.partitions.firstIndex(where: { $0.uuid == source.uuid }) else {

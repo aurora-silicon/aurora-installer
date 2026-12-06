@@ -5,6 +5,98 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativeAPFSPreparationTests: XCTestCase, @unchecked Sendable {
+    func testAPFSResizeProgressParserParsesRealOutputDeduplicatesAndHandlesCarriageReturns() {
+      var parser = APFSResizeProgressParser()
+      let lines = [
+        "Started APFS operation",
+        "Aligning shrink delta to 100,000,000,000 bytes and targeting a new physical store size of 394,384,795,648 bytes",
+        "Determined the minimum size for the targeted physical store of this APFS Container to be 240,123,456,789 bytes",
+        "Resizing APFS Container designated by APFS Container Reference disk3",
+        "The specific APFS Physical Store being resized is disk0s2",
+        "Verifying the startup volume...",
+        "Verifying storage system",
+        "Using live mode",
+        "Performing fsck_apfs -n -x -l /dev/disk0s2",
+        "Checking the container superblock",
+        "Checking volume /dev/rdisk3s1",
+        "Verifying allocated space",
+        "Storage system check exit code is 0",
+        "Shrinking APFS Physical Store disk0s2 from 494,384,795,648 to 394,384,795,648 bytes",
+        "Shrinking APFS data structures",
+        "[ - 0%................................................... ]",
+        "[ / 0%..10%.............................................. ]",
+        "[ | 0%..10%.............................................. ]",
+        "[ + 0%..10%..20%..30%.. ]",
+        "[ \\ 0%..10%..20%..30%..40%.. ]\r[ + 0%..10%..20%..30%..40%..50%.. ]",
+        "[ + 0%..10%..20%.. ]",
+        "Shrinking APFS Container",
+        "Modifying partition map",
+        "Finished APFS operation",
+      ]
+      let updates = lines.compactMap { parser.parse($0) }
+      XCTAssertEqual(
+        updates,
+        [
+          "Preparing to resize macOS container…",
+          "Aligning container size…",
+          "Checking macOS container…",
+          "Shrinking macOS container…",
+          "Shrinking macOS container (10%)…",
+          "Shrinking macOS container (30%)…",
+          "Shrinking macOS container (50%)…",
+          "Updating partition map…",
+          "Finished resizing macOS container",
+        ])
+    }
+
+    func testAPFSResizeProgressParserHandlesStandaloneProgressBarAndIgnoresNoise() {
+      var parser = APFSResizeProgressParser()
+      XCTAssertNil(parser.parse(""))
+      XCTAssertNil(parser.parse("   "))
+      XCTAssertNil(parser.parse("The specific APFS Physical Store being resized is disk0s2"))
+      XCTAssertEqual(
+        parser.parse("[ + 0%..10%..20%..30%.. ]"), "Shrinking macOS container (30%)…")
+      XCTAssertNil(parser.parse("[ - 0%..10%..20%..30%.. ]"))
+    }
+
+    func testResizeStreamsParsedProgressToInstallerLogAndCallback() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let base = fixture.platform
+      var streaming = base
+      streaming.streamingCommand = { arguments, onLine in
+        onLine("Started APFS operation")
+        onLine("Verifying the startup volume...")
+        onLine("Checking the container superblock")
+        onLine("Shrinking APFS data structures")
+        onLine("[ + 0%..10%..20%..30%.. ]")
+        onLine("[ / 0%..10%..20%..30%.. ]")
+        onLine("Finished APFS operation")
+        try base.command(arguments)
+      }
+      let execution = NativeAPFSExecution(
+        package: fixture.package, owner: geteuid(), approved: fixture.approved,
+        metadata: fixture.metadata, firmware: fixture.firmware, platform: streaming)
+      let updates = APFSProgressRecorder()
+      let log = InstallerLogBuffer(capacity: 64)
+      try InstallerLog.$taskBuffer.withValue(log) {
+        try execution.prepareTarget(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.sourceBootstrap,
+          onProgress: { updates.append($0) })
+      }
+      let expected = [
+        "Preparing to resize macOS container…",
+        "Checking macOS container…",
+        "Shrinking macOS container…",
+        "Shrinking macOS container (30%)…",
+        "Finished resizing macOS container",
+      ]
+      XCTAssertEqual(updates.values, expected)
+      let logged = log.snapshot().filter { $0.source == "diskutil" && $0.level == .progress }
+      XCTAssertEqual(logged.map(\.message), expected)
+    }
+
     func testFreeAndResizePathsUseFreshIdentitiesAndCheckpointBeforeContinuation() throws {
       for kind in ["free", "resize"] {
         let fixture = try InputFixture(kind: kind)
@@ -812,5 +904,12 @@
       }
       func remove() { try? FileManager.default.removeItem(at: root) }
     }
+  }
+
+  private final class APFSProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    var values: [String] { lock.withLock { items } }
+    func append(_ item: String) { lock.withLock { items.append(item) } }
   }
 #endif

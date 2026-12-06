@@ -391,6 +391,9 @@
     public let feed: [JournalFeedLine]
     public let degraded: Bool
     public let startedAt: Date
+    /// Short live status detail under the active step, when reported by the
+    /// helper (such as APFS container resize progress).
+    public let statusDetail: String?
 
     public init(
       phaseTitle: String,
@@ -399,7 +402,8 @@
       stepLabels: [String],
       feed: [JournalFeedLine],
       degraded: Bool,
-      startedAt: Date
+      startedAt: Date,
+      statusDetail: String? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stepIndex = stepIndex
@@ -408,6 +412,22 @@
       self.feed = feed
       self.degraded = degraded
       self.startedAt = startedAt
+      self.statusDetail = statusDetail
+    }
+
+    /// Whether the active step is making room on the disk (APFS preparation).
+    public var isMakingRoomOnDisk: Bool {
+      guard stepLabels.indices.contains(stepIndex) else { return false }
+      let completed = stepFractions.indices.contains(stepIndex) && stepFractions[stepIndex] >= 1
+      return !completed && stepLabels[stepIndex] == PlainLanguage.installMakingRoomStep
+    }
+
+    /// Whether to show a calm reassurance note while macOS shrinks its APFS
+    /// container after more than a minute has elapsed.
+    public func showsResizeSlowReassurance(at date: Date) -> Bool {
+      isMakingRoomOnDisk
+        && date.timeIntervalSince(startedAt)
+          > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
   }
 
@@ -646,6 +666,14 @@
       preparation: @escaping @Sendable (String) -> Void,
       startedAt: @escaping @Sendable (Date) -> Void
     ) async throws -> InstallerRestorationResult
+    /// `resumeInstallation`, also reporting live status detail updates for the
+    /// active step (such as APFS resize progress).
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> InstallerRestorationResult
     /// What the helper allows for the saved, failed installation: continuing
     /// it from its last verified step, or setting it aside. Read only; it
     /// never needs a password.
@@ -712,6 +740,16 @@
       journal: @escaping @Sendable (Data) -> Void,
       preparation: @escaping @Sendable (String) -> Void
     ) async throws -> CompletionDisplay
+    /// `execute`, also reporting live status detail updates for the active
+    /// step (such as APFS resize progress).
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay
 
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
@@ -759,6 +797,27 @@
       try await execute(
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
         journal: journal)
+    }
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail _: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal, preparation: preparation)
+    }
+    /// Environments without live status detail report none.
+    public func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void,
+      statusDetail _: @escaping @Sendable (String?) -> Void
+    ) async throws -> InstallerRestorationResult {
+      try await resumeInstallation(journal: journal, preparation: preparation, startedAt: startedAt)
     }
     public func cancelPayloadPrefetchOnQuit() { cancelPayloadPrefetch() }
     public func preparePreservedReinstallPlan(

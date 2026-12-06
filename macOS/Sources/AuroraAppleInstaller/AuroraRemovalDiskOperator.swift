@@ -492,8 +492,13 @@
     /// Runs a fixed tool. With `timeout`, a tool that hasn't finished in that
     /// many seconds is stopped and removal refuses, rather than waiting on a
     /// disk service that stopped answering. A failure quotes the tool's last
-    /// line of standard error.
-    static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
+    /// line of standard error. When `onOutputLine` is provided, each non-empty
+    /// trimmed line of standard output (split on `\n` and `\r`) is delivered
+    /// incrementally while the tool runs.
+    static func systemRun(
+      _ executable: String, _ arguments: [String], timeout: Int? = nil,
+      onOutputLine: (@Sendable (String) -> Void)? = nil
+    )
       throws -> Data
     {
       let limit = 8 * 1_024 * 1_024
@@ -506,7 +511,7 @@
       process.standardOutput = outputPipe
       process.standardError = errorPipe
       process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
+      let output = BoundedStandardErrorCollector(limit: limit, onLine: onOutputLine)
       let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
         try output.start(reading: outputPipe.fileHandleForReading)

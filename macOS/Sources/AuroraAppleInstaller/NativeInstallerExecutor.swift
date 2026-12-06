@@ -372,8 +372,11 @@
         }
         do {
           try InstallerPerformance.measure("apfs_preparation") {
+            let recorder = InstallerTimingRecorder.current
+            defer { recorder?.detail(nil) }
             try preparedAPFS.prepareTarget(
-              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+              onProgress: { recorder?.detail($0) })
           }
           try await InstallerPerformance.measuring("stub_files") {
             try await preparedStubFiles.prepare(

@@ -1094,6 +1094,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     preparation: @escaping @Sendable (String) -> Void,
     startedAt: @escaping @Sendable (Date) -> Void
   ) async throws -> InstallerRestorationResult {
+    try await resumeInstallation(
+      journal: journal, preparation: preparation, startedAt: startedAt, statusDetail: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> InstallerRestorationResult {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     let store = try Self.pendingJobStore()
@@ -1110,8 +1120,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
-    let snapshot = try await client.observeJob(
-      hint, otherBuild: true, preparation: preparation, startedAt: startedAt)
+    let snapshot = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+      try await client.observeJob(
+        hint, otherBuild: true, preparation: preparation, startedAt: startedAt)
+    }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
       return .requiresRecoveryAuthorization
@@ -1225,7 +1237,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   ) async throws -> CompletionDisplay {
     try await execute(
       operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
-      journal: journal, preparation: { _ in })
+      journal: journal, preparation: { _ in }, statusDetail: { _ in })
   }
 
   func execute(
@@ -1235,10 +1247,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     journal: @escaping @Sendable (Data) -> Void,
     preparation: @escaping @Sendable (String) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      journal: journal, preparation: preparation, statusDetail: { _ in })
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
-      return try await retryPendingRecovery(authorization: authorization, journal: journal)
+      return try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await retryPendingRecovery(authorization: authorization, journal: journal)
+      }
     }
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
@@ -1289,30 +1316,32 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return "The installation service reported: \(error)"
     }
     do {
-      progress = try await InstallerLog.redacting(authorization, failure: failure) {
-        switch operation {
-        case .install:
-          try await coordinator.execute(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
-        case .updateBootLoader:
-          throw InstallerAppError.approvalUnavailable
-        case .retryRecoveryAuthorization:
-          try await coordinator.retryRecoveryAuthorization(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
+      progress = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await InstallerLog.redacting(authorization, failure: failure) {
+          switch operation {
+          case .install:
+            try await coordinator.execute(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          case .updateBootLoader:
+            throw InstallerAppError.approvalUnavailable
+          case .retryRecoveryAuthorization:
+            try await coordinator.retryRecoveryAuthorization(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          }
         }
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
