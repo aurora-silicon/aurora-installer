@@ -237,6 +237,8 @@ func fetchRange(
             chunk.count <= record.size - data.count, "HTTP response exceeds its admitted length.")
           data.append(chunk)
         })
+      // A connection that closed early without an error is a lost connection.
+      if data.count < record.size { throw URLError(.networkConnectionLost) }
       try require(
         data.count == record.size && data.sha256 == record.sha256,
         "Firmware range size or SHA-256 mismatch.")
