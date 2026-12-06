@@ -149,7 +149,7 @@
 
     // MARK: Every channel's catalog declares that channel
 
-    func testStableAndRCRefuseACatalogThatDeclaresNoChannel() async throws {
+    func testStableRCAndTestingRefuseACatalogThatDeclaresNoChannel() async throws {
       // The signature covers the channel only when the catalog declares it.
       // Without it the same signed bytes verify on every channel.
       let configuration = try configuration()
@@ -157,7 +157,7 @@
         JSONSerialization.jsonObject(with: modelCatalog(devices: [thisMac])) as? [String: Any])
       object["channel"] = nil
       let undeclared = try JSONSerialization.data(withJSONObject: object)
-      for channel in [ReleaseChannel.stable, .rc] {
+      for channel in [ReleaseChannel.stable, .rc, .testing] {
         for payload in [undeclared, emptyCatalog(sequence: 5, channel: nil)] {
           let value = coordinator(serving: [
             configuration.catalogURL(for: channel): try envelope(payload)
@@ -191,17 +191,19 @@
       }
     }
 
-    func testAnUndeclaredLegacyDeliveryIsTestingOnly() async throws {
-      // The published development deliveries predate the channel field. They
-      // stay readable on Testing and nowhere else.
+    func testAnUndeclaredLegacyDeliveryIsRefusedEverywhere() async throws {
+      // Every published Testing delivery now declares `channel: testing`; an
+      // undeclared catalog of the former development delivery lineage fails
+      // verification on Testing, Stable and RC, and reads as unpublished on Edge.
       let configuration = try configuration()
       let legacy = try legacyDevelopmentCatalog()
-      let testing = coordinator(serving: [
-        configuration.catalogURL(for: .testing): try envelope(legacy)
-      ])
-      let accepted = await availability(testing, configuration, .testing)
-      XCTAssertEqual(accepted, .available)
-      for channel in [ReleaseChannel.stable, .rc] {
+      for channel in [ReleaseChannel.stable, .rc, .testing] {
+        XCTAssertThrowsError(
+          try ReleaseCatalogChannelPolicy.validate(payload: legacy, channel: channel)
+        ) {
+          XCTAssertEqual(
+            $0 as? InstallerReleaseConfigurationError, .invalidCatalogChannel, channel.rawValue)
+        }
         let value = coordinator(serving: [
           configuration.catalogURL(for: channel): try envelope(legacy)
         ])
@@ -215,9 +217,7 @@
       XCTAssertEqual(unavailable, .notPublished)
     }
 
-    func testAnUndeclaredEmptyCatalogIsNotALegacyTestingDelivery() async throws {
-      // The Testing exception is for a delivery that lists its models. An
-      // empty catalog signed for no channel is not one.
+    func testAnEmptyTestingCatalogMustDeclareTesting() async throws {
       let configuration = try configuration()
       let value = coordinator(serving: [
         configuration.catalogURL(for: .testing): try envelope(
@@ -401,85 +401,22 @@
         edge, EdgeCatalogCheck(availability: .checkFailed(.network), qualifiesThisMac: false))
     }
 
-    func testLegacyTestingRequiresTheSignedDevelopmentDeliveryLineage() async throws {
+    func testTestingRefusesNonStringChannelDeclarations() async throws {
       let configuration = try configuration()
       var object = try XCTUnwrap(
         JSONSerialization.jsonObject(with: modelCatalog(devices: [thisMac])) as? [String: Any])
-      object["channel"] = nil
-      let arbitrary = try JSONSerialization.data(withJSONObject: object)
+      object["channel"] = 5
+      let payload = try JSONSerialization.data(withJSONObject: object)
+      XCTAssertThrowsError(
+        try ReleaseCatalogChannelPolicy.validate(payload: payload, channel: .testing)
+      ) {
+        XCTAssertEqual($0 as? InstallerReleaseConfigurationError, .invalidCatalogChannel)
+      }
       let bad = coordinator(serving: [
-        configuration.catalogURL(for: .testing): try envelope(arbitrary)
+        configuration.catalogURL(for: .testing): try envelope(payload)
       ])
       let rejected = await availability(bad, configuration, .testing)
       XCTAssertEqual(rejected, .checkFailed(.verification))
-      var models = try XCTUnwrap(object["models"] as? [[String: Any]])
-      models[0]["installationProfile"] = "fedora-kde"
-      models[0]["evidenceRevision"] = "image-build-41"
-      models[0]["payloadArtifact"] = [
-        "sourceURL": "https://github.com/aurora-silicon/fedora-aurora/releases/download/"
-          + "payload-fedora-kde-41/payload.zip",
-        "fileName": "payload.zip", "sizeBytes": 1,
-      ]
-      object["models"] = models
-      let legacy = coordinator(serving: [
-        configuration.catalogURL(for: .testing): try envelope(
-          JSONSerialization.data(withJSONObject: object))
-      ])
-      let accepted = await availability(legacy, configuration, .testing)
-      XCTAssertEqual(accepted, .available)
-    }
-
-    func testUndeclaredTestingCatalogsMatchTheReleasePreparationVectors() throws {
-      // scripts/tests/test_distribution_release.py runs the same vectors
-      // through prepare-distribution-release.py, so a bundled default that the
-      // release preparation accepts is one this policy accepts, and back.
-      let fixtures = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
-      let data = try Data(
-        contentsOf: fixtures.appendingPathComponent("legacy-testing-catalog-vectors.json"))
-      let vectors = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-      let cases = try XCTUnwrap(vectors["cases"] as? [[String: Any]])
-      XCTAssertFalse(cases.isEmpty)
-      for vector in cases {
-        let name = try XCTUnwrap(vector["name"] as? String)
-        let accepted = try XCTUnwrap(vector["acceptedAsTesting"] as? Bool)
-        let catalog: [String: Any] = [
-          "schemaVersion": 5, "sequence": 1, "issuedAt": "2026-09-01T00:00:00Z",
-          "models": try XCTUnwrap(vector["models"] as? [Any]),
-        ]
-        let payload = try JSONSerialization.data(withJSONObject: catalog)
-        do {
-          try ReleaseCatalogChannelPolicy.validate(payload: payload, channel: .testing)
-          XCTAssertTrue(accepted, name)
-        } catch {
-          XCTAssertFalse(accepted, name)
-          XCTAssertEqual(
-            error as? InstallerReleaseConfigurationError, .invalidCatalogChannel, name)
-        }
-      }
-    }
-
-    func testADebianTestingCatalogMustDeclareItsChannel() async throws {
-      // Debian has no Testing catalogs from before the channel field, so the
-      // legacy development lineage never admits one that lacks it.
-      let configuration = try configuration()
-      var object = try XCTUnwrap(
-        JSONSerialization.jsonObject(with: modelCatalog(devices: [thisMac])) as? [String: Any])
-      object["channel"] = nil
-      var models = try XCTUnwrap(object["models"] as? [[String: Any]])
-      models[0]["installationProfile"] = "debian-kde"
-      models[0]["evidenceRevision"] = "image-build-41"
-      models[0]["payloadArtifact"] = [
-        "sourceURL": "https://github.com/aurora-silicon/debian-aurora/releases/download/"
-          + "payload-debian-kde-41/payload.zip",
-        "fileName": "payload.zip", "sizeBytes": 1,
-      ]
-      object["models"] = models
-      let coordinator = coordinator(serving: [
-        configuration.catalogURL(for: .testing): try envelope(
-          JSONSerialization.data(withJSONObject: object))
-      ])
-      let result = await availability(coordinator, configuration, .testing)
-      XCTAssertEqual(result, .checkFailed(.verification))
     }
 
     func testEachChannelReportsItsOwnStateFromItsSignedCatalog() async throws {

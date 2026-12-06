@@ -47,6 +47,7 @@
         NativeSourceBootstrap
     private let prepareRecoveryTemplate:
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
+    private let retireAbandonedAPFSStartJournal: @Sendable (ImportedEngineHandoffPackage) -> Bool
 
     public init(
       restoreImageRequirement: String? = RestoreImageHelper.requirement(
@@ -73,6 +74,10 @@
         try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
       }
       prepareRecoveryTemplate = { try NativeRecoveryTemplate.prepare(package: $0) }
+      retireAbandonedAPFSStartJournal = { package in
+        NativeAPFSStartJournalRetirement.retireIfAbandonedAndUnmutated(
+          for: package, in: package.packageURL.deletingLastPathComponent())
+      }
     }
 
     init(
@@ -105,7 +110,9 @@
         },
       prepareRecoveryTemplate:
         @escaping @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate =
-        { try NativeRecoveryTemplate.prepare(package: $0) }
+        { try NativeRecoveryTemplate.prepare(package: $0) },
+      retireAbandonedAPFSStartJournal:
+        (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) {
       self.effectiveUserID = effectiveUserID
       self.expectedFileOwnerID = expectedFileOwnerID
@@ -125,6 +132,13 @@
       self.validatePayload = validatePayload
       self.validateSourceOwner = validateSourceOwner
       self.prepareRecoveryTemplate = prepareRecoveryTemplate
+      self.retireAbandonedAPFSStartJournal =
+        retireAbandonedAPFSStartJournal
+        ?? { package in
+          NativeAPFSStartJournalRetirement.retireIfAbandonedAndUnmutated(
+            for: package, in: package.packageURL.deletingLastPathComponent(),
+            owner: expectedFileOwnerID())
+        }
     }
 
     public func execute(
@@ -149,6 +163,9 @@
       // partitions, and the stub records its own state for Recovery.
       if operation == .updateStage1 {
         return try await updateStage1(package, authorization: authorization)
+      }
+      if operation == .install, package.installationIntent == .fresh {
+        _ = retireAbandonedAPFSStartJournal(package)
       }
       let journal = try preparePersistentJournal(for: package)
       // Only an older installer's retired engine could repair an installed
@@ -817,23 +834,17 @@
         || isRecoveryAuthorizationRetryEligible(journal: journal, identity: retryIdentity)
     }
 
-    /// A failed job may be set aside only when its journal verifies as this
-    /// plan's and no process still holds the journal lease. A reset's journal
-    /// must also decode as a preserved reinstall. The journal itself is kept,
-    /// and with it the evidence that lets removal undo a partial install.
+    /// A failed or interrupted job may be set aside only when no process still
+    /// holds the journal lease and the journal either is empty (proving no
+    /// mutation began), proves no mutation for this plan, or verifies as this
+    /// plan's. A reset's mutated journal must also decode as a preserved
+    /// reinstall. The journal itself is kept, and with it the evidence that
+    /// lets removal undo a partial install.
     func canAbandonFailedJob(_ identity: InstallerJobPlanIdentity, in directory: URL) -> Bool {
       guard
         let journal = EngineJournalLocator.journalURL(
-          workingDirectory: directory, bindingDigest: identity.bindingDigest),
-        let transcript = try? readTranscript(journal),
-        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(transcript),
-        let plan = validated.plan, plan.planDigest == identity.planDigest,
-        validated.deviceIdentifier == identity.deviceIdentifier,
-        plan.storeIdentifier == identity.storeIdentifier
+          workingDirectory: directory, bindingDigest: identity.bindingDigest)
       else { return false }
-      if plan.candidateKind == "reinstall" {
-        return preservedRetryEligible(journal: journal, identity: identity)
-      }
       let descriptor = Darwin.open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
       guard descriptor >= 0 else { return false }
       defer { Darwin.close(descriptor) }
@@ -843,9 +854,39 @@
         opened.st_mode & S_IFMT == S_IFREG, opened.st_uid == expectedFileOwnerID(),
         opened.st_mode & 0o077 == 0, opened.st_nlink == 1,
         opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
+        opened.st_size >= 0, opened.st_size <= Self.maximumTranscriptBytes,
         flock(descriptor, LOCK_EX | LOCK_NB) == 0
       else { return false }
       defer { _ = flock(descriptor, LOCK_UN) }
+      var locked = stat()
+      guard fstat(descriptor, &locked) == 0,
+        locked.st_size >= 0, locked.st_size <= Self.maximumTranscriptBytes
+      else { return false }
+      if locked.st_size == 0 {
+        return true
+      }
+      let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+      guard let transcript = try? handle.readToEnd(),
+        transcript.count == Int(locked.st_size),
+        transcript.last == 0x0A,
+        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      else { return false }
+      if NativeInstallAdmission.provesNoMutation(transcript) {
+        return validated.deviceIdentifier == identity.deviceIdentifier
+          && (validated.inventory.map { $0.systemStoreIdentifier == identity.storeIdentifier }
+            ?? true)
+          && (validated.plan.map {
+            $0.planDigest == identity.planDigest && $0.storeIdentifier == identity.storeIdentifier
+          } ?? true)
+      }
+      guard let plan = validated.plan, plan.planDigest == identity.planDigest,
+        validated.deviceIdentifier == identity.deviceIdentifier,
+        plan.storeIdentifier == identity.storeIdentifier
+      else { return false }
+      if plan.candidateKind == "reinstall" {
+        return preservedRetrySnapshotValid(
+          transcript: transcript, journal: journal, identity: identity)
+      }
       return true
     }
 
@@ -889,10 +930,10 @@
       return true
     }
 
-    private func preservedRetryEligible(
-      journal: URL, identity: InstallerJobPlanIdentity
+    private func preservedRetrySnapshotValid(
+      transcript: Data, journal: URL, identity: InstallerJobPlanIdentity
     ) -> Bool {
-      guard let transcript = try? readTranscript(journal),
+      guard
         let snapshot = try? NativePreservedInstallJournalSnapshot.decode(
           transcript, identity: identity,
           evidence: { try readCheckpointEvidence(journal: journal, identifier: $0) }),
@@ -901,6 +942,15 @@
           journal: journal, identifier: "preserved-install-conf"),
         let parsed = try? InstallConf.parse(configuration),
         parsed.serializedData == configuration
+      else { return false }
+      return true
+    }
+
+    private func preservedRetryEligible(
+      journal: URL, identity: InstallerJobPlanIdentity
+    ) -> Bool {
+      guard let transcript = try? readTranscript(journal),
+        preservedRetrySnapshotValid(transcript: transcript, journal: journal, identity: identity)
       else { return false }
       let descriptor = Darwin.open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
       guard descriptor >= 0 else { return false }

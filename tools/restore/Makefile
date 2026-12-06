@@ -8,7 +8,7 @@ install:
 	install -Dm0644 aurora_restore.py $(DESTDIR)$(LIBDIR)/aurora_restore.py
 	install -Dm0644 apple_remote.py $(DESTDIR)$(LIBDIR)/apple_remote.py
 	install -Dm0644 $(REPO)/tools/whole-disk/aurora_whole_disk.py $(DESTDIR)$(LIBDIR)/aurora_whole_disk.py
-	install -Dm0644 $(REPO)/tools/wifi-firmware/apfs_ro.py $(DESTDIR)$(LIBDIR)/apfs_ro.py
+	install -Dm0644 $(REPO)/asahi_firmware/apfs_ro.py $(DESTDIR)$(LIBDIR)/apfs_ro.py
 	install -d $(DESTDIR)$(PREFIX)/bin
 	printf '#!/bin/sh\nexec %s -I %s/aurora_restore.py "$$@"\n' '$(PYTHON)' '$(LIBDIR)' \
 		> $(DESTDIR)$(PREFIX)/bin/aurora-restore

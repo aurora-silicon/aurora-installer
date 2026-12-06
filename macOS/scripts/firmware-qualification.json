@@ -51,6 +51,13 @@
           ],
           "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
         },
+        "j514s": {
+          "kernel": "7.3.0-7-aurora (1675a62307d2)",
+          "distributions": [
+            "debian"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/1675a62307d2a1033e06be35d8b2a97b06600701"
+        },
         "j615": {
           "kernel": "7.3.0-53 (1675a62307d2)",
           "distributions": [

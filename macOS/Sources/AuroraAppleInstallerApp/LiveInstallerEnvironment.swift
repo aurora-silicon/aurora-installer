@@ -1086,6 +1086,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
     -> InstallerRestorationResult
   {
+    try await resumeInstallation(journal: journal, preparation: { _ in }, startedAt: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void
+  ) async throws -> InstallerRestorationResult {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     let store = try Self.pendingJobStore()
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
@@ -1100,7 +1110,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
-    let snapshot = try await client.observeJob(hint, otherBuild: true)
+    let snapshot = try await client.observeJob(
+      hint, otherBuild: true, preparation: preparation, startedAt: startedAt)
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
       return .requiresRecoveryAuthorization
@@ -1133,9 +1144,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       try await client.waitForHelper(attempts: 10)
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
-      if snapshot.recoveryRetryAvailable { _ = try requireMatchingJobDevice(snapshot) }
+      let retryAvailable =
+        snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: snapshot.recoveryRetryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
@@ -1223,6 +1235,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     journal: @escaping @Sendable (Data) -> Void,
     preparation: @escaping @Sendable (String) -> Void
   ) async throws -> CompletionDisplay {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
       return try await retryPendingRecovery(authorization: authorization, journal: journal)
     }
@@ -1739,5 +1753,36 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
+  }
+}
+
+/// Prevents App Nap, idle sleep, and silent termination while the app drives
+/// or observes an active installation.
+private final class InstallerActivityToken: @unchecked Sendable {
+  private let lock = NSLock()
+  private var token: (any NSObjectProtocol)?
+
+  init(reason: String) {
+    token = ProcessInfo.processInfo.beginActivity(
+      options: [
+        .userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled,
+        .automaticTerminationDisabled,
+      ],
+      reason: reason
+    )
+  }
+
+  deinit {
+    end()
+  }
+
+  func end() {
+    let active = lock.withLock { () -> (any NSObjectProtocol)? in
+      defer { token = nil }
+      return token
+    }
+    if let active {
+      ProcessInfo.processInfo.endActivity(active)
+    }
   }
 }

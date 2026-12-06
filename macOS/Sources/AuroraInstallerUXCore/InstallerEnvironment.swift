@@ -638,6 +638,14 @@
     func hasPendingInstallation() throws -> Bool
     func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
       -> InstallerRestorationResult
+    /// `resumeInstallation`, also reporting the helper's preparation steps and
+    /// when the job originally started so a reattached window keeps its elapsed
+    /// timer and preparation progress.
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult
     /// What the helper allows for the saved, failed installation: continuing
     /// it from its last verified step, or setting it aside. Read only; it
     /// never needs a password.
@@ -778,6 +786,13 @@
       -> InstallerRestorationResult
     {
       throw InstallerJobError.unavailable
+    }
+    public func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation _: @escaping @Sendable (String) -> Void,
+      startedAt _: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult {
+      try await resumeInstallation(journal: journal)
     }
     public func pendingInstallationOptions() async -> InstallerPendingOptions {
       InstallerPendingOptions()

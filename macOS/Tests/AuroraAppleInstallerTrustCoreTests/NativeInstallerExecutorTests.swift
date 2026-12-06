@@ -582,6 +582,61 @@
       }
     }
 
+    func testExecutorInvokesAbandonedAPFSStartRetirementOnlyOnFreshInstall() async throws {
+      final class CallRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var calls: Int { lock.withLock { count } }
+        func record() { lock.withLock { count += 1 } }
+      }
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(pendingDisk: true), evidence: [:],
+        for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: fixture.root, bindingDigest: fixture.package.bindingDigest))
+      let recorder = CallRecorder()
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        firmwarePreparer: FirmwareMarker(url: fixture.root.appendingPathComponent("fw")),
+        apfsPreparer: NativeAPFSFixture(marker: apfs),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")),
+        retireAbandonedAPFSStartJournal: { _ in
+          recorder.record()
+          try? FileManager.default.removeItem(at: journal)
+          return true
+        })
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertEqual(recorder.calls, 1)
+
+      // Recovery retry never invokes abandoned APFS-start retirement.
+      _ = try? await executor.execute(
+        fixture.package, authorization: try machineOwnerAuthorization(),
+        operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(recorder.calls, 1)
+    }
+
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
       enum Probe: Error {
         case plain
@@ -797,6 +852,45 @@
       XCTAssertFalse(
         executor.canResumeInterruptedRecoveryAuthorization(
           identity, in: fixture.package.packageURL.deletingLastPathComponent()))
+    }
+
+    func testZeroByteAndPreMutationJournalsCanBeAbandonedOnlyWhenUnlocked() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let workingDirectory = fixture.package.packageURL.deletingLastPathComponent()
+      let identity = InstallerJobPlanIdentity(package: fixture.package)
+      let executor = fixtureExecutor(effectiveUserID: { 0 })
+
+      // 0-byte journal: provably unmutated once flock confirms no live writer.
+      try writeRetainedJournal(Data(), evidence: [:], for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory, bindingDigest: fixture.package.bindingDigest))
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      let descriptor = open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(descriptor, 0)
+      defer { close(descriptor) }
+      XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(identity, in: workingDirectory),
+        "held journal lease must refuse abandon even when 0 bytes")
+      XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      // Pre-mutation journal (inspection/inventory/plan only) verifies identity and flock.
+      let preMutation = try NativeAdmissionTestData.journal()
+      try preMutation.write(to: journal)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(
+          InstallerJobPlanIdentity(
+            bindingDigest: identity.bindingDigest,
+            planDigest: String(repeating: "c", count: 64),
+            deviceIdentifier: identity.deviceIdentifier,
+            storeIdentifier: identity.storeIdentifier),
+          in: workingDirectory))
     }
 
     func testUnsafeExistingJournalDirectoryIsRejected() async throws {
@@ -1097,7 +1191,9 @@
       rejectPayload: Bool = false,
       rejectFirmwareSelection: NativeFirmwareSelectionError? = nil,
       rejectSourceOwner: Bool = false,
-      sourceOwnerError: (any Error & Sendable)? = nil
+      sourceOwnerError: (any Error & Sendable)? = nil,
+      retireAbandonedAPFSStartJournal:
+        (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) -> NativeInstallerExecutor {
       NativeInstallerExecutor(
         effectiveUserID: effectiveUserID, expectedFileOwnerID: expectedFileOwnerID,
@@ -1137,7 +1233,8 @@
           try Data("{}".utf8).write(to: manifest)
           return PreparedNativeRecoveryTemplate(
             directory: directory, app: app, manifest: manifest, requirement: "fixture")
-        })
+        },
+        retireAbandonedAPFSStartJournal: retireAbandonedAPFSStartJournal)
     }
 
     private func makeFixture(

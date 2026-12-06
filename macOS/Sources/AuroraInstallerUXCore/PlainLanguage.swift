@@ -329,6 +329,8 @@
         """
     }
     public static let shutdownConfirmationAction = "Shut Down"
+    /// The Recovery hand-off's confirmation also prepares the installation.
+    public static let prepareAndShutDownConfirmationAction = "Prepare and Shut Down Now"
     public static let mediaHeadline = "Connect the installation media"
 
     /// Numbered plain-language steps for the signed `requiredHumanSteps`

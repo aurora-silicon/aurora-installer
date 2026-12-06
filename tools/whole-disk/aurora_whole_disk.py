@@ -46,8 +46,8 @@ import zlib
 
 _here = os.path.dirname(os.path.abspath(__file__))
 # Installed: apfs_ro.py sits beside this file. In the repository it is
-# tools/wifi-firmware/apfs_ro.py.
-sys.path[:0] = [_here, os.path.join(_here, "..", "wifi-firmware")]
+# asahi_firmware/apfs_ro.py.
+sys.path[:0] = [_here, os.path.join(_here, "..", "..", "asahi_firmware")]
 import apfs_ro  # noqa: E402
 
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"

@@ -1,6 +1,7 @@
 #if os(macOS)
   import Foundation
   import Darwin
+  import IOKit.pwr_mgt
   import RecoveryAccountCore
 
   public enum EngineHandoffOperation: String, Equatable, Sendable {
@@ -140,6 +141,13 @@
         if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
       }
     }
+
+    var isIdle: Bool {
+      lock.withLock {
+        if case .idle = phase { return true }
+        return false
+      }
+    }
   }
 
   /// Whether the helper has started retiring; read without the server's actor.
@@ -162,6 +170,8 @@
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
     private let espDisks: any InstallConfESPDiskOperating
     private let selfUninstaller: any HelperSelfUninstalling
+    private let retirementCollect:
+      @Sendable () throws -> NativeAPFSStartJournalRetirement.LiveDiskFacts
     /// Jobs and replacement share this state; see `HelperWorkState`.
     nonisolated let work: HelperWorkState
     nonisolated let jobs: InstallerJobRegistry
@@ -196,6 +206,7 @@
       }
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
+      retirementCollect = { try NativeAPFSStartJournalRetirement.LiveDiskFacts.live() }
     }
 
     init(
@@ -209,7 +220,13 @@
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
       work: HelperWorkState = HelperWorkState(),
-      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil
+      retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
+      currentBootSessionUUID: (@Sendable () -> String?)? = nil,
+      currentBootTime: (@Sendable () -> Date?)? = nil,
+      retirementCollect:
+        @escaping @Sendable () throws -> NativeAPFSStartJournalRetirement.LiveDiskFacts = {
+          try NativeAPFSStartJournalRetirement.LiveDiskFacts.live()
+        }
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
@@ -217,12 +234,14 @@
       self.selfUninstaller = selfUninstaller
       self.work = work
       jobs = InstallerJobRegistry(
-        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility)
+        workingDirectory: workingDirectory, work: work, retryEligibility: retryEligibility,
+        currentBootSessionUUID: currentBootSessionUUID, currentBootTime: currentBootTime)
       importer = EngineHandoffPackageImporter()
       self.removalDisks = removalDisks
       self.removalCollect = removalCollect
       self.removalAdminValidator = removalAdminValidator
       self.espDisks = espDisks
+      self.retirementCollect = retirementCollect
     }
 
     /// Run once when the helper starts, before it accepts a connection:
@@ -230,6 +249,22 @@
     /// removed. Each holds a full payload.
     public nonisolated func removeUnusedImports() {
       jobs.removeUnusedPackages()
+    }
+
+    nonisolated func retireUnmutatedAPFSStartJournal(
+      for identity: InstallerJobPlanIdentity, retirement: UUID
+    ) {
+      _ = NativeAPFSStartJournalRetirement.retireAfterAbandonIfUnmutated(
+        identity: identity, in: workingDirectory, retirement: retirement,
+        collect: retirementCollect)
+    }
+
+    /// Run once when the helper starts, before it accepts a connection:
+    /// orphaned `native-recovery-*` staging directories are removed only when
+    /// no active or same-boot interrupted job holds the helper's work state.
+    public nonisolated func removeOrphanedRecoveryStaging() {
+      guard work.isIdle else { return }
+      NativeRecoveryTemplate.removeOrphanedStagingDirectories(in: workingDirectory)
     }
 
     /// Called only after a successful completion reply has been sent. A
@@ -486,6 +521,8 @@
       identifier: UUID,
       installConf: InstallConf
     ) async throws -> (Data, InstallConfHandoff) {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer running installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       // The job's log takes every line logged while it runs, without the
@@ -541,6 +578,8 @@
     func retryRegisteredJob(identifier: UUID, authorization: MachineOwnerAuthorization) async throws
       -> (Data, InstallConfHandoff)
     {
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer retrying installation")
+      defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
       return try await InstallerLog.logging(
@@ -1057,7 +1096,22 @@
         if let cleanup = try jobs.abandon(request, initiatingUID: initiatingUID) {
           try? FileManager.default.removeItem(at: cleanup)
         }
-        reply(try JSONEncoder().encode(snapshot), nil)
+        let encoded = try JSONEncoder().encode(snapshot)
+        if snapshot.phase == .failed, let identity = snapshot.plan,
+          !server.isRetiring, (try? server.work.beginJob()) != nil
+        {
+          let server = server
+          let retirement = request.ticket.identifier
+          Task.detached {
+            do {
+              defer { server.work.endJob() }
+              server.retireUnmutatedAPFSStartJournal(for: identity, retirement: retirement)
+            }
+            reply(encoded, nil)
+          }
+        } else {
+          reply(encoded, nil)
+        }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))
       }
@@ -1246,6 +1300,41 @@
         server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier)
       connection.activate()
       return true
+    }
+  }
+
+  /// Holds an IOKit no-idle-sleep assertion while the helper runs a long
+  /// installation job, so idle sleep cannot suspend disk operations even when
+  /// the GUI is not open.
+  private final class HelperIdleSleepAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var assertionID = IOPMAssertionID(0)
+    private var held = false
+
+    init(reason: String) {
+      var identifier = IOPMAssertionID(0)
+      let created = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypeNoIdleSleep as CFString,
+        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+        reason as CFString,
+        &identifier
+      )
+      guard created == kIOReturnSuccess else { return }
+      assertionID = identifier
+      held = true
+    }
+
+    deinit {
+      release()
+    }
+
+    func release() {
+      lock.lock()
+      defer { lock.unlock() }
+      guard held else { return }
+      IOPMAssertionRelease(assertionID)
+      held = false
+      assertionID = IOPMAssertionID(0)
     }
   }
 #endif

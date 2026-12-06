@@ -59,6 +59,7 @@ do {
     selfUninstaller: LaunchdHelperSelfUninstaller()
   )
   server.removeUnusedImports()
+  server.removeOrphanedRecoveryStaging()
   let delegate = try AuthenticatedEngineXPCListenerDelegate(
     clientCodeSigningRequirement: clientRequirement,
     server: server
