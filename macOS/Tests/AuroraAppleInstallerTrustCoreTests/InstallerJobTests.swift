@@ -627,6 +627,47 @@
       XCTAssertEqual(calls, 3)
     }
 
+    func testARunningJobOutlastsAHelperThatStopsAnsweringButNotOneThatIsGone() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil)
+      }
+      typealias Answer = Result<InstallerJobSnapshot, any Error>
+      let running: Answer = .success(snapshot(.running))
+      let timeout: Answer = .failure(EngineXPCSubmissionError.helperUnresponsive)
+      let refused: Answer = .failure(EngineXPCSubmissionError.connectionFailed)
+      // macOS stalls the helper well past eight status timeouts, then it answers.
+      var script: [Answer] = [running]
+      script += Array(repeating: timeout, count: 20)
+      script.append(.success(snapshot(.succeeded)))
+      let stalled = JobObservationFixture(responses: script)
+      let result = try await InstallerJobObservation.wait(
+        fetch: { _ in try await stalled.next() }, sleep: { _ in })
+      XCTAssertEqual(result.phase, .succeeded)
+      let stalledCalls = await stalled.calls
+      XCTAssertEqual(stalledCalls, 22)
+
+      // Before any snapshot nothing says the job runs, and refused connections
+      // stay bounded either way.
+      let unanswered: [[Answer]] = [
+        Array(repeating: timeout, count: 9), [running] + Array(repeating: refused, count: 9),
+      ]
+      for responses in unanswered {
+        let source = JobObservationFixture(responses: responses)
+        do {
+          _ = try await InstallerJobObservation.wait(
+            fetch: { _ in try await source.next() }, sleep: { _ in })
+          XCTFail("Expected the helper to be reported unavailable")
+        } catch { XCTAssertEqual(error as? InstallerJobError, .unavailable) }
+      }
+    }
+
     func testUnresolvedAdmissionIsBoundedAndNeverReportedAsNotAdmitted() async throws {
       let source = JobObservationFixture(
         responses: Array(
