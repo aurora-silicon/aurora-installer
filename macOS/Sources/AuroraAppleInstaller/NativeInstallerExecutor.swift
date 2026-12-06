@@ -202,6 +202,9 @@
               ?? "The preserved installation did not complete.")
         }
       }
+      if operation == .install, package.installationIntent == .fresh {
+        _ = apfsPreparer.retireCompletedJournalIfRemoved(package, journal: journal)
+      }
       let resumesNativePreparation =
         operation == .retryRecoveryAuthorization
         && nativeDiskPreparationRetryEligible(

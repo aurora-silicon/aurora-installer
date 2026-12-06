@@ -156,6 +156,16 @@
     func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
       any NativeAPFSExecuting
     )?
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+  }
+
+  extension NativeAPFSPreparing {
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+    {
+      false
+    }
   }
 
   struct NativeAPFSPreparer: NativeAPFSPreparing {
@@ -186,6 +196,38 @@
       // their separate native ports; never reinterpret either as fresh space.
       guard package.installationIntent == .fresh else { return nil }
       try Task.checkCancellation()
+      let execution = try buildExecution(package)
+      // Preserve the early archive-opening gate that preceded APFS work in the
+      // backend. This is a bounded ZIP index read, never a whole restore fetch.
+      try await admitRestore(execution.firmware.sourceURL)
+      try Task.checkCancellation()
+      return execution
+    }
+
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+    {
+      guard package.installationIntent == .fresh else { return false }
+      do {
+        let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
+        return try file.transaction {
+          let saved = try file.readJournal()
+          guard !saved.isEmpty, saved.split(separator: 10).count > 3,
+            let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
+            validated.completion == .awaitingRecovery
+          else { return false }
+          let execution = try buildExecution(package)
+          return try execution.retireCompletedJournalIfRemoved(
+            file: file, transcript: saved, validated: validated) != nil
+        }
+      } catch {
+        return false
+      }
+    }
+
+    private func buildExecution(_ package: ImportedEngineHandoffPackage) throws
+      -> NativeAPFSExecution
+    {
       let plan = try EngineHandoffPackageImporter().executionPlan(package, owner: owner)
       let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
       let bytes = try tree.read(package.metadataURL.lastPathComponent, maximum: 65536)
@@ -197,10 +239,6 @@
         deviceIdentifier: package.deviceIdentifier,
         facts: firmwareFacts(), metadata: metadata, policy: NativeInspectionPolicy.sealed(),
         stubOverride: package.stubOverride)
-      // Preserve the early archive-opening gate that preceded APFS work in the
-      // backend. This is a bounded ZIP index read, never a whole restore fetch.
-      try await admitRestore(selection.sourceURL)
-      try Task.checkCancellation()
       return NativeAPFSExecution(
         package: package, owner: owner, approved: plan,
         metadata: metadata, firmware: selection, platform: platform)
@@ -256,19 +294,34 @@
     ) throws {
       let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
       try file.transaction {
-        let saved = try file.readJournal()
+        var saved = try file.readJournal()
+        var prefetched: (NativeAPFSFacts, Data)?
         if let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
           validated.plan == approved, saved.split(separator: 10).count > 3
         {
-          try requireSourceOwner(
-            file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: true,
-            layout: nil)
-          try resume(file: file, transcript: saved)
-          return
+          if let fresh = try retireCompletedJournalIfRemoved(
+            file: file, transcript: saved, validated: validated)
+          {
+            prefetched = fresh
+            saved = try file.readJournal()
+          } else {
+            try requireSourceOwner(
+              file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: true,
+              layout: nil)
+            try resume(file: file, transcript: saved)
+            return
+          }
         }
-        let facts = try InstallerPerformance.measure("apfs_collect") { try platform.collect() }
-        let currentPlan = try InstallerPerformance.measure("apfs_fresh_plan") {
-          try freshPlan(facts)
+        let facts: NativeAPFSFacts
+        let currentPlan: Data
+        if let (collected, plan) = prefetched {
+          facts = collected
+          currentPlan = plan
+        } else {
+          facts = try InstallerPerformance.measure("apfs_collect") { try platform.collect() }
+          currentPlan = try InstallerPerformance.measure("apfs_fresh_plan") {
+            try freshPlan(facts)
+          }
         }
         let transcript: Data
         if let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
@@ -498,6 +551,104 @@
       let volumes = try NativeStubVolumes.read(
         file.readEvidence(NativeStubVolumes.evidenceIdentifier))
       try volumes.validate(plan: approved.planDigest, target: matching[0], snapshot: snapshot)
+    }
+
+    private struct CompletedInstalledEvidence: Decodable {
+      struct Part: Decodable {
+        let partitionUUID: String
+        enum CodingKeys: String, CodingKey {
+          case partitionUUID = "partition_uuid"
+        }
+      }
+      let planDigest: String
+      let group: String
+      let efiPartition: String
+      let parts: [Part]
+      enum CodingKeys: String, CodingKey {
+        case planDigest = "plan_digest"
+        case group = "apfs_vgid"
+        case efiPartition = "efi_partition"
+        case parts = "populated_partitions"
+      }
+    }
+
+    /// Retires a finished fresh-install journal only when all of its recorded
+    /// partitions and volume groups are absent from the live disk and the live
+    /// disk matches the fresh pre-install plan.
+    func retireCompletedJournalIfRemoved(
+      file: NativeInstallJournalFile, transcript: Data, validated: ValidatedEngineTranscript
+    ) throws -> (NativeAPFSFacts, Data)? {
+      guard validated.plan == approved, validated.completion == .awaitingRecovery else {
+        return nil
+      }
+      var expectedDigests = [String: String]()
+      for checkpoint in validated.checkpoints {
+        guard expectedDigests[checkpoint.identifier] == nil else { return nil }
+        expectedDigests[checkpoint.identifier] = checkpoint.evidenceDigest
+      }
+      let readRetirementEvidence: (String) throws -> Data = { identifier in
+        guard let digest = expectedDigests[identifier] else {
+          throw NativeRecoveryJournalError.evidenceChanged
+        }
+        return try file.readEvidenceForRetirement(identifier, expectedDigest: digest)
+      }
+      do {
+        try NativeInstallAdmission.check(
+          package: package, journal: transcript,
+          collect: { throw NativeAPFSError.ambiguousMutation },
+          readEvidence: readRetirementEvidence)
+      } catch {
+        return nil
+      }
+      guard let targetBytes = try? readRetirementEvidence("apfs-target-prepared"),
+        let target = try? NativeAPFSTargetEvidence.read(targetBytes),
+        target.planDigest == approved.planDigest,
+        let installedBytes = try? readRetirementEvidence("stub-and-esp-installed"),
+        let installed = try? JSONDecoder().decode(
+          CompletedInstalledEvidence.self, from: installedBytes),
+        installed.planDigest == approved.planDigest,
+        UUID(uuidString: target.uuid) != nil,
+        UUID(uuidString: installed.group) != nil,
+        UUID(uuidString: installed.efiPartition) != nil,
+        !installed.parts.isEmpty,
+        installed.parts.allSatisfy({ UUID(uuidString: $0.partitionUUID) != nil })
+      else {
+        return nil
+      }
+      guard
+        let facts = try? InstallerPerformance.measure("apfs_collect", { try platform.collect() })
+      else {
+        return nil
+      }
+      let recordedPartitionUUIDs = Set(
+        ([target.uuid, installed.efiPartition] + installed.parts.map(\.partitionUUID))
+          .map { $0.uppercased() })
+      let recordedGroup = installed.group.uppercased()
+      let targetUUID = target.uuid.uppercased()
+      let snapshot = facts.disk.snapshot
+      guard
+        !snapshot.partitions.contains(where: {
+          recordedPartitionUUIDs.contains($0.uuid.uppercased())
+        }),
+        !snapshot.containers.contains(where: { $0.storeUUID.uppercased() == targetUUID }),
+        !snapshot.containers.flatMap(\.volumes).contains(where: {
+          $0.group?.uppercased() == recordedGroup
+        })
+      else {
+        return nil
+      }
+      guard
+        let currentPlan = try? InstallerPerformance.measure(
+          "apfs_fresh_plan", { try freshPlan(facts) })
+      else {
+        return nil
+      }
+      try file.retire()
+      InstallerLog.record(
+        .progress,
+        "Retired completed installation journal for \(approved.planDigest.prefix(12)) after "
+          + "verifying its partitions were removed and the disk matches the fresh plan")
+      return (facts, currentPlan)
     }
 
     /// Ensures a newly created stub volume never collides with an existing APFS

@@ -446,6 +446,303 @@
       }
     }
 
+    func testCompletedJournalIsRetiredWhenRemovedPartitionsReturnDiskToFreshLayout() throws {
+      for kind in ["free", "resize"] {
+        let fixture = try InputFixture(kind: kind)
+        defer { fixture.remove() }
+        let priorTranscript = try fixture.writeCompletedPriorInstallJournal()
+        let priorCommands = fixture.commands.count
+        fixture.snapshot = fixture.original.disk.snapshot
+
+        try fixture.prepare()
+
+        XCTAssertGreaterThan(fixture.commands.count, priorCommands)
+        let freshTranscript = try Data(contentsOf: fixture.journal)
+        let validated = try AppleInstallerTrustCore().validateEngineTranscript(freshTranscript)
+        XCTAssertNil(validated.completion)
+        XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+        let retiredRoot = fixture.root.appendingPathComponent(
+          "retired-execution-journals", isDirectory: true)
+        let retiredDirs = try FileManager.default.contentsOfDirectory(atPath: retiredRoot.path)
+        XCTAssertEqual(retiredDirs.count, 1)
+        let retiredDir = retiredRoot.appendingPathComponent(retiredDirs[0], isDirectory: true)
+        let retiredJournal = retiredDir.appendingPathComponent(fixture.journal.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: retiredJournal), priorTranscript)
+        XCTAssertTrue(
+          FileManager.default.fileExists(
+            atPath: retiredJournal.path + ".stub-and-esp-installed.evidence"))
+        XCTAssertFalse(
+          FileManager.default.fileExists(
+            atPath: fixture.journal.path + ".stub-and-esp-installed.evidence"))
+      }
+    }
+
+    func testCompletedJournalIsNotRetiredWhenPartitionsRemainLayoutChangesOrIncomplete() throws {
+      // Subcase A: stub still exists (modified) -> fail closed, do not retire.
+      let stillPresent = try InputFixture(kind: "free")
+      defer { stillPresent.remove() }
+      _ = try stillPresent.writeCompletedPriorInstallJournal()
+      let stubIndex = try XCTUnwrap(
+        stillPresent.snapshot.partitions.firstIndex { $0.identifier == "disk0s9" })
+      stillPresent.snapshot.partitions[stubIndex].size += 4096
+      let presentCommands = stillPresent.commands.count
+      XCTAssertThrowsError(try stillPresent.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .changedTarget)
+      }
+      XCTAssertEqual(stillPresent.commands.count, presentCommands)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: stillPresent.root.appendingPathComponent("retired-execution-journals").path))
+
+      // Subcase B: stub removed, but recorded EFI partition UUID still exists on disk.
+      let lingeringEFI = try InputFixture(kind: "free")
+      defer { lingeringEFI.remove() }
+      _ = try lingeringEFI.writeCompletedPriorInstallJournal()
+      lingeringEFI.snapshot = lingeringEFI.original.disk.snapshot
+      let isc = lingeringEFI.snapshot.partitions[0]
+      lingeringEFI.snapshot.partitions[0] = RemovalPartition(
+        identifier: isc.identifier, uuid: "00000000-0000-0000-0000-000000000701", type: isc.type,
+        offset: isc.offset, size: isc.size, name: isc.name)
+      let efiCommands = lingeringEFI.commands.count
+      XCTAssertThrowsError(try lingeringEFI.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .changedTarget)
+      }
+      XCTAssertEqual(lingeringEFI.commands.count, efiCommands)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: lingeringEFI.root.appendingPathComponent("retired-execution-journals").path))
+
+      // Subcase C: all partitions removed, but layout changed from the approved plan.
+      let changedLayout = try InputFixture(kind: "free")
+      defer { changedLayout.remove() }
+      _ = try changedLayout.writeCompletedPriorInstallJournal()
+      changedLayout.snapshot = changedLayout.original.disk.snapshot
+      changedLayout.fault = "partition"
+      let layoutCommands = changedLayout.commands.count
+      XCTAssertThrowsError(try changedLayout.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .changedTarget)
+      }
+      XCTAssertEqual(changedLayout.commands.count, layoutCommands)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: changedLayout.root.appendingPathComponent("retired-execution-journals").path))
+
+      // Subcase D: incomplete journal (no completion) even if disk is back to original.
+      let incomplete = try InputFixture(kind: "free")
+      defer { incomplete.remove() }
+      try incomplete.prepare()
+      incomplete.snapshot = incomplete.original.disk.snapshot
+      let incompleteCommands = incomplete.commands.count
+      XCTAssertThrowsError(try incomplete.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .changedTarget)
+      }
+      XCTAssertEqual(incomplete.commands.count, incompleteCommands)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: incomplete.root.appendingPathComponent("retired-execution-journals").path))
+
+      // Subcase E: completed journal with tampered stub-and-esp-installed evidence.
+      let tampered = try InputFixture(kind: "free")
+      defer { tampered.remove() }
+      _ = try tampered.writeCompletedPriorInstallJournal()
+      tampered.snapshot = tampered.original.disk.snapshot
+      let installedFile = URL(
+        fileURLWithPath: tampered.journal.path + ".stub-and-esp-installed.evidence")
+      try Data("tampered".utf8).write(to: installedFile)
+      let tamperedCommands = tampered.commands.count
+      XCTAssertThrowsError(try tampered.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .ambiguousMutation)
+      }
+      XCTAssertEqual(tampered.commands.count, tamperedCommands)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: tampered.root.appendingPathComponent("retired-execution-journals").path))
+    }
+
+    func testPreparerRetiresRemovedCompletedJournalEarlyAndLeavesIncompleteAlone() throws {
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      _ = try fixture.writeCompletedPriorInstallJournal()
+      let facts = NativeFirmwareSelection.Facts(
+        deviceIdentifier: fixture.original.deviceIdentifier,
+        hardware: fixture.original.hardware)
+      let preparer = NativeAPFSPreparer(
+        owner: geteuid(), platform: fixture.platform,
+        firmwareFacts: { facts }, admitRestore: { _ in })
+
+      // While old stub still exists on disk, preparer refuses to retire.
+      XCTAssertFalse(
+        preparer.retireCompletedJournalIfRemoved(fixture.package, journal: fixture.journal))
+      XCTAssertFalse(
+        try NativeInstallAdmission.provesNoMutation(Data(contentsOf: fixture.journal)))
+
+      // Once old partitions are removed and layout matches fresh plan, preparer retires cleanly.
+      fixture.snapshot = fixture.original.disk.snapshot
+      XCTAssertTrue(
+        preparer.retireCompletedJournalIfRemoved(fixture.package, journal: fixture.journal))
+      XCTAssertTrue(try Data(contentsOf: fixture.journal).isEmpty)
+      XCTAssertTrue(
+        try NativeInstallAdmission.provesNoMutation(Data(contentsOf: fixture.journal)))
+    }
+
+    func testRetirementMovesSidecarsBeforeJournalAndRecoversFromInterruptedRetirement() throws {
+      enum InterruptedRetirement: Error { case stoppedBeforeJournalMove }
+
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      let priorTranscript = try fixture.writeCompletedPriorInstallJournal()
+      let sidecarIdentifiers = [
+        "native-source-owner", NativeStubVolumes.evidenceIdentifier,
+        "apfs-target-prepared", "stub-and-esp-installed", "recovery-handoff-prepared",
+      ]
+      for identifier in sidecarIdentifiers {
+        XCTAssertTrue(
+          FileManager.default.fileExists(
+            atPath: fixture.journal.path + ".\(identifier).evidence"),
+          identifier)
+      }
+
+      // Interrupt right after all sidecars have been moved and fsynced, before
+      // the active .jsonl journal is moved or replaced.
+      let firstReason = "interrupted-first"
+      let firstRetiredDir = fixture.root.appendingPathComponent(
+        "retired-execution-journals/\(firstReason)", isDirectory: true)
+      var verifiedOrderInsideHook = false
+      do {
+        let journalFile = try NativeInstallJournalFile(
+          url: fixture.journal, package: fixture.package, owner: geteuid())
+        XCTAssertThrowsError(
+          try journalFile.transaction {
+            try journalFile.retire(reason: firstReason) {
+              // Active .jsonl must still hold the full completed transcript (never empty).
+              XCTAssertEqual(try Data(contentsOf: fixture.journal), priorTranscript)
+              XCTAssertFalse(
+                FileManager.default.fileExists(
+                  atPath: firstRetiredDir.appendingPathComponent(
+                    fixture.journal.lastPathComponent
+                  ).path))
+              // Every sidecar must already be out of execution-journals/ and in retired/.
+              for identifier in sidecarIdentifiers {
+                let suffix = ".\(identifier).evidence"
+                XCTAssertFalse(
+                  FileManager.default.fileExists(atPath: fixture.journal.path + suffix), identifier)
+                XCTAssertTrue(
+                  FileManager.default.fileExists(
+                    atPath: firstRetiredDir.appendingPathComponent(
+                      fixture.journal.lastPathComponent + suffix
+                    ).path),
+                  identifier)
+              }
+              verifiedOrderInsideHook = true
+              throw InterruptedRetirement.stoppedBeforeJournalMove
+            }
+          }
+        ) {
+          XCTAssertTrue($0 is InterruptedRetirement)
+        }
+        XCTAssertTrue(verifiedOrderInsideHook)
+
+        // After interruption, active .jsonl is still non-empty so fresh admission
+        // cannot accept an empty journal and start mutating the disk.
+        let remaining = try Data(contentsOf: fixture.journal)
+        XCTAssertEqual(remaining, priorTranscript)
+        XCTAssertFalse(NativeInstallAdmission.provesNoMutation(remaining))
+        XCTAssertThrowsError(
+          try NativeInstallAdmission.check(
+            package: fixture.package, journal: remaining,
+            collect: {
+              NativeInstallAdmissionFacts(
+                deviceIdentifier: fixture.original.deviceIdentifier,
+                storeIdentifier: fixture.original.disk.snapshot.disk,
+                knownInstallations: [])
+            },
+            readEvidence: { try journalFile.readEvidence($0) })
+        ) {
+          XCTAssertEqual($0 as? NativeInstallAdmissionError, .invalidJournal)
+        }
+      }
+
+      // Retry with the old partitions removed and new volume UUIDs for the fresh
+      // install: incomplete retirement recovers cleanly and publishes fresh
+      // native-stub-volumes evidence without evidenceChanged.
+      fixture.snapshot = fixture.original.disk.snapshot
+      fixture.uuidGeneration = "1"
+      try fixture.prepare()
+
+      let freshTranscript = try Data(contentsOf: fixture.journal)
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(freshTranscript)
+      XCTAssertNil(validated.completion)
+      XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+      do {
+        let reopened = try NativeInstallJournalFile(
+          url: fixture.journal, package: fixture.package, owner: geteuid())
+        let freshVolumes = try reopened.transaction {
+          try NativeStubVolumes.read(reopened.readEvidence(NativeStubVolumes.evidenceIdentifier))
+        }
+        XCTAssertEqual(freshVolumes.partitionUUID, "10000000-0000-0000-0000-000000000009")
+      }
+
+      // Partial sidecar move (some sidecars already retired, others still active)
+      // also recovers cleanly on retry and clears every remaining sidecar.
+      let partial = try InputFixture(kind: "free")
+      defer { partial.remove() }
+      _ = try partial.writeCompletedPriorInstallJournal()
+      let partialRetiredRoot = partial.root.appendingPathComponent(
+        "retired-execution-journals", isDirectory: true)
+      let partialRetired = partialRetiredRoot.appendingPathComponent(
+        "interrupted-partial", isDirectory: true)
+      for dir in [partialRetiredRoot, partialRetired] {
+        try FileManager.default.createDirectory(
+          at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      }
+      for identifier in [NativeStubVolumes.evidenceIdentifier, "apfs-target-prepared"] {
+        let fileName = partial.journal.lastPathComponent + ".\(identifier).evidence"
+        try FileManager.default.moveItem(
+          at: partial.journal.deletingLastPathComponent().appendingPathComponent(fileName),
+          to: partialRetired.appendingPathComponent(fileName))
+      }
+      partial.snapshot = partial.original.disk.snapshot
+      partial.uuidGeneration = "2"
+      try partial.prepare()
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: partial.journal.path + ".stub-and-esp-installed.evidence"))
+      do {
+        let partialFile = try NativeInstallJournalFile(
+          url: partial.journal, package: partial.package, owner: geteuid())
+        let partialVolumes = try partialFile.transaction {
+          try NativeStubVolumes.read(partialFile.readEvidence(NativeStubVolumes.evidenceIdentifier))
+        }
+        XCTAssertEqual(partialVolumes.partitionUUID, "20000000-0000-0000-0000-000000000009")
+      }
+
+      // Evidence present only in a completed retired directory (one that already
+      // contains the retired .jsonl) must never satisfy retirement recovery.
+      let completedRetired = try InputFixture(kind: "free")
+      defer { completedRetired.remove() }
+      _ = try completedRetired.writeCompletedPriorInstallJournal()
+      let completedRoot = completedRetired.root.appendingPathComponent(
+        "retired-execution-journals", isDirectory: true)
+      let completedDir = completedRoot.appendingPathComponent(
+        "already-complete", isDirectory: true)
+      for dir in [completedRoot, completedDir] {
+        try FileManager.default.createDirectory(
+          at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      }
+      try Data("prior".utf8).write(
+        to: completedDir.appendingPathComponent(completedRetired.journal.lastPathComponent))
+      let installedName =
+        completedRetired.journal.lastPathComponent + ".stub-and-esp-installed.evidence"
+      try FileManager.default.moveItem(
+        at: completedRetired.journal.deletingLastPathComponent().appendingPathComponent(
+          installedName),
+        to: completedDir.appendingPathComponent(installedName))
+      completedRetired.snapshot = completedRetired.original.disk.snapshot
+      XCTAssertThrowsError(try completedRetired.prepare()) {
+        XCTAssertEqual($0 as? NativeAPFSError, .ambiguousMutation)
+      }
+    }
+
     private final class InputFixture: @unchecked Sendable {
       let root: URL, journal: URL, evidence: URL
       let package: ImportedEngineHandoffPackage
@@ -463,6 +760,7 @@
       var intentChecks = 0
       var stopAtCommand: Int?
       var targetReadbacks = 0
+      var uuidGeneration = "0"
 
       init(
         kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
@@ -666,7 +964,7 @@
               self.snapshot.partitions[1].size =
                 UInt64(arguments[3])! + (self.fault == "resize-rounding" ? 4096 : 0)
             } else if arguments[0] == "addPartition" {
-              let id = "00000000-0000-0000-0000-000000000009"
+              let id = "\(self.uuidGeneration)0000000-0000-0000-0000-000000000009"
               let part = RemovalPartition(
                 identifier: "disk0s9", uuid: id, type: "Apple_APFS",
                 offset: self.approved.offsetBytes + (self.fault == "target-offset" ? 4096 : 0),
@@ -675,10 +973,10 @@
               self.snapshot.partitions.sort { $0.offset < $1.offset }
               self.snapshot.containers.append(
                 RemovalContainer(
-                  uuid: "00000000-0000-0000-0000-000000000123", storeUUID: id,
+                  uuid: "\(self.uuidGeneration)0000000-0000-0000-0000-000000000123", storeUUID: id,
                   volumes: [
                     RemovalVolume(
-                      uuid: "00000000-0000-0000-0000-000000000456",
+                      uuid: "\(self.uuidGeneration)0000000-0000-0000-0000-000000000456",
                       name: self.fault == "target-label" ? "Other" : arguments[3], roles: [],
                       identifier: "disk8s1")
                   ]))
@@ -726,7 +1024,7 @@
           snapshot.containers.firstIndex { $0.storeUUID.hasSuffix("000009") })
         let container = snapshot.containers[index]
         var volumes = container.volumes
-        let group = "00000000-0000-0000-0000-000000000900"
+        let group = "\(uuidGeneration)0000000-0000-0000-0000-000000000900"
         if arguments.prefix(2) == ["apfs", "changeVolumeRole"] {
           volumes[0] = RemovalVolume(
             uuid: volumes[0].uuid, name: volumes[0].name,
@@ -745,10 +1043,12 @@
           let number = volumes.count + 1
           volumes.append(
             RemovalVolume(
-              uuid: "00000000-0000-0000-0000-000000000" + String(455 + number),
+              uuid: "\(uuidGeneration)0000000-0000-0000-0000-000000000" + String(455 + number),
               name: arguments[4], roles: [role],
               group: role == "System"
-                ? (fault == "wrong-group" ? "00000000-0000-0000-0000-000000000901" : group) : nil,
+                ? (fault == "wrong-group"
+                  ? "\(uuidGeneration)0000000-0000-0000-0000-000000000901" : group)
+                : nil,
               identifier: "disk8s" + String(number)))
         }
         snapshot.containers[index] = RemovalContainer(
@@ -809,6 +1109,57 @@
       func prepare() throws {
         try execution.prepareTarget(
           journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+      }
+      func writeCompletedPriorInstallJournal() throws -> Data {
+        try prepare()
+        let file = try NativeInstallJournalFile(
+          url: journal, package: package, owner: geteuid())
+        return try file.transaction {
+          let installedObject: [String: Any] = [
+            "plan_digest": approved.planDigest,
+            "apfs_vgid": "00000000-0000-0000-0000-000000000900",
+            "efi_partition": "00000000-0000-0000-0000-000000000701",
+            "populated_partitions": [
+              ["name": "EFI", "partition_uuid": "00000000-0000-0000-0000-000000000701"],
+              ["name": "Boot", "partition_uuid": "00000000-0000-0000-0000-000000000702"],
+              ["name": "Root", "partition_uuid": "00000000-0000-0000-0000-000000000703"],
+            ],
+          ]
+          let installedEvidence = try JSONSerialization.data(
+            withJSONObject: installedObject, options: [.sortedKeys, .withoutEscapingSlashes])
+          try file.append(
+            type: "event",
+            payload: ["plan_digest": approved.planDigest, "name": "stub_and_esp_started"],
+            before: try file.readJournal())
+          try file.publishEvidence(installedEvidence, identifier: "stub-and-esp-installed")
+          try file.append(
+            type: "checkpoint",
+            payload: [
+              "plan_digest": approved.planDigest, "identifier": "stub-and-esp-installed",
+              "phase": "stub_and_esp",
+              "evidence_digest": SHA256Digest(hashing: installedEvidence).rawValue,
+            ], before: try file.readJournal())
+          let handoffEvidence = try JSONSerialization.data(
+            withJSONObject: ["plan_digest": approved.planDigest],
+            options: [.sortedKeys, .withoutEscapingSlashes])
+          try file.append(
+            type: "event",
+            payload: ["plan_digest": approved.planDigest, "name": "recovery_handoff_started"],
+            before: try file.readJournal())
+          try file.publishEvidence(handoffEvidence, identifier: "recovery-handoff-prepared")
+          try file.append(
+            type: "checkpoint",
+            payload: [
+              "plan_digest": approved.planDigest, "identifier": "recovery-handoff-prepared",
+              "phase": "awaiting_recovery",
+              "evidence_digest": SHA256Digest(hashing: handoffEvidence).rawValue,
+            ], before: try file.readJournal())
+          try file.append(
+            type: "completion",
+            payload: ["plan_digest": approved.planDigest, "outcome": "awaiting_recovery"],
+            before: try file.readJournal())
+          return try file.readJournal()
+        }
       }
       func remove() { try? FileManager.default.removeItem(at: root) }
     }
