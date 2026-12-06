@@ -48,6 +48,10 @@
     /// network and free space are not the cause. Older apps show this as
     /// unclassified.
     case peripheralInputs = 13
+    /// macOS APFS verification failed before resizing the startup container
+    /// (diskutil error -69716: Storage system verify or repair failed). Older
+    /// apps show this as unclassified.
+    case apfsVerificationFailed = 14
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."

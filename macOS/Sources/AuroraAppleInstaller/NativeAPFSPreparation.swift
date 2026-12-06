@@ -63,6 +63,34 @@
     }
   }
 
+  /// macOS refused to resize the APFS container because APFS verification or
+  /// repair failed (`diskutil` error `-69716`).
+  public struct APFSResizeVerificationFailure: Error, Equatable, Sendable {
+    /// True only when a post-failure partition/container snapshot matched the
+    /// pre-resize layout. Kept separate from the journal-backed `diskUnchanged`
+    /// bit because `apfs_preparation_started` has already been recorded.
+    public let layoutUnchanged: Bool
+
+    public init(layoutUnchanged: Bool) {
+      self.layoutUnchanged = layoutUnchanged
+    }
+
+    public var summary: String {
+      if layoutUnchanged {
+        return
+          "macOS APFS verification failed before resizing the disk (error -69716). "
+          + "The partition layout still matches the pre-resize snapshot."
+      }
+      return "macOS APFS verification failed before resizing the disk (error -69716)."
+    }
+
+    static func matches(_ failure: RemovalFailure) -> Bool {
+      failure.message.contains("-69716")
+        || failure.message.localizedCaseInsensitiveContains(
+          "storage system verify or repair failed")
+    }
+  }
+
   struct NativeAPFSFacts: Sendable {
     let deviceIdentifier: String
     let hardware: NativeInspectionHardware
@@ -321,7 +349,14 @@
           try Task.checkCancellation()
           try platform.verifyPartition(source, before.disk)
           let size = source.size - approved.lengthBytes
-          try platform.command(["apfs", "resizeContainer", source.identifier, String(size)])
+          do {
+            try platform.command(["apfs", "resizeContainer", source.identifier, String(size)])
+          } catch let failure as RemovalFailure
+            where APFSResizeVerificationFailure.matches(failure)
+          {
+            let layoutUnchanged = (try? platform.snapshot()) == before
+            throw APFSResizeVerificationFailure(layoutUnchanged: layoutUnchanged)
+          }
           available = try platform.snapshot()
           var expected = before
           guard let index = expected.partitions.firstIndex(where: { $0.uuid == source.uuid }) else {

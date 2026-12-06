@@ -549,6 +549,39 @@
       XCTAssertFalse(display.replanAvailable)
     }
 
+    func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS APFS verification failed before resizing the disk (error -69716). "
+        + "The partition layout still matches the pre-resize snapshot."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: false,
+          summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t verify your disk before resizing")
+      XCTAssertTrue(
+        matched.plainDetail.contains("partition layout still matches"), matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS APFS verification failed before resizing the disk (error -69716)."
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
     func testAPrebootAdminListRefusalTellsHowMacOSRebuildsTheList() throws {
       let prefix = "The current macOS volume owner could not be verified: "
       for summary in [
