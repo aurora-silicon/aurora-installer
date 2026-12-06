@@ -163,7 +163,7 @@
       let requiredDefaultBuild: String? = {
         guard enforceDeviceMinimum, stubOverride == nil, let required = device.requiredDefaultBuild,
           policy.firmware.contains(where: {
-            $0.pin?.build == required && ($0.models?.contains(model) ?? true)
+            $0.pin?.build == required && !$0.expert && ($0.models?.contains(model) ?? true)
               && (target.supportedFirmware?.contains($0.version) ?? true)
           })
         else { return nil }

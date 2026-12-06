@@ -269,6 +269,28 @@
           recoveryVersion: "24.1.0.0.0,0"))
     }
 
+    func testAPinnedDefaultBoardSizesThePinnedStubBelowTheFloor() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      func metadata(_ supported: [String]?) throws -> NativeInstallationMetadata {
+        var template: [String: Any] = [
+          "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+          "partitions": [["size": "1GiB"]],
+        ]
+        if let supported { template["supported_fw"] = supported }
+        return try NativeInstallationMetadata(
+          data: JSONSerialization.data(withJSONObject: ["os_list": [template]]))
+      }
+      // J615 on macOS 26.6.2 is told to update before it installs 26B123, so
+      // the plan sizes the 26B123 stub, not the 14.8.3 one it could boot today.
+      XCTAssertEqual(
+        try sealed.stubBytes("apple,j615", hardware: j615On2662, metadata: metadata(nil)),
+        5_999_951_872)
+      // A release that excludes 27.2 keeps the older stub and its size.
+      XCTAssertEqual(
+        try sealed.stubBytes("apple,j615", hardware: j615On2662, metadata: metadata(["14.8.3"])),
+        2_499_805_184)
+    }
+
     func testJ514sTakesThePinned26B123StubOnMacOS272AndKeeps1483Below() throws {
       let sealed = try NativeInspectionPolicy.sealed()
       for macOS in ["27.2", "27.2.1"] {

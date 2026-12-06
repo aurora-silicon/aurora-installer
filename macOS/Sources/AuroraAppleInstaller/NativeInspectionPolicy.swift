@@ -244,6 +244,18 @@
         let recovery = hardware.recoveryVersion
       else { return small }
       let target = try metadata.target()
+      // A board whose qualified default is pinned installs only that build
+      // (or is told to update macOS first), whatever the running macOS is, so
+      // size the stub for it, as NativeFirmwareSelection.choose enforces.
+      if stubOverride == nil, let required = device.requiredDefaultBuild,
+        let pinned = firmware.first(where: {
+          $0.pin?.build == required && !$0.expert
+            && ($0.models?.contains(String(identifier.dropFirst(6))) ?? true)
+            && (target.supportedFirmware?.contains($0.version) ?? true)
+        })
+      {
+        return try Version.atLeast(pinned.version, "26.0") ? large : small
+      }
       do {
         let minimum = try Version.atLeast(chip, device.minimum) ? chip : device.minimum
         var selected: Firmware?
