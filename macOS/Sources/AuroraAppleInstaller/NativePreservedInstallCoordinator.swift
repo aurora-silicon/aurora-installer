@@ -70,7 +70,7 @@
         let systemURL = try systemMounts.mounted(system.identifier, uuid: system.uuid)
         return try NativeHandoffFileTree(
           systemURL, protected: true, owner: owner,
-          volumeRoot: true, volumeDevice: system.identifier,
+          volumeRoot: true, ownedVolumeRoot: true, volumeDevice: system.identifier,
           verifyMount: environment.verifyMount)
       }
       func readStage1() throws -> Data {
