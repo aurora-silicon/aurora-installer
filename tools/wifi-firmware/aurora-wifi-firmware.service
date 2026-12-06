@@ -2,12 +2,16 @@
 Description=Wi-Fi and Bluetooth firmware of the stub firmware's macOS restore image
 Documentation=https://github.com/aurora-silicon/aurora-installer/blob/main/tools/wifi-firmware/README.md
 # The radio firmware comes from Apple's restore image of the macOS version
-# the stub firmware runs (/chosen/asahi,os-fw-version), for this board. At
+# the stub firmware runs (/chosen/aurora,os-fw-version), for this board. At
 # every boot this checks it against the ESP's and, when it differs, puts it
 # on the ESP for the next boot (backed up first). The boot after a change
 # checks that the drivers came up with it and puts the previous files back
 # if they did not. Nothing is reloaded in the running boot.
-ConditionPathExists=/proc/device-tree/chosen/asahi,efi-system-partition
+# "|" makes the pair triggering: the unit runs when either name exists. A
+# further "|" Condition would join this OR; a plain one must hold as well.
+# LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,.
+ConditionPathExists=|/proc/device-tree/chosen/aurora,efi-system-partition
+ConditionPathExists=|/proc/device-tree/chosen/asahi,efi-system-partition
 # A boot whose board, stub version, ESP package and tool were checked before
 # finishes without the network. Any other boot reads the restore image by
 # HTTP ranges, so it runs once the network is up; without one it ends "not

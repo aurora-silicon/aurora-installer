@@ -39,6 +39,14 @@ def convert(raw, name, description, captured):
     scrub = Scrubber()
     compatible = raw['compatible']
     chosen = raw['chosen']
+
+    def fw(name, legacy=None, required=True):
+        # aura's aurora, name; LEGACY-ASAHI(2027-02-28): profiles and aura builds before the rename
+        # carry only the asahi, name (m1n1 for aura).
+        if 'aurora,' + name in chosen:
+            return chosen['aurora,' + name]
+        old = 'asahi,' + (legacy or name)
+        return chosen[old] if required else chosen.get(old)
     parts = []
     for part in raw['disk']['partitions']:
         if part['type'] not in TYPES:
@@ -64,14 +72,14 @@ def convert(raw, name, description, captured):
         'device_identifier': compatible[0], 'soc': compatible[1].split(',')[1],
         'model': raw['model'],
         'firmware': {
-            'system_iboot': chosen['asahi,iboot1-version'],
-            'system_os': chosen['asahi,system-fw-version'],
-            'stub_iboot': chosen['asahi,iboot2-version'],
-            'stub_os': chosen['asahi,os-fw-version'],
+            'system_iboot': fw('iboot1-version'),
+            'system_os': fw('system-fw-version'),
+            'stub_iboot': fw('iboot2-version'),
+            'stub_os': fw('os-fw-version'),
         },
         'running': {
-            'stage1': chosen.get('asahi,m1n1-stage1-version'),
-            'stage2': chosen.get('asahi,m1n1-stage2-version'),
+            'stage1': fw('aura-stage1-version', 'm1n1-stage1-version', required=False),
+            'stage2': fw('aura-stage2-version', 'm1n1-stage2-version', required=False),
             'u_boot': chosen.get('u-boot,version'), 'kernel': raw['kernel'],
         },
         'disk': {'size': raw['disk']['size'], 'block_size': raw['disk']['block_size'],

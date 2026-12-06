@@ -3,7 +3,7 @@
 Radio firmware is per-model, per-version data, so a Linux install takes it
 from one source only: Apple's restore image (IPSW) of the macOS version its
 stub firmware runs, for its board. The boot chain reports that version as
-`/chosen/asahi,os-fw-version` (for example 26.6.2 or 27.2); the board is the
+`/chosen/aurora,os-fw-version` (`asahi,` from aura builds before the rename; for example 26.6.2 or 27.2); the board is the
 device tree's first compatible (`apple,j413`). Nothing is read from an
 installed macOS: updating or erasing macOS changes nothing here.
 
