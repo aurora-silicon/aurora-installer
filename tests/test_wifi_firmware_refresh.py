@@ -1352,5 +1352,58 @@ class SelectionTest(Case):
             with self.assertRaises(awf.Refused):
                 awf.parse_manifest(bad)
 
+    def test_esp_all_firmware_prefers_aurora_with_asahi_fallback(self):
+        esp = self.root / "esp-resolve"
+        esp.mkdir()
+        # Neither directory -> legacy default.
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "asahi" / "all_firmware.tar.gz")
+        # aurora/ dir alone -> aurora path.
+        (esp / "aurora").mkdir()
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "aurora" / "all_firmware.tar.gz")
+        # aurora/ dir exists (e.g. aurora/boot.bin) while archive is still under asahi/ -> legacy archive.
+        (esp / "asahi").mkdir()
+        (esp / "asahi" / "all_firmware.tar.gz").write_bytes(b"old")
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "asahi" / "all_firmware.tar.gz")
+        # Both archives present -> aurora/ wins.
+        (esp / "aurora" / "all_firmware.tar.gz").write_bytes(b"new")
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "aurora" / "all_firmware.tar.gz")
+        # Leftover detection covers both aurora/ and asahi/.
+        (esp / "aurora" / "all_firmware.tar.gz.new").write_bytes(b"a")
+        (esp / "asahi" / "all_firmware.tar.gz.new").write_bytes(b"b")
+        self.assertEqual(
+            set(awf.leftovers(esp)),
+            {esp / "aurora" / "all_firmware.tar.gz.new", esp / "asahi" / "all_firmware.tar.gz.new"},
+        )
+
+    def test_aurora_all_firmware_update_dry_run_and_rollback(self):
+        old_tree = wifi_tree("old")
+        new_tree = wifi_tree("new")
+        esp = make_esp(self.root / "aurora-esp", old_tree)
+        (esp / "aurora").mkdir()
+        shutil.move(str(esp / "asahi" / "all_firmware.tar.gz"),
+                    str(esp / "aurora" / "all_firmware.tar.gz"))
+        macos = self.macos(new_tree)
+        res = self.update(esp, macos, dry_run=True)
+        self.assertEqual(res, "dry-run")
+        self.assertTrue(any("aurora/all_firmware.tar.gz" in line for line in self.out), self.out)
+
+        before = awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz")
+        res = self.update(esp, macos)
+        self.assertEqual(res, "updated")
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"),
+                         awf.tree_digest(new_tree))
+        self.assertFalse((esp / "asahi" / "all_firmware.tar.gz").exists())
+        backups = list(self.backups.iterdir())
+        self.assertEqual((backups[0] / awf.ALL_FIRMWARE_PATH_FILE).read_text().strip(),
+                         "aurora/all_firmware.tar.gz")
+        # Revert restores aurora/all_firmware.tar.gz.
+        awf.revert(esp, backup_root=self.backups, out=lambda _: None, swap=lambda a, b: False)
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"), before)
+        self.assertFalse((esp / "asahi" / "all_firmware.tar.gz").exists())
+        # Legacy backup without all_firmware.path restores to esp_all_firmware(esp).
+        (backups[0] / awf.ALL_FIRMWARE_PATH_FILE).unlink()
+        awf.revert(esp, backup_root=self.backups, out=lambda _: None, swap=lambda a, b: False)
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"), before)
+
 if __name__ == "__main__":
     unittest.main()

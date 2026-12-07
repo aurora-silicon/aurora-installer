@@ -1,5 +1,5 @@
 extension DistributionDescriptor {
-  /// Named as Asahi Alarm is, with the notice saying "based on".
+  /// Uses the Aurora Alarm title, with the notice saying "based on".
   /// Shows the Arch Linux ARM logo on the Arch Linux ARM chooser chip only,
   /// under written permission from Arch Linux ARM (2026-12-02).
   public static let arch = DistributionDescriptor(

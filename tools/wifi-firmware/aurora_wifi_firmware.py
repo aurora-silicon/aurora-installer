@@ -17,8 +17,9 @@ differs from the ESP's package it puts it in:
   MediaTek MT7932      AppleSunriseWLAN's IZUBA files and
                        /usr/share/firmware/bluetooth/MT7932* -> mediatek/...
 
-  asahi/all_firmware.tar.gz  firmware/wifi/ and firmware/bluetooth/ become
-                             the macOS trees (Broadcom), so a later rebuild
+  aurora/all_firmware.tar.gz firmware/wifi/ and firmware/bluetooth/ become
+                             (or legacy asahi/all_firmware.tar.gz) the macOS
+                             trees (Broadcom), so a later rebuild
                              (asahi-fwupdate) gives the same set
   vendorfw/                  the converted files replace the old set; every
                              other file stays, by path, hash and mode
@@ -983,13 +984,38 @@ def files_bytes(files):
     return sum(len(f.data) for f in {f.sha: f for f in files.values()}.values())
 
 
+ESP_ALL_FIRMWARE_RELS = (
+    "aurora/all_firmware.tar.gz",
+    "asahi/all_firmware.tar.gz",
+)
+ALL_FIRMWARE_PATH_FILE = "all_firmware.path"
+
+
+def esp_all_firmware(esp):
+    """Return the ESP's all_firmware.tar.gz path: prefer aurora/, fall back to legacy asahi/."""
+    esp = pathlib.Path(esp)
+    aurora_fw = esp / "aurora" / "all_firmware.tar.gz"
+    asahi_fw = esp / "asahi" / "all_firmware.tar.gz"
+    if aurora_fw.is_file():
+        return aurora_fw
+    if asahi_fw.is_file():
+        # LEGACY-ASAHI(2027-02-28): older installs keep all_firmware.tar.gz under asahi/.
+        return asahi_fw
+    if (esp / "aurora").is_dir() and not (esp / "asahi").is_dir():
+        return aurora_fw
+    return asahi_fw
+
+
 def leftovers(esp):
     """The <path>.new copies an interrupted commit (or a cleanup that failed
     after the swap) left on the ESP. Only commit writes them, and the next
     commit replaces them, so their space is free for the next change."""
     esp = pathlib.Path(esp)
-    return [p for p in (esp / "vendorfw.new", esp / "asahi" / "all_firmware.tar.gz.new")
-            if os.path.lexists(p)]
+    return [p for p in (
+        esp / "vendorfw.new",
+        esp / "aurora" / "all_firmware.tar.gz.new",
+        esp / "asahi" / "all_firmware.tar.gz.new",
+    ) if os.path.lexists(p)]
 
 
 def free_space(esp):
@@ -1510,7 +1536,7 @@ def plan(esp, macos=None, board=None, out=print):
     """What update would do: a dict with the chosen macOS and this Mac's
     radio parts. Raises Refused."""
     esp = pathlib.Path(esp)
-    vendorfw, all_fw = esp / "vendorfw", esp / "asahi" / "all_firmware.tar.gz"
+    vendorfw, all_fw = esp / "vendorfw", esp_all_firmware(esp)
     for p in (vendorfw / "manifest.txt", vendorfw / "firmware.tar", vendorfw / "firmware.cpio"):
         if not p.is_file():
             raise Refused(f"{p} is missing; this does not look like an Aurora system ESP")
@@ -1624,7 +1650,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             "and holds exactly the converted set.")
         if dry_run:
             out(f"Dry run: would back up to {backup_root}/{BACKUP_PREFIX}<time>-<id> and replace "
-                + ("" if raw_same else "asahi/all_firmware.tar.gz and ")
+                + ("" if raw_same else f"{all_fw.relative_to(esp)} and ")
                 + "vendorfw/. Nothing was changed.")
             return "dry-run"
 
@@ -1641,6 +1667,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             prefix=time.strftime(BACKUP_PREFIX + "%Y%m%d-%H%M%S-"), dir=backup_root))
         if not raw_same:
             copy_verified(all_fw, backup / "all_firmware.tar.gz")
+            (backup / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
         copy_verified(vendorfw, backup / "vendorfw")
         if pin is not None:
             # Checked against it above; a revert re-pins only a backup that matches.
@@ -1822,7 +1849,14 @@ def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=
         backup = olds[-1]
     pairs = []
     if (backup / "all_firmware.tar.gz").is_file():
-        pairs.append((backup / "all_firmware.tar.gz", esp / "asahi" / "all_firmware.tar.gz"))
+        dst = None
+        if (backup / ALL_FIRMWARE_PATH_FILE).is_file():
+            rel = (backup / ALL_FIRMWARE_PATH_FILE).read_text().strip()
+            if rel in ESP_ALL_FIRMWARE_RELS:
+                dst = esp / rel
+        if dst is None:
+            dst = esp_all_firmware(esp)
+        pairs.append((backup / "all_firmware.tar.gz", dst))
     if not (backup / "vendorfw" / "manifest.txt").is_file():
         raise Refused(f"{backup} holds no vendorfw")
     # The secure boot pin the backup was checked against when it was made:
