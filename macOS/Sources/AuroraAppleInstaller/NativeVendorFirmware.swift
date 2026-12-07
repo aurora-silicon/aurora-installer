@@ -202,7 +202,7 @@
           try merge(
             FirmwareImage.controllerFirmware(in: decoded.bytes), source: "stub:kernel",
             into: &outputs, sources: &sources)
-          // The ProRes engine's power-up rows (chips with the T6041 engine),
+          // The ProRes engine's power-up rows (chips with APRI firmware),
           // read from the stub's kernel like the rest and never shipped. A
           // kernel the reader does not understand leaves ProRes off.
           if let proresName = ProResInitFirmware.name(forChipID: source.chipID) {

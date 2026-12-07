@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""The T6041 ProRes engine's power-up rows, read from this Mac's own kernel.
+"""ProRes engine power-up rows, read from this Mac's own kernel.
 
-The Linux driver (`apple,t6041-prores`) programs three blocks of
-read-modify-write rows every time the engine powers up: SCODEC-system,
-ProRes core and the SCODEC AXI-to-fabric wrapper. They live in macOS's
+The Linux driver programs read-modify-write blocks every time the engine powers
+up: SCODEC-system, ProRes core, the SCODEC AXI-to-fabric wrapper (empty on
+T8152, where PMGR PSD firmware owns the wrapper), and on T8152 the SCODEC
+control block (CED plus SSW shifted by +0x1000). They live in macOS's
 AppleProResHW kext, so they are rebuilt from the kernel cache of the Mac
-itself into `apple/prores-t6041-init.bin` and never shipped.
+itself into `apple/prores-t<soc>-init.bin` and never shipped.
 
 The tables are found through the kext's own symbols, with no address,
 offset, hash or value compiled in:
@@ -13,20 +14,21 @@ offset, hash or value compiled in:
 1. In the `com.apple.driver.AppleProResHW` fileset entry (or a thin kext
    image), each block family has `tunableh_<family>_figs_<n>.figs` tables and
    `tunableh_<family>_figs_<n>_apply_to` selectors. The selector for this
-   engine materialises the SoC number 0x6041 (MOVZ) and takes the address of
-   a table of its family (ADRP + ADD).
+   engine materialises its SoC number (MOVZ) and reaches a table of its family
+   (ADRP + ADD) on that SoC's branch. Shared families (CED and SSW on T8152)
+   are scoped through the SCODEC default wrapper symbols that branch to them.
 2. A table is a run of 32-bit pointers, relative to the kernel collection,
    to `fig` entries whose symbol names carry the register offset, width,
-   mask, value and getter. The collection base is inferred by matching the
-   whole run against those symbols.
-3. Each block must decode to exactly one table of exactly the count the
-   driver expects, ending where the count ends, with 32-bit entries, a null
+   mask, value and getter. The collection base is inferred by matching a run
+   against those symbols and reused across the remaining blocks.
+3. Each non-empty block must decode to exactly one table of exactly the count
+   the driver expects, ending where the count ends, with 32-bit entries, a null
    getter, aligned and unique offsets inside the block's window, nonzero
    masks and values inside their masks.
 
-A kernel without the kext or without a T6041 selector yields None. One with
-a selector but missing, damaged or duplicate tables raises ProResError, with
-no fallback table. Errors never carry offsets, masks or values. The native
+A kernel without the kext or without a selector for this SoC yields None. One
+with a selector but missing, damaged or duplicate tables raises ProResError,
+with no fallback table. Errors never carry offsets, masks or values. The native
 installer applies the same rule (macOS/Sources/AuroraFirmware/
 ProResInitFirmware.swift).
 """
@@ -35,33 +37,45 @@ import struct
 
 NAME = "apple/prores-t6041-init.bin"
 # The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
-# (M4 Pro/Max) share the T6041 layout, and T8132 (M4) has its own 82/80/48
-# layout. Kernel caches carry tables for multiple chips, so rows are collected
-# only on these chips, keyed on this Mac's chip ID, never on a board list. The
-# native installer's ProResInitFirmware.chipIDs is the same set; its tests fail
-# if they drift.
-CHIPS = frozenset({0x6040, 0x6041, 0x8132})
+# (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48 layout,
+# and T8152 (M6) has its own 4-block 82/80/0/12 layout. Kernel caches carry
+# tables for multiple chips, so rows are collected only on these chips, keyed
+# on this Mac's chip ID, never on a board list. The native installer's
+# ProResInitFirmware.chipIDs is the same set; its tests fail if they drift.
+CHIPS = frozenset({0x6040, 0x6041, 0x8132, 0x8152})
 FILESET_ENTRY = "com.apple.driver.AppleProResHW"
 SOC = 0x6041
 MAX_FUNCTION_BYTES = 0x4000
 
-# (block id, label, family, count, offset limit), in APRI v1 order.
+# (block id, label, block offset limit, parts), in APRI v1 order.
+# Each part is (family, count, part offset limit, offset shift, caller suffix).
 BLOCKS = (
-    (1, "SCODEC-system", "scodec_sys", 82, 0x4000),
-    (2, "ProRes core", "prores", 80, 0x4000),
-    (3, "SCODEC wrapper", "af_scodecaxi2af", 62, 0x1000000),
+    (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
+    (3, "SCODEC wrapper", 0x1000000, (("af_scodecaxi2af", 62, 0x1000000, 0, None),)),
 )
 
 T8132_BLOCKS = (
-    (1, "SCODEC-system", "scodec_sys", 82, 0x4000),
-    (2, "ProRes core", "prores", 80, 0x4000),
-    (3, "SCODEC wrapper", "af_scodecaxi2af", 48, 0x1000000),
+    (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
+    (3, "SCODEC wrapper", 0x1000000, (("af_scodecaxi2af", 48, 0x1000000, 0, None),)),
+)
+
+T8152_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
+    (3, "SCODEC wrapper", 0x1000000, ()),
+    (4, "SCODEC control", 0x2000, (
+        ("ced", 11, 0x1000, 0, "_scodec_ced_default_apply_to"),
+        ("ssw", 1, 0x1000, 0x1000, "_scodec_sys_ssw_default_apply_to"),
+    )),
 )
 
 PROFILES = {
     0x6040: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
     0x6041: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
     0x8132: ("apple/prores-t8132-init.bin", 0x8132, T8132_BLOCKS),
+    0x8152: ("apple/prores-t8152-init.bin", 0x8152, T8152_BLOCKS),
 }
 
 
@@ -231,34 +245,145 @@ def _movz(code, immediate):
     return False
 
 
-def _references(code, address):
-    result = set()
-    for position in range(0, len(code) - 7, 4):
-        first, second = struct.unpack_from("<II", code, position)
-        if first & 0x9F000000 != 0x90000000 or second & 0x7F000000 != 0x11000000:
+def _references(code, address, soc=None):
+    if soc is None:
+        result = set()
+        for position in range(0, len(code) - 7, 4):
+            first, second = struct.unpack_from("<II", code, position)
+            if first & 0x9F000000 != 0x90000000 or second & 0x7F000000 != 0x11000000:
+                continue
+            if (second >> 5) & 0x1F != first & 0x1F:
+                continue
+            raw = ((first >> 5) & 0x7FFFF) << 2 | (first >> 29) & 3
+            pages = (raw ^ 0x100000) - 0x100000
+            immediate = (second >> 10) & 0xFFF
+            if second & (1 << 22):
+                immediate <<= 12
+            pc = address + position
+            result.add(((pc & ~0xFFF) + (pages << 12) + immediate) & 0xFFFFFFFFFFFFFFFF)
+        return result
+
+    # Walk reachable paths when the SoC matches `soc`, following B.EQ/B.NE
+    # resolved against MOVZ-loaded chip IDs so multi-chip selectors only yield
+    # the table for `soc`.
+    result, visited = set(), set()
+    stack = [(0, (), None)]
+    limit = len(code)
+    steps = 0
+    while stack and steps < limit * 4:
+        steps += 1
+        pos, regs_t, cmp_eq = stack.pop()
+        if pos < 0 or pos + 4 > limit:
             continue
-        if (second >> 5) & 0x1F != first & 0x1F:
+        state = (pos, cmp_eq)
+        if state in visited:
             continue
-        raw = ((first >> 5) & 0x7FFFF) << 2 | (first >> 29) & 3
-        pages = (raw ^ 0x100000) - 0x100000
-        immediate = (second >> 10) & 0xFFF
-        if second & (1 << 22):
-            immediate <<= 12
-        pc = address + position
-        result.add(((pc & ~0xFFF) + (pages << 12) + immediate) & 0xFFFFFFFFFFFFFFFF)
+        visited.add(state)
+        regs = dict(regs_t)
+        ins = struct.unpack_from("<I", code, pos)[0]
+        if pos + 8 <= limit and ins & 0x9F000000 == 0x90000000:
+            nxt = struct.unpack_from("<I", code, pos + 4)[0]
+            if nxt & 0x7F000000 == 0x11000000 and ((nxt >> 5) & 0x1F) == (ins & 0x1F):
+                raw = ((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3
+                pages = (raw ^ 0x100000) - 0x100000
+                immediate = (nxt >> 10) & 0xFFF
+                if nxt & (1 << 22):
+                    immediate <<= 12
+                pc = address + pos
+                result.add(((pc & ~0xFFF) + (pages << 12) + immediate) & 0xFFFFFFFFFFFFFFFF)
+        if ins & 0x7F800000 == 0x52800000:  # MOVZ
+            rd = ins & 0x1F
+            shift = (ins >> 21) & 3
+            regs[rd] = ((ins >> 5) & 0xFFFF) << (shift * 16)
+            stack.append((pos + 4, tuple(sorted(regs.items())), cmp_eq))
+        elif ins & 0x7F20001F == 0x6B00001F:  # CMP reg, reg (SUBS WZR/XZR)
+            rn = (ins >> 5) & 0x1F
+            rm = (ins >> 16) & 0x1F
+            if rn in regs and rm not in regs:
+                new_eq = regs[rn] == soc
+            elif rm in regs and rn not in regs:
+                new_eq = regs[rm] == soc
+            else:
+                new_eq = None
+            stack.append((pos + 4, regs_t, new_eq))
+        elif ins & 0xFF000010 == 0x54000000:  # B.cond
+            cond = ins & 0xF
+            imm19 = (ins >> 5) & 0x7FFFF
+            if imm19 & 0x40000:
+                imm19 -= 0x80000
+            target = pos + imm19 * 4
+            if cond == 0 and cmp_eq is not None:
+                stack.append((target if cmp_eq else pos + 4, regs_t, None))
+            elif cond == 1 and cmp_eq is not None:
+                stack.append((pos + 4 if cmp_eq else target, regs_t, None))
+            else:
+                stack.append((pos + 4, regs_t, None))
+                stack.append((target, regs_t, None))
+        elif ins & 0xFC000000 == 0x14000000:  # B
+            imm26 = ins & 0x3FFFFFF
+            if imm26 & 0x2000000:
+                imm26 -= 0x4000000
+            target = pos + imm26 * 4
+            if 0 <= target < limit:
+                stack.append((target, regs_t, None))
+        elif (ins & 0xFFFFF000 == 0xD65F0000  # RET / RETAA / RETAB
+              or ins & 0xFFE0001F == 0x5520001F):  # RETAASPPC / RETABSPPC
+            continue
+        elif ins & 0x7E000000 == 0x34000000:  # CBZ / CBNZ
+            imm19 = (ins >> 5) & 0x7FFFF
+            if imm19 & 0x40000:
+                imm19 -= 0x80000
+            stack.append((pos + 4, regs_t, None))
+            stack.append((pos + imm19 * 4, regs_t, None))
+        elif ins & 0x7E000000 == 0x36000000:  # TBZ / TBNZ
+            imm14 = (ins >> 5) & 0x3FFF
+            if imm14 & 0x2000:
+                imm14 -= 0x4000
+            stack.append((pos + 4, regs_t, None))
+            stack.append((pos + imm14 * 4, regs_t, None))
+        else:
+            # Any other flag-setting instruction (CMP imm, ADDS/SUBS/ANDS/TST)
+            # invalidates the previous chip comparison.
+            if (ins & 0x3F000000 in (0x2B000000, 0x31000000)
+                    or ins & 0x7F000000 in (0x6A000000, 0x72000000)):
+                cmp_eq = None
+            stack.append((pos + 4, regs_t, cmp_eq))
     return result
 
 
-def _decode(image, address, block, figs):
-    _id, _label, _family, count, limit = block
+def _caller_targets(image, suffix):
+    targets = set()
+    for name, value, section in image.symbols:
+        rest = name[1:] if name.startswith("_") else name
+        if not (rest.startswith("tunableh_") and rest.endswith(suffix)):
+            continue
+        end = image.end(value, section)
+        if end is None or end <= value or end - value > MAX_FUNCTION_BYTES:
+            continue
+        start = image.file_offset(value, end - value)
+        if start is None:
+            continue
+        code = image.data[start:start + end - value]
+        for pos in range(0, len(code) - 3, 4):
+            ins = struct.unpack_from("<I", code, pos)[0]
+            if ins & 0x7C000000 != 0x14000000:  # B / BL
+                continue
+            imm26 = ins & 0x3FFFFFF
+            if imm26 & 0x2000000:
+                imm26 -= 0x4000000
+            targets.add((value + pos + imm26 * 4) & 0xFFFFFFFFFFFFFFFF)
+    return targets
+
+
+def _decode(image, address, count, limit, figs, known_base=None):
     start = image.file_offset(address, (count + 1) * 8)
     if start is None:
         return None
     # Collection-relative pointers: the low 32 bits of each 64-bit slot.
     pointers = [_u32(image.data, start + index * 8) for index in range(count + 1)]
-    decoded = set()
-    for fig in figs:
-        base = fig - pointers[0]
+    bases = [known_base] if known_base is not None else [fig - pointers[0] for fig in figs]
+    decoded = {}
+    for base in bases:
         if base + pointers[count] in figs:
             continue
         rows, offsets = [], set()
@@ -273,16 +398,22 @@ def _decode(image, address, block, figs):
             offsets.add(offset)
             rows.append((offset, mask, value))
         if len(rows) == count:
-            decoded.add(tuple(rows))
-    return decoded.pop() if len(decoded) == 1 else None
+            decoded[tuple(rows)] = base
+    if len(decoded) != 1:
+        return None
+    rows, base = next(iter(decoded.items()))
+    return base, rows
 
 
-def _candidates(image, block, figs, soc=SOC):
-    _id, _label, family, _count, _limit = block
+def _candidates(image, part, figs, soc=SOC, known_base=None):
+    family, count, limit, _shift, caller_suffix = part
     tables = {value for name, value, _s in image.symbols if _matches(name, family, ".figs")}
+    allowed = _caller_targets(image, caller_suffix) if caller_suffix is not None else None
     selectors, found = 0, {}
     for name, value, section in image.symbols:
         if not _matches(name, family, "_apply_to"):
+            continue
+        if allowed is not None and value not in allowed:
             continue
         end = image.end(value, section)
         if end is None or end <= value or end - value > MAX_FUNCTION_BYTES:
@@ -294,11 +425,11 @@ def _candidates(image, block, figs, soc=SOC):
         if not _movz(code, soc):
             continue
         selectors += 1
-        for address in _references(code, value):
+        for address in _references(code, value, soc):
             if address in tables and address not in found:
-                rows = _decode(image, address, block, figs)
-                if rows is not None:
-                    found[address] = rows
+                decoded = _decode(image, address, count, limit, figs, known_base=known_base)
+                if decoded is not None:
+                    found[address] = decoded
     return selectors, list(found.values())
 
 
@@ -316,19 +447,40 @@ def extract(kernel, chip=SOC):
         return None
     figs = image.figs()
     selected, selectors = [], 0
-    for block in blocks:
-        found, tables = _candidates(image, block, figs, soc)
-        selectors += found
-        if found and len(tables) != 1:
-            raise ProResError(f"{block[1]}: expected one {tag} table, found {len(tables)}")
-        selected.extend(tables[:1])
+    collection_base = None
+    for block_id, label, block_limit, parts in blocks:
+        if not parts:
+            selected.append((block_id, ()))
+            continue
+        combined, offsets = [], set()
+        block_missing = False
+        for part in parts:
+            _family, _count, _limit, shift, _caller_suffix = part
+            found, tables = _candidates(image, part, figs, soc, known_base=collection_base)
+            selectors += found
+            if not found:
+                block_missing = True
+                continue
+            if len(tables) != 1:
+                raise ProResError(f"{label}: expected one {tag} table, found {len(tables)}")
+            base, rows = tables[0]
+            if collection_base is None:
+                collection_base = base
+            for offset, mask, value in rows:
+                shifted = offset + shift
+                if shifted >= block_limit or shifted in offsets:
+                    raise ProResError(f"{label}: expected one {tag} table, found 0")
+                offsets.add(shifted)
+                combined.append((shifted, mask, value))
+        if not block_missing:
+            selected.append((block_id, tuple(combined)))
     if not selectors:
         return None
     if len(selected) != len(blocks):
         raise ProResError(f"malformed AppleProResHW image: "
                           f"{len(blocks) - len(selected)} {tag} block(s) without a selector")
     out = bytearray(struct.pack("<4sIII", b"APRI", 1, soc, len(blocks)))
-    for (block_id, _label, _family, _count, _limit), rows in zip(blocks, selected):
+    for block_id, rows in selected:
         out += struct.pack("<II", block_id, len(rows))
         for row in rows:
             out += struct.pack("<III", *row)

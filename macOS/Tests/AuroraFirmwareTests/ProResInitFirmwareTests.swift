@@ -19,6 +19,8 @@ final class ProResInitFirmwareTests: XCTestCase {
     var number: Int
     var soc: UInt32 = 0x6041
     var table: Int  // index into the image's tables
+    var otherSoc: UInt32? = nil
+    var otherTable: Int? = nil
   }
 
   static let base: UInt64 = 0xFFFF_FE00_0700_0000
@@ -61,7 +63,8 @@ final class ProResInitFirmwareTests: XCTestCase {
 
   /// A thin kext image whose file offsets start at `origin`.
   static func image(
-    _ tables: [Table], _ selectors: [Selector], origin: Int = 0, fileType: UInt32 = 0xB
+    _ tables: [Table], _ selectors: [Selector], origin: Int = 0, fileType: UInt32 = 0xB,
+    callers: [(name: String, selector: Int)] = []
   ) -> Data {
     // __text: one selector function per entry: MOVZ, ADRP + ADD, RET.
     var text = Data()
@@ -102,16 +105,50 @@ final class ProResInitFirmwareTests: XCTestCase {
         format: "_fig_%x_32_%x_%x_null", fig.row.offset, fig.row.mask, fig.row.value)
       symbols.append((name, 2, fig.address))
     }
+    var selectorAddresses = [UInt64]()
     for selector in selectors {
       let pc = textAddress + UInt64(text.count)
+      selectorAddresses.append(pc)
       symbols.append(("_tunableh_\(selector.family)_figs_\(selector.number)_apply_to", 1, pc))
-      let target = tableAddresses[selector.table]
-      let pages = Int64(bitPattern: (target & ~0xFFF) &- ((pc + 4) & ~0xFFF)) >> 12
-      let adrp = 0x9000_0008 | UInt32(pages & 3) << 29 | UInt32((pages >> 2) & 0x7FFFF) << 5
-      put32(&text, 0x5280_0000 | (selector.soc & 0xFFFF) << 5)
-      put32(&text, adrp)
-      put32(&text, 0x9100_0108 | UInt32(target & 0xFFF) << 10)
-      put32(&text, 0xD65F_03C0)
+      if let otherSoc = selector.otherSoc, let otherTable = selector.otherTable {
+        let tgtA = tableAddresses[selector.table]
+        let tgtB = tableAddresses[otherTable]
+        let pagesB = Int64(bitPattern: (tgtB & ~0xFFF) &- ((pc + 24) & ~0xFFF)) >> 12
+        let pagesA = Int64(bitPattern: (tgtA & ~0xFFF) &- ((pc + 40) & ~0xFFF)) >> 12
+        put32(&text, 0x5280_0009 | (selector.soc & 0xFFFF) << 5)
+        put32(&text, 0x6B09_011F)
+        put32(&text, 0x5400_0100)
+        put32(&text, 0x5280_0009 | (otherSoc & 0xFFFF) << 5)
+        put32(&text, 0x6B09_011F)
+        put32(&text, 0x5400_0081)
+        put32(
+          &text,
+          0x9000_0008 | UInt32(truncatingIfNeeded: pagesB & 3) << 29
+            | UInt32(truncatingIfNeeded: (pagesB >> 2) & 0x7FFFF) << 5)
+        put32(&text, 0x9100_0108 | UInt32(tgtB & 0xFFF) << 10)
+        put32(&text, 0xD65F_03C0)
+        put32(&text, 0x5520_001F)
+        put32(
+          &text,
+          0x9000_0008 | UInt32(truncatingIfNeeded: pagesA & 3) << 29
+            | UInt32(truncatingIfNeeded: (pagesA >> 2) & 0x7FFFF) << 5)
+        put32(&text, 0x9100_0108 | UInt32(tgtA & 0xFFF) << 10)
+        put32(&text, 0xD65F_03C0)
+      } else {
+        let target = tableAddresses[selector.table]
+        let pages = Int64(bitPattern: (target & ~0xFFF) &- ((pc + 4) & ~0xFFF)) >> 12
+        let adrp = 0x9000_0008 | UInt32(pages & 3) << 29 | UInt32((pages >> 2) & 0x7FFFF) << 5
+        put32(&text, 0x5280_0000 | (selector.soc & 0xFFFF) << 5)
+        put32(&text, adrp)
+        put32(&text, 0x9100_0108 | UInt32(target & 0xFFF) << 10)
+        put32(&text, 0xD65F_03C0)
+      }
+    }
+    for caller in callers {
+      let pc = textAddress + UInt64(text.count)
+      symbols.append((caller.name, 1, pc))
+      let delta = Int64(bitPattern: selectorAddresses[caller.selector] &- pc) >> 2
+      put32(&text, 0x1400_0000 | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF))
     }
     if text.isEmpty { put32(&text, 0xD65F_03C0) }
 
@@ -355,13 +392,80 @@ final class ProResInitFirmwareTests: XCTestCase {
     }
   }
 
+  func testT8152ThinAndCollection() throws {
+    let sc8152 = Self.rows(82, seed: 5)
+    let sc8142 = Self.rows(82, seed: 41)
+    let pr8152 = Self.rows(80, seed: 13)
+    let pr8142 = Self.rows(80, seed: 53)
+    let ced8152 = Self.rows(11, seed: 21)
+    let ced8142 = Self.rows(11, seed: 61)
+    let cedVal = Self.rows(11, seed: 71)
+    let ssw8152: [(offset: UInt32, mask: UInt32, value: UInt32)] = [(0x0, 0xFF, 0x42)]
+    let sswOther: [(offset: UInt32, mask: UInt32, value: UInt32)] = [(0x4, 0xFF, 0x24)]
+    let tables = [
+      Table(family: "scodec_sys", number: 32, rows: sc8152),
+      Table(family: "scodec_sys", number: 31, rows: sc8142),
+      Table(family: "prores", number: 54, rows: pr8152, underscore: false),
+      Table(family: "prores", number: 53, rows: pr8142),
+      Table(family: "ced", number: 273, rows: ced8152),
+      Table(family: "ced", number: 271, rows: ced8142),
+      Table(family: "ced", number: 272, rows: cedVal),
+      Table(family: "ssw", number: 1, rows: ssw8152),
+      Table(family: "ssw", number: 2, rows: sswOther),
+    ]
+    let selectors = [
+      Selector(
+        family: "scodec_sys", number: 37, soc: 0x8152, table: 0, otherSoc: 0x8142, otherTable: 1),
+      Selector(
+        family: "prores", number: 59, soc: 0x8152, table: 2, otherSoc: 0x8142, otherTable: 3),
+      Selector(family: "ced", number: 283, soc: 0x8152, table: 4, otherSoc: 0x8142, otherTable: 5),
+      Selector(family: "ced", number: 282, soc: 0x8152, table: 6, otherSoc: 0x8142, otherTable: 5),
+      Selector(family: "ssw", number: 5, soc: 0x8152, table: 7, otherSoc: 0x8142, otherTable: 7),
+      Selector(family: "ssw", number: 18, soc: 0x8152, table: 8),
+    ]
+    let callers = [
+      (name: "_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_default_apply_to", selector: 2),
+      (
+        name: "_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_cllt_validation_apply_to",
+        selector: 3
+      ),
+      (name: "_tunableh_die_0_soc_subsystem2_scodec_scodec_sys_ssw_default_apply_to", selector: 4),
+      (name: "_tunableh_die_0_soc_subsystem1_display_ext0_ssw_default_apply_to", selector: 5),
+    ]
+    let raw = Self.image(tables, selectors, callers: callers)
+    let blob = try ProResInitFirmware.extract(from: raw, chipID: 0x8152)
+    let ctrl =
+      ced8152 + ssw8152.map { (offset: $0.offset + 0x1000, mask: $0.mask, value: $0.value) }
+    var expected = Data("APRI".utf8)
+    for value: UInt32 in [1, 0x8152, 4] { Self.put32(&expected, value) }
+    let blocks: [(UInt32, [(offset: UInt32, mask: UInt32, value: UInt32)])] = [
+      (1, sc8152), (2, pr8152), (3, []), (4, ctrl),
+    ]
+    for (bid, blk) in blocks {
+      Self.put32(&expected, bid)
+      Self.put32(&expected, UInt32(blk.count))
+      for row in blk {
+        Self.put32(&expected, row.offset)
+        Self.put32(&expected, row.mask)
+        Self.put32(&expected, row.value)
+      }
+    }
+    XCTAssertEqual(blob, expected)
+    XCTAssertEqual(blob?.count, 2136)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x8152), expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041))
+  }
+
   func testChips() throws {
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6040))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6041))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8132))
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8152))
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6040), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8132), "apple/prores-t8132-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8152), "apple/prores-t8152-init.bin")
     for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142] {
       XCTAssertFalse(ProResInitFirmware.applies(toChipID: chip), String(chip, radix: 16))
     }

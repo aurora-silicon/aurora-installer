@@ -42,7 +42,7 @@ def segment(name, section, address, data, offset):
                           0, 0, 0, 0, 0, 0, 0))
 
 
-def image(tables, selectors, origin=0, filetype=0xB):
+def image(tables, selectors, origin=0, filetype=0xB, callers=()):
     const = bytearray()
     addresses = []
     for table in tables:
@@ -64,14 +64,47 @@ def image(tables, selectors, origin=0, filetype=0xB):
         prefix = "_" if table[3] else ""
         symbols.append((f"{prefix}tunableh_{table[0]}_figs_{table[1]}.figs", 2, address))
     text = bytearray()
-    for family, number, soc, index in selectors:
+    selector_addrs = []
+    for sel in selectors:
         pc = TEXT + len(text)
-        symbols.append((f"_tunableh_{family}_figs_{number}_apply_to", 1, pc))
-        target = addresses[index]
-        pages = ((target & ~0xFFF) - ((pc + 4) & ~0xFFF)) >> 12
-        text += struct.pack("<IIII", 0x52800000 | (soc & 0xFFFF) << 5,
-                            0x90000008 | (pages & 3) << 29 | ((pages >> 2) & 0x7FFFF) << 5,
-                            0x91000108 | (target & 0xFFF) << 10, 0xD65F03C0)
+        selector_addrs.append(pc)
+        if len(sel) == 4:
+            family, number, soc, index = sel
+            symbols.append((f"_tunableh_{family}_figs_{number}_apply_to", 1, pc))
+            target = addresses[index]
+            pages = ((target & ~0xFFF) - ((pc + 4) & ~0xFFF)) >> 12
+            text += struct.pack("<IIII", 0x52800000 | (soc & 0xFFFF) << 5,
+                                0x90000008 | (pages & 3) << 29 | ((pages >> 2) & 0x7FFFF) << 5,
+                                0x91000108 | (target & 0xFFF) << 10, 0xD65F03C0)
+        else:
+            # Multi-chip selector: (family, number, soc_a, idx_a, soc_b, idx_b)
+            # Branches on CMP w8, w9 / B.EQ / B.NE and returns with RETABSPPC.
+            family, number, soc_a, idx_a, soc_b, idx_b = sel
+            symbols.append((f"_tunableh_{family}_figs_{number}_apply_to", 1, pc))
+            tgt_a, tgt_b = addresses[idx_a], addresses[idx_b]
+            pages_b = ((tgt_b & ~0xFFF) - ((pc + 24) & ~0xFFF)) >> 12
+            pages_a = ((tgt_a & ~0xFFF) - ((pc + 40) & ~0xFFF)) >> 12
+            text += struct.pack(
+                "<IIIIIIIIIIIII",
+                0x52800009 | (soc_a & 0xFFFF) << 5,  # +0:  MOVZ w9, #soc_a
+                0x6B09011F,                           # +4:  CMP w8, w9
+                0x54000100,                           # +8:  B.EQ +40 (+32 bytes)
+                0x52800009 | (soc_b & 0xFFFF) << 5,  # +12: MOVZ w9, #soc_b
+                0x6B09011F,                           # +16: CMP w8, w9
+                0x54000081,                           # +20: B.NE +36 (+16 bytes)
+                0x90000008 | (pages_b & 3) << 29 | ((pages_b >> 2) & 0x7FFFF) << 5,
+                0x91000108 | (tgt_b & 0xFFF) << 10,
+                0xD65F03C0,                           # +32: RET
+                0x5520001F,                           # +36: RETABSPPC #0
+                0x90000008 | (pages_a & 3) << 29 | ((pages_a >> 2) & 0x7FFFF) << 5,
+                0x91000108 | (tgt_a & 0xFFF) << 10,
+                0xD65F03C0,                           # +48: RET
+            )
+    for caller_name, sel_idx in callers:
+        pc = TEXT + len(text)
+        symbols.append((caller_name, 1, pc))
+        delta = (selector_addrs[sel_idx] - pc) >> 2
+        text += struct.pack("<I", 0x14000000 | (delta & 0x3FFFFFF))
     if not text:
         text += struct.pack("<I", 0xD65F03C0)
     strings, nlist = bytearray(b"\0"), bytearray()
@@ -193,10 +226,11 @@ class ProResTest(unittest.TestCase):
         self.assertNotIn("12345678", str(caught.exception))
 
     def test_chips(self):
-        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x8132})
+        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x8132, 0x8152})
         self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x8132), "apple/prores-t8132-init.bin")
+        self.assertEqual(P.name_for(0x8152), "apple/prores-t8152-init.bin")
         self.assertIsNone(P.name_for(0x6000))
         for chip in (0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142):
             self.assertNotIn(chip, P.CHIPS)
@@ -218,6 +252,56 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(blob, bytes(exp))
         self.assertEqual(len(blob), 2560)
         self.assertEqual(P.extract(collection(raw), chip=0x8132), bytes(exp))
+        self.assertIsNone(P.extract(raw, chip=0x6041))
+
+    def test_t8152_thin_and_collection(self):
+        # Multi-chip selectors (0x8152 + 0x8142) plus distractor ced/ssw
+        # callers to exercise branch isolation and SCODEC caller scoping.
+        sc_8152 = rows(82, 5)
+        sc_8142 = rows(82, 41)
+        pr_8152 = rows(80, 13)
+        pr_8142 = rows(80, 53)
+        ced_8152 = rows(11, 21)
+        ced_8142 = rows(11, 61)
+        ced_val = rows(11, 71)
+        ssw_8152 = [(0x0, 0xFF, 0x42)]
+        ssw_other = [(0x4, 0xFF, 0x24)]
+        tables = [
+            ["scodec_sys", 32, sc_8152, True],
+            ["scodec_sys", 31, sc_8142, True],
+            ["prores", 54, pr_8152, False],
+            ["prores", 53, pr_8142, True],
+            ["ced", 273, ced_8152, True],
+            ["ced", 271, ced_8142, True],
+            ["ced", 272, ced_val, True],
+            ["ssw", 1, ssw_8152, True],
+            ["ssw", 2, ssw_other, True],
+        ]
+        selectors = [
+            ("scodec_sys", 37, 0x8152, 0, 0x8142, 1),
+            ("prores", 59, 0x8152, 2, 0x8142, 3),
+            ("ced", 283, 0x8152, 4, 0x8142, 5),
+            ("ced", 282, 0x8152, 6, 0x8142, 5),
+            ("ssw", 5, 0x8152, 7, 0x8142, 7),
+            ("ssw", 18, 0x8152, 8),
+        ]
+        callers = [
+            ("_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_default_apply_to", 2),
+            ("_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_cllt_validation_apply_to", 3),
+            ("_tunableh_die_0_soc_subsystem2_scodec_scodec_sys_ssw_default_apply_to", 4),
+            ("_tunableh_die_0_soc_subsystem1_display_ext0_ssw_default_apply_to", 5),
+        ]
+        raw = image(tables, selectors, callers=callers)
+        blob = P.extract(raw, chip=0x8152)
+        ctrl = ced_8152 + [(o + 0x1000, m, v) for o, m, v in ssw_8152]
+        exp = bytearray(struct.pack("<4sIII", b"APRI", 1, 0x8152, 4))
+        for bid, blk in ((1, sc_8152), (2, pr_8152), (3, ()), (4, ctrl)):
+            exp += struct.pack("<II", bid, len(blk))
+            for row in blk:
+                exp += struct.pack("<III", *row)
+        self.assertEqual(blob, bytes(exp))
+        self.assertEqual(len(blob), 2136)
+        self.assertEqual(P.extract(collection(raw), chip=0x8152), bytes(exp))
         self.assertIsNone(P.extract(raw, chip=0x6041))
 
     def test_chip_comes_from_the_root_compatible(self):
