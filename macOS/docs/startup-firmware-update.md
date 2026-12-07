@@ -97,10 +97,10 @@ This has been rehearsed on a 4096-byte-sector loop disk with the Asahi layout: t
 
 ### 3. The stub, then one Recovery visit
 
-Every `aurora-stub` command below prints its plan and writes nothing; it writes only when run again with `--commit`, after the owner has read the plan.
+The commands below show the required options only (`aurora-stub --help` lists the rest, such as the Stage 1 object and the owner source). Every one prints its plan and writes nothing; it writes only when run again with `--commit`, after the owner has read the plan.
 
-1. `aurora-stub create --device <new partition> --data encrypted` plans the 27.2 stub; with `--commit` it makes it: System, Preboot, Recovery and an encrypted Data volume through the Secure Enclave, the owner's files copied from the existing group, the Stage 1 the old stub uses, and the install marker set. Proven on an M2 MacBook Air (J413), an M1 Pro MacBook Pro (J316s) and a T8140 Mac.
-2. `aurora-stub policy` plans the slot's paired-recovery policy (`--phase plan`, the default); with `--phase commit --commit` it writes it through the Secure Enclave. The commit can't be undone from Linux.
+1. `aurora-stub create --device <new partition> --ipsw <27.2 restore image URL> --isc <iSCPreboot partition> --data encrypted` plans the 27.2 stub; with `--commit` it makes it: System, Preboot, Recovery and an encrypted Data volume through the Secure Enclave, the owner's files copied from the existing group, the Stage 1 the old stub uses, and the install marker set. Proven on an M2 MacBook Air (J413), an M1 Pro MacBook Pro (J316s) and a T8140 Mac.
+2. `aurora-stub policy --device <new partition> --isc <iSCPreboot partition>` plans the slot's paired-recovery policy (`--phase plan`, the default); with `--phase commit --commit` it writes it through the Secure Enclave. The commit can't be undone from Linux.
 3. One Recovery visit for the owner's password: `bputil` and `kmutil configure-boot`, as after a fresh install. Startup Options' "Options" opens the default volume's Recovery. On a J616s, picking a Linux-made slot that wasn't the default opened the default group's Recovery, which reported the slot as Not Paired. So the slot becomes the temporary default for this visit only, with the old stub kept bootable, and the previous default is put back right after the enrolment, whether it succeeded or failed.
 4. Start Linux once through the slot as a one-shot (the default is still the old stub, so a failed start falls back to it). Only after that boot works does the owner make the slot the default. The old stub, Asahi or Aurora, stays as the way back until the owner removes it.
 
