@@ -1017,6 +1017,11 @@
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
       )
       XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
+      // As FileVault in Setup Assistant: a recovery key, shown once.
+      XCTAssertEqual(
+        PlainLanguage.encryptLinuxDiskRecoveryKey,
+        "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+      )
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
         "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."

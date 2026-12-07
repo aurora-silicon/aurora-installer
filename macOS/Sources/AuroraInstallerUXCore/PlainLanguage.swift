@@ -82,8 +82,8 @@
     public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
     public static let encryptLinuxDiskPassword =
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
-    public static let encryptLinuxDiskNoRecovery =
-      "There’s no recovery key, so keep the password somewhere safe."
+    public static let encryptLinuxDiskRecoveryKey =
+      "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
