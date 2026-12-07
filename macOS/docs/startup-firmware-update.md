@@ -64,3 +64,46 @@ The planner, the pin and the selection rules are in place; the executor isn't wi
 4. Recognition and removal: a slot is an Aurora stub container whose Recovery names a recognized installation's EFI partition. Erase Linux and Reset must remove it with the installation; removing the old container alone must keep the EFI partition (the erase rule already keeps an EFI partition a kept startup container names) and promote the slot's vendor firmware.
 5. Distribution initramfs: load `aurora/firmware/<build>/` when `slots.json` names the booted firmware version.
 6. App: an "Update startup firmware" action beside "Update Boot Loader", shown only when the selection for this Mac is a pinned build newer than the installation's.
+
+## From Linux: upgrades and Asahi converts
+
+The same slot can be made from Linux, with no macOS session: this is how an installed Mac moves to the 27.2 stub, and how an Asahi install (13.5 stub, m1n1 on the EFI partition, Fedora or Arch root) becomes an Aurora one. The Linux side is `aurora-stub` in aurora-silicon/apfs; the design notes are in UPGRADE-FLOW.md on the lab store.
+
+### 1. System firmware first
+
+A stub can't be newer than the Mac's system firmware. `aurora-stub sysfw status` reads it; below 27.2, `aurora-stub sysfw plan --route <route>` prints the steps:
+
+| Route | For | What the owner does |
+| --- | --- | --- |
+| `macos-update` | a Mac that still has macOS | Start macOS from the startup options, install macOS 27 in Software Update. The update leaves macOS as the startup disk; put back the old one afterwards (Option, "Always Use"). |
+| `installer-usb` | a Mac with no macOS left | Start "Install macOS" from a USB disk built on any Linux machine, and take the firmware-only update it offers. Not yet proven on hardware. |
+| `recovery-install` | fallback | Apple's installer from Recovery onto a throwaway volume. |
+| `dfu-update` | lab Macs | A non-erase DFU update from a second Linux machine. |
+
+Picking a 27.2 stub on older system firmware doesn't offer the update: on a T8140 Mac with 26.6.2 system firmware it stalled at the Apple logo twice, so `stub-finish` is refused.
+
+### 2. Room for the slot
+
+The slot is an 8 GB APFS partition. In the usual Asahi and Aurora layout the root partition is the last one before the RecoveryOSContainer, so the space comes from the root: btrfs shrinks while mounted, the root partition ends earlier, the new partition fills the gap up to the RecoveryOSContainer, and btrfs grows back to fill its partition. macOS, the old stub, the EFI partition and /boot don't move. These layouts are refused before anything is written:
+
+- an ext4 root (it can't shrink while mounted),
+- several Linux installs and no `chosen/asahi,efi-system-partition` to say which one is running,
+- a chosen EFI partition that belongs to a different install than the mounted root,
+- a root that isn't followed by the RecoveryOSContainer,
+- a root too full to give up 8 GB,
+- an Aurora stub container that already exists (update that one instead).
+
+This has been rehearsed on a 4096-byte-sector loop disk with the Asahi layout: the untouched partitions were byte-identical afterwards and the root's data unchanged. The rehearsal script uses `sfdisk`; the shipped tool will use `aurora-whole-disk`'s partition table code instead, which keeps Apple's GPT attribute bits.
+
+### 3. The stub, then one Recovery visit
+
+1. `aurora-stub create --device <new partition> --data encrypted` makes the 27.2 stub: System, Preboot, Recovery and an encrypted Data volume through the Secure Enclave, the owner's files copied from the existing group, the Stage 1 the old stub uses, and the install marker set. Proven on an M2 MacBook Air (J413), an M1 Pro MacBook Pro (J316s) and a T8140 Mac.
+2. `aurora-stub policy` writes the slot's paired-recovery policy through the Secure Enclave.
+3. One Recovery visit for the owner's password: `bputil` and `kmutil configure-boot`, as after a fresh install. Startup Options' "Options" opens the default volume's Recovery. On a J616s, picking a Linux-made slot that wasn't the default opened the default group's Recovery, which reported the slot as Not Paired. So the slot becomes the temporary default for this visit, with the old one kept bootable and restored if anything fails.
+4. Start Linux once through the slot, then make it the default. The old stub, Asahi or Aurora, stays as the way back until the owner removes it.
+
+For an Asahi convert, Stage 2 and the root stay where they are: the slot's Stage 1 finds the EFI partition by its UUID.
+
+### Not built yet (Linux side)
+
+The partition step as a shipped command (above), the temporary-default step of the Recovery visit, and an end-to-end hardware row for each case: 13.5 to 27.2, 14.8 to 27.2, a Mac below the firmware floor (the T8140 Mac, via `macos-update`), and an Asahi convert.
