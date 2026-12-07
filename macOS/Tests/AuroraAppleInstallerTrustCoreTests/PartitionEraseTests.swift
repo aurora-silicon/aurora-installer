@@ -90,6 +90,176 @@
         recommendation.maximumBytes + NativePlanRequest.allocationUnitBytes, free.lengthBytes)
     }
 
+    func testTwoMemberBtrfsRootPerRowEraseAndFreshInstallPath() throws {
+      // Synthetic copy of a 251 GB internal GPT layout whose Btrfs root spans
+      // two internal Linux partitions separated by the Fedora startup container:
+      // ISC (576.7 MB), macOS (73.1 GB), Linux Btrfs member 2 (27.9 GB),
+      // Fedora stub (6.0 GB), EFI (524.3 MB), /boot (1.1 GB),
+      // Linux Btrfs member 1 (136.5 GB), Apple Recovery (5.4 GB).
+      let diskSize: UInt64 = 251_000_193_024
+      let iscUUID = Fixture.uuid(101)
+      let macOSStoreUUID = Fixture.uuid(102)
+      let macOSContainerUUID = Fixture.uuid(120)
+      let member2UUID = Fixture.uuid(103)
+      let stubUUID = Fixture.uuid(104)
+      let stubContainerUUID = Fixture.uuid(140)
+      let stubGroupUUID = Fixture.uuid(149)
+      let espUUID = Fixture.uuid(105)
+      let bootUUID = Fixture.uuid(106)
+      let member1UUID = Fixture.uuid(107)
+      let recoveryUUID = Fixture.uuid(108)
+      let btrfsFSID = "2F2D58AC-1BCD-4CE0-A66C-DEF37F2F873A"
+
+      let iscSize: UInt64 = 576_716_800
+      let macOSSize: UInt64 = 73_100_001_280
+      let member2Size: UInt64 = 27_900_002_304
+      let stubSize: UInt64 = 5_999_951_872
+      let espSize: UInt64 = 524_288_000
+      let bootSize: UInt64 = 1_100_001_280
+      let recoverySize: UInt64 = 5_368_709_120
+      let recoveryOffset = diskSize - 24_576 - recoverySize
+
+      var offset: UInt64 = 24_576
+      func makePart(_ index: Int, _ type: String, _ uuid: String, _ size: UInt64, _ name: String)
+        -> RemovalPartition
+      {
+        let part = RemovalPartition(
+          identifier: "disk0s\(index)", uuid: uuid, type: type, offset: offset, size: size,
+          name: name)
+        offset += size
+        return part
+      }
+
+      let isc = makePart(1, "Apple_APFS_ISC", iscUUID, iscSize, "iSCPreboot")
+      let macOS = makePart(2, "Apple_APFS", macOSStoreUUID, macOSSize, "")
+      let member2 = makePart(3, "Linux Filesystem", member2UUID, member2Size, "")
+      let stub = makePart(4, "Apple_APFS", stubUUID, stubSize, "")
+      let esp = makePart(5, "EFI", espUUID, espSize, "EFI - AUROR")
+      let boot = makePart(6, "Linux Filesystem", bootUUID, bootSize, "")
+      let member1 = makePart(7, "Linux Filesystem", member1UUID, recoveryOffset - offset, "")
+      let recovery = RemovalPartition(
+        identifier: "disk0s8", uuid: recoveryUUID, type: "Apple_APFS_Recovery",
+        offset: recoveryOffset, size: recoverySize, name: "RecoveryOSContainer")
+
+      let snapshot = RemovalSnapshot(
+        disk: "disk0", devicePath: "/dev/disk0", diskSize: diskSize,
+        macOSStoreUUID: macOSStoreUUID, macOSContainerUUID: macOSContainerUUID,
+        partitions: [isc, macOS, member2, stub, esp, boot, member1, recovery],
+        containers: [
+          RemovalContainer(
+            uuid: macOSContainerUUID, storeUUID: macOSStoreUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: Fixture.uuid(201), name: "Macintosh HD", roles: ["System"],
+                group: Fixture.uuid(209), identifier: "disk4s1")
+            ]),
+          RemovalContainer(
+            uuid: stubContainerUUID, storeUUID: stubUUID,
+            volumes: Fixture.systemVolumes(
+              "Aurora Fedora Remix", number: 2, group: stubGroupUUID)),
+        ])
+      let containerFacts: [NativeContainerFacts] = [
+        NativeContainerFacts(
+          storeUUID: macOSStoreUUID, capacity: macOSSize, free: 16 << 30,
+          preferredMinimum: 58 << 30,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(209), label: "Macintosh HD", stub: false, version: "26.7.3")
+          ]),
+        NativeContainerFacts(
+          storeUUID: stubUUID, capacity: stubSize, free: 500_000_000, preferredMinimum: 0,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: stubGroupUUID, label: "Aurora Fedora Remix", stub: true, version: "26.7.3",
+              bootPartitions: [espUUID])
+          ]),
+      ]
+
+      let disk = FakeRemovalDisk(snapshot, install: nil)
+      disk.btrfsSuperblocks[member1UUID] = NativeBtrfsSuperblock(fsid: btrfsFSID, numDevices: 2)
+      disk.btrfsSuperblocks[member2UUID] = NativeBtrfsSuperblock(fsid: btrfsFSID, numDevices: 2)
+      let collect: @Sendable () throws -> NativeCollectedDisk = {
+        NativeCollectedDisk(
+          snapshot: disk.state,
+          containers: containerFacts.filter { fact in
+            disk.state.partitions.contains { $0.uuid == fact.storeUUID }
+          })
+      }
+
+      // 1. Combined Erase Linux refuses this non-standard 5-partition Linux layout.
+      XCTAssertThrowsError(try RemovalLayout.recognize(disk.state))
+
+      // 2. Partitions screen exposes both Linux rows as erasable while protecting
+      // ISC, running macOS, and Apple Recovery.
+      let initialLayout = try NativeDiskLayout(try collect())
+      XCTAssertEqual(
+        initialLayout.regions.map(\.kind),
+        [.appleSystem, .macOS, .linux, .linux, .appleSystem])
+      XCTAssertFalse(initialLayout.regions[0].isErasable)
+      XCTAssertFalse(initialLayout.regions[1].isErasable)
+      XCTAssertTrue(initialLayout.regions[2].isErasable)
+      XCTAssertFalse(initialLayout.regions[2].recognized)
+      XCTAssertEqual(initialLayout.regions[2].memberUUIDs, [member2UUID])
+      XCTAssertTrue(initialLayout.regions[3].isErasable)
+      XCTAssertTrue(initialLayout.regions[3].recognized)
+      XCTAssertEqual(
+        initialLayout.regions[3].memberUUIDs, [stubUUID, espUUID, bootUUID, member1UUID])
+      XCTAssertFalse(initialLayout.regions[4].isErasable)
+
+      // 3. Multi-device Btrfs check identifies disk0s3 as peer of disk0s7.
+      let peerCheck = try XCTUnwrap(
+        NativeBtrfsSuperblock.multiDevicePeerPartitions(
+          for: member1, in: disk.state, read: disk.btrfsSuperblock(of:)))
+      XCTAssertEqual(peerCheck.deviceCount, 2)
+      XCTAssertEqual(peerCheck.peers.map(\.identifier), ["disk0s3"])
+
+      // 4. Per-row Erase of the Fedora row warns about disk0s3 and deletes s4..s7.
+      let fedoraPlan = try AuroraRemovalPlan(erasing: stubUUID, disks: disk, collect: collect)
+      let fedoraTicket = fedoraPlan.ticket(id: UUID())
+      XCTAssertEqual(fedoraTicket.kind, .eraseToFreeSpace)
+      XCTAssertTrue(fedoraTicket.erases(exactly: [stubUUID, espUUID, bootUUID, member1UUID]))
+      XCTAssertTrue(
+        fedoraTicket.notes.contains {
+          $0.contains("disk0s7") && $0.contains("2-device Btrfs") && $0.contains("disk0s3")
+        }, fedoraTicket.notes.joined(separator: "\n"))
+      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(fedoraPlan) { _ in }
+
+      // 5. Per-row Erase of the 27.9 GB Linux member deletes disk0s3 and merges
+      // both old Linux regions into one contiguous ~172 GB free extent after macOS.
+      let member2Plan = try AuroraRemovalPlan(erasing: member2UUID, disks: disk, collect: collect)
+      let member2Ticket = member2Plan.ticket(id: UUID())
+      XCTAssertEqual(member2Ticket.kind, .eraseToFreeSpace)
+      XCTAssertTrue(member2Ticket.erases(exactly: [member2UUID]))
+      XCTAssertTrue(
+        member2Ticket.notes.contains {
+          $0.contains("disk0s3") && $0.contains("not among the remaining partitions on this disk")
+        }, member2Ticket.notes.joined(separator: "\n"))
+      let expectedMergedFree = NativeInspectionMath.alignDown(recovery.offset - macOS.end)
+      XCTAssertEqual(member2Ticket.freedBytes, expectedMergedFree)
+      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(member2Plan) { _ in }
+
+      // 6. Both Linux members are gone; macOS, ISC, and Recovery are untouched;
+      // one contiguous free-space install target and Return Free Space are ready.
+      let after = try collect()
+      XCTAssertEqual(
+        after.snapshot.partitions.map(\.uuid), [iscUUID, macOSStoreUUID, recoveryUUID])
+      XCTAssertEqual(after.snapshot.partitions[1].size, macOSSize)
+      let transcript = try NativeDiskInventory.transcript(
+        device: "apple,j700", snapshot: after.snapshot, containers: after.containers,
+        metadata: NativeInspectionPolicy.sealed().baselineMetadata, stubBytes: stubSize)
+      let inventory = try XCTUnwrap(
+        AppleInstallerTrustCore().validateEngineTranscript(transcript).inventory)
+      let free = try XCTUnwrap(
+        inventory.candidates.first { $0.kind == "free" && $0.offsetBytes == macOS.end })
+      XCTAssertEqual(free.lengthBytes, expectedMergedFree)
+      let removalAfter = try RemovalLayout.recognize(after.snapshot)
+      guard case .freeSpace(let keptMacOS, let targetBytes) = removalAfter else {
+        return XCTFail("Expected reclaimable freeSpace after erasing both Linux rows")
+      }
+      XCTAssertEqual(keptMacOS.uuid, macOSStoreUUID)
+      XCTAssertEqual(targetBytes, recovery.offset - macOS.offset)
+    }
+
     func testAPartitionWithAnotherFileSystemIsErasedAndAnAPFSDataContainerDeleted() throws {
       var fixture = try Fixture.base()
       let windows = fixture.add(

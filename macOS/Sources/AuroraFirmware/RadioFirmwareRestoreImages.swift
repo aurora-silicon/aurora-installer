@@ -75,6 +75,21 @@ public enum RadioFirmwareRestoreImages {
     try index(embeddedIndex()).images.contains { $0.url == stubSource.absoluteString }
   }
 
+  /// Whether the sealed Wi-Fi recipe list names a board for `machine`
+  /// (`j616s`) in this stub restore image. When an image is listed for other
+  /// models (for example `26B123` for `j704`) and a stub override installs
+  /// it on a Mac the list does not name, this returns `false` so the
+  /// installer keeps the stub's own Recovery image's Wi-Fi set.
+  public static func covers(stubSource: URL, machine: String) throws -> Bool {
+    try covers(stubSource: stubSource, machine: machine, index: embeddedIndex())
+  }
+
+  static func covers(stubSource: URL, machine: String, index bytes: Data) throws -> Bool {
+    guard let image = try index(bytes).images.first(where: { $0.url == stubSource.absoluteString })
+    else { return false }
+    return image.boards[machine + "ap"] != nil
+  }
+
   /// The source of the Wi-Fi firmware for `machine` (`j616s`) whose device
   /// tree names `board` (`hostomel`), from the stub's restore image. An error
   /// when the image is covered but does not name that board for the model.

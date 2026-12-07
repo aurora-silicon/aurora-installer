@@ -178,6 +178,27 @@
           windowMilliseconds: fixture.plan.windowMilliseconds))
     }
 
+    func testDeveloperInstallProxyMarkerWritesAuraProxyBesideESPLayout() async throws {
+      let normal = try await Fixture()
+      try await normal.prepare()
+      let normalReceipt = try JSONDecoder().decode(
+        NativeESPFilesExecution.Receipt.self, from: Data(contentsOf: normal.receipt))
+      XCTAssertNil(normalReceipt.auraProxyMarker)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: normal.esp.appendingPathComponent(AuraProxyMarker.fileName).path))
+
+      let dev = try await Fixture()
+      try await dev.prepare(developerInstallMode: .installWithProxyMarker)
+      let devReceipt = try JSONDecoder().decode(
+        NativeESPFilesExecution.Receipt.self, from: Data(contentsOf: dev.receipt))
+      let marker = try XCTUnwrap(devReceipt.auraProxyMarker)
+      XCTAssertEqual(marker.bytes, 0)
+      XCTAssertEqual(devReceipt.files.count, dev.plan.entries.count)
+      XCTAssertEqual(
+        try Data(contentsOf: dev.esp.appendingPathComponent(AuraProxyMarker.fileName)), Data())
+    }
+
     func testFATLabelAppearingOnMountPreservesTheApprovedLayout() async throws {
       let fixture = try await Fixture()
       fixture.labelOnMount = true
@@ -410,9 +431,19 @@
           mountRoot: original.mountRoot, sourcePrebootMount: original.sourcePrebootMount,
           verifyMount: original.verifyMount)
       }
-      func prepare() async throws {
+      func prepare(developerInstallMode: DeveloperInstallMode? = nil) async throws {
+        let base = images.base.package
+        let pkg = ImportedEngineHandoffPackage(
+          packageURL: base.packageURL, manifestURL: base.manifestURL,
+          requestURL: base.requestURL, identityURL: base.identityURL,
+          metadataURL: base.metadataURL, payloadURL: base.payloadURL,
+          restoreImageURL: base.restoreImageURL, recoveryTemplateURL: base.recoveryTemplateURL,
+          bindingDigest: base.bindingDigest, planDigest: base.planDigest,
+          deviceIdentifier: base.deviceIdentifier, storeIdentifier: base.storeIdentifier,
+          installationIntent: base.installationIntent, stubOverride: base.stubOverride,
+          developerInstallMode: developerInstallMode, developerStubName: base.developerStubName)
         try await NativeESPFilesExecution(
-          package: images.base.package, approved: images.base.approved,
+          package: pkg, approved: images.base.approved,
           plan: plan, owner: geteuid(), environment: environment, disks: images.platform.disks,
           admitESPFilesystem: { _ in }
         )

@@ -6,7 +6,7 @@ import Foundation
 //
 //   AuroraFirmwareRecipeGenerator RECIPE OUTPUT
 //     the Neo's sealed recipe (pinned below)
-//   AuroraFirmwareRecipeGenerator speaker-tuning|radio-firmware INDEX OUTPUT RECIPE...
+//   AuroraFirmwareRecipeGenerator speaker-tuning|radio-firmware|isp-ane INDEX OUTPUT RECIPE...
 //     a restore image list (index pinned below) and every recipe it names,
 //     each checked against the index
 let arguments = CommandLine.arguments
@@ -15,8 +15,11 @@ let digest = "40686fb3b064e35205cae8dc7061f0406c154326301f9e8dcb17d82df3e9c4b3"
 /// and restore images speaker tuning is read from.
 /// SHA-256 of Resources/radio-firmware/index.json: the stub restore images
 /// Wi-Fi firmware is read from.
-let radioFirmwareIndexDigest = "7cdb0d0ae85a33a494ded4b1809e96f09f33d9bdc291cd1234ef2c3ba1824132"
+/// SHA-256 of Resources/isp-ane/index.json: the stub restore images camera ANE
+/// networks (ispane.afpp) are read from.
+let radioFirmwareIndexDigest = "eb1d2d606a11c3f02494ead0b67d262323ea9c468b97e71ed8b2efcabc4d49a5"
 let speakerTuningIndexDigest = "2f1dd2b7020e2ea5a8a216104519bde762681fbfaeb42c8953c5f4c50849c322"
+let ispANEIndexDigest = "d1d86121c7abcc9d6d9f2ce15be8aec9bb2c301cc38117f24d5f29b4ca826406"
 
 func sha256(_ bytes: Data) -> String {
   SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -32,6 +35,7 @@ do {
   let indexes: [String: (digest: String, type: String, key: String)] = [
     "speaker-tuning": (speakerTuningIndexDigest, "EmbeddedSpeakerTuningRecipes", "AID"),
     "radio-firmware": (radioFirmwareIndexDigest, "EmbeddedRadioFirmwareRecipes", ""),
+    "isp-ane": (ispANEIndexDigest, "EmbeddedISPANERecipes", ""),
   ]
   if arguments.count >= 4, let kind = indexes[arguments[1]] {
     let index = try read(arguments[2], maximum: 1_048_576)
@@ -54,7 +58,8 @@ do {
       guard pinned.removeValue(forKey: name) == sha256(bytes) else {
         throw CocoaError(.fileReadCorruptFile)
       }
-      entries.append("    \"\(name)\": Data(base64Encoded: \"\(bytes.base64EncodedString())\")!,")
+      let compressed = try (bytes as NSData).compressed(using: .zlib) as Data
+      entries.append("    \"\(name)\": \"\(compressed.base64EncodedString())\",")
     }
     // Every recipe the index names, and nothing else.
     guard pinned.isEmpty else { throw CocoaError(.fileNoSuchFile) }
@@ -63,9 +68,12 @@ do {
       enum \(kind.type) {
         static let indexSHA256 = "\(kind.digest)"
         static let index = Data(base64Encoded: "\(index.base64EncodedString())")!
-        static let recipes: [String: Data] = [
+        private static let compressedRecipes: [String: String] = [
       \(entries.isEmpty ? ":" : entries.sorted().joined(separator: "\n"))
         ]
+        static let recipes: [String: Data] = compressedRecipes.mapValues {
+          (try! (Data(base64Encoded: $0)! as NSData).decompressed(using: .zlib)) as Data
+        }
       }
 
       """

@@ -18,6 +18,8 @@
       "Aurora installs next to macOS. To switch between them, hold the power button when your Mac starts."
     public static let checkContinue = "Continue"
     public static let checkAgain = "Check again"
+    /// Back to the distribution and desktop chooser.
+    public static let chooseSystem = "Choose a system"
     public static let inspectingHeadline = "Checking this Mac…"
     public static let inspectingSubheadline =
       "Checking the Mac model, macOS version, power, FileVault, and free disk space."
@@ -80,8 +82,8 @@
     public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
     public static let encryptLinuxDiskPassword =
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
-    public static let encryptLinuxDiskNoRecovery =
-      "There’s no recovery key, so keep the password somewhere safe."
+    public static let encryptLinuxDiskRecoveryKey =
+      "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
@@ -137,10 +139,7 @@
     public static let authorizeCancel = "Cancel"
     public static let authorizeRetryAction = "Authorize"
     public static let authorizeRejected =
-      "The user name or password is incorrect."
-    /// Shown on the sheet when authorizing will install the helper.
-    public static let authorizeBackgroundItemNotice =
-      "macOS may say \(windowTitle) added a background item. That is the helper that changes the disk. It removes itself when the installation or Erase finishes. Its recovery records stay."
+      "The user name or password was incorrect."
     public static let authorizeHelperCancelled =
       "The installation service wasn’t set up. The disk wasn’t changed. Try again and approve the macOS password prompt."
     public static let authorizeHelperSwitchedOff =
@@ -198,11 +197,17 @@
     public static let installDegraded =
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
+    public static let installMakingRoomStep = "Making room on the disk"
+    /// Shown on the Install screen when making room on the disk has been
+    /// running for over a minute.
+    public static let installResizeSlowReassurance =
+      "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
+    public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
     /// What the Install screen lists: a few plain steps, the same from the
     /// first moment to the last. The checks before any disk change are the
     /// first two; the stages that change the disk follow.
     public static let installSteps = [
-      "Getting ready", "Checking your Mac", "Making room on the disk", "Copying Aurora",
+      "Getting ready", "Checking your Mac", installMakingRoomStep, "Copying Aurora",
       "Preparing first startup",
     ]
 
@@ -302,18 +307,45 @@
     // MARK: Screen E — Recovery
 
     public static let recoveryHeadline = "Finish setup in Recovery"
-    public static let recoveryShutDown = "Shut down"
+    /// Opens the Shut Down confirmation, hence the ellipsis.
+    public static let recoveryShutDown = "Shut Down…"
     public static let shutdownConfirmationTitle = "Shut down now?"
-    public static let shutdownConfirmationBody =
-      "Save your work first. When the Mac is off, hold the power button until “Loading startup options” appears. Choose Aurora, then Finish Installation, and sign in with your macOS account."
-    public static let shutdownConfirmationAction = "Shut down"
+    /// Formats the Startup Options volume name with optional size/ID details.
+    public static func recoveryTargetLabel(
+      volumeName: String = "Aurora", targetDetail: String? = nil
+    ) -> String {
+      guard let detail = targetDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !detail.isEmpty
+      else {
+        return volumeName
+      }
+      return "\(volumeName) (\(detail))"
+    }
+
+    /// One short line per step: the page is gone once the Mac is off.
+    public static func shutdownConfirmationBody(
+      volumeName: String = "Aurora", targetDetail: String? = nil
+    ) -> String {
+      let target = recoveryTargetLabel(volumeName: volumeName, targetDetail: targetDetail)
+      return """
+        Save your work first.
+        When the Mac is off, hold the power button until “Loading startup options” appears.
+        Choose \(target), then Finish Installation.
+        Sign in with your macOS account.
+        """
+    }
+    public static let shutdownConfirmationAction = "Shut Down"
+    /// The Recovery hand-off's confirmation also prepares the installation.
+    public static let prepareAndShutDownConfirmationAction = "Prepare and Shut Down Now"
     public static let mediaHeadline = "Connect the installation media"
 
     /// Numbered plain-language steps for the signed `requiredHumanSteps`
     /// tokens. Unknown tokens are surfaced rather than dropped.
     public static func recoverySteps(
-      for requiredHumanSteps: [String]
+      for requiredHumanSteps: [String], volumeName: String = "Aurora",
+      targetDetail: String? = nil
     ) -> [RecoveryStep] {
+      let target = recoveryTargetLabel(volumeName: volumeName, targetDetail: targetDetail)
       var steps = [RecoveryStep]()
       var number = 1
       func append(_ title: String, _ detail: String) {
@@ -330,7 +362,7 @@
       func authenticate() {
         append(
           "Finish installation",
-          "Choose Aurora, then Finish Installation, and sign in with your macOS account.")
+          "Choose \(target), then Finish Installation, and sign in with your macOS account.")
       }
       for token in requiredHumanSteps {
         switch token {
@@ -433,6 +465,14 @@
     public static let stubOverrideRefusedRemedy =
       "Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version."
 
+    /// Whether checking this Mac again can end differently. A Mac model the
+    /// release doesn't support, or a macOS stub the policy doesn't know, gives
+    /// the same answer until the person changes something elsewhere, so the
+    /// page offers no Check again for them.
+    public static func checkAgainCanHelp(_ failure: FailureDisplay) -> Bool {
+      !failure.isBlockedModel && failure.headline != stubOverrideRefusedHeadline
+    }
+
     public static func badge(for channel: ReleaseChannel) -> String {
       switch channel {
       case .stable: channelStable
@@ -442,17 +482,18 @@
       }
     }
 
-    /// The masthead's channel label. A new installation is labelled only when
-    /// it reads Nightly. A Reset or boot loader update of an existing
-    /// installation always names its channel, Edge included: it reads the
-    /// channel recorded for that installation, or Nightly when none was, which
-    /// may differ from the channel the installed system follows.
+    /// The masthead's channel label. A new installation is labelled whenever
+    /// it reads a channel other than Stable, so Nightly, a release candidate
+    /// or Edge shows while it installs. A Reset or boot loader update of an
+    /// existing installation always names its channel, Stable included: it
+    /// reads the channel recorded for that installation, or Nightly when none
+    /// was, which may differ from the channel the installed system follows.
     public static func mastheadChannelLabel(
       _ channel: ReleaseChannel?, existingInstallation: Bool
     ) -> String? {
       guard let channel else { return nil }
       if existingInstallation { return badge(for: channel) }
-      return channel == .testing ? channelNightly : nil
+      return channel == .stable ? nil : badge(for: channel)
     }
 
     /// A channel menu item: the channel's name, then what its verified
@@ -696,6 +737,37 @@
           remedy: unchanged
             ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(engineDiagnosticsLocation)"
             : "Copy the details and check Completed steps before you try again."
+        )
+      case .apfsVerificationFailed:
+        return FailureDisplay(
+          headline: "macOS couldn’t verify your disk before resizing",
+          plainDetail: notice.summary.isEmpty
+            ? "macOS found APFS errors while checking the startup volume, so the resize stopped. "
+              + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Then restart macOS and try installing again."
+            : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Copy the details and check Completed steps before "
+              + "you try again. \(engineDiagnosticsLocation)"
+        )
+      case .apfsResizeFailed:
+        return FailureDisplay(
+          headline: "macOS couldn’t resize your disk",
+          plainDetail: notice.summary.isEmpty
+            ? "macOS stopped while resizing APFS container structures. " + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+              + "the container, and the internal disk. Then restart macOS and try installing again."
+            : "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+              + "the container, and the internal disk. Copy the details and check Completed steps "
+              + "before you try again. \(engineDiagnosticsLocation)"
         )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)
@@ -1342,6 +1414,35 @@
     }
 
     // MARK: Formatting
+
+    /// A message as one line per sentence, so a short page shows one idea per
+    /// line instead of a paragraph. A line ends only where a sentence does and
+    /// the next starts with a capital letter or a digit; every word is kept.
+    public static func messageLines(_ text: String) -> [String] {
+      let characters = Array(text)
+      var lines: [String] = []
+      var line = ""
+      var index = 0
+      while index < characters.count {
+        let character = characters[index]
+        line.append(character)
+        index += 1
+        guard ".?!".contains(character) else { continue }
+        // A closing bracket or quote stays with its sentence.
+        while index < characters.count, ")”’\"".contains(characters[index]) {
+          line.append(characters[index])
+          index += 1
+        }
+        guard index + 1 < characters.count, characters[index] == " ",
+          characters[index + 1].isUppercase || characters[index + 1].isNumber
+        else { continue }
+        lines.append(line)
+        line = ""
+        index += 1
+      }
+      lines.append(line)
+      return lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
 
     /// Whole-number sizes: "137 GB", "18 MB". Decimal places only add noise
     /// at the scale people choose disk space in.

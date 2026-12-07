@@ -69,7 +69,25 @@
       XCTAssertEqual(AuroraDistribution.arch.title, "Aurora Alarm")
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
       XCTAssertEqual(AuroraDistribution.debian.title, "Aurora, based on Debian testing")
-      XCTAssertEqual(AuroraDistribution.legacyTitles, ["Fedora Aurora Remix", "Aurora ALARM"])
+      XCTAssertEqual(
+        DistributionRegistry.all.flatMap(\.legacyTitles),
+        ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
+    }
+
+    func testTilesNameTheBaseWhileTheFullNameStaysForHeadersAndVoiceOver() {
+      // The tile names only the base; the installation keeps its full name,
+      // which the tile's accessibility label, the notice and the masthead use.
+      XCTAssertEqual(
+        AuroraDistribution.installable.filter { $0 != .omarchy }.map(\.shortTitle),
+        ["Fedora Remix", "Arch Linux ARM", "NixOS", "Debian"])
+      XCTAssertEqual(AuroraDistribution.omarchy.shortTitle, "Omarchy")
+      for distribution in AuroraDistribution.allCases {
+        XCTAssertFalse(distribution.shortTitle.contains("Aurora"), distribution.rawValue)
+        XCTAssertEqual(
+          AuroraWelcomeView.tileAccessibilityLabel(for: distribution), distribution.title)
+      }
+      XCTAssertEqual(AuroraDistribution.debian.tileSubtitle, "Testing")
+      XCTAssertNil(AuroraDistribution.fedora.tileSubtitle)
     }
   }
 #endif

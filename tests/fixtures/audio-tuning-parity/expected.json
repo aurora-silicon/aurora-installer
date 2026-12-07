@@ -13,8 +13,7 @@
     "DRC/loudness-manager.plist": "8deec328fc2e3dfb9dfe57e95b8d083b3d416755892c1db53e74ef2d225cabb0",
     "DeviceDSPDatabase.plist": "6c07bd2c5bb19c77bfea69d9eb80f1c706775ddbc0c092effb89817cabea48ce",
     "lsm2-mask-lattice.bin": "133fa31bb9d8e9e7c6aa4463c58a77b47528c5be47533979e19b5481abcba9b2",
-    "lsm2-param-fill.bin": "11197ae6eee44ab826af1845f4389b4c73a97769d4c1b0bdef4c833217f29cd5",
-    "manifest.json": "93fb8b16098a370d58100295dddd82478da5ab192e512cb2c27ce64246101662",
+    "manifest.json": "0cda4b7a2ae1b4fbe314f1e2288fcdaa72023bf00cf6d4b10ad6c30962040de3",
     "speaker-thiele-small.bin": "4974246541417940f680b3a468d2c35db7c3cb9f2b27cea2f448353c06f2ccae"
   },
   "aid98": {

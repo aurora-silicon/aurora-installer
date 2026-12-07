@@ -39,6 +39,8 @@ struct AuroraFirmwareRecipePlugin: BuildToolPlugin {
         "speaker-tuning", "speaker-tuning", "EmbeddedSpeakerTuningRecipes", "speaker tuning"),
       try list(
         "radio-firmware", "radio-firmware", "EmbeddedRadioFirmwareRecipes", "Wi-Fi firmware"),
+      try list(
+        "isp-ane", "isp-ane", "EmbeddedISPANERecipes", "camera ANE"),
     ]
   }
 }

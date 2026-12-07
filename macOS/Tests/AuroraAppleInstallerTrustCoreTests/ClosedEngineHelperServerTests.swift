@@ -93,7 +93,37 @@
       let summary = await withCheckedContinuation { continuation in
         endpoint.retirePackageInstalledApps { continuation.resume(returning: $0) }
       }
-      XCTAssertEqual(summary, "not installed by SMJobBless; nothing changed")
+      XCTAssertEqual(summary, "not started by the app; nothing changed")
+    }
+
+    func testOnlyAnSMJobBlessInstallRetiresThePackageApp() {
+      let helper = "/Library/PrivilegedHelperTools/" + InstallerProductIdentity.helperIdentifier
+      let marker = [
+        InstallerProductIdentity.helperInstallKindEnvironmentVariable:
+          InstallerProductIdentity.smJobBlessInstallKind
+      ]
+      // SMJobBless registers the job linked into the helper, which carries
+      // the marker.
+      XCTAssertTrue(
+        ClosedEngineXPCServiceEndpoint.installedBySMJobBless(
+          environment: marker, executablePath: helper))
+      // A package installs the same helper at the same path, with a job of
+      // its own that carries no marker.
+      XCTAssertTrue(
+        ClosedEngineXPCServiceEndpoint.runsFromPrivilegedHelperTools(executablePath: helper))
+      XCTAssertFalse(
+        ClosedEngineXPCServiceEndpoint.installedBySMJobBless(
+          environment: [:], executablePath: helper))
+      XCTAssertFalse(
+        ClosedEngineXPCServiceEndpoint.installedBySMJobBless(
+          environment: [InstallerProductIdentity.helperInstallKindEnvironmentVariable: "package"],
+          executablePath: helper))
+      // A helper run from anywhere else never retires, marker or not.
+      XCTAssertFalse(
+        ClosedEngineXPCServiceEndpoint.installedBySMJobBless(
+          environment: marker,
+          executablePath: "/Applications/Aurora Installer.app/Contents/Library/LaunchServices/"
+            + InstallerProductIdentity.helperIdentifier))
     }
 
     func testWorkAndReplacementNeverBothGoAhead() throws {
@@ -175,6 +205,49 @@
       }
       await withCheckedContinuation { c in endpoint.cancelReplacement(token: "A") { c.resume() } }
       XCTAssertNoThrow(try work.beginJob())
+    }
+
+    func testStartupRemovesOrphanedNativeRecoveryStagingOnlyWhenWorkIsIdle() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString, isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let orphan = root.appendingPathComponent(
+        "native-recovery-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: orphan, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try Data("staged".utf8).write(to: orphan.appendingPathComponent("manifest.json"))
+
+      let request = InstallerJobStartRequest(
+        ticket: try InstallerJobTicket(
+          bindingDigest: "sha256:" + String(repeating: "a", count: 64),
+          selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)),
+        operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable").serializedData)
+      let priorJobs = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-session-1" })
+      XCTAssertTrue(try priorJobs.begin(request, initiatingUID: 501))
+
+      // Same-boot interrupted job holds work: orphaned staging stays untouched.
+      let sameBootServer = ClosedEngineHelperServer(
+        workingDirectory: root, executor: NativeInstallerExecutor(),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
+        currentBootSessionUUID: { "boot-session-1" })
+      sameBootServer.removeOrphanedRecoveryStaging()
+      XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+
+      // After a reboot, work is idle and orphaned native-recovery-* staging is removed.
+      let nextBootServer = ClosedEngineHelperServer(
+        workingDirectory: root, executor: NativeInstallerExecutor(),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
+        currentBootSessionUUID: { "boot-session-2" })
+      nextBootServer.removeOrphanedRecoveryStaging()
+      XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
     }
 
     func testEndpointRetiresPackageInstalledAppsAndSummarizes() async throws {

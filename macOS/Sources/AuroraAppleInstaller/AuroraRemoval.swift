@@ -248,6 +248,8 @@
     let startup: RemovalStartup?
     /// Erase to free space only: the row the person chose.
     var erased: RemovalErasedRegion? = nil
+    /// Erase to free space only: read-only warnings (such as multi-device Btrfs peers).
+    var eraseWarnings: [String]? = nil
 
     /// Read-only. Every check that can refuse happens here, before a ticket exists.
     init(disks: any RemovalDiskOperating, journals: (any RemovalInstallJournals)? = nil) throws {
@@ -347,6 +349,9 @@
         anchor: anchor.uppercased(), name: region.name, memberUUIDs: region.memberUUIDs,
         freedOffset: freed?.offset ?? region.offsetBytes,
         freedBytes: freed?.length ?? members.reduce(0) { $0 + $1.size })
+      let warnings = NativeBtrfsSuperblock.multiDeviceEraseNotes(
+        erasing: members, snapshot: snapshot, read: disks.btrfsSuperblock(of:))
+      eraseWarnings = warnings.isEmpty ? nil : warnings
       startup = try Self.erasedStartup(members: members, disks: disks, snapshot: snapshot)
     }
 
@@ -430,6 +435,7 @@
             ? "Its \(RemovalText.size(size)) joins the free space next to it, for \(RemovalText.size(erased.freedBytes)) free in all. macOS isn’t resized."
             : "Its \(RemovalText.size(erased.freedBytes)) is left free. macOS isn’t resized."
         )
+        if let eraseWarnings { notes += eraseWarnings }
       } else if let installation {
         deletions.append(
           AuroraRemovalItem(
@@ -574,6 +580,8 @@
       -> [String]
     /// Mounts volumes again; returns the ones that didn't mount.
     func remountVolumes(_ identifiers: [String]) -> [String]
+    /// Reads the primary Btrfs superblock of a Linux partition without mounting it.
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock?
   }
 
   extension RemovalDiskOperating {
@@ -582,6 +590,7 @@
       -> [String]
     { [] }
     func remountVolumes(_ identifiers: [String]) -> [String] { [] }
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? { nil }
   }
 
   /// A volume in use refused to unmount.

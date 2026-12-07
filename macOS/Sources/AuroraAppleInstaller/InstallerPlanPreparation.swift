@@ -52,6 +52,11 @@
     /// A developer's macOS stub pick for a fresh installation, or `nil` for
     /// the policy's default.
     public let stubOverride: StubOverrideChoice?
+    /// A developer's boot mode (`proxy-only`, `chainload`, or
+    /// `install-proxy-marker`), or `nil` for a normal user installation.
+    public let developerInstallMode: DeveloperInstallMode?
+    /// Optional Startup Options stub name for a developer install.
+    public let developerStubName: String?
 
     public init(
       host: AppleSiliconHostInspection,
@@ -62,9 +67,13 @@
       requestedLengthBytes: UInt64,
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
-      stubOverride: StubOverrideChoice? = nil
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
       self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.host = host
       self.release = release
       self.configuration = configuration
@@ -81,15 +90,23 @@
     public let candidateRequest: ClosedEngineCandidateRequest
     /// The developer stub pick the plan was made with; the handoff carries it.
     public let stubOverride: StubOverrideChoice?
+    /// Developer boot mode carried into the handoff package (`nil` for normal).
+    public let developerInstallMode: DeveloperInstallMode?
+    /// Developer stub Startup Options name (`nil` for normal).
+    public let developerStubName: String?
 
     fileprivate init(
       review: InstallerPlanReview,
       candidateRequest: ClosedEngineCandidateRequest,
-      stubOverride: StubOverrideChoice? = nil
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
       self.review = review
       self.candidateRequest = candidateRequest
       self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = developerStubName
     }
   }
 
@@ -171,10 +188,13 @@
         previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
         minimumCatalogSequence: request.release.minimumCatalogSequence
       )
+      let isFresh = planRequest.candidateKind != "reinstall"
       return PreparedInstallerPlanExecution(
         review: review,
         candidateRequest: candidateRequest,
-        stubOverride: planRequest.candidateKind == "reinstall" ? nil : request.stubOverride
+        stubOverride: isFresh ? request.stubOverride : nil,
+        developerInstallMode: isFresh ? request.developerInstallMode : nil,
+        developerStubName: isFresh ? request.developerStubName : nil
       )
     }
   }

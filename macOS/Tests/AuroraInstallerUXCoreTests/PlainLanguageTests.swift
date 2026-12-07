@@ -6,6 +6,49 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testAMessageShowsOneSentencePerLineAndKeepsEveryWord() {
+      let detail =
+        "macOS stub 27.2 is not one this Mac’s policy knows. Choose one of: macOS 13.5 (22G74). The disk wasn’t changed."
+      XCTAssertEqual(
+        PlainLanguage.messageLines(detail),
+        [
+          "macOS stub 27.2 is not one this Mac’s policy knows.",
+          "Choose one of: macOS 13.5 (22G74).", "The disk wasn’t changed.",
+        ])
+      XCTAssertEqual(PlainLanguage.messageLines(detail).joined(separator: " "), detail)
+      XCTAssertEqual(
+        PlainLanguage.messageLines(
+          "Install any update in Software Update. If there’s none, reinstall macOS 13.5 from Recovery."
+        ),
+        [
+          "Install any update in Software Update.",
+          "If there’s none, reinstall macOS 13.5 from Recovery.",
+        ])
+      // Version numbers, a lowercase continuation and one sentence stay whole.
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Free up 3.7 GB, then try again."),
+        ["Free up 3.7 GB, then try again."])
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Update to 26.6.2. macOS keeps your files."),
+        ["Update to 26.6.2. macOS keeps your files."])
+      XCTAssertEqual(PlainLanguage.messageLines(""), [])
+    }
+
+    func testCheckAgainIsOfferedOnlyWhereItCanEndDifferently() {
+      XCTAssertTrue(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(headline: "macOS needs more free space", plainDetail: "Free up space.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: PlainLanguage.stubOverrideRefusedHeadline, plainDetail: "Not known.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
+            isBlockedModel: true)))
+    }
+
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
       let billion: UInt64 = 1_000_000_000
       for (source, macOS, other, free) in [
@@ -171,14 +214,16 @@
     }
 
     func testTheMastheadNamesAPreservedPlansChannelWhicheverItIs() {
-      // A new installation is labelled only when it reads Nightly. A Reset or
-      // boot loader update names its channel, Edge included, because it may
-      // differ from what the installation has been following.
+      // A new installation is labelled for every channel but Stable. A Reset
+      // or boot loader update names its channel, Stable included, because it
+      // may differ from what the installation has been following.
       func label(_ channel: ReleaseChannel?, existing: Bool) -> String? {
         PlainLanguage.mastheadChannelLabel(channel, existingInstallation: existing)
       }
       XCTAssertEqual(label(.testing, existing: false), "Nightly")
-      XCTAssertNil(label(.edge, existing: false))
+      XCTAssertEqual(label(.edge, existing: false), "Edge")
+      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertNil(label(.stable, existing: false))
       XCTAssertNil(label(nil, existing: false))
       XCTAssertEqual(label(.testing, existing: true), "Nightly")
       XCTAssertEqual(label(.edge, existing: true), "Edge")
@@ -504,6 +549,88 @@
       XCTAssertFalse(display.replanAvailable)
     }
 
+    func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS APFS verification failed before resizing the disk (error -69716). "
+        + "The partition layout still matches the pre-resize snapshot."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: false,
+          summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t verify your disk before resizing")
+      XCTAssertTrue(
+        matched.plainDetail.contains("partition layout still matches"), matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS APFS verification failed before resizing the disk (error -69716)."
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
+    func testAPFSResizeFailureGuidesToBackupAndRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS failed while resizing APFS container structures (error -69606). "
+        + "Partition sizes match the pre-resize layout, but internal APFS structures could "
+        + "not be confirmed unchanged."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t resize your disk")
+      XCTAssertTrue(
+        matched.plainDetail.contains("Partition sizes match the pre-resize layout"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("internal APFS structures could not be confirmed unchanged"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      XCTAssertFalse(matched.plainDetail.contains("The disk wasn’t changed."), matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("backup"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Show All Devices"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS failed while resizing APFS container structures (error -69606)."
+      let changed = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertTrue(changed.plainDetail.contains("-69606"), changed.plainDetail)
+      XCTAssertFalse(changed.plainDetail.contains("Partition sizes match"), changed.plainDetail)
+      XCTAssertFalse(changed.replanAvailable)
+
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("backup"), unchangedRemedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
     func testAPrebootAdminListRefusalTellsHowMacOSRebuildsTheList() throws {
       let prefix = "The current macOS volume owner could not be verified: "
       for summary in [
@@ -724,6 +851,40 @@
       XCTAssertEqual(PlainLanguage.recoverySteps(for: []), steps)
     }
 
+    func testRecoveryStepsNameTheInstalledVolume() {
+      let steps = PlainLanguage.recoverySteps(for: [], volumeName: "Aurora Fedora Remix")
+      XCTAssertEqual(steps.map(\.title), PlainLanguage.recoverySteps(for: []).map(\.title))
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix, then Finish Installation, and sign in with your macOS account."
+      )
+    }
+
+    func testShutdownConfirmationIsOneShortLinePerStep() {
+      let lines = PlainLanguage.shutdownConfirmationBody(volumeName: "Aurora Fedora Remix")
+        .split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(lines.first, "Save your work first.")
+      XCTAssertEqual(lines[2], "Choose Aurora Fedora Remix, then Finish Installation.")
+      XCTAssertTrue(PlainLanguage.shutdownConfirmationBody().contains("Choose Aurora, then"))
+    }
+
+    func testShutdownConfirmationIncludesTargetSizeAndIDWhenProvided() {
+      let lines = PlainLanguage.shutdownConfirmationBody(
+        volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA"
+      ).split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(
+        lines[2],
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation.")
+      let steps = PlainLanguage.recoverySteps(
+        for: [], volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation, and sign in with your macOS account."
+      )
+    }
+
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {
       let errors: [any Error] = [
         EngineXPCSubmissionError.machineOwnerCredentialsRejected,
@@ -905,6 +1066,11 @@
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
       )
       XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
+      // As FileVault in Setup Assistant: a recovery key, shown once.
+      XCTAssertEqual(
+        PlainLanguage.encryptLinuxDiskRecoveryKey,
+        "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+      )
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
         "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
