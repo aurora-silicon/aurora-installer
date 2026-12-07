@@ -33,14 +33,23 @@ def check_archive(path, expected):
     return len(expected.keys() - seen), invalid
 
 
+def local_archive(esp):
+    """Return the ESP's all_firmware.tar.gz path: prefer aurora/, fall back to legacy asahi/."""
+    aurora = esp / "aurora/all_firmware.tar.gz"
+    if aurora.is_file():
+        return aurora
+    # LEGACY-ASAHI(2027-02-28): older installs keep all_firmware.tar.gz under asahi/.
+    return esp / "asahi/all_firmware.tar.gz"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     parser.add_argument("esp", type=Path, help="read-only root of the installed ESP")
     args = parser.parse_args()
     archives = {
-        "local": "asahi/all_firmware.tar.gz",
-        "vendor": "vendorfw/firmware.tar",
+        "local": local_archive(args.esp),
+        "vendor": args.esp / "vendorfw/firmware.tar",
     }
     try:
         inventory = json.loads(args.inventory.read_text())
@@ -50,9 +59,9 @@ def main():
         parser.exit(1, "Could not read a valid firmware inventory.\n")
 
     failed = False
-    for kind, relative in archives.items():
+    for kind, archive_path in archives.items():
         try:
-            missing, invalid = check_archive(args.esp / relative, inventory[kind])
+            missing, invalid = check_archive(archive_path, inventory[kind])
         except (OSError, EOFError, tarfile.TarError, ValueError):
             print(f"{kind}: invalid inventory or unreadable archive")
             failed = True
