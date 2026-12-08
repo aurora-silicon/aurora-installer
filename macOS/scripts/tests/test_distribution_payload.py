@@ -401,6 +401,7 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertIn('27.2', qualified['j516sap'])
         self.assertIn('27.2', qualified['j616cap'])
         self.assertIn('27.2', qualified['j704ap'])
+        self.assertIn('27.2', qualified['j773gap'])
         self.assertIn('27.2', qualified['j813ap'])
         self.assertIn('27.2', qualified['j815ap'])
         # Every admitted T6050 board selects only the matching 27.2 firmware.

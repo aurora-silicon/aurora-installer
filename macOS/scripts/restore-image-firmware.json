@@ -444,6 +444,10 @@
      "n1_images": 1,
      "n1_ticket": true
     },
+    "j773g": {
+     "chip_id": "0x8132",
+     "n1_images": 0
+    },
     "j775c": {
      "chip_id": "0x6050",
      "n1_images": 1,
