@@ -1191,7 +1191,8 @@ def cmd_media(a):
           f"{wd.gb(shared['length'])} {'from ' + a.pkg if a.pkg else 'downloaded from Apple'}.")
     print(f"  Needs a USB disk of at least {wd.gb(need)} (a 32 GB stick).")
     if not a.device:
-        print("\nTo write it: sudo aurora-restore media " + a.version + " --device /dev/sdX")
+        print("\nTo write it: sudo aurora-restore media " + a.version
+              + (f" --for {board}" if a.target else "") + " --device /dev/sdX")
         return 0
     dev = im.check_device(a.device, need, im.system_disks())
     (es, el), (hs, hl) = im.layout(dev["size"])
