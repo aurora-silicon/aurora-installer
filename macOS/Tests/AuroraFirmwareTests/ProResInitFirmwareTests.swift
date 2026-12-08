@@ -457,16 +457,123 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041))
   }
 
+  typealias Row = (offset: UInt32, mask: UInt32, value: UInt32)
+
+  static func apri(_ soc: UInt32, _ blocks: [[Row]]) -> Data {
+    var out = Data("APRI".utf8)
+    for value: UInt32 in [1, soc, UInt32(blocks.count)] { put32(&out, value) }
+    for (index, block) in blocks.enumerated() {
+      put32(&out, UInt32(index + 1))
+      put32(&out, UInt32(block.count))
+      for row in block {
+        put32(&out, row.offset)
+        put32(&out, row.mask)
+        put32(&out, row.value)
+      }
+    }
+    return out
+  }
+
+  /// Two engines take core rows for 0x6050: the SCODEC ProRes engine (table 1)
+  /// and a second engine (table 2). Only the first is the driver's.
+  static func t6050Image(codecWrapper: Bool = true) -> ([Table], Data) {
+    let ssw: [Row] = [(0x0, 0xFF, 0x11)]
+    let tables = [
+      Table(family: "scodec_sys", number: 40, rows: rows(82, seed: 7)),
+      Table(family: "prores", number: 53, rows: rows(80, seed: 17)),
+      Table(family: "prores", number: 88, rows: rows(80, seed: 29)),
+      Table(family: "af_scodecaxi2af", number: 41, rows: rows(62, seed: 37)),
+      Table(family: "ced", number: 271, rows: rows(11, seed: 43)),
+      Table(family: "ssw", number: 1, rows: ssw),
+    ]
+    let selectors = [
+      Selector(family: "scodec_sys", number: 50, soc: 0x6050, table: 0),
+      Selector(family: "prores", number: 79, soc: 0x6050, table: 1),
+      Selector(family: "prores", number: 93, soc: 0x6050, table: 2),
+      Selector(family: "af_scodecaxi2af", number: 51, soc: 0x6050, table: 3),
+      Selector(family: "ced", number: 283, soc: 0x6050, table: 4),
+      Selector(family: "ssw", number: 5, soc: 0x6050, table: 5),
+    ]
+    var callers = [
+      (
+        name: "_tunableh_die_0_soc_subsystem3_s_codec_prores0_default_apply_to",
+        selector: 1
+      ),
+      (
+        name: "_tunableh_die_0_soc_subsystem4_other_prores_default_apply_to",
+        selector: 2
+      ),
+      (name: "_tunableh_die_0_soc_subsystem3_scodec_scodec_ced_default_apply_to", selector: 4),
+      (name: "_tunableh_die_0_soc_subsystem3_scodec_scodec_sys_ssw_default_apply_to", selector: 5),
+    ]
+    if !codecWrapper { callers.removeAll { $0.name.contains("prores0") } }
+    return (tables, image(tables, selectors, callers: callers))
+  }
+
+  func testT6050CoreFromTheCodecEngine() throws {
+    let (tables, raw) = Self.t6050Image()
+    let ctrl =
+      tables[4].rows
+      + tables[5].rows.map { (offset: $0.offset + 0x1000, mask: $0.mask, value: $0.value) }
+    let expected = Self.apri(0x6050, [tables[0].rows, tables[1].rows, tables[3].rows, ctrl])
+    XCTAssertEqual(try ProResInitFirmware.extract(from: raw, chipID: 0x6050), expected)
+    XCTAssertEqual(expected.count, 2880)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6050), expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041))
+  }
+
+  func testT6050CoreNeedsTheCodecEngineWrapper() {
+    let (_, raw) = Self.t6050Image(codecWrapper: false)
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6050))
+  }
+
+  func testT8142ThinAndCollection() throws {
+    // T8142 shares a CED selector with T8152 and has its own 38-row wrapper.
+    let ssw: [Row] = [(0x0, 0xFF, 0x42)]
+    let tables = [
+      Table(family: "scodec_sys", number: 31, rows: Self.rows(82, seed: 41)),
+      Table(family: "prores", number: 53, rows: Self.rows(80, seed: 53)),
+      Table(family: "af_scodecaxi2af", number: 12, rows: Self.rows(38, seed: 59)),
+      Table(family: "ced", number: 271, rows: Self.rows(11, seed: 61)),
+      Table(family: "ced", number: 273, rows: Self.rows(11, seed: 21)),
+      Table(family: "ssw", number: 1, rows: ssw),
+    ]
+    let selectors = [
+      Selector(family: "scodec_sys", number: 37, soc: 0x8142, table: 0),
+      Selector(family: "prores", number: 59, soc: 0x8142, table: 1),
+      Selector(family: "af_scodecaxi2af", number: 14, soc: 0x8142, table: 2),
+      Selector(family: "ced", number: 283, soc: 0x8152, table: 4, otherSoc: 0x8142, otherTable: 3),
+      Selector(family: "ssw", number: 5, soc: 0x8152, table: 5, otherSoc: 0x8142, otherTable: 5),
+    ]
+    let callers = [
+      (name: "_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_default_apply_to", selector: 3),
+      (name: "_tunableh_die_0_soc_subsystem2_scodec_scodec_sys_ssw_default_apply_to", selector: 4),
+    ]
+    let raw = Self.image(tables, selectors, callers: callers)
+    let ctrl = tables[3].rows + [(offset: UInt32(0x1000), mask: UInt32(0xFF), value: UInt32(0x42))]
+    let expected = Self.apri(0x8142, [tables[0].rows, tables[1].rows, tables[2].rows, ctrl])
+    XCTAssertEqual(try ProResInitFirmware.extract(from: raw, chipID: 0x8142), expected)
+    XCTAssertEqual(expected.count, 2592)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x8142), expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6050))
+  }
+
   func testChips() throws {
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6040))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6041))
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6050))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8132))
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8142))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8152))
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6040), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6050), "apple/prores-t6050-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8132), "apple/prores-t8132-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8142), "apple/prores-t8142-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8152), "apple/prores-t8152-init.bin")
-    for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142] {
+    for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x8103, 0x8140] {
       XCTAssertFalse(ProResInitFirmware.applies(toChipID: chip), String(chip, radix: 16))
     }
     // asahi_firmware/prores.py keys the Linux-side collection on the same chips.
