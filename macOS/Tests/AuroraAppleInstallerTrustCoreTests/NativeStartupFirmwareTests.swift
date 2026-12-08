@@ -387,7 +387,8 @@
       XCTAssertEqual(
         try sealed.stubBytes("apple,j773g", hardware: installed, metadata: metadata),
         preserved.stubBytes)
-      // The other T8132 Macs (J604 MacBook Pro, J623/J624 iMac, J715 Air) keep the 26.6.2 stub, even on 27.2.
+      // The other T8132 Macs (J604 MacBook Pro, J623/J624 iMac, J715 Air) keep the 26.6.2 stub,
+      // even on 27.2.
       let m4272 = NativeInspectionHardware(
         chipID: 0x8132, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
         recoveryVersion: "26.2.123.0.0,0")
