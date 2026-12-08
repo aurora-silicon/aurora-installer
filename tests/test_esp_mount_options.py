@@ -70,6 +70,25 @@ class EspMountOptionsTest(unittest.TestCase):
         self.assertEqual((str(path), mounted), (self.mountpoint, self.mountpoint))
         self.assertLessEqual(PRIVATE, mount_options(self.mount_call(calls)))
 
+    def test_find_esp_fallback_accepts_aurora_and_legacy_m1n1_dirs(self):
+        for rel in ("boot/efi/aurora", "boot/aurora", "boot/efi/m1n1"):
+            with self.subTest(rel=rel):
+                root = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+                dt = root / "dt"
+                (dt / "chosen").mkdir(parents=True)
+                # Malformed aurora,efi-system-partition without legacy fallback falls through to /boot{,/efi}.
+                (dt / "chosen/aurora,efi-system-partition").write_bytes(b"not-a-uuid\0")
+                (root / rel).mkdir(parents=True)
+                with self.assertLogs(awf.log, level="WARNING"):
+                    path, mounted = awf.find_esp(run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError(a)),
+                                                 dt=dt, root=str(root))
+                self.assertEqual((path, mounted), (root / pathlib.Path(rel).parent, None))
+
+        empty_root = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+        with self.assertRaisesRegex(awf.Refused, "no aurora or m1n1 directory"):
+            awf.find_esp(run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError(a)),
+                         dt=empty_root / "no-dt", root=str(empty_root))
+
 
 def mounted_esp(tmp, options):
     """As unmounted_esp, with the ESP already mounted read-write at /boot/efi."""
