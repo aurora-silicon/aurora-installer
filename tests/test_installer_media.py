@@ -364,6 +364,22 @@ class DeviceBinding(unittest.TestCase):
                 with self.assertRaisesRegex(im.Refusal, "isn't a USB disk"):
                     im.check_device("/dev/nvme0n1", 1, (), allow_loop=True)
 
+    def test_held_descriptor_must_be_the_confirmed_attachment(self):
+        from unittest import mock
+        d = self.desc()
+        st8 = mock.Mock(st_rdev=os.makedev(8, 0))
+        seq = lambda n: struct.pack("=Q", n)  # noqa: E731
+        with mock.patch.object(im.os, "fstat", return_value=st8), \
+                mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT)):
+            with mock.patch.object(im.fcntl, "ioctl", return_value=seq(41)):
+                im.held_is_confirmed(3, d, "erasing")
+            with mock.patch.object(im.fcntl, "ioctl", return_value=seq(42)):
+                with self.assertRaisesRegex(im.Refusal, "attachment that was confirmed"):
+                    im.held_is_confirmed(3, d, "erasing")
+        with mock.patch.object(im.os, "fstat", return_value=mock.Mock(st_rdev=os.makedev(8, 16))):
+            with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
+                im.held_is_confirmed(3, d, "erasing")
+
     def test_same_disk_refuses_a_swap(self):
         from unittest import mock
         d = self.desc()

@@ -328,6 +328,27 @@ def same_disk(desc, what="the disk"):
                       f"{what}); stopped. Run it again.")
 
 
+BLKGETDISKSEQ = 0x80081280  # _IOR(0x12, 128, __u64)
+
+
+def held_is_confirmed(fd, desc, what="the disk"):
+    """Refuse unless the descriptor we hold is the confirmed attachment.
+
+    While this descriptor is open the kernel can't give its device number
+    (or the partition numbers under it) to another disk: a removed disk's
+    number is only freed when its last opener closes it. So once the held
+    descriptor is checked, every later open of the disk's node or its
+    partitions reaches this same attachment, or fails if it is gone."""
+    st = os.fstat(fd)
+    if f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}" != desc["ident"]["dev"]:
+        raise Refusal(f"{desc['node']} is not the disk that was confirmed (before {what}); stopped.")
+    buf = fcntl.ioctl(fd, BLKGETDISKSEQ, bytes(8))
+    if str(struct.unpack("=Q", buf)[0]) != desc["ident"]["diskseq"]:
+        raise Refusal(f"{desc['node']} is not the disk attachment that was confirmed (before "
+                      f"{what}); stopped.")
+    same_disk(desc, what)
+
+
 def disk_path(desc):
     """The path to open for writing: /dev/disk/by-diskseq/<seq> when udev
     provides it (it can only ever name this disk attachment), else the node."""
@@ -356,9 +377,11 @@ def part_path(desc, n):
                     num = int(f.read())
                 with open(os.path.join(os.path.dirname(sysd), "dev")) as f:
                     parent = f.read().strip()
+                with open(os.path.join(os.path.dirname(sysd), "diskseq")) as f:
+                    pseq = f.read().strip()
             except (OSError, ValueError):
                 continue
-            if num == n and parent == desc["ident"]["dev"]:
+            if num == n and parent == desc["ident"]["dev"] and pseq == desc["ident"]["diskseq"]:
                 return p
             raise Refusal(f"{p} is not partition {n} of the confirmed disk; stopped.")
         time.sleep(0.5)
@@ -408,8 +431,12 @@ def check_device(dev, need, system_disks=(), allow_loop=False):
     if size < need:
         raise Refusal(f"{dev} has {wd.gb(size)}; the installer needs at least {wd.gb(need)}.")
     parts = run(["lsblk", "-lnpo", "NAME,SIZE,FSTYPE,LABEL", real]).splitlines()[1:]
+    ident = disk_identity(real)
+    if not ident["diskseq"]:
+        raise Refusal(f"This kernel doesn't report a disk sequence number for {dev} (Linux 5.15 "
+                      "or newer does); without it the erase can't be tied to this disk.")
     return {"node": real, "size": size, "model": (info.get("MODEL") or "").strip(),
-            "parts": [p.strip() for p in parts], "ident": disk_identity(real)}
+            "parts": [p.strip() for p in parts], "ident": ident}
 
 
 def layout(size):
@@ -529,31 +556,32 @@ def write_media(desc, f, toc, app, entries, boot, info, verify=True, progress=pr
              f"start={es}, size={el}, type={ESP_TYPE}, name=\"EFI System Partition\"\n"
              f"start={hs}, size={hl}, type={HFS_TYPE}, name=\"{vol_name}\"\n")
     dev = disk_path(desc)
-    # Hold the whole disk open and locked for the whole write: udev doesn't
-    # re-read the partition table of a disk that is flock()ed (as `udevadm
-    # lock` does), which would otherwise drop a partition node mid-write.
+    # Hold the whole disk open and locked for the whole write. The open
+    # descriptor pins this attachment's device numbers (see
+    # held_is_confirmed), so the tools below, which open the disk and its
+    # partitions by path, can only reach the confirmed disk; and udev doesn't
+    # re-read the partition table of a flock()ed disk (as `udevadm lock`),
+    # which would otherwise drop a partition node mid-write.
     lock = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
     try:
-        st = os.fstat(lock)
-        if f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}" != desc["ident"]["dev"]:
-            raise Refusal(f"{dev} is not the disk that was confirmed; stopped.")
+        held_is_confirmed(lock, desc, "locking it")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress,
+        return _write_locked(lock, desc, dev, f, toc, app, entries, boot, info, verify, progress,
                              mkfs, table, vol_name, el, hl)
     finally:
         os.close(lock)
         run(["udevadm", "settle", "--timeout=10"], check=False)
 
 
-def _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress, mkfs, table,
+def _write_locked(lock, desc, dev, f, toc, app, entries, boot, info, verify, progress, mkfs, table,
                   vol_name, el, hl):
     progress(f"Erasing {desc['node']}: GPT, EFI (200 MiB), HFS+ \"{vol_name}\" "
              f"({wd.gb(hl * SECTOR)}) ...")
-    same_disk(desc, "erasing")
+    held_is_confirmed(lock, desc, "erasing")
     run(["wipefs", "-a", dev])
-    same_disk(desc, "partitioning")
+    held_is_confirmed(lock, desc, "partitioning")
     run(["sfdisk", "--no-reread", "--no-tell-kernel", dev], input=table)
-    same_disk(desc, "re-reading the partitions")
+    held_is_confirmed(lock, desc, "re-reading the partitions")
     run(["partx", "-u", dev], check=False)
     # No udevadm settle here: udev postpones this disk's events while we
     # hold the lock; part_path waits for the kernel's partition nodes.
@@ -562,8 +590,9 @@ def _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress,
         got = int(run(["blockdev", "--getsize64", p]).strip())
         if got != want * SECTOR:
             raise Refusal(f"{p} is {got} bytes after partitioning, planned {want * SECTOR}.")
-    same_disk(desc, "formatting")
+    held_is_confirmed(lock, desc, "formatting")
     run(["mkfs.vfat", "-F", "32", "-n", "EFI", p1])
+    held_is_confirmed(lock, desc, "formatting the HFS+ volume")
     run([mkfs, "-v", vol_name, p2])
     mnt = tempfile.mkdtemp(prefix="aurora-media-")
     try:
@@ -572,7 +601,7 @@ def _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress,
             cnid = populate(mnt, app, entries, boot, info, toc["SharedSupport.dmg"], f, progress)
         finally:
             run(["umount", mnt])
-        same_disk(desc, "blessing")
+        held_is_confirmed(lock, desc, "blessing")
         bless(part_path(desc, 2), cnid, hl * SECTOR)
         progress(f"Blessed /System/Library/CoreServices (CNID {cnid}).")
         if verify:
