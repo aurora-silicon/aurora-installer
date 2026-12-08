@@ -84,3 +84,29 @@ class FirmwareInventoryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("1 invalid", result.stdout)
+
+    def test_prefers_aurora_local_archive_with_asahi_fallback(self):
+        aurora_local = self.esp / "aurora/all_firmware.tar.gz"
+        aurora_local.parent.mkdir()
+        # Mixed ESP: aurora/ dir exists without archive -> legacy asahi/all_firmware.tar.gz succeeds.
+        result = self.run_check(
+            [(CAMERA, self.record), (TRUST, self.record)], [(SETFILE, self.firmware)],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # aurora/all_firmware.tar.gz takes precedence over a stale asahi/all_firmware.tar.gz.
+        self.write_archive(self.local, [(CAMERA, b"stale"), (TRUST, b"stale")])
+        self.write_archive(aurora_local, [(CAMERA, self.record), (TRUST, self.record)])
+        result = subprocess.run(
+            [sys.executable, str(TOOL), str(self.inventory), str(self.esp)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # aurora/-only ESP (no asahi/ archive) succeeds.
+        self.local.unlink()
+        result = subprocess.run(
+            [sys.executable, str(TOOL), str(self.inventory), str(self.esp)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -480,6 +480,7 @@ enum RecoveryActions {
   ) throws {
     let args = RecoveryBootPolicy.authorizationArguments(
       groupUUID: groupUUID, allowCustomBootArguments: allowCustomBootArguments)
+    var previousBoot: String?
     do {
       try RecoveryBootPolicyAuthorization.run(
         authorize: {
@@ -491,17 +492,29 @@ enum RecoveryActions {
         },
         isTargetDefault: targetIsDefaultBoot,
         selectTarget: {
+          previousBoot = try currentBootVolume()
           InstallerLog.shared.append(
             "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
           )
           try authorized(
             "/usr/sbin/bless", ["--mount", volume.path, "--setBoot", "--user", owner.username],
             owner: owner, password: password)
+        },
+        restorePrevious: {
+          guard let previousBoot else { return }
+          InstallerLog.shared.append(
+            "bputil still failed; selecting the previous startup volume again.")
+          try selectStartupVolume(previousBoot, owner: owner, password: password)
         })
     } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {
       throw RecoveryFailure(
         message:
           "bputil could not authorize this installation because this Recovery session is not paired with it (pairing 17), even after selecting it as the startup disk. Shut down, hold the power button continuously until Startup Options appears, select this installation, and try again."
+      )
+    } catch RecoveryBootPolicyAuthorization.Failure.startupNotRestored {
+      throw RecoveryFailure(
+        message:
+          "bputil could not authorize this installation, and the previous startup disk could not be selected again. Before restarting, choose your macOS disk in Startup Disk (Apple menu), or the Mac will try to start this unfinished installation. Open Window → Installer Log for the command output."
       )
     } catch let error as RecoveryBootPolicyAuthorization.CommandFailure {
       let reason =
@@ -829,7 +842,8 @@ enum RecoveryActions {
       wasPresent: journal.iscVarWasPresent)
   }
 
-  static func targetIsDefaultBoot() throws -> Bool {
+  /// The default startup volume's device, as `bless --getBoot` reports it.
+  static func currentBootVolume() throws -> String {
     let bytes = try run("/usr/sbin/bless", ["--getBoot", "--plist"])
     guard
       let info = try PropertyListSerialization.propertyList(from: bytes, format: nil)
@@ -839,7 +853,36 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
-    return (try disk(boot)["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    return boot
+  }
+
+  static func targetIsDefaultBoot() throws -> Bool {
+    return (try disk(currentBootVolume())["APFSVolumeGroupID"] as? String)?.uppercased()
+      == groupUUID
+  }
+
+  /// Selects the volume `device` (from `currentBootVolume`) as the default
+  /// startup volume again, mounting it read only if Recovery has not, and
+  /// reads the selection back.
+  static func selectStartupVolume(_ device: String, owner: RecoveryOwner, password: String)
+    throws
+  {
+    var mount = try disk(device)["MountPoint"] as? String
+    if mount?.isEmpty != false {
+      try run("/usr/sbin/diskutil", ["mount", "readOnly", device])
+      mount = try disk(device)["MountPoint"] as? String
+    }
+    guard let mount, mount.hasPrefix("/") else {
+      throw RecoveryFailure(message: "Couldn’t mount the previous startup volume \(device).")
+    }
+    try authorized(
+      "/usr/sbin/bless", ["--mount", mount, "--setBoot", "--user", owner.username],
+      owner: owner, password: password)
+    let group = { (d: String) in (try? disk(d)["APFSVolumeGroupID"] as? String)?.uppercased() }
+    let wanted = group(device)
+    try check(
+      wanted != nil && group(try currentBootVolume()) == wanted,
+      "The previous startup volume was not confirmed as the startup disk.")
   }
 
   // Returns false when owner authorization is needed. This repair deliberately

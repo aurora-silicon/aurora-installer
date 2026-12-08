@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 import Foundation
 
-/// The T6041 ProRes engine's power-up rows, read from this Mac's own kernel.
+/// ProRes engine power-up rows, read from this Mac's own kernel.
 ///
-/// The Linux driver (`apple,t6041-prores`) programs three blocks of
-/// read-modify-write rows every time the engine powers up: SCODEC-system,
-/// ProRes core and the SCODEC AXI-to-fabric wrapper. They live in macOS's
-/// AppleProResHW kext, so the installer rebuilds them from the restore
-/// kernel cache it already reads for this Mac, stores them in the vendor
-/// firmware package as `apple/prores-t6041-init.bin` and never ships them.
+/// The Linux driver programs read-modify-write blocks every time the engine
+/// powers up: SCODEC-system, ProRes core, the SCODEC AXI-to-fabric wrapper
+/// (empty on T8152, where PMGR PSD firmware owns the wrapper), and on T6050,
+/// T8142 and T8152 the SCODEC control block (CED plus SSW shifted by
+/// +0x1000). They live in macOS's AppleProResHW kext, so the installer
+/// rebuilds them from the restore kernel cache it already reads for this Mac,
+/// stores them in the vendor firmware package as
+/// `apple/prores-t<soc>-init.bin` and never ships them.
 ///
 /// The tables are found through the kext's own symbols, with no address,
 /// offset, hash or value compiled in:
@@ -16,42 +18,67 @@ import Foundation
 /// 1. In the `com.apple.driver.AppleProResHW` fileset entry (or a thin kext
 ///    image), each block family has `tunableh_<family>_figs_<n>.figs` tables
 ///    and `tunableh_<family>_figs_<n>_apply_to` selectors. The selector for
-///    this engine is the one that materialises the SoC number 0x6041 (MOVZ)
-///    and takes the address of a table of its family (ADRP + ADD).
+///    this engine materialises its SoC number (MOVZ) and reaches a table of
+///    its family (ADRP + ADD) on that SoC's branch. Shared families (CED and
+///    SSW) are scoped through the SCODEC default wrapper symbols that branch
+///    to them. On T6050 two engines take ProRes core rows from different
+///    tables; the core is scoped the same way, through the SCODEC ProRes
+///    engine's default wrapper.
 /// 2. A table is a run of 32-bit pointers, relative to the kernel
 ///    collection, to `fig` entries whose symbol names carry the register
 ///    offset, width, mask, value and getter. The collection base is inferred
-///    by matching the whole run against those symbols.
-/// 3. Each block must decode to exactly one table of exactly the count the
-///    driver expects, ending where the count ends, with 32-bit entries, a
-///    null getter, aligned and unique offsets inside the block's window,
-///    nonzero masks and values inside their masks.
+///    by matching a run against those symbols and reused across the remaining
+///    blocks.
+/// 3. Each non-empty block must decode to exactly one table of exactly the
+///    count the driver expects, ending where the count ends, with 32-bit
+///    entries, a null getter, aligned and unique offsets inside the block's
+///    window, nonzero masks and values inside their masks.
 ///
-/// A kernel without the kext or without a T6041 selector yields nothing.
-/// One with a selector but missing, damaged or duplicate tables is an error,
-/// with no fallback table. Errors never carry offsets, masks or values.
+/// A kernel without the kext or without a selector for this SoC yields
+/// nothing. One with a selector but missing, damaged or duplicate tables is an
+/// error, with no fallback table. Errors never carry offsets, masks or values.
 public enum ProResInitFirmware {
   /// The default vendor firmware path (T6041).
   public static let name = "apple/prores-t6041-init.bin"
   /// The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
-  /// (M4 Pro/Max) share the T6041 layout, and T8132 (M4) has its own 82/80/48
+  /// (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48
+  /// layout, T6050 (M5 Pro/Max) and T8142 (M5) have 4-block 82/80/62/12 and
+  /// 82/80/38/12 layouts, and T8152 (M6) has its own 4-block 82/80/0/12
   /// layout. Kernel caches carry tables for multiple chips, so rows are
   /// collected only on a Mac with one of these chips, from the chip ID it
-  /// already reads, never from a board list. asahi_firmware/prores.py `CHIPS`
-  /// is the same set; ProResInitFirmwareTests fails if the two drift.
-  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x8132]
+  /// already reads, never from a board list. asahi_firmware/prores.py `CHIPS` is the same set;
+  /// ProResInitFirmwareTests fails if the two drift.
+  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152]
 
   public static func applies(toChipID chipID: UInt64) -> Bool { chipIDs.contains(chipID) }
   static let filesetEntry = "com.apple.driver.AppleProResHW"
   static let soc: UInt32 = 0x6041
   static let maximumFunctionBytes = 0x4000
 
-  struct Block {
-    let identifier: UInt32
-    let label: String
+  struct Part {
     let family: String
     let count: Int
     let offsetLimit: UInt64
+    let offsetShift: UInt64
+    let callerSuffix: String?
+
+    init(
+      family: String, count: Int, offsetLimit: UInt64, offsetShift: UInt64 = 0,
+      callerSuffix: String? = nil
+    ) {
+      self.family = family
+      self.count = count
+      self.offsetLimit = offsetLimit
+      self.offsetShift = offsetShift
+      self.callerSuffix = callerSuffix
+    }
+  }
+
+  struct Block {
+    let identifier: UInt32
+    let label: String
+    let offsetLimit: UInt64
+    let parts: [Part]
   }
 
   struct Profile {
@@ -63,28 +90,93 @@ public enum ProResInitFirmware {
   /// The APRI v1 blocks for T6041, in the order the driver applies them.
   static let blocks = [
     Block(
-      identifier: 1, label: "SCODEC-system", family: "scodec_sys", count: 82, offsetLimit: 0x4000),
-    Block(identifier: 2, label: "ProRes core", family: "prores", count: 80, offsetLimit: 0x4000),
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
     Block(
-      identifier: 3, label: "SCODEC wrapper", family: "af_scodecaxi2af", count: 62,
-      offsetLimit: 0x100_0000),
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 62, offsetLimit: 0x100_0000)]),
   ]
 
   static let t8132Blocks = [
     Block(
-      identifier: 1, label: "SCODEC-system", family: "scodec_sys", count: 82, offsetLimit: 0x4000),
-    Block(identifier: 2, label: "ProRes core", family: "prores", count: 80, offsetLimit: 0x4000),
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
     Block(
-      identifier: 3, label: "SCODEC wrapper", family: "af_scodecaxi2af", count: 48,
-      offsetLimit: 0x100_0000),
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 48, offsetLimit: 0x100_0000)]),
+  ]
+
+  /// The SCODEC control block: CED rows, then the SSW row shifted by +0x1000.
+  static let control = Block(
+    identifier: 4, label: "SCODEC control", offsetLimit: 0x2000,
+    parts: [
+      Part(
+        family: "ced", count: 11, offsetLimit: 0x1000, offsetShift: 0,
+        callerSuffix: "_scodec_ced_default_apply_to"),
+      Part(
+        family: "ssw", count: 1, offsetLimit: 0x1000, offsetShift: 0x1000,
+        callerSuffix: "_scodec_sys_ssw_default_apply_to"),
+    ])
+
+  static let t6050Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 80, offsetLimit: 0x4000, offsetShift: 0,
+          callerSuffix: "_s_codec_prores0_default_apply_to")
+      ]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 62, offsetLimit: 0x100_0000)]),
+    control,
+  ]
+
+  static let t8142Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 38, offsetLimit: 0x100_0000)]),
+    control,
+  ]
+
+  static let t8152Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000, parts: []),
+    control,
   ]
 
   static func profile(forChipID chipID: UInt64) -> Profile? {
     switch chipID {
     case 0x6040, 0x6041:
       return Profile(name: "apple/prores-t6041-init.bin", soc: 0x6041, blocks: blocks)
+    case 0x6050:
+      return Profile(name: "apple/prores-t6050-init.bin", soc: 0x6050, blocks: t6050Blocks)
     case 0x8132:
       return Profile(name: "apple/prores-t8132-init.bin", soc: 0x8132, blocks: t8132Blocks)
+    case 0x8142:
+      return Profile(name: "apple/prores-t8142-init.bin", soc: 0x8142, blocks: t8142Blocks)
+    case 0x8152:
+      return Profile(name: "apple/prores-t8152-init.bin", soc: 0x8152, blocks: t8152Blocks)
     default:
       return nil
     }
@@ -123,13 +215,37 @@ public enum ProResInitFirmware {
     let figs = image.figs()
     var selected = [[Row]]()
     var selectors = 0
+    var collectionBase: UInt64?
     for block in profile.blocks {
-      let (found, tables) = try candidates(image, block, figs, soc: profile.soc)
-      selectors += found
-      selected.append(contentsOf: tables.prefix(1))
-      if found > 0 && tables.count != 1 {
-        throw Failure.candidates(block: block.label, found: tables.count)
+      if block.parts.isEmpty {
+        selected.append([])
+        continue
       }
+      var combined = [Row]()
+      var offsets = Set<UInt64>()
+      var blockMissing = false
+      for part in block.parts {
+        let (found, tables) = try candidates(
+          image, part, figs, soc: profile.soc, knownBase: collectionBase)
+        selectors += found
+        if found == 0 {
+          blockMissing = true
+          continue
+        }
+        guard tables.count == 1 else {
+          throw Failure.candidates(block: block.label, found: tables.count)
+        }
+        let (base, rows) = tables[0]
+        if collectionBase == nil { collectionBase = base }
+        for row in rows {
+          let shifted = UInt64(row.offset) + part.offsetShift
+          guard shifted < block.offsetLimit, offsets.insert(shifted).inserted else {
+            throw Failure.candidates(block: block.label, found: 0)
+          }
+          combined.append(Row(offset: UInt32(shifted), mask: row.mask, value: row.value))
+        }
+      }
+      if !blockMissing { selected.append(combined) }
     }
     if selectors == 0 { return nil }
     guard selected.count == profile.blocks.count else {
@@ -368,79 +484,182 @@ public enum ProResInitFirmware {
     }
   }
 
-  /// The addresses that ADRP + ADD (immediate) pairs on one register form.
-  static func references(_ code: ArraySlice<UInt8>, at address: UInt64) -> Set<UInt64> {
+  private struct WalkState: Hashable {
+    let pos: Int
+    let cmpEq: Bool?
+  }
+
+  /// The addresses that ADRP + ADD (immediate) pairs form along paths
+  /// reachable when the SoC matches `soc`.
+  static func references(
+    _ code: ArraySlice<UInt8>, at address: UInt64, soc: UInt32
+  ) -> Set<UInt64> {
     var result = Set<UInt64>()
-    for position in stride(from: code.startIndex, to: code.endIndex - 7, by: 4) {
-      let first = word(code, position)
-      let second = word(code, position + 4)
-      guard first & 0x9F00_0000 == 0x9000_0000, second & 0x7F00_0000 == 0x1100_0000,
-        (second >> 5) & 0x1F == first & 0x1F
-      else { continue }
-      let high: UInt32 = (first >> 5) & 0x7FFFF
-      let low: UInt32 = (first >> 29) & 3
-      let raw = Int64(high << 2 | low)
-      let pages = (raw ^ 0x10_0000) - 0x10_0000
-      let pc = address &+ UInt64(position - code.startIndex)
-      var immediate = UInt64((second >> 10) & 0xFFF)
-      if second & (1 << 22) != 0 { immediate <<= 12 }
-      result.insert((pc & ~0xFFF) &+ UInt64(bitPattern: pages << 12) &+ immediate)
+    var visited = Set<WalkState>()
+    var stack: [(pos: Int, regs: [UInt32: UInt64], cmpEq: Bool?)] = [(0, [:], nil)]
+    let limit = code.count
+    var steps = 0
+    while let (relPos, regs, cmpEq) = stack.popLast(), steps < limit * 4 {
+      steps += 1
+      guard relPos >= 0, relPos + 4 <= limit else { continue }
+      guard visited.insert(WalkState(pos: relPos, cmpEq: cmpEq)).inserted else { continue }
+      let ins = word(code, code.startIndex + relPos)
+      if relPos + 8 <= limit, ins & 0x9F00_0000 == 0x9000_0000 {
+        let second = word(code, code.startIndex + relPos + 4)
+        if second & 0x7F00_0000 == 0x1100_0000, (second >> 5) & 0x1F == ins & 0x1F {
+          let high: UInt32 = (ins >> 5) & 0x7FFFF
+          let low: UInt32 = (ins >> 29) & 3
+          let raw = Int64(high << 2 | low)
+          let pages = (raw ^ 0x10_0000) - 0x10_0000
+          let pc = address &+ UInt64(relPos)
+          var immediate = UInt64((second >> 10) & 0xFFF)
+          if second & (1 << 22) != 0 { immediate <<= 12 }
+          result.insert((pc & ~0xFFF) &+ UInt64(bitPattern: pages << 12) &+ immediate)
+        }
+      }
+      if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+        let rd = ins & 0x1F
+        let shift = (ins >> 21) & 3
+        var nextRegs = regs
+        nextRegs[rd] = UInt64((ins >> 5) & 0xFFFF) << (shift * 16)
+        stack.append((relPos + 4, nextRegs, cmpEq))
+      } else if ins & 0x7F20_001F == 0x6B00_001F {  // CMP reg, reg (SUBS WZR/XZR)
+        let rn = (ins >> 5) & 0x1F
+        let rm = (ins >> 16) & 0x1F
+        let newEq: Bool?
+        if let value = regs[rn], regs[rm] == nil {
+          newEq = value == UInt64(soc)
+        } else if let value = regs[rm], regs[rn] == nil {
+          newEq = value == UInt64(soc)
+        } else {
+          newEq = nil
+        }
+        stack.append((relPos + 4, regs, newEq))
+      } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
+        let cond = ins & 0xF
+        let raw19 = Int((ins >> 5) & 0x7FFFF)
+        let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
+        let target = relPos + imm19 * 4
+        if cond == 0, let eq = cmpEq {
+          stack.append((eq ? target : relPos + 4, regs, nil))
+        } else if cond == 1, let eq = cmpEq {
+          stack.append((eq ? relPos + 4 : target, regs, nil))
+        } else {
+          stack.append((relPos + 4, regs, nil))
+          stack.append((target, regs, nil))
+        }
+      } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
+        let raw26 = Int(ins & 0x3FF_FFFF)
+        let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
+        let target = relPos + imm26 * 4
+        if target >= 0 && target < limit {
+          stack.append((target, regs, nil))
+        }
+      } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
+        || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
+      {
+        continue
+      } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
+        let raw19 = Int((ins >> 5) & 0x7FFFF)
+        let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
+        stack.append((relPos + 4, regs, nil))
+        stack.append((relPos + imm19 * 4, regs, nil))
+      } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+        let raw14 = Int((ins >> 5) & 0x3FFF)
+        let imm14 = (raw14 & 0x2000) != 0 ? raw14 - 0x4000 : raw14
+        stack.append((relPos + 4, regs, nil))
+        stack.append((relPos + imm14 * 4, regs, nil))
+      } else {
+        // Any other flag-setting instruction (CMP imm, ADDS/SUBS/ANDS/TST)
+        // invalidates the previous chip comparison.
+        let top = ins & 0x3F00_0000
+        let top7 = ins & 0x7F00_0000
+        let nextEq: Bool? =
+          (top == 0x2B00_0000 || top == 0x3100_0000
+            || top7 == 0x6A00_0000 || top7 == 0x7200_0000) ? nil : cmpEq
+        stack.append((relPos + 4, regs, nextEq))
+      }
     }
     return result
   }
 
+  static func callerTargets(_ image: Image, suffix: String) -> Set<UInt64> {
+    var targets = Set<UInt64>()
+    for function in image.symbols {
+      var rest = Substring(function.name)
+      if rest.hasPrefix("_") { rest = rest.dropFirst() }
+      guard rest.hasPrefix("tunableh_"), rest.hasSuffix(suffix),
+        let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
+        let start = image.fileOffset(function.value, Int(length))
+      else { continue }
+      let code = image.bytes[start..<(start + Int(length))]
+      for relPos in stride(from: 0, to: Int(length) - 3, by: 4) {
+        let ins = word(code, start + relPos)
+        guard ins & 0x7C00_0000 == 0x1400_0000 else { continue }  // B / BL
+        let raw26 = Int64(ins & 0x3FF_FFFF)
+        let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
+        targets.insert(function.value &+ UInt64(relPos) &+ UInt64(bitPattern: imm26 << 2))
+      }
+    }
+    return targets
+  }
+
   static func decode(
-    _ image: Image, table: Symbol, _ block: Block,
-    _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)]
-  ) -> [Row]? {
-    guard let start = image.fileOffset(table.value, (block.count + 1) * 8) else { return nil }
+    _ image: Image, table: Symbol, _ part: Part,
+    _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)],
+    knownBase: UInt64? = nil
+  ) -> (base: UInt64, rows: [Row])? {
+    guard let start = image.fileOffset(table.value, (part.count + 1) * 8) else { return nil }
     // Collection-relative pointers: the low 32 bits of each 64-bit slot.
-    let pointers = (0...block.count).map { UInt64(word(image.bytes[...], start + $0 * 8)) }
-    var decoded = Set<[Row]>()
-    for address in figs.keys {
-      let base = address &- pointers[0]
-      guard figs[base &+ pointers[block.count]] == nil else { continue }
+    let pointers = (0...part.count).map { UInt64(word(image.bytes[...], start + $0 * 8)) }
+    let bases: [UInt64] = knownBase.map { [$0] } ?? figs.keys.map { $0 &- pointers[0] }
+    var decoded = [[Row]: UInt64]()
+    for base in bases {
+      guard figs[base &+ pointers[part.count]] == nil else { continue }
       var rows = [Row]()
       var offsets = Set<UInt64>()
-      for pointer in pointers.prefix(block.count) {
+      for pointer in pointers.prefix(part.count) {
         guard let fig = figs[base &+ pointer], fig.getter == "null", fig.offset & 3 == 0,
-          fig.offset < block.offsetLimit, fig.mask != 0, fig.mask <= 0xFFFF_FFFF,
+          fig.offset < part.offsetLimit, fig.mask != 0, fig.mask <= 0xFFFF_FFFF,
           fig.value & ~fig.mask == 0, offsets.insert(fig.offset).inserted
         else { break }
         rows.append(
           Row(offset: UInt32(fig.offset), mask: UInt32(fig.mask), value: UInt32(fig.value)))
       }
-      if rows.count == block.count { decoded.insert(rows) }
+      if rows.count == part.count { decoded[rows] = base }
     }
-    return decoded.count == 1 ? decoded.first : nil
+    guard decoded.count == 1, let first = decoded.first else { return nil }
+    return (first.value, first.key)
   }
 
   /// How many selectors for `soc` the family has, and the distinct tables they
   /// select that decode cleanly.
   static func candidates(
-    _ image: Image, _ block: Block,
+    _ image: Image, _ part: Part,
     _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)],
-    soc: UInt32 = Self.soc
-  ) throws -> (selectors: Int, tables: [[Row]]) {
+    soc: UInt32 = Self.soc, knownBase: UInt64? = nil
+  ) throws -> (selectors: Int, tables: [(base: UInt64, rows: [Row])]) {
     var tables = [UInt64: Symbol]()
-    for symbol in image.symbols where matches(symbol.name, family: block.family, suffix: ".figs") {
+    for symbol in image.symbols where matches(symbol.name, family: part.family, suffix: ".figs") {
       tables[symbol.value] = symbol
     }
+    let allowed = part.callerSuffix.map { callerTargets(image, suffix: $0) }
     var selectors = 0
-    var found = [UInt64: [Row]]()
+    var found = [UInt64: (base: UInt64, rows: [Row])]()
     for function in image.symbols
-    where matches(function.name, family: block.family, suffix: "_apply_to") {
+    where matches(function.name, family: part.family, suffix: "_apply_to") {
+      if let allowed, !allowed.contains(function.value) { continue }
       guard let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
         let start = image.fileOffset(function.value, Int(length))
       else { continue }
       let code = image.bytes[start..<(start + Int(length))]
       guard movz(code, soc) else { continue }
       selectors += 1
-      for address in references(code, at: function.value) {
+      for address in references(code, at: function.value, soc: soc) {
         guard let table = tables[address], found[address] == nil,
-          let rows = decode(image, table: table, block, figs)
+          let decoded = decode(image, table: table, part, figs, knownBase: knownBase)
         else { continue }
-        found[address] = rows
+        found[address] = decoded
       }
     }
     return (selectors, Array(found.values))

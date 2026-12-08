@@ -110,6 +110,9 @@ enum RecoveryBootRepair {
 
 // Recover once if bputil fails with a pairing (17) error by selecting the
 // target installation as the startup volume and retrying bputil once.
+// When the retry fails too, the startup volume that was selected before is
+// selected again: an installation without an authorized boot policy must not
+// stay the Mac's default, or every normal startup fails.
 enum RecoveryBootPolicyAuthorization {
   struct CommandFailure: Error, Equatable {
     let status: Int32
@@ -117,6 +120,9 @@ enum RecoveryBootPolicyAuthorization {
   }
   enum Failure: Error, Equatable {
     case pairingRetryFailed(status: Int32, output: String)
+    // The retry failed and the previous startup volume could not be selected
+    // again, so this installation is still the default.
+    case startupNotRestored(status: Int32, output: String)
   }
 
   static func isPairingFailure(status: Int32, output: String) -> Bool {
@@ -130,22 +136,35 @@ enum RecoveryBootPolicyAuthorization {
   static func run(
     authorize: () throws -> Void,
     isTargetDefault: () throws -> Bool,
-    selectTarget: () throws -> Void
+    selectTarget: () throws -> Void,
+    restorePrevious: () throws -> Void = {}
   ) throws {
     do {
       try authorize()
     } catch let error as CommandFailure
       where isPairingFailure(status: error.status, output: error.output)
     {
+      var selected = false
       if try !isTargetDefault() {
         try selectTarget()
+        selected = true
       }
       do {
         try authorize()
-      } catch let retryError as CommandFailure
-        where isPairingFailure(status: retryError.status, output: retryError.output)
-      {
-        throw Failure.pairingRetryFailed(status: retryError.status, output: retryError.output)
+      } catch {
+        let failure = error as? CommandFailure
+        if selected {
+          do {
+            try restorePrevious()
+          } catch {
+            throw Failure.startupNotRestored(
+              status: failure?.status ?? -1, output: failure?.output ?? "\(error)")
+          }
+        }
+        if let failure, isPairingFailure(status: failure.status, output: failure.output) {
+          throw Failure.pairingRetryFailed(status: failure.status, output: failure.output)
+        }
+        throw error
       }
     }
   }

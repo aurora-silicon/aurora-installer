@@ -68,15 +68,21 @@ Recovery then opens on Update startup software instead of Restore. Update runs s
 
 Before shutting down into paired 1TR, the macOS installer selects the new Aurora stub volume as the default startup disk so that holding Touch ID / Power opens the stub's paired Recovery environment. If the Mac is restarted normally instead of shut down, or if another volume was left selected as the default startup disk, `bputil -nc -v <volume-group>` can fail with a pairing error (`pairing (17)` / `Not Paired`).
 
-Both initial setup and `Update Boot Loader…` handle that automatically: if the first `bputil` call fails with a pairing error, Recovery runs `bless --setBoot --mount <stub>` to select the target stub volume and retries `bputil` once. If you ever need to enroll Stage 1 manually from paired 1TR Terminal (for example, after an interrupted handoff), select the stub volume first and then apply permissive security and enroll the staged Mach-O boot object:
+Both initial setup and `Update Boot Loader…` handle that automatically: if the first `bputil` call fails with a pairing error, Recovery records the current startup disk (`bless --getBoot`), runs `bless --setBoot --mount <stub>` to select the target stub volume and retries `bputil` once. If the retry fails for any reason, Recovery selects the recorded startup disk again and reads it back; if it can't, the error says so and asks you to choose your macOS disk in Startup Disk before restarting. Until you do, the Mac will try to start the unfinished installation.
+
+The 1TR that Startup Options opens belongs to the default startup disk. Picking a stub that isn't the default in Startup Options, or a one-shot (`bless --nextonly`), still opens the default's 1TR, where `bputil` reports `Not Paired` for the stub. The stub's own 1TR is reachable only while the stub is the default. Apple's Startup Disk app refuses a stub that is still awaiting installation ("this version of macOS needs to be reinstalled"), so select it with `bless` from Terminal, not the app (seen on a J616s with a macOS 27.2 stub, 2026-12-07).
+
+If you ever need to enroll Stage 1 manually from paired 1TR Terminal (for example, after an interrupted handoff), note the current default, select the stub volume, apply permissive security, enroll the staged Mach-O boot object, and then select the previous default again (also if any step fails):
 
 ```sh
+bless --getBoot                       # note the current default
 bless --setBoot --mount "/Volumes/<stub>"
 bputil -nc -v <stub-volume-group-uuid>
 kmutil configure-boot -c <stage1.macho> -v "/Volumes/<stub>"
+bless --setBoot --mount "<previous default's mount point>"
 ```
 
-On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, shut down completely and re-enter 1TR via Startup Options by holding the power button and selecting the Aurora stub's Options icon so iBoot pairs 1TR with the stub.
+On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, the running 1TR belongs to another volume: with the stub still selected, shut down completely and hold the power button until Startup Options appears, then choose Options. That 1TR is the default's, which is now the stub. Select the previous default again once enrollment ends.
 
 ## Removing macOS
 

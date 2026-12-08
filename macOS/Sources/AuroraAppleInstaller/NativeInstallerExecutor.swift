@@ -202,6 +202,9 @@
               ?? "The preserved installation did not complete.")
         }
       }
+      if operation == .install, package.installationIntent == .fresh {
+        _ = apfsPreparer.retireCompletedJournalIfRemoved(package, journal: journal)
+      }
       let resumesNativePreparation =
         operation == .retryRecoveryAuthorization
         && nativeDiskPreparationRetryEligible(
@@ -372,8 +375,11 @@
         }
         do {
           try InstallerPerformance.measure("apfs_preparation") {
+            let recorder = InstallerTimingRecorder.current
+            defer { recorder?.detail(nil) }
             try preparedAPFS.prepareTarget(
-              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+              onProgress: { recorder?.detail($0) })
           }
           try await InstallerPerformance.measuring("stub_files") {
             try await preparedStubFiles.prepare(
@@ -540,6 +546,12 @@
       }
       if let shortfall = error as? ApprovedSpaceShortfall {
         return (.approvedSpaceChanged, shortfall.summary)
+      }
+      if let verification = error as? APFSResizeVerificationFailure {
+        return (.apfsVerificationFailed, verification.summary)
+      }
+      if let resize = error as? APFSResizeContainerFailure {
+        return (.apfsResizeFailed, resize.summary)
       }
       let name = errorName(error)
       switch error {
@@ -710,6 +722,19 @@
       if case NativePreservedInstallError.earlierStage1 = error {
         return "This installation's boot loader is from an earlier Aurora installer. "
           + "Update its boot loader first, then reset it."
+      }
+      if case NativePreservedInstallError.multiDeviceRoot(let root, let count, let peers) = error {
+        let listed: String
+        if peers.isEmpty {
+          listed = ""
+        } else if peers.count <= 2 {
+          listed = " (also \(peers.joined(separator: ", ")))"
+        } else {
+          listed = " (also \(peers.prefix(2).joined(separator: ", ")), ...)"
+        }
+        return "Linux root \(root) spans a \(count)-device Btrfs filesystem\(listed). "
+          + "Reset can't include the other member; back up, erase each Linux row on Partitions, "
+          + "then install fresh."
       }
       guard
         case NativePreservedInstallError.espFull(let required, let available) = error

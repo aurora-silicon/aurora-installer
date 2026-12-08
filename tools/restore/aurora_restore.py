@@ -493,8 +493,8 @@ def native_routes(chosen):
     """The recoveryOS this Mac already has and the macOS major its own
     "Reinstall macOS" offers, from the versions the boot loader reports:
     Aurora's paired Recovery runs the startup container's macOS
-    (chosen/asahi,os-fw-version); System Recovery is updated with the system
-    firmware (chosen/asahi,system-fw-version) and can't install below it."""
+    (chosen/aurora,os-fw-version); System Recovery is updated with the system
+    firmware (chosen/aurora,system-fw-version) and can't install below it."""
     out = []
     for key, name, how in (
             ("os_fw", "Aurora's Recovery",

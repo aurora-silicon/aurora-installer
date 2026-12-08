@@ -286,6 +286,33 @@ class WholeDiskImage(unittest.TestCase):
         with self.assertRaisesRegex(wd.Refusal, "EFI partition isn't on this disk"):
             wd.classify(self.gpt, other, self.inspect)
 
+    def test_chosen_aurora_names_first(self):
+        # setUp writes the legacy asahi, names (LEGACY-ASAHI(2027-02-28)); aurora, ones win.
+        legacy = wd.read_chosen(self.chosen)
+        self.assertEqual((legacy["os_fw"], legacy["system_fw"], legacy["iboot1"]),
+                         ("13.5", "26.6.2", "mBoot-18000.161.10"))
+        for k, v in {"aurora,efi-system-partition": U["esp"], "aurora,os-fw-version": "27.2",
+                     "aurora,system-fw-version": "27.2.1", "aurora,iboot1-version": "iBoot-2"}.items():
+            with open(os.path.join(self.chosen, k), "wb") as f:
+                f.write(v.encode() + b"\0")
+        new = wd.read_chosen(self.chosen)
+        self.assertEqual((new["esp"], new["os_fw"], new["system_fw"], new["iboot1"]),
+                         (wd.norm(U["esp"]), "27.2", "27.2.1", "iBoot-2"))
+        for k in ("efi-system-partition", "os-fw-version", "system-fw-version", "iboot1-version"):
+            os.unlink(os.path.join(self.chosen, "asahi," + k))
+        self.assertEqual(wd.read_chosen(self.chosen), new)
+
+    def test_chosen_degenerate_aurora_falls_back_to_legacy(self):
+        # Empty, leading-NUL, whitespace, non-ASCII, or malformed aurora,* must not mask valid asahi,*.
+        for bad_esp in (b"", b"\0", b"  \n\0", b"\0" + U["esp"].encode(), b"not-a-uuid\0", b"\xff\xfe\0"):
+            with open(os.path.join(self.chosen, "aurora,efi-system-partition"), "wb") as f:
+                f.write(bad_esp)
+            with open(os.path.join(self.chosen, "aurora,os-fw-version"), "wb") as f:
+                f.write(b"\0ignored")
+            got = wd.read_chosen(self.chosen)
+            self.assertEqual(got["esp"], wd.norm(self.byname["esp"]["uuid"]))
+            self.assertEqual(got["os_fw"], "13.5")
+
     def test_chosen_required(self):
         with self.assertRaisesRegex(wd.Refusal, "device tree"):
             wd.read_chosen(os.path.join(self.dir, "none"))

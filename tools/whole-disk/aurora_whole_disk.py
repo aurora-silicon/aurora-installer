@@ -22,7 +22,7 @@ security. This tool is the Linux half:
                                     btrfs device)
 
 It decides from the disk itself and the device tree the boot firmware hands
-over (chosen/asahi,efi-system-partition, chosen/apfs-preboot-uuid), never from
+over (chosen/aurora,efi-system-partition, chosen/apfs-preboot-uuid), never from
 the Mac model. It never writes anything in `plan` or with --dry-run.
 """
 import argparse
@@ -98,17 +98,34 @@ def read_chosen(path):
     def prop(name):
         try:
             with open(os.path.join(path, name), "rb") as f:
-                return f.read().rstrip(b"\0").decode("ascii", "replace").strip()
-        except OSError:
+                s = f.read().split(b"\0", 1)[0].decode("ascii").strip()
+                return s or None
+        except (OSError, UnicodeDecodeError):
             return None
-    esp, group = prop("asahi,efi-system-partition"), prop("apfs-preboot-uuid")
+
+    def aurora(name):
+        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
+        return prop("aurora," + name) or prop("asahi," + name)
+
+    def aurora_uuid(name):
+        # Validate preferred aurora,* UUID before suppressing LEGACY-ASAHI(2027-02-28) fallback.
+        for prefix in ("aurora,", "asahi,"):
+            v = prop(prefix + name)
+            if v:
+                try:
+                    return norm(v)
+                except ValueError:
+                    continue
+        return None
+
+    esp, group = aurora_uuid("efi-system-partition"), prop("apfs-preboot-uuid")
     if not esp or not group:
         raise Refusal("The boot firmware didn't name this installation's EFI partition and startup "
                       "container (device tree /chosen). This only runs on an Apple silicon Mac "
                       "started by Aurora.")
-    return {"esp": norm(esp), "group": norm(group),
-            "system_fw": prop("asahi,system-fw-version"), "os_fw": prop("asahi,os-fw-version"),
-            "iboot1": prop("asahi,iboot1-version")}
+    return {"esp": esp, "group": norm(group),
+            "system_fw": aurora("system-fw-version"), "os_fw": aurora("os-fw-version"),
+            "iboot1": aurora("iboot1-version")}
 
 
 def read_gpt(disk):

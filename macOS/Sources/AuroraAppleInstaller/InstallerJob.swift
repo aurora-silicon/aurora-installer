@@ -270,6 +270,9 @@
     /// The step a preparing or running job is on, such as `source_owner`.
     /// Older helpers never report it.
     public var preparationStep: String? = nil
+    /// Short live progress detail for the active step, such as APFS resize
+    /// progress. Older helpers never report it.
+    public var statusDetail: String? = nil
     /// The job's Installer Log lines after the cursor the app asked with.
     /// Older helpers, and requests without a cursor, never carry it.
     public var log: InstallerLogBatch? = nil
@@ -318,7 +321,7 @@
     enum CodingKeys: String, CodingKey {
       case identifier, bindingDigest, selection, phase, plan, transcript, installConf, failure
       case journal, journalOffset, recoveryAttempt, recoveryRetryAvailable, startOverAvailable
-      case preparationStep, log, startedAt
+      case preparationStep, statusDetail, log, startedAt
     }
 
     /// As synthesized, except that the log is display only: a log this build
@@ -340,6 +343,7 @@
       recoveryRetryAvailable = try container.decode(Bool.self, forKey: .recoveryRetryAvailable)
       startOverAvailable = try container.decodeIfPresent(Bool.self, forKey: .startOverAvailable)
       preparationStep = try container.decodeIfPresent(String.self, forKey: .preparationStep)
+      statusDetail = try container.decodeIfPresent(String.self, forKey: .statusDetail)
       log = try? container.decodeIfPresent(InstallerLogBatch.self, forKey: .log)
       startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
     }
@@ -396,6 +400,9 @@
     var recoveryAttempt: UUID?
     var recoveryAttempts: [UUID]?
     var abandonedAt: Date?
+    /// Live display-only detail while the job runs. Kept in memory and cleared
+    /// before terminal persistence so older records decode cleanly without it.
+    var statusDetail: String? = nil
   }
 
   /// Independent synchronization keeps observation responsive while the engine
@@ -592,6 +599,7 @@
       lock.withLock {
         steps.removeValue(forKey: identifier)
         guard var record = records[identifier] else { return }
+        record.statusDetail = nil
         let retainedPackageName = record.retainedPackageName
         switch result {
         case .success(let (transcript, conf)):
@@ -669,13 +677,30 @@
       }
     }
 
-    /// The step a job is on, for status while it runs.
+    /// The step a job is on, for status while it runs. Moving to a new step
+    /// clears any previous step's live detail.
     func note(_ identifier: UUID, step: String) {
       lock.withLock {
-        guard let record = records[identifier],
+        guard var record = records[identifier],
           record.phase == .preparing || record.phase == .running
         else { return }
-        steps[identifier] = step
+        if steps[identifier] != step {
+          steps[identifier] = step
+          record.statusDetail = nil
+          records[identifier] = record
+        }
+      }
+    }
+
+    /// Short live progress detail for the step a running job is on.
+    func noteDetail(_ identifier: UUID, detail: String?) {
+      lock.withLock {
+        guard var record = records[identifier],
+          record.phase == .preparing || record.phase == .running
+        else { return }
+        let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        record.statusDetail = trimmed?.isEmpty == false ? trimmed : nil
+        records[identifier] = record
       }
     }
 
@@ -683,14 +708,16 @@
       -> InstallerJobSnapshot
     {
       try request.ticket.validate()
-      let (record, step) = try lock.withLock {
+      let (record, step, detail) = try lock.withLock {
         try load()
         guard let record = records[request.ticket.identifier] else {
           throw InstallerJobError.unavailable
         }
         try authorize(record, ticket: request.ticket, uid: initiatingUID)
         let running = record.phase == .preparing || record.phase == .running
-        return (record, running ? steps[record.identifier] : nil)
+        return (
+          record, running ? steps[record.identifier] : nil, running ? record.statusDetail : nil
+        )
       }
       let (journal, offset) = readJournal(record, offset: request.journalOffset)
       // The app refuses a reply over 12 MB. A transcript can take most of
@@ -708,7 +735,7 @@
         journal: journal, journalOffset: offset, recoveryAttempt: record.recoveryAttempt,
         recoveryRetryAvailable: retryAvailable(record),
         startOverAvailable: abandonAvailable(record), preparationStep: step,
-        startedAt: record.createdAt)
+        statusDetail: detail, startedAt: record.createdAt)
       snapshot.log = log
       return snapshot
     }
@@ -788,6 +815,7 @@
         record.failure = nil
         record.transcript = nil
         record.installConf = nil
+        record.statusDetail = nil
         do {
           try persist(record)
           records[record.identifier] = record
@@ -908,6 +936,7 @@
         else { throw InstallerJobError.unsafeState }
         if record.phase == .preparing || record.phase == .running {
           record.phase = .interrupted
+          record.statusDetail = nil
           try persist(record)
         }
         restored[record.identifier] = record
@@ -1043,7 +1072,21 @@
       }
     }
   }
-  enum InstallerJobObservation {
+  public enum InstallerJobObservation {
+    @TaskLocal static var statusDetailObserver: (@Sendable (String?) -> Void)?
+
+    /// Runs `body` while delivering each live `statusDetail` change observed
+    /// from the helper's job status snapshots.
+    public static func observingStatusDetail<T>(
+      _ observer: @escaping @Sendable (String?) -> Void,
+      isolation: isolated (any Actor)? = #isolation,
+      _ body: () async throws -> T
+    ) async rethrows -> T {
+      try await $statusDetailObserver.withValue(observer) {
+        try await body()
+      }
+    }
+
     /// Waits until the helper answers a ping. Right after the installer
     /// package replaces the helper, a connection can fail at once, or go
     /// unanswered, until launchd starts the new helper, and a pending job
@@ -1073,17 +1116,22 @@
       fetch: @escaping @Sendable (UInt64) async throws -> InstallerJobSnapshot,
       journal: (@Sendable (Data) -> Void)? = nil,
       preparation: (@Sendable (String) -> Void)? = nil,
+      statusDetail: (@Sendable (String?) -> Void)? = nil,
       startedAt: (@Sendable (Date) -> Void)? = nil,
       sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> InstallerJobSnapshot {
+      let detailObserver = statusDetail ?? Self.statusDetailObserver
       var offset: UInt64 = 0
       var lostConnections = 0
+      var running = false
       var step: String?
+      var detail: String?
       var reportedStart = false
       while true {
         do {
           let snapshot = try await fetch(offset)
           lostConnections = 0
+          running = true
           offset = snapshot.journalOffset
           if !reportedStart, let started = snapshot.startedAt {
             reportedStart = true
@@ -1093,6 +1141,10 @@
             step = current
             preparation?(current)
           }
+          if snapshot.statusDetail != detail {
+            detail = snapshot.statusDetail
+            detailObserver?(detail)
+          }
           if !snapshot.journal.isEmpty { journal?(snapshot.journal) }
           switch snapshot.phase {
           case .preparing, .running:
@@ -1100,10 +1152,24 @@
             let busy = !snapshot.journal.isEmpty || snapshot.log?.more == true
             try await sleep(busy ? .milliseconds(100) : .seconds(1))
           case .succeeded, .failed, .interrupted:
+            if detail != nil {
+              detail = nil
+              detailObserver?(nil)
+            }
             if let transcript = snapshot.transcript { journal?(transcript) }
             return snapshot
           }
-        } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+        } catch let error as EngineXPCSubmissionError
+          where error == .helperUnresponsive && running
+        {
+          // A helper that has exited fails fast and launchd restarts it, so
+          // silence while the job runs means macOS is busy, as during the
+          // fsck_apfs that stalls the Mac before an APFS resize. The job keeps
+          // running whatever the app does; giving up would only advise a quit.
+          try await sleep(.seconds(1))
+        } catch let error as EngineXPCSubmissionError
+          where error == .connectionFailed || error == .helperUnresponsive
+        {
           lostConnections += 1
           guard lostConnections <= 8 else { throw InstallerJobError.unavailable }
           try await sleep(.seconds(1))

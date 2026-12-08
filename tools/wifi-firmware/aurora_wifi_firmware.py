@@ -5,7 +5,7 @@
 The radio firmware is per-model, per-version data, so it comes from one
 source only: Apple's restore image (IPSW) of the macOS version this Mac's
 stub firmware runs (the boot chain reports it as
-/chosen/asahi,os-fw-version), for this Mac's board, read by HTTP ranges
+/chosen/aurora,os-fw-version), for this Mac's board, read by HTTP ranges
 (asahi_firmware.ipsw). Never from an installed macOS: a macOS install the
 user updated, or none at all, changes nothing here. A Linux install keeps
 the set its installer took; this tool converts the restore image's radio
@@ -17,8 +17,9 @@ differs from the ESP's package it puts it in:
   MediaTek MT7932      AppleSunriseWLAN's IZUBA files and
                        /usr/share/firmware/bluetooth/MT7932* -> mediatek/...
 
-  asahi/all_firmware.tar.gz  firmware/wifi/ and firmware/bluetooth/ become
-                             the macOS trees (Broadcom), so a later rebuild
+  aurora/all_firmware.tar.gz firmware/wifi/ and firmware/bluetooth/ become
+                             (or legacy asahi/all_firmware.tar.gz) the macOS
+                             trees (Broadcom), so a later rebuild
                              (asahi-fwupdate) gives the same set
   vendorfw/                  the converted files replace the old set; every
                              other file stays, by path, hash and mode
@@ -39,7 +40,7 @@ change whose secure boot UKIs were not rebuilt (the message says what to
 run), 2 not now, 3 internal error.
 """
 import argparse, contextlib, ctypes, errno, fcntl, gzip, hashlib, io, json, logging, os, pathlib, \
-    plistlib, re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, zlib
+    plistlib, re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 for cand in (HERE, HERE.parents[1]):
@@ -66,7 +67,7 @@ RAW_BT_PREFIX = "firmware/bluetooth/"
 PKG_PREFIX = "brcm/brcmfmac"
 BT_PREFIX = "brcm/brcmbt"
 DT = pathlib.Path("/proc/device-tree")
-DT_ESP = "chosen/asahi,efi-system-partition"
+DT_ESP = "chosen/aurora,efi-system-partition"
 SYS = pathlib.Path("/sys")
 STATE_DIR = pathlib.Path("/var/lib/aurora-wifi-firmware")
 BACKUP_ROOT = pathlib.Path("/var/lib/aurora-rollback")
@@ -133,11 +134,19 @@ def file_sha256(path):
 
 # ---------------------------------------------------------------- this Mac
 
-def dt_string(rel, dt=DT):
+def _dt_string_raw(rel, dt=DT):
     try:
         return (dt / rel).read_bytes().split(b"\0", 1)[0].decode("ascii").strip() or None
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def dt_string(rel, dt=DT):
+    v = _dt_string_raw(rel, dt)
+    if v is None and rel.startswith("chosen/aurora,"):
+        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
+        return _dt_string_raw("chosen/asahi," + rel[len("chosen/aurora,"):], dt)
+    return v
 
 
 def wifi_board(dt=DT):
@@ -202,9 +211,12 @@ def mac_chip(dt=DT):
 
 def os_fw_version(dt=DT):
     """The macOS version of this Mac's stub (OS) firmware, as the boot chain
-    reports it (/chosen/asahi,os-fw-version, e.g. 26.6.2)."""
-    v = dt_string("chosen/asahi,os-fw-version", dt)
-    return v if v and re.fullmatch(r"\d+(\.\d+){1,2}", v) else None
+    reports it (/chosen/aurora,os-fw-version, e.g. 26.6.2)."""
+    for rel in ("chosen/aurora,os-fw-version", "chosen/asahi,os-fw-version"):
+        v = _dt_string_raw(rel, dt)
+        if v and re.fullmatch(r"\d+(\.\d+){1,2}", v):
+            return v
+    return None
 
 
 # ---------------------------------------------------------------- the macOS side
@@ -228,7 +240,7 @@ def restore_image(board=None, version=None, open_system=ipsw.open_system, images
     version = version or os_fw_version()
     if not board or not version:
         raise Refused("the device tree names no board or stub firmware version "
-                      "(compatible, /chosen/asahi,os-fw-version)")
+                      "(compatible, /chosen/aurora,os-fw-version)")
     try:
         vol, _, build, url = open_system(board, images(version), version)
     except (ipsw.IpswUnavailable, ipsw.aea_ro.AeaUnavailable, OSError) as e:
@@ -715,7 +727,13 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
     The device tree's ESP PARTUUID unless a .builder marker says otherwise,
     else /boot/efi or /boot holding m1n1, as mount_sys_esp in asahi-scripts."""
     r = pathlib.Path(root)
-    uuid = dt_string(DT_ESP, dt) or ""
+    uuid_val = _dt_string_raw(DT_ESP, dt)
+    if uuid_val:
+        try:
+            uuidlib.UUID(uuid_val)
+        except ValueError:
+            uuid_val = None
+    uuid = uuid_val or _dt_string_raw("chosen/asahi,efi-system-partition", dt) or ""
     builder = (r / "boot/efi/.builder").exists() or (r / "boot/.builder").exists()
     if uuid and not builder:
         dev = r / "dev/disk/by-partuuid" / uuid.lower()
@@ -748,7 +766,7 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
         if (r / cand / "m1n1").exists():
             log.warning(f"System ESP not identified in the device tree, using /{cand}")
             return r / cand, None
-    raise Refused("the system ESP was not found: no asahi,efi-system-partition in the device "
+    raise Refused("the system ESP was not found: no aurora,efi-system-partition in the device "
                   "tree and no m1n1 under /boot/efi or /boot")
 
 
@@ -966,13 +984,38 @@ def files_bytes(files):
     return sum(len(f.data) for f in {f.sha: f for f in files.values()}.values())
 
 
+ESP_ALL_FIRMWARE_RELS = (
+    "aurora/all_firmware.tar.gz",
+    "asahi/all_firmware.tar.gz",
+)
+ALL_FIRMWARE_PATH_FILE = "all_firmware.path"
+
+
+def esp_all_firmware(esp):
+    """Return the ESP's all_firmware.tar.gz path: prefer aurora/, fall back to legacy asahi/."""
+    esp = pathlib.Path(esp)
+    aurora_fw = esp / "aurora" / "all_firmware.tar.gz"
+    asahi_fw = esp / "asahi" / "all_firmware.tar.gz"
+    if aurora_fw.is_file():
+        return aurora_fw
+    if asahi_fw.is_file():
+        # LEGACY-ASAHI(2027-02-28): older installs keep all_firmware.tar.gz under asahi/.
+        return asahi_fw
+    if (esp / "aurora").is_dir() and not (esp / "asahi").is_dir():
+        return aurora_fw
+    return asahi_fw
+
+
 def leftovers(esp):
     """The <path>.new copies an interrupted commit (or a cleanup that failed
     after the swap) left on the ESP. Only commit writes them, and the next
     commit replaces them, so their space is free for the next change."""
     esp = pathlib.Path(esp)
-    return [p for p in (esp / "vendorfw.new", esp / "asahi" / "all_firmware.tar.gz.new")
-            if os.path.lexists(p)]
+    return [p for p in (
+        esp / "vendorfw.new",
+        esp / "aurora" / "all_firmware.tar.gz.new",
+        esp / "asahi" / "all_firmware.tar.gz.new",
+    ) if os.path.lexists(p)]
 
 
 def free_space(esp):
@@ -1493,7 +1536,7 @@ def plan(esp, macos=None, board=None, out=print):
     """What update would do: a dict with the chosen macOS and this Mac's
     radio parts. Raises Refused."""
     esp = pathlib.Path(esp)
-    vendorfw, all_fw = esp / "vendorfw", esp / "asahi" / "all_firmware.tar.gz"
+    vendorfw, all_fw = esp / "vendorfw", esp_all_firmware(esp)
     for p in (vendorfw / "manifest.txt", vendorfw / "firmware.tar", vendorfw / "firmware.cpio"):
         if not p.is_file():
             raise Refused(f"{p} is missing; this does not look like an Aurora system ESP")
@@ -1607,7 +1650,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             "and holds exactly the converted set.")
         if dry_run:
             out(f"Dry run: would back up to {backup_root}/{BACKUP_PREFIX}<time>-<id> and replace "
-                + ("" if raw_same else "asahi/all_firmware.tar.gz and ")
+                + ("" if raw_same else f"{all_fw.relative_to(esp)} and ")
                 + "vendorfw/. Nothing was changed.")
             return "dry-run"
 
@@ -1624,6 +1667,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             prefix=time.strftime(BACKUP_PREFIX + "%Y%m%d-%H%M%S-"), dir=backup_root))
         if not raw_same:
             copy_verified(all_fw, backup / "all_firmware.tar.gz")
+            (backup / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
         copy_verified(vendorfw, backup / "vendorfw")
         if pin is not None:
             # Checked against it above; a revert re-pins only a backup that matches.
@@ -1805,7 +1849,14 @@ def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=
         backup = olds[-1]
     pairs = []
     if (backup / "all_firmware.tar.gz").is_file():
-        pairs.append((backup / "all_firmware.tar.gz", esp / "asahi" / "all_firmware.tar.gz"))
+        dst = None
+        if (backup / ALL_FIRMWARE_PATH_FILE).is_file():
+            rel = (backup / ALL_FIRMWARE_PATH_FILE).read_text().strip()
+            if rel in ESP_ALL_FIRMWARE_RELS:
+                dst = esp / rel
+        if dst is None:
+            dst = esp_all_firmware(esp)
+        pairs.append((backup / "all_firmware.tar.gz", dst))
     if not (backup / "vendorfw" / "manifest.txt").is_file():
         raise Refused(f"{backup} holds no vendorfw")
     # The secure boot pin the backup was checked against when it was made:

@@ -82,8 +82,8 @@
     public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
     public static let encryptLinuxDiskPassword =
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
-    public static let encryptLinuxDiskNoRecovery =
-      "There’s no recovery key, so keep the password somewhere safe."
+    public static let encryptLinuxDiskRecoveryKey =
+      "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
@@ -197,11 +197,17 @@
     public static let installDegraded =
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
+    public static let installMakingRoomStep = "Making room on the disk"
+    /// Shown on the Install screen when making room on the disk has been
+    /// running for over a minute.
+    public static let installResizeSlowReassurance =
+      "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
+    public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
     /// What the Install screen lists: a few plain steps, the same from the
     /// first moment to the last. The checks before any disk change are the
     /// first two; the stages that change the disk follow.
     public static let installSteps = [
-      "Getting ready", "Checking your Mac", "Making room on the disk", "Copying Aurora",
+      "Getting ready", "Checking your Mac", installMakingRoomStep, "Copying Aurora",
       "Preparing first startup",
     ]
 
@@ -731,6 +737,37 @@
           remedy: unchanged
             ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(engineDiagnosticsLocation)"
             : "Copy the details and check Completed steps before you try again."
+        )
+      case .apfsVerificationFailed:
+        return FailureDisplay(
+          headline: "macOS couldn’t verify your disk before resizing",
+          plainDetail: notice.summary.isEmpty
+            ? "macOS found APFS errors while checking the startup volume, so the resize stopped. "
+              + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Then restart macOS and try installing again."
+            : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+              + "macOS volume and container. Copy the details and check Completed steps before "
+              + "you try again. \(engineDiagnosticsLocation)"
+        )
+      case .apfsResizeFailed:
+        return FailureDisplay(
+          headline: "macOS couldn’t resize your disk",
+          plainDetail: notice.summary.isEmpty
+            ? "macOS stopped while resizing APFS container structures. " + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+              + "the container, and the internal disk. Then restart macOS and try installing again."
+            : "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+              + "the container, and the internal disk. Copy the details and check Completed steps "
+              + "before you try again. \(engineDiagnosticsLocation)"
         )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)

@@ -627,6 +627,47 @@
       XCTAssertEqual(calls, 3)
     }
 
+    func testARunningJobOutlastsAHelperThatStopsAnsweringButNotOneThatIsGone() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil)
+      }
+      typealias Answer = Result<InstallerJobSnapshot, any Error>
+      let running: Answer = .success(snapshot(.running))
+      let timeout: Answer = .failure(EngineXPCSubmissionError.helperUnresponsive)
+      let refused: Answer = .failure(EngineXPCSubmissionError.connectionFailed)
+      // macOS stalls the helper well past eight status timeouts, then it answers.
+      var script: [Answer] = [running]
+      script += Array(repeating: timeout, count: 20)
+      script.append(.success(snapshot(.succeeded)))
+      let stalled = JobObservationFixture(responses: script)
+      let result = try await InstallerJobObservation.wait(
+        fetch: { _ in try await stalled.next() }, sleep: { _ in })
+      XCTAssertEqual(result.phase, .succeeded)
+      let stalledCalls = await stalled.calls
+      XCTAssertEqual(stalledCalls, 22)
+
+      // Before any snapshot nothing says the job runs, and refused connections
+      // stay bounded either way.
+      let unanswered: [[Answer]] = [
+        Array(repeating: timeout, count: 9), [running] + Array(repeating: refused, count: 9),
+      ]
+      for responses in unanswered {
+        let source = JobObservationFixture(responses: responses)
+        do {
+          _ = try await InstallerJobObservation.wait(
+            fetch: { _ in try await source.next() }, sleep: { _ in })
+          XCTFail("Expected the helper to be reported unavailable")
+        } catch { XCTAssertEqual(error as? InstallerJobError, .unavailable) }
+      }
+    }
+
     func testUnresolvedAdmissionIsBoundedAndNeverReportedAsNotAdmitted() async throws {
       let source = JobObservationFixture(
         responses: Array(
@@ -700,6 +741,87 @@
         InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
       XCTAssertNil(older.preparationStep)
       XCTAssertEqual(older.phase, .running)
+    }
+
+    func testStatusDetailRoundTripsAndDecodesAsNilWhenAbsentFromOlderHelpers() throws {
+      let request = try request()
+      let snapshot = InstallerJobSnapshot(
+        identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+        selection: request.ticket.selection, phase: .running, plan: nil, transcript: nil,
+        installConf: nil, failure: nil, journal: Data(), journalOffset: 0, recoveryAttempt: nil,
+        recoveryRetryAvailable: false, startOverAvailable: nil, preparationStep: "apfs_preparation",
+        statusDetail: "Shrinking macOS container (40%)…")
+      let encoded = try JSONEncoder().encode(snapshot)
+      let decoded = try JSONDecoder().decode(InstallerJobSnapshot.self, from: encoded)
+      XCTAssertEqual(decoded.statusDetail, "Shrinking macOS container (40%)…")
+
+      var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertEqual(fields["statusDetail"] as? String, "Shrinking macOS container (40%)…")
+      fields.removeValue(forKey: "statusDetail")
+      let older = try JSONDecoder().decode(
+        InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+      XCTAssertNil(older.statusDetail)
+      XCTAssertEqual(older.preparationStep, "apfs_preparation")
+    }
+
+    func testStatusDetailTracksLiveUpdatesClearsOnStepChangeAndForgetsWhenFinished() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
+      jobs.noteDetail(request.ticket.identifier, detail: "Ignored before begin")
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      jobs.noteDetail(request.ticket.identifier, detail: "Shrinking macOS container (20%)…")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Repeating the same step does not clear the active detail.
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Moving to the next step clears the previous step's detail.
+      jobs.note(request.ticket.identifier, step: "stub_files")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.noteDetail(request.ticket.identifier, detail: "Still running")
+      XCTAssertEqual(try jobs.status(status, initiatingUID: 501).statusDetail, "Still running")
+      jobs.finish(request.ticket.identifier, result: .failure(InstallerJobError.interrupted))
+      jobs.noteDetail(request.ticket.identifier, detail: "After finish")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+    }
+
+    func testObservationReportsEachStatusDetailChangeAndClearsOnCompletion() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase, detail: String?) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil, preparationStep: "apfs_preparation", statusDetail: detail)
+      }
+      let source = JobObservationFixture(responses: [
+        .success(snapshot(.running, detail: nil)),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Shrinking macOS container (40%)…")),
+        .success(snapshot(.succeeded, detail: nil)),
+      ])
+      let reported = DetailLog()
+      let onDetail: @Sendable (String?) -> Void = { reported.append($0) }
+      let result = try await InstallerJobObservation.observingStatusDetail(onDetail) {
+        try await InstallerJobObservation.wait(
+          fetch: { _ in try await source.next() }, sleep: { _ in })
+      }
+      XCTAssertEqual(result.phase, .succeeded)
+      XCTAssertEqual(
+        reported.values,
+        ["Checking macOS container…", "Shrinking macOS container (40%)…", nil])
     }
 
     func testSnapshotRoundTripsStartedAtAndDecodesOlderSnapshotsWithoutIt() throws {
@@ -1156,6 +1278,14 @@
     private var recorded: [String] = []
     var steps: [String] { lock.withLock { recorded } }
     func append(_ step: String) { lock.withLock { recorded.append(step) } }
+  }
+
+  /// Status details an observation reported, in order.
+  private final class DetailLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String?] = []
+    var values: [String?] { lock.withLock { recorded } }
+    func append(_ value: String?) { lock.withLock { recorded.append(value) } }
   }
 
   /// Start timestamps an observation reported, in order.

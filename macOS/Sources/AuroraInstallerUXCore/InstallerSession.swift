@@ -60,7 +60,8 @@
     private var preservedSource: String?
     /// Reset's plan, used only to update that installation's boot loader.
     public private(set) var updatingBootLoader = false
-    private var operationID = UUID()
+    private(set) var operationID = UUID()
+    private(set) var latestStatusDetailSequence: UInt64 = 0
     public private(set) var planRevision = 0
     public private(set) var isEditingSize = false
     public private(set) var planNeedsCheck = false
@@ -341,9 +342,12 @@
                 self.installStartedAt = started
                 self.showPreparation()
               }
-            }
+            },
+            statusDetail: makeStatusDetailHandler(operation: currentOperation)
           )
+          guard operationID == currentOperation else { return }
           drainJournal(received)
+          operationID = UUID()
           switch restoration {
           case .completed(let completion):
             await route(completion)
@@ -976,6 +980,7 @@
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
+      latestStatusDetailSequence = 0
       journal.preservesStage1 = plan?.preservesStage1 ?? preservingStage1
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
@@ -1016,7 +1021,8 @@
               self.journal.prepare(helperStep: step)
               self.showPreparation()
             }
-          }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
         )
         guard operationID == currentOperation else { return }
         drainJournal(receivedJournal)
@@ -1030,6 +1036,29 @@
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         await refreshPendingOptions(after: error)
       }
+    }
+
+    /// Builds a thread-safe `statusDetail` callback bound to `operation` that
+    /// assigns a strictly increasing sequence number before hopping to the main actor.
+    private func makeStatusDetailHandler(operation: UUID) -> @Sendable (String?) -> Void {
+      latestStatusDetailSequence = 0
+      let sequencer = SessionStatusDetailSequencer()
+      return { [weak self] detail in
+        let sequence = sequencer.next()
+        Task { @MainActor in
+          guard let self else { return }
+          self.applyStatusDetail(detail, sequence: sequence, operation: operation)
+        }
+      }
+    }
+
+    /// Applies a sequenced `statusDetail` update when it belongs to the active
+    /// operation and is newer than the last applied update.
+    func applyStatusDetail(_ detail: String?, sequence: UInt64, operation: UUID) {
+      guard operationID == operation, sequence > latestStatusDetailSequence else { return }
+      latestStatusDetailSequence = sequence
+      journal.updateStatusDetail(detail)
+      showPreparation()
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -1448,6 +1477,7 @@
       allocationNotice = nil
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1474,6 +1504,7 @@
       environment.discardApproval()
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1496,6 +1527,19 @@
       lock.withLock {
         defer { chunks.removeAll(keepingCapacity: true) }
         return chunks
+      }
+    }
+  }
+  /// Assigns strictly increasing per-operation sequence numbers synchronously on
+  /// callback threads so out-of-order main-actor tasks drop stale status details.
+  final class SessionStatusDetailSequencer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+
+    func next() -> UInt64 {
+      lock.withLock {
+        sequence += 1
+        return sequence
       }
     }
   }
