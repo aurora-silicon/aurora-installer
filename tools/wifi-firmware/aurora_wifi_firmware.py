@@ -725,7 +725,7 @@ def others_can_read(options):
 def find_esp(run=subprocess.run, dt=DT, root="/"):
     """(path of the system ESP, the mountpoint when this tool mounted it).
     The device tree's ESP PARTUUID unless a .builder marker says otherwise,
-    else /boot/efi or /boot holding m1n1, as mount_sys_esp in asahi-scripts."""
+    else /boot/efi or /boot holding aurora or legacy m1n1, as mount_sys_esp."""
     r = pathlib.Path(root)
     uuid_val = _dt_string_raw(DT_ESP, dt)
     if uuid_val:
@@ -763,11 +763,11 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
             raise NotNow(f"could not mount the system ESP {device}: {p.stderr.decode().strip()}")
         return pathlib.Path(MOUNTPOINT), MOUNTPOINT
     for cand in ("boot/efi", "boot"):
-        if (r / cand / "m1n1").exists():
+        if (r / cand / "aurora").exists() or (r / cand / "m1n1").exists():
             log.warning(f"System ESP not identified in the device tree, using /{cand}")
             return r / cand, None
     raise Refused("the system ESP was not found: no aurora,efi-system-partition in the device "
-                  "tree and no m1n1 under /boot/efi or /boot")
+                  "tree and no aurora or m1n1 directory under /boot/efi or /boot")
 
 
 @contextlib.contextmanager
