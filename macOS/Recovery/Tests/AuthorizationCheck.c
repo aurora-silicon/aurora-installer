@@ -156,8 +156,12 @@ int main(int argc, char **argv)
     char *stuck_args[]={argv[0],"configure-boot","--stuck","--compress",NULL};
     assert(authorization_run_logged(argv[0],stuck_args,"fixture-user","fixture-password",true,capture,NULL)==TIMED_OUT);
     authorization_kmutil="/usr/bin/kmutil";
+    int inherited_fd=open("/dev/null",O_RDONLY);
+    assert(inherited_fd>=3);
     char *fd_args[]={argv[0],"--fd-check",NULL};
-    assert(authorization_run_logged(argv[0],fd_args,"fixture-user","fixture-password",false,capture,NULL)==0);
+    int fd_rc=authorization_run_logged(argv[0],fd_args,"fixture-user","fixture-password",false,capture,NULL);
+    close(inherited_fd);
+    if(fd_rc!=0) { fprintf(stderr,"FAIL inherited fd check: status=%d\n",fd_rc); return 1; }
     char *child_args[]={argv[0],"--grandchild-holds-terminal",NULL};
     assert(authorization_run_logged(argv[0],child_args,"fixture-user","fixture-password",false,capture,NULL)==0);
     assert(strstr(latest,"helper-pid:")!=NULL);
