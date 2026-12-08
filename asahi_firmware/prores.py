@@ -3,8 +3,8 @@
 
 The Linux driver programs read-modify-write blocks every time the engine powers
 up: SCODEC-system, ProRes core, the SCODEC AXI-to-fabric wrapper (empty on
-T8152, where PMGR PSD firmware owns the wrapper), and on T8152 the SCODEC
-control block (CED plus SSW shifted by +0x1000). They live in macOS's
+T8152, where PMGR PSD firmware owns the wrapper), and on T6050, T8142 and
+T8152 the SCODEC control block (CED plus SSW shifted by +0x1000). They live in macOS's
 AppleProResHW kext, so they are rebuilt from the kernel cache of the Mac
 itself into `apple/prores-t<soc>-init.bin` and never shipped.
 
@@ -15,8 +15,10 @@ offset, hash or value compiled in:
    image), each block family has `tunableh_<family>_figs_<n>.figs` tables and
    `tunableh_<family>_figs_<n>_apply_to` selectors. The selector for this
    engine materialises its SoC number (MOVZ) and reaches a table of its family
-   (ADRP + ADD) on that SoC's branch. Shared families (CED and SSW on T8152)
-   are scoped through the SCODEC default wrapper symbols that branch to them.
+   (ADRP + ADD) on that SoC's branch. Shared families (CED and SSW) are scoped
+   through the SCODEC default wrapper symbols that branch to them. On T6050
+   two engines take ProRes core rows from different tables; the core is
+   scoped the same way, through the SCODEC ProRes engine's default wrapper.
 2. A table is a run of 32-bit pointers, relative to the kernel collection,
    to `fig` entries whose symbol names carry the register offset, width,
    mask, value and getter. The collection base is inferred by matching a run
@@ -38,11 +40,12 @@ import struct
 NAME = "apple/prores-t6041-init.bin"
 # The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
 # (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48 layout,
-# and T8152 (M6) has its own 4-block 82/80/0/12 layout. Kernel caches carry
+# T6050 (M5 Pro/Max) and T8142 (M5) have 4-block 82/80/62/12 and 82/80/38/12
+# layouts, and T8152 (M6) has its own 4-block 82/80/0/12 layout. Kernel caches carry
 # tables for multiple chips, so rows are collected only on these chips, keyed
 # on this Mac's chip ID, never on a board list. The native installer's
 # ProResInitFirmware.chipIDs is the same set; its tests fail if they drift.
-CHIPS = frozenset({0x6040, 0x6041, 0x8132, 0x8152})
+CHIPS = frozenset({0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152})
 FILESET_ENTRY = "com.apple.driver.AppleProResHW"
 SOC = 0x6041
 MAX_FUNCTION_BYTES = 0x4000
@@ -61,20 +64,39 @@ T8132_BLOCKS = (
     (3, "SCODEC wrapper", 0x1000000, (("af_scodecaxi2af", 48, 0x1000000, 0, None),)),
 )
 
+# The SCODEC control block: CED rows, then the SSW row shifted by +0x1000.
+CONTROL = (4, "SCODEC control", 0x2000, (
+    ("ced", 11, 0x1000, 0, "_scodec_ced_default_apply_to"),
+    ("ssw", 1, 0x1000, 0x1000, "_scodec_sys_ssw_default_apply_to"),
+))
+
+T6050_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, "_s_codec_prores0_default_apply_to"),)),
+    (3, "SCODEC wrapper", 0x1000000, (("af_scodecaxi2af", 62, 0x1000000, 0, None),)),
+    CONTROL,
+)
+
+T8142_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
+    (3, "SCODEC wrapper", 0x1000000, (("af_scodecaxi2af", 38, 0x1000000, 0, None),)),
+    CONTROL,
+)
+
 T8152_BLOCKS = (
     (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
     (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
     (3, "SCODEC wrapper", 0x1000000, ()),
-    (4, "SCODEC control", 0x2000, (
-        ("ced", 11, 0x1000, 0, "_scodec_ced_default_apply_to"),
-        ("ssw", 1, 0x1000, 0x1000, "_scodec_sys_ssw_default_apply_to"),
-    )),
+    CONTROL,
 )
 
 PROFILES = {
     0x6040: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
     0x6041: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
+    0x6050: ("apple/prores-t6050-init.bin", 0x6050, T6050_BLOCKS),
     0x8132: ("apple/prores-t8132-init.bin", 0x8132, T8132_BLOCKS),
+    0x8142: ("apple/prores-t8142-init.bin", 0x8142, T8142_BLOCKS),
     0x8152: ("apple/prores-t8152-init.bin", 0x8152, T8152_BLOCKS),
 }
 

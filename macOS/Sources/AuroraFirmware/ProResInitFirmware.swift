@@ -5,11 +5,12 @@ import Foundation
 ///
 /// The Linux driver programs read-modify-write blocks every time the engine
 /// powers up: SCODEC-system, ProRes core, the SCODEC AXI-to-fabric wrapper
-/// (empty on T8152, where PMGR PSD firmware owns the wrapper), and on T8152
-/// the SCODEC control block (CED plus SSW shifted by +0x1000). They live in
-/// macOS's AppleProResHW kext, so the installer rebuilds them from the restore
-/// kernel cache it already reads for this Mac, stores them in the vendor
-/// firmware package as `apple/prores-t<soc>-init.bin` and never ships them.
+/// (empty on T8152, where PMGR PSD firmware owns the wrapper), and on T6050,
+/// T8142 and T8152 the SCODEC control block (CED plus SSW shifted by
+/// +0x1000). They live in macOS's AppleProResHW kext, so the installer
+/// rebuilds them from the restore kernel cache it already reads for this Mac,
+/// stores them in the vendor firmware package as
+/// `apple/prores-t<soc>-init.bin` and never ships them.
 ///
 /// The tables are found through the kext's own symbols, with no address,
 /// offset, hash or value compiled in:
@@ -19,8 +20,10 @@ import Foundation
 ///    and `tunableh_<family>_figs_<n>_apply_to` selectors. The selector for
 ///    this engine materialises its SoC number (MOVZ) and reaches a table of
 ///    its family (ADRP + ADD) on that SoC's branch. Shared families (CED and
-///    SSW on T8152) are scoped through the SCODEC default wrapper symbols that
-///    branch to them.
+///    SSW) are scoped through the SCODEC default wrapper symbols that branch
+///    to them. On T6050 two engines take ProRes core rows from different
+///    tables; the core is scoped the same way, through the SCODEC ProRes
+///    engine's default wrapper.
 /// 2. A table is a run of 32-bit pointers, relative to the kernel
 ///    collection, to `fig` entries whose symbol names carry the register
 ///    offset, width, mask, value and getter. The collection base is inferred
@@ -39,12 +42,13 @@ public enum ProResInitFirmware {
   public static let name = "apple/prores-t6041-init.bin"
   /// The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
   /// (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48
-  /// layout, and T8152 (M6) has its own 4-block 82/80/0/12 layout. Kernel
-  /// caches carry tables for multiple chips, so rows are collected only on a
-  /// Mac with one of these chips, from the chip ID it already reads, never
-  /// from a board list. asahi_firmware/prores.py `CHIPS` is the same set;
+  /// layout, T6050 (M5 Pro/Max) and T8142 (M5) have 4-block 82/80/62/12 and
+  /// 82/80/38/12 layouts, and T8152 (M6) has its own 4-block 82/80/0/12
+  /// layout. Kernel caches carry tables for multiple chips, so rows are
+  /// collected only on a Mac with one of these chips, from the chip ID it
+  /// already reads, never from a board list. asahi_firmware/prores.py `CHIPS` is the same set;
   /// ProResInitFirmwareTests fails if the two drift.
-  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x8132, 0x8152]
+  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152]
 
   public static func applies(toChipID chipID: UInt64) -> Bool { chipIDs.contains(chipID) }
   static let filesetEntry = "com.apple.driver.AppleProResHW"
@@ -108,6 +112,48 @@ public enum ProResInitFirmware {
       parts: [Part(family: "af_scodecaxi2af", count: 48, offsetLimit: 0x100_0000)]),
   ]
 
+  /// The SCODEC control block: CED rows, then the SSW row shifted by +0x1000.
+  static let control = Block(
+    identifier: 4, label: "SCODEC control", offsetLimit: 0x2000,
+    parts: [
+      Part(
+        family: "ced", count: 11, offsetLimit: 0x1000, offsetShift: 0,
+        callerSuffix: "_scodec_ced_default_apply_to"),
+      Part(
+        family: "ssw", count: 1, offsetLimit: 0x1000, offsetShift: 0x1000,
+        callerSuffix: "_scodec_sys_ssw_default_apply_to"),
+    ])
+
+  static let t6050Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 80, offsetLimit: 0x4000, offsetShift: 0,
+          callerSuffix: "_s_codec_prores0_default_apply_to")
+      ]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 62, offsetLimit: 0x100_0000)]),
+    control,
+  ]
+
+  static let t8142Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [Part(family: "scodec_sys", count: 82, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_scodecaxi2af", count: 38, offsetLimit: 0x100_0000)]),
+    control,
+  ]
+
   static let t8152Blocks = [
     Block(
       identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
@@ -116,24 +162,19 @@ public enum ProResInitFirmware {
       identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
       parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
     Block(identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000, parts: []),
-    Block(
-      identifier: 4, label: "SCODEC control", offsetLimit: 0x2000,
-      parts: [
-        Part(
-          family: "ced", count: 11, offsetLimit: 0x1000, offsetShift: 0,
-          callerSuffix: "_scodec_ced_default_apply_to"),
-        Part(
-          family: "ssw", count: 1, offsetLimit: 0x1000, offsetShift: 0x1000,
-          callerSuffix: "_scodec_sys_ssw_default_apply_to"),
-      ]),
+    control,
   ]
 
   static func profile(forChipID chipID: UInt64) -> Profile? {
     switch chipID {
     case 0x6040, 0x6041:
       return Profile(name: "apple/prores-t6041-init.bin", soc: 0x6041, blocks: blocks)
+    case 0x6050:
+      return Profile(name: "apple/prores-t6050-init.bin", soc: 0x6050, blocks: t6050Blocks)
     case 0x8132:
       return Profile(name: "apple/prores-t8132-init.bin", soc: 0x8132, blocks: t8132Blocks)
+    case 0x8142:
+      return Profile(name: "apple/prores-t8142-init.bin", soc: 0x8142, blocks: t8142Blocks)
     case 0x8152:
       return Profile(name: "apple/prores-t8152-init.bin", soc: 0x8152, blocks: t8152Blocks)
     default:

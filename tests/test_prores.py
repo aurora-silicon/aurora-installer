@@ -226,13 +226,15 @@ class ProResTest(unittest.TestCase):
         self.assertNotIn("12345678", str(caught.exception))
 
     def test_chips(self):
-        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x8132, 0x8152})
+        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152})
         self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
+        self.assertEqual(P.name_for(0x6050), "apple/prores-t6050-init.bin")
         self.assertEqual(P.name_for(0x8132), "apple/prores-t8132-init.bin")
+        self.assertEqual(P.name_for(0x8142), "apple/prores-t8142-init.bin")
         self.assertEqual(P.name_for(0x8152), "apple/prores-t8152-init.bin")
         self.assertIsNone(P.name_for(0x6000))
-        for chip in (0x6000, 0x6020, 0x6031, 0x6050, 0x8103, 0x8140, 0x8142):
+        for chip in (0x6000, 0x6020, 0x6031, 0x8103, 0x8140):
             self.assertNotIn(chip, P.CHIPS)
 
     def test_t8132_thin_and_collection(self):
@@ -303,6 +305,79 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(len(blob), 2136)
         self.assertEqual(P.extract(collection(raw), chip=0x8152), bytes(exp))
         self.assertIsNone(P.extract(raw, chip=0x6041))
+
+    @staticmethod
+    def apri(soc, blocks):
+        out = bytearray(struct.pack("<4sIII", b"APRI", 1, soc, len(blocks)))
+        for bid, blk in enumerate(blocks, 1):
+            out += struct.pack("<II", bid, len(blk))
+            for row in blk:
+                out += struct.pack("<III", *row)
+        return bytes(out)
+
+    def t6050_image(self, callers=True):
+        # Two engines take core rows for 0x6050: the SCODEC ProRes engine
+        # (table 1) and a second engine (table 2). Only the first is ours.
+        tables = [["scodec_sys", 40, rows(82, 7), True],
+                  ["prores", 53, rows(80, 17), True],
+                  ["prores", 88, rows(80, 29), True],
+                  ["af_scodecaxi2af", 41, rows(62, 37), True],
+                  ["ced", 271, rows(11, 43), True],
+                  ["ssw", 1, [(0x0, 0xFF, 0x11)], True]]
+        selectors = [("scodec_sys", 50, 0x6050, 0),
+                     ("prores", 79, 0x6050, 1),
+                     ("prores", 93, 0x6050, 2),
+                     ("af_scodecaxi2af", 51, 0x6050, 3),
+                     ("ced", 283, 0x6050, 4),
+                     ("ssw", 5, 0x6050, 5)]
+        wrappers = [
+            ("_tunableh_die_0_soc_subsystem3_s_codec_prores0_default_apply_to", 1),
+            ("_tunableh_die_0_soc_subsystem4_other_prores_default_apply_to", 2),
+            ("_tunableh_die_0_soc_subsystem3_scodec_scodec_ced_default_apply_to", 4),
+            ("_tunableh_die_0_soc_subsystem3_scodec_scodec_sys_ssw_default_apply_to", 5),
+        ]
+        if not callers:
+            wrappers = [w for w in wrappers if "prores0" not in w[0]]
+        return tables, image(tables, selectors, callers=wrappers)
+
+    def test_t6050_core_from_the_codec_engine(self):
+        tables, raw = self.t6050_image()
+        ctrl = tables[4][2] + [(o + 0x1000, m, v) for o, m, v in tables[5][2]]
+        exp = self.apri(0x6050, [tables[0][2], tables[1][2], tables[3][2], ctrl])
+        self.assertEqual(P.extract(raw, chip=0x6050), exp)
+        self.assertEqual(len(exp), 2880)
+        self.assertEqual(P.extract(collection(raw), chip=0x6050), exp)
+        self.assertIsNone(P.extract(raw, chip=0x6041))
+
+    def test_t6050_core_needs_the_codec_engine_wrapper(self):
+        _tables, raw = self.t6050_image(callers=False)
+        with self.assertRaisesRegex(P.ProResError, "1 T6050 block"):
+            P.extract(raw, chip=0x6050)
+
+    def test_t8142_thin_and_collection(self):
+        # T8142 shares a CED selector with T8152 and has its own 38-row wrapper.
+        tables = [["scodec_sys", 31, rows(82, 41), True],
+                  ["prores", 53, rows(80, 53), True],
+                  ["af_scodecaxi2af", 12, rows(38, 59), True],
+                  ["ced", 271, rows(11, 61), True],
+                  ["ced", 273, rows(11, 21), True],
+                  ["ssw", 1, [(0x0, 0xFF, 0x42)], True]]
+        selectors = [("scodec_sys", 37, 0x8142, 0),
+                     ("prores", 59, 0x8142, 1),
+                     ("af_scodecaxi2af", 14, 0x8142, 2),
+                     ("ced", 283, 0x8152, 4, 0x8142, 3),
+                     ("ssw", 5, 0x8152, 5, 0x8142, 5)]
+        callers = [
+            ("_tunableh_die_0_soc_subsystem2_scodec_scodec_ced_default_apply_to", 3),
+            ("_tunableh_die_0_soc_subsystem2_scodec_scodec_sys_ssw_default_apply_to", 4),
+        ]
+        raw = image(tables, selectors, callers=callers)
+        ctrl = tables[3][2] + [(0x1000, 0xFF, 0x42)]
+        exp = self.apri(0x8142, [tables[0][2], tables[1][2], tables[2][2], ctrl])
+        self.assertEqual(P.extract(raw, chip=0x8142), exp)
+        self.assertEqual(len(exp), 2592)
+        self.assertEqual(P.extract(collection(raw), chip=0x8142), exp)
+        self.assertIsNone(P.extract(raw, chip=0x6050))
 
     def test_chip_comes_from_the_root_compatible(self):
         from unittest import mock
