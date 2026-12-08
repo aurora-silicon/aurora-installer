@@ -1193,9 +1193,11 @@ def cmd_media(a):
     if not a.device:
         print("\nTo write it: sudo aurora-restore media " + a.version + " --device /dev/sdX")
         return 0
-    dev = im.check_device(a.device, need, im.system_disks(), a.any_transport)
+    dev = im.check_device(a.device, need, im.system_disks())
     (es, el), (hs, hl) = im.layout(dev["size"])
-    print(f"\nDisk {dev['node']}: {dev['model'] or 'no model name'}, {wd.gb(dev['size'])}. "
+    ident = dev["ident"]
+    print(f"\nDisk {dev['node']}: {dev['model'] or 'no model name'}"
+          f"{', serial ' + ident['serial'] if ident['serial'] else ''}, {wd.gb(dev['size'])}. "
           "EVERYTHING ON IT IS ERASED:")
     for p in dev["parts"] or ["(no partitions)"]:
         print(f"    {p}")
@@ -1224,16 +1226,17 @@ def cmd_media(a):
     if problems:
         raise Refusal("Can't write the disk: " + "; ".join(problems) + ". Nothing was changed.")
     want = f"erase {os.path.basename(dev['node'])}"
-    if not a.yes:
-        print(f"\nType \"{want}\" to continue:")
-        if input("> ").strip() != want:
-            print("Not confirmed; nothing was changed.")
-            return 1
-    again = im.check_device(a.device, need, im.system_disks(), a.any_transport)
-    if (again["node"], again["size"], again["parts"]) != (dev["node"], dev["size"], dev["parts"]):
-        raise Refusal(f"{a.device} changed since it was shown; nothing was changed. Run it again.")
+    print(f"\nType \"{want}\" to continue:")
+    if input("> ").strip() != want:
+        print("Not confirmed; nothing was changed.")
+        return 1
+    again = im.check_device(a.device, need, im.system_disks())
+    if (again["node"], again["size"], again["parts"], again["ident"]) != \
+            (dev["node"], dev["size"], dev["parts"], dev["ident"]):
+        raise Refusal(f"{a.device} is not the disk that was shown (or it changed); nothing was "
+                      "changed. Run it again.")
     t0 = time.monotonic()
-    res = im.write_media(dev["node"], dev["size"], f, toc, app, entries, boot, info,
+    res = im.write_media(dev, f, toc, app, entries, boot, info,
                          verify=not a.no_verify, mkfs=mkfs)
     print(f"""
 Done in {(time.monotonic() - t0) / 60:.0f} min: {res['volume']} is "{res['name']}". Eject it with
@@ -1300,8 +1303,6 @@ def main(argv=None, owner_fn=None):
     s.add_argument("--older", action="store_true", help="allow an older build")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--no-verify", action="store_true", help="skip reading SharedSupport.dmg back")
-    s.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
-    s.add_argument("--any-transport", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     a.owner_fn = owner_fn
     try:

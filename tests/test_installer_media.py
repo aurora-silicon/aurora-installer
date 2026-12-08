@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 
@@ -232,18 +233,27 @@ class LoopWrite(unittest.TestCase):
         self.addCleanup(subprocess.run, ["losetup", "-d", dev])
         size = int(im.run(["blockdev", "--getsize64", dev]))
         need = im.needed(toc, 10000)
-        desc = im.check_device(dev, need, im.system_disks(), any_transport=True)
+        desc = im.check_device(dev, need, im.system_disks(), allow_loop=True)
         with self.assertRaisesRegex(im.Refusal, "is a loop, not a whole disk"):
             im.check_device(dev, need, im.system_disks())
         with self.assertRaisesRegex(im.Refusal, "holds this installation"):
-            im.check_device(dev, need, [dev], any_transport=True)
+            im.check_device(dev, need, [dev], allow_loop=True)
         with self.assertRaisesRegex(im.Refusal, "needs at least"):
-            im.check_device(dev, 2 << 30, (), any_transport=True)
+            im.check_device(dev, 2 << 30, (), allow_loop=True)
         log = []
-        res = im.write_media(desc["node"], size, f, toc, app, ents, b, info,
+        self.assertEqual(desc["size"], size)
+        self.assertEqual(desc["ident"], im.disk_identity(dev))
+        res = im.write_media(desc, f, toc, app, ents, b, info,
                              progress=log.append, mkfs=MKFS)
         self.assertEqual(res["name"], "Install macOS Test")
-        parts = im.run(["lsblk", "-lnpo", "NAME,FSTYPE,LABEL,PARTTYPE", dev]).splitlines()
+        # udev may still be re-reading the loop device's partitions after
+        # the last close; wait until both are listed again.
+        for _ in range(40):
+            im.run(["udevadm", "settle", "--timeout=10"], check=False)
+            parts = im.run(["lsblk", "-lnpo", "NAME,FSTYPE,LABEL,PARTTYPE", dev]).splitlines()
+            if len(parts) == 3 and "vfat" in parts[1]:
+                break
+            time.sleep(0.25)
         self.assertIn("vfat", parts[1])
         self.assertIn("EFI", parts[1])
         self.assertIn("hfsplus", parts[2])
@@ -276,9 +286,92 @@ class LoopWrite(unittest.TestCase):
         with self.assertRaisesRegex(im.Refusal, "is mounted"):
             im.run(["mount", "-t", "hfsplus", "-o", "ro", res["volume"], mnt])
             try:
-                im.check_device(dev, need, (), any_transport=True)
+                im.check_device(dev, need, (), allow_loop=True)
             finally:
                 im.run(["umount", mnt])
+
+
+class DeviceBinding(unittest.TestCase):
+    """The erase confirmation is bound to one disk, and the shipped command
+    line has no way around the USB-only and typed-confirmation checks."""
+
+    IDENT = {"dev": "8:0", "diskseq": "41", "serial": "AAA", "wwn": "", "model": "Stick A"}
+
+    def desc(self, **kw):
+        ident = dict(self.IDENT, **kw)
+        return {"node": "/dev/sda", "size": 64 << 30, "model": ident["model"],
+                "parts": ["/dev/sda1 64G exfat STICK"], "ident": ident}
+
+    def run_media(self, shown, rechecked, typed):
+        import aurora_restore as ar
+        from unittest import mock
+        written = []
+        inst = {"version": "27.2.1", "build": "26B131", "current": True, "title": "macOS T"}
+        toc = {"SharedSupport.dmg": {"length": 1, "sha1": "x"}, "Payload": {}}
+        with mock.patch.object(ar, "load_catalog", return_value={"installers": []}), \
+                mock.patch.object(ar, "pick", return_value=inst), \
+                mock.patch.object(ar, "media_source", return_value=(None, toc)), \
+                mock.patch.object(im, "read_member", return_value=b""), \
+                mock.patch.object(im, "pbzx", return_value=b""), \
+                mock.patch.object(im, "cpio_odc", return_value=[]), \
+                mock.patch.object(im, "app_entries", return_value=(APP, [])), \
+                mock.patch.object(im, "boot_files", return_value={}), \
+                mock.patch.object(im, "media_info", return_value={
+                    "version": "27.2.1", "build": "26B131", "boards": 1}), \
+                mock.patch.object(im, "needed", return_value=1), \
+                mock.patch.object(im, "system_disks", return_value=()), \
+                mock.patch.object(im, "check_device", side_effect=[shown, rechecked]), \
+                mock.patch.object(im, "find_tool", return_value="/usr/bin/true"), \
+                mock.patch.object(im, "hfsplus_ready", return_value=None), \
+                mock.patch.object(im, "write_media", side_effect=lambda *x, **k: written.append(x)
+                                  or {"volume": "/dev/sda2", "name": "Install macOS T"}), \
+                mock.patch.object(ar.os, "geteuid", return_value=0), \
+                mock.patch("builtins.input", return_value=typed), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            rc = ar.main(["media", "27.2.1", "--for", "J700AP", "--device", "/dev/sda"])
+        return rc, written
+
+    def test_replaced_disk_on_the_same_node_never_reaches_the_writer(self):
+        for other in ({"diskseq": "42"}, {"serial": "BBB", "model": "Stick B"}, {"dev": "8:16"}):
+            rc, written = self.run_media(self.desc(), self.desc(**other), "erase sda")
+            self.assertEqual((rc, written), (2, []), other)
+
+    def test_same_disk_is_written_after_typed_confirmation(self):
+        rc, written = self.run_media(self.desc(), self.desc(), "erase sda")
+        self.assertEqual((rc, len(written)), (0, 1))
+        self.assertEqual(written[0][0]["ident"], self.IDENT)
+        rc, written = self.run_media(self.desc(), self.desc(), "yes")
+        self.assertEqual((rc, written), (1, []))
+
+    def test_no_cli_bypass(self):
+        import aurora_restore as ar
+        from unittest import mock
+        for flag in ("--yes", "--any-transport"):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:
+                ar.main(["media", "27.2.1", "--device", "/dev/sda", flag])
+            self.assertEqual(e.exception.code, 2, flag)
+
+    def test_non_usb_disk_refused_even_with_the_loop_seam(self):
+        from unittest import mock
+        st = os.stat_result((stat.S_IFBLK | 0o660,) + (0,) * 9)
+        for tran in ("nvme", "sata", ""):
+            info = {"NAME": "nvme0n1", "TYPE": "disk", "TRAN": tran, "RO": "0",
+                    "SIZE": str(1 << 40), "LOG-SEC": "512"}
+            with mock.patch.object(im.os.path, "exists", return_value=True), \
+                    mock.patch.object(im.os.path, "realpath", side_effect=lambda p: p), \
+                    mock.patch.object(im.os, "stat", return_value=st), \
+                    mock.patch.object(im, "lsblk", return_value=info):
+                with self.assertRaisesRegex(im.Refusal, "isn't a USB disk"):
+                    im.check_device("/dev/nvme0n1", 1, (), allow_loop=True)
+
+    def test_same_disk_refuses_a_swap(self):
+        from unittest import mock
+        d = self.desc()
+        with mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT, diskseq="42")):
+            with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
+                im.same_disk(d, "erasing")
+        with mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT)):
+            im.same_disk(d, "erasing")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ writes the same kind of disk on Linux, from Apple's InstallAssistant.pkg:
 
 Only a removable USB disk with nothing mounted is accepted; it is erased.
 """
+import fcntl
 import hashlib
 import lzma
 import os
@@ -296,19 +297,90 @@ def partition_node(dev, n):
     return f"{dev}p{n}" if dev[-1].isdigit() else f"{dev}{n}"
 
 
-def check_device(dev, need, system_disks=(), any_transport=False):
-    """Refuse anything but an unused removable USB whole disk of at least
-    `need` bytes. Returns its description for the plan."""
+def disk_identity(node):
+    """What names this disk in the kernel right now: device number, the
+    kernel's disk sequence number (new for every disk attached, even on the
+    same node) and the disk's own serial/WWN/model. A different disk on the
+    same /dev node never has the same identity."""
+    st = os.stat(node)
+    if not stat.S_ISBLK(st.st_mode):
+        raise Refusal(f"{node} isn't a block device.")
+    dev = f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    try:
+        with open(f"/sys/dev/block/{dev}/diskseq") as f:
+            seq = f.read().strip()
+    except OSError:
+        seq = None
+    info = lsblk(node, "SERIAL,WWN,MODEL")
+    return {"dev": dev, "diskseq": seq, "serial": (info.get("SERIAL") or "").strip(),
+            "wwn": (info.get("WWN") or "").strip(), "model": (info.get("MODEL") or "").strip()}
+
+
+def same_disk(desc, what="the disk"):
+    """Refuse unless desc['node'] is still the disk that was shown and
+    confirmed (same kernel identity)."""
+    try:
+        now = disk_identity(desc["node"])
+    except (OSError, Refusal) as e:
+        raise Refusal(f"{desc['node']} went away before {what}: {e}") from None
+    if now != desc["ident"]:
+        raise Refusal(f"{desc['node']} is not the disk that was confirmed any more (before "
+                      f"{what}); stopped. Run it again.")
+
+
+def disk_path(desc):
+    """The path to open for writing: /dev/disk/by-diskseq/<seq> when udev
+    provides it (it can only ever name this disk attachment), else the node."""
+    seq = desc["ident"]["diskseq"]
+    if seq:
+        p = f"/dev/disk/by-diskseq/{seq}"
+        if os.path.exists(p) and os.path.realpath(p) == desc["node"]:
+            return p
+    return desc["node"]
+
+
+def part_path(desc, n):
+    """Partition n of the confirmed disk, refusing a node whose parent disk
+    is not that disk."""
+    seq = desc["ident"]["diskseq"]
+    cands = ([f"/dev/disk/by-diskseq/{seq}-part{n}"] if seq else []) + \
+        [partition_node(desc["node"], n)]
+    for _ in range(20):
+        for p in cands:
+            if not os.path.exists(p):
+                continue
+            real = os.path.realpath(p)
+            sysd = os.path.realpath(f"/sys/class/block/{os.path.basename(real)}")
+            try:
+                with open(os.path.join(sysd, "partition")) as f:
+                    num = int(f.read())
+                with open(os.path.join(os.path.dirname(sysd), "dev")) as f:
+                    parent = f.read().strip()
+            except (OSError, ValueError):
+                continue
+            if num == n and parent == desc["ident"]["dev"]:
+                return p
+            raise Refusal(f"{p} is not partition {n} of the confirmed disk; stopped.")
+        time.sleep(0.5)
+    raise Refusal(f"Partition {n} of {desc['node']} didn't appear after partitioning.")
+
+
+def check_device(dev, need, system_disks=(), allow_loop=False):
+    """Refuse anything but an unused USB whole disk of at least `need`
+    bytes. allow_loop is the test seam (a loop device instead of the USB
+    disk); the command line never sets it. Returns the description shown to
+    the user, with the identity the confirmation is bound to."""
     if not dev.startswith("/dev/") or not os.path.exists(dev):
         raise Refusal(f"{dev} doesn't exist.")
     real = os.path.realpath(dev)
     if not stat.S_ISBLK(os.stat(real).st_mode):
         raise Refusal(f"{dev} isn't a block device.")
     info = lsblk(real, "NAME,TYPE,TRAN,RM,RO,SIZE,MODEL,LOG-SEC")
-    if info.get("TYPE") not in ("disk", "loop") or (info["TYPE"] == "loop" and not any_transport):
-        raise Refusal(f"{dev} is a {info.get('TYPE') or 'device'}, not a whole disk; name the "
+    typ = info.get("TYPE")
+    if typ not in ("disk", "loop") or (typ == "loop" and not allow_loop):
+        raise Refusal(f"{dev} is a {typ or 'device'}, not a whole disk; name the "
                       "disk (e.g. /dev/sda), not a partition.")
-    if not any_transport and info.get("TRAN") != "usb":
+    if typ == "disk" and info.get("TRAN") != "usb":
         raise Refusal(f"{dev} isn't a USB disk (transport {info.get('TRAN') or 'none'}); "
                       "installer media go on a USB disk only.")
     if info.get("RO") == "1":
@@ -337,7 +409,7 @@ def check_device(dev, need, system_disks=(), any_transport=False):
         raise Refusal(f"{dev} has {wd.gb(size)}; the installer needs at least {wd.gb(need)}.")
     parts = run(["lsblk", "-lnpo", "NAME,SIZE,FSTYPE,LABEL", real]).splitlines()[1:]
     return {"node": real, "size": size, "model": (info.get("MODEL") or "").strip(),
-            "parts": [p.strip() for p in parts]}
+            "parts": [p.strip() for p in parts], "ident": disk_identity(real)}
 
 
 def layout(size):
@@ -446,29 +518,51 @@ def populate(root, app, entries, boot, info, shared, f, progress=print):
     return os.stat(os.path.join(root, "System", "Library", "CoreServices")).st_ino
 
 
-def write_media(dev, size, f, toc, app, entries, boot, info, verify=True, progress=print,
+def write_media(desc, f, toc, app, entries, boot, info, verify=True, progress=print,
                 mkfs="mkfs.hfsplus"):
-    """Erase `dev` and write the installer disk. `dev` was checked by
-    check_device; nothing is mounted on it."""
+    """Erase the disk check_device described and write the installer disk.
+    Every destructive step first checks it is still that same disk (kernel
+    identity), and goes through its by-diskseq path when udev has one."""
     vol_name = app[:-len(".app")]
-    (es, el), (hs, hl) = layout(size)
+    (es, el), (hs, hl) = layout(desc["size"])
     table = (f"label: gpt\nfirst-lba: 34\n"
              f"start={es}, size={el}, type={ESP_TYPE}, name=\"EFI System Partition\"\n"
              f"start={hs}, size={hl}, type={HFS_TYPE}, name=\"{vol_name}\"\n")
-    progress(f"Erasing {dev}: GPT, EFI (200 MiB), HFS+ \"{vol_name}\" ({wd.gb(hl * SECTOR)}) ...")
+    dev = disk_path(desc)
+    # Hold the whole disk open and locked for the whole write: udev doesn't
+    # re-read the partition table of a disk that is flock()ed (as `udevadm
+    # lock` does), which would otherwise drop a partition node mid-write.
+    lock = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(lock)
+        if f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}" != desc["ident"]["dev"]:
+            raise Refusal(f"{dev} is not the disk that was confirmed; stopped.")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress,
+                             mkfs, table, vol_name, el, hl)
+    finally:
+        os.close(lock)
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+
+
+def _write_locked(desc, dev, f, toc, app, entries, boot, info, verify, progress, mkfs, table,
+                  vol_name, el, hl):
+    progress(f"Erasing {desc['node']}: GPT, EFI (200 MiB), HFS+ \"{vol_name}\" "
+             f"({wd.gb(hl * SECTOR)}) ...")
+    same_disk(desc, "erasing")
     run(["wipefs", "-a", dev])
+    same_disk(desc, "partitioning")
     run(["sfdisk", "--no-reread", "--no-tell-kernel", dev], input=table)
+    same_disk(desc, "re-reading the partitions")
     run(["partx", "-u", dev], check=False)
-    run(["udevadm", "settle", "--timeout=10"], check=False)
-    p1, p2 = partition_node(dev, 1), partition_node(dev, 2)
+    # No udevadm settle here: udev postpones this disk's events while we
+    # hold the lock; part_path waits for the kernel's partition nodes.
+    p1, p2 = part_path(desc, 1), part_path(desc, 2)
     for p, want in ((p1, el), (p2, hl)):
-        for _ in range(10):
-            if os.path.exists(p):
-                break
-            time.sleep(0.5)
         got = int(run(["blockdev", "--getsize64", p]).strip())
         if got != want * SECTOR:
             raise Refusal(f"{p} is {got} bytes after partitioning, planned {want * SECTOR}.")
+    same_disk(desc, "formatting")
     run(["mkfs.vfat", "-F", "32", "-n", "EFI", p1])
     run([mkfs, "-v", vol_name, p2])
     mnt = tempfile.mkdtemp(prefix="aurora-media-")
@@ -478,7 +572,8 @@ def write_media(dev, size, f, toc, app, entries, boot, info, verify=True, progre
             cnid = populate(mnt, app, entries, boot, info, toc["SharedSupport.dmg"], f, progress)
         finally:
             run(["umount", mnt])
-        bless(p2, cnid, hl * SECTOR)
+        same_disk(desc, "blessing")
+        bless(part_path(desc, 2), cnid, hl * SECTOR)
         progress(f"Blessed /System/Library/CoreServices (CNID {cnid}).")
         if verify:
             progress("Reading SharedSupport.dmg back from the disk ...")
