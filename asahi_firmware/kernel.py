@@ -47,6 +47,18 @@ class KernelFWCollection(object):
                 else:
                     fwf = FWFile(prores.name_for(self.chip), rows)
                     self.fwfiles.append((fwf.name, fwf))
+        # The engine outside the SCODEC block has its own rows and file.
+        if self.chip in prores.STANDALONE_PROFILES:
+            try:
+                rows = prores.extract(kernel, chip=self.chip, standalone=True)
+            except prores.ProResError as e:
+                log.error(f"ProRes standalone engine rows not collected: {e}")
+            else:
+                if rows is None:
+                    log.error("ProRes standalone engine rows not in this kernel")
+                else:
+                    fwf = FWFile(prores.name_for(self.chip, standalone=True), rows)
+                    self.fwfiles.append((fwf.name, fwf))
 
     def files(self):
         return self.fwfiles
