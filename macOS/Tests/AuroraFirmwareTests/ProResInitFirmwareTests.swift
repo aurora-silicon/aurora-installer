@@ -788,6 +788,104 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041))
   }
 
+  func testT6041StandaloneEngine() throws {
+    // T6041 apr1: an empty system block, the core rows and its own
+    // af_proresaxi2af wrapper, from the family selectors for T6041.
+    var tables =
+      Self.standard() + [
+        Table(family: "af_proresaxi2af", number: 52, rows: Self.rows(47, seed: 23)),
+        Table(family: "af_proresaxi2af", number: 20, rows: Self.rows(47, seed: 61)),
+      ]
+    let selectors =
+      Self.standardSelectors + [
+        Selector(family: "af_proresaxi2af", number: 58, table: 3, otherSoc: 0x8140, otherTable: 4)
+      ]
+    let raw = Self.image(tables, selectors)
+    let expected = Self.apri(0x6041, [[], tables[1].rows, tables[3].rows])
+    XCTAssertEqual(expected.count, 1564)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: raw, chipID: 0x6041, standalone: true), expected)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6041, standalone: true),
+      expected)
+    // The SCODEC engine's container is unchanged; T6040 has no such engine.
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: raw, chipID: 0x6041),
+      Self.expected(Array(tables.prefix(3))))
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6040, standalone: true))
+    // Without the wrapper selector the block is missing.
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, Self.standardSelectors), chipID: 0x6041, standalone: true))
+    // A wrapper table of another length is not taken.
+    tables[3].rows.removeLast()
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, selectors), chipID: 0x6041, standalone: true)
+    ) { error in
+      XCTAssertEqual(
+        error as? ProResInitFirmware.Failure, .candidates(block: "ProRes wrapper", found: 0))
+    }
+  }
+
+  func testT6031StandaloneEngine() throws {
+    // T6031/T6032 apr1: the standalone engine's own die wrappers choose the
+    // core and wrapper tables; the SCODEC engine's wrappers and the selectors
+    // for another chip play no part.
+    let tables = [
+      Table(family: "prores", number: 1, rows: Self.rows(65, seed: 5)),
+      Table(family: "prores", number: 4, rows: Self.rows(65, seed: 37), underscore: false),
+      Table(family: "af_proresaxi2af", number: 1, rows: Self.rows(35, seed: 11)),
+      Table(family: "af_proresaxi2af", number: 10, rows: Self.rows(35, seed: 41)),
+    ]
+    let selectors = [
+      Selector(family: "prores", number: 9, soc: 0x8132, table: 1, otherSoc: 0x8112, otherTable: 0),
+      Selector(
+        family: "af_proresaxi2af", number: 9, soc: 0x8132, table: 3, otherSoc: 0x8112,
+        otherTable: 2),
+    ]
+    var wrappers = [(name: String, build: (UInt64, [UInt64]) -> Data)]()
+    for (mine, other, suffix) in [
+      (0, 1, "_sprotop_prores_default_apply_to"),
+      (2, 3, "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to"),
+    ] {
+      let high: [Route] = [(0x6031, mine), (0x6032, mine)]
+      let low: [Route] = [(0x6000, other), (0x6020, other)]
+      wrappers.append(
+        (
+          "_tunableh_die_0_afnc_subsystem0" + suffix,
+          { Self.treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: low, high: high) }
+        ))
+      wrappers.append(
+        (
+          "_tunableh_die_1_afnc_subsystem0" + suffix,
+          {
+            Self.treeWrapper(
+              pc: $0, addresses: $1, pivot: 0x6020, low: low, high: Array(high.dropFirst()))
+          }
+        ))
+    }
+    // The SCODEC engine's core wrapper sends T6031 to the other table.
+    wrappers.append(
+      (
+        "_tunableh_die_0_afnc_subsystem1_s_codec_prores0_default_apply_to",
+        { Self.treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: [], high: [(0x6031, 1)]) }
+      ))
+    let raw = Self.image(
+      tables, selectors, wrappers: wrappers, inits: [(0x6031, 0), (0x6032, 0)])
+    let expected = Self.apri(0x6031, [[], tables[0].rows, tables[2].rows])
+    XCTAssertEqual(expected.count, 1240)
+    for chip: UInt64 in [0x6031, 0x6032] {
+      XCTAssertEqual(
+        try ProResInitFirmware.extract(from: raw, chipID: chip, standalone: true), expected)
+    }
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6032, standalone: true),
+      expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041, standalone: true))
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6030, standalone: true))
+  }
+
   func testT6031ChipFallingThroughToRet() throws {
     // T6032 in the tree but routed to the return: no table, no file.
     let (_, raw) = Self.t6031Image(dieOneHigh: { _, _ in [(0x6032, nil)] })
@@ -1026,6 +1124,16 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6031), "apple/prores-t6031-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6032), "apple/prores-t6031-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6040), "apple/prores-t6041-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6031, standalone: true),
+      "apple/prores-t6031-standalone-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6032, standalone: true),
+      "apple/prores-t6031-standalone-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6041, standalone: true),
+      "apple/prores-t6041-standalone-init.bin")
+    XCTAssertNil(ProResInitFirmware.name(forChipID: 0x6040, standalone: true))
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6050), "apple/prores-t6050-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8132), "apple/prores-t8132-init.bin")

@@ -328,6 +328,14 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(P.name_for(0x6031), "apple/prores-t6031-init.bin")
         self.assertEqual(P.name_for(0x6032), "apple/prores-t6031-init.bin")
         self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
+        self.assertEqual(set(P.STANDALONE_PROFILES), {0x6031, 0x6032, 0x6041})
+        self.assertEqual(P.name_for(0x6031, standalone=True),
+                         "apple/prores-t6031-standalone-init.bin")
+        self.assertEqual(P.name_for(0x6032, standalone=True),
+                         "apple/prores-t6031-standalone-init.bin")
+        self.assertEqual(P.name_for(0x6041, standalone=True),
+                         "apple/prores-t6041-standalone-init.bin")
+        self.assertIsNone(P.name_for(0x6040, standalone=True))
         self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x6050), "apple/prores-t6050-init.bin")
         self.assertEqual(P.name_for(0x8132), "apple/prores-t8132-init.bin")
@@ -550,6 +558,63 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(P.extract(collection(raw), chip=0x6032), exp)
         self.assertEqual(P.name_for(0x6032), "apple/prores-t6031-init.bin")
         self.assertIsNone(P.extract(raw, chip=0x6041))
+
+    def test_t6041_standalone_engine(self):
+        # T6041 apr1: an empty system block, the core rows and its own
+        # af_proresaxi2af wrapper, from the family selectors for T6041.
+        tables = standard() + [["af_proresaxi2af", 52, rows(47, 23), True],
+                               ["af_proresaxi2af", 20, rows(47, 61), True]]
+        selectors = SELECTORS + [("af_proresaxi2af", 58, 0x6041, 3, 0x8140, 4)]
+        raw = image(tables, selectors)
+        exp = self.apri(0x6041, [[], tables[1][2], tables[3][2]])
+        self.assertEqual(len(exp), 1564)
+        self.assertEqual(P.extract(raw, chip=0x6041, standalone=True), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6041, standalone=True), exp)
+        # The SCODEC engine's container is unchanged.
+        self.assertEqual(P.extract(raw, chip=0x6041), expected(tables[:3]))
+        # T6040 has no such engine.
+        self.assertIsNone(P.extract(raw, chip=0x6040, standalone=True))
+        # Without the wrapper selector the block is missing.
+        with self.assertRaisesRegex(P.ProResError, "1 T6041 block"):
+            P.extract(image(tables, SELECTORS), chip=0x6041, standalone=True)
+        # A wrapper table of another length is not taken.
+        tables[3][2].pop()
+        with self.assertRaisesRegex(P.ProResError, "ProRes wrapper: .* found 0"):
+            P.extract(image(tables, selectors), chip=0x6041, standalone=True)
+
+    def test_t6031_standalone_engine(self):
+        # T6031/T6032 apr1: the standalone engine's own die wrappers choose
+        # the core and wrapper tables; the SCODEC engine's wrappers and the
+        # selectors for another chip play no part.
+        tables = [["prores", 1, rows(65, 5), True],
+                  ["prores", 4, rows(65, 37), False],
+                  ["af_proresaxi2af", 1, rows(35, 11), True],
+                  ["af_proresaxi2af", 10, rows(35, 41), True]]
+        selectors = [("prores", 9, 0x8132, 1, 0x8112, 0),
+                     ("af_proresaxi2af", 9, 0x8132, 3, 0x8112, 2)]
+        wrappers = []
+        for mine, other, suffix in (
+                (0, 1, "_sprotop_prores_default_apply_to"),
+                (2, 3, "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to")):
+            high = [(0x6031, mine), (0x6032, mine)]
+            low = [(0x6000, other), (0x6020, other)]
+            wrappers.append((f"_tunableh_die_0_afnc_subsystem0{suffix}",
+                             lambda pc, a, h=high, lo=low: tree_wrapper(pc, a, 0x6020, lo, h)))
+            wrappers.append((f"_tunableh_die_1_afnc_subsystem0{suffix}",
+                             lambda pc, a, h=high[1:], lo=low:
+                             tree_wrapper(pc, a, 0x6020, lo, h)))
+        # The SCODEC engine's core wrapper sends T6031 to the other table.
+        wrappers.append(("_tunableh_die_0_afnc_subsystem1_s_codec_prores0_default_apply_to",
+                         lambda pc, a: tree_wrapper(pc, a, 0x6020, [], [(0x6031, 1)])))
+        raw = image(tables, selectors, wrappers=wrappers,
+                    inits=((0x6031, 0), (0x6032, 0)))
+        exp = self.apri(0x6031, [[], tables[0][2], tables[2][2]])
+        self.assertEqual(len(exp), 1240)
+        self.assertEqual(P.extract(raw, chip=0x6031, standalone=True), exp)
+        self.assertEqual(P.extract(raw, chip=0x6032, standalone=True), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6032, standalone=True), exp)
+        self.assertIsNone(P.extract(raw, chip=0x6041, standalone=True))
+        self.assertIsNone(P.extract(raw, chip=0x6030, standalone=True))
 
     def test_t6031_chip_falling_through_to_ret(self):
         # T6032 in the tree but routed to the return: no table, no file.

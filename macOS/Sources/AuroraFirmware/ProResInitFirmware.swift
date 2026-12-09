@@ -11,6 +11,10 @@ import Foundation
 /// rebuilds them from the restore kernel cache it already reads for this Mac,
 /// stores them in the vendor firmware package as
 /// `apple/prores-t<soc>-init.bin` and never ships them.
+/// On T6031, T6032 and T6041 the ProRes engine outside the SCODEC block has
+/// its own AXI-to-fabric wrapper and gets a second container,
+/// `apple/prores-t<soc>-standalone-init.bin`: an empty system block, the same
+/// core rows and that wrapper's rows (`standaloneProfile(forChipID:)`).
 ///
 /// The tables are found through the kext's own symbols, with no address,
 /// offset, hash or value compiled in:
@@ -206,6 +210,55 @@ public enum ProResInitFirmware {
       ]),
   ]
 
+  /// The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041
+  /// apr1): no SCODEC-system window, the SCODEC engine's core rows and its own
+  /// AXI-to-fabric wrapper, in the three-block layout with an empty system
+  /// block. On T6031 and T6032 its own die wrappers choose the tables.
+  static let t6031StandaloneBlocks = [
+    Block(identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000, parts: []),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 65, offsetLimit: 0x4000,
+          callerSuffix: "_sprotop_prores_default_apply_to", resolved: true)
+      ]),
+    Block(
+      identifier: 3, label: "ProRes wrapper", offsetLimit: 0x100_0000,
+      parts: [
+        Part(
+          family: "af_proresaxi2af", count: 35, offsetLimit: 0x100_0000,
+          callerSuffix: "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to",
+          resolved: true)
+      ]),
+  ]
+
+  static let t6041StandaloneBlocks = [
+    Block(identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000, parts: []),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "ProRes wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_proresaxi2af", count: 47, offsetLimit: 0x100_0000)]),
+  ]
+
+  /// The container for the chip's engine outside the SCODEC block, if it has one.
+  static func standaloneProfile(forChipID chipID: UInt64) -> Profile? {
+    switch chipID {
+    case 0x6031, 0x6032:
+      return Profile(
+        name: "apple/prores-t6031-standalone-init.bin", soc: 0x6031,
+        blocks: t6031StandaloneBlocks)
+    case 0x6041:
+      return Profile(
+        name: "apple/prores-t6041-standalone-init.bin", soc: 0x6041,
+        blocks: t6041StandaloneBlocks)
+    default:
+      return nil
+    }
+  }
+
   static func profile(forChipID chipID: UInt64) -> Profile? {
     switch chipID {
     case 0x6031, 0x6032:
@@ -225,8 +278,8 @@ public enum ProResInitFirmware {
     }
   }
 
-  public static func name(forChipID chipID: UInt64) -> String? {
-    profile(forChipID: chipID)?.name
+  public static func name(forChipID chipID: UInt64, standalone: Bool = false) -> String? {
+    standalone ? standaloneProfile(forChipID: chipID)?.name : profile(forChipID: chipID)?.name
   }
 
   public enum Failure: Error, Equatable, CustomStringConvertible {
@@ -252,9 +305,15 @@ public enum ProResInitFirmware {
 
   /// The APRI container for `kernel` (an unwrapped kernel collection or a
   /// thin AppleProResHW image) for `chipID`, or nil when it has no matching
-  /// ProRes engine.
-  public static func extract(from kernel: Data, chipID: UInt64 = 0x6041) throws -> Data? {
-    guard let profile = profile(forChipID: chipID) else { return nil }
+  /// ProRes engine. With `standalone`, the container for the chip's engine
+  /// outside the SCODEC block.
+  public static func extract(
+    from kernel: Data, chipID: UInt64 = 0x6041, standalone: Bool = false
+  ) throws -> Data? {
+    guard
+      let profile = standalone
+        ? standaloneProfile(forChipID: chipID) : profile(forChipID: chipID)
+    else { return nil }
     let bytes = [UInt8](kernel)
     guard let image = try appleProResHW(bytes) else { return nil }
     let figs = image.figs()
