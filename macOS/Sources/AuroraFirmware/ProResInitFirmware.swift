@@ -270,13 +270,13 @@ public enum ProResInitFirmware {
       var offsets = Set<UInt64>()
       var blockMissing = false
       for part in block.parts {
-        let (found, tables) =
+        let (applied, tables) =
           try part.resolved
           ? resolved(
             image, part, figs, chipID: chipID, block: block.label, knownBase: collectionBase)
           : candidates(image, part, figs, soc: profile.soc, knownBase: collectionBase)
-        selectors += found
-        if found == 0 {
+        selectors += applied
+        if applied == 0 {
           blockMissing = true
           continue
         }
@@ -652,8 +652,129 @@ public enum ProResInitFirmware {
     return targets
   }
 
-  /// A register's value in a die wrapper: a number, or what a call returned
-  /// (the chip context the wrappers read).
+  /// What the die wrappers may read from the chip context for a chip: the
+  /// fields the image proves, by byte offset, and the functions that return
+  /// the context. The chip ID is at offset 0. `_tunableh_init` stores its
+  /// arguments x0...x7 at offsets 0...56; another field is known only when
+  /// every call to it with the chip in x0 sets that argument to the same
+  /// constant in the straight-line code before the call. Only a call to a
+  /// tunableh device getter leaves the context in x0. The same proof as
+  /// asahi_firmware/prores.py `_context`.
+  struct Context {
+    var fields: [UInt64: UInt64]
+    var getters: Set<UInt64>
+  }
+
+  /// The code of a function, or nil when it is not a plausible one.
+  static func functionCode(_ image: Image, _ symbol: Symbol) -> ArraySlice<UInt8>? {
+    guard let length = image.length(of: symbol), length > 0,
+      length <= UInt64(maximumFunctionBytes),
+      let start = image.fileOffset(symbol.value, Int(length))
+    else { return nil }
+    return image.bytes[start..<(start + Int(length) / 4 * 4)]
+  }
+
+  static func words(_ code: ArraySlice<UInt8>) -> [UInt32] {
+    stride(from: code.startIndex, to: code.endIndex - 3, by: 4).map { word(code, $0) }
+  }
+
+  /// The target of a direct branch at `pos` (B, BL, B.cond, CBZ/CBNZ,
+  /// TBZ/TBNZ), else nil.
+  static func branchTarget(_ ins: UInt32, _ pos: Int) -> Int? {
+    if ins & 0x7C00_0000 == 0x1400_0000 {  // B / BL
+      return pos + ((Int(ins & 0x3FF_FFFF) ^ 0x200_0000) - 0x200_0000) * 4
+    }
+    if ins & 0xFF00_0010 == 0x5400_0000 || ins & 0x7E00_0000 == 0x3400_0000 {  // B.cond, CBZ/CBNZ
+      return pos + ((Int((ins >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4
+    }
+    if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+      return pos + ((Int((ins >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4
+    }
+    return nil
+  }
+
+  /// True when the code stores x0...x7, in order, at byte offsets 0...56 of
+  /// one base register and stores nothing else below offset 64 through it.
+  static func storesArguments(_ code: [UInt32]) -> Bool {
+    var pairs = [UInt32: [[Int]]]()
+    for ins in code where ins & 0xFFC0_0000 == 0xA900_0000 {  // STP Xt, Xt2, [Xn, #imm]
+      let offset = ((Int((ins >> 15) & 0x7F) ^ 0x40) - 0x40) * 8
+      pairs[(ins >> 5) & 0x1F, default: []].append(
+        [offset, Int(ins & 0x1F), Int((ins >> 10) & 0x1F)])
+    }
+    let expected = (0..<4).map { [$0 * 16, 2 * $0, 2 * $0 + 1] }
+    for (base, stores) in pairs
+    where stores.sorted(by: { $0.lexicographicallyPrecedes($1) }) == expected {
+      let clobbered = code.contains {  // STR Xt, [Xn, #imm]
+        $0 & 0xFFC0_0000 == 0xF900_0000 && ($0 >> 5) & 0x1F == base
+          && (($0 >> 10) & 0xFFF) * 8 < 64
+      }
+      if !clobbered { return true }
+    }
+    return false
+  }
+
+  static func context(_ image: Image, chipID: UInt64) -> Context {
+    var result = Context(fields: [0: chipID], getters: [])
+    for symbol in image.symbols {
+      var name = Substring(symbol.name)
+      if name.hasPrefix("_") { name = name.dropFirst() }
+      if name == "tunableh_device" || name == "tunableh_chip_family_device" {
+        result.getters.insert(symbol.value)
+      }
+    }
+    let inits = image.symbols.filter { $0.name == "_tunableh_init" || $0.name == "tunableh_init" }
+    guard inits.count == 1, let initCode = functionCode(image, inits[0]),
+      storesArguments(words(initCode))
+    else { return result }
+    var calls = [[UInt32: UInt64?]]()
+    for symbol in image.symbols {
+      guard let bytes = functionCode(image, symbol) else { continue }
+      let code = words(bytes)
+      let labels = Set(code.enumerated().compactMap { branchTarget($1, $0 * 4) })
+      for (index, ins) in code.enumerated() {
+        guard ins & 0xFC00_0000 == 0x9400_0000, let target = branchTarget(ins, index * 4),
+          symbol.value &+ UInt64(bitPattern: Int64(target)) == inits[0].value
+        else { continue }
+        var args = [UInt32: UInt64?]()
+        var back = index - 1
+        while back >= 0 {
+          let before = code[back]
+          if branchTarget(before, back * 4) != nil
+            || before & 0xFE00_0000 == 0xD600_0000  // branches to a register
+            || before & 0xFFFF_FF3F == 0xD503_241F  // BTI: a branch target
+          {
+            break
+          }
+          let rd = before & 0x1F
+          if rd < 8 && !args.keys.contains(rd) {
+            if before & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+              args[rd] = .some(UInt64((before >> 5) & 0xFFFF) << (UInt64((before >> 21) & 3) * 16))
+            } else if before & 0x7FFF_FFE0 == 0x2A1F_03E0 {  // MOV Rd, ZR
+              args[rd] = .some(0)
+            } else {
+              args[rd] = .some(nil)
+            }
+          }
+          if labels.contains(back * 4) { break }
+          back -= 1
+        }
+        calls.append(args)
+      }
+    }
+    let mine = calls.filter { ($0[0] ?? nil) == chipID }
+    guard !mine.isEmpty else { return result }
+    for register in UInt32(1)...7 {
+      let values = mine.map { $0[register] ?? nil }
+      if let first = values[0], values.allSatisfy({ $0 == first }) {
+        result.fields[UInt64(register) * 8] = first
+      }
+    }
+    return result
+  }
+
+  /// A register's value in a die wrapper: a number, or what a device getter
+  /// returned (the chip context the wrappers read).
   enum Value: Hashable {
     case number(UInt64)
     case context
@@ -677,8 +798,10 @@ public enum ProResInitFirmware {
     return nil
   }
 
-  /// Runs a die wrapper for `chipID`: x0 after a call is the chip context,
-  /// whose first field is the chip ID and whose other fields are zero.
+  /// Runs a die wrapper for `chipID`. `context` is `context(_:chipID:)`: x0
+  /// after a call to a device getter is the chip context, and a load from it
+  /// gives a field the image proves; any other field, or x0 after another
+  /// call, is unknown, so a compare on it is unresolved.
   /// Returns the address in x2 at the tail branch out of the function, or nil
   /// when the wrapper returns without one. A call made with a table in x2, a
   /// compare the wrapper cannot resolve or a branch to a register is an error.
@@ -686,7 +809,7 @@ public enum ProResInitFirmware {
   /// that trap are dropped, and the paths left must agree. The same evaluation
   /// as asahi_firmware/prores.py `_evaluate`.
   static func evaluate(
-    _ code: ArraySlice<UInt8>, at address: UInt64, chipID: UInt64
+    _ code: ArraySlice<UInt8>, at address: UInt64, chipID: UInt64, context: Context
   ) throws -> UInt64? {
     let unresolved = Failure.malformed("unresolved die wrapper")
     let limit = code.count
@@ -745,8 +868,8 @@ public enum ProResInitFirmware {
         } else if ins & 0xFFC0_0000 == 0xF940_0000 {  // LDR Xt, [Xn, #imm]
           let base = rn != 31 ? regs[rn] : nil
           regs[rd] = nil
-          if base == .context {
-            regs[rd] = .number((ins >> 10) & 0xFFF == 0 ? chipID : 0)
+          if base == .context, let field = context.fields[UInt64((ins >> 10) & 0xFFF) * 8] {
+            regs[rd] = .number(field)
           }
         } else if ins & 0x7F20_FC1F == 0x6B00_001F {  // CMP reg, reg (no shift)
           let rm = (ins >> 16) & 0x1F
@@ -795,11 +918,15 @@ public enum ProResInitFirmware {
             break path
           }
           next = target
-        } else if ins & 0xFC00_0000 == 0x9400_0000 {  // BL: the callee returns the context
+        } else if ins & 0xFC00_0000 == 0x9400_0000 {  // BL: a device getter returns the context
           // A table applied by a call: the wrapper picks more than one.
           if number(regs, 2) != nil { throw unresolved }
           regs = regs.filter { 19...29 ~= $0.key }
-          regs[0] = .context
+          if let target = branchTarget(ins, pos),
+            context.getters.contains(address &+ UInt64(bitPattern: Int64(target)))
+          {
+            regs[0] = .context
+          }
           flags = nil
         } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
           || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
@@ -844,7 +971,9 @@ public enum ProResInitFirmware {
   }
 
   /// How many die wrappers named by the part's caller suffix apply to
-  /// `chipID`, and the table they pick, decoded.
+  /// `chipID`, and the table they pick, decoded. Only wrappers that hold the
+  /// chip ID as an immediate are run: one that covers the chip by a range
+  /// compare alone is skipped, not counted as disagreeing.
   static func resolved(
     _ image: Image, _ part: Part,
     _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)],
@@ -859,6 +988,7 @@ public enum ProResInitFirmware {
     }
     var applied = 0
     var chosen = Set<UInt64>()
+    let context = context(image, chipID: chipID)
     for function in image.symbols {
       var rest = Substring(function.name)
       if rest.hasPrefix("_") { rest = rest.dropFirst() }
@@ -868,7 +998,7 @@ public enum ProResInitFirmware {
       else { continue }
       let code = image.bytes[start..<(start + Int(length))]
       guard movz(code, chip),
-        let target = try evaluate(code, at: function.value, chipID: chipID)
+        let target = try evaluate(code, at: function.value, chipID: chipID, context: context)
       else { continue }
       applied += 1
       chosen.insert(target)

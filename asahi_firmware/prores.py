@@ -421,6 +421,103 @@ def _caller_targets(image, suffix):
     return targets
 
 
+def _function(image, value, section):
+    """The code of the function at `value`, or None when it is not a plausible one."""
+    end = image.end(value, section)
+    if end is None or end <= value or end - value > MAX_FUNCTION_BYTES:
+        return None
+    start = image.file_offset(value, end - value)
+    if start is None:
+        return None
+    return image.data[start:start + (end - value) // 4 * 4]
+
+
+def _branch_target(ins, pos):
+    """The target of a direct branch at `pos` (B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ), else None."""
+    if ins & 0x7C000000 == 0x14000000:  # B / BL
+        return pos + (((ins & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
+    if ins & 0xFF000010 == 0x54000000 or ins & 0x7E000000 == 0x34000000:  # B.cond, CBZ/CBNZ
+        return pos + ((((ins >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4
+    if ins & 0x7E000000 == 0x36000000:  # TBZ / TBNZ
+        return pos + ((((ins >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4
+    return None
+
+
+def _stores_arguments(code):
+    """True when `code` stores x0..x7, in order, at byte offsets 0..56 of one
+    base register and stores nothing else below offset 64 through it."""
+    words = struct.unpack(f"<{len(code) // 4}I", code)
+    pairs = {}
+    for word in words:
+        if word & 0xFFC00000 == 0xA9000000:  # STP Xt, Xt2, [Xn, #imm]
+            offset = ((((word >> 15) & 0x7F) ^ 0x40) - 0x40) * 8
+            pairs.setdefault((word >> 5) & 0x1F, []).append(
+                (offset, word & 0x1F, (word >> 10) & 0x1F))
+    for base, stores in pairs.items():
+        if sorted(stores) != [(k * 16, 2 * k, 2 * k + 1) for k in range(4)]:
+            continue
+        clobbered = any(
+            word & 0xFFC00000 == 0xF9000000 and (word >> 5) & 0x1F == base  # STR Xt, [Xn, #imm]
+            and ((word >> 10) & 0xFFF) * 8 < 64 for word in words)
+        if not clobbered:
+            return True
+    return False
+
+
+def _context(image, chip):
+    """What the die wrappers may read from the chip context for `chip`: the
+    fields the image proves, by byte offset, and the functions that return
+    the context. The chip ID is at offset 0. _tunableh_init stores its
+    arguments x0..x7 at offsets 0..56; another field is known only when every
+    call to it with `chip` in x0 sets that argument to the same constant in
+    the straight-line code before the call. Only a call to a tunableh device
+    getter leaves the context in x0."""
+    fields = {0: chip}
+    getters = {value for name, value, _s in image.symbols
+               if re.fullmatch(r"_?tunableh_(chip_family_)?device", name)}
+    inits = [(value, section) for name, value, section in image.symbols
+             if name in ("_tunableh_init", "tunableh_init")]
+    init_code = _function(image, *inits[0]) if len(inits) == 1 else None
+    if init_code is None or not _stores_arguments(init_code):
+        return fields, getters
+    init = inits[0][0]
+    calls = []
+    for _name, value, section in image.symbols:
+        code = _function(image, value, section)
+        if code is None:
+            continue
+        words = struct.unpack(f"<{len(code) // 4}I", code)
+        labels = {_branch_target(word, index * 4) for index, word in enumerate(words)}
+        for index, word in enumerate(words):
+            if word & 0xFC000000 != 0x94000000 or value + _branch_target(word, index * 4) != init:
+                continue
+            args, back = {}, index - 1
+            while back >= 0:
+                ins = words[back]
+                if (_branch_target(ins, back * 4) is not None
+                        or ins & 0xFE000000 == 0xD6000000  # branches to a register
+                        or ins & 0xFFFFFF3F == 0xD503241F):  # BTI: a branch target
+                    break
+                rd = ins & 0x1F
+                if rd < 8 and rd not in args:
+                    if ins & 0x7F800000 == 0x52800000:  # MOVZ
+                        args[rd] = ((ins >> 5) & 0xFFFF) << ((ins >> 21) & 3) * 16
+                    elif ins & 0x7FFFFFE0 == 0x2A1F03E0:  # MOV Rd, ZR
+                        args[rd] = 0
+                    else:
+                        args[rd] = None
+                if back * 4 in labels:
+                    break
+                back -= 1
+            calls.append(args)
+    mine = [args for args in calls if args.get(0) == chip]
+    for register in range(1, 8):
+        values = {args.get(register) for args in mine}
+        if mine and len(values) == 1 and None not in values:
+            fields[register * 8] = values.pop()
+    return fields, getters
+
+
 # A register holding what a call returned: the chip context the wrappers read.
 _CONTEXT = -1
 
@@ -429,9 +526,11 @@ def _unresolved():
     return ProResError("malformed AppleProResHW image: unresolved die wrapper")
 
 
-def _evaluate(code, address, chip):
-    """Run a die wrapper for `chip`: x0 after a call is the chip context, whose
-    first field is the chip ID and whose other fields are zero. Returns the
+def _evaluate(code, address, chip, context):
+    """Run a die wrapper for `chip`. `context` is _context(): x0 after a call
+    to a device getter is the chip context, and a load from it gives a field
+    the image proves; any other field, or x0 after another call, is unknown,
+    so a compare on it is unresolved. Returns the
     address in x2 at the tail branch out of the function, or None when the
     wrapper returns without one. A call made with a table in x2, a compare
     the wrapper cannot resolve or a branch to a register is an error. CBZ,
@@ -488,8 +587,8 @@ def _evaluate(code, address, chip):
             elif ins & 0xFFC00000 == 0xF9400000:  # LDR Xt, [Xn, #imm]
                 base = regs.get((ins >> 5) & 0x1F) if (ins >> 5) & 0x1F != 31 else None
                 regs.pop(ins & 0x1F, None)
-                if base == _CONTEXT:
-                    regs[ins & 0x1F] = chip if (ins >> 10) & 0xFFF == 0 else 0
+                if base == _CONTEXT and ((ins >> 10) & 0xFFF) * 8 in context[0]:
+                    regs[ins & 0x1F] = context[0][((ins >> 10) & 0xFFF) * 8]
             elif ins & 0x7F20FC1F == 0x6B00001F:  # CMP reg, reg (no shift)
                 first = regs.get((ins >> 5) & 0x1F) if (ins >> 5) & 0x1F != 31 else 0
                 second = regs.get((ins >> 16) & 0x1F) if (ins >> 16) & 0x1F != 31 else 0
@@ -539,12 +638,13 @@ def _evaluate(code, address, chip):
                     outcomes.add(value)
                     break
                 nxt = target
-            elif ins & 0xFC000000 == 0x94000000:  # BL: the callee returns the context
+            elif ins & 0xFC000000 == 0x94000000:  # BL: a device getter returns the context
                 if regs.get(2) not in (None, _CONTEXT):
                     # A table applied by a call: the wrapper picks more than one.
                     raise _unresolved()
                 regs = {r: v for r, v in regs.items() if 19 <= r <= 29}
-                regs[0] = _CONTEXT
+                if address + _branch_target(ins, pos) in context[1]:
+                    regs[0] = _CONTEXT
                 flags = None
             elif (ins & 0xFFFFF000 == 0xD65F0000  # RET / RETAA / RETAB
                   or ins & 0xFFE0001F == 0x5520001F):  # RETAASPPC / RETABSPPC
@@ -588,10 +688,13 @@ def _condition(cond, flags):
 
 def _resolved(image, part, figs, chip, label, tag, known_base=None):
     """How many die wrappers named by the part's caller suffix apply to
-    `chip`, and the table they pick, decoded."""
+    `chip`, and the table they pick, decoded. Only wrappers that hold the chip
+    ID as an immediate are run: one that covers the chip by a range compare
+    alone is skipped, not counted as disagreeing."""
     family, count, limit, _shift, suffix = part[:5]
     tables = {value for name, value, _s in image.symbols if _matches(name, family, ".figs")}
     applied, chosen = 0, set()
+    context = _context(image, chip)
     for name, value, section in image.symbols:
         rest = name[1:] if name.startswith("_") else name
         if not (rest.startswith("tunableh_") and rest.endswith(suffix)):
@@ -605,7 +708,7 @@ def _resolved(image, part, figs, chip, label, tag, known_base=None):
         code = image.data[start:start + end - value]
         if not _movz(code, chip):
             continue
-        target = _evaluate(code, value, chip)
+        target = _evaluate(code, value, chip, context)
         if target is None:
             continue
         applied += 1
@@ -704,13 +807,13 @@ def extract(kernel, chip=SOC):
         for part in parts:
             shift = part[3]
             if len(part) > 5 and part[5]:
-                found, tables = _resolved(image, part, figs, chip, label, tag,
-                                          known_base=collection_base)
-            else:
-                found, tables = _candidates(image, part[:5], figs, soc,
+                applied, tables = _resolved(image, part, figs, chip, label, tag,
                                             known_base=collection_base)
-            selectors += found
-            if not found:
+            else:
+                applied, tables = _candidates(image, part[:5], figs, soc,
+                                              known_base=collection_base)
+            selectors += applied
+            if not applied:
                 block_missing = True
                 continue
             if len(tables) != 1:
