@@ -23,6 +23,12 @@ offset, hash or value compiled in:
    to `fig` entries whose symbol names carry the register offset, width,
    mask, value and getter. The collection base is inferred by matching a run
    against those symbols and reused across the remaining blocks.
+   On T6031 and T6032 (M3 Max and M3 Ultra) the chip choice is not in the
+   selectors but in the SCODEC engine's per-die default wrappers: each loads
+   the chip ID from its context, walks a compare tree and, on the branch for
+   this chip, materialises its table before a tail call to the apply helper.
+   Those parts are resolved by evaluating the wrapper concretely for this
+   chip; every wrapper that applies to it must pick the same table.
 3. Each non-empty block must decode to exactly one table of exactly the count
    the driver expects, ending where the count ends, with 32-bit entries, a null
    getter, aligned and unique offsets inside the block's window, nonzero
@@ -38,20 +44,25 @@ import re
 import struct
 
 NAME = "apple/prores-t6041-init.bin"
-# The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
+# The chips whose SoC carries an APRI-configured ProRes engine: T6031/T6032
+# (M3 Max/Ultra) share the T6031 52/65/57 layout, T6040/T6041
 # (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48 layout,
 # T6050 (M5 Pro/Max) and T8142 (M5) have 4-block 82/80/62/12 and 82/80/38/12
 # layouts, and T8152 (M6) has its own 4-block 82/80/0/12 layout. Kernel caches carry
 # tables for multiple chips, so rows are collected only on these chips, keyed
 # on this Mac's chip ID, never on a board list. The native installer's
 # ProResInitFirmware.chipIDs is the same set; its tests fail if they drift.
-CHIPS = frozenset({0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152})
+CHIPS = frozenset({0x6031, 0x6032, 0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152})
 FILESET_ENTRY = "com.apple.driver.AppleProResHW"
 SOC = 0x6041
 MAX_FUNCTION_BYTES = 0x4000
 
 # (block id, label, block offset limit, parts), in APRI v1 order.
-# Each part is (family, count, part offset limit, offset shift, caller suffix).
+# Each part is (family, count, part offset limit, offset shift, caller suffix)
+# with an optional sixth field: RESOLVED parts take their table from the
+# wrappers named by the caller suffix, evaluated for this chip, instead of
+# from the family's selectors.
+RESOLVED = True
 BLOCKS = (
     (1, "SCODEC-system", 0x4000, (("scodec_sys", 82, 0x4000, 0, None),)),
     (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
@@ -91,7 +102,20 @@ T8152_BLOCKS = (
     CONTROL,
 )
 
+# T6031 and T6032: the SCODEC engine's die wrappers choose every table.
+T6031_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, (
+        ("scodec_sys", 52, 0x4000, 0, "_s_codec_scodec_sys_default_apply_to", RESOLVED),)),
+    (2, "ProRes core", 0x4000, (
+        ("prores", 65, 0x4000, 0, "_s_codec_prores0_default_apply_to", RESOLVED),)),
+    (3, "SCODEC wrapper", 0x1000000, (
+        ("af_scodecaxi2af", 57, 0x1000000, 0,
+         "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to", RESOLVED),)),
+)
+
 PROFILES = {
+    0x6031: ("apple/prores-t6031-init.bin", 0x6031, T6031_BLOCKS),
+    0x6032: ("apple/prores-t6031-init.bin", 0x6031, T6031_BLOCKS),
     0x6040: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
     0x6041: ("apple/prores-t6041-init.bin", 0x6041, BLOCKS),
     0x6050: ("apple/prores-t6050-init.bin", 0x6050, T6050_BLOCKS),
@@ -397,6 +421,207 @@ def _caller_targets(image, suffix):
     return targets
 
 
+# A register holding what a call returned: the chip context the wrappers read.
+_CONTEXT = -1
+
+
+def _unresolved():
+    return ProResError("malformed AppleProResHW image: unresolved die wrapper")
+
+
+def _evaluate(code, address, chip):
+    """Run a die wrapper for `chip`: x0 after a call is the chip context, whose
+    first field is the chip ID and whose other fields are zero. Returns the
+    address in x2 at the tail branch out of the function, or None when the
+    wrapper returns without one. A call made with a table in x2, a compare
+    the wrapper cannot resolve or a branch to a register is an error. CBZ,
+    CBNZ, TBZ and TBNZ on an unknown register follow both ways; paths that
+    trap are dropped, and the paths left must agree."""
+    limit = len(code)
+    outcomes, visited = set(), set()
+    stack = [(0, (), None)]
+    steps = 0
+    while stack:
+        pos, regs_t, flags = stack.pop()
+        while True:
+            steps += 1
+            if steps > limit * 4 or pos < 0 or pos + 4 > limit:
+                raise _unresolved()
+            state = (pos, regs_t, flags)
+            if state in visited:
+                break
+            visited.add(state)
+            regs = dict(regs_t)
+            ins = struct.unpack_from("<I", code, pos)[0]
+            width = 64 if ins & 0x80000000 else 32
+            ones = (1 << width) - 1
+            nxt = pos + 4
+            if ins & 0x7F800000 == 0x52800000:  # MOVZ
+                regs[ins & 0x1F] = (((ins >> 5) & 0xFFFF) << ((ins >> 21) & 3) * 16) & ones
+            elif ins & 0x7F800000 == 0x72800000:  # MOVK
+                shift = ((ins >> 21) & 3) * 16
+                old = regs.pop(ins & 0x1F, None)
+                if old is not None and old != _CONTEXT:
+                    value = old & ~(0xFFFF << shift) | ((ins >> 5) & 0xFFFF) << shift
+                    regs[ins & 0x1F] = value & ones
+            elif ins & 0x7FE0FFE0 == 0x2A0003E0:  # MOV reg (ORR with XZR)
+                value = regs.get((ins >> 16) & 0x1F)
+                regs.pop(ins & 0x1F, None)
+                if value == _CONTEXT and width == 64:
+                    regs[ins & 0x1F] = _CONTEXT
+                elif value is not None and value != _CONTEXT:
+                    regs[ins & 0x1F] = value & ones
+            elif ins & 0x9F000000 == 0x90000000:  # ADRP
+                raw = ((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3
+                pages = (raw ^ 0x100000) - 0x100000
+                regs[ins & 0x1F] = (((address + pos) & ~0xFFF) + (pages << 12)) & 0xFFFFFFFFFFFFFFFF
+            elif ins & 0x7F800000 == 0x11000000:  # ADD (immediate)
+                rn, rd = (ins >> 5) & 0x1F, ins & 0x1F
+                value = regs.get(rn) if rn != 31 else None
+                immediate = (ins >> 10) & 0xFFF
+                if ins & (1 << 22):
+                    immediate <<= 12
+                if rd != 31:
+                    regs.pop(rd, None)
+                    if value is not None and value != _CONTEXT:
+                        regs[rd] = (value + immediate) & ones
+            elif ins & 0xFFC00000 == 0xF9400000:  # LDR Xt, [Xn, #imm]
+                base = regs.get((ins >> 5) & 0x1F) if (ins >> 5) & 0x1F != 31 else None
+                regs.pop(ins & 0x1F, None)
+                if base == _CONTEXT:
+                    regs[ins & 0x1F] = chip if (ins >> 10) & 0xFFF == 0 else 0
+            elif ins & 0x7F20FC1F == 0x6B00001F:  # CMP reg, reg (no shift)
+                first = regs.get((ins >> 5) & 0x1F) if (ins >> 5) & 0x1F != 31 else 0
+                second = regs.get((ins >> 16) & 0x1F) if (ins >> 16) & 0x1F != 31 else 0
+                flags = None
+                if first not in (None, _CONTEXT) and second not in (None, _CONTEXT):
+                    flags = (first & ones, second & ones, width)
+            elif ins & 0x7F80001F == 0x7100001F:  # CMP imm
+                first = regs.get((ins >> 5) & 0x1F) if (ins >> 5) & 0x1F != 31 else None
+                immediate = (ins >> 10) & 0xFFF
+                if ins & (1 << 22):
+                    immediate <<= 12
+                flags = None
+                if first not in (None, _CONTEXT):
+                    flags = (first & ones, immediate, width)
+            elif ins & 0xFF000010 == 0x54000000:  # B.cond
+                taken = _condition(ins & 0xF, flags)
+                if taken is None:
+                    raise _unresolved()
+                if taken:
+                    imm19 = (ins >> 5) & 0x7FFFF
+                    nxt = pos + ((imm19 ^ 0x40000) - 0x40000) * 4
+            elif ins & 0x7E000000 == 0x34000000:  # CBZ / CBNZ
+                value = regs.get(ins & 0x1F)
+                imm19 = (ins >> 5) & 0x7FFFF
+                target = pos + ((imm19 ^ 0x40000) - 0x40000) * 4
+                if value is None or value == _CONTEXT:
+                    stack.append((target, tuple(sorted(regs.items())), flags))
+                elif (value & ones == 0) != bool(ins & (1 << 24)):
+                    nxt = target
+            elif ins & 0x7E000000 == 0x36000000:  # TBZ / TBNZ
+                value = regs.get(ins & 0x1F)
+                imm14 = (ins >> 5) & 0x3FFF
+                target = pos + ((imm14 ^ 0x2000) - 0x2000) * 4
+                bit = (ins >> 31) << 5 | (ins >> 19) & 0x1F
+                if value is None or value == _CONTEXT:
+                    stack.append((target, tuple(sorted(regs.items())), flags))
+                elif bool(value >> bit & 1) == bool(ins & (1 << 24)):
+                    nxt = target
+            elif ins & 0xFC000000 == 0x14000000:  # B
+                imm26 = ins & 0x3FFFFFF
+                target = pos + ((imm26 ^ 0x2000000) - 0x2000000) * 4
+                if not 0 <= target < limit:
+                    # The tail call to the apply helper, with the table in x2.
+                    value = regs.get(2)
+                    if value is None or value == _CONTEXT:
+                        raise _unresolved()
+                    outcomes.add(value)
+                    break
+                nxt = target
+            elif ins & 0xFC000000 == 0x94000000:  # BL: the callee returns the context
+                if regs.get(2) not in (None, _CONTEXT):
+                    # A table applied by a call: the wrapper picks more than one.
+                    raise _unresolved()
+                regs = {r: v for r, v in regs.items() if 19 <= r <= 29}
+                regs[0] = _CONTEXT
+                flags = None
+            elif (ins & 0xFFFFF000 == 0xD65F0000  # RET / RETAA / RETAB
+                  or ins & 0xFFE0001F == 0x5520001F):  # RETAASPPC / RETABSPPC
+                outcomes.add(None)
+                break
+            elif ins & 0xFFE0001F == 0xD4200000 or ins & 0xFFFF0000 == 0:  # BRK / UDF
+                break
+            elif ins & 0xFE000000 == 0xD6000000:  # other branches to a register
+                raise _unresolved()
+            elif ins & 0xFFFFF01F == 0xD503201F:  # hints (BTI, PAC*SP, AUT*SP, NOP)
+                pass
+            else:
+                # Anything else may write its destination registers and the flags.
+                regs.pop(ins & 0x1F, None)
+                if ins & 0x0A000000 == 0x08000000:  # loads and stores
+                    regs.pop((ins >> 5) & 0x1F, None)
+                    regs.pop((ins >> 10) & 0x1F, None)
+                flags = None
+            regs_t = tuple(sorted(regs.items()))
+            pos = nxt
+    if len(outcomes) != 1:
+        raise _unresolved()
+    return outcomes.pop()
+
+
+def _condition(cond, flags):
+    """Whether B.cond is taken after CMP `flags`, or None when unknown."""
+    if cond >= 14:
+        return True
+    if flags is None:
+        return None
+    first, second, width = flags
+    top = 1 << (width - 1)
+    result = (first - second) & ((1 << width) - 1)
+    n, z = bool(result & top), result == 0
+    c = first >= second
+    v = bool((first ^ second) & (first ^ result) & top)
+    taken = (z, c, n, v, c and not z, n == v, n == v and not z)[cond >> 1]
+    return taken if not cond & 1 else not taken
+
+
+def _resolved(image, part, figs, chip, label, tag, known_base=None):
+    """How many die wrappers named by the part's caller suffix apply to
+    `chip`, and the table they pick, decoded."""
+    family, count, limit, _shift, suffix = part[:5]
+    tables = {value for name, value, _s in image.symbols if _matches(name, family, ".figs")}
+    applied, chosen = 0, set()
+    for name, value, section in image.symbols:
+        rest = name[1:] if name.startswith("_") else name
+        if not (rest.startswith("tunableh_") and rest.endswith(suffix)):
+            continue
+        end = image.end(value, section)
+        if end is None or end <= value or end - value > MAX_FUNCTION_BYTES:
+            continue
+        start = image.file_offset(value, end - value)
+        if start is None:
+            continue
+        code = image.data[start:start + end - value]
+        if not _movz(code, chip):
+            continue
+        target = _evaluate(code, value, chip)
+        if target is None:
+            continue
+        applied += 1
+        chosen.add(target)
+    if len(chosen) > 1:
+        raise ProResError(f"{label}: {tag} die wrappers disagree")
+    found = []
+    for address in chosen:
+        decoded = None
+        if address in tables:
+            decoded = _decode(image, address, count, limit, figs, known_base=known_base)
+        if decoded is not None:
+            found.append(decoded)
+    return applied, found
+
+
 def _decode(image, address, count, limit, figs, known_base=None):
     start = image.file_offset(address, (count + 1) * 8)
     if start is None:
@@ -477,8 +702,13 @@ def extract(kernel, chip=SOC):
         combined, offsets = [], set()
         block_missing = False
         for part in parts:
-            _family, _count, _limit, shift, _caller_suffix = part
-            found, tables = _candidates(image, part, figs, soc, known_base=collection_base)
+            shift = part[3]
+            if len(part) > 5 and part[5]:
+                found, tables = _resolved(image, part, figs, chip, label, tag,
+                                          known_base=collection_base)
+            else:
+                found, tables = _candidates(image, part[:5], figs, soc,
+                                            known_base=collection_base)
             selectors += found
             if not found:
                 block_missing = True
