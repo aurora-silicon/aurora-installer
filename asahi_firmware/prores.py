@@ -443,24 +443,52 @@ def _branch_target(ins, pos):
     return None
 
 
+def _is_load_store(ins):
+    return ins & 0x0A000000 == 0x08000000
+
+
+def _written(ins):
+    """The registers `ins` may write, conservatively: its destination, and for
+    loads and stores a write-back base, and for loads both target registers."""
+    if not _is_load_store(ins):
+        return {ins & 0x1F}
+    written = {(ins >> 5) & 0x1F}
+    if ins & (1 << 22):  # loads
+        written |= {ins & 0x1F, (ins >> 10) & 0x1F}
+    return written
+
+
 def _stores_arguments(code):
-    """True when `code` stores x0..x7, in order, at byte offsets 0..56 of one
-    base register and stores nothing else below offset 64 through it."""
+    """True when `code` stores x0..x7, unchanged, in order, at byte offsets
+    0..56 of one base register in straight-line code, and touches nothing else
+    below offset 64 through that base before the base is written again."""
     words = struct.unpack(f"<{len(code) // 4}I", code)
-    pairs = {}
-    for word in words:
-        if word & 0xFFC00000 == 0xA9000000:  # STP Xt, Xt2, [Xn, #imm]
-            offset = ((((word >> 15) & 0x7F) ^ 0x40) - 0x40) * 8
-            pairs.setdefault((word >> 5) & 0x1F, []).append(
-                (offset, word & 0x1F, (word >> 10) & 0x1F))
-    for base, stores in pairs.items():
-        if sorted(stores) != [(k * 16, 2 * k, 2 * k + 1) for k in range(4)]:
+    expected = [(k * 16, 2 * k, 2 * k + 1) for k in range(4)]
+    for start, word in enumerate(words):
+        if word & 0xFFC00000 != 0xA9000000:  # STP Xt, Xt2, [Xn, #imm]
             continue
-        clobbered = any(
-            word & 0xFFC00000 == 0xF9000000 and (word >> 5) & 0x1F == base  # STR Xt, [Xn, #imm]
-            and ((word >> 10) & 0xFFF) * 8 < 64 for word in words)
-        if not clobbered:
-            return True
+        base, seen, last = (word >> 5) & 0x1F, [], start
+        for index in range(start, len(words)):
+            ins = words[index]
+            if _branch_target(ins, 0) is not None or ins & 0xFE000000 == 0xD6000000:
+                break  # the end of the straight-line code (RET included)
+            if _is_load_store(ins) and (ins >> 5) & 0x1F == base:
+                if ins & 0xFFC00000 == 0xA9000000:
+                    seen.append((((((ins >> 15) & 0x7F) ^ 0x40) - 0x40) * 8,
+                                 ins & 0x1F, (ins >> 10) & 0x1F))
+                    last = index
+                elif not (ins & 0xFFC00000 == 0xF9000000 and ((ins >> 10) & 0xFFF) * 8 >= 64):
+                    seen = None  # any other access through the base
+                    break
+            elif base in _written(ins):
+                break  # what follows goes through another address
+        if seen is None or sorted(seen) != expected:
+            continue
+        # No argument register may change before its store.
+        if any(not (_is_load_store(ins) and not ins & (1 << 22)) and _written(ins) & set(range(8))
+               for ins in words[:last]):
+            continue
+        return True
     return False
 
 
@@ -468,10 +496,12 @@ def _context(image, chip):
     """What the die wrappers may read from the chip context for `chip`: the
     fields the image proves, by byte offset, and the functions that return
     the context. The chip ID is at offset 0. _tunableh_init stores its
-    arguments x0..x7 at offsets 0..56; another field is known only when every
-    call to it with `chip` in x0 sets that argument to the same constant in
-    the straight-line code before the call. Only a call to a tunableh device
-    getter leaves the context in x0."""
+    arguments x0..x7 at offsets 0..56. Another field is known only when the
+    image has calls to it with `chip` in x0 and every call that may be for
+    `chip` (its x0 is `chip` or unknown) sets that argument to the same
+    constant in the straight-line code before the call. A tail branch to it,
+    or its address taken, leaves every other field unknown. Only a call to a
+    tunableh device getter leaves the context in x0."""
     fields = {0: chip}
     getters = {value for name, value, _s in image.symbols
                if re.fullmatch(r"_?tunableh_(chip_family_)?device", name)}
@@ -481,15 +511,32 @@ def _context(image, chip):
     if init_code is None or not _stores_arguments(init_code):
         return fields, getters
     init = inits[0][0]
-    calls = []
+    calls, escapes = [], False
     for _name, value, section in image.symbols:
         code = _function(image, value, section)
         if code is None:
             continue
         words = struct.unpack(f"<{len(code) // 4}I", code)
         labels = {_branch_target(word, index * 4) for index, word in enumerate(words)}
+        pages = {}
         for index, word in enumerate(words):
-            if word & 0xFC000000 != 0x94000000 or value + _branch_target(word, index * 4) != init:
+            target = _branch_target(word, index * 4)
+            if word & 0x9F000000 == 0x90000000:  # ADRP
+                raw = ((word >> 5) & 0x7FFFF) << 2 | (word >> 29) & 3
+                pages[word & 0x1F] = ((((value + index * 4) & ~0xFFF)
+                                       + (((raw ^ 0x100000) - 0x100000) << 12))
+                                      & 0xFFFFFFFFFFFFFFFF)
+            elif word & 0x7F800000 == 0x11000000 and (word >> 5) & 0x1F in pages:  # ADD imm
+                if pages[(word >> 5) & 0x1F] + ((word >> 10) & 0xFFF) == init:
+                    escapes = True
+            elif word & 0x9F000000 == 0x10000000:  # ADR
+                raw = ((word >> 5) & 0x7FFFF) << 2 | (word >> 29) & 3
+                if value + index * 4 + ((raw ^ 0x100000) - 0x100000) == init:
+                    escapes = True
+            if target is None or value + target != init:
+                continue
+            if word & 0xFC000000 != 0x94000000:  # a branch to init that is not a call
+                escapes = True
                 continue
             args, back = {}, index - 1
             while back >= 0:
@@ -498,22 +545,25 @@ def _context(image, chip):
                         or ins & 0xFE000000 == 0xD6000000  # branches to a register
                         or ins & 0xFFFFFF3F == 0xD503241F):  # BTI: a branch target
                     break
-                rd = ins & 0x1F
-                if rd < 8 and rd not in args:
-                    if ins & 0x7F800000 == 0x52800000:  # MOVZ
-                        args[rd] = ((ins >> 5) & 0xFFFF) << ((ins >> 21) & 3) * 16
-                    elif ins & 0x7FFFFFE0 == 0x2A1F03E0:  # MOV Rd, ZR
-                        args[rd] = 0
-                    else:
-                        args[rd] = None
+                if ins & 0x7F800000 == 0x52800000 and ins & 0x1F < 8:  # MOVZ
+                    args.setdefault(ins & 0x1F, ((ins >> 5) & 0xFFFF) << ((ins >> 21) & 3) * 16)
+                elif ins & 0x7FFFFFE0 == 0x2A1F03E0 and ins & 0x1F < 8:  # MOV Rd, ZR
+                    args.setdefault(ins & 0x1F, 0)
+                else:
+                    for register in _written(ins):
+                        if register < 8:
+                            args.setdefault(register, None)
                 if back * 4 in labels:
                     break
                 back -= 1
             calls.append(args)
     mine = [args for args in calls if args.get(0) == chip]
+    maybe = mine + [args for args in calls if args.get(0) is None]
+    if escapes or not mine:
+        return fields, getters
     for register in range(1, 8):
-        values = {args.get(register) for args in mine}
-        if mine and len(values) == 1 and None not in values:
+        values = {args.get(register) for args in maybe}
+        if len(values) == 1 and None not in values:
             fields[register * 8] = values.pop()
     return fields, getters
 

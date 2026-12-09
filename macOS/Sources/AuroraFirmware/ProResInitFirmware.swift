@@ -655,11 +655,13 @@ public enum ProResInitFirmware {
   /// What the die wrappers may read from the chip context for a chip: the
   /// fields the image proves, by byte offset, and the functions that return
   /// the context. The chip ID is at offset 0. `_tunableh_init` stores its
-  /// arguments x0...x7 at offsets 0...56; another field is known only when
-  /// every call to it with the chip in x0 sets that argument to the same
-  /// constant in the straight-line code before the call. Only a call to a
-  /// tunableh device getter leaves the context in x0. The same proof as
-  /// asahi_firmware/prores.py `_context`.
+  /// arguments x0...x7 at offsets 0...56. Another field is known only when
+  /// the image has calls to it with the chip in x0 and every call that may be
+  /// for the chip (its x0 is the chip or unknown) sets that argument to the
+  /// same constant in the straight-line code before the call. A tail branch
+  /// to it, or its address taken, leaves every other field unknown. Only a
+  /// call to a tunableh device getter leaves the context in x0. The same
+  /// proof as asahi_firmware/prores.py `_context`.
   struct Context {
     var fields: [UInt64: UInt64]
     var getters: Set<UInt64>
@@ -693,23 +695,53 @@ public enum ProResInitFirmware {
     return nil
   }
 
-  /// True when the code stores x0...x7, in order, at byte offsets 0...56 of
-  /// one base register and stores nothing else below offset 64 through it.
+  static func isLoadStore(_ ins: UInt32) -> Bool { ins & 0x0A00_0000 == 0x0800_0000 }
+
+  /// The registers `ins` may write, conservatively: its destination, and for
+  /// loads and stores a write-back base, and for loads both target registers.
+  static func written(_ ins: UInt32) -> Set<UInt32> {
+    guard isLoadStore(ins) else { return [ins & 0x1F] }
+    var registers: Set<UInt32> = [(ins >> 5) & 0x1F]
+    if ins & (1 << 22) != 0 { registers.formUnion([ins & 0x1F, (ins >> 10) & 0x1F]) }
+    return registers
+  }
+
+  /// True when the code stores x0...x7, unchanged, in order, at byte offsets
+  /// 0...56 of one base register in straight-line code, and touches nothing
+  /// else below offset 64 through that base before the base is written again.
   static func storesArguments(_ code: [UInt32]) -> Bool {
-    var pairs = [UInt32: [[Int]]]()
-    for ins in code where ins & 0xFFC0_0000 == 0xA900_0000 {  // STP Xt, Xt2, [Xn, #imm]
-      let offset = ((Int((ins >> 15) & 0x7F) ^ 0x40) - 0x40) * 8
-      pairs[(ins >> 5) & 0x1F, default: []].append(
-        [offset, Int(ins & 0x1F), Int((ins >> 10) & 0x1F)])
-    }
     let expected = (0..<4).map { [$0 * 16, 2 * $0, 2 * $0 + 1] }
-    for (base, stores) in pairs
-    where stores.sorted(by: { $0.lexicographicallyPrecedes($1) }) == expected {
-      let clobbered = code.contains {  // STR Xt, [Xn, #imm]
-        $0 & 0xFFC0_0000 == 0xF900_0000 && ($0 >> 5) & 0x1F == base
-          && (($0 >> 10) & 0xFFF) * 8 < 64
+    for (start, first) in code.enumerated() where first & 0xFFC0_0000 == 0xA900_0000 {
+      let base = (first >> 5) & 0x1F
+      var seen: [[Int]]? = []
+      var last = start
+      for index in start..<code.count {
+        let ins = code[index]
+        if branchTarget(ins, 0) != nil || ins & 0xFE00_0000 == 0xD600_0000 { break }
+        if isLoadStore(ins) && (ins >> 5) & 0x1F == base {
+          if ins & 0xFFC0_0000 == 0xA900_0000 {  // STP Xt, Xt2, [Xn, #imm]
+            seen?.append(
+              [
+                ((Int((ins >> 15) & 0x7F) ^ 0x40) - 0x40) * 8, Int(ins & 0x1F),
+                Int((ins >> 10) & 0x1F),
+              ])
+            last = index
+          } else if !(ins & 0xFFC0_0000 == 0xF900_0000 && ((ins >> 10) & 0xFFF) * 8 >= 64) {
+            seen = nil  // any other access through the base
+            break
+          }
+        } else if written(ins).contains(base) {
+          break  // what follows goes through another address
+        }
       }
-      if !clobbered { return true }
+      guard let seen, seen.sorted(by: { $0.lexicographicallyPrecedes($1) }) == expected else {
+        continue
+      }
+      // No argument register may change before its store.
+      let changed = code[..<last].contains { ins in
+        !(isLoadStore(ins) && ins & (1 << 22) == 0) && written(ins).contains { $0 < 8 }
+      }
+      if !changed { return true }
     }
     return false
   }
@@ -727,15 +759,36 @@ public enum ProResInitFirmware {
     guard inits.count == 1, let initCode = functionCode(image, inits[0]),
       storesArguments(words(initCode))
     else { return result }
+    let initAddress = inits[0].value
     var calls = [[UInt32: UInt64?]]()
+    var escapes = false
     for symbol in image.symbols {
       guard let bytes = functionCode(image, symbol) else { continue }
       let code = words(bytes)
       let labels = Set(code.enumerated().compactMap { branchTarget($1, $0 * 4) })
+      var pages = [UInt32: UInt64]()
       for (index, ins) in code.enumerated() {
-        guard ins & 0xFC00_0000 == 0x9400_0000, let target = branchTarget(ins, index * 4),
-          symbol.value &+ UInt64(bitPattern: Int64(target)) == inits[0].value
+        let here = symbol.value &+ UInt64(index * 4)
+        if ins & 0x9F00_0000 == 0x9000_0000 {  // ADRP
+          let raw = Int64((ins >> 5) & 0x7FFFF) << 2 | Int64((ins >> 29) & 3)
+          let pagesDelta = (raw ^ 0x10_0000) - 0x10_0000
+          pages[ins & 0x1F] = (here & ~0xFFF) &+ UInt64(bitPattern: pagesDelta << 12)
+        } else if ins & 0x7F80_0000 == 0x1100_0000, let page = pages[(ins >> 5) & 0x1F] {
+          // ADD (immediate) on an ADRP page
+          if page &+ UInt64((ins >> 10) & 0xFFF) == initAddress { escapes = true }
+        } else if ins & 0x9F00_0000 == 0x1000_0000 {  // ADR
+          let raw = Int64((ins >> 5) & 0x7FFFF) << 2 | Int64((ins >> 29) & 3)
+          if here &+ UInt64(bitPattern: (raw ^ 0x10_0000) - 0x10_0000) == initAddress {
+            escapes = true
+          }
+        }
+        guard let target = branchTarget(ins, index * 4),
+          symbol.value &+ UInt64(bitPattern: Int64(target)) == initAddress
         else { continue }
+        guard ins & 0xFC00_0000 == 0x9400_0000 else {
+          escapes = true  // a branch to init that is not a call
+          continue
+        }
         var args = [UInt32: UInt64?]()
         var back = index - 1
         while back >= 0 {
@@ -747,13 +800,15 @@ public enum ProResInitFirmware {
             break
           }
           let rd = before & 0x1F
-          if rd < 8 && !args.keys.contains(rd) {
-            if before & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+          if before & 0x7F80_0000 == 0x5280_0000 && rd < 8 {  // MOVZ
+            if !args.keys.contains(rd) {
               args[rd] = .some(UInt64((before >> 5) & 0xFFFF) << (UInt64((before >> 21) & 3) * 16))
-            } else if before & 0x7FFF_FFE0 == 0x2A1F_03E0 {  // MOV Rd, ZR
-              args[rd] = .some(0)
-            } else {
-              args[rd] = .some(nil)
+            }
+          } else if before & 0x7FFF_FFE0 == 0x2A1F_03E0 && rd < 8 {  // MOV Rd, ZR
+            if !args.keys.contains(rd) { args[rd] = .some(0) }
+          } else {
+            for register in written(before) where register < 8 && !args.keys.contains(register) {
+              args[register] = .some(nil)
             }
           }
           if labels.contains(back * 4) { break }
@@ -763,9 +818,10 @@ public enum ProResInitFirmware {
       }
     }
     let mine = calls.filter { ($0[0] ?? nil) == chipID }
-    guard !mine.isEmpty else { return result }
+    let maybe = mine + calls.filter { ($0[0] ?? nil) == nil }
+    guard !escapes, !mine.isEmpty else { return result }
     for register in UInt32(1)...7 {
-      let values = mine.map { $0[register] ?? nil }
+      let values = maybe.map { $0[register] ?? nil }
       if let first = values[0], values.allSatisfy({ $0 == first }) {
         result.fields[UInt64(register) * 8] = first
       }

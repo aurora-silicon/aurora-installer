@@ -112,9 +112,11 @@ def tree_wrapper(pc, addresses, pivot, low, high):
     return bytes(out)
 
 
-def image(tables, selectors, origin=0, filetype=0xB, callers=(), wrappers=(), inits=()):
+def image(tables, selectors, origin=0, filetype=0xB, callers=(), wrappers=(), inits=(),
+          extra=()):
     """`inits`: (chip, x1) for each _tunableh_init call, setting the
-    context's field at offset 8 for that chip."""
+    context's field at offset 8 for that chip; chip None passes x0 from a
+    register. `extra`: (name, build(pc)) functions placed after them."""
     const = bytearray()
     addresses = []
     for table in tables:
@@ -146,10 +148,15 @@ def image(tables, selectors, origin=0, filetype=0xB, callers=(), wrappers=(), in
         for index, (chip, field) in enumerate(inits):
             pc = TEXT + len(text)
             symbols.append((f"_set_tunables_{index}", 1, pc))
-            text += struct.pack("<IIII", 0x52800000 | chip << 5,  # MOVZ w0, #chip
+            text += struct.pack("<IIII",
+                                0xAA1303E0 if chip is None  # MOV x0, x19
+                                else 0x52800000 | chip << 5,  # MOVZ w0, #chip
                                 0xD2800001 | field << 5,  # MOVZ x1, #field
                                 0x94000000 | ((INIT - pc - 8) >> 2) & 0x3FFFFFF,  # BL init
                                 0xD65F03C0)
+        for name, build in extra:
+            symbols.append((name, 1, TEXT + len(text)))
+            text += build(TEXT + len(text))
     selector_addrs = []
     for sel in selectors:
         pc = TEXT + len(text)
@@ -476,7 +483,8 @@ class ProResTest(unittest.TestCase):
                       "_s_codec_prores0_default_apply_to",
                       "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to")
 
-    def t6031_image(self, die1_high=None, die1_low=None, inits=((0x6031, 0), (0x6032, 0))):
+    def t6031_image(self, die1_high=None, die1_low=None, inits=((0x6031, 0), (0x6032, 0)),
+                    extra=()):
         """Per family a table for T6031/T6032 and one for a lower chip, chosen
         by die wrappers only (the selectors are for another chip). The die 0
         wrapper sends both chips to the first table; die 1 (T6032 only) can
@@ -507,7 +515,7 @@ class ProResTest(unittest.TestCase):
             wrappers.append((f"_tunableh_die_0_afnc_subsystem0_sprotop_{tables[mine][0]}"
                              "_default_apply_to",
                              lambda pc, a, o=other: tree_wrapper(pc, a, 0x6020, [], [(0x6031, o)])))
-        return tables, image(tables, selectors, wrappers=wrappers, inits=inits)
+        return tables, image(tables, selectors, wrappers=wrappers, inits=inits, extra=extra)
 
     @staticmethod
     def functions(raw, prefix):
@@ -617,6 +625,50 @@ class ProResTest(unittest.TestCase):
         self.assertNotIn(8, P._context(P._appleproreshw(bytes(patched)), 0x6031)[0])
         with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
             P.extract(bytes(patched), chip=0x6031)
+
+    def test_t6031_context_calls_that_may_be_this_chip(self):
+        # A call whose x0 comes from a register may be this chip's: it must agree.
+        _tables, raw = self.t6031_image(inits=((0x6031, 0), (0x6032, 0), (None, 1)))
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+        _tables, raw = self.t6031_image(inits=((0x6031, 0), (0x6032, 0), (None, 0)))
+        self.assertIsNotNone(P.extract(raw, chip=0x6031))
+
+    def test_t6031_context_argument_overwritten_by_a_load(self):
+        # LDP x3, x1 after MOVZ x1: x1 at the call is not the constant.
+        def build(pc):
+            return struct.pack("<IIIII", 0x52800000 | 0x6031 << 5,  # MOVZ w0, #0x6031
+                               0xD2800001,  # MOVZ x1, #0
+                               0xA9400663,  # LDP x3, x1, [x19]
+                               0x94000000 | ((INIT - pc - 12) >> 2) & 0x3FFFFFF,  # BL init
+                               0xD65F03C0)
+        _tables, raw = self.t6031_image(extra=[("_set_tunables_ldp", build)])
+        self.assertNotIn(8, P._context(P._appleproreshw(raw), 0x6031)[0])
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+
+    def test_t6031_context_init_reached_other_than_by_a_call(self):
+        # A tail branch to init, or its address taken, hides calls: no proof.
+        def tail(pc):
+            return struct.pack("<I", 0x14000000 | ((INIT - pc) >> 2) & 0x3FFFFFF)  # B init
+
+        def address(pc):
+            return struct.pack("<III", adrp(16, pc, INIT),
+                               0x91000210 | (INIT & 0xFFF) << 10,  # ADD x16, x16, #lo12
+                               0xD65F03C0)
+        for name, build in (("_tail", tail), ("_address", address)):
+            _tables, raw = self.t6031_image(extra=[(name, build)])
+            self.assertNotIn(8, P._context(P._appleproreshw(raw), 0x6031)[0], name)
+            with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+                P.extract(raw, chip=0x6031)
+
+    def test_t6031_context_init_with_a_narrow_store(self):
+        # STRB w9, [x8, #8] in init: the field may not be the argument.
+        _tables, raw = self.t6031_image()
+        image_ = P._appleproreshw(raw)
+        patched = bytearray(raw)
+        struct.pack_into("<I", patched, image_.file_offset(INIT, 4) + 16, 0x39002109)
+        self.assertNotIn(8, P._context(P._appleproreshw(bytes(patched)), 0x6031)[0])
 
     def test_t6031_context_only_from_device_getter(self):
         # x0 after a call to anything but a device getter is not the context.
