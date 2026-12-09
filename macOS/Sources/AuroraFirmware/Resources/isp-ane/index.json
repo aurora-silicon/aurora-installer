@@ -100,6 +100,20 @@
   },
   {
    "boards": {
+    "j804ap": "j804",
+    "j833ctap": "j833ct"
+   },
+   "build": "26B7124",
+   "recipes": {
+    "j804": "088a2a820b89606d636d722530768615f035320d53509d7a6884f7f764cf069c",
+    "j833ct": "30e14fe47f3f668974dbbbcbbf6172a400c277b6be06b0f2f96a028ec604d2bd"
+   },
+   "sha256": "44f88c404b409847bd164f1e87a7e3d3968b9c68376a76c913c4902ca0fb4bfc",
+   "size_bytes": 20867518362,
+   "url": "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw"
+  },
+  {
+   "boards": {
     "k114cap": "k114c",
     "k114sap": "k114s",
     "k116cap": "k116c",
