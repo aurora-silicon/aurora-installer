@@ -152,7 +152,11 @@ static int authorization_run_logged(const char *executable, char *const argument
             if(done==child) { exited=true;result=WIFEXITED(status)?WEXITSTATUS(status):CHILD_SIGNAL; }
             else if(done<0) { if(errno==EINTR)continue;result=WAIT_FAILED;break; }
         }
-        if(!exited && time(NULL)>=deadline) { result=TIMED_OUT;break; }
+        if(time(NULL)>=deadline) {
+            /* Bound the drain even after waitpid has collected the exit status. */
+            if(!exited)result=TIMED_OUT;
+            break;
+        }
         /* kmutil prints Password: before getpass(""). Sending immediately
          * races getpass's TCSAFLUSH and loses the response. Wait for its echo
          * mode transition instead of guessing a delay or resending secrets. */

@@ -19,6 +19,15 @@ static void capture(const char *text, void *context) {
     assert(!strstr(text,"fixture-pass"));
     snprintf(latest,sizeof(latest),"%s",text);
 }
+static void capture_past_deadline(const char *text, void *context) {
+    bool *delayed = context;
+    capture(text,NULL);
+    if (!*delayed && strstr(text,"start of diagnostic")) {
+        *delayed = true;
+        unsigned remaining = AUTHORIZATION_TIMEOUT_SECONDS + 1;
+        while (remaining) remaining = sleep(remaining);
+    }
+}
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -92,6 +101,13 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "--failure-output")) {
             fprintf(stderr,"final command diagnostic\n"); return 42;
         }
+        if (!strcmp(argv[1], "--deadline-output")) {
+            char detail[1025];
+            memset(detail,'x',sizeof(detail)-1);
+            detail[sizeof(detail)-1] = '\0';
+            printf("start of diagnostic\n%s\nend of diagnostic\n",detail);
+            return 23;
+        }
         if (!strcmp(argv[1], "--secret-output")) {
             printf("echo: fixture-pass"); fflush(stdout); usleep(20000);
             printf("word\n"); fflush(stdout); return 0;
@@ -134,6 +150,13 @@ int main(int argc, char **argv)
     child[1] = "--failure-output";
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,capture,NULL) == 42);
     assert(strstr(latest,"final command diagnostic"));
+    child[1] = "--deadline-output";
+    bool delayed = false;
+    assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,
+                                    capture_past_deadline,&delayed) == 23);
+    assert(delayed);
+    assert(strstr(latest,"start of diagnostic"));
+    assert(!strstr(latest,"end of diagnostic"));
     child[1] = "--secret-output";
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,capture,NULL) == 0);
     assert(strstr(latest,"[redacted]"));
