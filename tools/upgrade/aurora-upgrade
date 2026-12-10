@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Upgrade this Mac's Aurora startup firmware (the macOS stub) from Linux.
+
+    sudo aurora-upgrade                 the one-time upgrade: checks, asks for
+                                        confirmation, stages the new firmware
+    sudo aurora-upgrade --check         the checks and the plan; writes nothing
+    sudo aurora-upgrade --cancel        put the old firmware back, before its
+                                        Recovery has been started
+
+Run it from Linux started by the stub that is to be upgraded. It changes that
+stub's own APFS container. It never
+writes to macOS, the Linux file systems or another stub.
+
+The work is done by `aurora-stub` (aurora-silicon/apfs); this is the part a
+person sees.
+"""
+import argparse
+import hashlib
+import os
+import subprocess
+import sys
+
+TARGET = "27.2"
+IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+        "UniversalMac_27.2_26B123_Restore.ipsw")
+CHOSEN = "/proc/device-tree/chosen/"
+ISC_TYPE = "69646961-6700-11aa-aa11-00306543ecac"
+APFS_TYPE = "7c3457ef-0000-11aa-aa11-00306543ecac"
+WARNING = f"""
+This is a BREAKING CHANGE to how this Mac starts Linux.
+
+  * It replaces the startup firmware of "{{name}}" ({{old}}) with macOS {TARGET}'s.
+  * After it you must visit Recovery once: shut down, hold the power button,
+    and enter the Mac owner's password there. Have it ready.
+  * Linux, your files and macOS are not changed. Linux keeps starting the old
+    way until that Recovery visit is finished.
+  * Going back afterwards means reinstalling the startup firmware.
+
+Plug in the power adapter. The download is about 2 GB.
+"""
+
+
+class Stop(Exception):
+    pass
+
+
+def out(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def chosen(*names):
+    for n in names:
+        for prefix in ("aurora,", "asahi,", ""):
+            try:
+                with open(f"{CHOSEN}{prefix}{n}", "rb") as f:
+                    return f.read().rstrip(b"\0").decode()
+            except OSError:
+                pass
+    raise Stop(f"this Linux was not started by Aurora (no {names[0]} in the device tree)")
+
+
+def partitions():
+    """(device, GPT type) of every partition of the internal disk."""
+    for line in out("lsblk", "-rnpo", "NAME,PARTTYPE").splitlines():
+        f = line.split()
+        if len(f) == 2:
+            yield f[0], f[1].lower()
+
+
+def number(version):
+    return tuple(int(x) for x in version.split("."))
+
+
+class Upgrade:
+    def __init__(self, a):
+        self.tool = a.aurora_stub
+        self.basesystem = a.basesystem
+        self.ipsw = a.ipsw
+        self.backups = a.backup_dir
+        self.group = chosen("apfs-preboot-uuid").upper()
+        self.old = chosen("os-fw-version")
+        self.system = chosen("system-fw-version")
+        isc = [d for d, t in partitions() if t == ISC_TYPE]
+        if len(isc) != 1:
+            raise Stop("cannot find this Mac's iSCPreboot partition")
+        self.isc = isc[0]
+        self.stub = self.container = self.name = None
+        for dev, kind in partitions():
+            if kind != APFS_TYPE:
+                continue
+            r = subprocess.run([self.tool, "inspect", "--device", dev, "--isc", self.isc],
+                               capture_output=True, text=True)
+            if f"volume group {self.group}" in r.stdout:
+                if self.stub:
+                    raise Stop("two startup volumes have the group Linux was started from")
+                self.stub, self.state = dev, r.stdout
+        if not self.stub:
+            raise Stop("cannot find the startup volume Linux was started from")
+        for line in self.state.splitlines():
+            f = line.split()
+            if line.startswith("container "):
+                self.container = f[1].rstrip(":")
+            elif f[:1] == ["System"] and '"' in line:
+                self.name = line.split('"')[1]
+
+    def args(self):
+        return ["--device", self.stub, "--container-uuid", self.container, "--isc", self.isc]
+
+    def run(self, command, *more, **kw):
+        sys.stdout.flush()
+        return subprocess.run([self.tool, command, *self.args(), *more], **kw).returncode
+
+    def firmware(self, *more):
+        cmd = ["--personalize", "--ipsw", self.ipsw]
+        if self.basesystem:
+            cmd += ["--basesystem", self.basesystem]
+        return self.run("update-firmware", *more, *cmd)
+
+    def check(self):
+        print(f'Startup volume   "{self.name}" ({self.stub}), macOS {self.old} firmware')
+        print(f"System firmware  {self.system}")
+        if number(self.system) < number(TARGET):
+            raise Stop(f"the system firmware is {self.system}; macOS {TARGET} needs at least {TARGET}. "
+                       "Update macOS on this Mac first. Nothing was changed.")
+        if number(self.old) >= number(TARGET):
+            raise Stop(f"already on macOS {self.old} firmware: nothing to upgrade")
+        if "no update in progress" not in self.state:
+            raise Stop("an upgrade is already staged; use --cancel to undo it")
+
+    def backup(self):
+        os.makedirs(self.backups, mode=0o700, exist_ok=True)
+        path = f"{self.backups}/{self.container}-{self.old}.img.zst"
+        if os.path.exists(path):
+            print(f"Backup           {path} (kept from before)")
+            return
+        size = int(out("blockdev", "--getsize64", self.stub))
+        st = os.statvfs(self.backups)
+        if st.f_bavail * st.f_frsize < size + (2 << 30):
+            raise Stop(f"not enough free disk space for a backup in {self.backups}. Nothing was changed.")
+        print(f"Backing up {self.stub} to {path} ...")
+        tmp = path + ".part"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            with open(self.stub, "rb") as d:  # zstd refuses a block device's name
+                subprocess.run(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
+        whole = subprocess.Popen(["zstd", "-qdc", tmp], stdout=subprocess.PIPE)
+        a, b = hashlib.sha256(), hashlib.sha256()
+        for chunk in iter(lambda: whole.stdout.read(4 << 20), b""):
+            a.update(chunk)
+        with open(self.stub, "rb") as f:
+            for chunk in iter(lambda: f.read(4 << 20), b""):
+                b.update(chunk)
+        if whole.wait() or a.digest() != b.digest():
+            raise Stop("the backup does not read back. Nothing was changed.")
+        os.rename(tmp, path)
+
+    def confirm(self):
+        print(WARNING.format(name=self.name, old=f"macOS {self.old}"))
+        if input("Type UPGRADE to go on, anything else to stop: ").strip() != "UPGRADE":
+            raise Stop("stopped. Nothing was changed.")
+
+    def upgrade(self):
+        self.check()
+        self.confirm()
+        self.backup()
+        if "state: armed" in self.state and self.run("disarm", "--commit"):
+            raise Stop("the startup volume could not be prepared")
+        if self.firmware("--stage", "--commit"):
+            print("\nStaging failed; putting the old firmware back.")
+            if self.run("rollback", "--commit"):
+                raise Stop("the old firmware could not be put back: do not restart; "
+                           f"the backup is in {self.backups}")
+            raise Stop("the upgrade was not made; the old firmware is back")
+        print("\nThe new firmware is staged. It is not in use yet: the stub's Recovery has to be "
+              "started and Stage 1 enrolled again (see aurora-stub policy-retire)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="aurora-upgrade")
+    p.add_argument("--aurora-stub", default="aurora-stub")
+    p.add_argument("--ipsw", default=IPSW)
+    p.add_argument("--basesystem", help="a decrypted BaseSystem image")
+    p.add_argument("--backup-dir", default="/var/lib/aurora-upgrade")
+    g = p.add_mutually_exclusive_group()
+    for f in ("check", "cancel"):
+        g.add_argument(f"--{f}", action="store_true")
+    a = p.parse_args()
+    if os.geteuid():
+        raise Stop("run it as root")
+    u = Upgrade(a)
+    if a.check:
+        u.check()
+        return u.firmware("--dry-run")
+    if a.cancel:
+        return u.run("rollback", "--commit")
+    return u.upgrade()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except Stop as e:
+        sys.exit(f"aurora-upgrade: {e}")
+    except KeyboardInterrupt:
+        sys.exit("aurora-upgrade: stopped")
