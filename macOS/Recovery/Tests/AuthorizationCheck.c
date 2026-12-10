@@ -1,6 +1,22 @@
 #define AUTHORIZATION_TIMEOUT_SECONDS 2
 #define AUTHORIZATION_COMPRESS_TIMEOUT_SECONDS 5
+#include <stdbool.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static bool deadline_fixture, deadline_elapsed;
+static time_t fixture_time(time_t *);
+static ssize_t fixture_read(int, void *, size_t);
+static pid_t fixture_waitpid(pid_t, int *, int);
+
+#define time fixture_time
+#define read fixture_read
+#define waitpid fixture_waitpid
 #include "../Native/Authorization.c"
+#undef waitpid
+#undef read
+#undef time
 #include <assert.h>
 #include <stdio.h>
 #ifdef __linux__
@@ -19,14 +35,26 @@ static void capture(const char *text, void *context) {
     assert(!strstr(text,"fixture-pass"));
     snprintf(latest,sizeof(latest),"%s",text);
 }
+/* Keep this short diagnostic below the PTY's buffer size. Deliver it in
+ * two reads and advance the clock between them, after allowing the child
+ * to exit. The other cases use the real system calls. */
+static time_t fixture_time(time_t *out) {
+    if (!deadline_fixture) return time(out);
+    time_t now = deadline_elapsed ? AUTHORIZATION_TIMEOUT_SECONDS : 0;
+    if (out) *out = now;
+    return now;
+}
+static ssize_t fixture_read(int fd, void *bytes, size_t size) {
+    if (deadline_fixture && size > 24) size = 24;
+    return read(fd,bytes,size);
+}
+static pid_t fixture_waitpid(pid_t child, int *status, int options) {
+    if (deadline_fixture && deadline_elapsed) options &= ~WNOHANG;
+    return waitpid(child,status,options);
+}
 static void capture_past_deadline(const char *text, void *context) {
-    bool *delayed = context;
-    capture(text,NULL);
-    if (!*delayed && strstr(text,"start of diagnostic")) {
-        *delayed = true;
-        unsigned remaining = AUTHORIZATION_TIMEOUT_SECONDS + 1;
-        while (remaining) remaining = sleep(remaining);
-    }
+    capture(text,context);
+    if (strstr(text,"start of diagnostic")) deadline_elapsed = true;
 }
 int main(int argc, char **argv)
 {
@@ -102,10 +130,7 @@ int main(int argc, char **argv)
             fprintf(stderr,"final command diagnostic\n"); return 42;
         }
         if (!strcmp(argv[1], "--deadline-output")) {
-            char detail[1025];
-            memset(detail,'x',sizeof(detail)-1);
-            detail[sizeof(detail)-1] = '\0';
-            printf("start of diagnostic\n%s\nend of diagnostic\n",detail);
+            puts("start of diagnostic\nend of diagnostic");
             return 23;
         }
         if (!strcmp(argv[1], "--secret-output")) {
@@ -151,10 +176,11 @@ int main(int argc, char **argv)
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,capture,NULL) == 42);
     assert(strstr(latest,"final command diagnostic"));
     child[1] = "--deadline-output";
-    bool delayed = false;
+    deadline_fixture = true;
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,
-                                    capture_past_deadline,&delayed) == 23);
-    assert(delayed);
+                                    capture_past_deadline,NULL) == 23);
+    deadline_fixture = false;
+    assert(deadline_elapsed);
     assert(strstr(latest,"start of diagnostic"));
     assert(!strstr(latest,"end of diagnostic"));
     child[1] = "--secret-output";
