@@ -1183,7 +1183,7 @@ def cmd_media(a):
     app_bytes = sum(len(e[5]) for e in entries)
     boot = im.boot_files(f)
     info = im.media_info(boot, board, inst["build"])
-    need = im.needed(toc, app_bytes)
+    need = im.needed(toc, app_bytes, getattr(f, "size", 0))
     shared = toc["SharedSupport.dmg"]
     print(f"Installer: {inst['title']} {info['version']} ({info['build']}) for {board} "
           f"(its BuildManifest lists {info['boards']} Macs).")

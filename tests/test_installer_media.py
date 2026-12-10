@@ -217,8 +217,9 @@ class LoopWrite(unittest.TestCase):
         d = tempfile.mkdtemp(dir=os.environ.get("MEDIA_TEST_DIR"))
         self.addCleanup(shutil.rmtree, d)
         shared = os.urandom(3 * im.MIB) + bytes(im.CHUNK + 5)
+        pkg_bytes = xar({"Payload": pbzx(odc(payload_entries())), "SharedSupport.dmg": shared}) + b"koly" + b"\0" * 508
         with open(os.path.join(d, "pkg"), "wb") as fo:
-            fo.write(xar({"Payload": pbzx(odc(payload_entries())), "SharedSupport.dmg": shared}))
+            fo.write(pkg_bytes)
         f = im.LocalFile(os.path.join(d, "pkg"))
         self.addCleanup(f.close)
         toc = im.xar_toc(f)
@@ -270,7 +271,7 @@ class LoopWrite(unittest.TestCase):
                 self.assertEqual(plistlib.load(fc), {"AppName": APP, "ProductBuildVersion": "26B131",
                                                      "ProductVersion": "27.2.1"})
             ss = os.path.join(mnt, APP, "Contents", "SharedSupport", "SharedSupport.dmg")
-            self.assertEqual(im.sha1_file(ss), hashlib.sha1(shared).hexdigest())
+            self.assertEqual(im.sha1_file(ss), hashlib.sha1(pkg_bytes).hexdigest())
             for rel in ("System/Library/CoreServices/SystemVersion.plist",
                         "System/Library/CoreServices/PlatformSupport.plist",
                         "restore/BuildManifest.plist", ".VolumeIcon.icns",

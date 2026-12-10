@@ -484,17 +484,29 @@ def bless(node, cnid, size):
 
 
 def stream(f, m, dest, progress=print, retries=20):
-    """Copy package member `m` into the file `dest` in CHUNK pieces, hashing as
-    it goes; a dropped connection resumes where it stopped."""
-    h = hashlib.sha1()
-    done, last, total = 0, -1, m["length"]
+    """Copy the full InstallAssistant.pkg into `dest` in CHUNK pieces.
+
+    Apple's InstallAssistant.pkg is a polyglot pkgdmg (xar pkg header/signature
+    at the front, the inner SharedSupport.dmg member in the middle, and a
+    trailing koly pkgdmg footer at the end). Apple's postinstall script copies
+    the entire .pkg as Contents/SharedSupport/SharedSupport.dmg, and
+    OSISVerifyBaseSystemOperation rejects the file if the xar prefix or pkgdmg
+    footer is stripped.
+
+    Hashes both the full file (returned for read-back verification) and the
+    inner SharedSupport.dmg byte range (checked against the xar TOC SHA-1); a
+    dropped connection resumes where it stopped."""
+    h_pkg = hashlib.sha1()
+    h_member = hashlib.sha1()
+    m_start, m_end = m["offset"], m["offset"] + m["length"]
+    done, last, total = 0, -1, f.size
     t0 = time.monotonic()
     with open(dest, "wb") as out:
         while done < total:
             n = min(CHUNK, total - done)
             for attempt in range(retries + 1):
                 try:
-                    data = f.pread(m["offset"] + done, n)
+                    data = f.pread(done, n)
                     if len(data) != n:
                         raise R.RemoteError(f"short read {len(data)} != {n}")
                     break
@@ -503,7 +515,11 @@ def stream(f, m, dest, progress=print, retries=20):
                         raise Refusal(f"The download stopped at {done} of {total} bytes: {e}. "
                                       "Run it again to start over.") from e
                     time.sleep(min(60, 2 ** attempt))
-            h.update(data)
+            h_pkg.update(data)
+            lo = max(done, m_start)
+            hi = min(done + n, m_end)
+            if lo < hi:
+                h_member.update(data[lo - done:hi - done])
             out.write(data)
             done += n
             pct = done * 100 // total
@@ -514,10 +530,10 @@ def stream(f, m, dest, progress=print, retries=20):
                 last = pct
         out.flush()
         os.fsync(out.fileno())
-    if h.hexdigest() != m["sha1"]:
+    if h_member.hexdigest() != m["sha1"]:
         raise Refusal("SharedSupport.dmg doesn't match the package's checksum; the disk is not "
                       "usable. Run it again.")
-    return h.hexdigest()
+    return h_pkg.hexdigest()
 
 
 def sha1_file(path):
@@ -533,13 +549,13 @@ def plist_bytes(obj):
 
 
 def populate(root, app, entries, boot, info, shared, f, progress=print):
-    """Fill the mounted HFS+ volume. Returns the CNID of the folder to bless."""
+    """Fill the mounted HFS+ volume. Returns (CNID to bless, full pkg SHA-1)."""
     progress(f"Writing {app} ...")
     extract(entries, root)
     ss = os.path.join(root, app, "Contents", "SharedSupport")
     os.makedirs(ss, exist_ok=True)
     progress("Downloading SharedSupport.dmg into it (checked against the package's SHA-1) ...")
-    stream(f, shared, os.path.join(ss, "SharedSupport.dmg"), progress)
+    pkg_sha1 = stream(f, shared, os.path.join(ss, "SharedSupport.dmg"), progress)
     cookie = {"AppName": app, "ProductBuildVersion": info["build"],
               "ProductVersion": info["version"]}
     files = {".IAPhysicalMedia": plist_bytes(cookie), ".metadata_never_index": b""}
@@ -557,7 +573,7 @@ def populate(root, app, entries, boot, info, shared, f, progress=print):
         with open(path, "wb") as fo:
             fo.write(data)
     os.sync()
-    return os.stat(os.path.join(root, "System", "Library", "CoreServices")).st_ino
+    return os.stat(os.path.join(root, "System", "Library", "CoreServices")).st_ino, pkg_sha1
 
 
 def write_media(desc, f, toc, app, entries, boot, info, verify=True, progress=print,
@@ -613,7 +629,8 @@ def _write_locked(lock, desc, dev, f, toc, app, entries, boot, info, verify, pro
     try:
         run(["mount", "-t", "hfsplus", "-o", "rw", p2, mnt])
         try:
-            cnid = populate(mnt, app, entries, boot, info, toc["SharedSupport.dmg"], f, progress)
+            cnid, pkg_sha1 = populate(mnt, app, entries, boot, info, toc["SharedSupport.dmg"], f,
+                                      progress)
         finally:
             run(["umount", mnt])
         held_is_confirmed(lock, desc, "blessing")
@@ -629,9 +646,9 @@ def _write_locked(lock, desc, dev, f, toc, app, entries, boot, info, verify, pro
                     cookie = plistlib.load(fc)
             finally:
                 run(["umount", mnt])
-            if got != toc["SharedSupport.dmg"]["sha1"]:
+            if got != pkg_sha1:
                 raise Refusal(f"Read back SharedSupport.dmg sha1 {got}, expected "
-                              f"{toc['SharedSupport.dmg']['sha1']}: the disk is not usable.")
+                              f"{pkg_sha1}: the disk is not usable.")
             if cookie.get("ProductBuildVersion") != info["build"]:
                 raise Refusal("The read-back .IAPhysicalMedia doesn't name the build.")
             progress(f"Read back: SharedSupport.dmg sha1 {got} matches.")
@@ -644,10 +661,10 @@ def _write_locked(lock, desc, dev, f, toc, app, entries, boot, info, verify, pro
 # ------------------------------------------------------------------ command
 
 
-def needed(toc, payload_bytes):
-    """Smallest disk: the layout's fixed parts, SharedSupport, the app."""
+def needed(toc, payload_bytes, pkg_size=0):
+    """Smallest disk: the layout's fixed parts, SharedSupport (full pkgdmg), the app."""
     fixed = (40 + ESP_SECTORS + 2 * GAP_SECTORS + 34) * SECTOR
-    return fixed + toc["SharedSupport.dmg"]["length"] + payload_bytes + SLACK
+    return fixed + max(pkg_size, toc["SharedSupport.dmg"]["length"]) + payload_bytes + SLACK
 
 
 def find_tool(name, extra=()):
