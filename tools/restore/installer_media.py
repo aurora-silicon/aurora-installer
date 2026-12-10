@@ -297,11 +297,8 @@ def partition_node(dev, n):
     return f"{dev}p{n}" if dev[-1].isdigit() else f"{dev}{n}"
 
 
-def disk_identity(node):
-    """What names this disk in the kernel right now: device number, the
-    kernel's disk sequence number (new for every disk attached, even on the
-    same node) and the disk's own serial/WWN/model. A different disk on the
-    same /dev node never has the same identity."""
+def kernel_identity(node):
+    """(dev, diskseq) straight from the kernel (stat + sysfs, no udev db)."""
     st = os.stat(node)
     if not stat.S_ISBLK(st.st_mode):
         raise Refusal(f"{node} isn't a block device.")
@@ -311,6 +308,15 @@ def disk_identity(node):
             seq = f.read().strip()
     except OSError:
         seq = None
+    return dev, seq
+
+
+def disk_identity(node):
+    """What names this disk in the kernel right now: device number, the
+    kernel's disk sequence number (new for every disk attached, even on the
+    same node) and the disk's own serial/WWN/model. A different disk on the
+    same /dev node never has the same identity."""
+    dev, seq = kernel_identity(node)
     info = lsblk(node, "SERIAL,WWN,MODEL")
     return {"dev": dev, "diskseq": seq, "serial": (info.get("SERIAL") or "").strip(),
             "wwn": (info.get("WWN") or "").strip(), "model": (info.get("MODEL") or "").strip()}
@@ -346,7 +352,16 @@ def held_is_confirmed(fd, desc, what="the disk"):
     if str(struct.unpack("=Q", buf)[0]) != desc["ident"]["diskseq"]:
         raise Refusal(f"{desc['node']} is not the disk attachment that was confirmed (before "
                       f"{what}); stopped.")
-    same_disk(desc, what)
+    # Check the node against the kernel directly (dev + diskseq), not lsblk's
+    # udev-backed SERIAL/WWN: systemd-udevd drops its db entry for a disk held
+    # under flock(LOCK_EX) past its 180 s event timeout during a slow write.
+    try:
+        now = kernel_identity(desc["node"])
+    except (OSError, Refusal) as e:
+        raise Refusal(f"{desc['node']} went away before {what}: {e}") from None
+    if now != (desc["ident"]["dev"], desc["ident"]["diskseq"]):
+        raise Refusal(f"{desc['node']} is not the disk that was confirmed any more (before "
+                      f"{what}); stopped. Run it again.")
 
 
 def disk_path(desc):

@@ -370,12 +370,18 @@ class DeviceBinding(unittest.TestCase):
         st8 = mock.Mock(st_rdev=os.makedev(8, 0))
         seq = lambda n: struct.pack("=Q", n)  # noqa: E731
         with mock.patch.object(im.os, "fstat", return_value=st8), \
-                mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT)):
+                mock.patch.object(im, "kernel_identity", return_value=("8:0", "41")), \
+                mock.patch.object(im, "lsblk", side_effect=AssertionError("must not query udev")):
             with mock.patch.object(im.fcntl, "ioctl", return_value=seq(41)):
                 im.held_is_confirmed(3, d, "erasing")
             with mock.patch.object(im.fcntl, "ioctl", return_value=seq(42)):
                 with self.assertRaisesRegex(im.Refusal, "attachment that was confirmed"):
                     im.held_is_confirmed(3, d, "erasing")
+        with mock.patch.object(im.os, "fstat", return_value=st8), \
+                mock.patch.object(im.fcntl, "ioctl", return_value=seq(41)), \
+                mock.patch.object(im, "kernel_identity", return_value=("8:0", "42")):
+            with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
+                im.held_is_confirmed(3, d, "blessing")
         with mock.patch.object(im.os, "fstat", return_value=mock.Mock(st_rdev=os.makedev(8, 16))):
             with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
                 im.held_is_confirmed(3, d, "erasing")
