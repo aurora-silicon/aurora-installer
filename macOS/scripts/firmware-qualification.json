@@ -59,11 +59,11 @@
           "evidence": "https://github.com/aurora-silicon/linux/commit/1675a62307d2a1033e06be35d8b2a97b06600701"
         },
         "j616s": {
-          "kernel": "7.3.0-aurora-edge (669c36d9743b)",
+          "kernel": "kernel-aurora 7.3.0-58 (5c54ae5ad223)",
           "distributions": [
             "fedora"
           ],
-          "evidence": "https://github.com/aurora-silicon/linux/commit/669c36d9743bdea172f4a5cab076cad9252cee72"
+          "evidence": "https://github.com/aurora-silicon/linux/commit/5c54ae5ad2231652c146d6d45f2e52a2fef6b952"
         }
       },
       "experimental_boards": {
