@@ -7,6 +7,10 @@ T8152, where PMGR PSD firmware owns the wrapper), and on T6050, T8142 and
 T8152 the SCODEC control block (CED plus SSW shifted by +0x1000). They live in macOS's
 AppleProResHW kext, so they are rebuilt from the kernel cache of the Mac
 itself into `apple/prores-t<soc>-init.bin` and never shipped.
+On T6031, T6032 and T6041 the ProRes engine outside the SCODEC block has its
+own AXI-to-fabric wrapper and gets a second container,
+`apple/prores-t<soc>-standalone-init.bin`, with an empty system block, the
+same core rows and that wrapper's rows (STANDALONE_PROFILES).
 
 The tables are found through the kext's own symbols, with no address,
 offset, hash or value compiled in:
@@ -113,6 +117,32 @@ T6031_BLOCKS = (
          "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to", RESOLVED),)),
 )
 
+# The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041 apr1):
+# no SCODEC-system window, the SCODEC engine's core rows and its own
+# AXI-to-fabric wrapper. Its container keeps the three-block layout with an
+# empty system block. On T6031 and T6032 its own die wrappers choose the
+# tables, as for the SCODEC engine.
+T6031_STANDALONE_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, ()),
+    (2, "ProRes core", 0x4000, (
+        ("prores", 65, 0x4000, 0, "_sprotop_prores_default_apply_to", RESOLVED),)),
+    (3, "ProRes wrapper", 0x1000000, (
+        ("af_proresaxi2af", 35, 0x1000000, 0,
+         "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to", RESOLVED),)),
+)
+
+T6041_STANDALONE_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, ()),
+    (2, "ProRes core", 0x4000, (("prores", 80, 0x4000, 0, None),)),
+    (3, "ProRes wrapper", 0x1000000, (("af_proresaxi2af", 47, 0x1000000, 0, None),)),
+)
+
+STANDALONE_PROFILES = {
+    0x6031: ("apple/prores-t6031-standalone-init.bin", 0x6031, T6031_STANDALONE_BLOCKS),
+    0x6032: ("apple/prores-t6031-standalone-init.bin", 0x6031, T6031_STANDALONE_BLOCKS),
+    0x6041: ("apple/prores-t6041-standalone-init.bin", 0x6041, T6041_STANDALONE_BLOCKS),
+}
+
 PROFILES = {
     0x6031: ("apple/prores-t6031-init.bin", 0x6031, T6031_BLOCKS),
     0x6032: ("apple/prores-t6031-init.bin", 0x6031, T6031_BLOCKS),
@@ -125,9 +155,10 @@ PROFILES = {
 }
 
 
-def name_for(chip_id):
-    """The vendor firmware path for `chip_id`, or None if unsupported."""
-    entry = PROFILES.get(chip_id)
+def name_for(chip_id, standalone=False):
+    """The vendor firmware path for `chip_id` (for its engine outside the
+    SCODEC block when `standalone`), or None if unsupported."""
+    entry = (STANDALONE_PROFILES if standalone else PROFILES).get(chip_id)
     return entry[0] if entry is not None else None
 
 FIG = re.compile(r"_?fig_([0-9a-fA-F]+)_([0-9]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)_([A-Za-z0-9_]+)")
@@ -833,11 +864,12 @@ def _candidates(image, part, figs, soc=SOC, known_base=None):
     return selectors, list(found.values())
 
 
-def extract(kernel, chip=SOC):
+def extract(kernel, chip=SOC, standalone=False):
     """The APRI container for `kernel` (an unwrapped kernel collection or a
     thin AppleProResHW image) for `chip`, or None when it has no matching
-    ProRes engine."""
-    profile = PROFILES.get(chip)
+    ProRes engine. With `standalone`, the container for the chip's engine
+    outside the SCODEC block (STANDALONE_PROFILES)."""
+    profile = (STANDALONE_PROFILES if standalone else PROFILES).get(chip)
     if profile is None:
         return None
     _name, soc, blocks = profile

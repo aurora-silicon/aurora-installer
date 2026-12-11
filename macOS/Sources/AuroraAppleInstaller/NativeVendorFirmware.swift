@@ -220,6 +220,25 @@
               InstallerLog.record(.error, "ProRes initialization rows not collected: \(failure)")
             }
           }
+          // The engine outside the SCODEC block has its own rows and file.
+          if let standaloneName = ProResInitFirmware.name(
+            forChipID: source.chipID, standalone: true)
+          {
+            do {
+              if let rows = try ProResInitFirmware.extract(
+                from: decoded.bytes, chipID: source.chipID, standalone: true)
+              {
+                try merge(
+                  [standaloneName: rows], source: "stub:kernel", into: &outputs,
+                  sources: &sources)
+              } else {
+                InstallerLog.record(.error, "ProRes standalone engine rows not in this kernel.")
+              }
+            } catch let failure as ProResInitFirmware.Failure {
+              InstallerLog.record(
+                .error, "ProRes standalone engine rows not collected: \(failure)")
+            }
+          }
         }
         let recoveryPath = target.group + "/usr/standalone/firmware/arm64eBaseSystem.dmg"
         guard

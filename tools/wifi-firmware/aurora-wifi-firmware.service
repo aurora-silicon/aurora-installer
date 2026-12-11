@@ -17,10 +17,13 @@ ConditionPathExists=|/proc/device-tree/chosen/asahi,efi-system-partition
 # HTTP ranges, so it runs once the network is up; without one it ends "not
 # now" (2) and the next boot tries again.
 Wants=network-online.target
-After=local-fs.target network-online.target
+# The boot does not wait for it: after multi-user.target (a wanted unit is
+# otherwise ordered before its target), and Type=exec, so the job ends when
+# the check starts instead of when it ends.
+After=local-fs.target network-online.target multi-user.target
 
 [Service]
-Type=oneshot
+Type=exec
 ExecStart=/usr/bin/aurora-wifi-firmware boot
 # 1 = refused (nothing changed, the reason is in the journal), 2 = not now
 # (the restore image cannot be reached, the ESP busy): outcomes, not unit
@@ -30,10 +33,9 @@ SuccessExitStatus=1 2
 # boot that reads the restore image fetches a few MB by ranges, then
 # converts and stages the files (a full check took 63-70 s wall on a
 # MacBook Air M3 and a MacBook Pro M4 Pro) at idle I/O priority, which the
-# rest of boot can starve. The default 90 s would stop the check itself;
-# this limit only keeps a wedged read from holding the job for ever. It is
-# not a measured worst case.
-TimeoutStartSec=900
+# rest of boot can starve. This limit only ends a wedged read. It is not a
+# measured worst case.
+RuntimeMaxSec=900
 Nice=10
 IOSchedulingClass=idle
 StateDirectory=aurora-wifi-firmware
