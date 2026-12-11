@@ -8,6 +8,7 @@
     aurora-restore apply VERSION [--replace]  prepare it (asks for a typed confirmation)
     aurora-restore cancel [--regrow]          remove a prepared request (and give the space back)
     aurora-restore dfu-help                   the second-computer restore (erases everything)
+    aurora-restore media VERSION --device DEV a macOS installer USB disk (old firmware -> new)
 
 A Mac only starts a macOS that Apple's own installer set up: the installer
 creates the APFS volumes, has Apple personalize the boot files for this Mac
@@ -1135,6 +1136,125 @@ def cmd_dfu(a):
     return 0
 
 
+def media_source(a, inst):
+    """The package to read: Apple's, or a local copy whose table of contents
+    is checked against Apple's (same digest = same members)."""
+    import apple_remote as R
+    import installer_media as im
+
+    remote = R.HTTPFile(inst["url"])
+    if remote.size != inst["size"]:
+        raise Refusal(f"Apple's server reports {remote.size} bytes for the installer, the catalog "
+                      f"{inst['size']}.")
+    if not a.pkg:
+        return remote, im.xar_toc(remote)
+    local = im.LocalFile(a.pkg)
+    toc = im.xar_toc(local)
+    if toc[None] != im.xar_toc(remote)[None]:
+        raise Refusal(f"{a.pkg} isn't Apple's InstallAssistant.pkg for {inst['version']} "
+                      f"({inst['build']}): its table of contents differs from the one on Apple's "
+                      "server.")
+    return local, toc
+
+
+def cmd_media(a):
+    import apple_remote as R
+    import installer_media as im
+
+    board = a.target
+    if not board:
+        try:
+            board = read_board(a.dt)
+        except Refusal:
+            raise Refusal("This computer isn't an Apple silicon Mac: name the Mac the disk is for "
+                          "with --for <board> (e.g. --for J700AP; `cat /proc/device-tree/compatible` "
+                          "on that Mac shows apple,j700 -> J700AP).") from None
+    cat = load_catalog(a.refresh, cache=a.cache)
+    inst = pick(cat["installers"], board, a.version)
+    if not inst["current"] and not a.older:
+        raise Refusal(f"{inst['version']} ({inst['build']}) is not the newest {vkey(inst['version'])[0]}.x "
+                      "build; Apple usually refuses to install those. Add --older to try anyway.")
+    try:
+        f, toc = media_source(a, inst)
+        payload = im.read_member(f, toc["Payload"], "Payload")
+    except (R.RemoteError, OSError) as e:
+        raise Refusal(f"Couldn't read the installer package: {e}") from e
+    app, entries = im.app_entries(im.cpio_odc(im.pbzx(payload)))
+    app_bytes = sum(len(e[5]) for e in entries)
+    boot = im.boot_files(f)
+    info = im.media_info(boot, board, inst["build"])
+    need = im.needed(toc, app_bytes, getattr(f, "size", 0))
+    shared = toc["SharedSupport.dmg"]
+    print(f"Installer: {inst['title']} {info['version']} ({info['build']}) for {board} "
+          f"(its BuildManifest lists {info['boards']} Macs).")
+    print(f"  {app}: {app_bytes / 1e6:.0f} MB from the package's Payload, plus SharedSupport.dmg "
+          f"{wd.gb(shared['length'])} {'from ' + a.pkg if a.pkg else 'downloaded from Apple'}.")
+    print(f"  Needs a USB disk of at least {wd.gb(need)} (a 32 GB stick).")
+    if not a.device:
+        print("\nTo write it: sudo aurora-restore media " + a.version
+              + (f" --for {board}" if a.target else "") + " --device /dev/sdX")
+        return 0
+    dev = im.check_device(a.device, need, im.system_disks())
+    (es, el), (hs, hl) = im.layout(dev["size"])
+    ident = dev["ident"]
+    print(f"\nDisk {dev['node']}: {dev['model'] or 'no model name'}"
+          f"{', serial ' + ident['serial'] if ident['serial'] else ''}, {wd.gb(dev['size'])}. "
+          "EVERYTHING ON IT IS ERASED:")
+    for p in dev["parts"] or ["(no partitions)"]:
+        print(f"    {p}")
+    print(f"  New layout: GPT; EFI System Partition FAT32 200 MiB; HFS+ \"{app[:-4]}\" "
+          f"{wd.gb(hl * 512)}.")
+    print("  On the HFS+ volume: the app with SharedSupport.dmg, .IAPhysicalMedia, the update's "
+          "SystemVersion/PlatformSupport/BuildManifest plists, blessed System/Library/CoreServices.")
+    problems = []
+    if os.geteuid() != 0:
+        problems.append("run it as root (sudo)")
+    mkfs = im.find_tool("mkfs.hfsplus")
+    if not mkfs:
+        problems.append("mkfs.hfsplus is missing: install hfsplus-tools (Fedora) or hfsprogs "
+                        "(Arch, Debian, Ubuntu)")
+    if not im.find_tool("mkfs.vfat"):
+        problems.append("mkfs.vfat is missing: install dosfstools")
+    if os.geteuid() == 0:
+        why = im.hfsplus_ready()
+        if why:
+            problems.append(why)
+    if a.dry_run:
+        for p in problems:
+            print(f"  Before writing: {p}.")
+        print("\nDry run: nothing was changed.")
+        return 0
+    if problems:
+        raise Refusal("Can't write the disk: " + "; ".join(problems) + ". Nothing was changed.")
+    want = f"erase {os.path.basename(dev['node'])}"
+    print(f"\nType \"{want}\" to continue:")
+    if input("> ").strip() != want:
+        print("Not confirmed; nothing was changed.")
+        return 1
+    again = im.check_device(a.device, need, im.system_disks())
+    if (again["node"], again["size"], again["parts"], again["ident"]) != \
+            (dev["node"], dev["size"], dev["parts"], dev["ident"]):
+        raise Refusal(f"{a.device} is not the disk that was shown (or it changed); nothing was "
+                      "changed. Run it again.")
+    t0 = time.monotonic()
+    res = im.write_media(dev, f, toc, app, entries, boot, info,
+                         verify=not a.no_verify, mkfs=mkfs)
+    print(f"""
+Done in {(time.monotonic() - t0) / 60:.0f} min: {res['volume']} is "{res['name']}". Eject it with
+  udisksctl power-off -b {dev['node']}
+Then, on the Mac whose firmware is to be raised:
+  1. Plug the disk in and shut the Mac down.
+  2. Press and hold the power button until the startup options appear, select "{res['name']}"
+     and continue.
+  3. If the Mac's system firmware is older than macOS {info['version']} needs, the installer says
+     so and offers to update only the firmware: choose that. Installing macOS itself is not
+     needed and needs free space on the internal disk.
+  4. When the update is done, open Startup Options again, select your Aurora system, hold the
+     Option key and choose "Always Use" so it stays the default.
+  5. In Aurora: aurora-stub sysfw status shows the new system firmware.""")
+    return 0
+
+
 def size_arg(s):
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([GT]?)B?", s.strip(), re.I)
     if not m:
@@ -1175,11 +1295,20 @@ def main(argv=None, owner_fn=None):
                    help="also give the free space after the root partition back to Linux")
     s.add_argument("--dry-run", action="store_true")
     sub.add_parser("dfu-help", help="restore from a second computer (erases everything)")
+    s = sub.add_parser("media", help="write a macOS installer USB disk (raises old system firmware)")
+    s.add_argument("version", help="e.g. 27.2.1, 27 (newest 27.x) or a build like 26B131")
+    s.add_argument("--device", help="the USB disk to ERASE, e.g. /dev/sda (none: just check)")
+    s.add_argument("--for", dest="target", metavar="BOARD",
+                   help="the Mac it is for, e.g. J700AP (default: this Mac)")
+    s.add_argument("--pkg", help="a downloaded InstallAssistant.pkg instead of Apple's server")
+    s.add_argument("--older", action="store_true", help="allow an older build")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--no-verify", action="store_true", help="skip reading SharedSupport.dmg back")
     a = ap.parse_args(argv)
     a.owner_fn = owner_fn
     try:
         return {"list": cmd_list, "plan": cmd_plan, "apply": cmd_apply, "cancel": cmd_cancel,
-                "dfu-help": cmd_dfu}[a.cmd](a)
+                "dfu-help": cmd_dfu, "media": cmd_media}[a.cmd](a)
     except Refusal as e:
         print(f"aurora-restore: {e}", file=sys.stderr)
         return 2

@@ -9,6 +9,7 @@ sudo aurora-restore apply 27.2.1          # prepare it (typed confirmation)
 sudo aurora-restore plan 27.2.1 --replace # give macOS Aurora's Linux space instead
 sudo aurora-restore cancel                # remove a prepared request
 aurora-restore dfu-help                   # restore from a second computer (erases everything)
+sudo aurora-restore media 27.2.1 --device /dev/sda  # installer USB disk: raises old system firmware
 ```
 
 ## Why it works this way
@@ -26,8 +27,12 @@ Space: the installer package size twice (package and installed app) plus 35 GB f
 
 It refuses: a board Apple's catalog doesn't list for the version; an older build than the newest of its major (Apple usually won't personalize those) unless `--older` is given; a root that isn't a single plain btrfs partition followed by System Recovery (`alongside`); a shrink that would leave Linux under its used size plus 10 GiB; and a Mac with no macOS and no recovery account, where nobody can approve a new macOS. In that last case it points to `dfu-help`.
 
+## Installer USB disk (`media`)
+
+`media` writes what `createinstallmedia` writes on a Mac: GPT, a 200 MiB EFI partition and an HFS+ volume with the Install macOS app from `InstallAssistant.pkg`'s Payload, its `SharedSupport.dmg` (streamed from Apple, SHA-1 from the package's checked table of contents, read back after writing), `/.IAPhysicalMedia`, the update's boot plists and a blessed `System/Library/CoreServices`. Started from Startup Options on a Mac whose system firmware is older than that macOS, Apple's installer offers a firmware-only update: the way to raise the firmware for the 27.2 stub on a Mac with no macOS left. Only a USB whole disk with nothing mounted or in use is accepted, after a typed confirmation. Needs `mkfs.hfsplus` (hfsplus-tools/hfsprogs), `mkfs.vfat` and the kernel's hfsplus. User steps: [firmware-update-usb.md](../../macOS/docs/firmware-update-usb.md).
+
 ## Development
 
-`make check` (unprivileged; needs `sfdisk` and `unshare` for the Recovery-script tests, which run `restore.sh` in a user and mount namespace against stand-ins for `diskutil`, `curl` and `installer`). `sudo make image-test DIR=<scratch> LOGS=<dir>` runs the real `plan`/`apply`/`cancel`/`apply --replace` on a loop device with 4096-byte sectors, synthetic Apple containers and a 100 GiB sparse btrfs root. It reads Apple's catalog, so it needs the network.
+`sudo make media-test` writes installer media from a synthetic package to a 1 GiB loop device and checks it (layout, files, bless, `fsck.hfsplus`); `HFSPLUS_BIN=<dir>` if `mkfs.hfsplus` isn't on PATH. `make check` (unprivileged; needs `sfdisk` and `unshare` for the Recovery-script tests, which run `restore.sh` in a user and mount namespace against stand-ins for `diskutil`, `curl` and `installer`). `sudo make image-test DIR=<scratch> LOGS=<dir>` runs the real `plan`/`apply`/`cancel`/`apply --replace` on a loop device with 4096-byte sectors, synthetic Apple containers and a 100 GiB sparse btrfs root. It reads Apple's catalog, so it needs the network.
 
 `make install DESTDIR=... PREFIX=/usr` installs the tool with `apple_remote.py` (range reads: HTTP, xar, UDIF, GPT, HFS+), WHOLE-DISK's disk rules (`aurora_whole_disk.py`) and `apfs_ro.py`. Runtime: Python 3, util-linux (`sfdisk`, `partx`, `findmnt`, `lsblk`, `blockdev`), btrfs-progs.
