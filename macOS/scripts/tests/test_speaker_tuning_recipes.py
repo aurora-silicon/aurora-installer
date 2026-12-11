@@ -19,6 +19,8 @@ PINNED = [
                "UniversalMac_27.2_26B123_Restore.ipsw"),
     ("26B8125", "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/"
                 "UniversalMac_27.2_26B8125_Restore.ipsw"),
+    ("26B7124", "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/"
+                "UniversalMac_27.2_26B7124_Restore.ipsw"),
 ]
 
 

@@ -361,6 +361,7 @@
     /// Removes this partition, then reports a failure anyway.
     var removesThenFails: String?
     var busy = Set<String>()
+    var btrfsSuperblocks = [String: NativeBtrfsSuperblock]()
     var afterPlanning: ((FakeRemovalDisk) -> Void)?
     let failAt: Int?
     let skipGrowth: Bool
@@ -399,6 +400,9 @@
     func remountVolumes(_ identifiers: [String]) -> [String] {
       remounted += identifiers
       return identifiers.filter(remountFailures.contains)
+    }
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? {
+      btrfsSuperblocks[partition.uuid]
     }
     func setMacOSStartup(
       _ snapshot: RemovalSnapshot, nextOnly: Bool, authorization: MachineOwnerAuthorization

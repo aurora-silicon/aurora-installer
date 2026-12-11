@@ -151,6 +151,9 @@
     public private(set) var updatesBootLoader = false
     /// One line while a developer's macOS stub override is in effect.
     public var stubOverrideNote: String?
+    /// True when this plan writes the Developer-mode `aura-proxy` marker and
+    /// permits a USB host proxy window at Stage 1.
+    public var permitsHostProxy = false
 
     /// The same reset plan, used to update only the installation's boot loader.
     public func forBootLoaderUpdate() -> PlanDisplay {
@@ -260,10 +263,6 @@
     /// Installation may be authorized: the helper is in place, or it will be
     /// installed with the credentials the person types.
     public var isReady: Bool { isCurrent || canInstall }
-
-    /// Authorizing will install the helper, so macOS will show a background
-    /// item notice.
-    public var willInstall: Bool { canInstall && !isCurrent }
 
     /// The person switched the helper off in Login Items, and this build can
     /// turn it back on if they choose to.
@@ -392,6 +391,11 @@
     public let feed: [JournalFeedLine]
     public let degraded: Bool
     public let startedAt: Date
+    /// Short live status detail under the active step, when reported by the
+    /// helper (such as APFS container resize progress).
+    public let statusDetail: String?
+    /// When the active APFS preparation step ("Making room on the disk") began.
+    public let makingRoomStartedAt: Date?
 
     public init(
       phaseTitle: String,
@@ -400,7 +404,9 @@
       stepLabels: [String],
       feed: [JournalFeedLine],
       degraded: Bool,
-      startedAt: Date
+      startedAt: Date,
+      statusDetail: String? = nil,
+      makingRoomStartedAt: Date? = nil
     ) {
       self.phaseTitle = phaseTitle
       self.stepIndex = stepIndex
@@ -409,6 +415,23 @@
       self.feed = feed
       self.degraded = degraded
       self.startedAt = startedAt
+      self.statusDetail = statusDetail
+      self.makingRoomStartedAt = makingRoomStartedAt
+    }
+
+    /// Whether the active step is making room on the disk (APFS preparation).
+    public var isMakingRoomOnDisk: Bool {
+      guard stepLabels.indices.contains(stepIndex) else { return false }
+      let completed = stepFractions.indices.contains(stepIndex) && stepFractions[stepIndex] >= 1
+      return !completed && stepLabels[stepIndex] == PlainLanguage.installMakingRoomStep
+    }
+
+    /// Whether to show a calm reassurance note while macOS shrinks its APFS
+    /// container after more than a minute has elapsed on that step.
+    public func showsResizeSlowReassurance(at date: Date) -> Bool {
+      guard isMakingRoomOnDisk, let makingRoomStartedAt else { return false }
+      return date.timeIntervalSince(makingRoomStartedAt)
+        > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
   }
 
@@ -536,9 +559,6 @@
     /// stays up (fields locked) so a rejection appears in place instead of the
     /// sheet closing, the screen flipping, and the sheet coming back.
     public let isVerifying: Bool
-    /// Authorizing will install the helper, so the sheet says macOS will show
-    /// a background item notice.
-    public let mentionsBackgroundItem: Bool
     /// The helper is switched off in Login Items. The sheet says so, and
     /// authorizing from it turns the helper back on with the typed password;
     /// the person can open Login Items instead.
@@ -549,28 +569,25 @@
       bindingDigest: String,
       error: CredentialSheetError? = nil,
       isVerifying: Bool = false,
-      mentionsBackgroundItem: Bool = false,
       helperSwitchedOff: Bool = false
     ) {
       self.kind = kind
       self.bindingDigest = bindingDigest
       self.error = error
       self.isVerifying = isVerifying
-      self.mentionsBackgroundItem = mentionsBackgroundItem
       self.helperSwitchedOff = helperSwitchedOff
     }
 
     public func verifying() -> CredentialSheetContext {
       CredentialSheetContext(
         kind: kind, bindingDigest: bindingDigest, error: nil, isVerifying: true,
-        mentionsBackgroundItem: mentionsBackgroundItem, helperSwitchedOff: helperSwitchedOff)
+        helperSwitchedOff: helperSwitchedOff)
     }
 
     /// The same sheet, reopened with an error.
     public func failed(_ error: CredentialSheetError) -> CredentialSheetContext {
       CredentialSheetContext(
         kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: false,
-        mentionsBackgroundItem: mentionsBackgroundItem,
         helperSwitchedOff: helperSwitchedOff || error == .helperSwitchedOff)
     }
 
@@ -578,7 +595,7 @@
     public func withHelperSwitchedOff() -> CredentialSheetContext {
       CredentialSheetContext(
         kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: isVerifying,
-        mentionsBackgroundItem: true, helperSwitchedOff: true)
+        helperSwitchedOff: true)
     }
   }
 
@@ -645,6 +662,22 @@
     func hasPendingInstallation() throws -> Bool
     func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
       -> InstallerRestorationResult
+    /// `resumeInstallation`, also reporting the helper's preparation steps and
+    /// when the job originally started so a reattached window keeps its elapsed
+    /// timer and preparation progress.
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult
+    /// `resumeInstallation`, also reporting live status detail updates for the
+    /// active step (such as APFS resize progress).
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> InstallerRestorationResult
     /// What the helper allows for the saved, failed installation: continuing
     /// it from its last verified step, or setting it aside. Read only; it
     /// never needs a password.
@@ -711,6 +744,16 @@
       journal: @escaping @Sendable (Data) -> Void,
       preparation: @escaping @Sendable (String) -> Void
     ) async throws -> CompletionDisplay
+    /// `execute`, also reporting live status detail updates for the active
+    /// step (such as APFS resize progress).
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay
 
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
@@ -759,6 +802,27 @@
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
         journal: journal)
     }
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail _: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal, preparation: preparation)
+    }
+    /// Environments without live status detail report none.
+    public func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void,
+      statusDetail _: @escaping @Sendable (String?) -> Void
+    ) async throws -> InstallerRestorationResult {
+      try await resumeInstallation(journal: journal, preparation: preparation, startedAt: startedAt)
+    }
     public func cancelPayloadPrefetchOnQuit() { cancelPayloadPrefetch() }
     public func preparePreservedReinstallPlan(
       progress _: @escaping @Sendable (AssetProgressUpdate) -> Void
@@ -785,6 +849,13 @@
       -> InstallerRestorationResult
     {
       throw InstallerJobError.unavailable
+    }
+    public func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation _: @escaping @Sendable (String) -> Void,
+      startedAt _: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult {
+      try await resumeInstallation(journal: journal)
     }
     public func pendingInstallationOptions() async -> InstallerPendingOptions {
       InstallerPendingOptions()

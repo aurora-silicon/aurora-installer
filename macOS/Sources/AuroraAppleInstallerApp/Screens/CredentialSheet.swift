@@ -46,11 +46,6 @@ struct CredentialSheet: View {
       if context.helperSwitchedOff && !isSimulation {
         CautionCallout(
           text: PlainLanguage.authorizeHelperSwitchedOffNotice, systemImage: "switch.2")
-      } else if context.mentionsBackgroundItem && !isSimulation {
-        Text(PlainLanguage.authorizeBackgroundItemNotice)
-          .font(InstallerTheme.detail)
-          .foregroundStyle(InstallerTheme.secondaryText)
-          .fixedSize(horizontal: false, vertical: true)
       }
 
       field(label: PlainLanguage.authorizeUsernameLabel, reason: input.usernameReason) {

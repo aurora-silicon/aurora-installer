@@ -42,7 +42,8 @@
         } else {
           InstallerPageLayout(
             showsFooter: screen != "loading",
-            contentAlignment: ["loading", "preparing", "download"].contains(screen) ? .center : .top
+            contentAlignment: ["loading", "preparing", "download", "existing"].contains(screen)
+              ? .center : .top
           ) {
             InstallerMasthead(distribution: .fedora, device: .simulation)
           } content: {

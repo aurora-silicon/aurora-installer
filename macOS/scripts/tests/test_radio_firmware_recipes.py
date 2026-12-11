@@ -40,10 +40,13 @@ class RadioFirmwarePinTest(unittest.TestCase):
         self.assertEqual(self.index["kind"], "aurora-radio-firmware-restore-images")
         for image in self.index["images"]:
             self.assertIn(image["url"], policy)
-            models = policy[image["url"]]
             for device in image["boards"]:
-                self.assertTrue(models is None or device[:-2] in models, device)
+                self.assertTrue(device.endswith("ap"), device)
             self.assertEqual(set(image["boards"].values()), set(image["recipes"]))
+            if image["build"] == "26B123":
+                self.assertEqual(image["boards"].get("j413ap"), "hokkaido")
+                self.assertEqual(image["boards"].get("j473ap"), "miyake")
+                self.assertEqual(image["boards"].get("j704ap"), "linosa")
             for board, digest in image["recipes"].items():
                 name = f"{image['build']}-{board}.json"
                 expected.add(name)

@@ -3,7 +3,7 @@
 Radio firmware is per-model, per-version data, so a Linux install takes it
 from one source only: Apple's restore image (IPSW) of the macOS version its
 stub firmware runs, for its board. The boot chain reports that version as
-`/chosen/asahi,os-fw-version` (for example 26.6.2 or 27.2); the board is the
+`/chosen/aurora,os-fw-version` (`asahi,` from aura builds before the rename; for example 26.6.2 or 27.2); the board is the
 device tree's first compatible (`apple,j413`). Nothing is read from an
 installed macOS: updating or erasing macOS changes nothing here.
 
@@ -30,7 +30,8 @@ are read from the restore image itself, not its System volume: the one image
 this board's build identity (macOS Customer variant) names for `Wireless1,*`,
 and the board's ticket beside it; they are joined as the native installer's
 `CentauriFirmware` does (`asahi_firmware/centauri.py`) and kept in
-`asahi/all_firmware.tar.gz` under `centauri/<board>/`, so a later
+`aurora/all_firmware.tar.gz` (or legacy `asahi/all_firmware.tar.gz`) under
+`centauri/<board>/`, so a later
 `asahi-fwupdate` gives the same file. A restore image that names more than
 one N1 image, lacks the ticket or is not the build it is listed as refuses. The
 identity is the one the native installer's stub plan uses: this board's device
@@ -78,7 +79,8 @@ follows its stub firmware.
    Bluetooth firmware and PTB name the ESP has for the board. MT7932: every
    Wi-Fi file and a Bluetooth image of each kind, each with the layout its
    driver checks. When the ESP already holds exactly this set, and
-   `asahi/all_firmware.tar.gz`'s raw trees convert to it too, nothing
+   `aurora/all_firmware.tar.gz` (or legacy `asahi/all_firmware.tar.gz`)'s raw
+   trees convert to it too, nothing
    happens. The raw trees are compared by what they convert to, not byte
    for byte: the installer took them from the Recovery image, which lacks
    files no converter reads. A radio whose files this macOS does not ship
@@ -91,7 +93,8 @@ follows its stub firmware.
    checked once both are built.
 5. **Rebuild.** `vendorfw/` is rebuilt with the new files and every other
    file kept, by path, hash and mode (checked before anything is written).
-   On Broadcom Macs `asahi/all_firmware.tar.gz` gets the macOS trees under
+   On Broadcom Macs `aurora/all_firmware.tar.gz` (or legacy
+   `asahi/all_firmware.tar.gz`) gets the macOS trees under
    `firmware/wifi/` and `firmware/bluetooth/`, so a later rebuild
    (`asahi-fwupdate`) gives the same set.
 6. **Swap.** Both are backed up to `/var/lib/aurora-rollback/wifi-firmware-*`
@@ -134,8 +137,9 @@ space, the ESP has the space. A copy or swap that failed is not
 remembered: the next boot tries again. `aurora-wifi-firmware update`
 always tries again.
 
-Exit codes: 0 done or nothing to do, 1 refused (nothing changed), 2 not now
-(the restore image cannot be reached, the ESP mounted read only), 3 internal error.
+With aurora-secboot set up, a signed boot unpacks only the `vendorfw/firmware.cpio` whose digest its UKI command line carries (`aurora.vendorfw=`), and aurora-secboot takes that digest from `vendorfw.sha256` in its key directory, which is the only source of truth. A rebuild keeps every other file of the ESP's package, so before building, the tool refuses unless that package is the pinned one: `firmware.cpio` has the pinned digest, and `firmware.tar` and `manifest.txt` hold what it holds. A pinned `none` is refused too: the owner removes the pin to trust a new archive. After the change it pins the `firmware.cpio` it built, only when the ESP holds exactly that file, and runs `aurora-secboot hook add` for each of this Mac's UKIs, the same step kernel-install runs. A backup records the pin its package was checked against; a revert (the boot check's or `revert`) restores a backup only when it still matches that pin and then pins it again, and restores a backup without one but leaves the pin, so signed boots refuse it until the owner removes the pin. Before a change (an update, the boot check's revert or `revert`) touches the ESP, the tool records which archive the pin and UKIs must name and which one the ESP held before (`rebind` in `state.json`); the entry is removed only once the pin and every UKI name the archive the ESP actually holds, so a failed swap binds the previous archive and a swap whose state write was cut off binds the new one. The entry also carries the record the change writes (for an update, its pending boot check and backup), so a run that finds the change on the ESP but not in `state.json` records it then. `state.json` is synced, with its directory, before it counts. When a pin or a rebuild fails, or the Mac loses power in between, the tool exits 1 and says what to run, and every later `boot` and `update` finishes the rebind before anything else; a pending boot check then starts again at the next boot. A signed boot with a UKI that still names the other archive boots, with the radios down until the rebind finishes or the boot check puts the previous files back. Without aurora-secboot, or when it uses another ESP, nothing changes.
+
+Exit codes: 0 done or nothing to do, 1 refused (nothing changed) or the secure boot UKIs were not rebuilt for a change (the message says what to run), 2 not now (the restore image cannot be reached, the ESP mounted read only), 3 internal error.
 
 ## Packaging
 

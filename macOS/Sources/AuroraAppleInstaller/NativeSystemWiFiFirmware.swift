@@ -12,22 +12,33 @@
   enum NativeSystemWiFiFirmware {
     static let prefix = RadioFirmwareSource.wifiPath
 
+    struct Extracted: Sendable {
+      let build: String
+      let snapshot: NativeFirmwareInputFiles.Snapshot
+    }
+
     /// This board's Wi-Fi files from the stub restore image's System volume,
     /// extracted by its sealed range recipe under `workingDirectory`. Nil
-    /// when the stub comes from an image the recipes do not cover (older
-    /// plain disk images, update archives): their own Recovery image is then
-    /// the source. A covered image without this board is an error.
+    /// only when the stub comes from an uncovered legacy source (plain disk
+    /// images or update archives without sealed range recipes): the stub's
+    /// own Recovery image is then the source. Any covered IPSW (such as
+    /// 26B123 or 25G83) must supply this Mac's board from its System volume;
+    /// a missing board or recipe is an error, never a Recovery or macOS
+    /// fallback.
     static func stub(
       source: URL, machine: String, board: String, owner: uid_t, workingDirectory: URL
-    ) async throws -> NativeFirmwareInputFiles.Snapshot? {
-      guard try RadioFirmwareRestoreImages.covers(stubSource: source) else { return nil }
+    ) async throws -> Extracted? {
+      guard try RadioFirmwareRestoreImages.covers(stubSource: source) else {
+        return nil
+      }
       let radio = try RadioFirmwareRestoreImages.source(
         stubSource: source, machine: machine, board: board)
       let root = try await NativeFirmwarePreparer(expectedOwnerID: owner).extract(
         radio.plan, in: workingDirectory)
-      return try NativeFirmwareInputFiles.snapshot(
+      let snapshot = try NativeFirmwareInputFiles.snapshot(
         root: root, prefix: prefix,
         tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
+      return Extracted(build: radio.build, snapshot: snapshot)
     }
 
     /// This Mac's Wi-Fi board: the ADT `wlan` node's `module-instance`, the

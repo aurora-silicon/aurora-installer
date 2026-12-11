@@ -273,14 +273,14 @@
     func testForeignAPFSContainerIsRefusedByName() {
       assertRefusal(
         FakeRemovalDisk(F.foreignAPFS(), install: nil),
-        "Found a partition that isn’t part of an installation made with the Asahi installer: disk0s3 (APFS container, 50.0 GB, volumes “Shared”). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
+        "Found a partition that isn’t part of an installation made with the Aurora installer: disk0s3 (APFS container, 50.0 GB, volumes “Shared”). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
       )
     }
 
     func testWindowsPartitionIsRefusedByName() {
       assertRefusal(
         FakeRemovalDisk(F.windows(), install: nil),
-        "Found a partition that isn’t part of an installation made with the Asahi installer: disk0s3 (Microsoft Basic Data, “BOOTCAMP”, 60.0 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
+        "Found a partition that isn’t part of an installation made with the Aurora installer: disk0s3 (Microsoft Basic Data, “BOOTCAMP”, 60.0 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
       )
     }
 
@@ -401,7 +401,7 @@
       let disk = FakeRemovalDisk(snapshot, install: F.alarmInstall)
       assertRefusal(
         disk,
-        "Found a partition that isn’t part of an installation made with the Asahi installer: disk0s6 (Microsoft Basic Data, “BOOTCAMP”, 60.0 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
+        "Found a partition that isn’t part of an installation made with the Aurora installer: disk0s6 (Microsoft Basic Data, “BOOTCAMP”, 60.0 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
       )
       XCTAssertEqual(disk.evidenceReads, 0)
     }
@@ -635,7 +635,7 @@
         name: "")
       assertRefusal(
         FakeRemovalDisk(luks, install: F.alarmInstall),
-        "Found a partition that isn’t part of an installation made with the Asahi installer: disk0s5 (CA7D7CCB-63ED-4C53-861C-1742536059CC, 29.8 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
+        "Found a partition that isn’t part of an installation made with the Aurora installer: disk0s5 (CA7D7CCB-63ED-4C53-861C-1742536059CC, 29.8 GB). Removal only deletes partitions it can prove belong to one installation, so it stopped. Nothing was changed."
       )
       let grown = F.snapshot(
         macOSSize: 400_000_000_000,
@@ -763,7 +763,7 @@
           }
         ),
         (
-          "its startup container holds a full system (a Library folder), unlike a startup container made by the Asahi installer",
+          "its startup container holds a full system (a Library folder), unlike a startup container made by the Aurora installer",
           { $0.stubHasLibrary = true }
         ),
         (

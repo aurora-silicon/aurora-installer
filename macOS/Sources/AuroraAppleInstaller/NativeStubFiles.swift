@@ -137,7 +137,7 @@
       guard NativeRestoreSourceLayout(sourceURL: firmware.sourceURL) != nil else {
         throw NativeFirmwareSelectionError.invalidSource
       }
-      let source = try await IPSWHTTPRangeReader.discover(url: firmware.sourceURL)
+      let source = try await FullInstallerArchive.stubSource(firmware.sourceURL)
       let identity = try NativeStubRestoreCache.identity(
         url: firmware.sourceURL, bytes: source.sizeBytes)
       let directory = package.packageURL.deletingLastPathComponent()
@@ -323,7 +323,8 @@
       guard
         try NativeSourceOwnerAdmission(environment: platform.environment).check(
           package: package, authorization: authorization, layout: snapshot) == sourceBootstrap,
-        try platform.environment.snapshot() == snapshot
+        NativeUpdateVolumeAdmission.matches(
+          try platform.environment.snapshot(), recorded: snapshot, stubStoreUUID: target.uuid)
       else { throw NativeHandoffValidationError.invalidOwner }
       let mounts = NativeHandoffMounts(platform.environment)
       let liveVolumes = snapshot.containers.first(where: { $0.storeUUID == target.uuid })!.volumes

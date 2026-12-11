@@ -97,7 +97,7 @@
     }
 
     public static let removalCredentialsFirst =
-      "Enter a macOS administrator name and password to look for Aurora. This sets up the removal service and approves the removal you review next. macOS will say \(windowTitle) added a background item."
+      "To look for Aurora on this Mac, enter your macOS administrator account. It sets up the removal service and approves the removal you’ll review next."
     public static let removalContinue = "Continue"
     public static let removalNotStarted =
       "The removal service didn’t answer. The disk wasn’t changed. Close this window and try again."

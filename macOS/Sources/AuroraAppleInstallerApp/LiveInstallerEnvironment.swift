@@ -13,20 +13,24 @@ import Foundation
 final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
   private let lock = NSLock()
   private let selection: AuroraInstallationSelection
-  private let inspector: any NativeInstallerInspecting
+  private let injectedInspector: (any NativeInstallerInspecting)?
   private let inspectHost: @Sendable () throws -> AppleSiliconHostInspection
   private let helperProbe: @Sendable () async -> HelperDisplay
   private let recoveryAccountInspector: (@Sendable () async throws -> RecoveryAccountReply)?
-  private let stagingEstimate: @Sendable (String, StagedInstallerArtifact) async throws -> UInt64
-  private let startupCheck: @Sendable (String, StagedInstallerArtifact) throws -> Void
+  private let injectedStagingEstimate:
+    (@Sendable (String, StagedInstallerArtifact) async throws -> UInt64)?
+  private let injectedStartupCheck: (@Sendable (String, StagedInstallerArtifact) throws -> Void)?
   private let macOSFreeBytes: @Sendable () throws -> UInt64
   /// The stub stage's requirement depends only on this Mac and the release
   /// metadata, so a size change reuses it instead of reading the image again.
   private var stagingRequirements = [String: UInt64]()
   /// The developer's macOS stub override for this session, resolved against
   /// this Mac's policy entries when the session starts, or why it can't be.
-  private let stubOverride: StubOverrideChoice?
-  private let stubOverrideRefusal: String?
+  /// A request the policy doesn't know is looked up once in `customStub`
+  /// (Apple's catalog) before the Mac is inspected.
+  private var stubOverride: StubOverrideChoice?
+  private var stubOverrideRefusal: String?
+  private let customStub: CustomStubResolution?
   /// The override's warning is logged once per session, not per size change.
   private var loggedStubOverrideWarning: String?
 
@@ -48,46 +52,89 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     },
     stubVersion: String? = DeveloperMode.shared.requestedStubVersion
   ) {
-    let (stub, refusal) = Self.resolveStubOverride(stubVersion)
-    stubOverride = stub
-    stubOverrideRefusal = refusal
-    if let stagingEstimate {
-      self.stagingEstimate = stagingEstimate
-    } else {
-      let estimator = NativeStubStagingEstimator(stubOverride: stub)
-      self.stagingEstimate = { device, metadata in
-        try await estimator.requiredFreeBytes(deviceIdentifier: device, metadata: metadata)
+    let resolution = Self.resolveStubOverride(stubVersion)
+    stubOverride = resolution.choice
+    stubOverrideRefusal = resolution.refusal
+    customStub = resolution.custom.map { request in
+      CustomStubResolution(request: request) { request in
+        let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
+        return try await NativeStubOverride.customChoice(request, deviceIdentifier: device)
       }
     }
-    if let startupCheck {
-      self.startupCheck = startupCheck
-    } else {
-      let estimator = NativeStubStagingEstimator(stubOverride: stub)
-      self.startupCheck = { device, metadata in
-        try estimator.refuseUnstartableMachO(deviceIdentifier: device, metadata: metadata)
-      }
-    }
+    injectedStagingEstimate = stagingEstimate
+    injectedStartupCheck = startupCheck
     self.macOSFreeBytes = macOSFreeBytes
     self.selection = selection
-    self.inspector = inspector ?? NativeInstallerInspector(stubOverride: stub)
+    injectedInspector = inspector
     self.inspectHost = inspectHost
     self.prefetch = prefetch
     self.helperProbe = helperProbe
     self.recoveryAccountInspector = recoveryAccountInspector
   }
 
-  /// A requested stub becomes one of this Mac's known policy entries, or a
-  /// refusal the plan shows. Nothing is made up for an unknown version.
-  static func resolveStubOverride(_ requested: String?) -> (StubOverrideChoice?, String?) {
-    guard let requested else { return (nil, nil) }
+  /// A requested stub becomes one of the policy's entries this Mac's chip
+  /// can start (listed for this board or not), a Custom request for Apple's
+  /// catalog when the policy doesn't know it, or a refusal the plan shows.
+  static func resolveStubOverride(_ requested: String?) -> (
+    choice: StubOverrideChoice?, refusal: String?, custom: String?
+  ) {
+    guard let requested else { return (nil, nil, nil) }
     do {
       let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
-      return (try NativeStubOverride.resolve(requested, deviceIdentifier: device), nil)
+      return (try NativeStubOverride.resolve(requested, deviceIdentifier: device), nil, nil)
+    } catch NativeStubOverrideError.unknown {
+      // Not a stub the policy knows: ask Apple's catalog before inspection.
+      return (nil, nil, requested)
     } catch let refusal as NativeStubOverrideError {
-      return (nil, refusal.message)
+      return (nil, refusal.message, nil)
     } catch {
-      return (nil, "macOS stub \(requested) can’t be checked against this Mac’s policy (\(error)).")
+      return (
+        nil, "macOS stub \(requested) can’t be checked against this Mac’s policy (\(error)).", nil
+      )
     }
+  }
+
+  /// Resolves a pending Custom request against Apple's catalog. The lookup
+  /// runs once; every caller applies its one result, so a refusal or a stub
+  /// is published once and never replaced by a different one.
+  private func settleCustomStub() async {
+    guard let customStub else { return }
+    let result = await customStub.value()
+    let first: Bool = lock.withLock {
+      guard stubOverride == nil, stubOverrideRefusal == nil else { return false }
+      switch result {
+      case .success(let choice): stubOverride = choice
+      case .failure(let error):
+        stubOverrideRefusal =
+          (error as? NativeStubOverrideError)?.message
+          ?? (error as? LocalizedError)?.errorDescription ?? "\(error)"
+      }
+      return true
+    }
+    if first, case .success(let choice) = result {
+      InstallerLog.progress(
+        "Custom macOS stub: \(choice.title) from Apple's catalog, \(choice.sourceURL ?? "")")
+    }
+  }
+
+  private var currentStubOverride: StubOverrideChoice? { lock.withLock { stubOverride } }
+
+  private var inspector: any NativeInstallerInspecting {
+    injectedInspector ?? NativeInstallerInspector(stubOverride: currentStubOverride)
+  }
+
+  private func stagingEstimate(_ device: String, _ metadata: StagedInstallerArtifact) async throws
+    -> UInt64
+  {
+    if let injectedStagingEstimate { return try await injectedStagingEstimate(device, metadata) }
+    return try await NativeStubStagingEstimator(stubOverride: currentStubOverride)
+      .requiredFreeBytes(deviceIdentifier: device, metadata: metadata)
+  }
+
+  private func startupCheck(_ device: String, _ metadata: StagedInstallerArtifact) throws {
+    if let injectedStartupCheck { return try injectedStartupCheck(device, metadata) }
+    try NativeStubStagingEstimator(stubOverride: currentStubOverride)
+      .refuseUnstartableMachO(deviceIdentifier: device, metadata: metadata)
   }
 
   private func loadConfiguration() throws -> InstallerReleaseConfiguration {
@@ -342,6 +389,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     var engineFailure: String?
     var knownInstallations = [NativeKnownInstallation]()
     var diskLayout: NativeDiskLayout?
+    await settleCustomStub()
     do {
       let inspection = try await inspector.inspect(host: host, metadata: nil)
       guard
@@ -587,7 +635,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let host, hasTranscript else {
       throw InstallerAppError.inspectionRequired
     }
-    if let stubOverrideRefusal, !preservingStage1 {
+    await settleCustomStub()
+    if let stubOverrideRefusal = lock.withLock({ stubOverrideRefusal }), !preservingStage1 {
       InstallerLog.error(stubOverrideRefusal)
       throw InstallerPlanPreparationError.stubOverrideRefused(stubOverrideRefusal)
     }
@@ -781,6 +830,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           + "makes more space available")
     }
 
+    let developerInstallMode = preservingStage1 ? nil : DeveloperMode.shared.effectiveInstallMode
+    let developerStubName = preservingStage1 ? nil : DeveloperMode.shared.effectiveStubName
     let prepared = try await InstallerPlanPreparationCoordinator()
       .prepareExecution(
         InstallerPlanPreparationRequest(
@@ -792,7 +843,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           requestedLengthBytes: requestedLengthBytes,
           validationTime: validationTime,
           previouslyAcceptedCatalog: previouslyAcceptedCatalog,
-          stubOverride: preservingStage1 ? nil : stubOverride
+          stubOverride: preservingStage1 ? nil : currentStubOverride,
+          developerInstallMode: developerInstallMode,
+          developerStubName: developerStubName
         )
       )
     let stubWarning =
@@ -821,6 +874,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         "\(PlainLanguage.badge(for: channel)) · \(release.assets.payload.fileURL.lastPathComponent)"
     )
     display.stubOverrideNote = stubWarning
+    display.permitsHostProxy = developerInstallMode?.permitsHostProxy ?? false
     return .plan(display)
   }
 
@@ -830,11 +884,18 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private func stubOverrideWarning(deviceIdentifier: String, metadata: StagedInstallerArtifact)
     -> String?
   {
-    guard let stubOverride else { return nil }
+    guard let stubOverride = currentStubOverride else { return nil }
     let standard = NativeStubOverride.defaultChoice(
       deviceIdentifier: deviceIdentifier, metadata: metadata)
     guard standard != stubOverride else { return nil }
-    let warning = NativeStubOverride.warning(chosen: stubOverride, default: standard)
+    let cautions = NativeStubOverride.cautions(
+      for: stubOverride, deviceIdentifier: deviceIdentifier, metadata: metadata)
+    let warning =
+      NativeStubOverride.warning(
+        chosen: stubOverride, default: standard,
+        qualified: NativeStubOverride.isListedForThisBoard(
+          stubOverride, deviceIdentifier: deviceIdentifier))
+      + cautions.map { "; " + $0 }.joined()
     let first = lock.withLock {
       defer { loggedStubOverrideWarning = warning }
       return loggedStubOverrideWarning != warning
@@ -1025,6 +1086,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
     -> InstallerRestorationResult
   {
+    try await resumeInstallation(journal: journal, preparation: { _ in }, startedAt: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void
+  ) async throws -> InstallerRestorationResult {
+    try await resumeInstallation(
+      journal: journal, preparation: preparation, startedAt: startedAt, statusDetail: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> InstallerRestorationResult {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     let store = try Self.pendingJobStore()
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
@@ -1039,7 +1120,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
-    let snapshot = try await client.observeJob(hint, otherBuild: true)
+    let snapshot = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+      try await client.observeJob(
+        hint, otherBuild: true, preparation: preparation, startedAt: startedAt)
+    }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
       return .requiresRecoveryAuthorization
@@ -1072,9 +1156,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       try await client.waitForHelper(attempts: 10)
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
-      if snapshot.recoveryRetryAvailable { _ = try requireMatchingJobDevice(snapshot) }
+      let retryAvailable =
+        snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: snapshot.recoveryRetryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
@@ -1152,7 +1237,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   ) async throws -> CompletionDisplay {
     try await execute(
       operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
-      journal: journal, preparation: { _ in })
+      journal: journal, preparation: { _ in }, statusDetail: { _ in })
   }
 
   func execute(
@@ -1162,8 +1247,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     journal: @escaping @Sendable (Data) -> Void,
     preparation: @escaping @Sendable (String) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      journal: journal, preparation: preparation, statusDetail: { _ in })
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
-      return try await retryPendingRecovery(authorization: authorization, journal: journal)
+      return try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await retryPendingRecovery(authorization: authorization, journal: journal)
+      }
     }
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
@@ -1196,12 +1298,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     let workspace = try installerWorkspace()
     let lane = lock.withLock { selectedLane }
+    let (keyboard, keymap) = await MainActor.run {
+      (currentKeyboardLayout(), currentKeyboardKeymap())
+    }
+    let conf: InstallConf
+    do {
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+    } catch InstallConfError.documentTooLarge {
+      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+    }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
       bindingDigest: prepared.review.identity.bindingDigest, selection: selection,
-      store: pendingStore,
-      installConf: try InstallConf(encrypt: encryptLinuxDisk, lane: lane),
-      preparation: preparation)
+      store: pendingStore, installConf: conf, preparation: preparation)
     let coordinator = InstallerExecutionCoordinator()
     let progress: InstallerExecutionProgress
     InstallerLog.progress(
@@ -1214,30 +1324,32 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return "The installation service reported: \(error)"
     }
     do {
-      progress = try await InstallerLog.redacting(authorization, failure: failure) {
-        switch operation {
-        case .install:
-          try await coordinator.execute(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
-        case .updateBootLoader:
-          throw InstallerAppError.approvalUnavailable
-        case .retryRecoveryAuthorization:
-          try await coordinator.retryRecoveryAuthorization(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
+      progress = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await InstallerLog.redacting(authorization, failure: failure) {
+          switch operation {
+          case .install:
+            try await coordinator.execute(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          case .updateBootLoader:
+            throw InstallerAppError.approvalUnavailable
+          case .retryRecoveryAuthorization:
+            try await coordinator.retryRecoveryAuthorization(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          }
         }
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
@@ -1678,5 +1790,36 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
+  }
+}
+
+/// Prevents App Nap, idle sleep, and silent termination while the app drives
+/// or observes an active installation.
+private final class InstallerActivityToken: @unchecked Sendable {
+  private let lock = NSLock()
+  private var token: (any NSObjectProtocol)?
+
+  init(reason: String) {
+    token = ProcessInfo.processInfo.beginActivity(
+      options: [
+        .userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled,
+        .automaticTerminationDisabled,
+      ],
+      reason: reason
+    )
+  }
+
+  deinit {
+    end()
+  }
+
+  func end() {
+    let active = lock.withLock { () -> (any NSObjectProtocol)? in
+      defer { token = nil }
+      return token
+    }
+    if let active {
+      ProcessInfo.processInfo.endActivity(active)
+    }
   }
 }

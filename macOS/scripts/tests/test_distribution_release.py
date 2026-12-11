@@ -14,10 +14,6 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
-VECTORS = (Path(__file__).resolve().parents[2]
-           / "Tests/AuroraAppleInstallerTrustCoreTests/Fixtures/legacy-testing-catalog-vectors.json")
-
-
 def delivery_model(profile, run="41"):
     """A model of the published development delivery lineage."""
     repository = {"fedora": "fedora-aurora", "arch": "alarm-aurora", "nixos": "nixos-aurora",
@@ -27,24 +23,6 @@ def delivery_model(profile, run="41"):
             "payloadArtifact": {"sourceURL": f"https://github.com/aurora-silicon/{repository}/releases/download/"
                                              f"payload-{profile}-{run}/{name}",
                                 "fileName": name, "sizeBytes": 1}}
-
-
-class LegacyTestingVectorTests(unittest.TestCase):
-    def test_undeclared_testing_vectors_match_the_app(self):
-        # ReleaseChannelAvailabilityTests runs the same vectors through
-        # ReleaseCatalogChannelPolicy.validate, so both accept the same catalogs.
-        cases = json.loads(VECTORS.read_text())["cases"]
-        self.assertTrue(cases)
-        for case in cases:
-            with self.subTest(case=case["name"]):
-                catalog = {"schemaVersion": 5, "sequence": 1, "models": case["models"]}
-                self.assertEqual(module.is_legacy_testing_catalog(catalog, set(module.PROFILES)),
-                                 case["acceptedAsTesting"])
-                if case["acceptedAsTesting"]:
-                    module.check_bundled_default(catalog, "testing", set(module.PROFILES), "vector")
-                else:
-                    with self.assertRaises(ValueError):
-                        module.check_bundled_default(catalog, "testing", set(module.PROFILES), "vector")
 
 
 class DistributionReleaseTests(unittest.TestCase):
@@ -80,10 +58,8 @@ class DistributionReleaseTests(unittest.TestCase):
                                        for channel in ("stable", "rc", "testing", "edge")}}
             (directory / "release.json").write_text(json.dumps(descriptor))
             (directory / "trust-root.ed25519.pub").write_bytes(self.public)
-            catalog = {"schemaVersion": 5, "sequence": 1, "models": [delivery_model(profile)]}
-            if profile in module.DEBIAN_PROFILES:
-                # Debian has no catalogs from before the channel field.
-                catalog["channel"] = "testing"
+            catalog = {"channel": "testing", "schemaVersion": 5, "sequence": 1,
+                       "models": [delivery_model(profile)]}
             (directory / "catalog.json").write_text(json.dumps(catalog))
             self.sign(directory)
         (release / "release.json").write_text(json.dumps(descriptor))
@@ -225,31 +201,22 @@ class DistributionReleaseTests(unittest.TestCase):
             descriptor["default_channel"] = channel
             path.write_text(json.dumps(descriptor))
 
-    def assert_refused_undeclared(self, profile, edit):
-        self.rewrite(profile, edit)
+    def test_an_undeclared_bundled_default_is_refused(self):
+        # Every channel's bundled default catalog must declare that channel,
+        # including Testing deliveries matching the former development lineage.
+        self.rewrite("fedora-kde", lambda catalog: catalog.pop("channel", None))
         output = self.root / "output"
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
-                ValueError, f"undeclared bundled catalog must be a Testing development delivery: {profile}"):
+                ValueError, "the bundled default catalog must declare testing: fedora-kde"):
             module.prepare(self.profiles, output, sealed=True)
         self.assertFalse(output.exists())
-
-    def test_an_undeclared_bundled_default_must_be_of_the_delivery_lineage(self):
-        # The app reads an undeclared catalog as Testing only when every model
-        # is of the published development delivery lineage.
-        def foreign(catalog):
-            catalog["models"][0]["payloadArtifact"]["sourceURL"] = "https://downloads.example.com/payload.zip"
-        self.assert_refused_undeclared("nixos-gnome", foreign)
-
-    def test_an_undeclared_bundled_default_of_only_disabled_macs_is_refused(self):
-        def disabled(catalog):
-            catalog["models"] = [{"deviceIdentifier": "apple,j274", "status": "disabled"}]
-        self.assert_refused_undeclared("arch-kde", disabled)
 
     def test_the_bundled_default_must_be_the_default_channel(self):
         self.set_default("stable")
         output = self.root / "output"
+        self.rewrite("fedora-gnome", lambda catalog: catalog.pop("channel", None))
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
-                ValueError, "undeclared bundled catalog"):
+                ValueError, "must declare stable"):
             module.prepare(self.profiles, output, sealed=True)
         self.declare("testing")
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(

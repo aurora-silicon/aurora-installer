@@ -52,7 +52,7 @@
     public private(set) var stagingProgress = [String: ArtifactStagingProgress]()
     public private(set) var journal = LiveInstallJournalModel()
     public private(set) var isBusy = false
-    private var isExecuting = false
+    public private(set) var isExecuting = false
     private var preservingStage1 = false
     /// The space chosen on the Partitions screen; kept across size changes.
     private var planTarget: InstallerPlanTarget?
@@ -60,7 +60,8 @@
     private var preservedSource: String?
     /// Reset's plan, used only to update that installation's boot loader.
     public private(set) var updatingBootLoader = false
-    private var operationID = UUID()
+    private(set) var operationID = UUID()
+    private(set) var latestStatusDetailSequence: UInt64 = 0
     public private(set) var planRevision = 0
     public private(set) var isEditingSize = false
     public private(set) var planNeedsCheck = false
@@ -160,6 +161,33 @@
     /// The approved plan the engine refused before changing the disk, kept so
     /// a re-plan can start from the size the person chose.
     private var refusedPlan: PlanDisplay?
+    private var installedAuroraBytes: UInt64?
+
+    /// The Startup Options volume name for Recovery instructions.
+    public var recoveryTargetVolumeName: String {
+      if updatingBootLoader,
+        let name = preservedSource.flatMap({ lastHost?.diskLayout?.row($0)?.name }), !name.isEmpty
+      {
+        return name
+      }
+      if let name = recoveryAccount?.target?.volumeName, !name.isEmpty {
+        return name
+      }
+      return "Aurora"
+    }
+
+    /// Size and short volume group ID for the target installation so the user
+    /// can confirm the exact Startup Options volume before shutting down.
+    public var recoveryTargetDetail: String? {
+      var parts: [String] = []
+      if let bytes = installedAuroraBytes, bytes > 0 {
+        parts.append(PlainLanguage.bytes(bytes))
+      }
+      if let uuid = recoveryAccount?.target?.groupUUID, !uuid.isEmpty {
+        parts.append("ID \(String(uuid.prefix(8)))")
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
     /// Identifies the running payload download watcher. A size change re-plans
     /// the same payload, so the download keeps going across it.
     private var prefetchID = UUID()
@@ -286,17 +314,40 @@
 
       do {
         if try environment.hasPendingInstallation() {
+          let currentOperation = operationID
           hasExecutionStarted = true
           isExecuting = true
           defer { isExecuting = false }
           installStartedAt = Date()
           phase = .installing(journal.display(startedAt: installStartedAt))
           let received = SessionJournalBuffer()
-          let restoration = try await environment.resumeInstallation { [weak self] chunk in
-            received.append(chunk)
-            Task { @MainActor in self?.drainJournal(received) }
-          }
+          let restoration = try await environment.resumeInstallation(
+            journal: { [weak self] chunk in
+              received.append(chunk)
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.drainJournal(received)
+              }
+            },
+            preparation: { [weak self] step in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.journal.prepare(helperStep: step)
+                self.showPreparation()
+              }
+            },
+            startedAt: { [weak self] started in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.installStartedAt = started
+                self.showPreparation()
+              }
+            },
+            statusDetail: makeStatusDetailHandler(operation: currentOperation)
+          )
+          guard operationID == currentOperation else { return }
           drainJournal(received)
+          operationID = UUID()
           switch restoration {
           case .completed(let completion):
             await route(completion)
@@ -470,6 +521,7 @@
       stopPrefetch()
       planNeedsCheck = false
       draftAllocationBytes = nil
+      installedAuroraBytes = nil
       isEditingSize = false
       allocationNotice = nil
       stagingProgress = [:]
@@ -822,8 +874,7 @@
         sheet: .presented(
           CredentialSheetContext(
             kind: plan.updatesBootLoader ? .updateBootLoader : .install,
-            bindingDigest: plan.bindingDigest,
-            mentionsBackgroundItem: helper.willInstall
+            bindingDigest: plan.bindingDigest
           )
         )
       )
@@ -840,8 +891,7 @@
       retrySheet = .presented(
         CredentialSheetContext(
           kind: .retryRecoveryAuthorization,
-          bindingDigest: "",
-          mentionsBackgroundItem: environment.helperStatus.willInstall
+          bindingDigest: ""
         )
       )
     }
@@ -917,6 +967,9 @@
       let currentOperation = operationID
       let receivedJournal = SessionJournalBuffer()
       let plan = approvedPlan
+      if let plan {
+        installedAuroraBytes = plan.auroraBytes
+      }
       let helper = environment.helperStatus
       // The sheet stays up, locked, while the helper checks the credentials.
       // The Install screen only appears once execution really starts (first
@@ -927,6 +980,7 @@
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
+      latestStatusDetailSequence = 0
       journal.preservesStage1 = plan?.preservesStage1 ?? preservingStage1
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
@@ -967,7 +1021,8 @@
               self.journal.prepare(helperStep: step)
               self.showPreparation()
             }
-          }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
         )
         guard operationID == currentOperation else { return }
         drainJournal(receivedJournal)
@@ -981,6 +1036,29 @@
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         await refreshPendingOptions(after: error)
       }
+    }
+
+    /// Builds a thread-safe `statusDetail` callback bound to `operation` that
+    /// assigns a strictly increasing sequence number before hopping to the main actor.
+    private func makeStatusDetailHandler(operation: UUID) -> @Sendable (String?) -> Void {
+      latestStatusDetailSequence = 0
+      let sequencer = SessionStatusDetailSequencer()
+      return { [weak self] detail in
+        let sequence = sequencer.next()
+        Task { @MainActor in
+          guard let self else { return }
+          self.applyStatusDetail(detail, sequence: sequence, operation: operation)
+        }
+      }
+    }
+
+    /// Applies a sequenced `statusDetail` update when it belongs to the active
+    /// operation and is newer than the last applied update.
+    func applyStatusDetail(_ detail: String?, sequence: UInt64, operation: UUID) {
+      guard operationID == operation, sequence > latestStatusDetailSequence else { return }
+      latestStatusDetailSequence = sequence
+      journal.updateStatusDetail(detail)
+      showPreparation()
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -1213,13 +1291,15 @@
               // No helper was there to look. Shutting down inspects again.
               recoveryAccount = nil
             }
-            phase = .awaitingRecovery(handoff)
+            phase = .awaitingRecovery(
+              resolvedHandoff(handoff, nextAction: completion.nextAction))
           } catch let error where Self.helperUnavailable(error) {
             // The installation finished. The helper that checks it is only
             // retiring, being replaced or busy, which is no failure of the
             // installation; shutting down inspects it again.
             recoveryAccount = nil
-            phase = .awaitingRecovery(handoff)
+            phase = .awaitingRecovery(
+              resolvedHandoff(handoff, nextAction: completion.nextAction))
           } catch {
             recoveryAccount = nil
             phase = .failed(
@@ -1242,6 +1322,21 @@
           )
         )
       }
+    }
+
+    private func resolvedHandoff(
+      _ handoff: HandoffDisplay, nextAction: InstallerNextAction
+    ) -> HandoffDisplay {
+      guard nextAction == .enterRecovery,
+        recoveryAccount?.target != nil || installedAuroraBytes != nil
+      else {
+        return handoff
+      }
+      return HandoffDisplay(
+        headline: handoff.headline,
+        steps: PlainLanguage.recoverySteps(
+          for: [], volumeName: recoveryTargetVolumeName, targetDetail: recoveryTargetDetail),
+        warning: handoff.warning)
     }
 
     /// The helper can't take a request right now: it is retiring after a
@@ -1375,12 +1470,14 @@
       environment.cancelPlanPreparation()
       planNeedsCheck = false
       draftAllocationBytes = nil
+      installedAuroraBytes = nil
       isEditingSize = false
       shutdownMessage = nil
       restartMessage = nil
       allocationNotice = nil
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1407,6 +1504,7 @@
       environment.discardApproval()
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1429,6 +1527,19 @@
       lock.withLock {
         defer { chunks.removeAll(keepingCapacity: true) }
         return chunks
+      }
+    }
+  }
+  /// Assigns strictly increasing per-operation sequence numbers synchronously on
+  /// callback threads so out-of-order main-actor tasks drop stale status details.
+  final class SessionStatusDetailSequencer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+
+    func next() -> UInt64 {
+      lock.withLock {
+        sequence += 1
+        return sequence
       }
     }
   }

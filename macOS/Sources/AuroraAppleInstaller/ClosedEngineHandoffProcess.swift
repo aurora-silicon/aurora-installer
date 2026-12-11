@@ -40,6 +40,8 @@
     private let restoreImage: URL
     private let recoveryTemplate: URL?
     private let stubOverride: StubOverrideChoice?
+    private let developerInstallMode: DeveloperInstallMode?
+    private let developerStubName: String?
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
@@ -54,9 +56,13 @@
       restoreImage: URL = RestoreImageHelper.bundledURL(),
       recoveryTemplate: URL? = Bundle.main.bundleURL.appendingPathComponent(
         "Contents/Resources/RecoveryTemplate/" + InstallerProductIdentity.recoveryAppBundleName),
-      stubOverride: StubOverrideChoice? = nil
+      stubOverride: StubOverrideChoice? = nil,
+      developerInstallMode: DeveloperInstallMode? = nil,
+      developerStubName: String? = nil
     ) {
       self.stubOverride = stubOverride
+      self.developerInstallMode = developerInstallMode
+      self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.assets = assets
       self.handoffDirectory = handoffDirectory
       self.submitter = submitter
@@ -76,6 +82,8 @@
             restoreImage: restoreImage,
             recoveryTemplate: recoveryTemplate,
             stubOverride: stubOverride,
+            developerInstallMode: developerInstallMode,
+            developerStubName: developerStubName,
             in: handoffDirectory
           )
         }
@@ -106,6 +114,8 @@
       restoreImage: URL,
       recoveryTemplate: URL?,
       stubOverride: StubOverrideChoice?,
+      developerInstallMode: DeveloperInstallMode?,
+      developerStubName: String?,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -169,7 +179,9 @@
       let identityURL = pending.appendingPathComponent("identity.json")
       let manifestURL = pending.appendingPathComponent("manifest.json")
       try writePrivateJSON(
-        EngineExecutionRequest(invocation: invocation, stubOverride: stubOverride),
+        EngineExecutionRequest(
+          invocation: invocation, stubOverride: stubOverride,
+          developerInstallMode: developerInstallMode, developerStubName: developerStubName),
         to: requestURL
       )
       try writePrivateJSON(
@@ -420,8 +432,13 @@
     /// Present only for a fresh installation with a developer stub pick, so
     /// every other request keeps its exact keys.
     let stubOverride: StubOverrideChoice?
+    let developerInstallMode: DeveloperInstallMode?
+    let developerStubName: String?
 
-    init(invocation: ClosedEngineInvocation, stubOverride: StubOverrideChoice?) {
+    init(
+      invocation: ClosedEngineInvocation, stubOverride: StubOverrideChoice?,
+      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil
+    ) {
       let plan = invocation.plan
       operation =
         plan.candidateKind == "reinstall"
@@ -437,6 +454,8 @@
       engineVersion = plan.engineVersion
       requiredHumanSteps = plan.requiredHumanSteps
       self.stubOverride = operation == "install" ? stubOverride : nil
+      self.developerInstallMode = operation == "install" ? developerInstallMode : nil
+      self.developerStubName = operation == "install" ? developerStubName : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -453,6 +472,8 @@
       case engineVersion = "engine_version"
       case requiredHumanSteps = "required_human_steps"
       case stubOverride = "stub_override"
+      case developerInstallMode = "developer_install_mode"
+      case developerStubName = "developer_stub_name"
     }
   }
 

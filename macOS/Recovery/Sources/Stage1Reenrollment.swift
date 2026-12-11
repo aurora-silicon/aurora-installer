@@ -56,6 +56,7 @@ extension Stage1Reenrollment {
     let enrolled =
       receipt["stage1SHA256"] as? String == staged && receipt["stage2Path"] as? String == stage2Path
       && receipt["mode"] as? String == bootMode
+      && receipt["executeWindowSize"] as? UInt64 == mode.executeWindowSize
     return enrolled
       ? nil : Stage1Reenrollment(mode: mode, stage1SHA256: staged, stage2Path: stage2Path)
   }
@@ -80,8 +81,10 @@ extension Stage1Reenrollment {
       stage2Path == AuraStage1Format.stage2Path(executeWindow: mode == .macho)
     else { throw Stage1ReenrollmentError.wrongTarget }
     let hash = RecoveryDigest.sha256(stage1)
+    // A padded mode recorded without its window was enrolled before padding.
     if receipt["stage1SHA256"] as? String == hash, receipt["stage2Path"] as? String == stage2Path,
-      receipt["mode"] as? String == mode.rawValue
+      receipt["mode"] as? String == mode.rawValue,
+      receipt["executeWindowSize"] as? UInt64 == mode.executeWindowSize
     {
       return nil
     }
