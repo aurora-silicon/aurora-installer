@@ -134,7 +134,7 @@ def parse_bless_volumes(text):
 def check_stage1_alignment(inspect_text, target=TARGET):
     """Refuse non-16 KiB-aligned Stage 1 payloads when targeting firmware >= 26.
 
-    Matches aurora-stub's check_fuos_alignment (adopted from malik-na/apfs@b367c142).
+    Matches aurora-stub's check_fuos_alignment (adopted from malik-na/apfs@57d2a18c).
     """
     if number(target)[0] < 26:
         return
@@ -290,9 +290,35 @@ class Upgrade:
             mode = "temporary default during Recovery" if self.switch_default else "already default"
             print(f'Fallback volume  "{self.fallback}" ({mode})')
 
+    def _verify_backup(self, dev, path):
+        a, b = hashlib.sha256(), hashlib.sha256()
+        try:
+            with subprocess.Popen(
+                ["zstd", "-qdc", path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as whole:
+                for chunk in iter(lambda: whole.stdout.read(4 << 20), b""):
+                    a.update(chunk)
+                rc = whole.wait()
+            if rc != 0:
+                return False
+            with open(dev, "rb") as f:
+                for chunk in iter(lambda: f.read(4 << 20), b""):
+                    b.update(chunk)
+        except OSError:
+            return False
+        return a.digest() == b.digest()
+
     def _backup_device(self, dev, path):
         if os.path.exists(path):
-            print(f"Backup           {path} (kept from before)")
+            print(f"Verifying existing backup {path} ...")
+            if not self._verify_backup(dev, path):
+                raise Stop(
+                    f"existing backup {path} failed verification (corrupt or does not match {dev}); "
+                    "remove or move it aside and retry. Nothing was changed."
+                )
+            print(f"Backup           {path} (verified, kept from before)")
             return
         size = int(out("blockdev", "--getsize64", dev))
         st = os.statvfs(self.backups)
@@ -300,18 +326,21 @@ class Upgrade:
             raise Stop(f"not enough free disk space for a backup in {self.backups}. Nothing was changed.")
         print(f"Backing up {dev} to {path} ...")
         tmp = path + ".part"
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
-            with open(dev, "rb") as d:  # zstd refuses a block device's name
-                subprocess.run(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
-        a, b = hashlib.sha256(), hashlib.sha256()
-        with subprocess.Popen(["zstd", "-qdc", tmp], stdout=subprocess.PIPE) as whole:
-            for chunk in iter(lambda: whole.stdout.read(4 << 20), b""):
-                a.update(chunk)
-            with open(dev, "rb") as f:
-                for chunk in iter(lambda: f.read(4 << 20), b""):
-                    b.update(chunk)
-            rc = whole.wait()
-        if rc or a.digest() != b.digest():
+        try:
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                with open(dev, "rb") as d:  # zstd refuses a block device's name
+                    subprocess.run(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
+        except (OSError, subprocess.CalledProcessError) as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise Stop(f"could not create backup {path}: {e}. Nothing was changed.")
+        if not self._verify_backup(dev, tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             raise Stop("the backup does not read back. Nothing was changed.")
         os.rename(tmp, path)
 
@@ -366,25 +395,35 @@ class Upgrade:
         try:
             if self.switch_default:
                 print(f'Setting temporary default startup volume to "{self.fallback}" ...')
-                self.set_default_volume(self.fallback)
+                # Record before writing NVRAM so an uncertain write or failed
+                # read-back still knows the startup default may need restoring.
                 state["switched_default"] = True
                 self.save_state(state)
+                self.set_default_volume(self.fallback)
             if self.run("policy-retire", "--from-this-stub", "--commit"):
                 raise Stop("could not prepare the startup policy for Recovery")
             state["retired_policy"] = True
             self.save_state(state)
         except Stop as e:
             print(f"\nPrepare step failed ({e}); putting everything back.")
+            # Roll back firmware first so a rollback failure keeps the fallback
+            # default selected rather than pointing back at an un-restored stub.
+            self._rollback_staging()
             if state["switched_default"] and state["original_default"]:
                 try:
                     self.set_default_volume(state["original_default"])
                     state["switched_default"] = False
-                except Stop:
-                    print(f'WARNING: could not restore default startup volume to "{state["original_default"]}"',
-                          file=sys.stderr)
-            self._rollback_staging()
+                    self.save_state(state)
+                except Stop as restore_err:
+                    raise Stop(
+                        f'the old firmware is back, but could not restore default startup volume '
+                        f'to "{state["original_default"]}" ({restore_err}); recovery state kept '
+                        f'in {self.state_path()}. Run `sudo aurora-upgrade --cancel` to finish restoring.'
+                    )
             self.remove_state()
-            raise Stop("the upgrade was not made; the old firmware and startup volume are back")
+            if self.switch_default:
+                raise Stop("the upgrade was not made; the old firmware and startup volume are back")
+            raise Stop("the upgrade was not made; the old firmware is back")
         print(RECOVERY_STEPS.format(name=self.name, target=TARGET))
         return 0
 
@@ -396,14 +435,18 @@ class Upgrade:
                            f"the backups are in {self.backups}")
             state["retired_policy"] = False
             self.save_state(state)
+        rc = self.run("rollback", "--commit")
+        if rc != 0:
+            raise Stop(
+                "could not put the old firmware back; keeping the current default startup volume "
+                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+            )
         if state.get("switched_default") and state.get("original_default"):
             self.set_default_volume(state["original_default"])
             state["switched_default"] = False
             self.save_state(state)
-        rc = self.run("rollback", "--commit")
-        if rc == 0:
-            self.remove_state()
-        return rc
+        self.remove_state()
+        return 0
 
     def dry_run(self):
         self.check()

@@ -82,6 +82,9 @@ class FakeEnv:
         self.stub_rcs = dict(stub_rcs or {})
         self.stub_calls = []
         self.bless_calls = []
+        self.events = []
+        self.get_boot_queue = []
+        self.set_boot_fail_on = set()
 
     def fake_out(self, *cmd):
         if cmd[0] == "lsblk":
@@ -94,6 +97,11 @@ class FakeEnv:
         if cmd[0] == "aurora-bless":
             self.bless_calls.append(list(cmd))
             if "--get-boot" in cmd:
+                if self.get_boot_queue:
+                    nxt = self.get_boot_queue.pop(0)
+                    if isinstance(nxt, BaseException):
+                        raise nxt
+                    return nxt + "\n"
                 return self.default_vol + "\n"
             if "--list-volumes" in cmd:
                 return self.volumes
@@ -103,6 +111,8 @@ class FakeEnv:
         if cmd[0] == "aurora-stub":
             sub = cmd[1]
             self.stub_calls.append(list(cmd))
+            if sub != "inspect":
+                self.events.append(("stub", sub))
             if sub == "inspect":
                 return subprocess_result(0, self.inspect_text)
             rc = self.stub_rcs.get(sub, 0)
@@ -111,7 +121,11 @@ class FakeEnv:
             self.bless_calls.append(list(cmd))
             if "--set-boot" in cmd:
                 idx = cmd.index("--set-boot") + 1
-                self.default_vol = cmd[idx]
+                target = cmd[idx]
+                self.events.append(("bless-set", target))
+                if target in self.set_boot_fail_on:
+                    return subprocess_result(1, "")
+                self.default_vol = target
             return subprocess_result(0, "")
         if cmd[0] == "zstd":
             return real_subprocess_run(cmd, **kw)
@@ -243,12 +257,15 @@ class FlowTests(unittest.TestCase):
             self.assertTrue(state["retired_policy"])
             self.assertEqual(state["original_default"], "Aurora")
 
-            # Now --cancel restores policy, restores original default, rolls back firmware, removes state
+            # Now --cancel restores policy, rolls back firmware, then restores original default
             env.stub_calls.clear()
+            env.events.clear()
             rc, _ = self._run(env, ["--cancel"])
             self.assertEqual(rc, 0)
-            cancel_subs = [c[1] for c in env.stub_calls if c[1] != "inspect"]
-            self.assertEqual(cancel_subs, ["policy-restore", "rollback"])
+            self.assertEqual(
+                env.events,
+                [("stub", "policy-restore"), ("stub", "rollback"), ("bless-set", "Aurora")],
+            )
             self.assertEqual(env.default_vol, "Aurora")
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
@@ -260,6 +277,122 @@ class FlowTests(unittest.TestCase):
             self.assertIn("Nothing was changed", str(ctx.exception))
             self.assertFalse(env.backup_dir.exists())
 
+    def test_upgrade_refuses_truncated_or_mismatched_reused_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir.mkdir()
+            stub_bak = env.backup_dir / f"{CONTAINER}-26.6.2.img.zst"
+            # Truncated / corrupt zstd archive
+            stub_bak.write_bytes(b"\x28\xb5\x2f\xfdtruncated")
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, [])
+            self.assertIn("failed verification", str(ctx.exception))
+            self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
+            self.assertFalse(any("--set-boot" in c for c in env.bless_calls))
+
+            # Valid zstd archive whose content does not match the device
+            real_subprocess_run(
+                ["zstd", "-f", "-q", "-o", str(stub_bak)],
+                input=b"WRONG-DATA" * 128,
+                check=True,
+            )
+            env.stub_calls.clear()
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, [])
+            self.assertIn("failed verification", str(ctx.exception))
+            self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
+
+    def test_upgrade_accepts_verified_reused_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir.mkdir()
+            for dev, name in [
+                (env.stub_img, f"{CONTAINER}-26.6.2.img.zst"),
+                (env.isc_img, f"{CONTAINER}-isc-26.6.2.img.zst"),
+            ]:
+                with open(dev, "rb") as src, open(env.backup_dir / name, "wb") as dst:
+                    real_subprocess_run(["zstd", "-q", "-c"], stdin=src, stdout=dst, check=True)
+            rc, text = self._run(env, [])
+            self.assertEqual(rc, 0)
+            self.assertIn("verified, kept from before", text)
+
+    def test_upgrade_default_readback_failure_restores_default_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            # 1st --get-boot (preflight check): "Aurora"
+            # 2nd --get-boot (read-back after switching to Macintosh HD): fails
+            # 3rd --get-boot (read-back after restoring Aurora): "Aurora"
+            env.get_boot_queue = [
+                "Aurora",
+                UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"]),
+                "Aurora",
+            ]
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, [])
+            self.assertIn("old firmware and startup volume are back", str(ctx.exception))
+            self.assertEqual(env.default_vol, "Aurora")
+            self.assertEqual(
+                env.events,
+                [
+                    ("stub", "update-firmware"),
+                    ("bless-set", "Macintosh HD"),
+                    ("stub", "rollback"),
+                    ("bless-set", "Aurora"),
+                ],
+            )
+            self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_upgrade_failed_default_restore_keeps_state_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})
+            env.set_boot_fail_on.add("Aurora")
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, [])
+            msg = str(ctx.exception)
+            self.assertIn("could not restore default startup volume", msg)
+            self.assertIn("recovery state kept", msg)
+            self.assertNotIn("startup volume are back", msg)
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            state = json.loads((env.backup_dir / f"{CONTAINER}-state.json").read_text())
+            self.assertTrue(state["switched_default"])
+            self.assertFalse(state["retired_policy"])
+            self.assertEqual(state["original_default"], "Aurora")
+
+            # Retrying --cancel once aurora-bless works completes the restore
+            env.set_boot_fail_on.clear()
+            env.stub_rcs.clear()
+            rc, _ = self._run(env, ["--cancel"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(env.default_vol, "Aurora")
+            self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_upgrade_prepare_rollback_failure_keeps_fallback_selected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, stub_rcs={"policy-retire": 1, "rollback": 1})
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, [])
+            self.assertIn("old firmware could not be put back", str(ctx.exception))
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            rc, _ = self._run(env, [])
+            self.assertEqual(rc, 0)
+            self.assertEqual(env.default_vol, "Macintosh HD")
+
+            env.stub_rcs["rollback"] = 1
+            env.events.clear()
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            self.assertIn("keeping the current default startup volume", str(ctx.exception))
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            self.assertEqual(env.events, [("stub", "policy-restore"), ("stub", "rollback")])
+            state = json.loads((env.backup_dir / f"{CONTAINER}-state.json").read_text())
+            self.assertTrue(state["switched_default"])
+            self.assertFalse(state["retired_policy"])
+
     def test_upgrade_retire_failure_restores_default_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})
@@ -267,8 +400,16 @@ class FlowTests(unittest.TestCase):
                 self._run(env, [])
             self.assertIn("old firmware and startup volume are back", str(ctx.exception))
             self.assertEqual(env.default_vol, "Aurora")
-            subs = [c[1] for c in env.stub_calls if c[1] != "inspect"]
-            self.assertEqual(subs, ["update-firmware", "policy-retire", "rollback"])
+            self.assertEqual(
+                env.events,
+                [
+                    ("stub", "update-firmware"),
+                    ("bless-set", "Macintosh HD"),
+                    ("stub", "policy-retire"),
+                    ("stub", "rollback"),
+                    ("bless-set", "Aurora"),
+                ],
+            )
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
     def test_upgrade_staging_failure_rolls_back_without_touching_default(self):
