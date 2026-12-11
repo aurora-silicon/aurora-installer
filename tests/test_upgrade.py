@@ -31,6 +31,8 @@ CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
 
 def sample_inspect(
     *,
+    container_mb=3814,
+    free_mb=2431,
     state="installed: normal Linux boot",
     boot_bin_aligned="yes",
     enrolled_line=(
@@ -41,7 +43,7 @@ def sample_inspect(
     journal="journal /var/lib/aurora-stub/test.journal: no update in progress",
 ):
     return "\n".join([
-        f"container {CONTAINER}: 3814 MB, 2431 MB free, checkpoint 1832",
+        f"container {CONTAINER}: {container_mb} MB, {free_mb} MB free, checkpoint 1832",
         f"volume group {VGID}",
         '  System   slot 1 "Aurora" 55A10B28-A674-49C4-8197-2F57012A9E04: unsealed, unencrypted, case-insensitive; writable',
         f"state: {state}",
@@ -85,13 +87,29 @@ class FakeEnv:
         self.events = []
         self.get_boot_queue = []
         self.set_boot_fail_on = set()
+        self.parent_disk = None
+        self.sfdisk_json = None
+        self.sfdisk_dump = None
+        self.sfdisk_writes = []
+        self.apfuse_calls = []
+        self.post_grow_inspect_text = None
+        self._grew = False
 
     def fake_out(self, *cmd):
         if cmd[0] == "lsblk":
+            if "PKNAME" in cmd:
+                if self.parent_disk:
+                    return f"{self.parent_disk}\n"
+                return "\n"
             return (
                 f"{self.isc_img} {UG.ISC_TYPE}\n"
                 f"{self.stub_img} {UG.APFS_TYPE}\n"
             )
+        if cmd[0] == "sfdisk":
+            if "--json" in cmd:
+                return json.dumps(self.sfdisk_json)
+            if "-d" in cmd:
+                return self.sfdisk_dump
         if cmd[0] == "blockdev":
             return str(Path(cmd[2]).stat().st_size) + "\n"
         if cmd[0] == "aurora-bless":
@@ -114,7 +132,8 @@ class FakeEnv:
             if sub != "inspect":
                 self.events.append(("stub", sub))
             if sub == "inspect":
-                return subprocess_result(0, self.inspect_text)
+                text = self.post_grow_inspect_text if (self._grew and self.post_grow_inspect_text) else self.inspect_text
+                return subprocess_result(0, text)
             rc = self.stub_rcs.get(sub, 0)
             return subprocess_result(rc, "")
         if cmd[0] == "aurora-bless":
@@ -126,6 +145,21 @@ class FakeEnv:
                 if target in self.set_boot_fail_on:
                     return subprocess_result(1, "")
                 self.default_vol = target
+            return subprocess_result(0, "")
+        if cmd[0] == "sfdisk":
+            self.sfdisk_writes.append(kw.get("input", ""))
+            self.events.append(("sfdisk", cmd[-1]))
+            return subprocess_result(0, "")
+        if cmd[0] == "partx":
+            self.events.append(("partx", cmd[-1]))
+            return subprocess_result(0, "")
+        if cmd[0] == "blockdev":
+            return subprocess_result(0, "")
+        if cmd[0] == "apfuse":
+            self.apfuse_calls.append(list(cmd))
+            self.events.append(("apfuse", cmd[1]))
+            if cmd[1] == "resize":
+                self._grew = True
             return subprocess_result(0, "")
         if cmd[0] == "zstd":
             return real_subprocess_run(cmd, **kw)
@@ -181,14 +215,83 @@ class PureHelperTests(unittest.TestCase):
             UG.check_stage1_alignment(bad_enrolled, "27.2")
         self.assertIn("not 16 KiB aligned", str(ctx.exception))
 
-        # Unaligned boot.bin
-        bad_boot_bin = sample_inspect(boot_bin_aligned="no")
-        with self.assertRaises(UG.Stop) as ctx:
-            UG.check_stage1_alignment(bad_boot_bin, "27.2")
-        self.assertIn("not 16 KiB aligned", str(ctx.exception))
+        # Unaligned boot.bin (both lowercase and aurora-stub's uppercase NO)
+        for marker in ("no", "NO"):
+            bad_boot_bin = sample_inspect(boot_bin_aligned=marker)
+            with self.assertRaises(UG.Stop) as ctx:
+                UG.check_stage1_alignment(bad_boot_bin, "27.2")
+            self.assertIn("not 16 KiB aligned", str(ctx.exception))
 
         # Pre-26 target ignores alignment requirement
         UG.check_stage1_alignment(bad_enrolled, "14.8.3")
+
+    def test_parse_container_space(self):
+        self.assertEqual(UG.parse_container_space(sample_inspect(container_mb=2384, free_mb=162)), (2384, 162))
+        self.assertEqual(UG.parse_container_space("unrelated output"), (None, None))
+
+    def test_plan_stub_growth_adjacent_relocate_and_none(self):
+        # 4096-byte sectors (Apple NVMe); 8 GiB = 2,097,152 sectors
+        # Case 1: adjacent free space immediately after p7
+        adj = {
+            "partitiontable": {
+                "device": "/dev/nvme0n1",
+                "sectorsize": 4096,
+                "firstlba": 6,
+                "lastlba": 120_000_000,
+                "partitions": [
+                    {"node": "/dev/nvme0n1p7", "start": 89_577_478, "size": 610_304},
+                    {"node": "/dev/nvme0n1p8", "start": 95_000_000, "size": 128_000},
+                ],
+            }
+        }
+        p1 = UG.plan_stub_growth(adj, "/dev/nvme0n1p7", 8192 << 20)
+        self.assertEqual(p1["mode"], "grow-in-place")
+        self.assertEqual(p1["new_start"], 89_577_478)
+        self.assertEqual(p1["new_size"], 2_097_152)
+        self.assertEqual(p1["part_index"], 7)
+
+        # Case 2: p7 boxed between p6 and p8, 8 GiB free extent after p10 (Neo J700 layout)
+        boxed = {
+            "partitiontable": {
+                "device": "/dev/nvme0n1",
+                "sectorsize": 4096,
+                "firstlba": 6,
+                "lastlba": 122_142_679,
+                "partitions": [
+                    {"node": "/dev/nvme0n1p1", "start": 6, "size": 140_794},
+                    {"node": "/dev/nvme0n1p2", "start": 140_800, "size": 66_859_200},
+                    {"node": "/dev/nvme0n1p6", "start": 67_000_000, "size": 22_577_478},
+                    {"node": "/dev/nvme0n1p7", "start": 89_577_478, "size": 610_304},
+                    {"node": "/dev/nvme0n1p8", "start": 90_187_782, "size": 128_000},
+                    {"node": "/dev/nvme0n1p9", "start": 90_315_782, "size": 262_394},
+                    {"node": "/dev/nvme0n1p10", "start": 90_578_176, "size": 28_152_064},
+                    {"node": "/dev/nvme0n1p11", "start": 120_827_420, "size": 1_310_720},
+                ],
+            }
+        }
+        p2 = UG.plan_stub_growth(boxed, "/dev/nvme0n1p7", 8192 << 20)
+        self.assertEqual(p2["mode"], "relocate-and-grow")
+        self.assertEqual(p2["new_start"], 118_730_240)
+        self.assertEqual(p2["new_size"], 2_097_152)
+        self.assertEqual(p2["part_index"], 7)
+
+        # Case 3: no 8 GiB free extent anywhere on disk
+        tight = {
+            "partitiontable": {
+                "device": "/dev/nvme0n1",
+                "sectorsize": 4096,
+                "firstlba": 6,
+                "lastlba": 92_000_000,
+                "partitions": [
+                    {"node": "/dev/nvme0n1p1", "start": 6, "size": 89_577_472},
+                    {"node": "/dev/nvme0n1p7", "start": 89_577_478, "size": 610_304},
+                    {"node": "/dev/nvme0n1p8", "start": 90_187_782, "size": 1_800_000},
+                ],
+            }
+        }
+        p3 = UG.plan_stub_growth(tight, "/dev/nvme0n1p7", 8192 << 20)
+        self.assertEqual(p3["mode"], "none")
+        self.assertEqual(p3["reason"], "no-free-extent")
 
 
 class FlowTests(unittest.TestCase):
@@ -433,6 +536,71 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(env.default_vol, "Aurora Linux")
             self.assertFalse(any("--set-boot" in c for c in env.bless_calls))
+
+    def test_cramped_stub_refuses_without_grow_flag_and_relocates_with_grow_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(
+                tmp,
+                inspect_text=sample_inspect(container_mb=2384, free_mb=162),
+            )
+            disk_img = Path(tmp) / "nvme0n1.img"
+            disk_img.write_bytes(b"\0" * (16 << 20))
+            env.parent_disk = str(disk_img)
+            stub_node = str(env.stub_img)
+            env.sfdisk_json = {
+                "partitiontable": {
+                    "device": str(disk_img),
+                    "sectorsize": 4096,
+                    "firstlba": 6,
+                    "lastlba": 2_000_000,
+                    "partitions": [
+                        {"node": stub_node, "start": 10, "size": 1},
+                        {"node": f"{disk_img}p8", "start": 11, "size": 245},
+                    ],
+                }
+            }
+            env.sfdisk_dump = (
+                f"label: gpt\n"
+                f"device: {disk_img}\n"
+                f"{stub_node} : start=          10, size=           1, type=7C3457EF-0000-11AA-AA11-00306543ECAC, uuid=AA65F64B-C3C4-4496-82A1-381CEBC71DF5\n"
+                f"{disk_img}p8 : start=          11, size=         245, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B\n"
+            )
+            env.post_grow_inspect_text = sample_inspect(container_mb=4096, free_mb=3500)
+
+            # Without --grow-stub: refuses cleanly and explains how to grow in place
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--check"])
+            self.assertIn("--grow-stub", str(ctx.exception))
+            self.assertIn("only 162 MB free", str(ctx.exception))
+
+            # With --grow-stub --check: prints plan, writes nothing
+            rc, text = self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Grow plan        relocate-and-grow", text)
+            self.assertEqual(env.sfdisk_writes, [])
+
+            # Full upgrade with --grow-stub: copies verbatim + verifies SHA, updates only stub's start/size,
+            # resizes APFS container, verifies identity, then stages and retires policy
+            rc, text = self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertEqual(rc, 0)
+            with open(disk_img, "rb") as f:
+                f.seek(256 * 4096)
+                copied = f.read(4096)
+            self.assertEqual(copied, env.stub_img.read_bytes())
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk").exists())
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertIn("start=256", env.sfdisk_writes[0])
+            self.assertIn("size=1048576", env.sfdisk_writes[0])
+            self.assertIn("uuid=AA65F64B-C3C4-4496-82A1-381CEBC71DF5", env.sfdisk_writes[0])
+            self.assertEqual(
+                env.apfuse_calls,
+                [
+                    ["apfuse", "resize", "1048576", stub_node],
+                    ["apfuse", "space", "--check-allocation", stub_node],
+                ],
+            )
+            self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
+            self.assertIn("System Fallback Recovery", text)
 
 
 if __name__ == "__main__":
