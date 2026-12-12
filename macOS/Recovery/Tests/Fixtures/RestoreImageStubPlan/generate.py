@@ -140,7 +140,7 @@ def separators_alone(path):
 def safe(path):
     """The main installer's safeRelative: UTF-8 bytes, and every '/' a Character of its own."""
     b = path.encode()
-    return (b != b"" and not any(c in b for c in b"\\\0\r\n")
+    return (0 < len(b) <= 4096 and not any(c in b for c in b"\\\0\r\n")
             and all(p not in (b"", b".", b"..") for p in b.split(b"/"))
             and separators_alone(path))
 
@@ -280,6 +280,10 @@ cases = [
         {"ProductVersion": "26.6.1", "ProductUserVisibleVersion": "26.6.1"}), "file", True)})),
     case("restore-path-climbs", lambda m: m.update({"usr/standalone/bootcaches.plist": (
         plistlib.dumps({"bless2": {"RestoreBundlePath": "./../Restore"}}), "file", True)})),
+    # The restore path fits in 4095 bytes but appending the first file exceeds 4096.
+    case("restore-destination-too-long", lambda m: m.update({"usr/standalone/bootcaches.plist": (
+        plistlib.dumps({"bless2": {"RestoreBundlePath": "/".join(["x" * 255] * 16)}}),
+        "file", True)})),
     case("link-climbs", lambda m: m.update(
         {BOOT + "/Frameworks/Boot.framework/Boot": (b"../../../../x", "link", False)})),
     case("link-to-unselected", lambda m: m.update(

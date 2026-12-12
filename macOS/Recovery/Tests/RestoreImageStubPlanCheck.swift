@@ -313,6 +313,8 @@ import Foundation
       ("a/b", true), ("a/b\u{301}", true), ("a\u{301}/b", true), ("a/\u{301}b", false),
       ("a\u{600}/b", false), ("a/../b", false), ("a//b", false), ("./a", false), ("a\\b", false),
       ("a/b\r", false), ("", false),
+      (String(repeating: "é", count: 2048), true),
+      (String(repeating: "é", count: 2048) + "a", false),
     ] {
       expect(
         RestoreImageDirectory.safeRelative(Array(path.utf8)) == safe,
