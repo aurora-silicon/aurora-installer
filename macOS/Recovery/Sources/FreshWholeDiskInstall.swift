@@ -206,6 +206,17 @@ enum FreshWholeDiskInstall {
 
   // MARK: Journal
 
+  /// The verified bytes identify an image even if its download URL changes.
+  struct ImagePin: Codable, Equatable {
+    let size: UInt64
+    let sha256: String
+
+    init(_ image: FreshWholeDiskImage) {
+      size = image.size
+      sha256 = image.sha256.lowercased()
+    }
+  }
+
   /// The disk, the macOS partition it removes, the planned rows, which
   /// partitions this installation made and which contents are written.
   /// 0600, written whole with a rename, synced with its directory.
@@ -215,6 +226,9 @@ enum FreshWholeDiskInstall {
     var macOSPartitionUUID: String?
     var rows: [[UInt64]]
     var written: [String] = []
+    /// Older journals have no pins. They can resume only before either
+    /// image is marked written. An unfinished image can still be retried.
+    var imagePins: [String: ImagePin]?
     /// The GPT UUID of each partition this installation made, by role. Only
     /// these partitions are ever formatted or written.
     var created: [String: String] = [:]
@@ -245,6 +259,7 @@ enum FreshWholeDiskInstall {
       if journal.created[role] == nil, journal.intent == role, !journal.before.contains(made.uuid) {
         journal.created[role] = made.uuid
         journal.written.removeAll { $0 == role }
+        journal.imagePins?.removeValue(forKey: role)
         continue
       }
       // The journal moves onto the startup container as soon as it is
@@ -655,6 +670,18 @@ enum FreshWholeDiskInstall {
             "The installation journal at \(place.path) is for another plan or disk. Nothing was changed."
         )
       }
+      // Check both roles before saving a journal or changing the disk. A
+      // completed partition may already be in use and must never be rewritten.
+      for role in [FreshWholeDiskRole.boot, .root] {
+        let image = role == .boot ? boot : root
+        let expected = saved.written.contains(role.rawValue) ? ImagePin(image) : nil
+        guard saved.imagePins?[role.rawValue] == expected else {
+          throw FreshWholeDiskRefusal(
+            message:
+              "The installation journal doesn’t confirm the size and SHA-256 of this release’s \(role.rawValue).img. Nothing was changed."
+          )
+        }
+      }
       journal = saved
       log("Resuming the installation from its journal at \(place.path).")
     } else {
@@ -724,8 +751,12 @@ enum FreshWholeDiskInstall {
             log("Formatting \(part.identifier) as the EFI partition.")
             _ = try run(tools.newfsMSDOS, arguments + ["/dev/r" + part.identifier])
           case .boot, .root:
-            log("Writing \(role == .boot ? "boot.img" : "root.img") to \(part.identifier).")
-            try write(role == .boot ? boot : root, to: part, tools: tools) { _ in }
+            let image = role == .boot ? boot : root
+            log("Writing \(role.rawValue).img to \(part.identifier).")
+            try write(image, to: part, tools: tools) { _ in }
+            var pins = journal.imagePins ?? [:]
+            pins[role.rawValue] = ImagePin(image)
+            journal.imagePins = pins
           case .stub:
             break
           }

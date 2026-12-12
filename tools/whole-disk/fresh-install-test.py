@@ -24,6 +24,7 @@ import os
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("fit", os.path.join(HERE, "fresh-image-test.py"))
@@ -146,6 +147,58 @@ def check_done(disk, label):
     return [(t, x["first"], x["last"]) for t, x in zip(types, ents)]
 
 
+def refuse_pin(binary, d, disk, request, role, label):
+    """A completed role must match before any command, image or journal write."""
+    def snapshot():
+        journals = [Path(d, "journal.json"), *map(Path, durable(d))]
+        return (state(d)["log"], os.stat(disk.path).st_mtime_ns,
+                {path: path.read_bytes() for path in journals if path.exists()})
+
+    Path(d, "request.json").write_text(json.dumps(request))
+    before = snapshot()
+    p = install(binary, d, disk, phrase="")
+    if p.returncode != 2 or role + ".img" not in p.stderr or snapshot() != before:
+        fail(f"{label}: {p.returncode} {p.stdout} {p.stderr}")
+
+
+def check_image_pins(binary, d, disk, lines):
+    request = Path(d, "request.json")
+    req = json.loads(request.read_text())
+    working = Path(d, "journal.json")
+    saved = Path(durable(d)[0])
+    original = saved.read_bytes()
+    # The two fixtures have different data and valid pins for the same size.
+    # Swap one at a time without changing the requested partition layout.
+    restart(d)
+    refuse_pin(binary, d, disk, dict(req, root=req["boot"]), "root", "different root image")
+    lines.append("after restart: changed root.img of the same size refused before writes")
+    wrong_size = dict(req["root"], size=req["root"]["size"] - SS)
+    refuse_pin(binary, d, disk, dict(req, root=wrong_size), "root", "different root size")
+    lines.append("unchanged digest with a different image size refused")
+    saved.rename(working)
+    refuse_pin(binary, d, disk, dict(req, boot=req["root"]), "boot", "different boot image")
+    lines.append("working journal only: changed boot.img of the same size refused before writes")
+    # A valid working copy cannot override an incomplete durable journal.
+    journal = json.loads(original)
+    del journal["imagePins"]["root"]
+    saved.write_text(json.dumps(journal))
+    refuse_pin(binary, d, disk, req, "root", "missing root pin")
+    del journal["imagePins"]
+    saved.write_text(json.dumps(journal))
+    refuse_pin(binary, d, disk, req, "boot", "legacy journal")
+    lines.append("missing root pin and older journal without pins both refused")
+    saved.write_bytes(original)
+    check_done(disk, "after refused releases")
+    # The same image can come from a different location with upper-case hex.
+    boot = dict(req["boot"], source="unavailable", sha256=req["boot"]["sha256"].upper())
+    request.write_text(json.dumps(dict(req, boot=boot)))
+    p = install(binary, d, disk, phrase="")
+    if p.returncode or "Writing " in p.stdout:
+        fail(f"same image at another source: {p.returncode} {p.stdout} {p.stderr}")
+    request.write_text(json.dumps(req))
+    lines.append("same size and digest at another source resumed without writing")
+
+
 def main():
     binary, gpt_path, workdir = sys.argv[1:4]
     lba = fit.table_bytes(gpt_path)
@@ -175,6 +228,7 @@ def main():
     lines.append("run again on the finished disk: nothing to do, no command run")
     if len(durable(d)) != 1:
         fail(f"journal not kept on the startup container: {durable(d)}")
+    check_image_pins(binary, d, disk, lines)
     # A finished (or used) disk: nothing may be formatted or written, and no
     # phrase is asked. Mark root and check it survives.
     root = sorted((x for _, x in disk.entries()), key=lambda x: x["first"])[4]
@@ -297,10 +351,14 @@ def main():
         j = json.load(open(f))
         if "root" in j["written"] or "boot" not in j["written"]:
             fail(f"bad digest: journal {f} says written {j['written']}")
+        if set(j["imagePins"]) != {"boot"}:
+            fail(f"bad digest: journal {f} must pin only boot.img")
     # As if the download failed and the Mac restarted: the journal on the
     # startup container carries the run on.
     restart(d)
     req["root"]["sha256"] = good
+    refuse_pin(binary, d, disk, dict(req, boot=req["root"]), "boot", "new boot before root retry")
+    lines.append("changed boot.img refused before retrying the unfinished root.img")
     json.dump(req, open(os.path.join(d, "request.json"), "w"))
     p = install(binary, d, disk)
     if p.returncode or check_done(disk, "after bad digest") != golden:
