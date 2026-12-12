@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Upgrade this Mac's Aurora startup firmware (the macOS stub) from Linux.
+
+    sudo aurora-upgrade                 the one-time upgrade: checks, asks for
+                                        confirmation, backs up, stages the new
+                                        firmware, and prepares the one Recovery
+                                        visit
+    sudo aurora-upgrade --check         the checks and the plan; writes nothing
+    sudo aurora-upgrade --cancel        put the old firmware and startup volume
+                                        back before Recovery has been started
+
+Run it from Linux started by the stub that is to be upgraded. It updates that
+stub's APFS container and sets aside only that stub's startup policy on
+iSCPreboot so macOS Recovery can enroll the new firmware. On a single-stub Mac,
+macOS is temporarily set as the default startup volume during the upgrade window
+so the Mac always has a bootable system; the Recovery enrolment step restores
+Aurora. It never modifies macOS volumes or the Linux root file systems.
+
+The disk operations are performed by `aurora-stub` (aurora-silicon/apfs); this
+is the user-facing command.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+TARGET = "27.2"
+IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+        "UniversalMac_27.2_26B123_Restore.ipsw")
+CHOSEN = "/proc/device-tree/chosen/"
+ISC_TYPE = "69646961-6700-11aa-aa11-00306543ecac"
+APFS_TYPE = "7c3457ef-0000-11aa-aa11-00306543ecac"
+
+WARNING_BASE = """
+This is a BREAKING CHANGE to how this Mac starts Linux.
+
+  * It replaces the startup firmware of "{name}" ({old}) with macOS {target}'s.
+  * After this step, you must visit Recovery once: shut down, hold the power
+    button, and enter the Mac owner's password there. Have it ready.{fallback_note}
+  * Linux, your files, and macOS are not changed.
+  * Going back afterwards means reinstalling the startup firmware.
+
+Plug in the power adapter. The download is about 2 GB.
+"""
+
+FALLBACK_SWITCH_NOTE = """
+  * While waiting for that Recovery visit, "{fallback}" will be set as the
+    temporary default startup disk so this Mac can always start. Completing
+    Recovery sets "{name}" back as the default."""
+
+FALLBACK_KEEP_NOTE = """
+  * "{fallback}" stays as the default startup disk while waiting for Recovery."""
+
+RECOVERY_STEPS = """
+The new macOS {target} firmware is staged and ready for the one Recovery visit.
+
+Next steps:
+  1. Shut down this Mac (do not just restart).
+  2. Hold the power button until "Loading startup options" appears.
+  3. Select "{name}" and click Continue.
+     (If Startup Options opens the wrong Recovery, hold Option while clicking
+     "{name}" and choose "Always Use" so its own Recovery opens; the enrolment
+     restores your startup disk afterwards.)
+  4. Enter the Mac owner's password if asked, join Wi-Fi if needed, and let
+     Finish Installation enroll Aurora's bootloader.
+  5. Your Mac will restart into Linux on macOS {target} firmware.
+
+To undo everything before visiting Recovery (while still in Linux):
+  sudo aurora-upgrade --cancel
+"""
+
+STAGE_ONLY_STEPS = """
+The new macOS {target} firmware is staged. It is not in use yet: Linux keeps
+starting with the old firmware until the stub's old policy is set aside and
+its Recovery enrolls the new firmware.
+
+To undo staging:
+  sudo aurora-upgrade --cancel
+"""
+
+
+class Stop(Exception):
+    pass
+
+
+def out(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def chosen(*names, chosen_dir=CHOSEN):
+    for n in names:
+        for prefix in ("aurora,", "asahi,", ""):
+            try:
+                with open(f"{chosen_dir}{prefix}{n}", "rb") as f:
+                    return f.read().rstrip(b"\0").decode()
+            except OSError:
+                pass
+    raise Stop(f"this Linux was not started by Aurora (no {names[0]} in the device tree)")
+
+
+def partitions():
+    """(device, GPT type) of every partition of the internal disk."""
+    for line in out("lsblk", "-rnpo", "NAME,PARTTYPE").splitlines():
+        f = line.split()
+        if len(f) == 2:
+            yield f[0], f[1].lower()
+
+
+def number(version):
+    return tuple(int(x) for x in version.split("."))
+
+
+def parse_bless_volumes(text):
+    """Parse `aurora-bless --list-volumes` output into [(name, is_default), ...]."""
+    volumes = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if ") " in line:
+            head, tail = line.split(") ", 1)
+            if head.isdigit():
+                line = tail.strip()
+        is_default = line.startswith("*")
+        name = line.lstrip("*").strip()
+        if name:
+            volumes.append((name, is_default))
+    return volumes
+
+
+def check_stage1_alignment(inspect_text, target=TARGET):
+    """Refuse non-16 KiB-aligned Stage 1 payloads when targeting firmware >= 26.
+
+    Matches aurora-stub's check_fuos_alignment (adopted from malik-na/apfs@57d2a18c).
+    """
+    if number(target)[0] < 26:
+        return
+    for raw in inspect_text.splitlines():
+        line = raw.strip()
+        if (line.startswith("enrolled Stage 1:") or line.startswith("boot.bin:")) and "16 KiB aligned: no" in line:
+            raise Stop(
+                f"the startup volume's bootloader is not 16 KiB aligned ({line}); "
+                f"macOS {target} refuses non-16 KiB-aligned bootloaders. "
+                "Update and enroll a 16 KiB-aligned bootloader first. Nothing was changed."
+            )
+
+
+def select_fallback(stub_name, current_default, volumes, requested=None):
+    """Return (fallback_name, needs_default_switch) or raise Stop if none exists."""
+    names = [name for name, _ in volumes]
+    if requested:
+        if requested == stub_name:
+            raise Stop(f'fallback volume cannot be "{stub_name}" itself. Nothing was changed.')
+        if names and requested not in names:
+            raise Stop(f'fallback volume "{requested}" was not found by aurora-bless. Nothing was changed.')
+        return requested, (current_default == stub_name)
+    if current_default and current_default != stub_name:
+        return current_default, False
+    others = [name for name in names if name != stub_name]
+    if not others:
+        raise Stop(
+            f'"{stub_name}" is the only startup volume on this Mac; another startup '
+            "volume (such as macOS) is required during the upgrade window. Nothing was changed."
+        )
+    # Prefer macOS ("Macintosh HD") or any non-target volume cleanly; another
+    # Aurora stub is also a valid fallback if present.
+    for preferred in others:
+        if "aurora" in preferred.lower():
+            return preferred, True
+    return others[0], True
+
+
+class Upgrade:
+    def __init__(self, a):
+        self.tool = a.aurora_stub
+        self.bless = a.aurora_bless
+        self.basesystem = a.basesystem
+        self.ipsw = a.ipsw
+        self.backups = a.backup_dir
+        self.requested_fallback = a.fallback
+        self.stage_only = a.stage_only
+        self.group = chosen("apfs-preboot-uuid").upper()
+        self.old = chosen("os-fw-version")
+        self.system = chosen("system-fw-version")
+        isc = [d for d, t in partitions() if t == ISC_TYPE]
+        if len(isc) != 1:
+            raise Stop("cannot find this Mac's iSCPreboot partition")
+        self.isc = isc[0]
+        self.stub = self.container = self.name = None
+        for dev, kind in partitions():
+            if kind != APFS_TYPE:
+                continue
+            r = subprocess.run([self.tool, "inspect", "--device", dev, "--isc", self.isc],
+                               capture_output=True, text=True)
+            if f"volume group {self.group}" in r.stdout:
+                if self.stub:
+                    raise Stop("two startup volumes have the group Linux was started from")
+                self.stub, self.state = dev, r.stdout
+        if not self.stub:
+            raise Stop("cannot find the startup volume Linux was started from")
+        for line in self.state.splitlines():
+            f = line.split()
+            if line.startswith("container "):
+                self.container = f[1].rstrip(":")
+            elif f[:1] == ["System"] and '"' in line:
+                self.name = line.split('"')[1]
+        if not self.container or not self.name:
+            raise Stop("could not read the startup volume's container UUID and name")
+        self.default = None
+        self.fallback = None
+        self.switch_default = False
+
+    def args(self):
+        return ["--device", self.stub, "--container-uuid", self.container, "--isc", self.isc]
+
+    def state_path(self):
+        return f"{self.backups}/{self.container}-state.json"
+
+    def save_state(self, data):
+        os.makedirs(self.backups, mode=0o700, exist_ok=True)
+        tmp = self.state_path() + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, self.state_path())
+
+    def load_state(self):
+        try:
+            with open(self.state_path(), "r", encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def remove_state(self):
+        try:
+            os.remove(self.state_path())
+        except FileNotFoundError:
+            pass
+
+    def run(self, command, *more, **kw):
+        sys.stdout.flush()
+        return subprocess.run([self.tool, command, *self.args(), *more], **kw).returncode
+
+    def get_default_volume(self):
+        try:
+            return out(self.bless, "--get-boot").strip()
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise Stop(f"cannot read the default startup volume via {self.bless}: {e}")
+
+    def list_volumes(self):
+        try:
+            return parse_bless_volumes(out(self.bless, "--list-volumes"))
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise Stop(f"cannot list startup volumes via {self.bless}: {e}")
+
+    def set_default_volume(self, name):
+        r = subprocess.run([self.bless, "--set-boot", name, "-y"])
+        if r.returncode != 0:
+            raise Stop(f'could not set default startup volume to "{name}"')
+        actual = self.get_default_volume()
+        if actual != name:
+            raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
+
+    def firmware(self, *more):
+        cmd = ["--personalize", "--ipsw", self.ipsw]
+        if self.basesystem:
+            cmd += ["--basesystem", self.basesystem]
+        return self.run("update-firmware", *more, *cmd)
+
+    def check(self):
+        print(f'Startup volume   "{self.name}" ({self.stub}), macOS {self.old} firmware')
+        print(f"System firmware  {self.system}")
+        if number(self.system) < number(TARGET):
+            raise Stop(f"the system firmware is {self.system}; macOS {TARGET} needs at least {TARGET}. "
+                       "Update macOS on this Mac first. Nothing was changed.")
+        if number(self.old) >= number(TARGET):
+            raise Stop(f"already on macOS {self.old} firmware: nothing to upgrade")
+        if "no update in progress" not in self.state:
+            raise Stop("an upgrade is already staged; use --cancel to undo it")
+        check_stage1_alignment(self.state, TARGET)
+        if not self.stage_only:
+            self.default = self.get_default_volume()
+            volumes = self.list_volumes()
+            self.fallback, self.switch_default = select_fallback(
+                self.name, self.default, volumes, self.requested_fallback
+            )
+            mode = "temporary default during Recovery" if self.switch_default else "already default"
+            print(f'Fallback volume  "{self.fallback}" ({mode})')
+
+    def _verify_backup(self, dev, path):
+        a, b = hashlib.sha256(), hashlib.sha256()
+        try:
+            with subprocess.Popen(
+                ["zstd", "-qdc", path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as whole:
+                for chunk in iter(lambda: whole.stdout.read(4 << 20), b""):
+                    a.update(chunk)
+                rc = whole.wait()
+            if rc != 0:
+                return False
+            with open(dev, "rb") as f:
+                for chunk in iter(lambda: f.read(4 << 20), b""):
+                    b.update(chunk)
+        except OSError:
+            return False
+        return a.digest() == b.digest()
+
+    def _backup_device(self, dev, path):
+        if os.path.exists(path):
+            print(f"Verifying existing backup {path} ...")
+            if not self._verify_backup(dev, path):
+                raise Stop(
+                    f"existing backup {path} failed verification (corrupt or does not match {dev}); "
+                    "remove or move it aside and retry. Nothing was changed."
+                )
+            print(f"Backup           {path} (verified, kept from before)")
+            return
+        size = int(out("blockdev", "--getsize64", dev))
+        st = os.statvfs(self.backups)
+        if st.f_bavail * st.f_frsize < size + (2 << 30):
+            raise Stop(f"not enough free disk space for a backup in {self.backups}. Nothing was changed.")
+        print(f"Backing up {dev} to {path} ...")
+        tmp = path + ".part"
+        try:
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                with open(dev, "rb") as d:  # zstd refuses a block device's name
+                    subprocess.run(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
+        except (OSError, subprocess.CalledProcessError) as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise Stop(f"could not create backup {path}: {e}. Nothing was changed.")
+        if not self._verify_backup(dev, tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise Stop("the backup does not read back. Nothing was changed.")
+        os.rename(tmp, path)
+
+    def backup(self):
+        os.makedirs(self.backups, mode=0o700, exist_ok=True)
+        self._backup_device(self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst")
+        self._backup_device(self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst")
+
+    def confirm(self):
+        if self.stage_only:
+            fallback_note = ""
+        elif self.switch_default:
+            fallback_note = FALLBACK_SWITCH_NOTE.format(fallback=self.fallback, name=self.name)
+        else:
+            fallback_note = FALLBACK_KEEP_NOTE.format(fallback=self.fallback)
+        print(WARNING_BASE.format(
+            name=self.name,
+            old=f"macOS {self.old}",
+            target=TARGET,
+            fallback_note=fallback_note,
+        ))
+        if input("Type UPGRADE to go on, anything else to stop: ").strip() != "UPGRADE":
+            raise Stop("stopped. Nothing was changed.")
+
+    def _rollback_staging(self):
+        if self.run("rollback", "--commit"):
+            raise Stop("the old firmware could not be put back: do not restart; "
+                       f"the backups are in {self.backups}")
+
+    def upgrade(self):
+        self.check()
+        self.confirm()
+        self.backup()
+        if "state: armed" in self.state and self.run("disarm", "--commit"):
+            raise Stop("the startup volume could not be prepared")
+        if self.firmware("--stage", "--commit"):
+            print("\nStaging failed; putting the old firmware back.")
+            self._rollback_staging()
+            raise Stop("the upgrade was not made; the old firmware is back")
+        if self.stage_only:
+            print(STAGE_ONLY_STEPS.format(target=TARGET))
+            return 0
+        state = {
+            "container": self.container,
+            "name": self.name,
+            "original_default": self.default,
+            "fallback": self.fallback,
+            "switched_default": False,
+            "retired_policy": False,
+        }
+        self.save_state(state)
+        try:
+            if self.switch_default:
+                print(f'Setting temporary default startup volume to "{self.fallback}" ...')
+                # Record before writing NVRAM so an uncertain write or failed
+                # read-back still knows the startup default may need restoring.
+                state["switched_default"] = True
+                self.save_state(state)
+                self.set_default_volume(self.fallback)
+            if self.run("policy-retire", "--from-this-stub", "--commit"):
+                raise Stop("could not prepare the startup policy for Recovery")
+            state["retired_policy"] = True
+            self.save_state(state)
+        except Stop as e:
+            print(f"\nPrepare step failed ({e}); putting everything back.")
+            # Roll back firmware first so a rollback failure keeps the fallback
+            # default selected rather than pointing back at an un-restored stub.
+            self._rollback_staging()
+            if state["switched_default"] and state["original_default"]:
+                try:
+                    self.set_default_volume(state["original_default"])
+                    state["switched_default"] = False
+                    self.save_state(state)
+                except Stop as restore_err:
+                    raise Stop(
+                        f'the old firmware is back, but could not restore default startup volume '
+                        f'to "{state["original_default"]}" ({restore_err}); recovery state kept '
+                        f'in {self.state_path()}. Run `sudo aurora-upgrade --cancel` to finish restoring.'
+                    )
+            self.remove_state()
+            if self.switch_default:
+                raise Stop("the upgrade was not made; the old firmware and startup volume are back")
+            raise Stop("the upgrade was not made; the old firmware is back")
+        print(RECOVERY_STEPS.format(name=self.name, target=TARGET))
+        return 0
+
+    def cancel(self):
+        state = self.load_state()
+        if state.get("retired_policy"):
+            if self.run("policy-restore", "--commit"):
+                raise Stop("could not restore the old startup policy; do not restart; "
+                           f"the backups are in {self.backups}")
+            state["retired_policy"] = False
+            self.save_state(state)
+        rc = self.run("rollback", "--commit")
+        if rc != 0:
+            raise Stop(
+                "could not put the old firmware back; keeping the current default startup volume "
+                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+            )
+        if state.get("switched_default") and state.get("original_default"):
+            self.set_default_volume(state["original_default"])
+            state["switched_default"] = False
+            self.save_state(state)
+        self.remove_state()
+        return 0
+
+    def dry_run(self):
+        self.check()
+        if "state: armed" in self.state:
+            print("Note             startup volume is armed for Finish Installation "
+                  "(will be disarmed automatically before staging)")
+            return 0
+        return self.firmware("--dry-run")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="aurora-upgrade")
+    p.add_argument("--aurora-stub", default="aurora-stub")
+    p.add_argument("--aurora-bless", default="aurora-bless")
+    p.add_argument("--ipsw", default=IPSW)
+    p.add_argument("--basesystem", help="a decrypted BaseSystem image")
+    p.add_argument("--backup-dir", default="/var/lib/aurora-upgrade")
+    p.add_argument("--fallback", help="temporary default startup volume during Recovery (single-stub Macs)")
+    p.add_argument("--stage-only", action="store_true",
+                   help="stage the new firmware without switching default or retiring the old policy")
+    g = p.add_mutually_exclusive_group()
+    for f in ("check", "cancel"):
+        g.add_argument(f"--{f}", action="store_true")
+    a = p.parse_args(argv)
+    if os.geteuid():
+        raise Stop("run it as root")
+    u = Upgrade(a)
+    if a.check:
+        return u.dry_run()
+    if a.cancel:
+        return u.cancel()
+    return u.upgrade()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except Stop as e:
+        sys.exit(f"aurora-upgrade: {e}")
+    except KeyboardInterrupt:
+        sys.exit("aurora-upgrade: stopped")
