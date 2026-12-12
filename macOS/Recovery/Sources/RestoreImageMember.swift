@@ -1,5 +1,32 @@
 import Foundation
 
+/// Every remote read must come from the same version of the restore image.
+/// Validate the headers before the range reader accepts any body bytes.
+struct RestoreImageVersion: Sendable {
+  let size: Int
+  let tag: String
+
+  init?(status: Int, range: String?, tag: String?, offset: Int, last: Int, expected: Self?) {
+    let prefix = "bytes \(offset)-\(last)/"
+    guard status == 206, let range, range.hasPrefix(prefix),
+      let size = Int(range.dropFirst(prefix.count)), size > last,
+      range == prefix + String(size), let tag
+    else { return nil }
+
+    // If-Match uses strong comparison (RFC 9110, sections 8.8.3 and 13.1.1).
+    if let expected {
+      guard size == expected.size, tag.utf8.elementsEqual(expected.tag.utf8) else { return nil }
+    } else {
+      let bytes = tag.utf8
+      guard bytes.count >= 2, bytes.first == 0x22, bytes.last == 0x22,
+        bytes.dropFirst().dropLast().allSatisfy({ $0 >= 0x21 && $0 != 0x22 && $0 != 0x7f })
+      else { return nil }
+    }
+    self.size = size
+    self.tag = tag
+  }
+}
+
 /// Where a stored member of a restore image (`UniversalMac_*_Restore.ipsw`,
 /// a ZIP archive, ZIP64 for every current image) keeps its bytes, found
 /// with a few range reads and nothing else: the end of central directory

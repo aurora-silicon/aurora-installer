@@ -131,24 +131,27 @@ import Foundation
     else { fail("\(source) is not a restore image on https://updates.cdn-apple.com/") }
     // The first byte, for the total size in Content-Range and the ETag
     // every later read must match (If-Match), so all come from one file.
-    let (_, first) = try fetch(location, 0, 1, size: nil, tag: nil)
-    guard let range = first?.value(forHTTPHeaderField: "Content-Range"),
-      let total = range.split(separator: "/").last.flatMap({ Int($0) }), total > 0
-    else { fail("\(source) didn't report its size") }
-    let tag = first?.value(forHTTPHeaderField: "ETag")
-    return (total, { offset, count in try fetch(location, offset, count, size: total, tag: tag).0 })
+    let (_, first) = try fetch(location, 0, 1, expected: nil)
+    guard let first else { fail("\(source) didn't report its size and a strong ETag") }
+    return (first.size, { offset, count in try fetch(location, offset, count, expected: first).0 })
   }
 
   /// One range request: no redirect is followed (a redirect could leave
-  /// Apple's CDN), any answer but a 206 is cancelled before its body is
-  /// read, and the body may not grow past the range.
+  /// Apple's CDN). Check the range and version before accepting the body.
   final class RangeTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let offset: Int
     let limit: Int
+    let expected: RestoreImageVersion?
+    var version: RestoreImageVersion?
     var data = Data()
     var response: HTTPURLResponse?
     var error: Error?
     let done = DispatchSemaphore(value: 0)
-    init(limit: Int) { self.limit = limit }
+    init(offset: Int, limit: Int, expected: RestoreImageVersion?) {
+      self.offset = offset
+      self.limit = limit
+      self.expected = expected
+    }
 
     func urlSession(
       _ session: URLSession, task: URLSessionTask,
@@ -163,11 +166,21 @@ import Foundation
       completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
       self.response = response as? HTTPURLResponse
-      completionHandler(self.response?.statusCode == 206 ? .allow : .cancel)
+      if let http = self.response {
+        version = RestoreImageVersion(
+          status: http.statusCode, range: http.value(forHTTPHeaderField: "Content-Range"),
+          tag: http.value(forHTTPHeaderField: "ETag"), offset: offset, last: offset + limit - 1,
+          expected: expected)
+      }
+      completionHandler(version == nil ? .cancel : .allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+      guard data.count <= limit - self.data.count else {
+        version = nil
+        dataTask.cancel()
+        return
+      }
       self.data.append(data)
-      if self.data.count > limit { dataTask.cancel() }
     }
     func urlSession(
       _ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?
@@ -178,9 +191,9 @@ import Foundation
   }
 
   /// `count` bytes at `offset` of `url`: a 206 of exactly that range of a
-  /// file of `size` bytes (when known) with ETag `tag` (when there is one).
-  static func fetch(_ url: URL, _ offset: Int, _ count: Int, size: Int?, tag: String?) throws
-    -> (Data, HTTPURLResponse?)
+  /// file with a strong ETag and the same size and version on each read.
+  static func fetch(_ url: URL, _ offset: Int, _ count: Int, expected: RestoreImageVersion?) throws
+    -> (Data, RestoreImageVersion?)
   {
     // An empty range can't be asked for: "bytes=a-(a-1)" is ignored and
     // answered with the whole file.
@@ -189,8 +202,8 @@ import Foundation
       url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
     let last = offset + count - 1
     request.setValue("bytes=\(offset)-\(last)", forHTTPHeaderField: "Range")
-    if let tag { request.setValue(tag, forHTTPHeaderField: "If-Match") }
-    let task = RangeTask(limit: count)
+    if let expected { request.setValue(expected.tag, forHTTPHeaderField: "If-Match") }
+    let task = RangeTask(offset: offset, limit: count, expected: expected)
     let session = URLSession(configuration: .ephemeral, delegate: task, delegateQueue: nil)
     session.dataTask(with: request).resume()
     task.done.wait()
@@ -200,16 +213,12 @@ import Foundation
       fail("can't read \(url.absoluteString): \(task.error?.localizedDescription ?? "no response")")
     }
     guard response.statusCode == 206 else { fail("\(what) (HTTP \(response.statusCode))") }
+    guard let version = task.version else { fail("\(what) (invalid range, size or ETag)") }
     if let error = task.error {
       fail("can't read \(url.absoluteString): \(error.localizedDescription)")
     }
-    let expected = "bytes \(offset)-\(last)/" + (size.map { String($0) } ?? "")
-    guard task.data.count == count,
-      let range = response.value(forHTTPHeaderField: "Content-Range"),
-      size == nil ? range.hasPrefix(expected) : range == expected,
-      tag == nil || response.value(forHTTPHeaderField: "ETag") == tag
-    else { fail(what) }
-    return (task.data, response)
+    guard task.data.count == count else { fail(what) }
+    return (task.data, version)
   }
 
   static func main() {
