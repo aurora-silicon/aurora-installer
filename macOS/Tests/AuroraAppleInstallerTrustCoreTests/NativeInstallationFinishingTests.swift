@@ -241,21 +241,6 @@
       var system: URL { base.mounts.appendingPathComponent("disk8s1") }
     }
 
-    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
-      for hasRecord in [true, false] {
-        let fixture = try await Fixture(machine: "j314s")
-        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
-        _ = try await fixture.prepareVendor()
-        let outputs = try vendorOutputs(fixture)
-        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
-        if hasRecord { expected.append("iCCl-synthetic") }
-        XCTAssertEqual(
-          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
-          expected.map { "com.apple.factorydata/" + $0 }.sorted())
-        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
-      }
-    }
-
     func testGenericLaptopAndSensorlessDesktopFinishWithoutNeoInputs() async throws {
       for machine in ["j314s", "j274"] {
         let fixture = try await Fixture(machine: machine)
@@ -398,6 +383,21 @@
         _ = try await other.prepareVendor()
         XCTFail("another board's Wi-Fi files must be refused")
       } catch {}
+    }
+
+    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
+        _ = try await fixture.prepareVendor()
+        let outputs = try vendorOutputs(fixture)
+        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
+        if hasRecord { expected.append("iCCl-synthetic") }
+        XCTAssertEqual(
+          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
+          expected.map { "com.apple.factorydata/" + $0 }.sorted())
+        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
+      }
     }
 
     func testAmbientLightAbsenceAndCalibrationPublicationHaveSeparateContracts() throws {
