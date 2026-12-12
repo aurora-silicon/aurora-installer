@@ -257,7 +257,7 @@ struct AuroraRemovalSheet: View {
             phrase = ""
             password = ""
           }.auroraSecondaryButton(size: .large).disabled(busy)
-          Button(removalAction, role: .destructive) {
+          Button(removalAction(for: ticket), role: .destructive) {
             Task { await remove() }
           }
           .auroraDangerButton(size: .large)
@@ -314,9 +314,12 @@ struct AuroraRemovalSheet: View {
     .font(InstallerTheme.body)
   }
 
-  private var removalAction: String {
-    if ticket?.kind == .freeSpace { return "Return Space" }
-    return ticket?.isUEFIOnly == true ? "Erase UEFI Environment" : "Erase Linux"
+  private func removalAction(for ticket: AuroraRemovalTicket) -> String {
+    switch ticket.kind {
+    case .freeSpace: "Return Space"
+    case .eraseToFreeSpace: "Erase Partitions"
+    case .installation: ticket.isUEFIOnly ? "Erase UEFI Environment" : "Erase Linux"
+    }
   }
 
   private var reviewSummary: String {
@@ -520,7 +523,7 @@ struct AuroraRemovalSheet: View {
             "“\(eraseTarget?.name ?? "The partitions")” was erased. Its space is now free to install into."
           return
         }
-        completed = [.success, .asahi, .freeSpace, .startupDisk].contains(scenario)
+        completed = [.success, .asahi, .uefiOnly, .freeSpace, .startupDisk].contains(scenario)
         if [.interrupted, .reclaimFailed, .disconnected].contains(scenario) { onRequiresReview() }
         message = scenario.message
         return
@@ -661,6 +664,7 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
   enum RemovalPreviewScenario: String, CaseIterable {
     case success = "Complete removal"
     case asahi = "Older Linux installation"
+    case uefiOnly = "UEFI environment only"
     case startupDisk = "Starts up from Aurora"
     case startupFailed = "Startup disk not changed"
     case freeSpace = "Free space only"
@@ -691,16 +695,32 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
       func ticket(
         kind: AuroraRemovalKind = .installation, macOS: UInt64, deletions: [AuroraRemovalItem],
         free: UInt64 = 0, recovery: String, notes: [String] = [],
-        startupDisk: AuroraRemovalItem? = nil
+        startupDisk: AuroraRemovalItem? = nil, linuxPartitionCount: Int? = nil
       ) -> AuroraRemovalTicket {
         let reclaim = deletions.reduce(free) { $0 + $1.bytes }
         return AuroraRemovalTicket(
           id: UUID(), kind: kind, reclaimBytes: reclaim, macOSBytesAfter: macOS + reclaim,
           deletions: deletions,
           kept: kept(macOS: macOS, after: macOS + reclaim, recovery: recovery),
-          notes: notes, startupDisk: startupDisk)
+          notes: notes, startupDisk: startupDisk, linuxPartitionCount: linuxPartitionCount)
       }
       switch self {
+      case .uefiOnly:
+        return (
+          ticket(
+            macOS: 400_000_000_000,
+            deletions: [
+              AuroraRemovalItem(
+                title: "Startup container “UEFI”", detail: "disk0s3 · APFS",
+                bytes: 2_499_805_184),
+              AuroraRemovalItem(
+                title: "EFI partition “EFI - UEFI”", detail: "disk0s4", bytes: 500_170_752),
+            ], free: 20_000_000_000, recovery: "disk0s5",
+            notes: [
+              "This installation has no Linux partitions of its own. A Linux system that starts through it (for example from an external disk) won’t start after removal. Its data isn’t touched."
+            ], linuxPartitionCount: 0),
+          "Removal permanently deletes the startup container and EFI partition and gives their space back to macOS."
+        )
       case .freeSpace:
         return (
           ticket(
@@ -758,6 +778,8 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
         "“Aurora” and its data have been removed. The freed space is now part of macOS."
       case .asahi:
         "“Arch Linux ARM” and its data have been removed. The freed space is now part of macOS."
+      case .uefiOnly:
+        "The UEFI environment has been removed. The freed space is now part of macOS."
       case .freeSpace: "The free space is now part of macOS."
       case .startupDisk:
         "“Aurora” and its data have been removed. The freed space is now part of macOS."

@@ -1328,14 +1328,17 @@
       defer { try? FileManager.default.removeItem(at: root) }
       let disk = FakeRemovalDisk(F.uefiOnly(), install: F.uefiInstall)
       let service = server(root: root, disk: disk)
-      let inspection = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
+      let inspection = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil)
       let first = try XCTUnwrap(inspection.ticket)
       do {
         _ = try await service.removal(
           ticketID: first.id, confirmation: AuroraRemovalTicket.confirmation,
           authorization: authorization())
         XCTFail("Linux deletion phrase accepted for a UEFI-only installation")
-      } catch {}
+      } catch let error as RemovalFailure {
+        XCTAssertTrue(error.message.contains("confirmation is incorrect"), error.message)
+      }
       XCTAssertTrue(disk.operations.isEmpty)
 
       let fresh = try await service.removal(ticketID: nil, confirmation: "", authorization: nil)
@@ -1346,6 +1349,9 @@
       let result = try await service.removal(
         ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization())
       XCTAssertTrue(result.completed, result.message)
+      XCTAssertEqual(
+        result.message,
+        "The UEFI environment has been removed. The freed space is now part of macOS.")
       XCTAssertEqual(
         disk.operations,
         ["container:\(F.uefiInstall.stub)", "erase:\(F.uefiInstall.esp)", "grow:\(F.mac)"])
