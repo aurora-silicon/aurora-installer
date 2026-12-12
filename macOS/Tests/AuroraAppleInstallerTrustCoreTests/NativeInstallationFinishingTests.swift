@@ -23,6 +23,7 @@
       var wifiBoard: String?
       var systemFirmware: URL?
       var stubLacksBoard = false
+      var cameraCalibration: Data?
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
       init(machine: String = "j700", machO: Bool = false) async throws {
         self.machine = machine
@@ -175,10 +176,13 @@
               })
           },
           factoryFiles: { _ in
-            [
+            var records = [
               "BWC2-synthetic": self.inputs.value.local["factory"]!,
               "HmCA-synthetic": Data("synthetic factory ALS".utf8),
+              "trustobject-current": Data("synthetic trust record".utf8),
             ]
+            records["iCCl-synthetic"] = self.cameraCalibration
+            return records
           },
           admitESPFilesystem: { _ in },
           wifiBoard: { self.wifiBoard },
@@ -235,6 +239,21 @@
         URL(fileURLWithPath: base.journal.path + ".native-vendor-firmware.evidence")
       }
       var system: URL { base.mounts.appendingPathComponent("disk8s1") }
+    }
+
+    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
+        _ = try await fixture.prepareVendor()
+        let outputs = try vendorOutputs(fixture)
+        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
+        if hasRecord { expected.append("iCCl-synthetic") }
+        XCTAssertEqual(
+          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
+          expected.map { "com.apple.factorydata/" + $0 }.sorted())
+        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
+      }
     }
 
     func testGenericLaptopAndSensorlessDesktopFinishWithoutNeoInputs() async throws {
