@@ -8,6 +8,7 @@ from .img4 import IM4PError
 from .wifi import WiFiFWCollection
 from .bluetooth import BluetoothFWCollection
 from .multitouch import MultitouchFWCollection
+from .kiwi import touchscreen_files
 from .kernel import KernelFWCollection
 from .isp import ISPFWCollection
 from .als import AlsFWCollection
@@ -28,6 +29,8 @@ def collect_firmware(source, raw_fw, pkg):
 
         col = MultitouchFWCollection(str(tmpdir.joinpath("fud_firmware")))
         pkg.add_files(sorted(col.files()))
+
+        pkg.add_files(touchscreen_files(tmpdir))
 
         col = ISPFWCollection(str(tmpdir))
         pkg.add_files(sorted(col.files()))
