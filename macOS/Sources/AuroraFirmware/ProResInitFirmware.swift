@@ -11,6 +11,10 @@ import Foundation
 /// rebuilds them from the restore kernel cache it already reads for this Mac,
 /// stores them in the vendor firmware package as
 /// `apple/prores-t<soc>-init.bin` and never ships them.
+/// On T6031, T6032 and T6041 the ProRes engine outside the SCODEC block has
+/// its own AXI-to-fabric wrapper and gets a second container,
+/// `apple/prores-t<soc>-standalone-init.bin`: an empty system block, the same
+/// core rows and that wrapper's rows (`standaloneProfile(forChipID:)`).
 ///
 /// The tables are found through the kext's own symbols, with no address,
 /// offset, hash or value compiled in:
@@ -24,6 +28,14 @@ import Foundation
 ///    to them. On T6050 two engines take ProRes core rows from different
 ///    tables; the core is scoped the same way, through the SCODEC ProRes
 ///    engine's default wrapper.
+///
+///    On T6031 and T6032 (M3 Max and M3 Ultra) the chip choice is not in the
+///    selectors but in the SCODEC engine's per-die default wrappers: each
+///    loads the chip ID from its context, walks a compare tree and, on the
+///    branch for this chip, materialises its table before a tail call to the
+///    apply helper. Those parts are resolved by evaluating the wrapper
+///    concretely for this chip; every wrapper that applies to it must pick the
+///    same table.
 /// 2. A table is a run of 32-bit pointers, relative to the kernel
 ///    collection, to `fig` entries whose symbol names carry the register
 ///    offset, width, mask, value and getter. The collection base is inferred
@@ -40,7 +52,8 @@ import Foundation
 public enum ProResInitFirmware {
   /// The default vendor firmware path (T6041).
   public static let name = "apple/prores-t6041-init.bin"
-  /// The chips whose SoC carries an APRI-configured ProRes engine: T6040/T6041
+  /// The chips whose SoC carries an APRI-configured ProRes engine: T6031/T6032
+  /// (M3 Max/Ultra) share the T6031 52/65/57 layout, T6040/T6041
   /// (M4 Pro/Max) share the T6041 layout, T8132 (M4) has its own 82/80/48
   /// layout, T6050 (M5 Pro/Max) and T8142 (M5) have 4-block 82/80/62/12 and
   /// 82/80/38/12 layouts, and T8152 (M6) has its own 4-block 82/80/0/12
@@ -48,7 +61,9 @@ public enum ProResInitFirmware {
   /// collected only on a Mac with one of these chips, from the chip ID it
   /// already reads, never from a board list. asahi_firmware/prores.py `CHIPS` is the same set;
   /// ProResInitFirmwareTests fails if the two drift.
-  public static let chipIDs: Set<UInt64> = [0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152]
+  public static let chipIDs: Set<UInt64> = [
+    0x6031, 0x6032, 0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152,
+  ]
 
   public static func applies(toChipID chipID: UInt64) -> Bool { chipIDs.contains(chipID) }
   static let filesetEntry = "com.apple.driver.AppleProResHW"
@@ -61,16 +76,20 @@ public enum ProResInitFirmware {
     let offsetLimit: UInt64
     let offsetShift: UInt64
     let callerSuffix: String?
+    /// The table comes from the wrappers named by `callerSuffix`, evaluated
+    /// for this chip, instead of from the family's selectors.
+    let resolved: Bool
 
     init(
       family: String, count: Int, offsetLimit: UInt64, offsetShift: UInt64 = 0,
-      callerSuffix: String? = nil
+      callerSuffix: String? = nil, resolved: Bool = false
     ) {
       self.family = family
       self.count = count
       self.offsetLimit = offsetLimit
       self.offsetShift = offsetShift
       self.callerSuffix = callerSuffix
+      self.resolved = resolved
     }
   }
 
@@ -165,8 +184,85 @@ public enum ProResInitFirmware {
     control,
   ]
 
+  /// T6031 and T6032: the SCODEC engine's die wrappers choose every table.
+  static let t6031Blocks = [
+    Block(
+      identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "scodec_sys", count: 52, offsetLimit: 0x4000,
+          callerSuffix: "_s_codec_scodec_sys_default_apply_to", resolved: true)
+      ]),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 65, offsetLimit: 0x4000,
+          callerSuffix: "_s_codec_prores0_default_apply_to", resolved: true)
+      ]),
+    Block(
+      identifier: 3, label: "SCODEC wrapper", offsetLimit: 0x100_0000,
+      parts: [
+        Part(
+          family: "af_scodecaxi2af", count: 57, offsetLimit: 0x100_0000,
+          callerSuffix: "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to",
+          resolved: true)
+      ]),
+  ]
+
+  /// The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041
+  /// apr1): no SCODEC-system window, the SCODEC engine's core rows and its own
+  /// AXI-to-fabric wrapper, in the three-block layout with an empty system
+  /// block. On T6031 and T6032 its own die wrappers choose the tables.
+  static let t6031StandaloneBlocks = [
+    Block(identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000, parts: []),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 65, offsetLimit: 0x4000,
+          callerSuffix: "_sprotop_prores_default_apply_to", resolved: true)
+      ]),
+    Block(
+      identifier: 3, label: "ProRes wrapper", offsetLimit: 0x100_0000,
+      parts: [
+        Part(
+          family: "af_proresaxi2af", count: 35, offsetLimit: 0x100_0000,
+          callerSuffix: "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to",
+          resolved: true)
+      ]),
+  ]
+
+  static let t6041StandaloneBlocks = [
+    Block(identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000, parts: []),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [Part(family: "prores", count: 80, offsetLimit: 0x4000)]),
+    Block(
+      identifier: 3, label: "ProRes wrapper", offsetLimit: 0x100_0000,
+      parts: [Part(family: "af_proresaxi2af", count: 47, offsetLimit: 0x100_0000)]),
+  ]
+
+  /// The container for the chip's engine outside the SCODEC block, if it has one.
+  static func standaloneProfile(forChipID chipID: UInt64) -> Profile? {
+    switch chipID {
+    case 0x6031, 0x6032:
+      return Profile(
+        name: "apple/prores-t6031-standalone-init.bin", soc: 0x6031,
+        blocks: t6031StandaloneBlocks)
+    case 0x6041:
+      return Profile(
+        name: "apple/prores-t6041-standalone-init.bin", soc: 0x6041,
+        blocks: t6041StandaloneBlocks)
+    default:
+      return nil
+    }
+  }
+
   static func profile(forChipID chipID: UInt64) -> Profile? {
     switch chipID {
+    case 0x6031, 0x6032:
+      return Profile(name: "apple/prores-t6031-init.bin", soc: 0x6031, blocks: t6031Blocks)
     case 0x6040, 0x6041:
       return Profile(name: "apple/prores-t6041-init.bin", soc: 0x6041, blocks: blocks)
     case 0x6050:
@@ -182,19 +278,21 @@ public enum ProResInitFirmware {
     }
   }
 
-  public static func name(forChipID chipID: UInt64) -> String? {
-    profile(forChipID: chipID)?.name
+  public static func name(forChipID chipID: UInt64, standalone: Bool = false) -> String? {
+    standalone ? standaloneProfile(forChipID: chipID)?.name : profile(forChipID: chipID)?.name
   }
 
   public enum Failure: Error, Equatable, CustomStringConvertible {
     case malformed(String)
     case candidates(block: String, found: Int)
+    case disagreement(block: String)
 
     public var description: String {
       switch self {
       case .malformed(let what): "malformed AppleProResHW image: \(what)"
       case .candidates(let block, let found):
         "\(block): expected one ProRes table, found \(found)"
+      case .disagreement(let block): "\(block): ProRes die wrappers disagree"
       }
     }
   }
@@ -207,9 +305,15 @@ public enum ProResInitFirmware {
 
   /// The APRI container for `kernel` (an unwrapped kernel collection or a
   /// thin AppleProResHW image) for `chipID`, or nil when it has no matching
-  /// ProRes engine.
-  public static func extract(from kernel: Data, chipID: UInt64 = 0x6041) throws -> Data? {
-    guard let profile = profile(forChipID: chipID) else { return nil }
+  /// ProRes engine. With `standalone`, the container for the chip's engine
+  /// outside the SCODEC block.
+  public static func extract(
+    from kernel: Data, chipID: UInt64 = 0x6041, standalone: Bool = false
+  ) throws -> Data? {
+    guard
+      let profile = standalone
+        ? standaloneProfile(forChipID: chipID) : profile(forChipID: chipID)
+    else { return nil }
     let bytes = [UInt8](kernel)
     guard let image = try appleProResHW(bytes) else { return nil }
     let figs = image.figs()
@@ -225,10 +329,13 @@ public enum ProResInitFirmware {
       var offsets = Set<UInt64>()
       var blockMissing = false
       for part in block.parts {
-        let (found, tables) = try candidates(
-          image, part, figs, soc: profile.soc, knownBase: collectionBase)
-        selectors += found
-        if found == 0 {
+        let (applied, tables) =
+          try part.resolved
+          ? resolved(
+            image, part, figs, chipID: chipID, block: block.label, knownBase: collectionBase)
+          : candidates(image, part, figs, soc: profile.soc, knownBase: collectionBase)
+        selectors += applied
+        if applied == 0 {
           blockMissing = true
           continue
         }
@@ -602,6 +709,424 @@ public enum ProResInitFirmware {
       }
     }
     return targets
+  }
+
+  /// What the die wrappers may read from the chip context for a chip: the
+  /// fields the image proves, by byte offset, and the functions that return
+  /// the context. The chip ID is at offset 0. `_tunableh_init` stores its
+  /// arguments x0...x7 at offsets 0...56. Another field is known only when
+  /// the image has calls to it with the chip in x0 and every call that may be
+  /// for the chip (its x0 is the chip or unknown) sets that argument to the
+  /// same constant in the straight-line code before the call. A tail branch
+  /// to it, or its address taken, leaves every other field unknown. Only a
+  /// call to a tunableh device getter leaves the context in x0. The same
+  /// proof as asahi_firmware/prores.py `_context`.
+  struct Context {
+    var fields: [UInt64: UInt64]
+    var getters: Set<UInt64>
+  }
+
+  /// The code of a function, or nil when it is not a plausible one.
+  static func functionCode(_ image: Image, _ symbol: Symbol) -> ArraySlice<UInt8>? {
+    guard let length = image.length(of: symbol), length > 0,
+      length <= UInt64(maximumFunctionBytes),
+      let start = image.fileOffset(symbol.value, Int(length))
+    else { return nil }
+    return image.bytes[start..<(start + Int(length) / 4 * 4)]
+  }
+
+  static func words(_ code: ArraySlice<UInt8>) -> [UInt32] {
+    stride(from: code.startIndex, to: code.endIndex - 3, by: 4).map { word(code, $0) }
+  }
+
+  /// The target of a direct branch at `pos` (B, BL, B.cond, CBZ/CBNZ,
+  /// TBZ/TBNZ), else nil.
+  static func branchTarget(_ ins: UInt32, _ pos: Int) -> Int? {
+    if ins & 0x7C00_0000 == 0x1400_0000 {  // B / BL
+      return pos + ((Int(ins & 0x3FF_FFFF) ^ 0x200_0000) - 0x200_0000) * 4
+    }
+    if ins & 0xFF00_0010 == 0x5400_0000 || ins & 0x7E00_0000 == 0x3400_0000 {  // B.cond, CBZ/CBNZ
+      return pos + ((Int((ins >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4
+    }
+    if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+      return pos + ((Int((ins >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4
+    }
+    return nil
+  }
+
+  static func isLoadStore(_ ins: UInt32) -> Bool { ins & 0x0A00_0000 == 0x0800_0000 }
+
+  /// The registers `ins` may write, conservatively: its destination, and for
+  /// loads and stores a write-back base, and for loads both target registers.
+  static func written(_ ins: UInt32) -> Set<UInt32> {
+    guard isLoadStore(ins) else { return [ins & 0x1F] }
+    var registers: Set<UInt32> = [(ins >> 5) & 0x1F]
+    if ins & (1 << 22) != 0 { registers.formUnion([ins & 0x1F, (ins >> 10) & 0x1F]) }
+    return registers
+  }
+
+  /// True when the code stores x0...x7, unchanged, in order, at byte offsets
+  /// 0...56 of one base register in straight-line code, and touches nothing
+  /// else below offset 64 through that base before the base is written again.
+  static func storesArguments(_ code: [UInt32]) -> Bool {
+    let expected = (0..<4).map { [$0 * 16, 2 * $0, 2 * $0 + 1] }
+    for (start, first) in code.enumerated() where first & 0xFFC0_0000 == 0xA900_0000 {
+      let base = (first >> 5) & 0x1F
+      var seen: [[Int]]? = []
+      var last = start
+      for index in start..<code.count {
+        let ins = code[index]
+        if branchTarget(ins, 0) != nil || ins & 0xFE00_0000 == 0xD600_0000 { break }
+        if isLoadStore(ins) && (ins >> 5) & 0x1F == base {
+          if ins & 0xFFC0_0000 == 0xA900_0000 {  // STP Xt, Xt2, [Xn, #imm]
+            seen?.append(
+              [
+                ((Int((ins >> 15) & 0x7F) ^ 0x40) - 0x40) * 8, Int(ins & 0x1F),
+                Int((ins >> 10) & 0x1F),
+              ])
+            last = index
+          } else if !(ins & 0xFFC0_0000 == 0xF900_0000 && ((ins >> 10) & 0xFFF) * 8 >= 64) {
+            seen = nil  // any other access through the base
+            break
+          }
+        } else if written(ins).contains(base) {
+          break  // what follows goes through another address
+        }
+      }
+      guard let seen, seen.sorted(by: { $0.lexicographicallyPrecedes($1) }) == expected else {
+        continue
+      }
+      // No argument register may change before its store.
+      let changed = code[..<last].contains { ins in
+        !(isLoadStore(ins) && ins & (1 << 22) == 0) && written(ins).contains { $0 < 8 }
+      }
+      if !changed { return true }
+    }
+    return false
+  }
+
+  static func context(_ image: Image, chipID: UInt64) -> Context {
+    var result = Context(fields: [0: chipID], getters: [])
+    for symbol in image.symbols {
+      var name = Substring(symbol.name)
+      if name.hasPrefix("_") { name = name.dropFirst() }
+      if name == "tunableh_device" || name == "tunableh_chip_family_device" {
+        result.getters.insert(symbol.value)
+      }
+    }
+    let inits = image.symbols.filter { $0.name == "_tunableh_init" || $0.name == "tunableh_init" }
+    guard inits.count == 1, let initCode = functionCode(image, inits[0]),
+      storesArguments(words(initCode))
+    else { return result }
+    let initAddress = inits[0].value
+    var calls = [[UInt32: UInt64?]]()
+    var escapes = false
+    for symbol in image.symbols {
+      guard let bytes = functionCode(image, symbol) else { continue }
+      let code = words(bytes)
+      let labels = Set(code.enumerated().compactMap { branchTarget($1, $0 * 4) })
+      var pages = [UInt32: UInt64]()
+      for (index, ins) in code.enumerated() {
+        let here = symbol.value &+ UInt64(index * 4)
+        if ins & 0x9F00_0000 == 0x9000_0000 {  // ADRP
+          let raw = Int64((ins >> 5) & 0x7FFFF) << 2 | Int64((ins >> 29) & 3)
+          let pagesDelta = (raw ^ 0x10_0000) - 0x10_0000
+          pages[ins & 0x1F] = (here & ~0xFFF) &+ UInt64(bitPattern: pagesDelta << 12)
+        } else if ins & 0x7F80_0000 == 0x1100_0000, let page = pages[(ins >> 5) & 0x1F] {
+          // ADD (immediate) on an ADRP page
+          if page &+ UInt64((ins >> 10) & 0xFFF) == initAddress { escapes = true }
+        } else if ins & 0x9F00_0000 == 0x1000_0000 {  // ADR
+          let raw = Int64((ins >> 5) & 0x7FFFF) << 2 | Int64((ins >> 29) & 3)
+          if here &+ UInt64(bitPattern: (raw ^ 0x10_0000) - 0x10_0000) == initAddress {
+            escapes = true
+          }
+        }
+        guard let target = branchTarget(ins, index * 4),
+          symbol.value &+ UInt64(bitPattern: Int64(target)) == initAddress
+        else { continue }
+        guard ins & 0xFC00_0000 == 0x9400_0000 else {
+          escapes = true  // a branch to init that is not a call
+          continue
+        }
+        var args = [UInt32: UInt64?]()
+        var back = index - 1
+        while back >= 0 {
+          let before = code[back]
+          if branchTarget(before, back * 4) != nil
+            || before & 0xFE00_0000 == 0xD600_0000  // branches to a register
+            || before & 0xFFFF_FF3F == 0xD503_241F  // BTI: a branch target
+          {
+            break
+          }
+          let rd = before & 0x1F
+          if before & 0x7F80_0000 == 0x5280_0000 && rd < 8 {  // MOVZ
+            if !args.keys.contains(rd) {
+              args[rd] = .some(UInt64((before >> 5) & 0xFFFF) << (UInt64((before >> 21) & 3) * 16))
+            }
+          } else if before & 0x7FFF_FFE0 == 0x2A1F_03E0 && rd < 8 {  // MOV Rd, ZR
+            if !args.keys.contains(rd) { args[rd] = .some(0) }
+          } else {
+            for register in written(before) where register < 8 && !args.keys.contains(register) {
+              args[register] = .some(nil)
+            }
+          }
+          if labels.contains(back * 4) { break }
+          back -= 1
+        }
+        calls.append(args)
+      }
+    }
+    let mine = calls.filter { ($0[0] ?? nil) == chipID }
+    let maybe = mine + calls.filter { ($0[0] ?? nil) == nil }
+    guard !escapes, !mine.isEmpty else { return result }
+    for register in UInt32(1)...7 {
+      let values = maybe.map { $0[register] ?? nil }
+      if let first = values[0], values.allSatisfy({ $0 == first }) {
+        result.fields[UInt64(register) * 8] = first
+      }
+    }
+    return result
+  }
+
+  /// A register's value in a die wrapper: a number, or what a device getter
+  /// returned (the chip context the wrappers read).
+  enum Value: Hashable {
+    case number(UInt64)
+    case context
+  }
+
+  /// The operands and width of the last CMP.
+  struct Flags: Hashable {
+    let first: UInt64
+    let second: UInt64
+    let width: UInt64
+  }
+
+  private struct EvaluationState: Hashable {
+    let pos: Int
+    let regs: [UInt32: Value]
+    let flags: Flags?
+  }
+
+  private static func number(_ regs: [UInt32: Value], _ register: UInt32) -> UInt64? {
+    if case .number(let value)? = regs[register] { return value }
+    return nil
+  }
+
+  /// Runs a die wrapper for `chipID`. `context` is `context(_:chipID:)`: x0
+  /// after a call to a device getter is the chip context, and a load from it
+  /// gives a field the image proves; any other field, or x0 after another
+  /// call, is unknown, so a compare on it is unresolved.
+  /// Returns the address in x2 at the tail branch out of the function, or nil
+  /// when the wrapper returns without one. A call made with a table in x2, a
+  /// compare the wrapper cannot resolve or a branch to a register is an error.
+  /// CBZ, CBNZ, TBZ and TBNZ on an unknown register follow both ways; paths
+  /// that trap are dropped, and the paths left must agree. The same evaluation
+  /// as asahi_firmware/prores.py `_evaluate`.
+  static func evaluate(
+    _ code: ArraySlice<UInt8>, at address: UInt64, chipID: UInt64, context: Context
+  ) throws -> UInt64? {
+    let unresolved = Failure.malformed("unresolved die wrapper")
+    let limit = code.count
+    var outcomes = Set<UInt64?>()
+    var visited = Set<EvaluationState>()
+    var stack = [EvaluationState(pos: 0, regs: [:], flags: nil)]
+    var steps = 0
+    while let start = stack.popLast() {
+      var pos = start.pos
+      var regs = start.regs
+      var flags = start.flags
+      path: while true {
+        steps += 1
+        guard steps <= limit * 4, pos >= 0, pos + 4 <= limit else { throw unresolved }
+        guard visited.insert(EvaluationState(pos: pos, regs: regs, flags: flags)).inserted else {
+          break path
+        }
+        let ins = word(code, code.startIndex + pos)
+        let width: UInt64 = ins & 0x8000_0000 != 0 ? 64 : 32
+        let ones: UInt64 = width == 64 ? UInt64.max : 0xFFFF_FFFF
+        let rd = ins & 0x1F
+        let rn = (ins >> 5) & 0x1F
+        var next = pos + 4
+        if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+          let shift = UInt64((ins >> 21) & 3) * 16
+          regs[rd] = .number((UInt64((ins >> 5) & 0xFFFF) << shift) & ones)
+        } else if ins & 0x7F80_0000 == 0x7280_0000 {  // MOVK
+          let shift = UInt64((ins >> 21) & 3) * 16
+          let old = number(regs, rd)
+          regs[rd] = nil
+          if let old {
+            let value = (old & ~(UInt64(0xFFFF) << shift)) | (UInt64((ins >> 5) & 0xFFFF) << shift)
+            regs[rd] = .number(value & ones)
+          }
+        } else if ins & 0x7FE0_FFE0 == 0x2A00_03E0 {  // MOV reg (ORR with XZR)
+          let value = regs[(ins >> 16) & 0x1F]
+          regs[rd] = nil
+          if value == .context && width == 64 {
+            regs[rd] = .context
+          } else if case .number(let bits)? = value {
+            regs[rd] = .number(bits & ones)
+          }
+        } else if ins & 0x9F00_0000 == 0x9000_0000 {  // ADRP
+          let raw = Int64(((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3)
+          let pages = (raw ^ 0x10_0000) - 0x10_0000
+          regs[rd] = .number(
+            ((address &+ UInt64(pos)) & ~0xFFF) &+ UInt64(bitPattern: pages << 12))
+        } else if ins & 0x7F80_0000 == 0x1100_0000 {  // ADD (immediate)
+          let value = rn != 31 ? number(regs, rn) : nil
+          var immediate = UInt64((ins >> 10) & 0xFFF)
+          if ins & (1 << 22) != 0 { immediate <<= 12 }
+          if rd != 31 {
+            regs[rd] = nil
+            if let value { regs[rd] = .number((value &+ immediate) & ones) }
+          }
+        } else if ins & 0xFFC0_0000 == 0xF940_0000 {  // LDR Xt, [Xn, #imm]
+          let base = rn != 31 ? regs[rn] : nil
+          regs[rd] = nil
+          if base == .context, let field = context.fields[UInt64((ins >> 10) & 0xFFF) * 8] {
+            regs[rd] = .number(field)
+          }
+        } else if ins & 0x7F20_FC1F == 0x6B00_001F {  // CMP reg, reg (no shift)
+          let rm = (ins >> 16) & 0x1F
+          let first = rn != 31 ? number(regs, rn) : 0
+          let second = rm != 31 ? number(regs, rm) : 0
+          flags = nil
+          if let first, let second {
+            flags = Flags(first: first & ones, second: second & ones, width: width)
+          }
+        } else if ins & 0x7F80_001F == 0x7100_001F {  // CMP imm
+          let first = rn != 31 ? number(regs, rn) : nil
+          var immediate = UInt64((ins >> 10) & 0xFFF)
+          if ins & (1 << 22) != 0 { immediate <<= 12 }
+          flags = nil
+          if let first { flags = Flags(first: first & ones, second: immediate, width: width) }
+        } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
+          guard let taken = condition(ins & 0xF, flags) else { throw unresolved }
+          if taken {
+            let raw19 = Int((ins >> 5) & 0x7FFFF)
+            next = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
+          }
+        } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
+          let raw19 = Int((ins >> 5) & 0x7FFFF)
+          let target = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
+          if let value = number(regs, rd) {
+            if (value & ones == 0) != (ins & (1 << 24) != 0) { next = target }
+          } else {
+            stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
+          }
+        } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+          let raw14 = Int((ins >> 5) & 0x3FFF)
+          let target = pos + ((raw14 ^ 0x2000) - 0x2000) * 4
+          let bit = UInt64((ins >> 31) << 5 | (ins >> 19) & 0x1F)
+          if let value = number(regs, rd) {
+            if ((value >> bit) & 1 != 0) == (ins & (1 << 24) != 0) { next = target }
+          } else {
+            stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
+          }
+        } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
+          let raw26 = Int(ins & 0x3FF_FFFF)
+          let target = pos + ((raw26 ^ 0x200_0000) - 0x200_0000) * 4
+          if target < 0 || target >= limit {
+            // The tail call to the apply helper, with the table in x2.
+            guard let value = number(regs, 2) else { throw unresolved }
+            outcomes.insert(value)
+            break path
+          }
+          next = target
+        } else if ins & 0xFC00_0000 == 0x9400_0000 {  // BL: a device getter returns the context
+          // A table applied by a call: the wrapper picks more than one.
+          if number(regs, 2) != nil { throw unresolved }
+          regs = regs.filter { 19...29 ~= $0.key }
+          if let target = branchTarget(ins, pos),
+            context.getters.contains(address &+ UInt64(bitPattern: Int64(target)))
+          {
+            regs[0] = .context
+          }
+          flags = nil
+        } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
+          || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
+        {
+          outcomes.insert(nil)
+          break path
+        } else if ins & 0xFFE0_001F == 0xD420_0000 || ins & 0xFFFF_0000 == 0 {  // BRK / UDF
+          break path
+        } else if ins & 0xFE00_0000 == 0xD600_0000 {  // other branches to a register
+          throw unresolved
+        } else if ins & 0xFFFF_F01F == 0xD503_201F {
+          // Hints (BTI, PAC*SP, AUT*SP, NOP) change no register.
+        } else {
+          // Anything else may write its destination registers and the flags.
+          regs[rd] = nil
+          if ins & 0x0A00_0000 == 0x0800_0000 {  // loads and stores
+            regs[rn] = nil
+            regs[(ins >> 10) & 0x1F] = nil
+          }
+          flags = nil
+        }
+        pos = next
+      }
+    }
+    guard outcomes.count == 1, let outcome = outcomes.first else { throw unresolved }
+    return outcome
+  }
+
+  /// Whether B.cond is taken after CMP `flags`, or nil when unknown.
+  static func condition(_ cond: UInt32, _ flags: Flags?) -> Bool? {
+    if cond >= 14 { return true }
+    guard let flags else { return nil }
+    let top: UInt64 = 1 << (flags.width - 1)
+    let mask: UInt64 = flags.width == 64 ? UInt64.max : (1 << flags.width) - 1
+    let result = (flags.first &- flags.second) & mask
+    let n = result & top != 0
+    let z = result == 0
+    let c = flags.first >= flags.second
+    let v = (flags.first ^ flags.second) & (flags.first ^ result) & top != 0
+    let taken = [z, c, n, v, c && !z, n == v, n == v && !z][Int(cond >> 1)]
+    return cond & 1 == 0 ? taken : !taken
+  }
+
+  /// How many die wrappers named by the part's caller suffix apply to
+  /// `chipID`, and the table they pick, decoded. Only wrappers that hold the
+  /// chip ID as an immediate are run: one that covers the chip by a range
+  /// compare alone is skipped, not counted as disagreeing.
+  static func resolved(
+    _ image: Image, _ part: Part,
+    _ figs: [UInt64: (offset: UInt64, mask: UInt64, value: UInt64, getter: Substring)],
+    chipID: UInt64, block: String, knownBase: UInt64? = nil
+  ) throws -> (selectors: Int, tables: [(base: UInt64, rows: [Row])]) {
+    var tables = [UInt64: Symbol]()
+    for symbol in image.symbols where matches(symbol.name, family: part.family, suffix: ".figs") {
+      tables[symbol.value] = symbol
+    }
+    guard let suffix = part.callerSuffix, let chip = UInt32(exactly: chipID) else {
+      return (0, [])
+    }
+    var applied = 0
+    var chosen = Set<UInt64>()
+    let context = context(image, chipID: chipID)
+    for function in image.symbols {
+      var rest = Substring(function.name)
+      if rest.hasPrefix("_") { rest = rest.dropFirst() }
+      guard rest.hasPrefix("tunableh_"), rest.hasSuffix(suffix),
+        let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
+        let start = image.fileOffset(function.value, Int(length))
+      else { continue }
+      let code = image.bytes[start..<(start + Int(length))]
+      guard movz(code, chip),
+        let target = try evaluate(code, at: function.value, chipID: chipID, context: context)
+      else { continue }
+      applied += 1
+      chosen.insert(target)
+    }
+    guard chosen.count <= 1 else { throw Failure.disagreement(block: block) }
+    var found = [(base: UInt64, rows: [Row])]()
+    for address in chosen {
+      guard let table = tables[address],
+        let decoded = decode(image, table: table, part, figs, knownBase: knownBase)
+      else { continue }
+      found.append(decoded)
+    }
+    return (applied, found)
   }
 
   static func decode(

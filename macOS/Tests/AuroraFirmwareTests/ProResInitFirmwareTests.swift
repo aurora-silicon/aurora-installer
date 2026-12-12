@@ -25,6 +25,10 @@ final class ProResInitFirmwareTests: XCTestCase {
 
   static let base: UInt64 = 0xFFFF_FE00_0700_0000
   static let textAddress = base + 0x4000
+  /// With die wrappers, text starts with the device getter they call, then
+  /// `_tunableh_init` (x0...x7 stored at offsets 0...56 of x8), then its callers.
+  static let getterAddress = textAddress
+  static let initAddress = textAddress + 4
   static let constAddress = base + 0x8000
 
   static func rows(_ count: Int, seed: UInt32) -> [(offset: UInt32, mask: UInt32, value: UInt32)] {
@@ -64,7 +68,10 @@ final class ProResInitFirmwareTests: XCTestCase {
   /// A thin kext image whose file offsets start at `origin`.
   static func image(
     _ tables: [Table], _ selectors: [Selector], origin: Int = 0, fileType: UInt32 = 0xB,
-    callers: [(name: String, selector: Int)] = []
+    callers: [(name: String, selector: Int)] = [],
+    wrappers: [(name: String, build: (UInt64, [UInt64]) -> Data)] = [],
+    inits: [(chip: UInt32?, field: UInt32)] = [],
+    extra: [(name: String, build: (UInt64) -> Data)] = []
   ) -> Data {
     // __text: one selector function per entry: MOVZ, ADRP + ADD, RET.
     var text = Data()
@@ -104,6 +111,35 @@ final class ProResInitFirmwareTests: XCTestCase {
       let name = String(
         format: "_fig_%x_32_%x_%x_null", fig.row.offset, fig.row.mask, fig.row.value)
       symbols.append((name, 2, fig.address))
+    }
+    if !wrappers.isEmpty {
+      symbols.append(("_tunableh_chip_family_device", 1, getterAddress))
+      put32(&text, 0xD65F_03C0)  // RET
+      symbols.append(("_tunableh_init", 1, initAddress))
+      for k in UInt32(0)..<4 {  // STP x(2k), x(2k+1), [x8, #16k]
+        put32(&text, 0xA900_0100 | (2 * k) << 15 | (2 * k + 1) << 10 | 2 * k)
+      }
+      put32(&text, 0xD65F_03C0)
+      // `inits`: one _tunableh_init call per entry, setting the context's
+      // field at offset 8 for that chip; a nil chip passes x0 from a register.
+      for (index, call) in inits.enumerated() {
+        let pc = textAddress + UInt64(text.count)
+        symbols.append(("_set_tunables_\(index)", 1, pc))
+        if let chip = call.chip {
+          put32(&text, 0x5280_0000 | chip << 5)  // MOVZ w0, #chip
+        } else {
+          put32(&text, 0xAA13_03E0)  // MOV x0, x19
+        }
+        put32(&text, 0xD280_0001 | call.field << 5)  // MOVZ x1, #field
+        let delta = Int64(bitPattern: initAddress &- (pc + 8)) >> 2
+        put32(&text, 0x9400_0000 | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF))  // BL init
+        put32(&text, 0xD65F_03C0)
+      }
+      for function in extra {
+        let pc = textAddress + UInt64(text.count)
+        symbols.append((function.name, 1, pc))
+        text.append(function.build(pc))
+      }
     }
     var selectorAddresses = [UInt64]()
     for selector in selectors {
@@ -149,6 +185,11 @@ final class ProResInitFirmwareTests: XCTestCase {
       symbols.append((caller.name, 1, pc))
       let delta = Int64(bitPattern: selectorAddresses[caller.selector] &- pc) >> 2
       put32(&text, 0x1400_0000 | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF))
+    }
+    for wrapper in wrappers {
+      let pc = textAddress + UInt64(text.count)
+      symbols.append((wrapper.name, 1, pc))
+      text.append(wrapper.build(pc, tableAddresses))
     }
     if text.isEmpty { put32(&text, 0xD65F_03C0) }
 
@@ -211,6 +252,86 @@ final class ProResInitFirmwareTests: XCTestCase {
     out.append(Data(count: symbolOffset - origin - out.count))
     out.append(nlist)
     out.append(strings)
+    return out
+  }
+
+  typealias Route = (chip: UInt32, table: Int?)
+
+  static func adrp(_ rd: UInt32, pc: UInt64, target: UInt64) -> UInt32 {
+    let pages = Int64(bitPattern: (target & ~0xFFF) &- (pc & ~0xFFF)) >> 12
+    return 0x9000_0000 | UInt32(truncatingIfNeeded: pages & 3) << 29
+      | UInt32(truncatingIfNeeded: (pages >> 2) & 0x7FFFF) << 5 | rd
+  }
+
+  /// A die wrapper (asahi_firmware's tests build the same one): the chip ID
+  /// from the context a call returns, a signed compare against `pivot` (B.LE
+  /// to the `low` routes, else the `high` routes), a zero check of the
+  /// context's next field, then the table in x2 and a tail branch out past a
+  /// pointer-authentication check. A route's table is nil for a return; a chip
+  /// with its low 12 bits clear is compared as an immediate.
+  static func treeWrapper(
+    pc: UInt64, addresses: [UInt64], pivot: UInt32, low: [Route], high: [Route]
+  ) -> Data {
+    enum Item {
+      case word(UInt32)
+      case call
+      case out
+      case branch(String)
+      case condition(UInt32, String)
+      case cbnz(String)
+      case adrp(Int)
+      case add(Int)
+    }
+    var program: [Item] = [
+      .call, .word(0x5280_0009 | pivot << 5),  // BL; MOVZ w9, #pivot
+      .word(0xF940_0008),  // LDR x8, [x0]
+      .word(0xEB09_011F),  // CMP x8, x9
+      .condition(0xD, "low"),  // B.LE low
+    ]
+    var labels = [String: Int]()
+    for (side, routes) in [("high", high), ("low", low)] {
+      labels[side] = program.count
+      for route in routes {
+        if route.chip & 0xFFF != 0 {
+          program += [.word(0x5280_0009 | route.chip << 5), .word(0xEB09_011F)]
+        } else {
+          program.append(.word(0xF140_011F | (route.chip >> 12) << 10))  // CMP x8, #imm, LSL #12
+        }
+        program.append(.condition(0x0, route.table.map { "t\($0)" } ?? "ret"))  // B.EQ
+      }
+      program.append(.branch("ret"))
+    }
+    for index in Set((low + high).compactMap { $0.table }).sorted() {
+      labels["t\(index)"] = program.count
+      program += [.word(0xF940_0408), .cbnz("ret"), .adrp(index), .add(index), .branch("tail")]
+    }
+    labels["tail"] = program.count
+    // EOR x16, x30, x30, LSL #1; TBZ x16, #62, +8; BRK #1; B out of the function.
+    program += [.word(0xCA1E_07D0), .word(0xB6F0_0050), .word(0xD420_0020), .out]
+    labels["ret"] = program.count
+    program.append(.word(0xD65F_0FFF))  // RETAB
+    var out = Data()
+    for (position, item) in program.enumerated() {
+      let here = pc + UInt64(position * 4)
+      func delta(_ label: String) -> UInt32 {
+        UInt32(truncatingIfNeeded: labels[label, default: 0] - position)
+      }
+      let word: UInt32
+      switch item {
+      case .word(let value): word = value
+      case .call:
+        let delta = Int64(bitPattern: getterAddress &- here) >> 2
+        word = 0x9400_0000 | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF)
+      case .out: word = 0x1400_0000 | 0x4000
+      case .branch(let label): word = 0x1400_0000 | (delta(label) & 0x3FF_FFFF)
+      case .condition(let cond, let label):
+        word = 0x5400_0000 | (delta(label) & 0x7FFFF) << 5 | cond
+      case .cbnz(let label): word = 0xB500_0008 | (delta(label) & 0x7FFFF) << 5
+      case .adrp(let index): word = adrp(2, pc: here, target: addresses[index])
+      case .add(let index): word = 0x9100_0042 | UInt32(addresses[index] & 0xFFF) << 10
+      }
+      put32(&out, word)
+    }
     return out
   }
 
@@ -560,20 +681,465 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6050))
   }
 
+  static let t6031Suffixes = [
+    "_s_codec_scodec_sys_default_apply_to",
+    "_s_codec_prores0_default_apply_to",
+    "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to",
+  ]
+
+  /// Per family a table for T6031/T6032 and one for a lower chip, chosen by
+  /// die wrappers only (the selectors are for another chip). The die 0
+  /// wrapper sends both chips to the first table; die 1 (T6032 only) can be
+  /// given other routes.
+  static func t6031Image(
+    dieOneHigh: ((Int, Int) -> [Route])? = nil,
+    inits: [(chip: UInt32?, field: UInt32)] = [(0x6031, 0), (0x6032, 0)],
+    extra: [(name: String, build: (UInt64) -> Data)] = []
+  ) -> ([Table], Data) {
+    let tables = [
+      Table(family: "scodec_sys", number: 2, rows: rows(52, seed: 3)),
+      Table(family: "scodec_sys", number: 7, rows: rows(52, seed: 31)),
+      Table(family: "prores", number: 1, rows: rows(65, seed: 5)),
+      Table(family: "prores", number: 4, rows: rows(65, seed: 37), underscore: false),
+      Table(family: "af_scodecaxi2af", number: 2, rows: rows(57, seed: 11)),
+      Table(family: "af_scodecaxi2af", number: 12, rows: rows(57, seed: 41)),
+    ]
+    // Selectors for another chip, as every AppleProResHW image has them; they
+    // reach both tables of each family and must play no part.
+    let selectors = [
+      Selector(
+        family: "scodec_sys", number: 9, soc: 0x8132, table: 0, otherSoc: 0x8112, otherTable: 1),
+      Selector(family: "prores", number: 9, soc: 0x8132, table: 2, otherSoc: 0x8112, otherTable: 3),
+      Selector(
+        family: "af_scodecaxi2af", number: 9, soc: 0x8132, table: 4, otherSoc: 0x8112,
+        otherTable: 5),
+    ]
+    var wrappers = [(name: String, build: (UInt64, [UInt64]) -> Data)]()
+    for (family, suffix) in t6031Suffixes.enumerated() {
+      let mine = family * 2
+      let other = family * 2 + 1
+      let high: [Route] = [(0x6031, mine), (0x6032, mine)]
+      let low: [Route] = [(0x6000, other), (0x6011, other), (0x6020, other)]
+      let dieOne = dieOneHigh?(mine, other) ?? Array(high.dropFirst())
+      wrappers.append(
+        (
+          "_tunableh_die_0_afnc_subsystem1" + suffix,
+          { treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: low, high: high) }
+        ))
+      wrappers.append(
+        (
+          "_tunableh_die_1_afnc_subsystem1" + suffix,
+          { treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: low, high: dieOne) }
+        ))
+      // Another engine's wrapper: same family, other suffix, other table.
+      wrappers.append(
+        (
+          "_tunableh_die_0_afnc_subsystem0_sprotop_\(tables[mine].family)_default_apply_to",
+          { treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: [], high: [(0x6031, other)]) }
+        ))
+    }
+    return (tables, image(tables, selectors, wrappers: wrappers, inits: inits, extra: extra))
+  }
+
+  /// (code, address) of every function whose name starts with `prefix`, the
+  /// image's table addresses by name, and the image.
+  static func functions(_ raw: Data, prefix: String) throws -> (
+    [(code: ArraySlice<UInt8>, address: UInt64)], [String: UInt64], ProResInitFirmware.Image
+  ) {
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    var found = [(code: ArraySlice<UInt8>, address: UInt64)]()
+    var tables = [String: UInt64]()
+    for symbol in image.symbols {
+      if symbol.name.hasSuffix(".figs") { tables[symbol.name] = symbol.value }
+      guard symbol.name.hasPrefix(prefix) else { continue }
+      let length = try XCTUnwrap(image.length(of: symbol))
+      let start = try XCTUnwrap(image.fileOffset(symbol.value, Int(length)))
+      found.append((image.bytes[start..<(start + Int(length))], symbol.value))
+    }
+    return (found, tables, image)
+  }
+
+  func testT6031SignedCompareTree() throws {
+    let (tables, raw) = Self.t6031Image(inits: [(0x6031, 0), (0x6032, 0), (0x6000, 0)])
+    // Both sides of the signed pivot resolve exactly, including the immediate
+    // compare the eq/ne walk cannot follow.
+    let (found, addresses, image) = try Self.functions(
+      raw, prefix: "_tunableh_die_0_afnc_subsystem1_s_codec_scodec_sys")
+    let wrapper = try XCTUnwrap(found.first)
+    XCTAssertEqual(
+      try ProResInitFirmware.evaluate(
+        wrapper.code, at: wrapper.address, chipID: 0x6031,
+        context: ProResInitFirmware.context(image, chipID: 0x6031)),
+      addresses["_tunableh_scodec_sys_figs_2.figs"])
+    XCTAssertEqual(
+      try ProResInitFirmware.evaluate(
+        wrapper.code, at: wrapper.address, chipID: 0x6000,
+        context: ProResInitFirmware.context(image, chipID: 0x6000)),
+      addresses["_tunableh_scodec_sys_figs_7.figs"])
+    let expected = Self.apri(0x6031, [tables[0].rows, tables[2].rows, tables[4].rows])
+    XCTAssertEqual(try ProResInitFirmware.extract(from: raw, chipID: 0x6031), expected)
+    XCTAssertEqual(expected.count, 2128)
+    XCTAssertEqual(try ProResInitFirmware.extract(from: raw, chipID: 0x6032), expected)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6031), expected)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6032), expected)
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6032), "apple/prores-t6031-init.bin")
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041))
+  }
+
+  func testT6041StandaloneEngine() throws {
+    // T6041 apr1: an empty system block, the core rows and its own
+    // af_proresaxi2af wrapper, from the family selectors for T6041.
+    var tables =
+      Self.standard() + [
+        Table(family: "af_proresaxi2af", number: 52, rows: Self.rows(47, seed: 23)),
+        Table(family: "af_proresaxi2af", number: 20, rows: Self.rows(47, seed: 61)),
+      ]
+    let selectors =
+      Self.standardSelectors + [
+        Selector(family: "af_proresaxi2af", number: 58, table: 3, otherSoc: 0x8140, otherTable: 4)
+      ]
+    let raw = Self.image(tables, selectors)
+    let expected = Self.apri(0x6041, [[], tables[1].rows, tables[3].rows])
+    XCTAssertEqual(expected.count, 1564)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: raw, chipID: 0x6041, standalone: true), expected)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6041, standalone: true),
+      expected)
+    // The SCODEC engine's container is unchanged; T6040 has no such engine.
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: raw, chipID: 0x6041),
+      Self.expected(Array(tables.prefix(3))))
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6040, standalone: true))
+    // Without the wrapper selector the block is missing.
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, Self.standardSelectors), chipID: 0x6041, standalone: true))
+    // A wrapper table of another length is not taken.
+    tables[3].rows.removeLast()
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, selectors), chipID: 0x6041, standalone: true)
+    ) { error in
+      XCTAssertEqual(
+        error as? ProResInitFirmware.Failure, .candidates(block: "ProRes wrapper", found: 0))
+    }
+  }
+
+  func testT6031StandaloneEngine() throws {
+    // T6031/T6032 apr1: the standalone engine's own die wrappers choose the
+    // core and wrapper tables; the SCODEC engine's wrappers and the selectors
+    // for another chip play no part.
+    let tables = [
+      Table(family: "prores", number: 1, rows: Self.rows(65, seed: 5)),
+      Table(family: "prores", number: 4, rows: Self.rows(65, seed: 37), underscore: false),
+      Table(family: "af_proresaxi2af", number: 1, rows: Self.rows(35, seed: 11)),
+      Table(family: "af_proresaxi2af", number: 10, rows: Self.rows(35, seed: 41)),
+    ]
+    let selectors = [
+      Selector(family: "prores", number: 9, soc: 0x8132, table: 1, otherSoc: 0x8112, otherTable: 0),
+      Selector(
+        family: "af_proresaxi2af", number: 9, soc: 0x8132, table: 3, otherSoc: 0x8112,
+        otherTable: 2),
+    ]
+    var wrappers = [(name: String, build: (UInt64, [UInt64]) -> Data)]()
+    for (mine, other, suffix) in [
+      (0, 1, "_sprotop_prores_default_apply_to"),
+      (2, 3, "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to"),
+    ] {
+      let high: [Route] = [(0x6031, mine), (0x6032, mine)]
+      let low: [Route] = [(0x6000, other), (0x6020, other)]
+      wrappers.append(
+        (
+          "_tunableh_die_0_afnc_subsystem0" + suffix,
+          { Self.treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: low, high: high) }
+        ))
+      wrappers.append(
+        (
+          "_tunableh_die_1_afnc_subsystem0" + suffix,
+          {
+            Self.treeWrapper(
+              pc: $0, addresses: $1, pivot: 0x6020, low: low, high: Array(high.dropFirst()))
+          }
+        ))
+    }
+    // The SCODEC engine's core wrapper sends T6031 to the other table.
+    wrappers.append(
+      (
+        "_tunableh_die_0_afnc_subsystem1_s_codec_prores0_default_apply_to",
+        { Self.treeWrapper(pc: $0, addresses: $1, pivot: 0x6020, low: [], high: [(0x6031, 1)]) }
+      ))
+    let raw = Self.image(
+      tables, selectors, wrappers: wrappers, inits: [(0x6031, 0), (0x6032, 0)])
+    let expected = Self.apri(0x6031, [[], tables[0].rows, tables[2].rows])
+    XCTAssertEqual(expected.count, 1240)
+    for chip: UInt64 in [0x6031, 0x6032] {
+      XCTAssertEqual(
+        try ProResInitFirmware.extract(from: raw, chipID: chip, standalone: true), expected)
+    }
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6032, standalone: true),
+      expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041, standalone: true))
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6030, standalone: true))
+  }
+
+  func testT6031ChipFallingThroughToRet() throws {
+    // T6032 in the tree but routed to the return: no table, no file.
+    let (_, raw) = Self.t6031Image(dieOneHigh: { _, _ in [(0x6032, nil)] })
+    let (found, _, image) = try Self.functions(raw, prefix: "_tunableh_die_1_")
+    XCTAssertEqual(found.count, 3)
+    for wrapper in found {
+      for chip: UInt64 in [0x6032, 0x6033] {
+        XCTAssertNil(
+          try ProResInitFirmware.evaluate(
+            wrapper.code, at: wrapper.address, chipID: chip,
+            context: ProResInitFirmware.context(image, chipID: chip)))
+      }
+    }
+    // Die 0 still applies to T6032 and picks its table.
+    XCTAssertNotNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6032))
+
+    let tables = [
+      Table(family: "scodec_sys", number: 2, rows: Self.rows(52, seed: 3)),
+      Table(family: "prores", number: 1, rows: Self.rows(65, seed: 5)),
+    ]
+    let wrappers = Self.t6031Suffixes.map { suffix in
+      (
+        name: "_tunableh_die_0_afnc_subsystem1" + suffix,
+        build: { (pc: UInt64, addresses: [UInt64]) -> Data in
+          Self.treeWrapper(
+            pc: pc, addresses: addresses, pivot: 0x6020, low: [], high: [(0x6032, nil)])
+        }
+      )
+    }
+    let selector = Selector(family: "prores", number: 9, soc: 0x8132, table: 1)
+    let none = Self.image(tables, [selector], wrappers: wrappers)
+    XCTAssertNil(try ProResInitFirmware.extract(from: none, chipID: 0x6032))
+    XCTAssertNil(try ProResInitFirmware.extract(from: none, chipID: 0x6031))
+  }
+
+  func testT6031DieWrappersDisagree() throws {
+    let (_, raw) = Self.t6031Image(dieOneHigh: { _, other in [Route(chip: 0x6032, table: other)] })
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6032)) {
+      XCTAssertEqual($0 as? ProResInitFirmware.Failure, .disagreement(block: "SCODEC-system"))
+    }
+    // T6031 has no die 1 route, so only die 0 applies.
+    XCTAssertNotNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6031))
+  }
+
+  func testT6031MissingFamilyWrapper() {
+    let tables = Array(Self.t6031Image().0.prefix(4))
+    let wrappers = [
+      (
+        name: "_tunableh_die_0_afnc_subsystem1" + Self.t6031Suffixes[0],
+        build: { (pc: UInt64, addresses: [UInt64]) -> Data in
+          Self.treeWrapper(
+            pc: pc, addresses: addresses, pivot: 0x6020, low: [], high: [(0x6031, 0)])
+        }
+      )
+    ]
+    let selector = Selector(family: "prores", number: 9, soc: 0x8132, table: 2)
+    let raw = Self.image(tables, [selector], wrappers: wrappers, inits: [(0x6031, 0)])
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031)) {
+      XCTAssertEqual(
+        $0 as? ProResInitFirmware.Failure, .malformed("2 ProRes block(s) without a selector"))
+    }
+  }
+
+  func testT6031ContextFieldNeedsProof() throws {
+    // The wrappers branch on the context's field at offset 8. Without
+    // _tunableh_init calls for the chip, or with calls that disagree, its
+    // value is unknown: unresolved, never taken as 0.
+    let unproven: [[(chip: UInt32?, field: UInt32)]] = [
+      [], [(0x6040, 0)], [(0x6031, 0), (0x6031, 1)],
+    ]
+    for inits in unproven {
+      let (_, raw) = Self.t6031Image(inits: inits)
+      XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031)) {
+        XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
+      }
+    }
+    // Proven non-zero: every wrapper returns without a table.
+    let (_, nonZero) = Self.t6031Image(inits: [(0x6031, 1), (0x6032, 1)])
+    XCTAssertNil(try ProResInitFirmware.extract(from: nonZero, chipID: 0x6031))
+    // An init that does more than store its arguments proves nothing.
+    let (_, raw) = Self.t6031Image()
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    XCTAssertEqual(ProResInitFirmware.context(image, chipID: 0x6031).fields[8], 0)
+    let start = try XCTUnwrap(image.fileOffset(Self.initAddress, 4))
+    var patched = raw
+    // STR x9, [x8, #8]
+    patched.replaceSubrange((start + 16)..<(start + 20), with: [0x09, 0x05, 0x00, 0xF9])
+    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](patched)))
+    XCTAssertNil(ProResInitFirmware.context(patchedImage, chipID: 0x6031).fields[8])
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: patched, chipID: 0x6031)) {
+      XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
+    }
+  }
+
+  static func words(_ values: [UInt32]) -> Data {
+    var data = Data()
+    for value in values { put32(&data, value) }
+    return data
+  }
+
+  static func call(_ pc: UInt64, to target: UInt64, link: Bool = true) -> UInt32 {
+    let delta = Int64(bitPattern: target &- pc) >> 2
+    return (link ? 0x9400_0000 : 0x1400_0000) | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF)
+  }
+
+  func testT6031ContextCallsThatMayBeThisChip() throws {
+    // A call whose x0 comes from a register may be this chip's: it must agree.
+    let (_, disagreeing) = Self.t6031Image(inits: [(0x6031, 0), (0x6032, 0), (nil, 1)])
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: disagreeing, chipID: 0x6031)) {
+      XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
+    }
+    let (_, agreeing) = Self.t6031Image(inits: [(0x6031, 0), (0x6032, 0), (nil, 0)])
+    XCTAssertNotNil(try ProResInitFirmware.extract(from: agreeing, chipID: 0x6031))
+  }
+
+  func testT6031ContextArgumentOverwrittenByALoad() throws {
+    // LDP x3, x1 after MOVZ x1: x1 at the call is not the constant.
+    let build = { (pc: UInt64) -> Data in
+      Self.words([
+        0x5280_0000 | 0x6031 << 5,  // MOVZ w0, #0x6031
+        0xD280_0001,  // MOVZ x1, #0
+        0xA940_0663,  // LDP x3, x1, [x19]
+        Self.call(pc + 12, to: Self.initAddress), 0xD65F_03C0,
+      ])
+    }
+    let (_, raw) = Self.t6031Image(extra: [("_set_tunables_ldp", build)])
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    XCTAssertNil(ProResInitFirmware.context(image, chipID: 0x6031).fields[8])
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031))
+  }
+
+  func testT6031ContextInitReachedOtherThanByACall() throws {
+    // A tail branch to init, or its address taken, hides calls: no proof.
+    let tail = { (pc: UInt64) -> Data in
+      Self.words([Self.call(pc, to: Self.initAddress, link: false)])
+    }
+    let address = { (pc: UInt64) -> Data in
+      Self.words([
+        Self.adrp(16, pc: pc, target: Self.initAddress),
+        0x9100_0210 | UInt32(Self.initAddress & 0xFFF) << 10,  // ADD x16, x16, #lo12
+        0xD65F_03C0,
+      ])
+    }
+    for (name, build) in [("_tail", tail), ("_address", address)] {
+      let (_, raw) = Self.t6031Image(extra: [(name, build)])
+      let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+      XCTAssertNil(ProResInitFirmware.context(image, chipID: 0x6031).fields[8], name)
+      XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031))
+    }
+  }
+
+  func testT6031ContextInitWithANarrowStore() throws {
+    // STRB w9, [x8, #8] in init: the field may not be the argument.
+    let (_, raw) = Self.t6031Image()
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    let start = try XCTUnwrap(image.fileOffset(Self.initAddress, 4))
+    var patched = raw
+    patched.replaceSubrange((start + 16)..<(start + 20), with: [0x09, 0x21, 0x00, 0x39])
+    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](patched)))
+    XCTAssertNil(ProResInitFirmware.context(patchedImage, chipID: 0x6031).fields[8])
+  }
+
+  func testT6031ContextOnlyFromDeviceGetter() {
+    // x0 after a call to anything but a device getter is not the context.
+    let tables = [Table(family: "prores", number: 1, rows: Self.rows(65, seed: 5))]
+    let wrappers = [
+      (
+        name: "_tunableh_die_0_x" + Self.t6031Suffixes[1],
+        build: { (pc: UInt64, addresses: [UInt64]) -> Data in
+          var code = Self.treeWrapper(
+            pc: pc, addresses: addresses, pivot: 0x6020, low: [], high: [(0x6031, 0)])
+          let delta = Int64(bitPattern: Self.initAddress &- pc) >> 2
+          let call = 0x9400_0000 | (UInt32(truncatingIfNeeded: delta) & 0x3FF_FFFF)
+          code.replaceSubrange(0..<4, with: withUnsafeBytes(of: call.littleEndian) { Data($0) })
+          return code
+        }
+      )
+    ]
+    let selector = Selector(family: "prores", number: 9, soc: 0x8132, table: 0)
+    let raw = Self.image(tables, [selector], wrappers: wrappers, inits: [(0x6031, 0)])
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031)) {
+      XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
+    }
+  }
+
+  func testT6031UnresolvedWrapper() {
+    // A compare on a register the wrapper never loaded cannot be resolved.
+    let tables = [Table(family: "prores", number: 1, rows: Self.rows(65, seed: 5))]
+    let wrappers = [
+      (
+        name: "_tunableh_die_0_x" + Self.t6031Suffixes[1],
+        build: { (pc: UInt64, addresses: [UInt64]) -> Data in
+          var code = Self.treeWrapper(
+            pc: pc, addresses: addresses, pivot: 0x6020, low: [], high: [(0x6031, 0)])
+          code.replaceSubrange(12..<16, with: [0x1F, 0x01, 0x0A, 0xEB])  // CMP x8, x10
+          return code
+        }
+      )
+    ]
+    let selector = Selector(family: "prores", number: 9, soc: 0x8132, table: 0)
+    let raw = Self.image(tables, [selector], wrappers: wrappers)
+    XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031)) {
+      XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
+    }
+  }
+
+  func testEvaluateSignedConditions() {
+    // (cond, first, second, taken): signed and unsigned orders differ.
+    let cases: [(UInt32, UInt64, UInt64, Bool)] = [
+      (0xC, 1, UInt64.max, true), (0x8, 1, UInt64.max, false),
+      (0xB, UInt64.max, 1, true), (0x3, UInt64.max, 1, false),
+      (0xD, 5, 5, true), (0xA, 4, 5, false), (0x0, 5, 5, true), (0x1, 5, 5, false),
+      (0x2, 5, 4, true), (0x9, 5, 4, false), (0xE, 0, 1, true),
+    ]
+    for (cond, first, second, taken) in cases {
+      XCTAssertEqual(
+        ProResInitFirmware.condition(
+          cond, ProResInitFirmware.Flags(first: first, second: second, width: 64)),
+        taken, String(cond, radix: 16))
+    }
+    XCTAssertEqual(
+      ProResInitFirmware.condition(
+        0xC, ProResInitFirmware.Flags(first: 1, second: 0xFFFF_FFFF, width: 32)), true)
+    XCTAssertNil(ProResInitFirmware.condition(0x0, nil))
+  }
+
   func testChips() throws {
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6031))
+    XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6032))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6040))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6041))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x6050))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8132))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8142))
     XCTAssertTrue(ProResInitFirmware.applies(toChipID: 0x8152))
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6031), "apple/prores-t6031-init.bin")
+    XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6032), "apple/prores-t6031-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6040), "apple/prores-t6041-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6031, standalone: true),
+      "apple/prores-t6031-standalone-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6032, standalone: true),
+      "apple/prores-t6031-standalone-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6041, standalone: true),
+      "apple/prores-t6041-standalone-init.bin")
+    XCTAssertNil(ProResInitFirmware.name(forChipID: 0x6040, standalone: true))
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6050), "apple/prores-t6050-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8132), "apple/prores-t8132-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8142), "apple/prores-t8142-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x8152), "apple/prores-t8152-init.bin")
-    for chip: UInt64 in [0x6000, 0x6020, 0x6031, 0x8103, 0x8140] {
+    for chip: UInt64 in [0x6000, 0x6020, 0x6030, 0x8103, 0x8140] {
       XCTAssertFalse(ProResInitFirmware.applies(toChipID: chip), String(chip, radix: 16))
     }
     // asahi_firmware/prores.py keys the Linux-side collection on the same chips.

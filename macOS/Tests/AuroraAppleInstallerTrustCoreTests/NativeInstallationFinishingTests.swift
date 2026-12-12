@@ -16,6 +16,7 @@
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
+      var cameraCalibration: Data?
       /// The ADT Wi-Fi board, and the board's files from the stub restore
       /// image's System volume, a tree with a `wifi` directory. Without a
       /// tree the stub's image is one the recipes do not cover; with
@@ -175,10 +176,13 @@
               })
           },
           factoryFiles: { _ in
-            [
+            var records = [
               "BWC2-synthetic": self.inputs.value.local["factory"]!,
               "HmCA-synthetic": Data("synthetic factory ALS".utf8),
+              "trustobject-current": Data("synthetic trust record".utf8),
             ]
+            records["iCCl-synthetic"] = self.cameraCalibration
+            return records
           },
           admitESPFilesystem: { _ in },
           wifiBoard: { self.wifiBoard },
@@ -379,6 +383,21 @@
         _ = try await other.prepareVendor()
         XCTFail("another board's Wi-Fi files must be refused")
       } catch {}
+    }
+
+    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
+        _ = try await fixture.prepareVendor()
+        let outputs = try vendorOutputs(fixture)
+        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
+        if hasRecord { expected.append("iCCl-synthetic") }
+        XCTAssertEqual(
+          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
+          expected.map { "com.apple.factorydata/" + $0 }.sorted())
+        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
+      }
     }
 
     func testAmbientLightAbsenceAndCalibrationPublicationHaveSeparateContracts() throws {

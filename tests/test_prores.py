@@ -15,6 +15,10 @@ from asahi_firmware import prores as P  # noqa: E402
 
 BASE = 0xFFFFFE0007000000
 TEXT = BASE + 0x4000
+# With die wrappers, text starts with the device getter they call, then
+# _tunableh_init (x0..x7 stored at offsets 0..56 of x8), then its callers.
+GETTER = TEXT
+INIT = TEXT + 4
 CONST = BASE + 0x8000
 
 
@@ -42,7 +46,77 @@ def segment(name, section, address, data, offset):
                           0, 0, 0, 0, 0, 0, 0))
 
 
-def image(tables, selectors, origin=0, filetype=0xB, callers=()):
+def adrp(rd, pc, target):
+    pages = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    return 0x90000000 | (pages & 3) << 29 | ((pages >> 2) & 0x7FFFF) << 5 | rd
+
+
+def tree_wrapper(pc, addresses, pivot, low, high):
+    """A die wrapper: the chip ID from the context the device getter returns, a signed
+    compare against `pivot` (B.LE to the `low` routes, else the `high`
+    routes), a zero check of the context's next field, then the table in x2
+    and a tail branch out past a pointer-authentication check. Routes are
+    (chip, table index or None for a return); a chip with its low 12 bits
+    clear is compared as an immediate."""
+    program, labels = [], {}
+
+    def emit(*items):
+        program.extend(items)
+
+    emit(("bl",), ("word", 0x52800009 | pivot << 5),  # BL; MOVZ w9, #pivot
+         ("word", 0xF9400008),  # LDR x8, [x0]
+         ("word", 0xEB09011F),  # CMP x8, x9
+         ("bcond", 0xD, "low"))  # B.LE low
+    for side, routes in (("high", high), ("low", low)):
+        labels[side] = len(program)
+        for chip, index in routes:
+            if chip & 0xFFF:
+                emit(("word", 0x52800009 | chip << 5), ("word", 0xEB09011F))  # MOVZ; CMP x8, x9
+            else:
+                emit(("word", 0xF140011F | (chip >> 12) << 10))  # CMP x8, #chip >> 12, LSL #12
+            emit(("bcond", 0x0, "ret" if index is None else f"t{index}"))  # B.EQ
+        emit(("b", "ret"))
+    for index in sorted({i for _c, i in low + high if i is not None}):
+        labels[f"t{index}"] = len(program)
+        emit(("word", 0xF9400408),  # LDR x8, [x0, #8]
+             ("cbnz", "ret"),  # CBNZ x8, ret
+             ("adrp", index), ("add", index), ("b", "tail"))
+    labels["tail"] = len(program)
+    emit(("word", 0xCA1E07D0),  # EOR x16, x30, x30, LSL #1
+         ("word", 0xB6F00050),  # TBZ x16, #62, +8
+         ("word", 0xD4200020),  # BRK #1
+         ("out",))  # B to the apply helper, outside the function
+    labels["ret"] = len(program)
+    emit(("word", 0xD65F0FFF))  # RETAB
+    out = bytearray()
+    for position, item in enumerate(program):
+        here = pc + position * 4
+        kind = item[0]
+        if kind == "word":
+            word = item[1]
+        elif kind == "bl":
+            word = 0x94000000 | (((GETTER - here) >> 2) & 0x3FFFFFF)
+        elif kind == "out":
+            word = 0x14000000 | 0x4000
+        elif kind == "b":
+            word = 0x14000000 | ((labels[item[1]] - position) & 0x3FFFFFF)
+        elif kind == "bcond":
+            word = 0x54000000 | ((labels[item[2]] - position) & 0x7FFFF) << 5 | item[1]
+        elif kind == "cbnz":
+            word = 0xB5000008 | ((labels[item[1]] - position) & 0x7FFFF) << 5
+        elif kind == "adrp":
+            word = adrp(2, here, addresses[item[1]])
+        else:  # add x2, x2, #lo12
+            word = 0x91000042 | (addresses[item[1]] & 0xFFF) << 10
+        out += struct.pack("<I", word)
+    return bytes(out)
+
+
+def image(tables, selectors, origin=0, filetype=0xB, callers=(), wrappers=(), inits=(),
+          extra=()):
+    """`inits`: (chip, x1) for each _tunableh_init call, setting the
+    context's field at offset 8 for that chip; chip None passes x0 from a
+    register. `extra`: (name, build(pc)) functions placed after them."""
     const = bytearray()
     addresses = []
     for table in tables:
@@ -64,6 +138,25 @@ def image(tables, selectors, origin=0, filetype=0xB, callers=()):
         prefix = "_" if table[3] else ""
         symbols.append((f"{prefix}tunableh_{table[0]}_figs_{table[1]}.figs", 2, address))
     text = bytearray()
+    if wrappers:
+        symbols.append(("_tunableh_chip_family_device", 1, GETTER))
+        text += struct.pack("<I", 0xD65F03C0)  # RET
+        symbols.append(("_tunableh_init", 1, INIT))
+        for k in range(4):  # STP x(2k), x(2k+1), [x8, #16k]
+            text += struct.pack("<I", 0xA9000100 | (2 * k) << 15 | (2 * k + 1) << 10 | 2 * k)
+        text += struct.pack("<I", 0xD65F03C0)
+        for index, (chip, field) in enumerate(inits):
+            pc = TEXT + len(text)
+            symbols.append((f"_set_tunables_{index}", 1, pc))
+            text += struct.pack("<IIII",
+                                0xAA1303E0 if chip is None  # MOV x0, x19
+                                else 0x52800000 | chip << 5,  # MOVZ w0, #chip
+                                0xD2800001 | field << 5,  # MOVZ x1, #field
+                                0x94000000 | ((INIT - pc - 8) >> 2) & 0x3FFFFFF,  # BL init
+                                0xD65F03C0)
+        for name, build in extra:
+            symbols.append((name, 1, TEXT + len(text)))
+            text += build(TEXT + len(text))
     selector_addrs = []
     for sel in selectors:
         pc = TEXT + len(text)
@@ -105,6 +198,10 @@ def image(tables, selectors, origin=0, filetype=0xB, callers=()):
         symbols.append((caller_name, 1, pc))
         delta = (selector_addrs[sel_idx] - pc) >> 2
         text += struct.pack("<I", 0x14000000 | (delta & 0x3FFFFFF))
+    for wrapper_name, build in wrappers:
+        pc = TEXT + len(text)
+        symbols.append((wrapper_name, 1, pc))
+        text += build(pc, addresses)
     if not text:
         text += struct.pack("<I", 0xD65F03C0)
     strings, nlist = bytearray(b"\0"), bytearray()
@@ -226,15 +323,26 @@ class ProResTest(unittest.TestCase):
         self.assertNotIn("12345678", str(caught.exception))
 
     def test_chips(self):
-        self.assertEqual(P.CHIPS, {0x6040, 0x6041, 0x6050, 0x8132, 0x8142, 0x8152})
+        self.assertEqual(P.CHIPS, {0x6031, 0x6032, 0x6040, 0x6041, 0x6050, 0x8132, 0x8142,
+                                   0x8152})
+        self.assertEqual(P.name_for(0x6031), "apple/prores-t6031-init.bin")
+        self.assertEqual(P.name_for(0x6032), "apple/prores-t6031-init.bin")
         self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
+        self.assertEqual(set(P.STANDALONE_PROFILES), {0x6031, 0x6032, 0x6041})
+        self.assertEqual(P.name_for(0x6031, standalone=True),
+                         "apple/prores-t6031-standalone-init.bin")
+        self.assertEqual(P.name_for(0x6032, standalone=True),
+                         "apple/prores-t6031-standalone-init.bin")
+        self.assertEqual(P.name_for(0x6041, standalone=True),
+                         "apple/prores-t6041-standalone-init.bin")
+        self.assertIsNone(P.name_for(0x6040, standalone=True))
         self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x6050), "apple/prores-t6050-init.bin")
         self.assertEqual(P.name_for(0x8132), "apple/prores-t8132-init.bin")
         self.assertEqual(P.name_for(0x8142), "apple/prores-t8142-init.bin")
         self.assertEqual(P.name_for(0x8152), "apple/prores-t8152-init.bin")
         self.assertIsNone(P.name_for(0x6000))
-        for chip in (0x6000, 0x6020, 0x6031, 0x8103, 0x8140):
+        for chip in (0x6000, 0x6020, 0x6030, 0x8103, 0x8140):
             self.assertNotIn(chip, P.CHIPS)
 
     def test_t8132_thin_and_collection(self):
@@ -378,6 +486,278 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(len(exp), 2592)
         self.assertEqual(P.extract(collection(raw), chip=0x8142), exp)
         self.assertIsNone(P.extract(raw, chip=0x6050))
+
+    T6031_SUFFIXES = ("_s_codec_scodec_sys_default_apply_to",
+                      "_s_codec_prores0_default_apply_to",
+                      "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to")
+
+    def t6031_image(self, die1_high=None, die1_low=None, inits=((0x6031, 0), (0x6032, 0)),
+                    extra=()):
+        """Per family a table for T6031/T6032 and one for a lower chip, chosen
+        by die wrappers only (the selectors are for another chip). The die 0
+        wrapper sends both chips to the first table; die 1 (T6032 only) can
+        be given other routes."""
+        tables = [["scodec_sys", 2, rows(52, 3), True],
+                  ["scodec_sys", 7, rows(52, 31), True],
+                  ["prores", 1, rows(65, 5), True],
+                  ["prores", 4, rows(65, 37), False],
+                  ["af_scodecaxi2af", 2, rows(57, 11), True],
+                  ["af_scodecaxi2af", 12, rows(57, 41), True]]
+        # Selectors for another chip, as every AppleProResHW image has them;
+        # they reach both tables of each family and must play no part.
+        selectors = [("scodec_sys", 9, 0x8132, 0, 0x8112, 1),
+                     ("prores", 9, 0x8132, 2, 0x8112, 3),
+                     ("af_scodecaxi2af", 9, 0x8132, 4, 0x8112, 5)]
+        wrappers = []
+        for family, suffix in enumerate(self.T6031_SUFFIXES):
+            mine, other = family * 2, family * 2 + 1
+            high = [(0x6031, mine), (0x6032, mine)]
+            low = [(0x6000, other), (0x6011, other), (0x6020, other)]
+            wrappers.append((f"_tunableh_die_0_afnc_subsystem1{suffix}",
+                             lambda pc, a, h=high, lo=low: tree_wrapper(pc, a, 0x6020, lo, h)))
+            h1 = high[1:] if die1_high is None else die1_high(mine, other)
+            l1 = low if die1_low is None else die1_low(mine, other)
+            wrappers.append((f"_tunableh_die_1_afnc_subsystem1{suffix}",
+                             lambda pc, a, h=h1, lo=l1: tree_wrapper(pc, a, 0x6020, lo, h)))
+            # Another engine's wrapper: same family, other suffix, other table.
+            wrappers.append((f"_tunableh_die_0_afnc_subsystem0_sprotop_{tables[mine][0]}"
+                             "_default_apply_to",
+                             lambda pc, a, o=other: tree_wrapper(pc, a, 0x6020, [], [(0x6031, o)])))
+        return tables, image(tables, selectors, wrappers=wrappers, inits=inits, extra=extra)
+
+    @staticmethod
+    def functions(raw, prefix):
+        """(code, address) of every function whose name starts with `prefix`,
+        with the image's table addresses by name."""
+        image_ = P._appleproreshw(raw)
+        found = []
+        for name, value, section in image_.symbols:
+            if name.startswith(prefix):
+                size = image_.end(value, section) - value
+                start = image_.file_offset(value, size)
+                found.append((raw[start:start + size], value))
+        tables = {name: value for name, value, _s in image_.symbols if name.endswith(".figs")}
+        return found, tables, image_
+
+    def test_t6031_signed_compare_tree(self):
+        tables, raw = self.t6031_image(inits=((0x6031, 0), (0x6032, 0), (0x6000, 0)))
+        # Both sides of the signed pivot resolve exactly, including the
+        # immediate compare the eq/ne walk cannot follow.
+        found, addresses, image_ = self.functions(
+            raw, "_tunableh_die_0_afnc_subsystem1_s_codec_scodec_sys")
+        code, address = found[0]
+        self.assertEqual(P._evaluate(code, address, 0x6031, P._context(image_, 0x6031)),
+                         addresses["_tunableh_scodec_sys_figs_2.figs"])
+        self.assertEqual(P._evaluate(code, address, 0x6000, P._context(image_, 0x6000)),
+                         addresses["_tunableh_scodec_sys_figs_7.figs"])
+        exp = self.apri(0x6031, [tables[0][2], tables[2][2], tables[4][2]])
+        self.assertEqual(P.extract(raw, chip=0x6031), exp)
+        self.assertEqual(len(exp), 2128)
+        self.assertEqual(P.extract(raw, chip=0x6032), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6031), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6032), exp)
+        self.assertEqual(P.name_for(0x6032), "apple/prores-t6031-init.bin")
+        self.assertIsNone(P.extract(raw, chip=0x6041))
+
+    def test_t6041_standalone_engine(self):
+        # T6041 apr1: an empty system block, the core rows and its own
+        # af_proresaxi2af wrapper, from the family selectors for T6041.
+        tables = standard() + [["af_proresaxi2af", 52, rows(47, 23), True],
+                               ["af_proresaxi2af", 20, rows(47, 61), True]]
+        selectors = SELECTORS + [("af_proresaxi2af", 58, 0x6041, 3, 0x8140, 4)]
+        raw = image(tables, selectors)
+        exp = self.apri(0x6041, [[], tables[1][2], tables[3][2]])
+        self.assertEqual(len(exp), 1564)
+        self.assertEqual(P.extract(raw, chip=0x6041, standalone=True), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6041, standalone=True), exp)
+        # The SCODEC engine's container is unchanged.
+        self.assertEqual(P.extract(raw, chip=0x6041), expected(tables[:3]))
+        # T6040 has no such engine.
+        self.assertIsNone(P.extract(raw, chip=0x6040, standalone=True))
+        # Without the wrapper selector the block is missing.
+        with self.assertRaisesRegex(P.ProResError, "1 T6041 block"):
+            P.extract(image(tables, SELECTORS), chip=0x6041, standalone=True)
+        # A wrapper table of another length is not taken.
+        tables[3][2].pop()
+        with self.assertRaisesRegex(P.ProResError, "ProRes wrapper: .* found 0"):
+            P.extract(image(tables, selectors), chip=0x6041, standalone=True)
+
+    def test_t6031_standalone_engine(self):
+        # T6031/T6032 apr1: the standalone engine's own die wrappers choose
+        # the core and wrapper tables; the SCODEC engine's wrappers and the
+        # selectors for another chip play no part.
+        tables = [["prores", 1, rows(65, 5), True],
+                  ["prores", 4, rows(65, 37), False],
+                  ["af_proresaxi2af", 1, rows(35, 11), True],
+                  ["af_proresaxi2af", 10, rows(35, 41), True]]
+        selectors = [("prores", 9, 0x8132, 1, 0x8112, 0),
+                     ("af_proresaxi2af", 9, 0x8132, 3, 0x8112, 2)]
+        wrappers = []
+        for mine, other, suffix in (
+                (0, 1, "_sprotop_prores_default_apply_to"),
+                (2, 3, "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to")):
+            high = [(0x6031, mine), (0x6032, mine)]
+            low = [(0x6000, other), (0x6020, other)]
+            wrappers.append((f"_tunableh_die_0_afnc_subsystem0{suffix}",
+                             lambda pc, a, h=high, lo=low: tree_wrapper(pc, a, 0x6020, lo, h)))
+            wrappers.append((f"_tunableh_die_1_afnc_subsystem0{suffix}",
+                             lambda pc, a, h=high[1:], lo=low:
+                             tree_wrapper(pc, a, 0x6020, lo, h)))
+        # The SCODEC engine's core wrapper sends T6031 to the other table.
+        wrappers.append(("_tunableh_die_0_afnc_subsystem1_s_codec_prores0_default_apply_to",
+                         lambda pc, a: tree_wrapper(pc, a, 0x6020, [], [(0x6031, 1)])))
+        raw = image(tables, selectors, wrappers=wrappers,
+                    inits=((0x6031, 0), (0x6032, 0)))
+        exp = self.apri(0x6031, [[], tables[0][2], tables[2][2]])
+        self.assertEqual(len(exp), 1240)
+        self.assertEqual(P.extract(raw, chip=0x6031, standalone=True), exp)
+        self.assertEqual(P.extract(raw, chip=0x6032, standalone=True), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6032, standalone=True), exp)
+        self.assertIsNone(P.extract(raw, chip=0x6041, standalone=True))
+        self.assertIsNone(P.extract(raw, chip=0x6030, standalone=True))
+
+    def test_t6031_chip_falling_through_to_ret(self):
+        # T6032 in the tree but routed to the return: no table, no file.
+        def ret(_mine, _other):
+            return [(0x6032, None)]
+        _tables, raw = self.t6031_image(die1_high=ret)
+        found, _addresses, image_ = self.functions(raw, "_tunableh_die_1_")
+        self.assertEqual(len(found), 3)
+        for code, address in found:
+            self.assertIsNone(P._evaluate(code, address, 0x6032, P._context(image_, 0x6032)))
+            self.assertIsNone(P._evaluate(code, address, 0x6033, P._context(image_, 0x6033)))
+        # Die 0 still applies to T6032 and picks its table.
+        self.assertIsNotNone(P.extract(raw, chip=0x6032))
+
+        tables = [["scodec_sys", 2, rows(52, 3), True], ["prores", 1, rows(65, 5), True]]
+        wrappers = [(f"_tunableh_die_0_afnc_subsystem1{suffix}",
+                     lambda pc, a: tree_wrapper(pc, a, 0x6020, [], [(0x6032, None)]))
+                    for suffix in self.T6031_SUFFIXES]
+        raw = image(tables, [("prores", 9, 0x8132, 1)], wrappers=wrappers)
+        self.assertIsNone(P.extract(raw, chip=0x6032))
+        self.assertIsNone(P.extract(raw, chip=0x6031))
+
+    def test_t6031_die_wrappers_disagree(self):
+        def other(_mine, other_):
+            return [(0x6032, other_)]
+        _tables, raw = self.t6031_image(die1_high=other)
+        with self.assertRaisesRegex(P.ProResError, "SCODEC-system: T6031 die wrappers disagree"):
+            P.extract(raw, chip=0x6032)
+        # T6031 has no die 1 route, so only die 0 applies.
+        self.assertIsNotNone(P.extract(raw, chip=0x6031))
+
+    def test_t6031_missing_family_wrapper(self):
+        tables, _raw = self.t6031_image()
+        tables = tables[:4]
+        wrappers = [(f"_tunableh_die_0_afnc_subsystem1{suffix}",
+                     lambda pc, a: tree_wrapper(pc, a, 0x6020, [], [(0x6031, 0)]))
+                    for suffix in self.T6031_SUFFIXES[:1]]
+        raw = image(tables, [("prores", 9, 0x8132, 2)], wrappers=wrappers, inits=[(0x6031, 0)])
+        with self.assertRaisesRegex(P.ProResError, "2 T6031 block"):
+            P.extract(raw, chip=0x6031)
+
+    def test_t6031_unresolved_wrapper(self):
+        # A compare on a register the wrapper never loaded cannot be resolved.
+        tables = [["prores", 1, rows(65, 5), True]]
+
+        def build(pc, addresses):
+            code = bytearray(tree_wrapper(pc, addresses, 0x6020, [], [(0x6031, 0)]))
+            struct.pack_into("<I", code, 12, 0xEB0A011F)  # CMP x8, x10
+            return bytes(code)
+        raw = image(tables, [("prores", 9, 0x8132, 0)],
+                    wrappers=[("_tunableh_die_0_x" + self.T6031_SUFFIXES[1], build)])
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+
+    def test_t6031_context_field_needs_proof(self):
+        # The wrappers branch on the context's field at offset 8. Without
+        # _tunableh_init calls for the chip, or with calls that disagree, its
+        # value is unknown: unresolved, never taken as 0.
+        for inits in ((), ((0x6040, 0),), ((0x6031, 0), (0x6031, 1))):
+            _tables, raw = self.t6031_image(inits=inits)
+            with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+                P.extract(raw, chip=0x6031)
+        # Proven non-zero: every wrapper returns without a table.
+        _tables, raw = self.t6031_image(inits=((0x6031, 1), (0x6032, 1)))
+        self.assertIsNone(P.extract(raw, chip=0x6031))
+        # An init that does more than store its arguments proves nothing.
+        _tables, raw = self.t6031_image()
+        image_ = P._appleproreshw(raw)
+        self.assertEqual(P._context(image_, 0x6031)[0][8], 0)
+        patched = bytearray(raw)
+        start = image_.file_offset(INIT, 4)
+        struct.pack_into("<I", patched, start + 16, 0xF9000509)  # STR x9, [x8, #8]
+        self.assertNotIn(8, P._context(P._appleproreshw(bytes(patched)), 0x6031)[0])
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(bytes(patched), chip=0x6031)
+
+    def test_t6031_context_calls_that_may_be_this_chip(self):
+        # A call whose x0 comes from a register may be this chip's: it must agree.
+        _tables, raw = self.t6031_image(inits=((0x6031, 0), (0x6032, 0), (None, 1)))
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+        _tables, raw = self.t6031_image(inits=((0x6031, 0), (0x6032, 0), (None, 0)))
+        self.assertIsNotNone(P.extract(raw, chip=0x6031))
+
+    def test_t6031_context_argument_overwritten_by_a_load(self):
+        # LDP x3, x1 after MOVZ x1: x1 at the call is not the constant.
+        def build(pc):
+            return struct.pack("<IIIII", 0x52800000 | 0x6031 << 5,  # MOVZ w0, #0x6031
+                               0xD2800001,  # MOVZ x1, #0
+                               0xA9400663,  # LDP x3, x1, [x19]
+                               0x94000000 | ((INIT - pc - 12) >> 2) & 0x3FFFFFF,  # BL init
+                               0xD65F03C0)
+        _tables, raw = self.t6031_image(extra=[("_set_tunables_ldp", build)])
+        self.assertNotIn(8, P._context(P._appleproreshw(raw), 0x6031)[0])
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+
+    def test_t6031_context_init_reached_other_than_by_a_call(self):
+        # A tail branch to init, or its address taken, hides calls: no proof.
+        def tail(pc):
+            return struct.pack("<I", 0x14000000 | ((INIT - pc) >> 2) & 0x3FFFFFF)  # B init
+
+        def address(pc):
+            return struct.pack("<III", adrp(16, pc, INIT),
+                               0x91000210 | (INIT & 0xFFF) << 10,  # ADD x16, x16, #lo12
+                               0xD65F03C0)
+        for name, build in (("_tail", tail), ("_address", address)):
+            _tables, raw = self.t6031_image(extra=[(name, build)])
+            self.assertNotIn(8, P._context(P._appleproreshw(raw), 0x6031)[0], name)
+            with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+                P.extract(raw, chip=0x6031)
+
+    def test_t6031_context_init_with_a_narrow_store(self):
+        # STRB w9, [x8, #8] in init: the field may not be the argument.
+        _tables, raw = self.t6031_image()
+        image_ = P._appleproreshw(raw)
+        patched = bytearray(raw)
+        struct.pack_into("<I", patched, image_.file_offset(INIT, 4) + 16, 0x39002109)
+        self.assertNotIn(8, P._context(P._appleproreshw(bytes(patched)), 0x6031)[0])
+
+    def test_t6031_context_only_from_device_getter(self):
+        # x0 after a call to anything but a device getter is not the context.
+        tables = [["prores", 1, rows(65, 5), True]]
+
+        def build(pc, addresses):
+            code = bytearray(tree_wrapper(pc, addresses, 0x6020, [], [(0x6031, 0)]))
+            struct.pack_into("<I", code, 0, 0x94000000 | ((INIT - pc) >> 2) & 0x3FFFFFF)
+            return bytes(code)
+        raw = image(tables, [("prores", 9, 0x8132, 0)], inits=[(0x6031, 0)],
+                    wrappers=[("_tunableh_die_0_x" + self.T6031_SUFFIXES[1], build)])
+        with self.assertRaisesRegex(P.ProResError, "unresolved die wrapper"):
+            P.extract(raw, chip=0x6031)
+
+    def test_evaluate_signed_conditions(self):
+        # (cond, first, second, taken): signed and unsigned orders differ.
+        cases = [(0xC, 1, 0xFFFFFFFFFFFFFFFF, True), (0x8, 1, 0xFFFFFFFFFFFFFFFF, False),
+                 (0xB, 0xFFFFFFFFFFFFFFFF, 1, True), (0x3, 0xFFFFFFFFFFFFFFFF, 1, False),
+                 (0xD, 5, 5, True), (0xA, 4, 5, False), (0x0, 5, 5, True), (0x1, 5, 5, False),
+                 (0x2, 5, 4, True), (0x9, 5, 4, False), (0xE, 0, 1, True)]
+        for cond, first, second, taken in cases:
+            self.assertEqual(P._condition(cond, (first, second, 64)), taken, hex(cond))
+        self.assertTrue(P._condition(0xC, (1, 0xFFFFFFFF, 32)))
+        self.assertIsNone(P._condition(0x0, None))
 
     def test_chip_comes_from_the_root_compatible(self):
         from unittest import mock
