@@ -398,6 +398,9 @@ class DistributionPayloadTests(unittest.TestCase):
         for board in ('j413', 'j415', 'j473', 'j493'):
             self.assertIn('27.2', qualified[board + 'ap'])
         self.assertIn('27.2', qualified['j514sap'])
+        # The 15-inch M3 and 13-inch M4 MacBook Airs require the pinned 27.2 (26B123) stub.
+        self.assertIn('27.2', qualified['j615ap'])
+        self.assertIn('27.2', qualified['j713ap'])
         self.assertIn('27.2', qualified['j516sap'])
         self.assertIn('27.2', qualified['j616cap'])
         self.assertIn('27.2', qualified['j616sap'])

@@ -474,57 +474,39 @@
           fileName: "metadata.json", expectedDigest: SHA256Digest(hashing: data).rawValue,
           expectedSizeBytes: UInt64(data.count)),
         fileURL: url, reusedExistingFile: false)
-      // M3 MacBook Airs that still take the 14.8.3 update archive: J615 on
-      // macOS 15 or 26.6.2 (not yet qualified for 25G83) and J613 below 26.6.2.
-      // Planning reads that archive like a restore image.
+      // Planning reads the J613's 14.8.3 update archive like a restore image.
+      let device = "apple,j613"
+      let board: UInt64 = 0x30
+      let hardware = NativeInspectionHardware(
+        chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
+        recoveryVersion: "24.1.0.0.0,0")
       let vectors = try NativeUpdateArchiveTests.vectors()
       let source = try NativeUpdateArchiveTests.updateArchive()
-      for (device, board, hardware) in [
-        (
-          "apple,j615", UInt64(0x32),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
-            recoveryVersion: "24.1.0.0.0,0")
-        ),
-        (
-          "apple,j615", UInt64(0x32),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
-            recoveryVersion: "25.7.83.0.0,0")
-        ),
-        (
-          "apple,j613", UInt64(0x30),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
-            recoveryVersion: "24.1.0.0.0,0")
-        ),
-      ] {
-        for name in ["full", "delta", "no-image", "delta-incomplete"] {
-          let archive = try vectors.archive(name)
-          let estimator = NativeStubStagingEstimator(
-            facts: { .init(deviceIdentifier: device, hardware: hardware) }, boardID: { board },
-            open: { url in
-              XCTAssertEqual(url, source)
-              return NativeStubFileTests.Source(bytes: archive)
-            })
-          do {
-            let bytes = try await estimator.requiredFreeBytes(
-              deviceIdentifier: device, metadata: metadata)
-            XCTAssertEqual(name, "full", "\(device): \(name) was admitted")
-            let expected = try await NativeStubStagingRequirement.estimate(
-              source: NativeStubFileTests.Source(bytes: archive),
-              firmware: NativeUpdateArchiveTests.selection(source), deviceIdentifier: device,
-              boardID: board, chipID: 0x8122)
-            XCTAssertEqual(
-              bytes, expected.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes,
-              device)
-            XCTAssertEqual(expected.largestDecodeBytes, 0, device)
-          } catch {
-            XCTAssertNotEqual(name, "full", "\(device): \(error)")
-            XCTAssertEqual(
-              error as? InstallerPlanPreparationError,
-              .firmwareArchiveUnsupported(version: "14.8.3"), device)
-          }
+      for name in ["full", "delta", "no-image", "delta-incomplete"] {
+        let archive = try vectors.archive(name)
+        let estimator = NativeStubStagingEstimator(
+          facts: { .init(deviceIdentifier: device, hardware: hardware) }, boardID: { board },
+          open: { url in
+            XCTAssertEqual(url, source)
+            return NativeStubFileTests.Source(bytes: archive)
+          })
+        do {
+          let bytes = try await estimator.requiredFreeBytes(
+            deviceIdentifier: device, metadata: metadata)
+          XCTAssertEqual(name, "full", "\(device): \(name) was admitted")
+          let expected = try await NativeStubStagingRequirement.estimate(
+            source: NativeStubFileTests.Source(bytes: archive),
+            firmware: NativeUpdateArchiveTests.selection(source), deviceIdentifier: device,
+            boardID: board, chipID: 0x8122)
+          XCTAssertEqual(
+            bytes, expected.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes,
+            device)
+          XCTAssertEqual(expected.largestDecodeBytes, 0, device)
+        } catch {
+          XCTAssertNotEqual(name, "full", "\(device): \(error)")
+          XCTAssertEqual(
+            error as? InstallerPlanPreparationError,
+            .firmwareArchiveUnsupported(version: "14.8.3"), device)
         }
       }
     }
