@@ -30,7 +30,7 @@ NEO_RECIPE_BUILD = '25G83'
 # Macs the policy admits whose restore image the speaker tuning pin does not
 # cover yet: no tuning is collected and Linux keeps their speakers muted.
 UNTUNED = set()
-# The MacBook Neo's camera and radio firmware comes from the 25G83 recipe
+# The MacBook Neo's radio firmware comes from the 25G83 recipe
 # (Resources/j700-25G83-ranges.json) whatever stub it gets; the 26.6 (25G72)
 # stub is still admitted for it. Open: a 25G72 recipe or drop the entry.
 NEO_STUB_MISMATCH = {('25G72', 'j700')}
