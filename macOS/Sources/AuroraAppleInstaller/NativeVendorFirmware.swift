@@ -21,6 +21,10 @@
     var environment: NativeHandoffEnvironment = .live
     var disks: NativeAPFSPlatform = .live
     var ambientLight: @Sendable () throws -> Data? = { try NativeAmbientLightInputs.live() }
+    /// This Mac's Touch ID records, read by the finishing preflight before the
+    /// first disk change; a Mac with a peripheral snapshot has them there.
+    /// Nothing here reads the disk.
+    var sensor: @Sendable (String) throws -> NativeSensorInputs? = { _ in nil }
     var openImage: @Sendable (URL, URL) throws -> NativeFirmwareMountedImage = {
       try NativeFirmwareMountedImage.open(image: $0, parent: $1)
     }
@@ -409,6 +413,10 @@
           try merge(calibration, into: &fallback)
           try merge(
             NativeBluetoothCalibrationInputs.files(factory: factory),
+            source: "machine:calibration", into: &outputs, sources: &sources)
+          let records = try NativeTouchIDFirmware.inputs { try sensor(package.storeIdentifier) }
+          try merge(
+            NativeTouchIDFirmware.files(records, machine: source.machine),
             source: "machine:calibration", into: &outputs, sources: &sources)
         }
         // The speaker protection's parameters: the model's Apple tuning from
