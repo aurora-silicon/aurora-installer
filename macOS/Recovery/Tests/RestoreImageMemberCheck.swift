@@ -124,7 +124,35 @@ import Foundation
     return (out, offsets)
   }
 
+  static func checkRanges() {
+    func initial(_ tag: String?) -> RestoreImageVersion? {
+      RestoreImageVersion(
+        status: 206, range: "bytes 0-0/1000", tag: tag, offset: 0, last: 0, expected: nil)
+    }
+    for tag: String? in [nil, "", "*", "W/\"v1\"", "v1", "\"a\", \"b\""] {
+      expect(initial(tag) == nil, "missing or unusable initial ETag")
+    }
+    guard let first = initial("\"v1\"") else {
+      expect(false, "first range")
+      return
+    }
+    expect(first.size == 1000 && first.tag == "\"v1\"", "first range size and ETag")
+    func accepts(_ range: String?, _ tag: String?, status: Int = 206) -> Bool {
+      RestoreImageVersion(
+        status: status, range: range, tag: tag, offset: 900, last: 999, expected: first) != nil
+    }
+    let range = "bytes 900-999/1000"
+    expect(accepts(range, first.tag), "matching range")
+    expect(!accepts(range, first.tag, status: 200), "whole response")
+    expect(!accepts(nil, first.tag), "missing range")
+    expect(!accepts("bytes 800-899/1000", first.tag), "different range")
+    expect(!accepts("bytes 900-999/1001", first.tag), "different size")
+    expect(!accepts(range, nil), "lost ETag")
+    expect(!accepts(range, "\"v2\""), "different ETag")
+  }
+
   static func main() throws {
+    checkRanges()
     // Python's zipfile: a classic archive and a ZIP64 one (force_zip64).
     let fixtures = URL(fileURLWithPath: "Tests/Fixtures/RestoreImageMember")
     let expected =
