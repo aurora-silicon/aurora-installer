@@ -325,14 +325,8 @@ def check_secure_stage1_macho(esp):
         raise ValueError('esp/aurora/stage1-secure.macho is not a Mach-O boot object of a Stage 1 with a key block')
 
 
-def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
-    release_id = release_id or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}", release_id):
-        raise ValueError("invalid delivery release identifier")
-    image = json.loads(regular(bundle / 'image.json').read_text())
-    profile = image['installation_profile']
-    if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|omarchy-hyprland', profile):
-        raise ValueError('unknown installation profile')
+def boot_chain(bundle, *, complete_oled):
+    """Verify the common Stage 1 and Stage 2 manifest before packaging any files."""
     stage2_members = {}
     manifest_path = bundle / 'stage2.json'
     if manifest_path.exists():
@@ -363,12 +357,30 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         if board not in OLED_STAGE2_REQUIRED and board + 'ap' not in stage2_members:
             raise ValueError('the J' + board[1:] + ' requires a current board-specific Stage 2')
     check_stage1_macho(bundle / 'esp')
-    additions = complete_oled_stage2(bundle, manifest)
+    additions = complete_oled_stage2(bundle, manifest) if complete_oled else {}
     stage2_members.update({board: record['member'] for board, record in additions.items()})
     for board in OLED_STAGE2_REQUIRED:
         if board + 'ap' not in stage2_members:
             raise ValueError('the ' + board.upper() + ' requires a current board-specific Stage 2')
     confined = check_confined_stage2(bundle, stage2_members)
+    completion = None
+    if additions:
+        completion = {
+            'schema': 1, 'source_common_sha256': manifest['sourceSha256'],
+            'source_manifest_sha256': source_manifest_sha256, 'added_boards': additions,
+            'existing_board_members_changed': False}
+    return stage2_members, confined, completion
+
+
+def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
+    release_id = release_id or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}", release_id):
+        raise ValueError("invalid delivery release identifier")
+    image = json.loads(regular(bundle / 'image.json').read_text())
+    profile = image['installation_profile']
+    if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|omarchy-hyprland', profile):
+        raise ValueError('unknown installation profile')
+    stage2_members, confined, completion = boot_chain(bundle, complete_oled=True)
     distribution_icon = regular(DISTRIBUTION_ICONS[profile.split('-')[0]])
     expected_layout = {'fedora': 'fedora', 'arch': 'alarm', 'nixos': 'nixos', 'omarchy': 'alarm',
                        'debian': 'debian'}[profile.split('-')[0]] + '-btrfs-v1'
@@ -471,11 +483,8 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         # Kept for adoption, which refuses private inputs and Neo-only QA sets.
         'release_id': release_id, 'private_neo_inputs': False, 'native_neo_reset_qa': False,
         'physical_qualification': 'pending', 'artifacts': records}, indent=2) + '\n')
-    if additions:
-        (output / 'stage2-completion.json').write_text(json.dumps({
-            'schema': 1, 'source_common_sha256': manifest['sourceSha256'],
-            'source_manifest_sha256': source_manifest_sha256, 'added_boards': additions,
-            'existing_board_members_changed': False}, indent=2) + '\n')
+    if completion:
+        (output / 'stage2-completion.json').write_text(json.dumps(completion, indent=2) + '\n')
     print(json.dumps(records, indent=2))
 
 
