@@ -16,6 +16,7 @@
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
+      var cameraCalibration: Data?
       /// The ADT Wi-Fi board, and the board's files from the stub restore
       /// image's System volume, a tree with a `wifi` directory. Without a
       /// tree the stub's image is one the recipes do not cover; with
@@ -23,7 +24,6 @@
       var wifiBoard: String?
       var systemFirmware: URL?
       var stubLacksBoard = false
-      var cameraCalibration: Data?
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
       init(machine: String = "j700", machO: Bool = false) async throws {
         self.machine = machine
