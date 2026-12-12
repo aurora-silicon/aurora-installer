@@ -1,6 +1,6 @@
 # Installer firmware inputs
 
-Firmware preparation belongs to the installer and runs before partition changes. Fedora, ALARM and NixOS consume the same prepared vendor-firmware contract; individual distributions must not substitute calibration from another machine or silently omit required inputs.
+The installer prepares the peripheral snapshot before partition changes and builds the vendor firmware archives during finishing. Fedora, ALARM and NixOS consume the same archives. Each distribution must preserve required inputs and use only this Mac’s own calibration.
 
 Per-model firmware data comes only from Apple's restore image (IPSW), through sealed range recipes (authenticated partial downloads), never from the installed or running macOS and with no fallback to it. Only per-unit values are read from the machine; `NativeMachineUnitInputs` lists them, with the factory-data readers below. Missing restore-image data is an error, never a guessed or locally substituted value.
 
@@ -13,14 +13,14 @@ Per-model firmware data comes only from Apple's restore image (IPSW), through se
 
 `scripts/restore-image-firmware.json` records what each admitted Mac's build identity carries in each admitted restore image (`scripts/restore_image_firmware.py` writes it from the images; run it again when the policy admits another image or Mac). `scripts/tests/test_restore_image_firmware.py` and `NativeRestoreImageFirmwareTests` fail when the policy admits a Mac the record lacks, or when a class its image carries has no source: the N1 image and ticket under the name its kernel requests (`scripts/n1-kernel-firmware.json`), speaker tuning, the radios of the other Macs.
 
-Known exceptions, listed in that test: speaker tuning comes from the speaker safety stack's pinned 27.2 images whatever the stub's version (the J804 and J833ct have none yet, so their speakers stay muted), and the MacBook Neo's camera and radio firmware comes from the 25G83 recipe also when it gets the 26.6 (25G72) stub.
+The test lists two exceptions. Speaker tuning comes from the speaker safety stack's pinned 27.2 images whatever the stub's version. The J804 and J833ct have none yet, so their speakers stay muted. The MacBook Neo's radio firmware uses the 25G83 recipe even with the 26.6 (25G72) stub.
 
 ## Inputs
 
 | Input | Source | Admission and lifetime |
 | --- | --- | --- |
-| Neo camera setfiles | Recipe-pinned partial IPSW downloads | Verify source ranges and output digests; convert natively. Model-wide authenticated raw files may be reused for a retry. |
-| Neo Wi-Fi and Bluetooth firmware | Same IPSW recipe | Verify raw digests and convert natively. Required outputs include Bluetooth PTX, calibration and this machine’s address. |
+| Neo camera setfiles | The stub’s selected restore image | Use the prepared set only when the sealed recipe URL matches the selected image URL exactly. Otherwise, discard all prepared camera entries and convert the selected image’s Recovery inputs during finishing. A missing required setfile stops publication of the vendor archives. Earlier disk changes may already have occurred. |
+| Neo Wi-Fi and Bluetooth firmware | The sealed 25G83 IPSW recipe | Verify raw digests and convert natively. Required outputs include Bluetooth PTX, calibration and this machine’s address. |
 | Neo radio factory calibration | Hardware volume factory-data cache, `BWC2-*` | One protected local record; device-local converted outputs live only in the private install snapshot and installed firmware package. |
 | Neo ALS calibration | This machine’s `exbright` LSCI registry property | Require one bounded record and keep it in the private snapshot. Convert it natively when its six gain ratios are positive; otherwise install without `apple/j700-aop-als-cal.bin`, and Linux leaves only the light sensor off (issue #170). |
 | Neo regulatory policies | Six pinned text tables from the authenticated 25G83 IPSW ranges only | Require every version line and SHA-256. Derive and validate all 244 v1 packages and all 120 eligible v2 VLP packages; pin both inventories. Keep world-XZ v1. |
