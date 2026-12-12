@@ -19,3 +19,20 @@ Before payload admission or firmware downloads, fresh/replacement execution now 
 Recovery handoff uses that same proof and requires the target's bootstrap configuration to match it, with a distinct target group. No owner password is passed to an inspection command. Password authorization still happens during startup selection, with the existing Recovery retry behavior. In-place repair keeps its existing admission path. Ten locked-backend source-bootstrap vectors and native tests cover source snapshots, wrong owners, numeric owner flags, identity/layout changes, ambiguous roles, protected/link-free metadata, mount cleanup and cancellation. An executor test proves rejection precedes payload checks, firmware downloads and backend launch.
 
 These execution preflight components do not authorize APFS changes. Neo firmware conversion/calibration and a fresh live resize/extent check must still precede any future native disk mutation. Source tests do not establish physical installation or hardware support.
+
+## Previewing a UEFI-only payload
+
+The host assembler can prepare the proposed [UEFI-only profile](https://github.com/aurora-silicon/aurora-installer/issues/142) for inspection. The current installer cannot install it. The preview has a separate target (`apple-silicon-uefi-only`), an empty Stage 1 qualification list and no release delivery record. It never signs, publishes or touches a target disk.
+
+From `macOS/`, use a finalized boot bundle and a new output directory outside the bundle.
+
+```sh
+python3 scripts/assemble-distribution-payload.py --uefi-only-bundle "$BUNDLE" --output "$OUT"
+python3 -m zipfile -l "$OUT/uefi-only.zip"
+```
+
+The bundle must contain the common Stage 1 (`esp/aurora/stage1.bin`) and its matching Mach-O object, the combined Stage 2 (`esp/m1n1/boot.bin`), `stage2.json` with its board files, and the confined Stage 2 files for execute-window Macs. Use the same completed inputs as distribution assembly. The standalone UEFI workflow ZIP supplies only the combined Stage 2. The preview checks the manifest and requires all board files to exist already.
+
+The ZIP contains the boot files and Aurora icon. It omits Linux images, the distribution's EFI loader and any other files from the source ESP. `installer-data-uefi-only.json` proposes a startup container followed by one fixed 500 MiB FAT EFI system partition, matching the ESP size in the native inspection baseline. Only the EFI partition is listed because firmware selection determines the startup container size. The proposed allocation leaves any remaining free space available for another OS. `preview.json` records the byte count and SHA-256 of each output for comparison.
+
+Shipping requires an approved boot payload and maintenance plan, a signed catalog entry and a native installer path that validates this layout through Recovery handoff. Before enabling the option, verify on a Mac that the selected free extent keeps its unused space, U-Boot starts an external EFI loader and removal preserves the external system's data.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a finalized distro filesystem bundle and native Recovery template.
+"""Package a finalized distro filesystem bundle or preview a UEFI-only payload.
 
 One payload serves every supported Mac. It carries no per-Mac firmware,
 calibration or radio policy: the native installer collects and derives those
@@ -24,8 +24,9 @@ import recovery_payload as aurora_recovery
 
 # Every startup volume shows the Aurora mark: Fedora's, Arch Linux's, NixOS's and
 # Debian's logos are not used for Aurora releases without their owners' permission.
+AURORA_ICON = ROOT / 'Packaging/DistributionIcons/aurora.icns'
 DISTRIBUTION_ICONS = {
-    distribution: ROOT / 'Packaging/DistributionIcons/aurora.icns'
+    distribution: AURORA_ICON
     for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian')
 }
 
@@ -325,14 +326,8 @@ def check_secure_stage1_macho(esp):
         raise ValueError('esp/aurora/stage1-secure.macho is not a Mach-O boot object of a Stage 1 with a key block')
 
 
-def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
-    release_id = release_id or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}", release_id):
-        raise ValueError("invalid delivery release identifier")
-    image = json.loads(regular(bundle / 'image.json').read_text())
-    profile = image['installation_profile']
-    if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|omarchy-hyprland', profile):
-        raise ValueError('unknown installation profile')
+def boot_chain(bundle, *, complete_oled):
+    """Verify the common Stage 1 and Stage 2 manifest before packaging any files."""
     stage2_members = {}
     manifest_path = bundle / 'stage2.json'
     if manifest_path.exists():
@@ -363,12 +358,109 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         if board not in OLED_STAGE2_REQUIRED and board + 'ap' not in stage2_members:
             raise ValueError('the J' + board[1:] + ' requires a current board-specific Stage 2')
     check_stage1_macho(bundle / 'esp')
-    additions = complete_oled_stage2(bundle, manifest)
+    additions = complete_oled_stage2(bundle, manifest) if complete_oled else {}
     stage2_members.update({board: record['member'] for board, record in additions.items()})
     for board in OLED_STAGE2_REQUIRED:
         if board + 'ap' not in stage2_members:
             raise ValueError('the ' + board.upper() + ' requires a current board-specific Stage 2')
     confined = check_confined_stage2(bundle, stage2_members)
+    completion = None
+    if additions:
+        completion = {
+            'schema': 1, 'source_common_sha256': manifest['sourceSha256'],
+            'source_manifest_sha256': source_manifest_sha256, 'added_boards': additions,
+            'existing_board_members_changed': False}
+    return stage2_members, confined, completion
+
+
+# Match the 500 MiB ESP in NativeInspectionPolicySource's baseline. Only
+# a full OS installation can expand Root into a larger free extent.
+UEFI_ESP_BYTES = 500 << 20
+
+
+def assemble_uefi_only(bundle, output):
+    """Build an unsigned candidate from a completed boot bundle, without editing it."""
+    esp = bundle / 'esp'
+    for directory in (bundle, esp, esp / 'aurora', esp / 'm1n1'):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError('expected boot directory: ' + str(directory))
+    if output.exists() or output.is_symlink() or output.resolve().is_relative_to(bundle.resolve()):
+        raise ValueError('UEFI preview requires a new output directory outside the bundle')
+
+    # NativeBootChain and NativeESPPayloadPlan cap each input at 64 MiB.
+    def boot_file(name):
+        path = regular(bundle / name)
+        if not 0 < path.stat().st_size <= 64 << 20:
+            raise ValueError('invalid boot file size: ' + name)
+        return path
+
+    # Never copy a distro's EFI loader, configuration or private installer inputs.
+    # A workflow ZIP containing only the combined Stage 2 cannot supply Stage 1.
+    names = ('esp/aurora/stage1.bin', 'esp/aurora/stage1.macho', 'esp/m1n1/boot.bin')
+    files = {name: boot_file(name) for name in names}
+    stage2_members, confined, _ = boot_chain(bundle, complete_oled=False)
+    if not confined:
+        raise ValueError('UEFI preview requires a confined Stage 2 for execute-window Macs')
+    for name in [*stage2_members.values(), *confined]:
+        files[name] = boot_file(name)
+    files['aurora-volume.icns'] = regular(AURORA_ICON)
+
+    # NativeESPLayout selects a board's own confined file before the shared
+    # fallback. Check the tree in the selected file, even when both exist.
+    import supported_models
+    supported = set(supported_models.load()[0])
+    for device_class, member in stage2_members.items():
+        board = device_class.removesuffix('ap')
+        dedicated = files.get(f'esp/m1n1/boot-ctxr-{board}.bin')
+        if dedicated is None and 'apple,' + board not in supported:
+            continue
+        chip = board_chip(files[member], board)
+        selected = dedicated or files.get('esp/m1n1/boot-ctxr.bin')
+        if uses_macho(chip) and (not selected or board_chip(selected, board) != chip):
+            raise ValueError('confined Stage 2 does not match ' + board)
+
+    # A distinct target keeps this outside the published full-OS contract.
+    # Boot files alone establish no machine or firmware qualification.
+    payload = output / 'uefi-only.zip'
+    template = {
+        'omarchy_target': 'apple-silicon-uefi-only', 'name': 'UEFI environment only',
+        'default_os_name': 'Aurora UEFI', 'installation_profile': 'uefi-only',
+        'layout_kind': 'uefi-only-v1', 'package': payload.name, 'icon': 'aurora-volume.icns',
+        'boot_object': 'aura.bin', 'next_object': 'm1n1/boot.bin',
+        'recovery_gui': 'omarchy-native-v1',
+        'partitions': [
+            {'name': 'EFI', 'type': 'EFI', 'size': f'{UEFI_ESP_BYTES}B', 'format': 'fat',
+             'source': 'esp', 'copy_firmware': True, 'copy_installer_data': True, 'expand': False},
+        ],
+        'aurora_stage1': {'kind': 'common-raw-v1', 'qualified_machines': {}},
+        'aurora_stage2': {'kind': 'board-file-v1', 'board_members': stage2_members},
+        'aurora_macho_boot': {'kind': 'padded-ctxr-v1', 'stage1_member': 'esp/aurora/stage1.macho',
+                              'confined_members': confined},
+    }
+    output.mkdir(parents=True)
+    with zipfile.ZipFile(payload, 'x') as archive:
+        for name, path in sorted(files.items()):
+            # Pin ZIP timestamps and modes so checkout times don't affect the digest.
+            info = zipfile.ZipInfo(name)
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    metadata = output / 'installer-data-uefi-only.json'
+    metadata.write_text(json.dumps({'os_list': [template]}, sort_keys=True, indent=2) + '\n')
+    records = {p.name: {'bytes': p.stat().st_size, 'sha256': digest(p)} for p in (payload, metadata)}
+    # Never write a delivery.json that release adoption could pick up.
+    preview = {'schema': 1, 'installation_profile': 'uefi-only', 'artifacts': records}
+    (output / 'preview.json').write_text(json.dumps(preview, sort_keys=True, indent=2) + '\n')
+
+
+def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
+    release_id = release_id or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}", release_id):
+        raise ValueError("invalid delivery release identifier")
+    image = json.loads(regular(bundle / 'image.json').read_text())
+    profile = image['installation_profile']
+    if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|omarchy-hyprland', profile):
+        raise ValueError('unknown installation profile')
+    stage2_members, confined, completion = boot_chain(bundle, complete_oled=True)
     distribution_icon = regular(DISTRIBUTION_ICONS[profile.split('-')[0]])
     expected_layout = {'fedora': 'fedora', 'arch': 'alarm', 'nixos': 'nixos', 'omarchy': 'alarm',
                        'debian': 'debian'}[profile.split('-')[0]] + '-btrfs-v1'
@@ -471,20 +563,27 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         # Kept for adoption, which refuses private inputs and Neo-only QA sets.
         'release_id': release_id, 'private_neo_inputs': False, 'native_neo_reset_qa': False,
         'physical_qualification': 'pending', 'artifacts': records}, indent=2) + '\n')
-    if additions:
-        (output / 'stage2-completion.json').write_text(json.dumps({
-            'schema': 1, 'source_common_sha256': manifest['sourceSha256'],
-            'source_manifest_sha256': source_manifest_sha256, 'added_boards': additions,
-            'existing_board_members_changed': False}, indent=2) + '\n')
+    if completion:
+        (output / 'stage2-completion.json').write_text(json.dumps(completion, indent=2) + '\n')
     print(json.dumps(records, indent=2))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--filesystems', type=Path, required=True)
-    parser.add_argument('--recovery-app', type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--filesystems', type=Path)
+    source.add_argument('--uefi-only-bundle', type=Path,
+                        help='preview only: finalized boot files and stage2.json, no OS images')
+    parser.add_argument('--recovery-app', type=Path, help='required with --filesystems')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reuse-payload', action='store_true')
     parser.add_argument('--release-id')
     args = parser.parse_args()
-    assemble(args.filesystems, args.recovery_app, args.output, args.reuse_payload, args.release_id)
+    if args.uefi_only_bundle is not None:
+        if args.recovery_app is not None or args.reuse_payload or args.release_id is not None:
+            parser.error('--uefi-only-bundle accepts only --output')
+        assemble_uefi_only(args.uefi_only_bundle, args.output)
+    else:
+        if args.recovery_app is None:
+            parser.error('--filesystems requires --recovery-app')
+        assemble(args.filesystems, args.recovery_app, args.output, args.reuse_payload, args.release_id)

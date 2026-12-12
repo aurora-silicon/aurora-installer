@@ -3,10 +3,13 @@ import hashlib
 import gzip
 import importlib.util
 import json
+import os
 import re
 from pathlib import Path
 import plistlib
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -104,6 +107,155 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['partitions'][0]['volume_id'], '0xA1B2C3D4')
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
+
+    def uefi_boot_files(self):
+        # Exercise both lookup paths. The Neo takes the fallback, while the
+        # remaining execute-window Macs have a board-specific confined file.
+        directory = self.bundle / 'esp/m1n1'
+        members = []
+        for board in M4_OR_LATER:
+            name = 'boot-ctxr.bin' if board == 'j700' else f'boot-ctxr-{board}.bin'
+            (directory / name).write_bytes((directory / f'boot-{board}.bin').read_bytes())
+            members.append('esp/m1n1/' + name)
+        return sorted(members)
+
+    def test_uefi_preview_needs_no_os_images_and_qualifies_no_machine(self):
+        self.uefi_boot_files()
+        for name in ('image.json', 'boot.img', 'root.img', 'esp/EFI/BOOT/BOOTAA64.EFI'):
+            (self.bundle / name).unlink()
+        output = self.root / 'preview'
+        payload.assemble_uefi_only(self.bundle, output)
+        metadata = output / 'installer-data-uefi-only.json'
+        template, = json.loads(metadata.read_text())['os_list']
+        self.assertEqual(template['omarchy_target'], 'apple-silicon-uefi-only')
+        self.assertEqual(template['installation_profile'], 'uefi-only')
+        self.assertEqual(template['layout_kind'], 'uefi-only-v1')
+        self.assertEqual(template['aurora_stage1']['qualified_machines'], {})
+        partition, = template['partitions']
+        self.assertEqual([partition[key] for key in ('name', 'type', 'format', 'source', 'size')],
+                         ['EFI', 'EFI', 'fat', 'esp', '524288000B'])
+        self.assertIs(partition.get('expand', False), False)
+        self.assertNotIn('image', partition)
+        self.assertEqual(template['package'], 'uefi-only.zip')
+        self.assertFalse((output / 'delivery.json').exists())
+        preview = json.loads((output / 'preview.json').read_text())
+        self.assertEqual(preview['artifacts'], {
+            path.name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            for path in (metadata, output / template['package'])})
+        os.utime(self.bundle / 'esp/m1n1/boot.bin', (0, 0))
+        other = self.root / 'second'
+        payload.assemble_uefi_only(self.bundle, other)
+        self.assertEqual(json.loads((other / 'preview.json').read_text()), preview)
+        with self.assertRaises(ValueError):
+            payload.assemble_uefi_only(self.bundle, output)
+
+    def test_uefi_preview_never_completes_a_partial_bundle_in_place(self):
+        self.common_with_missing_oled()
+        manifest = (self.bundle / 'stage2.json').read_bytes()
+        self.assert_uefi_refused()
+        self.assertEqual((self.bundle / 'stage2.json').read_bytes(), manifest)
+        self.assertFalse(list((self.bundle / 'esp/m1n1').glob('boot-*k*.bin')))
+
+    def test_uefi_preview_copies_only_the_declared_boot_files_and_icon(self):
+        confined = self.uefi_boot_files()
+        self.write_secure_stage_one_macho()
+        (self.bundle / 'esp/m1n1/boot-j274.bin').write_bytes(b'undeclared')
+        (self.bundle / 'esp/aurora/notes.txt').write_bytes(b'unrelated')
+        output = self.root / 'preview'
+        payload.assemble_uefi_only(self.bundle, output)
+        template, = json.loads((output / 'installer-data-uefi-only.json').read_text())['os_list']
+        boards = json.loads((self.bundle / 'stage2.json').read_text())['boards']
+        members = {board: record['member'] for board, record in boards.items()}
+        self.assertEqual(template['aurora_stage2']['board_members'], members)
+        self.assertEqual(template['aurora_macho_boot'], {
+            'kind': 'padded-ctxr-v1', 'stage1_member': 'esp/aurora/stage1.macho',
+            'confined_members': confined})
+        files = ['esp/aurora/stage1.bin', 'esp/aurora/stage1.macho', 'esp/m1n1/boot.bin',
+                 *confined, *members.values()]
+        with zipfile.ZipFile(output / template['package']) as archive:
+            self.assertCountEqual(archive.namelist(), ['aurora-volume.icns', *files])
+            self.assertEqual(archive.read(template['icon']),
+                             (payload.ROOT / 'Packaging/DistributionIcons/aurora.icns').read_bytes())
+            for name in files:
+                self.assertEqual(archive.read(name), (self.bundle / name).read_bytes(), name)
+
+    def assert_uefi_refused(self):
+        output = self.root / 'preview'
+        with self.assertRaises(ValueError):
+            payload.assemble_uefi_only(self.bundle, output)
+        self.assertFalse(output.exists())
+
+    def test_uefi_preview_rejects_incomplete_or_mismatched_boot_files(self):
+        self.uefi_boot_files()
+        for name in ('stage2.json', 'esp/aurora/stage1.bin', 'esp/aurora/stage1.macho',
+                     'esp/m1n1/boot.bin', 'esp/m1n1/boot-j700.bin', 'esp/m1n1/boot-ctxr.bin'):
+            path = self.bundle / name
+            original = path.read_bytes()
+            with self.subTest(missing=name):
+                path.unlink()
+                self.assert_uefi_refused()
+            with self.subTest(empty=name):
+                path.write_bytes(b'')
+                self.assert_uefi_refused()
+            path.write_bytes(original)
+        for name in ('esp/aurora/stage1.bin', 'esp/m1n1/boot.bin', 'esp/m1n1/boot-j700.bin'):
+            path = self.bundle / name
+            original = path.read_bytes()
+            with self.subTest(mismatched=name):
+                path.write_bytes(b'x' * len(original))
+                self.assert_uefi_refused()
+            path.write_bytes(original)
+
+    def test_uefi_preview_checks_the_confined_file_selected_for_each_board(self):
+        self.uefi_boot_files()
+        directory = self.bundle / 'esp/m1n1'
+        for name in ('boot-ctxr-j713.bin', 'boot-ctxr.bin'):
+            with self.subTest(member=name):
+                path = directory / name
+                original = path.read_bytes()
+                path.write_bytes((directory / 'boot-j614s.bin').read_bytes())
+                self.assert_uefi_refused()
+                path.write_bytes(original)
+        (directory / 'boot-ctxr-j713.bin').write_bytes(device_tree(['apple,j713', 'apple,t6040']))
+        self.assert_uefi_refused()
+
+    def test_uefi_preview_keeps_output_outside_the_source(self):
+        self.uefi_boot_files()
+        alias = self.root / 'esp-link'
+        alias.symlink_to(self.bundle / 'esp', target_is_directory=True)
+        for directory in (self.bundle, self.bundle / 'esp', alias):
+            with self.subTest(directory=directory):
+                with self.assertRaises(ValueError):
+                    payload.assemble_uefi_only(self.bundle, directory / 'preview')
+                self.assertFalse((directory / 'preview').exists())
+
+    def test_uefi_preview_rejects_linked_boot_directories(self):
+        self.uefi_boot_files()
+        for name in ('esp', 'esp/aurora', 'esp/m1n1'):
+            path = self.bundle / name
+            moved = path.rename(self.root / path.name)
+            path.symlink_to(moved, target_is_directory=True)
+            with self.subTest(directory=name):
+                self.assert_uefi_refused()
+            path.unlink()
+            moved.rename(path)
+
+    def test_uefi_preview_cli_rejects_distribution_options(self):
+        self.uefi_boot_files()
+        output = self.root / 'preview'
+        command = [sys.executable, SCRIPT, '--uefi-only-bundle', self.bundle, '--output', output]
+        for option in (['--filesystems', self.bundle], ['--recovery-app', self.app],
+                       ['--release-id', 'fixture'], ['--reuse-payload']):
+            with self.subTest(option=option):
+                result = subprocess.run(command + option, capture_output=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(output.exists())
+        result = subprocess.run([sys.executable, SCRIPT, '--filesystems', self.bundle, '--output', output],
+                                capture_output=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(output.exists())
+        subprocess.run(command, capture_output=True, check=True)
+        self.assertTrue((output / 'preview.json').is_file())
 
     def assembled(self, name):
         output = self.root / name

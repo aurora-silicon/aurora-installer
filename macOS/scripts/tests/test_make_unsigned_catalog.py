@@ -94,6 +94,11 @@ class CatalogGeneratorTests(unittest.TestCase):
         document["device_identifiers"] = ["apple,j700"]
         self.assertRejected(document, "every supported Mac must be enabled")
 
+    def test_uefi_preview_is_not_a_release_profile(self):
+        document = dict(self.inputs, installation_profile="uefi-only")
+        self.assertRejected(document, "not an Aurora installer profile")
+        self.assertRejected(document, "not an Aurora installer profile", developer=True)
+
     def assertRejected(self, document: dict, fragment: str, developer: bool = False) -> None:
         result = self.generate(document, developer=developer)
         self.assertNotEqual(result.returncode, 0, result.stdout)
