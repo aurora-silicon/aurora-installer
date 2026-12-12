@@ -38,7 +38,10 @@ import RecoveryCompression
     let bytes: [UInt8]
     let directory: RestoreImageDirectory
     init(_ url: URL) throws {
-      bytes = [UInt8](try Data(contentsOf: url))
+      try self.init(bytes: [UInt8](Data(contentsOf: url)))
+    }
+    init(bytes: [UInt8]) throws {
+      self.bytes = bytes
       let copy = bytes
       directory = try RestoreImageDirectory.read(archiveSize: copy.count) {
         Data(copy[$0..<($0 + $1)])
@@ -433,6 +436,32 @@ import RecoveryCompression
     try fault("group not a UUID", .invalidPlan, group: "Restore")
     try fault("group in lower case", .invalidPlan, group: group.lowercased())
     try fault("no Recovery root", .invalidPlan, roles: ["System", "Preboot"])
+    // A different directory can supply an empty LLB under the name in the
+    // admitted plan. Reject the mismatch before writing even the first file.
+    do {
+      let (base, roots) = try roots()
+      defer { try? FileManager.default.removeItem(at: base) }
+      let empty = try Image(plans.appendingPathComponent("empty-component.zip"))
+      // Pad the ZIP comment so the archive size alone cannot distinguish them.
+      var bytes = empty.bytes
+      let padding = image.bytes.count - bytes.count
+      guard padding > 0, padding <= 255, bytes.suffix(2) == [0, 0] else {
+        throw RestoreImageStubFiles.Failure.invalidPlan
+      }
+      bytes[bytes.count - 2] = UInt8(padding)
+      bytes += [UInt8](repeating: 0x61, count: padding)
+      let other = try Image(bytes: bytes)
+      let result = write(other, plan, roots)
+      if case .failure(let error as RestoreImageStubFiles.Failure) = result {
+        expect(error == .invalidPlan, "different image: \(error)")
+      } else {
+        expect(false, "different image: \(result)")
+      }
+      for root in roots.values {
+        let contents = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        expect(contents.isEmpty, "different image wrote to \(root.path)")
+      }
+    }
     // Only the three stub volumes: another root is not one this pass writes.
     do {
       let (base, roots) = try roots()

@@ -53,6 +53,7 @@ public struct RestoreImageStubPlan {
   public let recoveryMember: RestoreImageDirectory.Entry
   public let copies: [Copy]
   public let linkTargets: [String: String]
+  let archiveSize: Int
   let entries: [String: RestoreImageDirectory.Entry]
 
   public init(
@@ -61,6 +62,7 @@ public struct RestoreImageStubPlan {
     sha256: (Data) -> String
   ) throws {
     let members = Dictionary(uniqueKeysWithValues: directory.entries.map { ($0.name, $0) })
+    archiveSize = directory.archiveSize
     entries = members
     guard members["AssetData/boot/BuildManifest.plist"] == nil else {
       throw Failure.updateArchive

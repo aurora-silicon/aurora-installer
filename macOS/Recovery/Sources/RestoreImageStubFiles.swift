@@ -93,11 +93,15 @@ public struct RestoreImageStubFiles {
     guard Set(roots.keys) == Set(Self.roles), let uuid = UUID(uuidString: group),
       uuid.uuidString == group
     else { throw Failure.invalidPlan }
+    // The plan has already checked the selected records. Do not substitute
+    // members from another image, even under the same names.
+    guard directory.archiveSize == plan.archiveSize, directory.entries.count == plan.entries.count,
+      directory.entries.allSatisfy({ plan.entries[$0.name] == $0 })
+    else { throw Failure.invalidPlan }
     var trees = [String: Tree]()
     for role in Self.roles {
       trees[role] = try Tree(roots[role]!, owner: owner, namespace: group)
     }
-    let members = Dictionary(uniqueKeysWithValues: directory.entries.map { ($0.name, $0) })
     var installed = [Installed]()
     var pending = [Pending]()
 
@@ -161,7 +165,7 @@ public struct RestoreImageStubFiles {
     }
 
     for operation in plan.copies {
-      guard let entry = members[operation.member] else { throw Failure.invalidPlan }
+      guard let entry = plan.entries[operation.member] else { throw Failure.invalidPlan }
       if let target = plan.linkTargets[operation.member] {
         // A link's receipt has no installer data name, as in the main installer.
         try record(operation.role, operation.path, nil, link: target) {
