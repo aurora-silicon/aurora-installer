@@ -222,6 +222,7 @@
   "other-board": "refuse",
   "other-version": "refuse",
   "path-taken": "refuse",
+  "restore-destination-too-long": "refuse",
   "restore-path-climbs": "refuse",
   "update-archive": "refuse",
   "update-identity-only": "refuse",

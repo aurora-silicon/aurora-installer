@@ -114,7 +114,7 @@ public struct RestoreImageDirectory {
     // matches the file system's ("a/\u{301}b" is one Character component).
     let characters = String(decoding: bytes, as: UTF8.self).split(
       separator: "/", omittingEmptySubsequences: false)
-    return !bytes.isEmpty && !bytes.contains(where: refused.contains)
+    return !bytes.isEmpty && bytes.count <= 4096 && !bytes.contains(where: refused.contains)
       && parts.count == characters.count
       && parts.allSatisfy { !$0.isEmpty && $0 != [dot] && $0 != [dot, dot] }
   }
