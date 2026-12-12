@@ -13,6 +13,7 @@
       let machine: String
       let plan: NativeStubFilePlan
       let template: PreparedNativeRecoveryTemplate
+      var recoveryCamera: Data?
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
@@ -24,7 +25,10 @@
       var systemFirmware: URL?
       var stubLacksBoard = false
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
-      init(machine: String = "j700", machO: Bool = false) async throws {
+      init(
+        machine: String = "j700", machO: Bool = false,
+        preparedSource: URL = URL(string: "https://example.test/restore.ipsw")!
+      ) async throws {
         self.machine = machine
         let esp = try await NativeESPFileTests.Fixture(
           deviceIdentifier: "apple," + machine, machO: machO)
@@ -34,7 +38,8 @@
         self.inputs = inputs
         let peripherals =
           machine == "j700"
-          ? try await inputs.preparer().prepare(package: inputs.package, rawDirectory: inputs.raw)
+          ? try await inputs.preparer(sourceURL: preparedSource).prepare(
+            package: inputs.package, rawDirectory: inputs.raw)
           : nil
         self.peripherals = peripherals
         let url = try XCTUnwrap(
@@ -140,7 +145,7 @@
             }
             let camera =
               self.machine == "j700"
-              ? Data("raw camera fallback".utf8)
+              ? (self.recoveryCamera ?? Data("raw camera fallback".utf8))
               : try XCTUnwrap(
                 self.inputs.value.rawFiles.first { $0.key.hasPrefix("camera/") }?.value)
             try camera.write(to: root.appendingPathComponent("usr/sbin/appleh13camerad"))
@@ -235,6 +240,45 @@
         URL(fileURLWithPath: base.journal.path + ".native-vendor-firmware.evidence")
       }
       var system: URL { base.mounts.appendingPathComponent("disk8s1") }
+    }
+
+    func testPreparedCameraFollowsTheSelectedRestoreImage() async throws {
+      let matched = try await Fixture()
+      _ = try await matched.prepareVendor()
+      let original = try vendorOutputs(matched).manifest
+      XCTAssertTrue(
+        original.split(separator: "\n").contains {
+          $0.contains("apple/isp_1921_01XX.dat") && $0.hasSuffix(" SOURCE peripherals:neo-v1")
+        })
+
+      let different = try XCTUnwrap(URL(string: "https://example.test/other.ipsw"))
+      let fixture = try await Fixture(preparedSource: different)
+      fixture.recoveryCamera = try XCTUnwrap(
+        fixture.inputs.value.rawFiles.first { $0.key.hasPrefix("camera/") }?.value)
+      _ = try await fixture.prepareVendor()
+      let lines = try vendorOutputs(fixture).manifest.split(separator: "\n")
+      let camera = lines.filter { $0.contains("apple/isp_") }
+      XCTAssertTrue(camera.contains { $0.contains("apple/isp_1921_01XX.dat") })
+      XCTAssertTrue(camera.contains { $0.contains("apple/isp_2224_01XX.dat") })
+      XCTAssertTrue(camera.allSatisfy { $0.hasSuffix(" SOURCE stub:recovery") })
+      XCTAssertTrue(
+        lines.contains {
+          $0.contains("mediatek/") && $0.hasSuffix(" SOURCE peripherals:neo-v1")
+        })
+    }
+
+    func testIncompleteRecoveryCameraCannotBorrowFromAnotherImage() async throws {
+      let different = try XCTUnwrap(URL(string: "https://example.test/other.ipsw"))
+      let fixture = try await Fixture(preparedSource: different)
+      do {
+        _ = try await fixture.prepareVendor()
+        XCTFail("A required camera setfile came from another image")
+      } catch NativeFirmwareInputFailure.invalidSource {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
+        XCTAssertFalse(
+          FileManager.default.fileExists(
+            atPath: fixture.esp.esp.appendingPathComponent("vendorfw/firmware.tar").path))
+      }
     }
 
     func testGenericLaptopAndSensorlessDesktopFinishWithoutNeoInputs() async throws {
