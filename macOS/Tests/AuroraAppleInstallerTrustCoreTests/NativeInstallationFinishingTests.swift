@@ -11,6 +11,7 @@
       let inputs: NativeNeoPeripheralInputTests.InputFixture
       let peripherals: PreparedNativePeripheralInputs?
       let machine: String
+      let touchCalibration: Data
       let plan: NativeStubFilePlan
       let template: PreparedNativeRecoveryTemplate
       var imageOpens = 0
@@ -41,6 +42,7 @@
           Bundle.module.url(
             forResource: "native-finishing", withExtension: "json", subdirectory: "Fixtures"))
         let document = try JSONDecoder().decode([String: Data].self, from: Data(contentsOf: url))
+        touchCalibration = try XCTUnwrap(document["touch-calibration"])
         let archive = try await IPSWArchive.open(
           NativeStubFileTests.Source(
             bytes: XCTUnwrap(document[machine == "j700" ? "archive" : "archive-" + machine])))
@@ -255,6 +257,7 @@
         XCTAssertFalse(manifest.contains("mediatek/"))
         XCTAssertFalse(manifest.contains("j700"))
         XCTAssertEqual(manifest.contains("apple/tpmtfw-j314s.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/tpkiwifw-"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/aop-als-cal.bin"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/HmCA-synthetic"), machine == "j314s")
         XCTAssertFalse(manifest.contains("apple/tpmtfw-j274.bin"))
@@ -310,20 +313,60 @@
       let manifest = try String(
         contentsOf: fixture.esp.esp.appendingPathComponent("vendorfw/manifest.txt"),
         encoding: .utf8)
-      let tar = Process()
-      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      tar.arguments = [
-        "-tzf", fixture.esp.esp.appendingPathComponent("asahi/all_firmware.tar.gz").path,
-      ]
-      let pipe = Pipe()
-      tar.standardOutput = pipe
-      try tar.run()
-      let listing = pipe.fileHandleForReading.readDataToEndOfFile()
-      tar.waitUntilExit()
-      XCTAssertEqual(tar.terminationStatus, 0)
+      let listing = try tarOutput(fixture, ["-tzf", "asahi/all_firmware.tar.gz"])
       return (
         manifest, String(decoding: listing, as: UTF8.self).split(separator: "\n").map(String.init)
       )
+    }
+
+    private func tarOutput(_ fixture: Fixture, _ arguments: [String]) throws -> Data {
+      let tar = Process()
+      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+      tar.currentDirectoryURL = fixture.esp.esp
+      tar.arguments = arguments
+      let pipe = Pipe()
+      tar.standardOutput = pipe
+      try tar.run()
+      let output = pipe.fileHandleForReading.readDataToEndOfFile()
+      tar.waitUntilExit()
+      XCTAssertEqual(tar.terminationStatus, 0)
+      return output
+    }
+
+    func testTouchscreenPublicationWithAndWithoutFactoryCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        let name = "GpCD-synthetic"
+        let record = hasRecord ? fixture.touchCalibration : nil
+        var vendor = fixture.vendor
+        let snapshot = vendor.factoryFiles
+        vendor.factoryFiles = { store in
+          var files = try snapshot(store)
+          files[name] = record
+          return files
+        }
+        let base = fixture.base
+        _ = try await vendor.prepare(
+          journal: base.journal, authorization: base.authorization, bootstrap: base.bootstrap)
+
+        let raw = "asahi/all_firmware.tar.gz"
+        let factory = "com.apple.factorydata/" + name
+        let outputs = try vendorOutputs(fixture)
+        XCTAssertTrue(outputs.fallback.contains("fud_firmware/j314s/Ap,TouchASICFW.im4p"))
+        XCTAssertEqual(outputs.fallback.contains(factory), hasRecord)
+        if let record {
+          XCTAssertEqual(try tarOutput(fixture, ["-xzOf", raw, factory]), record)
+        }
+        let image = try tarOutput(fixture, ["-xzOf", raw, "fud_firmware/Firmware/touch.im4p"])
+        let expected = try KiwiFirmware.convert(
+          image, machine: fixture.machine, factory: record.map { [name: $0] } ?? [:])
+        XCTAssertEqual(expected.unitTags, hasRecord ? ["TEST"] : [])
+        XCTAssertEqual(expected.defaultTags, hasRecord ? [] : ["TEST"])
+        let path = "apple/tpkiwifw-j314s.bin"
+        XCTAssertTrue(outputs.manifest.contains(path))
+        let published = try tarOutput(fixture, ["-xOf", "vendorfw/firmware.tar", path])
+        XCTAssertEqual(published, try XCTUnwrap(expected.files[path]))
+      }
     }
 
     func testStubSystemWiFiReplacesTheBoardAndIsKeptInTheFallbackArchive() async throws {
