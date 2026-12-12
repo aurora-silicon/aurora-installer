@@ -67,7 +67,9 @@ The planner, the pin and the selection rules are in place; the executor isn't wi
 
 ## From Linux: upgrades and Asahi converts
 
-The same slot can be made from Linux, with no macOS session: this is how an installed Mac moves to the 27.2 stub, and how an Asahi install (13.5 stub, m1n1 on the EFI partition, Fedora or Arch root) becomes an Aurora one. The Linux side is `aurora-stub` in aurora-silicon/apfs; the design notes are in UPGRADE-FLOW.md on the lab store.
+This section describes the proposed Linux slot workflow for existing installations and Asahi conversions. The partition step and end-to-end validation are still pending. **Keep the current installation unchanged if the layout or boot object has not been qualified.** Meeting the system firmware minimum alone does not qualify a migration.
+
+An [in-place upgrade](../../tools/upgrade/README.md) has separate requirements. It preserves the existing boot object and checks its alignment for a 27.2 target. Neither the installer app name nor the presence of aura on the EFI partition establishes that the existing stub can be upgraded in place.
 
 ### 1. System firmware first
 
@@ -91,15 +93,15 @@ The slot is an 8 GB APFS partition. In the usual Asahi and Aurora layout the roo
 - a chosen EFI partition that belongs to a different install than the mounted root,
 - a root that isn't followed by the RecoveryOSContainer,
 - a root too full to give up 8 GB,
-- an Aurora stub container that already exists (update that one instead).
+- an Aurora stub container that already exists (assess in-place eligibility separately).
 
 This has been rehearsed on a 4096-byte-sector loop disk with the Asahi layout: the untouched partitions were byte-identical afterwards and the root's data unchanged. The rehearsal script uses `sfdisk`; the shipped tool will use `aurora-whole-disk`'s partition table code instead, which keeps Apple's GPT attribute bits.
 
 ### 3. The stub, then one Recovery visit
 
-The commands below show the required options only (`aurora-stub --help` lists the rest, such as the Stage 1 object and the owner source). Every one prints its plan and writes nothing; it writes only when run again with `--commit`, after the owner has read the plan.
+The commands shown below print plans without committing changes. They omit installation-specific inputs. In particular, `aurora-stub create` does not automatically fetch the boot object from the old stub. When given an explicit `--object`, it [prepares the supplied object](https://github.com/aurora-silicon/apfs/blob/e457ef99f4016848b70f93626348f30e71e21b89/crates/aurora-stub/src/create.rs#L226-L281). Only the [raw format gets padded to 16 KiB pages](https://github.com/aurora-silicon/apfs/blob/e457ef99f4016848b70f93626348f30e71e21b89/crates/aurora-stub/src/m1n1.rs#L70-L106). An existing unaligned object or a mismatch between the object format and the installation script needs review before proceeding.
 
-1. `aurora-stub create --device <new partition> --ipsw <27.2 restore image URL> --isc <iSCPreboot partition> --data encrypted` plans the 27.2 stub; with `--commit` it makes it: System, Preboot, Recovery and an encrypted Data volume through the Secure Enclave, the owner's files copied from the existing group, the Stage 1 the old stub uses, and the install marker set. Proven on an M2 MacBook Air (J413), an M1 Pro MacBook Pro (J316s) and a T8140 Mac.
+1. `aurora-stub create --device <new partition> --ipsw <27.2 restore image URL> --isc <iSCPreboot partition> --data encrypted` plans a 27.2 stub with System, Preboot, Recovery and an encrypted Data volume. The plan depends on the supplied owner source, boot object and installation files. Stub creation has been tested on an M2 MacBook Air (J413), an M1 Pro MacBook Pro (J316s) and a T8140 Mac.
 2. `aurora-stub policy --device <new partition> --isc <iSCPreboot partition>` plans the slot's paired-recovery policy (`--phase plan`, the default); with `--phase commit --commit` it writes it through the Secure Enclave. The commit can't be undone from Linux.
 3. One Recovery visit for the owner's password: `bputil` and `kmutil configure-boot`, as after a fresh install. Startup Options' "Options" opens the default volume's Recovery. On a J616s, picking a Linux-made slot that wasn't the default opened the default group's Recovery, which reported the slot as Not Paired. So the slot becomes the temporary default for this visit only, with the old stub kept bootable, and the previous default is put back right after the enrolment, whether it succeeded or failed.
 4. Start Linux once through the slot as a one-shot (the default is still the old stub, so a failed start falls back to it). Only after that boot works does the owner make the slot the default. The old stub, Asahi or Aurora, stays as the way back until the owner removes it.
