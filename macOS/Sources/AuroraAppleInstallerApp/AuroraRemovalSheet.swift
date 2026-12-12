@@ -257,7 +257,7 @@ struct AuroraRemovalSheet: View {
             phrase = ""
             password = ""
           }.auroraSecondaryButton(size: .large).disabled(busy)
-          Button(ticket.kind == .freeSpace ? "Return Space" : "Erase Linux", role: .destructive) {
+          Button(removalAction, role: .destructive) {
             Task { await remove() }
           }
           .auroraDangerButton(size: .large)
@@ -314,12 +314,20 @@ struct AuroraRemovalSheet: View {
     .font(InstallerTheme.body)
   }
 
+  private var removalAction: String {
+    if ticket?.kind == .freeSpace { return "Return Space" }
+    return ticket?.isUEFIOnly == true ? "Erase UEFI Environment" : "Erase Linux"
+  }
+
   private var reviewSummary: String {
     switch ticket?.kind {
     case .freeSpace: "Give the free space back to macOS."
     case .eraseToFreeSpace:
       "Erase “\(eraseTarget?.name ?? "these partitions")” and leave its space free."
-    default: "Erase Linux and give its space back to macOS."
+    default:
+      ticket?.isUEFIOnly == true
+        ? "Erase the startup container and EFI partition and give their space back to macOS."
+        : "Erase Linux and give its space back to macOS."
     }
   }
 
@@ -329,6 +337,9 @@ struct AuroraRemovalSheet: View {
     }
     if ticket?.kind == .freeSpace { return completed ? "Space returned" : "Return free space" }
     if let eraseTarget { return completed ? "Erased" : "Erase \(eraseTarget.name)" }
+    if ticket?.isUEFIOnly == true {
+      return completed ? "UEFI environment removed" : "Erase UEFI Environment"
+    }
     return completed ? "Linux removed" : "Erase Linux"
   }
 
