@@ -6,6 +6,49 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testAMessageShowsOneSentencePerLineAndKeepsEveryWord() {
+      let detail =
+        "macOS stub 27.2 is not one this Mac’s policy knows. Choose one of: macOS 13.5 (22G74). The disk wasn’t changed."
+      XCTAssertEqual(
+        PlainLanguage.messageLines(detail),
+        [
+          "macOS stub 27.2 is not one this Mac’s policy knows.",
+          "Choose one of: macOS 13.5 (22G74).", "The disk wasn’t changed.",
+        ])
+      XCTAssertEqual(PlainLanguage.messageLines(detail).joined(separator: " "), detail)
+      XCTAssertEqual(
+        PlainLanguage.messageLines(
+          "Install any update in Software Update. If there’s none, reinstall macOS 13.5 from Recovery."
+        ),
+        [
+          "Install any update in Software Update.",
+          "If there’s none, reinstall macOS 13.5 from Recovery.",
+        ])
+      // Version numbers, a lowercase continuation and one sentence stay whole.
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Free up 3.7 GB, then try again."),
+        ["Free up 3.7 GB, then try again."])
+      XCTAssertEqual(
+        PlainLanguage.messageLines("Update to 26.6.2. macOS keeps your files."),
+        ["Update to 26.6.2. macOS keeps your files."])
+      XCTAssertEqual(PlainLanguage.messageLines(""), [])
+    }
+
+    func testCheckAgainIsOfferedOnlyWhereItCanEndDifferently() {
+      XCTAssertTrue(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(headline: "macOS needs more free space", plainDetail: "Free up space.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: PlainLanguage.stubOverrideRefusedHeadline, plainDetail: "Not known.")))
+      XCTAssertFalse(
+        PlainLanguage.checkAgainCanHelp(
+          FailureDisplay(
+            headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
+            isBlockedModel: true)))
+    }
+
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
       let billion: UInt64 = 1_000_000_000
       for (source, macOS, other, free) in [
@@ -132,31 +175,91 @@
       XCTAssertEqual(PlainLanguage.channelMenuItem(.testing, availability: .available), "Nightly")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.stable, availability: .noRelease),
-        "Stable — No Mac release yet")
+        "Stable (No Mac release yet)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
-        "Release candidate — Not available for this Mac")
+        "Release candidate (Not available for this Mac)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
-        "Release candidate — Couldn’t load")
+        "Release candidate (Couldn’t load)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.verification)),
-        "Release candidate — Couldn’t verify")
+        "Release candidate (Couldn’t verify)")
     }
 
     func testUnpublishedEdgeIsClearlyNamedAndCannotBeChosen() {
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .notPublished),
-        "Edge — No release available")
+        "Edge (No release)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .noRelease),
-        "Edge — No release available")
+        "Edge (No release)")
       XCTAssertFalse(
         PlainLanguage.channelMenuItemEnabled(
           .edge, selected: .testing, availability: .notPublished))
       XCTAssertTrue(
         PlainLanguage.channelMenuItemEnabled(.edge, selected: .testing, availability: .available))
+    }
+
+    func testUnavailableEdgePointsToNightlyInTheChannelMenu() {
+      // Edge is the default wherever its catalog admits this Mac, so the
+      // remedy names the menu rather than calling Nightly the development pick.
+      let failure = PlainLanguage.failure(
+        for: InstallerReleaseConfigurationError.edgeAlphaUnavailable)
+      XCTAssertEqual(failure.headline, "Edge isn’t available yet")
+      XCTAssertEqual(
+        failure.remedy,
+        "Choose Nightly from the Release channel menu, or check Edge again later.")
+    }
+
+    func testTheMastheadNamesAPreservedPlansChannelWhicheverItIs() {
+      // A new installation is labelled for every channel but Stable. A Reset
+      // or boot loader update names its channel, Stable included, because it
+      // may differ from what the installation has been following.
+      func label(_ channel: ReleaseChannel?, existing: Bool) -> String? {
+        PlainLanguage.mastheadChannelLabel(channel, existingInstallation: existing)
+      }
+      XCTAssertEqual(label(.testing, existing: false), "Nightly")
+      XCTAssertEqual(label(.edge, existing: false), "Edge")
+      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertNil(label(.stable, existing: false))
+      XCTAssertNil(label(nil, existing: false))
+      XCTAssertEqual(label(.testing, existing: true), "Nightly")
+      XCTAssertEqual(label(.edge, existing: true), "Edge")
+      XCTAssertEqual(label(.stable, existing: true), "Stable")
+      XCTAssertEqual(label(.rc, existing: true), "Release candidate")
+      XCTAssertNil(label(nil, existing: true))
+    }
+
+    func testAnUnreachableReleaseListPointsToTheChannelMenu() {
+      // Offline, Edge stays chosen where it was the default; the failure says
+      // how to reach another channel, while a failed download stays generic.
+      let failure = PlainLanguage.failure(
+        for: InstallerReleaseConfigurationError.catalogUnreachable(
+          URLError.notConnectedToInternet.rawValue))
+      XCTAssertEqual(failure.headline, "The release list couldn’t be downloaded")
+      XCTAssertEqual(
+        failure.remedy,
+        "Check your internet connection and try again, or choose another channel from the "
+          + "Release channel menu.")
+      let download = PlainLanguage.failure(for: URLError(.networkConnectionLost))
+      XCTAssertEqual(download.headline, "The network connection failed")
+    }
+
+    func testACatalogBelowTheBuildFloorSaysTheInstallerIsNewerThanTheServer() {
+      // A first run below the build's floor is not a rollback of anything
+      // this Mac accepted; the card and the log say what it is.
+      let failure = PlainLanguage.failure(
+        for: SupportCatalogSequenceError.belowBuildFloor(floor: 10, candidate: 9))
+      XCTAssertEqual(failure.headline, "This installer is newer than the release server")
+      XCTAssertEqual(
+        failure.remedy,
+        "Check again later, or choose another channel from the Release channel menu.")
+      XCTAssertEqual(failure.technicalDetail, "belowBuildFloor(floor: 10, candidate: 9)")
+      let rollback = PlainLanguage.failure(
+        for: SupportCatalogSequenceError.rollback(stored: 10, candidate: 9))
+      XCTAssertNotEqual(rollback.headline, failure.headline)
     }
 
     func testOnlyChannelsWithNothingForThisMacAreDisabled() {
@@ -213,11 +316,11 @@
       XCTAssertEqual(
         PlainLanguage.allocationNotice(
           requestedBytes: 650_000_000_000, actualBytes: 137_438_953_472),
-        "Space for Aurora changed from 650 GB to 137 GB. Review the updated size before installing."
+        "Space for Aurora changed from 650 GB to 137 GB. Check the new size before you install."
       )
       XCTAssertEqual(
         PlainLanguage.allocationNotice(requestedBytes: 70_000_000_000, actualBytes: 80_000_000_000),
-        "Space for Aurora changed from 70 GB to 80 GB. Review the updated size before installing.")
+        "Space for Aurora changed from 70 GB to 80 GB. Check the new size before you install.")
     }
 
     func testApprovedSpaceChangeOffersReplanOnlyWhenTheDiskIsProvenUnchanged() {
@@ -227,7 +330,7 @@
             reason: .approvedSpaceChanged, exitStatus: 1, diskUnchanged: true,
             summary: "aurora_execution.ExecutionAdmissionError: approved extent changed")))
       XCTAssertEqual(unchanged.headline, "The space available for Aurora changed")
-      XCTAssertTrue(unchanged.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(unchanged.plainDetail.contains("The disk wasn’t changed."))
       XCTAssertTrue(unchanged.replanAvailable)
       XCTAssertTrue(try XCTUnwrap(unchanged.technicalDetail).contains("approved extent changed"))
 
@@ -235,7 +338,7 @@
         for: EngineXPCSubmissionError.engineFailed(
           EngineFailureNotice(
             reason: .approvedSpaceChanged, exitStatus: 1, diskUnchanged: false, summary: "")))
-      XCTAssertFalse(unknown.plainDetail.contains("No disk changes were made."))
+      XCTAssertFalse(unknown.plainDetail.contains("The disk wasn’t changed."))
       XCTAssertFalse(unknown.replanAvailable)
     }
 
@@ -253,7 +356,7 @@
       XCTAssertEqual(grown.headline, "The space available for Aurora changed")
       XCTAssertTrue(
         grown.plainDetail.contains("macOS can now give up 175.3 GB, less than the 180.0 GB"))
-      XCTAssertTrue(grown.plainDetail.hasSuffix("No disk changes were made."))
+      XCTAssertTrue(grown.plainDetail.hasSuffix("The disk wasn’t changed."))
       let grownRemedy = try XCTUnwrap(grown.remedy)
       XCTAssertFalse(grownRemedy.contains("Time Machine"))
       XCTAssertTrue(grownRemedy.hasPrefix("Choose \(PlainLanguage.replanAction)"))
@@ -267,7 +370,7 @@
       let heldRemedy = try XCTUnwrap(held.remedy)
       XCTAssertTrue(heldRemedy.contains("local Time Machine snapshots"))
       XCTAssertTrue(heldRemedy.contains("Don’t delete system or update snapshots."))
-      XCTAssertTrue(heldRemedy.hasSuffix("then review and approve it."))
+      XCTAssertTrue(heldRemedy.hasSuffix("then review it."))
     }
 
     func testAMacOnOlderFirmwareIsToldWhichMacOSToInstall() throws {
@@ -279,7 +382,7 @@
       XCTAssertEqual(failure.headline, "Update macOS to install Aurora")
       XCTAssertEqual(
         failure.plainDetail,
-        "This Mac’s firmware is older than macOS 26.6.2, which this release needs. No disk changes were made."
+        "This Mac’s firmware is older than macOS 26.6.2, which this release needs. The disk wasn’t changed."
       )
       XCTAssertTrue(
         try XCTUnwrap(failure.remedy).hasPrefix(
@@ -294,7 +397,7 @@
           EngineFailureNotice(
             reason: .macOSUpdateRequired, exitStatus: 1, diskUnchanged: false, summary: summary)))
       XCTAssertEqual(changed.headline, failure.headline)
-      XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Save the error details"))
+      XCTAssertTrue(try XCTUnwrap(changed.remedy).hasPrefix("Copy the details"))
       XCTAssertNil(changed.actionURL)
 
       // A summary without a usable version still points to Software Update.
@@ -339,7 +442,7 @@
             technicalDetail: "detail")
           XCTAssertFalse(display.headline.isEmpty)
           XCTAssertEqual(
-            display.plainDetail.contains("No disk changes were made."), unchanged, "\(reason)")
+            display.plainDetail.contains("The disk wasn’t changed."), unchanged, "\(reason)")
           XCTAssertEqual(
             display.replanAvailable,
             unchanged && (reason == .approvedSpaceChanged || reason == .diskLayoutChanged))
@@ -354,7 +457,7 @@
         EngineFailureNotice(
           reason: .reinstallRequired, exitStatus: 1, diskUnchanged: true, summary: summary),
         technicalDetail: "detail")
-      XCTAssertEqual(display.plainDetail, summary + " No disk changes were made.")
+      XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
       let remedy = try XCTUnwrap(display.remedy)
       XCTAssertTrue(remedy.contains("Erase Linux"), remedy)
       XCTAssertFalse(remedy.contains("Check again"), remedy)
@@ -369,9 +472,9 @@
           reason: .macOSSpaceRequired, exitStatus: 1, diskUnchanged: true, summary: summary),
         technicalDetail: "detail")
       XCTAssertEqual(display.headline, "macOS needs more free space")
-      XCTAssertEqual(display.plainDetail, summary + " No disk changes were made.")
+      XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
       let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("Empty the Trash"), remedy)
+      XCTAssertTrue(remedy.contains("empty the Trash"), remedy)
       XCTAssertTrue(remedy.contains("Check again"), remedy)
       XCTAssertFalse(display.replanAvailable)
       // After disk changes, Try again continues from the last completed step.
@@ -428,7 +531,7 @@
         let display = PlainLanguage.engineFailure(
           EngineFailureNotice(reason: reason, exitStatus: 1, diskUnchanged: true, summary: summary),
           technicalDetail: "detail")
-        XCTAssertEqual(display.plainDetail, summary + " No disk changes were made.", "\(reason)")
+        XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.", "\(reason)")
       }
     }
 
@@ -446,6 +549,88 @@
       XCTAssertFalse(display.replanAvailable)
     }
 
+    func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS APFS verification failed before resizing the disk (error -69716). "
+        + "The partition layout still matches the pre-resize snapshot."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: false,
+          summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t verify your disk before resizing")
+      XCTAssertTrue(
+        matched.plainDetail.contains("partition layout still matches"), matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS APFS verification failed before resizing the disk (error -69716)."
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
+    func testAPFSResizeFailureGuidesToBackupAndRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS failed while resizing APFS container structures (error -69606). "
+        + "Partition sizes match the pre-resize layout, but internal APFS structures could "
+        + "not be confirmed unchanged."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t resize your disk")
+      XCTAssertTrue(
+        matched.plainDetail.contains("Partition sizes match the pre-resize layout"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("internal APFS structures could not be confirmed unchanged"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      XCTAssertFalse(matched.plainDetail.contains("The disk wasn’t changed."), matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("backup"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Show All Devices"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS failed while resizing APFS container structures (error -69606)."
+      let changed = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertTrue(changed.plainDetail.contains("-69606"), changed.plainDetail)
+      XCTAssertFalse(changed.plainDetail.contains("Partition sizes match"), changed.plainDetail)
+      XCTAssertFalse(changed.replanAvailable)
+
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("backup"), unchangedRemedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
     func testAPrebootAdminListRefusalTellsHowMacOSRebuildsTheList() throws {
       let prefix = "The current macOS volume owner could not be verified: "
       for summary in [
@@ -458,7 +643,7 @@
           EngineFailureNotice(
             reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: true, summary: summary),
           technicalDetail: "detail")
-        XCTAssertEqual(display.plainDetail, summary + " No disk changes were made.")
+        XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
         let remedy = try XCTUnwrap(display.remedy)
         XCTAssertTrue(remedy.contains("sudo diskutil apfs updatePreboot /"), remedy)
         XCTAssertTrue(remedy.contains("Check again"), remedy)
@@ -490,14 +675,14 @@
       XCTAssertEqual(
         space.plainDetail,
         "macOS needs 12.6 GB free to prepare the installation and has 8.9 GB. "
-          + "Free up 3.7 GB, then try again. The disk has not been changed.")
+          + "Free up 3.7 GB, then try again. The disk wasn’t changed.")
       XCTAssertTrue(try XCTUnwrap(space.remedy).contains("Check again"))
 
       let archive = PlainLanguage.failure(
         for: InstallerPlanPreparationError.firmwareArchiveUnsupported(version: "14.8.3"))
       XCTAssertTrue(archive.plainDetail.contains("macOS 14.8.3"), archive.plainDetail)
-      XCTAssertTrue(archive.plainDetail.contains("update archive"), archive.plainDetail)
-      XCTAssertTrue(archive.plainDetail.hasSuffix("The disk has not been changed."))
+      XCTAssertTrue(archive.plainDetail.contains("can’t unpack"), archive.plainDetail)
+      XCTAssertTrue(archive.plainDetail.hasSuffix("The disk wasn’t changed."))
 
       let update = PlainLanguage.failure(
         for: InstallerPlanPreparationError.macOSUpdateRequired(version: "13.5"))
@@ -505,7 +690,19 @@
       XCTAssertEqual(update.actionURL, PlainLanguage.softwareUpdateSettingsURL)
 
       let firmware = PlainLanguage.failure(for: InstallerPlanPreparationError.firmwareUnavailable)
-      XCTAssertNotEqual(firmware.headline, "An installation plan couldn’t be prepared")
+      XCTAssertNotEqual(firmware.headline, "Couldn’t make an installation plan")
+
+      let short = PlainLanguage.failure(
+        for: InstallerPlanPreparationError.firmwareBelowRelease(
+          version: "27.2", check: "Recovery", detected: "26.2.119.8.0,0",
+          required: "26.2.125.8.0,0"))
+      XCTAssertEqual(short.headline, "This Mac’s Recovery is older than Aurora needs")
+      XCTAssertFalse(short.headline.contains("Update macOS"))
+      for value in ["26.2.119.8.0,0", "26.2.125.8.0,0", "Recovery"] {
+        XCTAssertTrue(short.plainDetail.contains(value), value)
+      }
+      XCTAssertTrue(short.plainDetail.hasSuffix("The disk wasn’t changed."))
+      XCTAssertEqual(short.actionURL, PlainLanguage.softwareUpdateSettingsURL)
     }
 
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {
@@ -517,12 +714,12 @@
       XCTAssertTrue(display.isBlockedModel)
       XCTAssertEqual(
         display.plainDetail,
-        "This Mac (MacBook Pro 14-inch (M3, 2023) · Mac15,3 · apple,j504) isn’t included in this release."
+        "This release doesn’t support this Mac (MacBook Pro 14-inch (M3, 2023) · Mac15,3 · apple,j504)."
       )
       let remedy = try XCTUnwrap(display.remedy)
       XCTAssertTrue(
         remedy.hasPrefix(
-          "This release supports these Macs (4 models): M1: Mac mini, MacBook Pro. M2: MacBook Pro. also apple,j999."
+          "Supported Macs (4): M1: Mac mini, MacBook Pro. M2: MacBook Pro. also apple,j999."
         ), remedy)
     }
 
@@ -537,7 +734,7 @@
       let unknown = PlainLanguage.unsupportedModel(
         deviceIdentifier: "apple,j999", modelIdentifier: "Mac99,1")
       XCTAssertEqual(
-        unknown.plainDetail, "This Mac (Mac99,1 · apple,j999) isn’t included in this release.")
+        unknown.plainDetail, "This release doesn’t support this Mac (Mac99,1 · apple,j999).")
     }
 
     func testFriendlyNamesCoverEveryModelTheReleaseTemplatesList() throws {
@@ -608,7 +805,7 @@
       }
       XCTAssertNil(PlainLanguage.installPhaseTitle(forEvent: "unknown_event"))
       XCTAssertEqual(
-        PlainLanguage.eventSummary("odd_name"), "Additional installation activity (odd_name)")
+        PlainLanguage.eventSummary("odd_name"), "Other activity (odd_name)")
     }
 
     func testEveryCheckpointHasAPlainSummary() {
@@ -621,7 +818,7 @@
       XCTAssertEqual(Set(summaries).count, identifiers.count)
       XCTAssertTrue(summaries.allSatisfy { !$0.isEmpty })
       XCTAssertEqual(
-        PlainLanguage.checkpointSummary("unknown"), "Additional installation activity (unknown)")
+        PlainLanguage.checkpointSummary("unknown"), "Other activity (unknown)")
     }
 
     func testEveryNextActionHasAMessage() {
@@ -645,13 +842,47 @@
 
       let unknown = PlainLanguage.recoverySteps(for: ["somethingNew"])
       XCTAssertEqual(unknown.count, 1)
-      XCTAssertEqual(unknown.first?.title, "Unsupported Recovery instruction: somethingNew")
+      XCTAssertEqual(unknown.first?.title, "Unknown Recovery step: somethingNew")
       XCTAssertEqual(
         unknown.first?.detail,
-        "Save the installation record and get support before continuing."
+        "Save the Installer Log and get help before you continue."
       )
 
       XCTAssertEqual(PlainLanguage.recoverySteps(for: []), steps)
+    }
+
+    func testRecoveryStepsNameTheInstalledVolume() {
+      let steps = PlainLanguage.recoverySteps(for: [], volumeName: "Aurora Fedora Remix")
+      XCTAssertEqual(steps.map(\.title), PlainLanguage.recoverySteps(for: []).map(\.title))
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix, then Finish Installation, and sign in with your macOS account."
+      )
+    }
+
+    func testShutdownConfirmationIsOneShortLinePerStep() {
+      let lines = PlainLanguage.shutdownConfirmationBody(volumeName: "Aurora Fedora Remix")
+        .split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(lines.first, "Save your work first.")
+      XCTAssertEqual(lines[2], "Choose Aurora Fedora Remix, then Finish Installation.")
+      XCTAssertTrue(PlainLanguage.shutdownConfirmationBody().contains("Choose Aurora, then"))
+    }
+
+    func testShutdownConfirmationIncludesTargetSizeAndIDWhenProvided() {
+      let lines = PlainLanguage.shutdownConfirmationBody(
+        volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA"
+      ).split(separator: "\n")
+      XCTAssertEqual(lines.count, 4)
+      XCTAssertEqual(
+        lines[2],
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation.")
+      let steps = PlainLanguage.recoverySteps(
+        for: [], volumeName: "Aurora Fedora Remix 2", targetDetail: "80 GB · ID 791572EA")
+      XCTAssertEqual(
+        steps.last?.detail,
+        "Choose Aurora Fedora Remix 2 (80 GB · ID 791572EA), then Finish Installation, and sign in with your macOS account."
+      )
     }
 
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {
@@ -697,7 +928,7 @@
       XCTAssertEqual(failure.headline, "This installer is out of date")
       XCTAssertTrue(failure.plainDetail.contains("2.0.0"))
       XCTAssertTrue(failure.plainDetail.contains("1.9.9"))
-      XCTAssertTrue(failure.plainDetail.contains("requires installer"))
+      XCTAssertTrue(failure.plainDetail.contains("needs installer"))
       XCTAssertEqual(failure.actionURL, url)
       XCTAssertEqual(failure.actionTitle, PlainLanguage.downloadInstaller)
       XCTAssertFalse(failure.retryRecoveryAvailable)
@@ -742,14 +973,14 @@
       )
 
       XCTAssertEqual(failure.headline, "This channel’s release list wasn’t found")
-      XCTAssertTrue(failure.plainDetail.contains("can’t tell what the channel offers"))
+      XCTAssertTrue(failure.plainDetail.contains("has no release list for this channel"))
       XCTAssertFalse(failure.plainDetail.contains("404"))
       XCTAssertFalse(failure.headline.contains("404"))
       XCTAssertEqual(
         failure.technicalDetail,
         String(describing: InstallerReleaseConfigurationError.unexpectedHTTPStatus(404))
       )
-      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("release channel"))
+      XCTAssertTrue(try XCTUnwrap(failure.remedy).contains("Release channel"))
     }
 
     func testOtherServerFailuresAreDistinctFromAnEmptyChannel() {
@@ -767,6 +998,20 @@
       )
 
       XCTAssertEqual(failure.headline, "The release couldn’t be verified")
+    }
+
+    func testACatalogForAnotherChannelIsAVerificationFailure() {
+      // A catalog that doesn't declare the channel it was served on, or
+      // declares another one, failed verification like a bad signature.
+      let failure = PlainLanguage.failure(
+        for: InstallerReleaseConfigurationError.invalidCatalogChannel
+      )
+
+      XCTAssertEqual(failure.headline, "The release couldn’t be verified")
+      XCTAssertEqual(
+        failure.plainDetail,
+        PlainLanguage.failure(for: InstallerReleaseConfigurationError.invalidCatalogSignature)
+          .plainDetail)
     }
 
     func testRetryEligibleFailureIsFlaggedAndExplained() {
@@ -808,8 +1053,8 @@
     }
 
     func testPlanAcknowledgementOnlyMentionsAResizeWhenMacOSShrinks() {
-      XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: true).contains("resize"))
-      XCTAssertFalse(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("resize"))
+      XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: true).contains("resizing"))
+      XCTAssertFalse(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("resiz"))
       XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("backup"))
     }
 
@@ -818,9 +1063,14 @@
         PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
-        "The Aurora password you create at first boot will unlock the encrypted disk after installation."
+        "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
       )
       XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
+      // As FileVault in Setup Assistant: a recovery key, shown once.
+      XCTAssertEqual(
+        PlainLanguage.encryptLinuxDiskRecoveryKey,
+        "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+      )
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
         "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."

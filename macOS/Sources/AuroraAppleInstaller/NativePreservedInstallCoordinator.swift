@@ -24,6 +24,9 @@
       @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap =
         { try NativeSourceOwnerAdmission().check(package: $0, authorization: $1) }
+    var readBtrfsSuperblock: @Sendable (RemovalPartition) -> NativeBtrfsSuperblock? = {
+      NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
+    }
 
     func execute(
       _ package: ImportedEngineHandoffPackage, journal journalURL: URL,
@@ -47,7 +50,7 @@
       guard facts.deviceIdentifier == package.deviceIdentifier,
         facts.disk.snapshot.disk == approved.storeIdentifier
       else { throw NativePreservedInstallError.changedLayout }
-      let firmware = try NativeFirmwareSelection.choose(
+      let firmware = try NativeFirmwareSelection.chooseForPreservedInstall(
         deviceIdentifier: package.deviceIdentifier,
         facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
         metadata: NativeInstallationMetadata(data: metadata),
@@ -65,15 +68,26 @@
           $0.roles == ["System"] && $0.name == system.name
         }).count == 1
       else { throw NativePreservedInstallError.changedLayout }
-      func readStage1() throws -> Data {
+      func systemTree() throws -> NativeHandoffFileTree {
         let systemMounts = NativeHandoffMounts(environment)
         let systemURL = try systemMounts.mounted(system.identifier, uuid: system.uuid)
-        let systemTree = try NativeHandoffFileTree(
+        return try NativeHandoffFileTree(
           systemURL, protected: true, owner: owner,
           volumeRoot: true, volumeDevice: system.identifier,
           verifyMount: environment.verifyMount)
-        return try systemTree.read(
+      }
+      func readStage1() throws -> Data {
+        try systemTree().read(
           "Finish Installation.app/Contents/Resources/boot.bin", maximum: 64 << 20)
+      }
+      let executeWindow = AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)
+      func enrolledExecuteWindow() throws -> UInt64? {
+        try NativePreservedEnrolledWindow.load(executeWindow: executeWindow) {
+          let tree = try systemTree()
+          let path = NativePreservedEnrolledWindow.receiptPath
+          guard try !tree.isAbsent(path) else { return nil }
+          return try tree.read(path, maximum: 65_536)
+        }
       }
       func stage1Identity() throws -> NativeStubFileIdentity {
         let bytes = try readStage1()
@@ -87,8 +101,23 @@
         approved: approved, metadata: metadata, archive: archive, disk: facts.disk,
         stubBytes: firmware.stubBytes,
         firmwareVersion: firmware.version.components(separatedBy: " ")[0],
-        installedStage1: installedStage1,
-        executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
+        installedStage1: installedStage1, enrolledExecuteWindow: try enrolledExecuteWindow(),
+        executeWindow: executeWindow)
+      if let multi = NativeBtrfsSuperblock.multiDevicePeerPartitions(
+        for: prepared.target.root, in: prepared.diskSnapshot, read: readBtrfsSuperblock)
+      {
+        let rowUUIDs = Set([
+          prepared.target.stub.uuid, prepared.target.esp.uuid,
+          prepared.target.boot.uuid, prepared.target.root.uuid,
+        ])
+        let peers = multi.peers
+          .filter { !rowUUIDs.contains($0.uuid) }
+          .map(\.identifier)
+        throw NativePreservedInstallError.multiDeviceRoot(
+          rootIdentifier: prepared.target.root.identifier,
+          deviceCount: multi.deviceCount,
+          peerIdentifiers: peers)
+      }
       let nativeJournal = try NativePreservedInstallJournal(
         url: journalURL, package: package, transcript: prepared.transcript, owner: owner)
       try nativeJournal.bindInstallConf(installConf)

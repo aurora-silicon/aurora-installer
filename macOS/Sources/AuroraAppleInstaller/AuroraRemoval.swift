@@ -248,6 +248,8 @@
     let startup: RemovalStartup?
     /// Erase to free space only: the row the person chose.
     var erased: RemovalErasedRegion? = nil
+    /// Erase to free space only: read-only warnings (such as multi-device Btrfs peers).
+    var eraseWarnings: [String]? = nil
 
     /// Read-only. Every check that can refuse happens here, before a ticket exists.
     init(disks: any RemovalDiskOperating, journals: (any RemovalInstallJournals)? = nil) throws {
@@ -347,6 +349,9 @@
         anchor: anchor.uppercased(), name: region.name, memberUUIDs: region.memberUUIDs,
         freedOffset: freed?.offset ?? region.offsetBytes,
         freedBytes: freed?.length ?? members.reduce(0) { $0 + $1.size })
+      let warnings = NativeBtrfsSuperblock.multiDeviceEraseNotes(
+        erasing: members, snapshot: snapshot, read: disks.btrfsSuperblock(of:))
+      eraseWarnings = warnings.isEmpty ? nil : warnings
       startup = try Self.erasedStartup(members: members, disks: disks, snapshot: snapshot)
     }
 
@@ -402,18 +407,18 @@
       if let partial {
         let first = startup == nil ? "" : "Removal first sets macOS as the startup disk. "
         return
-          "Found “\(partial.name)”, a startup container an installation left when it stopped before finishing. The installer’s own record shows it created it. \(first)Removal permanently deletes it and returns its space to macOS."
+          "Found “\(partial.name)”, left by an installation that didn’t finish. \(first)Removal permanently deletes it and gives its space back to macOS."
       }
       if let installation {
         if startup != nil {
           return
-            "Found “\(installation.name)”. Removal first sets macOS as the startup disk, then permanently deletes “\(installation.name)” and everything stored in it and returns its space to macOS."
+            "Found “\(installation.name)”. Removal sets macOS as the startup disk, then permanently deletes “\(installation.name)” and everything in it, and gives its space back to macOS."
         }
         return
-          "Found “\(installation.name)”. Removal permanently deletes it and everything stored in it, then returns its space to macOS."
+          "Found “\(installation.name)”. Removal permanently deletes it and everything in it, then gives its space back to macOS."
       }
       return
-        "No installation was found, but \(RemovalText.size(reclaimBytes)) directly after macOS is unallocated. macOS can take it back. Nothing will be deleted."
+        "No installation found, but \(RemovalText.size(reclaimBytes)) after macOS is free. macOS can take it back. Nothing is deleted."
     }
 
     func ticket(id: UUID) -> AuroraRemovalTicket {
@@ -427,9 +432,10 @@
         let size = members.reduce(UInt64(0)) { $0 + $1.size }
         notes.append(
           erased.freedBytes > size
-            ? "Its \(RemovalText.size(size)) joins the free space next to it: \(RemovalText.size(erased.freedBytes)) of unallocated space in all. macOS isn’t resized."
-            : "Its \(RemovalText.size(erased.freedBytes)) is left as unallocated space. macOS isn’t resized."
+            ? "Its \(RemovalText.size(size)) joins the free space next to it, for \(RemovalText.size(erased.freedBytes)) free in all. macOS isn’t resized."
+            : "Its \(RemovalText.size(erased.freedBytes)) is left free. macOS isn’t resized."
         )
+        if let eraseWarnings { notes += eraseWarnings }
       } else if let installation {
         deletions.append(
           AuroraRemovalItem(
@@ -446,7 +452,7 @@
         }
         if installation.linux.isEmpty {
           notes.append(
-            "This installation has no Linux partitions of its own. If a Linux system elsewhere, for example on an external disk, starts through it, that system won’t start after removal. Its data isn’t touched."
+            "This installation has no Linux partitions of its own. A Linux system that starts through it (for example from an external disk) won’t start after removal. Its data isn’t touched."
           )
         }
       } else if let partial {
@@ -456,7 +462,7 @@
             detail: "\(partial.stub.identifier) · APFS · left by an unfinished installation",
             bytes: partial.stub.size))
         notes.append(
-          "The installation stopped after it created this startup container. Nothing else of it is on the disk, and nothing else is deleted."
+          "The installation stopped after it made this startup container. Nothing else is deleted."
         )
       } else {
         notes.append(
@@ -523,21 +529,29 @@
         else { throw RemovalFailure(message: "macOS did not reclaim the expected space.") }
         expected[index].size = actual.size
       }
+      let expectedContainers = snapshot.containers.filter({ !removed.contains($0.storeUUID) })
+        .sorted(by: { $0.uuid < $1.uuid })
+      let currentContainers = current.containers.sorted(by: { $0.uuid < $1.uuid })
+      let stubStoreUUID = installation?.stub.uuid ?? partial?.stub.uuid
+      let containersMatch =
+        expectedContainers.count == currentContainers.count
+        && zip(currentContainers, expectedContainers).allSatisfy { live, saved in
+          saved.storeUUID == stubStoreUUID
+            ? NativeUpdateVolumeAdmission.matches(live, recorded: saved)
+            : live == saved
+        }
       guard
         expected.sorted(by: { $0.offset < $1.offset })
           == current.partitions.sorted(by: { $0.offset < $1.offset }),
-        snapshot.containers.filter({ !removed.contains($0.storeUUID) }).sorted(by: {
-          $0.uuid < $1.uuid
-        })
-          == current.containers.sorted(by: { $0.uuid < $1.uuid })
+        containersMatch
       else {
-        throw RemovalFailure(message: "The disk layout changed unexpectedly. Removal stopped.")
+        throw RemovalFailure(message: "The disk changed. Removal stopped.")
       }
     }
 
     func live(_ part: RemovalPartition, in current: RemovalSnapshot) throws -> RemovalPartition {
       guard let found = current.partitions.first(where: { $0 == part }) else {
-        throw RemovalFailure(message: "The disk layout changed unexpectedly. Removal stopped.")
+        throw RemovalFailure(message: "The disk changed. Removal stopped.")
       }
       return found
     }
@@ -566,6 +580,8 @@
       -> [String]
     /// Mounts volumes again; returns the ones that didn't mount.
     func remountVolumes(_ identifiers: [String]) -> [String]
+    /// Reads the primary Btrfs superblock of a Linux partition without mounting it.
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock?
   }
 
   extension RemovalDiskOperating {
@@ -574,6 +590,7 @@
       -> [String]
     { [] }
     func remountVolumes(_ identifiers: [String]) -> [String] { [] }
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? { nil }
   }
 
   /// A volume in use refused to unmount.
@@ -689,7 +706,7 @@
           }
           guard let authorization else {
             throw RemovalFailure(
-              message: "A macOS administrator account is needed to set the startup disk.")
+              message: "Setting the startup disk needs a macOS administrator account.")
           }
           try setMacOSStartup(plan, snapshot: first, authorization: authorization)
           var recorded = false

@@ -75,6 +75,23 @@ enum EnrollmentGate {
     guard paired else { return .cannotVerify }
     return environment == "one true recoveryos" ? nil : .powerButtonRequired
   }
+
+  /// Non-secret summary of environment and pairing fields from `bputil -d -v`
+  /// for diagnosing Recovery pairing rejections in the installer log.
+  static func diagnosticSummary(policy: String) -> String {
+    let lines = policy.split(whereSeparator: { $0.isNewline }).compactMap { line -> String? in
+      guard let colon = line.firstIndex(of: ":") else { return nil }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+      let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "Current OS environment" || name == "OS Type"
+        || ["Paired", "Unpaired", "Not Paired"].contains(value)
+      {
+        return "\(name)=\(value)"
+      }
+      return nil
+    }
+    return lines.isEmpty ? "no environment/pairing fields" : lines.joined(separator: ", ")
+  }
 }
 
 // Do not shut down after a failed selection or an unverified readback.
@@ -88,5 +105,67 @@ enum RecoveryBootRepair {
     if try !isTargetDefault() { try selectTarget() }
     guard try isTargetDefault() else { throw Failure.selectionNotVerified }
     try shutDown()
+  }
+}
+
+// Recover once if bputil fails with a pairing (17) error by selecting the
+// target installation as the startup volume and retrying bputil once.
+// When the retry fails too, the startup volume that was selected before is
+// selected again: an installation without an authorized boot policy must not
+// stay the Mac's default, or every normal startup fails.
+enum RecoveryBootPolicyAuthorization {
+  struct CommandFailure: Error, Equatable {
+    let status: Int32
+    let output: String
+  }
+  enum Failure: Error, Equatable {
+    case pairingRetryFailed(status: Int32, output: String)
+    // The retry failed and the previous startup volume could not be selected
+    // again, so this installation is still the default.
+    case startupNotRestored(status: Int32, output: String)
+  }
+
+  static func isPairingFailure(status: Int32, output: String) -> Bool {
+    if status == 17 { return true }
+    let lowered = output.lowercased()
+    return lowered.contains("pairing (17)")
+      || lowered.contains("pairing error")
+      || lowered.contains("not paired")
+  }
+
+  static func run(
+    authorize: () throws -> Void,
+    isTargetDefault: () throws -> Bool,
+    selectTarget: () throws -> Void,
+    restorePrevious: () throws -> Void = {}
+  ) throws {
+    do {
+      try authorize()
+    } catch let error as CommandFailure
+      where isPairingFailure(status: error.status, output: error.output)
+    {
+      var selected = false
+      if try !isTargetDefault() {
+        try selectTarget()
+        selected = true
+      }
+      do {
+        try authorize()
+      } catch {
+        let failure = error as? CommandFailure
+        if selected {
+          do {
+            try restorePrevious()
+          } catch {
+            throw Failure.startupNotRestored(
+              status: failure?.status ?? -1, output: failure?.output ?? "\(error)")
+          }
+        }
+        if let failure, isPairingFailure(status: failure.status, output: failure.output) {
+          throw Failure.pairingRetryFailed(status: failure.status, output: failure.output)
+        }
+        throw error
+      }
+    }
   }
 }

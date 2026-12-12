@@ -146,18 +146,26 @@
       }
       try verify()
       try verifyFactory()
+      // A malformed record can disable Touch ID, but only after confirming
+      // the disk and factory volume stayed the same throughout the read.
+      let records = Result { try readRecords(source: source) }
+      try Task.checkCancellation()
+      try verify()
+      try verifyFactory()
+      guard try snapshot() == before else { throw NativePeripheralInputError.identityChanged }
+      return try records.get()
+    }
+
+    private func readRecords(source: RemovalPartition) throws -> NativeSensorInputs {
       let names = try factoryNames()
       guard names.count <= 4096, Set(names).count == names.count else {
         throw NativePeripheralInputError.unsafeSnapshot
-      }
-      func admitted(_ name: String) -> Bool {
-        NativeHandoffEvidence.safeRelative(name) && !name.contains("/") && name.utf8.count <= 255
       }
       let roots = names.filter { $0.hasPrefix("MSRk-") }
       guard roots.count <= 1 else { throw NativePeripheralInputError.sensorRootKeyMissing }
       let root = roots.first
       if let root {
-        guard admitted(root), root.count > 5 else {
+        guard Self.admitted(root), root.count > 5 else {
           throw NativePeripheralInputError.sensorRootKeyMissing
         }
       }
@@ -187,7 +195,7 @@
         // With a root key, the calibration must belong to the same sensor.
         guard calibrations.count == 1, let name = calibrations.first,
           root.map({ String(name.dropFirst(5)) == String($0.dropFirst(5)) }) ?? true,
-          admitted(name)
+          Self.admitted(name)
         else { throw NativePeripheralInputError.sensorCalibrationMissing }
         let bytes = try factoryRead(name)
         found = try SignedSensorInputs.calibration(in: bytes)
@@ -204,11 +212,12 @@
       } else {
         calibration = found
       }
-      try Task.checkCancellation()
-      try verify()
-      try verifyFactory()
-      guard try snapshot() == before else { throw NativePeripheralInputError.identityChanged }
       return NativeSensorInputs(calibration: calibration, rootKey: rootKey)
+    }
+
+    private static func admitted(_ name: String) -> Bool {
+      NativeHandoffEvidence.safeRelative(name) && !name.utf8.contains(UInt8(ascii: "/"))
+        && name.utf8.count <= 255
     }
 
     /// The FDR sealing manifest and the trust bundle that trustobject-current
@@ -217,26 +226,23 @@
     static func sealingRecords(_ names: [String], read: (String) throws -> Data) throws -> (
       seal: Data, trust: Data
     ) {
-      func admitted(_ name: String) -> Bool {
-        NativeHandoffEvidence.safeRelative(name) && !name.contains("/") && name.utf8.count <= 255
-      }
       let seals = names.filter { $0.hasPrefix("seal-") }
       let bundles = names.filter { $0.hasPrefix("trustobject-") && $0 != "trustobject-current" }
-      guard seals.count == 1, let seal = seals.first, admitted(seal) else {
+      guard seals.count == 1, let seal = seals.first, Self.admitted(seal) else {
         throw NativePeripheralInputError.sensorSealMissing
       }
       let trust: Data
       if names.contains("trustobject-current") {
         trust = try read("trustobject-current")
       } else {
-        guard bundles.count == 1, let only = bundles.first, admitted(only) else {
+        guard bundles.count == 1, let only = bundles.first, Self.admitted(only) else {
           throw NativePeripheralInputError.sensorSealMissing
         }
         trust = try read(only)
       }
       let digest = SHA256Digest(hashing: trust).hexadecimal
       let named = bundles.filter { String($0.dropFirst(12)).lowercased() == digest }
-      guard named.count == 1, let name = named.first, admitted(name), try read(name) == trust
+      guard named.count == 1, let name = named.first, Self.admitted(name), try read(name) == trust
       else { throw NativePeripheralInputError.sensorSealMissing }
       return (try read(seal), trust)
     }

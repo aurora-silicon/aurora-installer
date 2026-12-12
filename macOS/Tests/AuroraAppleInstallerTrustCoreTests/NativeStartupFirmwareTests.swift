@@ -45,11 +45,11 @@
 
     // MARK: Policy
 
-    func testTheSealedPinNamesTheUniversal26B123ImageAndExperimentalT6050Boards() throws {
+    func testTheSealedPinNamesTheUniversal26B123ImageAndItsExperimentalBoards() throws {
       let sealed = try NativeInspectionPolicy.sealed()
       let pinned = sealed.firmware.filter { $0.pin != nil }
-      XCTAssertEqual(pinned.count, 1)
-      let entry = try XCTUnwrap(pinned.first)
+      XCTAssertEqual(pinned.map { $0.pin?.build }, ["25G83", Self.build])
+      let entry = try XCTUnwrap(pinned.first { $0.pin?.build == Self.build })
       XCTAssertEqual(entry.version, "27.2")
       XCTAssertEqual(entry.pin?.build, Self.build)
       XCTAssertEqual(entry.pin?.sourceBytes, 25_595_669_503)
@@ -60,16 +60,697 @@
       XCTAssertEqual(entry.minimumBoot, "mBoot-20457.41.3")
       XCTAssertEqual(entry.minimumMacOS, "27.2")
       XCTAssertEqual(
-        entry.models, ["j714c", "j714s", "j716c", "j716s", "j775c", "j775d", "j873s"])
+        entry.models,
+        [
+          "j274", "j313", "j413", "j415", "j473", "j493", "j514s", "j516s", "j616c", "j616s",
+          "j704", "j714c", "j714s", "j716c", "j716s", "j773g", "j775c", "j775d", "j813", "j815",
+          "j873g", "j873s",
+        ])
       // It is last, so it wins wherever a board qualifies for it.
       XCTAssertEqual(sealed.firmware.last?.pin?.build, Self.build)
-      // Experimental T6050 admission does not change the M2 firmware choice.
-      XCTAssertEqual(try choose("apple,j413", air272, policy: sealed).version, "13.5")
+      // Unadmitted T602x (M2 Pro/Max/Ultra) boards keep the 13.5 stub.
+      let m2Pro272 = NativeInspectionHardware(
+        chipID: 0x6020, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      XCTAssertEqual(try choose("apple,j414s", m2Pro272, policy: sealed).version, "13.5")
+    }
+
+    func testJ613TakesThePinned25G83StubOnMacOS26AndKeeps1483Below() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let entry = try XCTUnwrap(sealed.firmware.first { $0.pin?.build == "25G83" })
+      XCTAssertEqual(entry.version, "26.6.2")
+      XCTAssertEqual(entry.models, ["j613"])
+      XCTAssertEqual(entry.pin?.sourceBytes, 19_772_231_540)
+      for (boot, macOS, recovery) in [
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.41.3", "27.2", "26.2.123.0.0,0"),
+      ] {
+        let j613 = NativeInspectionHardware(
+          chipID: 0x8122, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertTrue(sealed.supports("apple,j613", hardware: j613), macOS)
+        let selection = try choose("apple,j613", j613, policy: sealed)
+        XCTAssertEqual(selection.version, "26.6.2", macOS)
+        XCTAssertEqual(selection.pin?.build, "25G83", macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_26.6.2_25G83_Restore.ipsw", macOS)
+        // A release that restricts supported_fw to 14.8.3 keeps 14.8.3.
+        XCTAssertEqual(
+          try choose("apple,j613", j613, policy: sealed, supported: ["14.8.3"]).version, "14.8.3",
+          macOS)
+        // The 15-inch M3 Air (J615) stays on 14.8.3.
+        let j615Selection = try choose("apple,j615", j613, policy: sealed)
+        XCTAssertEqual(j615Selection.version, "14.8.3", macOS)
+        XCTAssertNil(j615Selection.pin, macOS)
+      }
+      // Below macOS 26.6.2 (or older boot/Recovery) J613 keeps the 14.8.3 stub.
+      for (boot, macOS, recovery) in [
+        ("iBoot-10151.140.19", "14.8.3", "23.10.220.0.0,0"),
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.120.36", "26.5.1", "25.6.80.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8122, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j613", older, policy: sealed)
+        XCTAssertEqual(selection.version, "14.8.3", macOS)
+        XCTAssertNil(selection.pin, macOS)
+        XCTAssertEqual(selection.stubBytes, 2_499_805_184, macOS)
+      }
+    }
+
+    func testJ313TakesThePinned26B123StubOnMacOS272AndKeeps135Below() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j313 = NativeInspectionHardware(
+          chipID: 0x8103, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j313", hardware: j313), macOS)
+        let selection = try choose("apple,j313", j313, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", macOS)
+        // A release that restricts supported_fw to 13.5 keeps 13.5.
+        XCTAssertEqual(
+          try choose("apple,j313", j313, policy: sealed, supported: ["13.5"]).version, "13.5",
+          macOS)
+      }
+      // Below macOS 27.2 J313 keeps the 13.5 stub rather than being asked to update.
+      for (boot, macOS, recovery) in [
+        ("iBoot-8422.141.2", "13.5", "22.7.74.0.0,0"),
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8103, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j313", older, policy: sealed)
+        XCTAssertEqual(selection.version, "13.5", macOS)
+        XCTAssertNil(selection.pin, macOS)
+        XCTAssertEqual(selection.stubBytes, 2_499_805_184, macOS)
+      }
+    }
+
+    func testJ274TakesThePinned26B123StubOnMacOS272AndKeeps135Below() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j274 = NativeInspectionHardware(
+          chipID: 0x8103, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j274", hardware: j274), macOS)
+        let selection = try choose("apple,j274", j274, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", macOS)
+        // A release that restricts supported_fw to 13.5 keeps 13.5.
+        XCTAssertEqual(
+          try choose("apple,j274", j274, policy: sealed, supported: ["13.5"]).version, "13.5",
+          macOS)
+      }
+      // Below macOS 27.2 J274 keeps the 13.5 stub rather than being asked to update.
+      for (boot, macOS, recovery) in [
+        ("iBoot-8422.141.2", "13.5", "22.7.74.0.0,0"),
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8103, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j274", older, policy: sealed)
+        XCTAssertEqual(selection.version, "13.5", macOS)
+        XCTAssertNil(selection.pin, macOS)
+        XCTAssertEqual(selection.stubBytes, 2_499_805_184, macOS)
+      }
+    }
+
+    func testJ514sTakesThePinned26B123StubOnMacOS272AndKeeps1483Below() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j514s = NativeInspectionHardware(
+          chipID: 0x6030, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j514s", hardware: j514s), macOS)
+        let selection = try choose("apple,j514s", j514s, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", macOS)
+        // A release that restricts supported_fw to 14.8.3 keeps 14.8.3.
+        XCTAssertEqual(
+          try choose("apple,j514s", j514s, policy: sealed, supported: ["14.8.3"]).version, "14.8.3",
+          macOS)
+      }
+      // Below macOS 27.2 J514s keeps the 14.8.3 stub rather than being asked to update.
+      for (boot, macOS, recovery) in [
+        ("iBoot-10151.140.19", "14.8.3", "23.10.220.0.0,0"),
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x6030, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j514s", older, policy: sealed)
+        XCTAssertEqual(selection.version, "14.8.3", macOS)
+        XCTAssertNil(selection.pin, macOS)
+        XCTAssertEqual(selection.stubBytes, 2_499_805_184, macOS)
+      }
+    }
+
+    func testJ773gTakesThePinned26B123StubAndAsksOlderMacOSToUpdate() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j773g = NativeInspectionHardware(
+          chipID: 0x8132, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j773g", hardware: j773g), macOS)
+        let selection = try choose("apple,j773g", j773g, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", macOS)
+      }
+      // A fresh install below macOS 27.2 is asked to update macOS first.
+      for (boot, macOS, recovery) in [
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.1.29", "27.0", "26.1.428.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8132, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j773g", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
+      // An existing J773g install on macOS 26.6.2 keeps its 26.6.2 stub for Reset and Update Boot
+      // Loader.
+      let metadata = try NativeInstallationMetadata(
+        data: JSONSerialization.data(withJSONObject: [
+          "os_list": [
+            [
+              "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+              "partitions": [["size": "1GiB"]],
+            ]
+          ]
+        ]))
+      let installed = NativeInspectionHardware(
+        chipID: 0x8132, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      let preserved = try NativeFirmwareSelection.chooseForPreservedInstall(
+        deviceIdentifier: "apple,j773g",
+        facts: .init(deviceIdentifier: "apple,j773g", hardware: installed),
+        metadata: metadata, policy: sealed)
+      XCTAssertEqual(preserved.version, "26.6.2")
+      XCTAssertEqual(
+        try sealed.stubBytes("apple,j773g", hardware: installed, metadata: metadata),
+        preserved.stubBytes)
+      // The other T8132 Macs (J713 Air, J604 iMac) keep the 26.6.2 stub, even on 27.2.
+      let m4272 = NativeInspectionHardware(
+        chipID: 0x8132, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      for device in ["apple,j713", "apple,j604"] {
+        XCTAssertEqual(try choose(device, m4272, policy: sealed).version, "26.6.2", device)
+      }
+    }
+
+    func testJ616sTakesThePinned26B123StubAndAsksOlderMacOSToUpdate() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j616s = NativeInspectionHardware(
+          chipID: 0x6040, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j616s", hardware: j616s), macOS)
+        let selection = try choose("apple,j616s", j616s, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", macOS)
+      }
+      // A fresh install below macOS 27.2 is asked to update macOS first.
+      for (boot, macOS, recovery) in [
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.1.29", "27.0", "26.1.428.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x6040, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j616s", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
+      // An existing J616s install on macOS 26.6.2 keeps its 26.6.2 stub for Reset and Update Boot
+      // Loader.
+      let metadata = try NativeInstallationMetadata(
+        data: JSONSerialization.data(withJSONObject: [
+          "os_list": [
+            [
+              "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+              "partitions": [["size": "1GiB"]],
+            ]
+          ]
+        ]))
+      let installed = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      let preserved = try NativeFirmwareSelection.chooseForPreservedInstall(
+        deviceIdentifier: "apple,j616s",
+        facts: .init(deviceIdentifier: "apple,j616s", hardware: installed),
+        metadata: metadata, policy: sealed)
+      XCTAssertEqual(preserved.version, "26.6.2")
+      XCTAssertEqual(
+        try sealed.stubBytes("apple,j616s", hardware: installed, metadata: metadata),
+        preserved.stubBytes)
+      // The other T6040 Macs (14-inch J614s, J773s Mac mini) keep the 26.6.2 stub, even on 27.2.
+      let m4Pro272 = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      for device in ["apple,j614s", "apple,j773s"] {
+        XCTAssertEqual(try choose(device, m4Pro272, policy: sealed).version, "26.6.2", device)
+      }
+    }
+
+    func testT8112BoardsTakeThePinned26B123StubAndAskOlderMacOSToUpdate() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for board in ["j413", "j415", "j473", "j493"] {
+        let device = "apple," + board
+        for macOS in ["27.2", "27.2.1"] {
+          let m2 = NativeInspectionHardware(
+            chipID: 0x8112, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+            recoveryVersion: "26.2.123.0.0,0")
+          XCTAssertTrue(sealed.supports(device, hardware: m2), "\(board) \(macOS)")
+          let selection = try choose(device, m2, policy: sealed)
+          XCTAssertEqual(selection.version, "27.2", "\(board) \(macOS)")
+          XCTAssertEqual(selection.pin?.build, Self.build, "\(board) \(macOS)")
+          XCTAssertEqual(selection.stubBytes, 5_999_951_872, "\(board) \(macOS)")
+          XCTAssertEqual(
+            selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw",
+            "\(board) \(macOS)")
+        }
+        for (boot, macOS, recovery) in [
+          ("iBoot-8422.141.2", "13.5", "22.7.74.0.0,0"),
+          ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+          ("mBoot-20457.1.29", "27.0", "26.1.428.0.0,0"),
+          ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+        ] {
+          let older = NativeInspectionHardware(
+            chipID: 0x8112, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+          XCTAssertThrowsError(try choose(device, older, policy: sealed), "\(board) \(macOS)") {
+            error in
+            XCTAssertEqual(
+              error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"),
+              "\(board) \(macOS)")
+          }
+        }
+      }
+      // M2 Pro/Max/Ultra (T602x) keep the 13.5 stub until their 27.2 GPU support lands.
+      for (board, chip) in [
+        ("j414s", 0x6020 as UInt64), ("j416s", 0x6020), ("j474s", 0x6020),
+        ("j414c", 0x6021), ("j475c", 0x6021), ("j475d", 0x6022), ("j180d", 0x6022),
+      ] {
+        let t602x = NativeInspectionHardware(
+          chipID: chip, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertEqual(try choose("apple," + board, t602x, policy: sealed).version, "13.5", board)
+      }
+    }
+
+    func testPreservedInstallKeepsExisting135AdmissionBelowMacOS272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let metadata = try NativeInstallationMetadata(
+        data: JSONSerialization.data(withJSONObject: [
+          "os_list": [
+            [
+              "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+              "partitions": [["size": "1GiB"]],
+            ]
+          ]
+        ]))
+      for board in ["j413", "j473"] {
+        let device = "apple," + board
+        for (boot, macOS, recovery) in [
+          ("iBoot-8422.141.2", "13.5", "22.7.74.0.0,0"),
+          ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+          ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+        ] {
+          let older = NativeInspectionHardware(
+            chipID: 0x8112, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+          let preserved = try NativeFirmwareSelection.chooseForPreservedInstall(
+            deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: older),
+            metadata: metadata, policy: sealed)
+          XCTAssertEqual(preserved.version, "13.5", "\(board) \(macOS)")
+          XCTAssertEqual(preserved.stubBytes, 2_499_805_184, "\(board) \(macOS)")
+          XCTAssertEqual(
+            try sealed.stubBytes(device, hardware: older, metadata: metadata),
+            preserved.stubBytes, "\(board) \(macOS)")
+        }
+        let current = NativeInspectionHardware(
+          chipID: 0x8112, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+          recoveryVersion: "26.2.123.0.0,0")
+        let preserved272 = try NativeFirmwareSelection.chooseForPreservedInstall(
+          deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: current),
+          metadata: metadata, policy: sealed)
+        XCTAssertEqual(preserved272.version, "27.2", board)
+        XCTAssertEqual(preserved272.stubBytes, 5_999_951_872, board)
+        XCTAssertEqual(
+          try sealed.stubBytes(device, hardware: current, metadata: metadata),
+          preserved272.stubBytes, board)
+        let tooOld = NativeInspectionHardware(
+          chipID: 0x8112, bootVersion: "iBoot-7459.101.2", macOSVersion: "12.0",
+          recoveryVersion: "21.1.0.0.0,0")
+        XCTAssertThrowsError(
+          try NativeFirmwareSelection.chooseForPreservedInstall(
+            deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: tooOld),
+            metadata: metadata, policy: sealed),
+          board
+        ) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "13.5"), board)
+        }
+        // A signed Reset payload whose supported_fw lists only 13.5 still
+        // admits preserved Reset at 13.5 on both 27.2 and pre-27.2 hosts.
+        let legacyOnlyMetadata = try NativeInstallationMetadata(
+          data: JSONSerialization.data(withJSONObject: [
+            "os_list": [
+              [
+                "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+                "partitions": [["size": "1GiB"]], "supported_fw": ["13.5"],
+              ]
+            ]
+          ]))
+        for hardware in [
+          current,
+          NativeInspectionHardware(
+            chipID: 0x8112, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+            recoveryVersion: "25.7.83.0.0,0"),
+        ] {
+          let preservedLegacy = try NativeFirmwareSelection.chooseForPreservedInstall(
+            deviceIdentifier: device,
+            facts: .init(deviceIdentifier: device, hardware: hardware),
+            metadata: legacyOnlyMetadata, policy: sealed)
+          XCTAssertEqual(preservedLegacy.version, "13.5", board)
+          XCTAssertEqual(preservedLegacy.stubBytes, 2_499_805_184, board)
+          XCTAssertEqual(
+            try sealed.stubBytes(device, hardware: hardware, metadata: legacyOnlyMetadata),
+            preservedLegacy.stubBytes, board)
+        }
+        let unsupportedMetadata = try NativeInstallationMetadata(
+          data: JSONSerialization.data(withJSONObject: [
+            "os_list": [
+              [
+                "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+                "partitions": [["size": "1GiB"]], "supported_fw": ["12.0"],
+              ]
+            ]
+          ]))
+        XCTAssertThrowsError(
+          try NativeFirmwareSelection.chooseForPreservedInstall(
+            deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: current),
+            metadata: unsupportedMetadata, policy: sealed),
+          board
+        ) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .noCompatibleFirmware, board)
+        }
+      }
+    }
+
+    func testBootFirmwareComparesByNumberWhateverTheLoaderIsCalled() throws {
+      typealias V = NativeInspectionPolicy.Version
+      XCTAssertTrue(try V.bootAtLeast("iBoot-20457.41.3", "mBoot-20457.41.3"))
+      XCTAssertTrue(try V.bootAtLeast("mBoot-20457.41.3", "iBoot-13822.120.5"))
+      XCTAssertFalse(try V.bootAtLeast("mBoot-18000.161.10", "iBoot-20457.1.29"))
+      XCTAssertTrue(try V.bootAtLeast("20457.41.3", "mBoot-20457.41.3"))
+      XCTAssertFalse(try V.bootAtLeast("iBoot-20457.41.2", "mBoot-20457.41.3"))
+      for bad in ["", "mBoot-", "iBoot-20457.x", "mBoot-20457..3", "Boot-1-2"] {
+        XCTAssertThrowsError(try V.bootAtLeast(bad, "mBoot-1"), bad)
+      }
+    }
+
+    /// A 14-inch M5 Pro on macOS 27.2 / 27.2.1 (system firmware 20457.41.3) takes
+    /// the 26B123 pin whichever loader name /chosen reports, and asks older macOS
+    /// to update.
+    func testAnM5ProOn272TakesThe272PinWhicheverLoaderName() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for (boot, macOS, recovery) in [
+        ("mBoot-20457.41.3", "27.2", "26.2.123.0.0,0"),
+        ("iBoot-20457.41.3", "27.2", "26.2.123.0.0,0"),
+        ("mBoot-20457.41.3", "27.2.1", "26.2.131.0.0,0"),
+      ] {
+        let m5Pro = NativeInspectionHardware(
+          chipID: 0x6050, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        let selection = try choose("apple,j714s", m5Pro, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", "\(boot) \(macOS)")
+        XCTAssertEqual(selection.pin?.build, Self.build, "\(boot) \(macOS)")
+      }
+      for (boot, macOS, recovery) in [
+        ("mBoot-20457.1.29", "27.0.1", "26.1.434.0.0,0"),
+        ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x6050, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j714s", older, policy: sealed)) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"),
+            "\(boot) \(macOS)")
+        }
+      }
+    }
+
+    /// Apple writes a 27.2 device build's Recovery as build, then variant:
+    /// 26B8125 is 26.2.125.8.0,0, as its restore image's RestoreVersion.plist
+    /// says, and a Mac's own SFR copy uses the same form (26B8119 here). The
+    /// OLED entry's minimum is in that form, so a Mac on exactly 26B8125 passes.
+    func testTheOLEDEntryAdmitsItsOwnDeviceBuildRecovery() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let exact = NativeInspectionHardware(
+        chipID: 0x6050, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.125.8.0,0")
+      XCTAssertTrue(
+        try choose("apple,k114s", exact, policy: sealed).sourceURL.lastPathComponent
+          .hasSuffix("_26B8125_Restore.ipsw"))
+      let entry = try XCTUnwrap(
+        sealed.firmware.first { $0.sourceURL.hasSuffix("_26B8125_Restore.ipsw") })
+      XCTAssertEqual(entry.minimumRecovery, "26.2.125.8.0,0")
+    }
+
+    /// A K board that reports macOS 27.2.1 and Recovery 26.2.132.8.0,0 (the
+    /// form of its own 27.2.1 device build, 26B8132; selection reads only the
+    /// versions, not the build) is admitted and gets the 26B8125 stub, not a
+    /// 27.2.1 or generic 27.2 image.
+    func testAnOLEDMacOn2721TakesThe26B8125Stub() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let updated = NativeInspectionHardware(
+        chipID: 0x6050, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+        recoveryVersion: "26.2.132.8.0,0")
+      for board in ["k114c", "k114s", "k116c", "k116s"] {
+        XCTAssertTrue(sealed.supports("apple," + board, hardware: updated), board)
+        let selection = try choose("apple," + board, updated, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", board)
+        XCTAssertEqual(
+          selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B8125_Restore.ipsw", board)
+      }
+    }
+
+    /// A Mac already on macOS 27.2 whose Recovery is older than its entry is
+    /// told which check is short, never to update to the macOS it runs.
+    func testAMacOn272WithAnOlderRecoveryIsToldWhatIsShort() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let oled = NativeInspectionHardware(
+        chipID: 0x6050, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.119.8.0,0")
+      XCTAssertThrowsError(try choose("apple,k114s", oled, policy: sealed)) { error in
+        XCTAssertEqual(
+          error as? NativeFirmwareSelectionError,
+          .firmwareBelowRelease(
+            NativeFirmwareShortfall(
+              version: "27.2", check: .recovery, detected: "26.2.119.8.0,0",
+              required: "26.2.125.8.0,0")))
+      }
+    }
+
+    func testTheM5AirsTakeTheSealedPinAndAreAskedToUpdateBelow272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for device in ["apple,j813", "apple,j815"] {
+        let air = NativeInspectionHardware(
+          chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports(device, hardware: air), device)
+        let selection = try choose(device, air, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", device)
+        XCTAssertEqual(selection.pin?.build, Self.build, device)
+        let point = NativeInspectionHardware(
+          chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertEqual(try choose(device, point, policy: sealed).pin?.build, Self.build, device)
+        // The macOS floor holds by itself: 27.1 is refused even on 27.2-level
+        // system firmware and Recovery.
+        let newFirmware = NativeInspectionHardware(
+          chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.1",
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertThrowsError(try choose(device, newFirmware, policy: sealed), device) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), device)
+        }
+        // On 26.6.2 through 27.1 neither gets the 26.6.2 stub: the M5 support
+        // (the 27.2 ANE, AVE, GPU and display firmware) is 27.2's.
+        for macOS in ["26.6.2", "27.0", "27.1"] {
+          let older = NativeInspectionHardware(
+            chipID: 0x8142, bootVersion: "mBoot-18000.161.10", macOSVersion: macOS,
+            recoveryVersion: "25.7.83.0.0,0")
+          XCTAssertThrowsError(try choose(device, older, policy: sealed), device + " " + macOS) {
+            error in
+            XCTAssertEqual(
+              error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"),
+              device + " " + macOS)
+          }
+        }
+      }
+    }
+
+    func testJ516sTakesTheSealedPinAndIsAskedToUpdateBelow272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j516s = NativeInspectionHardware(
+          chipID: 0x6030, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j516s", hardware: j516s), macOS)
+        let selection = try choose("apple,j516s", j516s, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+      }
+      // Below macOS 27.2 it no longer gets the 14.8.3 stub, and the macOS floor
+      // holds by itself: 27.1 is refused even on 27.2-level system firmware and
+      // Recovery.
+      for (boot, macOS, recovery) in [
+        ("iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+        ("mBoot-18000.120.36", "26.5.1", "25.6.80.0.0,0"),
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x6030, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j516s", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
+      // The M3 Max MacBook Pros keep the 14.8.3 stub, even on 27.2.
+      let m3Max272 = NativeInspectionHardware(
+        chipID: 0x6031, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      for device in ["apple,j514c", "apple,j516c"] {
+        XCTAssertEqual(try choose(device, m3Max272, policy: sealed).version, "14.8.3", device)
+      }
+    }
+
+    func testJ616cTakesTheSealedPinAndIsAskedToUpdateBelow272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j616c = NativeInspectionHardware(
+          chipID: 0x6041, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j616c", hardware: j616c), macOS)
+        let selection = try choose("apple,j616c", j616c, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+      }
+      // Below macOS 27.2 it no longer gets the 26.6.2 stub, and the macOS floor
+      // holds by itself: 27.1 is refused even on 27.2-level system firmware and
+      // Recovery.
+      for (boot, macOS, recovery) in [
+        ("mBoot-18000.161.10", "26.6.2", "25.7.83.0.0,0"),
+        ("mBoot-20457.1.29", "27.0", "26.1.428.0.0,0"),
+        ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x6041, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j616c", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
+      // The other M4 Max Macs keep the 26.6.2 stub, even on 27.2.
+      let m4Max272 = NativeInspectionHardware(
+        chipID: 0x6041, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      for device in ["apple,j614c", "apple,j575c"] {
+        XCTAssertEqual(try choose(device, m4Max272, policy: sealed).version, "26.6.2", device)
+      }
+    }
+
+    func testJ873gTakesTheSealedPinAndIsAskedToUpdateBelow272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      for macOS in ["27.2", "27.2.1"] {
+        let j873g = NativeInspectionHardware(
+          chipID: 0x8152, bootVersion: "mBoot-20457.41.3", macOSVersion: macOS,
+          recoveryVersion: "26.2.123.0.0,0")
+        XCTAssertTrue(sealed.supports("apple,j873g", hardware: j873g), macOS)
+        let selection = try choose("apple,j873g", j873g, policy: sealed)
+        XCTAssertEqual(selection.version, "27.2", macOS)
+        XCTAssertEqual(selection.pin?.build, Self.build, macOS)
+        XCTAssertEqual(selection.stubBytes, 5_999_951_872, macOS)
+      }
+      // Below macOS 27.2 it no longer gets the 27.0 stub, and the macOS floor
+      // holds by itself: 27.1 is refused even on 27.2-level system firmware and
+      // Recovery.
+      for (boot, macOS, recovery) in [
+        ("mBoot-20457.1.29", "27.0", "26.1.428.0.0,0"),
+        ("mBoot-20457.41.3", "27.1", "26.2.123.0.0,0"),
+      ] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8152, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+        XCTAssertThrowsError(try choose("apple,j873g", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
+    }
+
+    func testJ704TakesTheSealedPinAndIsAskedToUpdateBelow272() throws {
+      let sealed = try NativeInspectionPolicy.sealed()
+      let j704 = NativeInspectionHardware(
+        chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      XCTAssertTrue(sealed.supports("apple,j704", hardware: j704))
+      let selection = try choose("apple,j704", j704, policy: sealed)
+      XCTAssertEqual(selection.version, "27.2")
+      XCTAssertEqual(selection.pin?.build, Self.build)
+      let point = NativeInspectionHardware(
+        chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+        recoveryVersion: "26.2.123.0.0,0")
+      XCTAssertEqual(try choose("apple,j704", point, policy: sealed).pin?.build, Self.build)
+      // The macOS floor holds by itself: 27.1 is refused even on 27.2-level
+      // system firmware and Recovery.
+      let newFirmware = NativeInspectionHardware(
+        chipID: 0x8142, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.1",
+        recoveryVersion: "26.2.123.0.0,0")
+      XCTAssertThrowsError(try choose("apple,j704", newFirmware, policy: sealed)) { error in
+        XCTAssertEqual(
+          error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"))
+      }
+      // On 26.6.2 through 27.1 it no longer gets the 26.6.2 stub: the J704 has
+      // been installed only on the 27.2 stub.
+      for macOS in ["26.6.2", "27.0", "27.1"] {
+        let older = NativeInspectionHardware(
+          chipID: 0x8142, bootVersion: "mBoot-18000.161.10", macOSVersion: macOS,
+          recoveryVersion: "25.7.83.0.0,0")
+        XCTAssertThrowsError(try choose("apple,j704", older, policy: sealed), macOS) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"), macOS)
+        }
+      }
     }
 
     func testAQualifiedBoardOnMacOS272TakesThePinnedImage() throws {
-      let qualified = try policy(models: ["j413"])
-      let selection = try choose("apple,j413", air272, policy: qualified)
+      let qualified = try policy(models: ["j414s"])
+      let m2Pro272 = NativeInspectionHardware(
+        chipID: 0x6020, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      let selection = try choose("apple,j414s", m2Pro272, policy: qualified)
       XCTAssertEqual(selection.version, "27.2")
       XCTAssertEqual(selection.pin?.build, Self.build)
       XCTAssertEqual(selection.stubBytes, 5_999_951_872)
@@ -77,12 +758,12 @@
         selection.sourceURL.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw")
       // A release that lists only older firmware keeps it.
       XCTAssertEqual(
-        try choose("apple,j413", air272, policy: qualified, supported: ["13.5"]).version, "13.5")
-      // Below macOS 27.2 the Mac keeps 13.5 rather than being told to update.
-      let air270 = NativeInspectionHardware(
-        chipID: 0x8112, bootVersion: "mBoot-20457.1.29", macOSVersion: "27.0",
+        try choose("apple,j414s", m2Pro272, policy: qualified, supported: ["13.5"]).version, "13.5")
+      // Below macOS 27.2 a board whose device minimum is below 27.2 keeps 13.5.
+      let m2Pro270 = NativeInspectionHardware(
+        chipID: 0x6020, bootVersion: "mBoot-20457.1.29", macOSVersion: "27.0",
         recoveryVersion: "26.1.428.0.0,0")
-      XCTAssertEqual(try choose("apple,j413", air270, policy: qualified).version, "13.5")
+      XCTAssertEqual(try choose("apple,j414s", m2Pro270, policy: qualified).version, "13.5")
       // Other boards never take it.
       let pro = NativeInspectionHardware(
         chipID: 0x6000, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
@@ -97,7 +778,8 @@
         try JSONSerialization.jsonObject(with: Data(NativeInspectionPolicySource.json.utf8))
         as! [String: Any]
       var entries = object["firmware"] as! [[String: Any]]
-      let index = try XCTUnwrap(entries.firstIndex { $0["pin"] != nil })
+      let index = try XCTUnwrap(
+        entries.firstIndex { ($0["pin"] as? [String: Any])?["build"] as? String == Self.build })
       entries[index]["models"] = ["j413"]
       entries[index]["sourceURL"] =
         "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
@@ -329,9 +1011,10 @@
       let archive = try await IPSWArchive.open(NativeWindowedRangeReader(source))
       let selection = NativeFirmwareSelection(
         version: entry.version, sourceURL: url, stubBytes: 5_999_951_872, pin: pin)
-      // M1 Pro, M2, M4 Pro and the MacBook Neo.
+      // M1 Pro, M2 Air, M2 mini, M3 Pro, M4 Pro, M4 Max and the MacBook Neo.
       for (device, board, chip) in [
-        ("j316s", 0x0A, 0x6000), ("j413", 0x28, 0x8112), ("j616s", 0x06, 0x6040),
+        ("j316s", 0x0A, 0x6000), ("j413", 0x28, 0x8112), ("j473", 0x24, 0x8112),
+        ("j516s", 0x06, 0x6030), ("j616s", 0x06, 0x6040), ("j616c", 0x06, 0x6041),
         ("j700", 0x64, 0x8140),
       ] as [(String, UInt64, UInt64)] {
         let plan = try await NativeStubFilePlan(
@@ -342,6 +1025,21 @@
         let manifest = try XCTUnwrap(info["manifest_info"] as? [String: Any])
         XCTAssertEqual(manifest["build_number"] as? String, Self.build, device)
       }
+      let entry25G83 = try XCTUnwrap(policy.firmware.first { $0.pin?.build == "25G83" })
+      let pin25G83 = try XCTUnwrap(entry25G83.pin)
+      let url25G83 = try XCTUnwrap(URL(string: entry25G83.sourceURL))
+      let source25G83 = try await IPSWHTTPRangeReader.discover(url: url25G83)
+      XCTAssertEqual(UInt64(source25G83.sizeBytes), pin25G83.sourceBytes)
+      let archive25G83 = try await IPSWArchive.open(NativeWindowedRangeReader(source25G83))
+      let selection25G83 = NativeFirmwareSelection(
+        version: entry25G83.version, sourceURL: url25G83, stubBytes: 5_999_951_872, pin: pin25G83)
+      let planJ613 = try await NativeStubFilePlan(
+        archive: archive25G83, source: selection25G83, deviceClass: "j613ap", boardID: 0x30,
+        chipID: 0x8122, admitRecords: false)
+      let infoJ613 = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: planJ613.stubInfo) as? [String: Any])
+      let manifestJ613 = try XCTUnwrap(infoJ613["manifest_info"] as? [String: Any])
+      XCTAssertEqual(manifestJ613["build_number"] as? String, "25G83")
     }
   }
 #endif

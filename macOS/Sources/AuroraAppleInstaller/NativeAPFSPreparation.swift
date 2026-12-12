@@ -8,6 +8,177 @@
     case invalidPlan, changedLayout, changedTarget, ambiguousMutation, invalidLabel
   }
 
+  /// Parses `diskutil apfs resizeContainer` standard output lines into short,
+  /// plain-language status updates and drops consecutive duplicates.
+  public struct APFSResizeProgressParser: Sendable {
+    private enum Phase: Int, Comparable, Sendable {
+      case idle
+      case verifying
+      case shrinking
+      case updatingPartitionMap
+      case finished
+
+      static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+      }
+    }
+
+    private var phase: Phase = .idle
+    private var lastStatus: String?
+    private var highestShrinkPercent: Int?
+
+    public init() {}
+
+    /// Consumes one output line (or a `\r`-delimited progress rewrite) and
+    /// returns the new human-readable status string when it changes.
+    public mutating func parse(_ line: String) -> String? {
+      var latest: String?
+      for segment in line.split(whereSeparator: { $0 == "\r" || $0 == "\n" }) {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let status = parseLine(trimmed) else { continue }
+        if status != lastStatus {
+          lastStatus = status
+          latest = status
+        }
+      }
+      return latest
+    }
+
+    private mutating func parseLine(_ line: String) -> String? {
+      guard phase != .finished else { return nil }
+
+      if let percent = Self.progressBarPercent(line) {
+        switch phase {
+        case .verifying:
+          return percent > 0
+            ? "Checking macOS container (\(percent)%)…" : "Checking macOS container…"
+        case .updatingPartitionMap, .finished:
+          return nil
+        case .idle, .shrinking:
+          phase = .shrinking
+          if let highest = highestShrinkPercent, percent < highest {
+            return nil
+          }
+          if percent > 0 {
+            highestShrinkPercent = percent
+            return "Shrinking macOS container (\(percent)%)…"
+          }
+          return highestShrinkPercent == nil ? "Shrinking macOS container…" : nil
+        }
+      }
+
+      if line.hasPrefix("Started APFS operation") {
+        guard phase == .idle else { return nil }
+        return "Preparing to resize macOS container…"
+      }
+      if line.hasPrefix("Aligning shrink delta") || line.hasPrefix("Determined the minimum size") {
+        guard phase == .idle else { return nil }
+        return "Aligning container size…"
+      }
+      if line.hasPrefix("Verifying the startup volume")
+        || line.hasPrefix("Verifying storage system")
+        || line.hasPrefix("Verifying allocated space")
+        || line.hasPrefix("Performing fsck_apfs")
+        || line.hasPrefix("Checking the ")
+        || line.hasPrefix("Checking volume")
+      {
+        guard phase <= .verifying else { return nil }
+        phase = .verifying
+        return "Checking macOS container…"
+      }
+      if line.hasPrefix("Shrinking APFS Physical Store")
+        || line.hasPrefix("Shrinking APFS data structures")
+        || line.hasPrefix("Shrinking APFS Container")
+      {
+        guard phase <= .shrinking else { return nil }
+        phase = .shrinking
+        return highestShrinkPercent == nil ? "Shrinking macOS container…" : nil
+      }
+      if line.hasPrefix("Modifying partition map") {
+        guard phase <= .updatingPartitionMap else { return nil }
+        phase = .updatingPartitionMap
+        return "Updating partition map…"
+      }
+      if line.hasPrefix("Finished APFS operation") {
+        phase = .finished
+        return "Finished resizing macOS container"
+      }
+      return nil
+    }
+
+    private static func progressBarPercent(_ line: String) -> Int? {
+      guard line.hasPrefix("["), line.hasSuffix("]"), line.contains("%") else { return nil }
+      var highest: Int?
+      var index = line.index(after: line.startIndex)
+      let last = line.index(before: line.endIndex)
+      while index < last {
+        guard line[index] == "%" else {
+          index = line.index(after: index)
+          continue
+        }
+        var start = index
+        while start > line.startIndex {
+          let prev = line.index(before: start)
+          guard line[prev].isASCII, line[prev].isNumber else { break }
+          start = prev
+        }
+        guard start < index,
+          hasValidPercentPrefix(before: start, in: line),
+          hasValidPercentSuffix(after: index, in: line),
+          let value = Int(line[start..<index]),
+          (0...100).contains(value)
+        else { return nil }
+        highest = max(highest ?? 0, value)
+        index = line.index(after: index)
+      }
+      return highest
+    }
+
+    private static func hasValidPercentPrefix(before start: String.Index, in line: String) -> Bool {
+      guard start > line.startIndex else { return false }
+      let prev = line.index(before: start)
+      let prevChar = line[prev]
+      if prevChar == "[" || prevChar == " " || prevChar == "\t" {
+        return true
+      }
+      guard prevChar == ".", prev > line.startIndex, line[line.index(before: prev)] == "." else {
+        return false
+      }
+      var dotStart = prev
+      while dotStart > line.startIndex, line[line.index(before: dotStart)] == "." {
+        dotStart = line.index(before: dotStart)
+      }
+      guard dotStart > line.startIndex else { return false }
+      let beforeDots = line[line.index(before: dotStart)]
+      return beforeDots == "%" || beforeDots == " " || beforeDots == "\t" || beforeDots == "["
+    }
+
+    private static func hasValidPercentSuffix(after percentIndex: String.Index, in line: String)
+      -> Bool
+    {
+      let next = line.index(after: percentIndex)
+      guard next < line.endIndex else { return false }
+      let nextChar = line[next]
+      if nextChar == "]" || nextChar == " " || nextChar == "\t" {
+        return true
+      }
+      if nextChar == "." {
+        let afterDot = line.index(after: next)
+        return afterDot == line.endIndex || !line[afterDot].isNumber
+      }
+      return false
+    }
+  }
+
+  private final class LockedAPFSResizeProgressParser: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parser = APFSResizeProgressParser()
+
+    func parse(_ line: String) -> String? {
+      lock.withLock { parser.parse(line) }
+    }
+  }
+
   /// Right before the resize, macOS can no longer give up the size the person
   /// approved. The layout is the approved one; macOS's own minimum grew.
   public struct ApprovedSpaceShortfall: Error, Equatable, Sendable {
@@ -63,6 +234,64 @@
     }
   }
 
+  /// macOS refused to resize the APFS container because APFS verification or
+  /// repair failed (`diskutil` error `-69716`).
+  public struct APFSResizeVerificationFailure: Error, Equatable, Sendable {
+    /// True only when a post-failure partition/container snapshot matched the
+    /// pre-resize layout. Kept separate from the journal-backed `diskUnchanged`
+    /// bit because `apfs_preparation_started` has already been recorded.
+    public let layoutUnchanged: Bool
+
+    public init(layoutUnchanged: Bool) {
+      self.layoutUnchanged = layoutUnchanged
+    }
+
+    public var summary: String {
+      if layoutUnchanged {
+        return
+          "macOS APFS verification failed before resizing the disk (error -69716). "
+          + "The partition layout still matches the pre-resize snapshot."
+      }
+      return "macOS APFS verification failed before resizing the disk (error -69716)."
+    }
+
+    static func matches(_ failure: RemovalFailure) -> Bool {
+      failure.message.contains("-69716")
+        || failure.message.localizedCaseInsensitiveContains(
+          "storage system verify or repair failed")
+    }
+  }
+
+  /// macOS failed while resizing APFS container structures (`diskutil` error
+  /// `-69606`).
+  public struct APFSResizeContainerFailure: Error, Equatable, Sendable {
+    /// True only when a post-failure partition/container snapshot matched the
+    /// pre-resize layout. Kept separate from the journal-backed `diskUnchanged`
+    /// bit because `apfs_preparation_started` has already been recorded and
+    /// APFS may have touched internal container structures before failing.
+    public let layoutUnchanged: Bool
+
+    public init(layoutUnchanged: Bool) {
+      self.layoutUnchanged = layoutUnchanged
+    }
+
+    public var summary: String {
+      if layoutUnchanged {
+        return
+          "macOS failed while resizing APFS container structures (error -69606). "
+          + "Partition sizes match the pre-resize layout, but internal APFS structures could "
+          + "not be confirmed unchanged."
+      }
+      return "macOS failed while resizing APFS container structures (error -69606)."
+    }
+
+    static func matches(_ failure: RemovalFailure) -> Bool {
+      failure.message.range(of: #"(?<!\d)-69606(?!\d)"#, options: .regularExpression) != nil
+        || failure.message.localizedCaseInsensitiveContains(
+          "resizing apfs container structures")
+    }
+  }
+
   struct NativeAPFSFacts: Sendable {
     let deviceIdentifier: String
     let hardware: NativeInspectionHardware
@@ -82,6 +311,8 @@
       ) throws -> Void
     var command: @Sendable ([String]) throws -> Void
     var containerReference: @Sendable (RemovalPartition, RemovalContainer) throws -> String
+    var streamingCommand:
+      (@Sendable ([String], @escaping @Sendable (String) -> Void) throws -> Void)? = nil
 
     static var live: Self {
       let disks = NativeDiskCollector().disks
@@ -133,6 +364,10 @@
             reference.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil
           else { throw NativeStubVolumeError.changedContainer }
           return reference
+        },
+        streamingCommand: { arguments, onLine in
+          _ = try MacRemovalDiskOperator.systemRun(
+            "/usr/sbin/diskutil", arguments, onOutputLine: onLine)
         })
     }
 
@@ -150,12 +385,37 @@
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
     ) throws
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress: (@Sendable (String) -> Void)?
+    ) throws
+  }
+
+  extension NativeAPFSExecuting {
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress _: (@Sendable (String) -> Void)?
+    ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+    }
   }
 
   protocol NativeAPFSPreparing: Sendable {
     func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
       any NativeAPFSExecuting
     )?
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+  }
+
+  extension NativeAPFSPreparing {
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+    {
+      false
+    }
   }
 
   struct NativeAPFSPreparer: NativeAPFSPreparing {
@@ -170,7 +430,7 @@
         try NativeFirmwareSelection.Facts.live()
       },
       admitRestore: @escaping @Sendable (URL) async throws -> Void = { url in
-        _ = try await IPSWArchive.open(IPSWHTTPRangeReader.discover(url: url))
+        _ = try await IPSWArchive.open(FullInstallerArchive.stubSource(url))
       }
     ) {
       self.owner = owner
@@ -186,6 +446,38 @@
       // their separate native ports; never reinterpret either as fresh space.
       guard package.installationIntent == .fresh else { return nil }
       try Task.checkCancellation()
+      let execution = try buildExecution(package)
+      // Preserve the early archive-opening gate that preceded APFS work in the
+      // backend. This is a bounded ZIP index read, never a whole restore fetch.
+      try await admitRestore(execution.firmware.sourceURL)
+      try Task.checkCancellation()
+      return execution
+    }
+
+    func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+      -> Bool
+    {
+      guard package.installationIntent == .fresh else { return false }
+      do {
+        let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
+        return try file.transaction {
+          let saved = try file.readJournal()
+          guard !saved.isEmpty, saved.split(separator: 10).count > 3,
+            let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
+            validated.completion == .awaitingRecovery
+          else { return false }
+          let execution = try buildExecution(package)
+          return try execution.retireCompletedJournalIfRemoved(
+            file: file, transcript: saved, validated: validated) != nil
+        }
+      } catch {
+        return false
+      }
+    }
+
+    private func buildExecution(_ package: ImportedEngineHandoffPackage) throws
+      -> NativeAPFSExecution
+    {
       let plan = try EngineHandoffPackageImporter().executionPlan(package, owner: owner)
       let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
       let bytes = try tree.read(package.metadataURL.lastPathComponent, maximum: 65536)
@@ -195,11 +487,8 @@
       let metadata = try NativeInstallationMetadata(data: bytes)
       let selection = try NativeFirmwareSelection.choose(
         deviceIdentifier: package.deviceIdentifier,
-        facts: firmwareFacts(), metadata: metadata, policy: NativeInspectionPolicy.sealed())
-      // Preserve the early archive-opening gate that preceded APFS work in the
-      // backend. This is a bounded ZIP index read, never a whole restore fetch.
-      try await admitRestore(selection.sourceURL)
-      try Task.checkCancellation()
+        facts: firmwareFacts(), metadata: metadata, policy: NativeInspectionPolicy.sealed(),
+        stubOverride: package.stubOverride)
       return NativeAPFSExecution(
         package: package, owner: owner, approved: plan,
         metadata: metadata, firmware: selection, platform: platform)
@@ -253,21 +542,46 @@
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
     ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+        onProgress: nil)
+    }
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap,
+      onProgress: (@Sendable (String) -> Void)?
+    ) throws {
       let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
       try file.transaction {
-        let saved = try file.readJournal()
+        var saved = try file.readJournal()
+        var prefetched: (NativeAPFSFacts, Data)?
         if let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
           validated.plan == approved, saved.split(separator: 10).count > 3
         {
-          try requireSourceOwner(
-            file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: true,
-            layout: nil)
-          try resume(file: file, transcript: saved)
-          return
+          if let fresh = try retireCompletedJournalIfRemoved(
+            file: file, transcript: saved, validated: validated)
+          {
+            prefetched = fresh
+            saved = try file.readJournal()
+          } else {
+            try requireSourceOwner(
+              file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: true,
+              layout: nil)
+            try resume(file: file, transcript: saved)
+            return
+          }
         }
-        let facts = try InstallerPerformance.measure("apfs_collect") { try platform.collect() }
-        let currentPlan = try InstallerPerformance.measure("apfs_fresh_plan") {
-          try freshPlan(facts)
+        let facts: NativeAPFSFacts
+        let currentPlan: Data
+        if let (collected, plan) = prefetched {
+          facts = collected
+          currentPlan = plan
+        } else {
+          facts = try InstallerPerformance.measure("apfs_collect") { try platform.collect() }
+          currentPlan = try InstallerPerformance.measure("apfs_fresh_plan") {
+            try freshPlan(facts)
+          }
         }
         let transcript: Data
         if let validated = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
@@ -283,10 +597,13 @@
         }
         // A changed or partially written disk intent cannot match this header.
         let before = facts.disk.snapshot
-        let label = try metadata.target().name
-        guard (1...80).contains(label.unicodeScalars.count), !label.contains("/"),
-          !label.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+        let requestedLabel = try package.developerStubName ?? metadata.target().name
+        guard (1...80).contains(requestedLabel.unicodeScalars.count),
+          !requestedLabel.utf8.contains(UInt8(ascii: "/")),
+          !requestedLabel.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
         else { throw NativeAPFSError.invalidLabel }
+        let existingNames = Set(before.containers.flatMap { $0.volumes.map(\.name) })
+        let label = Self.uniqueStubLabel(base: requestedLabel, existingNames: existingNames)
         var source: RemovalPartition?
         if approved.candidateKind == "resize" {
           let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
@@ -317,7 +634,36 @@
           try Task.checkCancellation()
           try platform.verifyPartition(source, before.disk)
           let size = source.size - approved.lengthBytes
-          try platform.command(["apfs", "resizeContainer", source.identifier, String(size)])
+          let arguments = ["apfs", "resizeContainer", source.identifier, String(size)]
+          do {
+            if let streamingCommand = platform.streamingCommand {
+              let parser = LockedAPFSResizeProgressParser()
+              // Capture the task-local log buffer before entering the pipe's GCD callback.
+              let logBuffer = InstallerLog.current
+              let logSecrets = InstallerLog.secrets
+              try streamingCommand(arguments) { line in
+                guard let status = parser.parse(line) else { return }
+                if let logBuffer {
+                  logBuffer.append(.progress, source: "diskutil", status, secrets: logSecrets)
+                } else {
+                  InstallerLog.progress(status, source: "diskutil")
+                }
+                onProgress?(status)
+              }
+            } else {
+              try platform.command(arguments)
+            }
+          } catch let failure as RemovalFailure
+            where APFSResizeVerificationFailure.matches(failure)
+          {
+            let layoutUnchanged = (try? platform.snapshot()) == before
+            throw APFSResizeVerificationFailure(layoutUnchanged: layoutUnchanged)
+          } catch let failure as RemovalFailure
+            where APFSResizeContainerFailure.matches(failure)
+          {
+            let layoutUnchanged = (try? platform.snapshot()) == before
+            throw APFSResizeContainerFailure(layoutUnchanged: layoutUnchanged)
+          }
           available = try platform.snapshot()
           var expected = before
           guard let index = expected.partitions.firstIndex(where: { $0.uuid == source.uuid }) else {
@@ -385,7 +731,8 @@
         try NativeFirmwareSelection.choose(
           deviceIdentifier: approved.deviceIdentifier,
           facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
-          metadata: metadata, policy: NativeInspectionPolicy.sealed()) == firmware
+          metadata: metadata, policy: NativeInspectionPolicy.sealed(),
+          stubOverride: package.stubOverride) == firmware
       else { throw NativeAPFSError.changedLayout }
       let inspection = try AppleInstallerTrustCore().validateEngineTranscript(
         NativeDiskInventory.transcript(
@@ -459,8 +806,10 @@
         let container = after.containers.first(where: { $0.storeUUID == target.uuid }),
         !before.containers.contains(where: { $0.uuid == container.uuid }),
         container.volumes.filter({ $0.roles.isEmpty && $0.name == label }).count == 1,
+        // macOS 27.2 can give the new container an Update volume.
         container.volumes.allSatisfy({
-          $0.group == nil && [[], ["Preboot"], ["Recovery"], ["VM"]].contains($0.roles)
+          $0.group == nil
+            && [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]].contains($0.roles)
         })
       else { throw NativeAPFSError.changedTarget }
       var remainder = after
@@ -491,6 +840,129 @@
       let volumes = try NativeStubVolumes.read(
         file.readEvidence(NativeStubVolumes.evidenceIdentifier))
       try volumes.validate(plan: approved.planDigest, target: matching[0], snapshot: snapshot)
+    }
+
+    private struct CompletedInstalledEvidence: Decodable {
+      struct Part: Decodable {
+        let partitionUUID: String
+        enum CodingKeys: String, CodingKey {
+          case partitionUUID = "partition_uuid"
+        }
+      }
+      let planDigest: String
+      let group: String
+      let efiPartition: String
+      let parts: [Part]
+      enum CodingKeys: String, CodingKey {
+        case planDigest = "plan_digest"
+        case group = "apfs_vgid"
+        case efiPartition = "efi_partition"
+        case parts = "populated_partitions"
+      }
+    }
+
+    /// Retires a finished fresh-install journal only when all of its recorded
+    /// partitions and volume groups are absent from the live disk and the live
+    /// disk matches the fresh pre-install plan.
+    func retireCompletedJournalIfRemoved(
+      file: NativeInstallJournalFile, transcript: Data, validated: ValidatedEngineTranscript
+    ) throws -> (NativeAPFSFacts, Data)? {
+      guard validated.plan == approved, validated.completion == .awaitingRecovery else {
+        return nil
+      }
+      var expectedDigests = [String: String]()
+      for checkpoint in validated.checkpoints {
+        guard expectedDigests[checkpoint.identifier] == nil else { return nil }
+        expectedDigests[checkpoint.identifier] = checkpoint.evidenceDigest
+      }
+      let readRetirementEvidence: (String) throws -> Data = { identifier in
+        guard let digest = expectedDigests[identifier] else {
+          throw NativeRecoveryJournalError.evidenceChanged
+        }
+        return try file.readEvidenceForRetirement(identifier, expectedDigest: digest)
+      }
+      do {
+        try NativeInstallAdmission.check(
+          package: package, journal: transcript,
+          collect: { throw NativeAPFSError.ambiguousMutation },
+          readEvidence: readRetirementEvidence)
+      } catch {
+        return nil
+      }
+      guard let targetBytes = try? readRetirementEvidence("apfs-target-prepared"),
+        let target = try? NativeAPFSTargetEvidence.read(targetBytes),
+        target.planDigest == approved.planDigest,
+        let installedBytes = try? readRetirementEvidence("stub-and-esp-installed"),
+        let installed = try? JSONDecoder().decode(
+          CompletedInstalledEvidence.self, from: installedBytes),
+        installed.planDigest == approved.planDigest,
+        UUID(uuidString: target.uuid) != nil,
+        UUID(uuidString: installed.group) != nil,
+        UUID(uuidString: installed.efiPartition) != nil,
+        !installed.parts.isEmpty,
+        installed.parts.allSatisfy({ UUID(uuidString: $0.partitionUUID) != nil })
+      else {
+        return nil
+      }
+      guard
+        let facts = try? InstallerPerformance.measure("apfs_collect", { try platform.collect() })
+      else {
+        return nil
+      }
+      let recordedPartitionUUIDs = Set(
+        ([target.uuid, installed.efiPartition] + installed.parts.map(\.partitionUUID))
+          .map { $0.uppercased() })
+      let recordedGroup = installed.group.uppercased()
+      let targetUUID = target.uuid.uppercased()
+      let snapshot = facts.disk.snapshot
+      guard
+        !snapshot.partitions.contains(where: {
+          recordedPartitionUUIDs.contains($0.uuid.uppercased())
+        }),
+        !snapshot.containers.contains(where: { $0.storeUUID.uppercased() == targetUUID }),
+        !snapshot.containers.flatMap(\.volumes).contains(where: {
+          $0.group?.uppercased() == recordedGroup
+        })
+      else {
+        return nil
+      }
+      guard
+        let currentPlan = try? InstallerPerformance.measure(
+          "apfs_fresh_plan", { try freshPlan(facts) })
+      else {
+        return nil
+      }
+      try file.retire()
+      InstallerLog.record(
+        .progress,
+        "Retired completed installation journal for \(approved.planDigest.prefix(12)) after "
+          + "verifying its partitions were removed and the disk matches the fresh plan")
+      return (facts, currentPlan)
+    }
+
+    /// Ensures a newly created stub volume never collides with an existing APFS
+    /// volume name (case-insensitive), so Startup Options never shows twins.
+    static func uniqueStubLabel(base: String, existingNames: Set<String>) -> String {
+      let taken = Set(existingNames.map { $0.lowercased() })
+      func isTaken(_ candidate: String) -> Bool {
+        if taken.contains(candidate.lowercased()) { return true }
+        return taken.contains("\(candidate) - Data".lowercased())
+      }
+      if !isTaken(base) {
+        return base
+      }
+      var suffix = 2
+      while true {
+        let tail = " \(suffix)"
+        let limit = max(1, 80 - tail.unicodeScalars.count)
+        let prefix = String(base.unicodeScalars.prefix(limit))
+          .trimmingCharacters(in: .whitespaces)
+        let candidate = (prefix.isEmpty ? "Aurora" : prefix) + tail
+        if !isTaken(candidate) {
+          return candidate
+        }
+        suffix += 1
+      }
     }
   }
 #endif

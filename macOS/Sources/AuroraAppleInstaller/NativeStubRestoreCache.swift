@@ -22,7 +22,7 @@
     /// plan for the same image started from nothing. Those are adopted.
     static let planPrefix = "native-stub-cache-"
     static let maximumRetainedBytes = 8 << 30
-    static let reserveBytes: UInt64 = 10 << 30
+    static let reserveBytes: UInt64 = 4 << 30
     static let windowBytes = 1 << 20
 
     nonisolated let sizeBytes: Int

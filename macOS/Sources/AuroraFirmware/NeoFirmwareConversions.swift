@@ -81,7 +81,7 @@ public enum NeoFirmwareConversions {
 
   /// The ambient light sensor calibration from the `exbright` node's LSCI
   /// record. A record that isn't the expected 156-byte layout is refused.
-  /// A record whose six channel gain ratios are not all positive gives nil:
+  /// The six channel gains are unsigned 16-bit values. A zero gain gives nil:
   /// the installation goes ahead without the file, and Linux leaves only the
   /// light sensor off (issue #170).
   public static func alsCalibration(_ lsci: Data) throws -> Data? {
@@ -96,8 +96,8 @@ public enum NeoFirmwareConversions {
     for offsets in [[58, 62, 66], [60, 64, 68]] {
       values.append(1.0)
       for offset in offsets {
-        let gain = Int16(bitPattern: UInt16(try lsci.little(offset, 2)))
-        guard gain > 0 else { return nil }
+        let gain = try lsci.little(offset, 2)
+        guard gain != 0 else { return nil }
         values.append(Double(gain) / 255.0)
       }
     }
@@ -182,7 +182,9 @@ public enum NeoFirmwareConversions {
     return Element(tag: tag, start: cursor, end: cursor + length)
   }
 
-  public static func factoryFields(_ data: Data) throws -> [String: Data] {
+  /// The named fields of a factory IMG4 record whose IM4P type is `type`: the
+  /// Neo's radio calibration (BWC2) or an M3/M4 Mac's Bluetooth/Wi-Fi one (BWCl).
+  public static func factoryFields(_ data: Data, type: String = "BWC2") throws -> [String: Data] {
     try require(
       data.startIndex == 0 && !data.isEmpty && data.count <= 32 << 20,
       "Factory input exceeds its budget.")
@@ -208,7 +210,7 @@ public enum NeoFirmwareConversions {
     let payload = try children(outer[1].start, outer[1].end)
     try require(payload.count >= 4, "Incomplete factory payload.")
     try require(
-      try bytes(payload[0]) == Data("IM4P".utf8) && bytes(payload[1]) == Data("BWC2".utf8)
+      try bytes(payload[0]) == Data("IM4P".utf8) && bytes(payload[1]) == Data(type.utf8)
         && payload[3].tag == 4, "Invalid factory payload type.")
     var pending = [(payload[3].start, payload[3].end, 0)]
     var fields = [Data: Data]()

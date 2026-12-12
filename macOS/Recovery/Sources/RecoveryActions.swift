@@ -142,12 +142,13 @@ enum RecoveryActions {
     do { report = try run("/usr/bin/bputil", ["-d", "-v", groupUUID]) } catch {
       throw EnrollmentGateIssue.cannotVerify
     }
-    if let issue = EnrollmentGate.issue(
-      isRecovery: true, isRoot: true,
-      policy: String(decoding: report, as: UTF8.self))
-    {
+    let policyText = String(decoding: report, as: UTF8.self)
+    if let issue = EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policyText) {
+      let summary = EnrollmentGate.diagnosticSummary(policy: policyText)
+      let reason = "\(issue.rawValue), target=\(groupUUID), \(summary)"
       InstallerLog.shared.append(
-        "Recovery environment rejected: \(issue.title). \(issue.message)", level: .error)
+        "Recovery environment rejected (\(reason)): \(issue.title). \(issue.message)",
+        level: .error)
       throw issue
     }
   }
@@ -365,6 +366,46 @@ enum RecoveryActions {
     try RecoveryBaseline.asset(
       name, manifest: manifest, root: payloadRoot())
   }
+  /// The Stage 1 that can hold the owner's key for this installation: the
+  /// standard object `configured` when it has a key block, else the payload's
+  /// secure-flavour object with `configured`'s configuration (startup partition
+  /// and Stage 2) copied in. Nil when the payload has neither.
+  static func ownerKeyStage1(
+    manifest: [String: Any], configuredLike configured: Data, mode: AuraBootMode
+  ) throws -> Data? {
+    if Stage1KeyBlock.isPresent(in: configured) { return configured }
+    guard (manifest["files"] as? [String: Any])?[AuraBootMode.ownerKeyStage1Path] != nil else {
+      return nil
+    }
+    let object = try asset(AuraBootMode.ownerKeyStage1Path, manifest: manifest)
+    try verifyMachOStage1(object, mode: mode)
+    try check(
+      Stage1KeyBlock.isPresent(in: object),
+      "The startup software for your own key has no key block. Nothing was changed.")
+    let result = try Stage1Configuration.copied(from: configured, into: object)
+    try check(
+      try Stage1Configuration.read(result) == Stage1Configuration.read(configured),
+      "The startup software for your own key doesn't load this installation's Stage 2. Nothing was changed."
+    )
+    return result
+  }
+  /// The key choice setup starts with: the installer's configuration, else
+  /// Aurora-managed, and Aurora-managed when the files can't hold an owner key.
+  static func defaultStartupKeys() -> StartupKeyOwner {
+    let configured = (try? configuration.get().secureBootKeys) ?? .aurora
+    return configured == .aurora || canHoldOwnKeys() ? configured : .aurora
+  }
+  /// Whether this installation's files can hold the owner's own key, for the
+  /// setup screen. Outside Recovery (previews) the choice stays open.
+  static func canHoldOwnKeys() -> Bool {
+    guard inRecovery else { return true }
+    guard let m = try? manifest(), let config = try? configuration.get(),
+      let mode = AuraBootMode(recorded: config.bootMode),
+      let files = m["files"] as? [String: Any]
+    else { return false }
+    if files[AuraBootMode.ownerKeyStage1Path] != nil { return true }
+    return (try? asset(mode.stage1Path, manifest: m)).map(Stage1KeyBlock.isPresent(in:)) ?? false
+  }
   static func atomic(_ bytes: Data, to target: URL) throws {
     let fm = FileManager.default
     try fm.createDirectory(
@@ -382,11 +423,18 @@ enum RecoveryActions {
       JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
       to: path)
   }
-  static func authorized(
+  private final class AuthorizedOutputBuffer {
+    let log: CommandLog
+    var output = ""
+    init(log: CommandLog) { self.log = log }
+  }
+  @discardableResult
+  private static func runAuthorized(
     _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
-  ) throws {
+  ) -> (status: Int32, output: String) {
     let log = CommandLog(executable, arguments, secrets: [password])
-    let context = Unmanaged.passUnretained(log).toOpaque()
+    let buffer = AuthorizedOutputBuffer(log: log)
+    let context = Unmanaged.passUnretained(buffer).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
     defer { for p in argv { if let p { free(p) } } }
     let result = argv.withUnsafeBufferPointer { pointers in
@@ -397,8 +445,12 @@ enum RecoveryActions {
               command, pointers.baseAddress, user, secret,
               { text, context in
                 guard let text, let context else { return }
-                Unmanaged<CommandLog>.fromOpaque(context).takeUnretainedValue().output(
-                  String(cString: text))
+                let chunk = String(cString: text)
+                let box = Unmanaged<AuthorizedOutputBuffer>
+                  .fromOpaque(context)
+                  .takeUnretainedValue()
+                box.log.output(chunk)
+                box.output += chunk
               }, context)
           }
         }
@@ -410,9 +462,68 @@ enum RecoveryActions {
     log.finish(status: result, reason: result < 0 ? "Authorization failed: " + reason : nil)
     InstallerLog.shared.append(
       "\(name): \(result == 0 ? "completed" : reason)", level: result == 0 ? .progress : .error)
+    return (result, buffer.output)
+  }
+  static func authorized(
+    _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
+  ) throws {
+    let (result, _) = runAuthorized(executable, arguments, owner: owner, password: password)
+    let name = URL(fileURLWithPath: executable).lastPathComponent
+    let reason =
+      result < 0 ? String(cString: aurora_authorization_failure(result)) : "exit status \(result)"
     try check(
       result == 0,
       "\(name) failed: \(reason). Open Window → Installer Log for the command output.")
+  }
+  static func authorizeBootPolicy(
+    groupUUID: String, allowCustomBootArguments: Bool, owner: RecoveryOwner, password: String
+  ) throws {
+    let args = RecoveryBootPolicy.authorizationArguments(
+      groupUUID: groupUUID, allowCustomBootArguments: allowCustomBootArguments)
+    var previousBoot: String?
+    do {
+      try RecoveryBootPolicyAuthorization.run(
+        authorize: {
+          let (result, output) = runAuthorized(
+            "/usr/bin/bputil", args, owner: owner, password: password)
+          if result != 0 {
+            throw RecoveryBootPolicyAuthorization.CommandFailure(status: result, output: output)
+          }
+        },
+        isTargetDefault: targetIsDefaultBoot,
+        selectTarget: {
+          previousBoot = try currentBootVolume()
+          InstallerLog.shared.append(
+            "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
+          )
+          try authorized(
+            "/usr/sbin/bless", ["--mount", volume.path, "--setBoot", "--user", owner.username],
+            owner: owner, password: password)
+        },
+        restorePrevious: {
+          guard let previousBoot else { return }
+          InstallerLog.shared.append(
+            "bputil still failed; selecting the previous startup volume again.")
+          try selectStartupVolume(previousBoot, owner: owner, password: password)
+        })
+    } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {
+      throw RecoveryFailure(
+        message:
+          "bputil could not authorize this installation because this Recovery session is not paired with it (pairing 17), even after selecting it as the startup disk. Shut down, hold the power button continuously until Startup Options appears, select this installation, and try again."
+      )
+    } catch RecoveryBootPolicyAuthorization.Failure.startupNotRestored {
+      throw RecoveryFailure(
+        message:
+          "bputil could not authorize this installation, and the previous startup disk could not be selected again. Before restarting, choose your macOS disk in Startup Disk (Apple menu), or the Mac will try to start this unfinished installation. Open Window → Installer Log for the command output."
+      )
+    } catch let error as RecoveryBootPolicyAuthorization.CommandFailure {
+      let reason =
+        error.status < 0
+        ? String(cString: aurora_authorization_failure(error.status))
+        : "exit status \(error.status)"
+      throw RecoveryFailure(
+        message: "bputil failed: \(reason). Open Window → Installer Log for the command output.")
+    }
   }
   static func install(
     selection: BootSelection, keys choice: StartupKeyOwner = .aurora, owner: RecoveryOwner,
@@ -465,11 +576,17 @@ enum RecoveryActions {
       (try? Stage1Configuration.read(stage1).stage2Path) == config.stage2Path,
       "The startup software in these files doesn't load this installation's Stage 2. Run the Aurora installer again."
     )
-    // Only a Stage 1 with a key block can hold the owner's key. One without it
-    // checks Stage 2 with its built-in key, if at all.
-    let holdsKeys = Stage1KeyBlock.isPresent(in: stage1)
+    // Only a Stage 1 with a key block can hold the owner's key: the standard
+    // object when aura built it with one, else the secure-flavour object the
+    // payload carries for this. One without it checks Stage 2 with its built-in
+    // key, if at all.
+    // A resumed setup follows its recorded choice, checked once the record is read.
+    let resuming = FileManager.default.fileExists(atPath: pendingInstallation.path)
+    let ownerStage1: Data? =
+      try choice == .aurora || resuming
+      ? nil : ownerKeyStage1(manifest: m, configuredLike: stage1, mode: selection.mode)
     try check(
-      holdsKeys || choice == .aurora,
+      ownerStage1 != nil || choice == .aurora || resuming,
       "This startup software can't hold your own key. Choose Aurora-managed keys, or use a newer Aurora installer. Nothing was changed."
     )
     // A successful setup must retain a usable per-device repair baseline.
@@ -563,14 +680,35 @@ enum RecoveryActions {
     } else {
       keys = nil
     }
+    // A setup with the owner's key enrolls the Stage 1 that holds it; an
+    // Aurora-managed one keeps the standard object. A resumed setup follows the
+    // recorded choice.
+    let keyed: Data?
+    if keys.map({ $0.owner != .aurora }) == true {
+      keyed =
+        try ownerStage1
+        ?? ownerKeyStage1(manifest: m, configuredLike: stage1, mode: selection.mode)
+    } else {
+      keyed = stage1
+    }
+    guard let keyed else {
+      throw RecoveryFailure(
+        message:
+          "This startup software can't hold your own key. Choose Aurora-managed keys, or use a newer Aurora installer. Nothing was changed."
+      )
+    }
+    let holdsKeys = Stage1KeyBlock.isPresent(in: keyed)
+    let secureNote =
+      keyed == stage1
+      ? "" : " Enrolling the secure-flavour startup software, which holds the key."
     if let keys {
       InstallerLog.shared.append(
         holdsKeys
-          ? keys.summary
+          ? keys.summary + secureNote
           : "Startup security keys: aurora-managed (aurora). This startup software has no key block, so it keeps its built-in key."
       )
     }
-    let enrolledStage1 = try (holdsKeys ? keys?.filled(stage1) : nil) ?? stage1
+    let enrolledStage1 = try (holdsKeys ? keys?.filled(keyed) : nil) ?? keyed
     try record(journal.phase)
     InstallerLog.shared.persist(to: operation.appendingPathComponent("installer.log"))
     let stage1Path = operation.appendingPathComponent("stage1")
@@ -584,10 +722,8 @@ enum RecoveryActions {
         authorizePolicy: {
           try transaction.clearImmutableFlags()
           progress(0.3, "Authorizing the boot environment")
-          try authorized(
-            "/usr/bin/bputil",
-            RecoveryBootPolicy.authorizationArguments(
-              groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments),
+          try authorizeBootPolicy(
+            groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
             owner: owner, password: password)
         },
         installBundle: {
@@ -706,7 +842,8 @@ enum RecoveryActions {
       wasPresent: journal.iscVarWasPresent)
   }
 
-  static func targetIsDefaultBoot() throws -> Bool {
+  /// The default startup volume's device, as `bless --getBoot` reports it.
+  static func currentBootVolume() throws -> String {
     let bytes = try run("/usr/sbin/bless", ["--getBoot", "--plist"])
     guard
       let info = try PropertyListSerialization.propertyList(from: bytes, format: nil)
@@ -716,7 +853,36 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
-    return (try disk(boot)["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    return boot
+  }
+
+  static func targetIsDefaultBoot() throws -> Bool {
+    return (try disk(currentBootVolume())["APFSVolumeGroupID"] as? String)?.uppercased()
+      == groupUUID
+  }
+
+  /// Selects the volume `device` (from `currentBootVolume`) as the default
+  /// startup volume again, mounting it read only if Recovery has not, and
+  /// reads the selection back.
+  static func selectStartupVolume(_ device: String, owner: RecoveryOwner, password: String)
+    throws
+  {
+    var mount = try disk(device)["MountPoint"] as? String
+    if mount?.isEmpty != false {
+      try run("/usr/sbin/diskutil", ["mount", "readOnly", device])
+      mount = try disk(device)["MountPoint"] as? String
+    }
+    guard let mount, mount.hasPrefix("/") else {
+      throw RecoveryFailure(message: "Couldn’t mount the previous startup volume \(device).")
+    }
+    try authorized(
+      "/usr/sbin/bless", ["--mount", mount, "--setBoot", "--user", owner.username],
+      owner: owner, password: password)
+    let group = { (d: String) in (try? disk(d)["APFSVolumeGroupID"] as? String)?.uppercased() }
+    let wanted = group(device)
+    try check(
+      wanted != nil && group(try currentBootVolume()) == wanted,
+      "The previous startup volume was not confirmed as the startup disk.")
   }
 
   // Returns false when owner authorization is needed. This repair deliberately
@@ -961,9 +1127,11 @@ extension RecoveryActions {
       try run("/usr/sbin/nvram", ["boot-args=" + after])
       try check(try readBootArguments() == after, "Firmware boot arguments did not verify.")
       print("Aura \(arguments[0]) \(arguments[1]) for the next boot.")
+    case ["remove-macos"], ["remove-macos", "--dry-run"]:
+      try removeMacOS(dryRun: arguments.count == 2)
     default:
       throw RecoveryFailure(
-        message: "Usage: aura [recover | debug on/off | proxy on/off]")
+        message: "Usage: aura [recover | debug on/off | proxy on/off | remove-macos [--dry-run]]")
     }
   }
   static func installCommand() throws {
@@ -1077,12 +1245,16 @@ extension RecoveryActions {
         message:
           "This installation's startup security keys are recorded wrongly. Nothing was changed.")
     }
-    let holdsKeys = Stage1KeyBlock.isPresent(in: stage1)
-    try check(
-      holdsKeys || keys.map({ $0.owner == .aurora }) ?? true,
-      "The new startup software can't hold this Mac's own key. Nothing was changed.")
+    let ownKey = keys.map({ $0.owner != .aurora }) == true
+    let keyed: Data? =
+      try ownKey ? ownerKeyStage1(manifest: m, configuredLike: stage1, mode: mode) : stage1
+    guard let keyed else {
+      throw RecoveryFailure(
+        message: "The new startup software can't hold this Mac's own key. Nothing was changed.")
+    }
+    let holdsKeys = Stage1KeyBlock.isPresent(in: keyed)
     if let keys, holdsKeys { InstallerLog.shared.append(keys.summary) }
-    let enrolledStage1 = try (holdsKeys ? keys?.filled(stage1) : nil) ?? stage1
+    let enrolledStage1 = try (holdsKeys ? keys?.filled(keyed) : nil) ?? keyed
     progress(0.15, "Checking the recovery environment")
     try run("/sbin/mount", ["-u", "-w", volume.path])
     let fm = FileManager.default
@@ -1101,10 +1273,8 @@ extension RecoveryActions {
       },
       authorizePolicy: {
         progress(0.3, "Authorizing the boot environment")
-        try authorized(
-          "/usr/bin/bputil",
-          RecoveryBootPolicy.authorizationArguments(
-            groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments),
+        try authorizeBootPolicy(
+          groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
           owner: owner, password: password)
       },
       enroll: {

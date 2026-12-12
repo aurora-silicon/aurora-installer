@@ -303,6 +303,18 @@
       }
     }
 
+    func testInvalidRecordCannotHideADiskChangeDuringCollection() throws {
+      let base = Self.collector(Self.snapshot(), factory: ["FSCl-synthetic"], record: Data([0]))
+      XCTAssertNil(try NativeTouchIDFirmware.inputs { try base.collect(storeIdentifier: "disk0") })
+      // Each snapshot has the same iSC, but fresh macOS store and container UUIDs.
+      let changed = NativeSensorInputCollector(
+        present: base.present, snapshot: { Self.snapshot() }, disk: base.disk, read: base.read,
+        factoryNames: base.factoryNames, factoryRead: base.factoryRead)
+      XCTAssertThrowsError(
+        try NativeTouchIDFirmware.inputs { try changed.collect(storeIdentifier: "disk0") }
+      ) { XCTAssertEqual($0 as? NativePeripheralInputError, .identityChanged) }
+    }
+
     typealias Node = NativeSensorInputCollector.DeviceTreeNode
 
     static func controller(_ name: String, _ devices: [Node]) -> Node {

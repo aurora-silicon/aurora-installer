@@ -120,7 +120,7 @@
         if failure == "writable" { fake.mountWritable = true } else { fake.failUnmount = true }
         XCTAssertThrowsError(try AuroraRemovalPlan(disks: fake.makeOperator())) { error in
           let message = (error as? RemovalFailure)?.message ?? ""
-          XCTAssertTrue(message.contains("its files couldn’t be checked: disk4s2"), message)
+          XCTAssertTrue(message.contains("couldn’t check its files: disk4s2"), message)
         }
         XCTAssertEqual(fake.log.filter { $0.first == "unmount" }.count, 1)
       }
@@ -251,13 +251,15 @@
       ) {
         XCTAssertEqual(
           ($0 as? RemovalFailure)?.message,
-          "The running macOS isn’t the one removal returns the space to.")
+          "The macOS you’re running isn’t the one that gets the space back.")
       }
       XCTAssertTrue(fake.blessed.isEmpty)
     }
 
     func testDiskToolsReturnOutputQuoteTheirErrorAndAreStoppedWhenTheyHang() throws {
-      let run = MacRemovalDiskOperator.systemRun
+      let run: (String, [String], Int?) throws -> Data = {
+        try MacRemovalDiskOperator.systemRun($0, $1, timeout: $2)
+      }
       XCTAssertEqual(try run("/bin/sh", ["-c", "printf ok; printf noise >&2"], 5), Data("ok".utf8))
       XCTAssertThrowsError(try run("/bin/sh", ["-c", "echo first >&2; echo busy >&2; exit 3"], 5)) {
         XCTAssertEqual(
@@ -272,6 +274,19 @@
       }
       XCTAssertLessThan(Date().timeIntervalSince(started), 10)
       XCTAssertEqual(try run("/bin/sh", ["-c", "sleep 1; printf done"], nil), Data("done".utf8))
+    }
+
+    func testSystemRunStreamsLinesSplitOnNewlineAndCarriageReturnAndFlushesEOF() throws {
+      let recorder = StreamedLineRecorder()
+      let script =
+        "printf '  first line  \\n\\n[ - 0%%..10%% ]\\r[ + 0%%..10%%..20%% ]\\r\\npartial'; printf ' tail'"
+      let output = try MacRemovalDiskOperator.systemRun(
+        "/bin/sh", ["-c", script], timeout: 5,
+        onOutputLine: { recorder.append($0) })
+      XCTAssertEqual(
+        recorder.lines,
+        ["first line", "[ - 0%..10% ]", "[ + 0%..10%..20% ]", "partial tail"])
+      XCTAssertTrue(String(decoding: output, as: UTF8.self).contains("partial tail"))
     }
 
     func testOnlyReadsAndTheStubMountMayTimeOut() {
@@ -729,5 +744,12 @@
       else { return "disk9" }
       return String(identifier[..<end])
     }
+  }
+
+  private final class StreamedLineRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    var lines: [String] { lock.withLock { items } }
+    func append(_ line: String) { lock.withLock { items.append(line) } }
   }
 #endif

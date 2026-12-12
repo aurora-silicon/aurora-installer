@@ -16,10 +16,13 @@
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
-      /// The ADT Wi-Fi board, and the installed system's firmware tree with
-      /// its `wifi` directory. Without a tree the system volume is unreadable.
+      /// The ADT Wi-Fi board, and the board's files from the stub restore
+      /// image's System volume, a tree with a `wifi` directory. Without a
+      /// tree the stub's image is one the recipes do not cover; with
+      /// `stubLacksBoard` it is covered but names no files for the board.
       var wifiBoard: String?
       var systemFirmware: URL?
+      var stubLacksBoard = false
       /// This Mac's Touch ID records, or the error reading them gives. With
       /// `armIO`, the records come from a collector that detects the sensor
       /// in that device tree and fails the test on any read past detection.
@@ -193,15 +196,20 @@
           },
           admitESPFilesystem: { _ in },
           wifiBoard: { self.wifiBoard },
-          systemWiFi: { owner in
-            guard let root = self.systemFirmware else {
-              throw NativeFirmwareInputFailure.invalidSource
-            }
-            return try NativeFirmwareInputFiles.snapshot(
+          stubWiFi: { owner, _, _, _, _ in
+            if self.stubLacksBoard { throw NativeFirmwareInputFailure.invalidSource }
+            guard let root = self.systemFirmware else { return nil }
+            let snapshot = try NativeFirmwareInputFiles.snapshot(
               root: root, prefix: "wifi",
               tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
+            return NativeSystemWiFiFirmware.Extracted(build: "26B123", snapshot: snapshot)
           },
-          audioTuning: { _ in
+          stubISPANE: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeISPANEInputs.Extracted(
+              build: "26B123", board: machine, data: Data("synthetic ispane".utf8))
+          },
+          audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
             // desktop without it that still gets its tuning folder.
             NativeAudioTuningInputs.Snapshot(
@@ -253,6 +261,8 @@
           encoding: .utf8)
         XCTAssertTrue(manifest.contains("apple/isp_1921_01XX.dat"))
         XCTAssertTrue(manifest.contains("apple/isp_2224_01XX.dat"))
+        XCTAssertEqual(manifest.contains("apple/ispane-j314s.afpp"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/ispane-j274.afpp"))
         XCTAssertTrue(manifest.contains("asmedia/asm2214a-apple.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
@@ -269,6 +279,9 @@
         XCTAssertEqual(
           manifest.contains("apple/audio-tuning/speaker-thiele-small.bin"), machine == "j314s")
         let outputs = try vendorOutputs(fixture)
+        XCTAssertEqual(
+          outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
         XCTAssertTrue(
           outputs.fallback.contains(
@@ -286,7 +299,7 @@
 
     /// A Touch ID Mac other than the Neo gets its own calibration, and its root
     /// key when it has one, under its board's names and the driver's default.
-    /// Records that cannot be read or do not validate leave only Touch ID out.
+    /// Missing or invalid records leave only Touch ID out.
     func testEveryTouchIDMacGetsItsOwnCalibrationAndBadRecordsOnlyLeaveTouchIDOut()
       async throws
     {
@@ -309,9 +322,15 @@
         fixture.sensorFailure = failure
         let buffer = InstallerLogBuffer(capacity: 1000)
         _ = try await InstallerLog.logging(into: buffer) { try await fixture.prepareVendor() }
-        let manifest = try vendorOutputs(fixture).manifest
+        let (manifest, fallback) = try vendorOutputs(fixture)
+        let lines = manifest.split(separator: "\n")
         for name in names {
-          XCTAssertEqual(manifest.contains(name), expected.contains(name), label + ": " + name)
+          let entry = lines.first { $0.split(separator: " ").dropFirst().first == Substring(name) }
+          XCTAssertEqual(entry != nil, expected.contains(name), label + ": " + name)
+          if let entry {
+            XCTAssertTrue(entry.hasSuffix(" SOURCE machine:calibration"), label + ": " + name)
+          }
+          XCTAssertFalse(fallback.contains { $0.hasSuffix(name) }, label + ": " + name)
         }
         XCTAssertTrue(manifest.contains("apple/aop-als-cal.bin"), label)
         let warned = buffer.snapshot().contains {
@@ -333,45 +352,25 @@
       }
     }
 
-    /// An installed system's firmware tree shaped like 26.6.2 (25G83): the
-    /// Recovery fixture's J314s Wi-Fi plus a C2 directory whose boards alias
-    /// one shared firmware file.
-    static func systemFirmware(in parent: URL, boards: [String], j314s: Bool) throws -> URL {
-      let root = parent.appendingPathComponent("system-firmware-" + UUID().uuidString)
+    /// One board's Wi-Fi files from a 26.6.2 (25G83) System volume, as its
+    /// sealed recipe extracts them: only that board's names, each alias a
+    /// copy of the file it names.
+    static func stubWiFi(in parent: URL, board: String) throws -> URL {
+      let root = parent.appendingPathComponent("stub-wifi-" + UUID().uuidString)
       let c2 = root.appendingPathComponent("wifi/C-4388__s-C2")
       try FileManager.default.createDirectory(
         at: c2, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
-      if j314s {
-        let url = try XCTUnwrap(
-          Bundle.module.url(
-            forResource: "native-finishing", withExtension: "json", subdirectory: "Fixtures"))
-        let document = try JSONDecoder().decode([String: Data].self, from: Data(contentsOf: url))
-        for (name, data) in document where name.hasPrefix("radio/wifi/") {
-          let path = root.appendingPathComponent(String(name.dropFirst(6)))
-          try FileManager.default.createDirectory(
-            at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o755])
-          try data.write(to: path)
-        }
-      }
       func file(_ name: String, _ text: String) throws {
         try Data(text.utf8).write(to: c2.appendingPathComponent(name))
       }
-      func link(_ name: String, _ target: String) throws {
-        try FileManager.default.createSymbolicLink(
-          atPath: c2.appendingPathComponent(name).path, withDestinationPath: target)
+      try file(board + ".trx", "synthetic C2 firmware")
+      try file(board + ".clmb", board + " clm")
+      for vendor in ["a", "u"] {
+        try file("P-" + board + "_M-WLMT_V-" + vendor + "__m-4.9.txt", "vendor=" + vendor + "\n")
       }
-      try file("guam.trx", "synthetic C2 firmware")
-      for board in boards {
-        try link(board + ".trx", "guam.trx")
-        try file(board + ".clmb", board + " clm")
-        for vendor in ["a", "u"] {
-          try file("P-" + board + "_M-WLMT_V-" + vendor + "__m-4.9.txt", "vendor=" + vendor + "\n")
-        }
-        for sku in BroadcomFirmware.antennaSKUs {
-          try link(board + "-" + sku + ".trx", board + ".trx")
-          try link(board + "-" + sku + ".clmb", board + ".clmb")
-        }
+      for sku in BroadcomFirmware.antennaSKUs {
+        try file(board + "-" + sku + ".trx", "synthetic C2 firmware")
+        try file(board + "-" + sku + ".clmb", board + " clm")
       }
       return root
     }
@@ -396,41 +395,59 @@
       )
     }
 
-    func testInstalledSystemWiFiIsPreferredAndKeptInTheFallbackArchive() async throws {
+    func testStubSystemWiFiReplacesTheBoardAndIsKeptInTheFallbackArchive() async throws {
       let fixture = try await Fixture(machine: "j314s")
-      fixture.wifiBoard = "j314s"
-      fixture.systemFirmware = try Self.systemFirmware(
-        in: fixture.base.directory, boards: ["hostomel", "mriya"], j314s: true)
+      fixture.wifiBoard = "hostomel"
+      fixture.systemFirmware = try Self.stubWiFi(in: fixture.base.directory, board: "hostomel")
       _ = try await fixture.prepareVendor()
       let (manifest, fallback) = try vendorOutputs(fixture)
-      XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
-      for board in ["hostomel", "mriya"] {
-        for ext in ["bin", "clm_blob"] {
-          XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple," + board + "." + ext))
-        }
-        XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple," + board + "-WLMT-u.txt"))
+      // When the IPSW provides this board's Wi-Fi, no Wi-Fi files come from
+      // the stub's Recovery image and every Wi-Fi line records the IPSW build.
+      XCTAssertFalse(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
+      let wifiLines = manifest.split(separator: "\n").filter { $0.contains("brcm/brcmfmac") }
+      XCTAssertFalse(wifiLines.isEmpty)
+      XCTAssertTrue(wifiLines.allSatisfy { $0.hasSuffix(" SOURCE ipsw:26B123") })
+      for ext in ["bin", "clm_blob"] {
+        XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple,hostomel." + ext))
       }
+      XCTAssertTrue(manifest.contains("brcm/brcmfmac4388c2-pcie.apple,hostomel-WLMT-u.txt"))
+      XCTAssertFalse(manifest.contains("mriya"))
       XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
-      // A later conversion on Linux reads the same system tree.
-      XCTAssertTrue(fallback.contains { $0.hasSuffix("firmware/wifi/C-4388__s-C2/guam.trx") })
+      XCTAssertTrue(
+        manifest.split(separator: "\n").contains {
+          $0.contains("asmedia/asm2214a-apple.bin") && $0.hasSuffix(" SOURCE stub:kernel")
+        })
+      // A later conversion on Linux reads only the IPSW Wi-Fi files.
       XCTAssertTrue(fallback.contains { $0.hasSuffix("firmware/wifi/C-4388__s-C2/hostomel.trx") })
+      XCTAssertFalse(fallback.contains { $0.contains("firmware/wifi/") && $0.contains("j314s") })
       XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/") })
     }
 
-    func testRecoveryWiFiStaysWhenTheSystemLacksTheBoardOrIsUnreadable() async throws {
-      for system in [true, false] {
-        let fixture = try await Fixture(machine: "j314s")
-        fixture.wifiBoard = "j314s"
-        if system {
-          fixture.systemFirmware = try Self.systemFirmware(
-            in: fixture.base.directory, boards: ["hostomel"], j314s: false)
-        }
-        _ = try await fixture.prepareVendor()
-        let (manifest, fallback) = try vendorOutputs(fixture)
-        XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
-        XCTAssertFalse(manifest.contains("brcmfmac4388c2"))
-        XCTAssertFalse(fallback.contains { $0.contains("C-4388__s-C2") })
-      }
+    func testRecoveryWiFiStaysForUncoveredStubsAndACoveredStubMustHaveTheBoard() async throws {
+      let fixture = try await Fixture(machine: "j314s")
+      fixture.wifiBoard = "j314s"
+      _ = try await fixture.prepareVendor()
+      let (manifest, fallback) = try vendorOutputs(fixture)
+      XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
+      XCTAssertFalse(manifest.contains("brcmfmac4388c2"))
+      XCTAssertFalse(fallback.contains { $0.contains("C-4388__s-C2") })
+      // A covered image without this board's files is an error, never the
+      // running macOS or a partial set.
+      let missing = try await Fixture(machine: "j314s")
+      missing.wifiBoard = "hostomel"
+      missing.stubLacksBoard = true
+      do {
+        _ = try await missing.prepareVendor()
+        XCTFail("a covered stub image without the board must fail")
+      } catch {}
+      // Files of another board are refused.
+      let other = try await Fixture(machine: "j314s")
+      other.wifiBoard = "hostomel"
+      other.systemFirmware = try Self.stubWiFi(in: other.base.directory, board: "mriya")
+      do {
+        _ = try await other.prepareVendor()
+        XCTFail("another board's Wi-Fi files must be refused")
+      } catch {}
     }
 
     func testAmbientLightAbsenceAndCalibrationPublicationHaveSeparateContracts() throws {

@@ -37,6 +37,7 @@
     }
 
     static let archiveFileName = "native-recovery.json"
+    static let stagingDirectoryPrefix = "native-recovery-"
     static let maximumArchiveBytes: UInt64 = 64 << 20
     /// The helper's launchd environment names the bundled template's code
     /// hash here. Earlier packages installed launchd jobs that carry this
@@ -127,6 +128,20 @@
         verify: { try verify($0, requirement: requirement) })
     }
 
+    /// A template member must be a relative path under `Contents/`. It is
+    /// judged on the UTF-8 bytes the file system sees, not on Characters: a
+    /// combining mark after "/" or a prepended mark before it ("/\u{301}",
+    /// "\u{600}/") forms one Character with it, so a Character split misses
+    /// that "/" and hides the "..", "." or empty part next to it.
+    static func isSafeMemberName(_ name: String) -> Bool {
+      let bytes = Array(name.utf8)
+      let dot = UInt8(ascii: ".")
+      let components = bytes.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+      return bytes.count <= 1024 && !bytes.contains(0) && components.count > 1
+        && components.first.map { Array($0) } == Array("Contents".utf8)
+        && components.allSatisfy { !$0.isEmpty && $0 != [dot] && $0 != [dot, dot] }
+    }
+
     static func prepare(
       data: Data, in parent: URL, owner: uid_t, requirement: String,
       verify: (URL) throws -> Void
@@ -141,16 +156,13 @@
       }
       var total = 0
       for (name, data) in files {
-        let components = name.split(separator: "/", omittingEmptySubsequences: false)
-        guard name.utf8.count <= 1024, components.first == "Contents",
-          components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
-          data.count <= 64 << 20
+        guard isSafeMemberName(name), data.count <= 64 << 20
         else { throw NativeRecoveryTemplateError.unsafeTemplate }
         total += data.count
         guard total <= 128 << 20 else { throw NativeRecoveryTemplateError.unsafeTemplate }
       }
       let directory = parent.appendingPathComponent(
-        "native-recovery-\(UUID().uuidString.lowercased())")
+        "\(stagingDirectoryPrefix)\(UUID().uuidString.lowercased())")
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       let result = PreparedNativeRecoveryTemplate(
@@ -247,7 +259,7 @@
       let original = try inventory(source, owner: owner)
       try verify(source)
       let directory = parent.appendingPathComponent(
-        "native-recovery-\(UUID().uuidString.lowercased())")
+        "\(stagingDirectoryPrefix)\(UUID().uuidString.lowercased())")
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700])
@@ -317,6 +329,28 @@
         throw NativeRecoveryTemplateError.unsafeTemplate
       }
       try flushDirectory(parent)
+    }
+
+    /// Removes leftover `native-recovery-*` staging directories in `parent`.
+    /// Call only on startup when no active or same-boot interrupted helper
+    /// job holds the helper's work state.
+    static func removeOrphanedStagingDirectories(in parent: URL, owner: uid_t = geteuid()) {
+      var parentInfo = stat()
+      guard lstat(parent.path, &parentInfo) == 0,
+        parentInfo.st_mode & S_IFMT == S_IFDIR,
+        parentInfo.st_uid == owner,
+        parentInfo.st_mode & 0o077 == 0,
+        let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path)
+      else { return }
+      for name in names where name.hasPrefix(stagingDirectoryPrefix) {
+        let url = parent.appendingPathComponent(name, isDirectory: true)
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+          info.st_mode & S_IFMT == S_IFDIR,
+          info.st_uid == owner
+        else { continue }
+        try? FileManager.default.removeItem(at: url)
+      }
     }
 
     static func templateIdentity(_ prepared: PreparedNativeRecoveryTemplate, owner: uid_t) throws

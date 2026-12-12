@@ -20,6 +20,9 @@
     var executeWindow = false
     /// That object's whole size once padded.
     var expandedStage1Bytes: UInt64? = nil
+    /// aura's secure-flavour Stage 1 object, which holds a key block, when the
+    /// payload ships one. Recovery enrolls it for the owner's own key.
+    var secureStage1MachO: Data? = nil
     let windowMilliseconds: UInt32
     let firmware: String
     let usesLegacyStage1: Bool
@@ -47,6 +50,7 @@
         allowsLegacyStage1: legacyStage1 != nil)
       let bytes: Data
       var machO: Data?
+      var secureMachO: Data?
       let legacy: Bool
       if let source = boot.stage1Member {
         guard let stage = archive.members.first(where: { $0.name == source }) else {
@@ -58,6 +62,11 @@
             throw NativeBootChainError.missingStage1
           }
           machO = try await archive.read(object, maximumBytes: 64 << 20)
+          if let secure = archive.members.first(where: {
+            $0.name == NativeBootChain.secureStage1MachO && !$0.isDirectory
+          }) {
+            secureMachO = try await archive.read(secure, maximumBytes: 64 << 20)
+          }
         }
         legacy = false
       } else {
@@ -100,7 +109,8 @@
       return Self(
         archive: archive, entries: entries, icon: icon, stage1: bytes, stage1MachO: machO,
         executeWindow: boot.executeWindow, expandedStage1Bytes: boot.expandedStage1Bytes,
-        windowMilliseconds: boot.windowMilliseconds, firmware: firmware, usesLegacyStage1: legacy)
+        secureStage1MachO: secureMachO, windowMilliseconds: boot.windowMilliseconds,
+        firmware: firmware, usesLegacyStage1: legacy)
     }
 
     static func safeFATPath(_ path: String) -> Bool {
@@ -116,14 +126,22 @@
 
     /// Reuse the existing boot-policy target only when its installed Stage 1
     /// exactly matches the selected authenticated payload after ESP binding.
+    /// `enrolledExecuteWindow` is the window Recovery's receipt records for the
+    /// enrolled object (NativePreservedEnrolledWindow), nil when it records none.
+    /// A Reset keeps that object, so on an execute-window chip it must be padded
+    /// for the whole window or every new Stage 2 refuses to start.
     func admitPreservedStage1(
-      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false
+      _ installed: Data, espUUID: String, allowDifferentStage1Code: Bool = false,
+      enrolledExecuteWindow: UInt64?
     ) throws
       -> NativeStubFileIdentity
     {
       guard !installed.isEmpty, installed.count <= 64 << 20,
         UUID(uuidString: espUUID) != nil
       else { throw NativeBootChainError.invalidStage1 }
+      if executeWindow, (enrolledExecuteWindow ?? 0) < ExecuteWindow.size {
+        throw NativePreservedInstallError.earlierStage1
+      }
       let expected =
         usesLegacyStage1
         ? try NativeLegacyStage1.fill(stage1, uuid: espUUID.lowercased(), path: stage2Path)
@@ -146,6 +164,39 @@
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
+    }
+  }
+
+  /// The execute window Recovery recorded when it enrolled the kept Stage 1
+  /// (Aurora/Recovery/State/installation.json). Only a finished padded
+  /// enrollment records one; an unpadded or unfinished one reads as nil.
+  enum NativePreservedEnrolledWindow {
+    static let receiptPath = "Aurora/Recovery/State/installation.json"
+
+    /// The enrolled window for an admission. Only execute-window chips read
+    /// Recovery's receipt: M1 to M3 never open it, so a receipt the protected
+    /// tree cannot read does not block their Reset.
+    static func load(
+      executeWindow: Bool, receipt: () throws -> Data?
+    ) throws -> UInt64? {
+      guard executeWindow else { return nil }
+      return read(receipt: try receipt())
+    }
+
+    static func read(receipt: Data?) -> UInt64? {
+      guard let receipt,
+        let object = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
+        object["status"] as? String == "installed", object["mode"] as? String == "macho"
+      else { return nil }
+      return recorded(in: object)
+    }
+
+    /// The receipt's `executeWindowSize`, nil when absent or not a positive number.
+    static func recorded(in receipt: [String: Any]) -> UInt64? {
+      guard let size = receipt["executeWindowSize"] as? NSNumber,
+        CFGetTypeID(size) != CFBooleanGetTypeID(), size.int64Value > 0
+      else { return nil }
+      return UInt64(size.int64Value)
     }
   }
 
@@ -186,7 +237,7 @@
       let firmware = try NativeFirmwareSelection.choose(
         deviceIdentifier: package.deviceIdentifier,
         facts: facts, metadata: NativeInstallationMetadata(data: metadata),
-        policy: NativeInspectionPolicy.sealed())
+        policy: NativeInspectionPolicy.sealed(), stubOverride: package.stubOverride)
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
       guard
@@ -222,6 +273,8 @@
       /// Whether it is padded for the execute window. Receipts from before every
       /// Mac enrolled the object leave it out; their object was always padded.
       var executeWindow: Bool? = nil
+      /// Present only when a Developer mode install wrote `aura-proxy` at the ESP root.
+      var auraProxyMarker: NativeStubFileIdentity? = nil
     }
     static let stage1Path = "Finish Installation.app/Contents/Resources/boot.bin"
     static let stage1MachOPath = "Finish Installation.app/Contents/Resources/boot.macho"
@@ -264,7 +317,7 @@
         parts.layout.parts.count == 3,
         NativeESPLabelAdmission.matches(
           snapshot, recorded: expected, espUUID: parts.partitions[0].uuid,
-          label: parts.layout.parts[0].fatLabel),
+          label: parts.layout.parts[0].fatLabel, stubStoreUUID: parts.stubUUID),
         snapshot.disk == approved.storeIdentifier,
         let stub = snapshot.partitions.first(where: { $0.uuid == parts.stubUUID }),
         let esp = snapshot.partitions.first(where: { $0.uuid == parts.partitions[0].uuid }),
@@ -291,7 +344,7 @@
       guard
         NativeESPLabelAdmission.matches(
           try disks.snapshot(), recorded: snapshot, espUUID: esp.uuid,
-          label: parts.layout.parts[0].fatLabel)
+          label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
       let mounts = NativeHandoffMounts(environment)
       let espURL = try mounts.mounted(
@@ -310,6 +363,9 @@
         admitFilesystem: admitESPFilesystem)
       let systemStore = try store(systemURL, device: system.identifier)
       var entries = [Entry]()
+      // Keep the ESP layout written in every Developer boot mode (including
+      // proxy-only) so NativeRecoveryInstallation and Recovery's manifest stay
+      // consistent with Stage 1's stage2Path while aura-proxy opens the proxy.
       for entry in plan.entries {
         let receiptName =
           "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
@@ -321,10 +377,15 @@
             try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
           else { throw NativeHandoffValidationError.changedContent }
         } else {
-          identity = try await espStore.member(entry.member, archive: plan.archive, at: entry.path)
+          identity = try await espStore.member(
+            entry.member, archive: plan.archive, at: entry.path)
           try file.publishEvidence(encode(identity), identifier: receiptName)
         }
         entries.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+      }
+      var proxyMarkerIdentity: NativeStubFileIdentity?
+      if package.developerInstallMode?.writesAuraProxyMarker == true {
+        proxyMarkerIdentity = try await espStore.data(Data(), at: AuraProxyMarker.fileName)
       }
       let icon = try await systemStore.member(
         plan.icon, archive: plan.archive, at: ".VolumeIcon.icns")
@@ -354,7 +415,7 @@
       guard
         NativeESPLabelAdmission.matches(
           try disks.snapshot(), recorded: snapshot, espUUID: esp.uuid,
-          label: parts.layout.parts[0].fatLabel)
+          label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
       try disks.verifyPartition(esp, snapshot.disk)
       try file.publishEvidence(
@@ -363,7 +424,8 @@
             plan: approved.planDigest, firmware: plan.firmware,
             groupUUID: group, espUUID: esp.uuid, files: entries, icon: icon, stage1: stage1Identity,
             legacyStage1: legacy, stage1MachO: machOIdentity,
-            executeWindow: machOIdentity == nil ? nil : plan.executeWindow)
+            executeWindow: machOIdentity == nil ? nil : plan.executeWindow,
+            auraProxyMarker: proxyMarkerIdentity)
         ),
         identifier: "native-esp-files")
     }

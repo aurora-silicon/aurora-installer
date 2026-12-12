@@ -162,6 +162,68 @@ class RuleTests(unittest.TestCase):
         checks.append(conformance.check('1tr', True, '', 'run it'))
         self.assertEqual(conformance.verdict(checks, at_pin=True), 'UNTESTED-ON-HW')
 
+    def test_distro_pin_checks_fail_at_pin_only_when_strict(self):
+        checks = [conformance.check('stage1', True, ''),
+                  conformance.check('branch pins', False, 'aura 56299352d9f4, pin 3ff778945672', scope='distro'),
+                  conformance.check('distro parity', False, 'aura lag', scope='distro'),
+                  conformance.check('published stage1', False, '', scope='published')]
+        self.assertEqual(conformance.verdict(checks), 'FAIL')
+        self.assertEqual(conformance.verdict(checks, at_pin=True), 'PASS')
+        self.assertEqual(conformance.verdict(checks, at_pin=True, strict_distro=True), 'FAIL')
+        # Published-only failures stay out of at-pin even under strict_distro.
+        published_only = [conformance.check('stage1', True, ''),
+                          conformance.check('published stage1', False, '', scope='published')]
+        self.assertEqual(conformance.verdict(published_only, at_pin=True, strict_distro=True), 'PASS')
+
+    def test_evaluate_marks_branch_pins_and_distro_parity_with_distro_scope(self):
+        machine = MACHINES['neo']
+        board = 'j700ap'
+        pin_aura = '3ff77894567239362a116e7fcbb214c55dccf5a4'
+        pin_uboot = '250385f8c8aa0000000000000000000000000000'
+        dry_entry = {
+            'supported': True,
+            'firmware': {'version': '26.6.2', 'stub_bytes': 1, 'source_url': 'https://example.invalid/ipsw'},
+            'uses_execute_window': False,
+            'boot_chain': {
+                'stage1_member': 'esp/aurora/stage1.bin',
+                'stage1_bytes': 1638400,
+                'stage1_mode': 'macho-standard',
+                'stage2_path': 'm1n1/boot.bin',
+                'esp_layout': {'esp/m1n1/boot-j700.bin': 'm1n1/boot.bin'},
+            },
+            'one_true_recovery_boot_policy': ['-nca'],
+            'candidates': [],
+        }
+        dry = {d: dry_entry for d in conformance.DESKTOPS}
+        payload = {
+            'stage1_versions': ['##aura_ver##1.0.0b14-g3ff77894'],
+            'stage2': {board: {'device_trees': [{'compatible': 'apple,j700'}], 'u_boot': '2026.07',
+                               'versions': ['##aura_ver##1.0.0b14-g3ff77894']}},
+            'confined_stage2': {},
+            'public': {'https://example.invalid/p.zip': True},
+            'digest': {'ok': True, 'detail': 'ok'},
+        }
+        context = {
+            'pins': {'aura': pin_aura, 'u_boot': pin_uboot, 'aura_label': '1.0.0b14-g3ff77894',
+                     'aura_labels': ['1.0.0b14-g3ff77894'], 'stage1_bytes': 1638400},
+            'constraints': CONSTRAINTS,
+            'profiles': {'arch': {d: {'enabled': {'apple,j700'}, 'verified': True, 'payload': payload}
+                                  for d in conformance.DESKTOPS}},
+            'branches': {'arch': {'aura': '56299352d9f4e4569de188700ead26544a2b37b4', 'u_boot': pin_uboot}},
+            'built': {'arch': {'aura': pin_aura, 'u_boot': pin_uboot}},
+            'parity': {'lagging': {'arch': 'aura 56299352d9f4 is 95 commits behind fedora 5a244b5bcbaf'}},
+            'kernels': {'arch': {'commit': '9125b3147583', 'has_board': {'apple,j700': True}, 'ok': True,
+                                 'detail': 'kernel 9125b3147583 has %(board)s'}},
+            'stage1_caution': {},
+        }
+        checks = {c['check']: c for c in conformance.evaluate(machine, 'fresh', 'arch', dry, context)}
+        self.assertFalse(checks['branch pins']['ok'])
+        self.assertEqual(checks['branch pins']['scope'], 'distro')
+        self.assertFalse(checks['distro parity']['ok'])
+        self.assertEqual(checks['distro parity']['scope'], 'distro')
+        self.assertTrue(checks['published image pins']['ok'])
+        self.assertEqual(checks['published image pins']['scope'], 'published')
+
     def test_plan_that_overlaps_a_kept_partition_fails(self):
         machine = MACHINES['m2']
         macos = conformance.macos_partition(machine['disk']['partitions'])
@@ -184,12 +246,11 @@ class RuleTests(unittest.TestCase):
 class CautionTests(unittest.TestCase):
     """A stage1_caution board is warned, then goes ahead; any other board is never warned."""
 
-    CAUTION = {'headline': 'Aurora may not start on this Mac yet', 'reason': 'iBoot may refuse it.',
-               'recovery': 'If the Mac shows \u201cmacOS needs to be reinstalled\u201d: choose Always Use, '
-                           'then use Erase Linux.',
-               'acknowledgement': 'I approve the disk layout above, and I understand Aurora may not start on this Mac.',
-               'acknowledgement_resize': 'I approve the disk resize above, and I understand Aurora may not start on '
-                                         'this Mac.'}
+    CAUTION = {'headline': conformance.EXPERIMENTAL_HEADLINE, 'reason': conformance.EXPERIMENTAL_NOTE,
+               'link': conformance.EXPERIMENTAL_LINK,
+               'acknowledgement': 'I have a current backup, and I approve this disk layout.',
+               'acknowledgement_resize': 'I have a current backup, and I approve resizing the disk.',
+               'acknowledgement_experimental': conformance.EXPERIMENTAL_ACKNOWLEDGEMENT}
 
     def dry(self, caution, supported=True, stage1=True):
         row = {'supported': supported, 'boot_chain': {'stage1_member': 'esp/aurora/stage1.bin'} if stage1 else {},
@@ -205,7 +266,15 @@ class CautionTests(unittest.TestCase):
     def test_a_listed_board_is_warned_and_goes_ahead(self):
         result = self.run_check('apple,j316s', self.dry(self.CAUTION))
         self.assertTrue(result['ok'], result)
-        self.assertIn('Always Use', result['detail'])
+        self.assertIn('GitHub Issues', result['detail'])
+
+    def test_a_per_mac_blurb_recovery_steps_or_a_joined_acknowledgement_fail(self):
+        for change in ({'reason': 'Its touchscreen does not work yet.'}, {'recovery': 'Choose Always Use.'},
+                       {'acknowledgement': 'I approve this disk layout, and I understand Aurora may not start.'},
+                       {'acknowledgement_experimental': None}):
+            with self.subTest(change=change):
+                caution = {k: v for k, v in {**self.CAUTION, **change}.items() if v is not None}
+                self.assertFalse(self.run_check('apple,j316s', self.dry(caution))['ok'])
 
     def test_a_listed_board_without_the_warning_or_blocked_fails(self):
         self.assertFalse(self.run_check('apple,j575d', self.dry(None))['ok'])
@@ -296,6 +365,68 @@ class PinLabelTests(unittest.TestCase):
             self.assertGreater(record['bytes'], 0)
         limit = constraints['stage1_iboot']['j316sap']
         self.assertLess(max(limit['booted_bytes']), min(limit['rejected_bytes']))
+
+
+
+class ImportChosenNamesTests(unittest.TestCase):
+    # import-machine-profile reads aura's aurora, /chosen names first; LEGACY-ASAHI(2027-02-28):
+    # profiles captured under aura builds before the rename carry only asahi, (m1n1) names.
+    def convert(self, chosen):
+        spec = importlib.util.spec_from_file_location('import_profile', HERE / 'import-machine-profile.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        raw = {'compatible': ['apple,j413', 'apple,t8112'], 'model': 'm', 'kernel': 'k', 'chosen': chosen,
+               'disk': {'size': 1, 'block_size': 4096, 'partitions': []}}
+        return mod.convert(raw, 'n', 'd', 'c')
+
+    def test_aurora_names_first_then_legacy(self):
+        legacy = {'asahi,iboot1-version': 'a1', 'asahi,system-fw-version': 'a2', 'asahi,iboot2-version': 'a3',
+                  'asahi,os-fw-version': 'a4', 'asahi,m1n1-stage1-version': 'a5',
+                  'asahi,m1n1-stage2-version': 'a6'}
+        out = self.convert(legacy)
+        self.assertEqual(list(out['firmware'].values()), ['a1', 'a2', 'a3', 'a4'])
+        self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('a5', 'a6'))
+        new = {'aurora,iboot1-version': 'n1', 'aurora,system-fw-version': 'n2', 'aurora,iboot2-version': 'n3',
+               'aurora,os-fw-version': 'n4', 'aurora,aura-stage1-version': 'n5',
+               'aurora,aura-stage2-version': 'n6'}
+        for chosen in (new, dict(legacy, **new)):
+            out = self.convert(chosen)
+            self.assertEqual(list(out['firmware'].values()), ['n1', 'n2', 'n3', 'n4'])
+            self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('n5', 'n6'))
+        with self.assertRaises(KeyError):
+            self.convert({})
+
+    def test_empty_or_whitespace_aurora_falls_back_to_legacy(self):
+        legacy = {'asahi,iboot1-version': 'a1', 'asahi,system-fw-version': 'a2', 'asahi,iboot2-version': 'a3',
+                  'asahi,os-fw-version': 'a4', 'asahi,m1n1-stage1-version': 'a5',
+                  'asahi,m1n1-stage2-version': 'a6'}
+        for bad in ('', '   \n', None):
+            chosen = dict(legacy, **{
+                'aurora,iboot1-version': bad, 'aurora,system-fw-version': bad,
+                'aurora,iboot2-version': bad, 'aurora,os-fw-version': bad,
+                'aurora,aura-stage1-version': bad, 'aurora,aura-stage2-version': bad,
+            })
+            out = self.convert(chosen)
+            self.assertEqual(list(out['firmware'].values()), ['a1', 'a2', 'a3', 'a4'])
+            self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('a5', 'a6'))
+
+    def test_collect_dt_str_and_uuid_reject_degenerate_values(self):
+        import pathlib, tempfile
+        spec = importlib.util.spec_from_file_location('collect_profile', HERE / 'collect-machine-profile.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            for name, raw in (('empty', b''), ('nul', b'\0'), ('ws', b' \t\n\0'),
+                              ('leadnul', b'\0trailing'), ('baduuid', b'not-a-uuid\0'),
+                              ('gooduuid', b'11111111-2222-3333-4444-555555555555\0')):
+                (p / name).write_bytes(raw)
+            self.assertIsNone(mod.dt_str(p / 'empty'))
+            self.assertIsNone(mod.dt_str(p / 'nul'))
+            self.assertIsNone(mod.dt_str(p / 'ws'))
+            self.assertIsNone(mod.dt_str(p / 'leadnul'))
+            self.assertIsNone(mod.dt_uuid(p / 'baduuid'))
+            self.assertEqual(mod.dt_uuid(p / 'gooduuid'), '11111111-2222-3333-4444-555555555555')
 
 
 if __name__ == '__main__':

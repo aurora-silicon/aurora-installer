@@ -15,15 +15,15 @@
     public var errorDescription: String? {
       switch self {
       case .interrupted:
-        "The installer helper stopped before it could confirm completion. Your installation has been preserved. Inspect its saved record before continuing."
+        "The helper stopped before it confirmed the result. Your installation is kept. Check its record before you continue."
       case .unavailable:
-        "The saved installation could not be reached. Reopen this version of Aurora Installer to reconnect."
+        "Couldn’t reach the saved installation. Open this version of Aurora Installer again."
       case .historyFull:
-        "The installer’s saved records need maintenance before another installation can start."
+        "The installer’s saved records need cleanup before another installation can start."
       case .notAdmitted:
-        "The helper did not start this installation. Try again when it is ready."
+        "The helper didn’t start this installation. Try again in a moment."
       case .invalidRequest, .identityMismatch, .unsafeState:
-        "The saved installation could not be verified. No new installation was started."
+        "Couldn’t verify the saved installation. Nothing new was started."
       }
     }
   }
@@ -270,9 +270,14 @@
     /// The step a preparing or running job is on, such as `source_owner`.
     /// Older helpers never report it.
     public var preparationStep: String? = nil
+    /// Short live progress detail for the active step, such as APFS resize
+    /// progress. Older helpers never report it.
+    public var statusDetail: String? = nil
     /// The job's Installer Log lines after the cursor the app asked with.
     /// Older helpers, and requests without a cursor, never carry it.
     public var log: InstallerLogBatch? = nil
+    /// When the helper accepted this job. Older helpers never report it.
+    public var startedAt: Date? = nil
 
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
@@ -316,7 +321,7 @@
     enum CodingKeys: String, CodingKey {
       case identifier, bindingDigest, selection, phase, plan, transcript, installConf, failure
       case journal, journalOffset, recoveryAttempt, recoveryRetryAvailable, startOverAvailable
-      case preparationStep, log
+      case preparationStep, statusDetail, log, startedAt
     }
 
     /// As synthesized, except that the log is display only: a log this build
@@ -338,7 +343,9 @@
       recoveryRetryAvailable = try container.decode(Bool.self, forKey: .recoveryRetryAvailable)
       startOverAvailable = try container.decodeIfPresent(Bool.self, forKey: .startOverAvailable)
       preparationStep = try container.decodeIfPresent(String.self, forKey: .preparationStep)
+      statusDetail = try container.decodeIfPresent(String.self, forKey: .statusDetail)
       log = try? container.decodeIfPresent(InstallerLogBatch.self, forKey: .log)
+      startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
     }
   }
 
@@ -382,6 +389,8 @@
     let operation: String
     let installConfDocument: Data
     let createdAt: Date
+    var lastAttemptAt: Date? = nil
+    var bootSessionUUID: String?
     var phase: InstallerJobPhase
     var plan: InstallerJobPlanIdentity?
     var transcript: Data?
@@ -391,6 +400,9 @@
     var recoveryAttempt: UUID?
     var recoveryAttempts: [UUID]?
     var abandonedAt: Date?
+    /// Live display-only detail while the job runs. Kept in memory and cleared
+    /// before terminal persistence so older records decode cleanly without it.
+    var statusDetail: String? = nil
   }
 
   /// Independent synchronization keeps observation responsive while the engine
@@ -405,7 +417,12 @@
     private let retryEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
     private let interruptedRetryEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
     private let abandonEligibility: @Sendable (InstallerJobPlanIdentity) -> Bool
+    private let currentBootSessionUUID: @Sendable () -> String?
+    private let currentBootTime: @Sendable () -> Date?
     private var records = [UUID: InstallerJobRecord]()
+    /// Identifiers of same-boot interrupted jobs that currently own `work`'s
+    /// interrupted job hold.
+    private var interruptedWorkHoldJobIDs = Set<UUID>()
     /// The step each running job is on. Kept in memory only: a restarted
     /// helper has no running job.
     private var steps = [UUID: String]()
@@ -426,7 +443,9 @@
       workingDirectory: URL, work: HelperWorkState,
       retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
       interruptedRetryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
-      abandonEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil
+      abandonEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
+      currentBootSessionUUID: (@Sendable () -> String?)? = nil,
+      currentBootTime: (@Sendable () -> Date?)? = nil
     ) {
       self.workingDirectory = workingDirectory
       directory = workingDirectory.appendingPathComponent("installation-jobs", isDirectory: true)
@@ -444,6 +463,8 @@
         abandonEligibility ?? { identity in
           NativeInstallerExecutor().canAbandonFailedJob(identity, in: workingDirectory)
         }
+      self.currentBootSessionUUID = currentBootSessionUUID ?? { Self.systemBootSessionUUID() }
+      self.currentBootTime = currentBootTime ?? { Self.systemBootTime() }
       do { try load() } catch {
         loadError = error
         // Unknown persistent state cannot make an old executor safe to replace.
@@ -451,11 +472,47 @@
       }
     }
 
+    static func systemBootSessionUUID() -> String? {
+      var size = 0
+      guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,
+        size > 0, size <= 256
+      else { return nil }
+      var buffer = [UInt8](repeating: 0, count: size)
+      guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return nil }
+      let value = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return value.isEmpty ? nil : value
+    }
+
+    static func systemBootTime() -> Date? {
+      var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+      var boot = timeval()
+      var size = MemoryLayout<timeval>.stride
+      guard sysctl(&mib, UInt32(mib.count), &boot, &size, nil, 0) == 0,
+        size == MemoryLayout<timeval>.stride,
+        boot.tv_sec > 0
+      else { return nil }
+      return Date(timeIntervalSince1970: Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000)
+    }
+
+    private func isFromPriorBoot(_ record: InstallerJobRecord) -> Bool {
+      if let recorded = record.bootSessionUUID, !recorded.isEmpty,
+        let current = currentBootSessionUUID(), !current.isEmpty
+      {
+        return recorded != current
+      }
+      if let bootTime = currentBootTime() {
+        let latestActivity = record.lastAttemptAt ?? record.createdAt
+        return latestActivity < bootTime
+      }
+      return false
+    }
+
     /// Returns false for an exact duplicate; no password is needed to observe it.
     func begin(_ request: InstallerJobStartRequest, initiatingUID: UInt32) throws -> Bool {
       try request.ticket.validate()
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
-        request.installConf.count <= 256
+        request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
       _ = try InstallConf.parse(request.installConf)
       return try lock.withLock {
@@ -474,11 +531,13 @@
         try retireNonMutatingFailures()
         guard records.count < Self.maximumRecords else { throw InstallerJobError.historyFull }
         try work.beginJob()
+        let now = Date()
         let record = InstallerJobRecord(
           format: 1, identifier: request.ticket.identifier, initiatingUID: initiatingUID,
           tokenDigest: request.ticket.tokenDigest, bindingDigest: request.ticket.bindingDigest,
           selection: request.ticket.selection, operation: request.operation,
-          installConfDocument: request.installConf, createdAt: Date(), phase: .preparing)
+          installConfDocument: request.installConf, createdAt: now, lastAttemptAt: now,
+          bootSessionUUID: currentBootSessionUUID(), phase: .preparing)
         do {
           try persist(record)
           records[record.identifier] = record
@@ -540,6 +599,7 @@
       lock.withLock {
         steps.removeValue(forKey: identifier)
         guard var record = records[identifier] else { return }
+        record.statusDetail = nil
         let retainedPackageName = record.retainedPackageName
         switch result {
         case .success(let (transcript, conf)):
@@ -578,7 +638,12 @@
           record.installConf = nil
         }
         records[identifier] = record
-        holdForInspection = record.phase == .interrupted
+        if record.phase == .interrupted {
+          interruptedWorkHoldJobIDs.insert(identifier)
+        } else {
+          interruptedWorkHoldJobIDs.remove(identifier)
+        }
+        holdForInspection = !interruptedWorkHoldJobIDs.isEmpty
         logOutcome(record)
       }
       return cleanup
@@ -612,13 +677,30 @@
       }
     }
 
-    /// The step a job is on, for status while it runs.
+    /// The step a job is on, for status while it runs. Moving to a new step
+    /// clears any previous step's live detail.
     func note(_ identifier: UUID, step: String) {
       lock.withLock {
-        guard let record = records[identifier],
+        guard var record = records[identifier],
           record.phase == .preparing || record.phase == .running
         else { return }
-        steps[identifier] = step
+        if steps[identifier] != step {
+          steps[identifier] = step
+          record.statusDetail = nil
+          records[identifier] = record
+        }
+      }
+    }
+
+    /// Short live progress detail for the step a running job is on.
+    func noteDetail(_ identifier: UUID, detail: String?) {
+      lock.withLock {
+        guard var record = records[identifier],
+          record.phase == .preparing || record.phase == .running
+        else { return }
+        let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        record.statusDetail = trimmed?.isEmpty == false ? trimmed : nil
+        records[identifier] = record
       }
     }
 
@@ -626,14 +708,16 @@
       -> InstallerJobSnapshot
     {
       try request.ticket.validate()
-      let (record, step) = try lock.withLock {
+      let (record, step, detail) = try lock.withLock {
         try load()
         guard let record = records[request.ticket.identifier] else {
           throw InstallerJobError.unavailable
         }
         try authorize(record, ticket: request.ticket, uid: initiatingUID)
         let running = record.phase == .preparing || record.phase == .running
-        return (record, running ? steps[record.identifier] : nil)
+        return (
+          record, running ? steps[record.identifier] : nil, running ? record.statusDetail : nil
+        )
       }
       let (journal, offset) = readJournal(record, offset: request.journalOffset)
       // The app refuses a reply over 12 MB. A transcript can take most of
@@ -650,18 +734,21 @@
         transcript: record.transcript, installConf: record.installConf, failure: record.failure,
         journal: journal, journalOffset: offset, recoveryAttempt: record.recoveryAttempt,
         recoveryRetryAvailable: retryAvailable(record),
-        startOverAvailable: abandonAvailable(record), preparationStep: step)
+        startOverAvailable: abandonAvailable(record), preparationStep: step,
+        statusDetail: detail, startedAt: record.createdAt)
       snapshot.log = log
       return snapshot
     }
 
-    /// Start over: sets a failed job aside once the person chose to. Only a
-    /// finished failure qualifies, and only one that never reached the disk
-    /// or whose journal verifies as this plan's and that no process still
-    /// holds. A preparing, running or interrupted job is never set aside. The
-    /// record moves to `abandoned-installation-jobs`; the journal and its
-    /// evidence stay where they are, so removal can still undo a partial
-    /// fresh install from them. Returns the retained package for cleanup.
+    /// Start over: sets a failed or provably dead interrupted job aside once
+    /// the person chose to. A failed job qualifies when it never reached the
+    /// disk or its journal verifies as this plan's and no process still holds
+    /// the journal lease. An interrupted job qualifies when it came from a
+    /// prior boot or its journal lease confirms no process still runs. A
+    /// preparing, running or succeeded job is never set aside. The record
+    /// moves to `abandoned-installation-jobs`; the journal and its evidence
+    /// stay where they are, so removal can still undo a partial fresh install
+    /// from them. Returns the retained package for cleanup.
     func abandon(_ request: InstallerJobAbandonRequest, initiatingUID: UInt32) throws -> URL? {
       try request.ticket.validate()
       return try lock.withLock {
@@ -681,6 +768,13 @@
         records.removeValue(forKey: record.identifier)
         logs.removeValue(forKey: record.identifier)
         logOrder.removeAll { $0 == record.identifier }
+        let hadInterruptedHold = !interruptedWorkHoldJobIDs.isEmpty
+        interruptedWorkHoldJobIDs.remove(record.identifier)
+        if hadInterruptedHold && interruptedWorkHoldJobIDs.isEmpty,
+          !records.values.contains(where: { $0.phase == .preparing || $0.phase == .running })
+        {
+          work.endJob()
+        }
         return record.retainedPackageName.map {
           workingDirectory.appendingPathComponent($0, isDirectory: true)
         }
@@ -707,23 +801,31 @@
         guard (record.recoveryAttempts?.count ?? 0) < 256 else {
           throw InstallerJobError.historyFull
         }
-        let retainsInterruptedHold = record.phase == .interrupted
-        if !retainsInterruptedHold { try work.beginJob() }
+        // Only consume the interrupted work hold if this record is its sole owner.
+        // If any other same-boot interrupted record owns a hold, `work.beginJob()`
+        // rejects this retry while preserving that other record's hold.
+        let consumesInterruptedHold =
+          record.phase == .interrupted && interruptedWorkHoldJobIDs == [record.identifier]
+        if !consumesInterruptedHold { try work.beginJob() }
+        record.lastAttemptAt = Date()
+        record.bootSessionUUID = currentBootSessionUUID()
         record.recoveryAttempt = request.attempt
         record.recoveryAttempts = (record.recoveryAttempts ?? []) + [request.attempt]
         record.phase = .preparing
         record.failure = nil
         record.transcript = nil
         record.installConf = nil
+        record.statusDetail = nil
         do {
           try persist(record)
           records[record.identifier] = record
+          if consumesInterruptedHold { interruptedWorkHoldJobIDs.remove(record.identifier) }
           openLog(record.identifier).append(
             .progress, source: "helper",
             "Retrying Recovery authorization for job \(Self.shortName(record.identifier))")
           return true
         } catch {
-          if !retainsInterruptedHold { work.endJob() }
+          if !consumesInterruptedHold { work.endJob() }
           throw error
         }
       }
@@ -788,9 +890,17 @@
     }
 
     private func abandonAvailable(_ record: InstallerJobRecord) -> Bool {
-      guard record.phase == .failed else { return false }
-      guard let identity = record.plan else { return true }
-      return abandonEligibility(identity)
+      switch record.phase {
+      case .failed:
+        guard let identity = record.plan else { return true }
+        return abandonEligibility(identity)
+      case .interrupted:
+        if isFromPriorBoot(record) { return true }
+        guard let identity = record.plan else { return false }
+        return abandonEligibility(identity)
+      case .preparing, .running, .succeeded:
+        return false
+      }
     }
 
     private func authorize(_ record: InstallerJobRecord, ticket: InstallerJobTicket, uid: UInt32)
@@ -826,16 +936,24 @@
         else { throw InstallerJobError.unsafeState }
         if record.phase == .preparing || record.phase == .running {
           record.phase = .interrupted
+          record.statusDetail = nil
           try persist(record)
         }
         restored[record.identifier] = record
       }
       records = restored
       loaded = true
-      if records.values.contains(where: { $0.phase == .interrupted }) {
-        // A child of the previous helper may still be alive. Keep every existing
-        // privileged operation and helper replacement blocked pending inspection.
+      let sameBootInterrupted = Set(
+        records.values
+          .filter { $0.phase == .interrupted && !isFromPriorBoot($0) }
+          .map(\.identifier)
+      )
+      if !sameBootInterrupted.isEmpty {
+        // A child of the previous helper from this boot may still be alive. Keep
+        // every existing privileged operation and helper replacement blocked
+        // pending inspection.
         try work.beginJob()
+        interruptedWorkHoldJobIDs = sameBootInterrupted
       }
     }
 
@@ -882,7 +1000,7 @@
   }
 
   /// Descriptor-relative, private atomic storage shared by root records and GUI hints.
-  private final class PrivateInstallerJobFiles {
+  final class PrivateInstallerJobFiles {
     private let fd: Int32
 
     init(directory: URL) throws {
@@ -954,7 +1072,21 @@
       }
     }
   }
-  enum InstallerJobObservation {
+  public enum InstallerJobObservation {
+    @TaskLocal static var statusDetailObserver: (@Sendable (String?) -> Void)?
+
+    /// Runs `body` while delivering each live `statusDetail` change observed
+    /// from the helper's job status snapshots.
+    public static func observingStatusDetail<T>(
+      _ observer: @escaping @Sendable (String?) -> Void,
+      isolation: isolated (any Actor)? = #isolation,
+      _ body: () async throws -> T
+    ) async rethrows -> T {
+      try await $statusDetailObserver.withValue(observer) {
+        try await body()
+      }
+    }
+
     /// Waits until the helper answers a ping. Right after the installer
     /// package replaces the helper, a connection can fail at once, or go
     /// unanswered, until launchd starts the new helper, and a pending job
@@ -984,19 +1116,34 @@
       fetch: @escaping @Sendable (UInt64) async throws -> InstallerJobSnapshot,
       journal: (@Sendable (Data) -> Void)? = nil,
       preparation: (@Sendable (String) -> Void)? = nil,
+      statusDetail: (@Sendable (String?) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil,
       sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> InstallerJobSnapshot {
+      let detailObserver = statusDetail ?? Self.statusDetailObserver
       var offset: UInt64 = 0
       var lostConnections = 0
+      var running = false
       var step: String?
+      var detail: String?
+      var reportedStart = false
       while true {
         do {
           let snapshot = try await fetch(offset)
           lostConnections = 0
+          running = true
           offset = snapshot.journalOffset
+          if !reportedStart, let started = snapshot.startedAt {
+            reportedStart = true
+            startedAt?(started)
+          }
           if let current = snapshot.preparationStep, current != step {
             step = current
             preparation?(current)
+          }
+          if snapshot.statusDetail != detail {
+            detail = snapshot.statusDetail
+            detailObserver?(detail)
           }
           if !snapshot.journal.isEmpty { journal?(snapshot.journal) }
           switch snapshot.phase {
@@ -1005,10 +1152,24 @@
             let busy = !snapshot.journal.isEmpty || snapshot.log?.more == true
             try await sleep(busy ? .milliseconds(100) : .seconds(1))
           case .succeeded, .failed, .interrupted:
+            if detail != nil {
+              detail = nil
+              detailObserver?(nil)
+            }
             if let transcript = snapshot.transcript { journal?(transcript) }
             return snapshot
           }
-        } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+        } catch let error as EngineXPCSubmissionError
+          where error == .helperUnresponsive && running
+        {
+          // A helper that has exited fails fast and launchd restarts it, so
+          // silence while the job runs means macOS is busy, as during the
+          // fsck_apfs that stalls the Mac before an APFS resize. The job keeps
+          // running whatever the app does; giving up would only advise a quit.
+          try await sleep(.seconds(1))
+        } catch let error as EngineXPCSubmissionError
+          where error == .connectionFailed || error == .helperUnresponsive
+        {
           lostConnections += 1
           guard lostConnections <= 8 else { throw InstallerJobError.unavailable }
           try await sleep(.seconds(1))

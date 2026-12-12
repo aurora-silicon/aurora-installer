@@ -36,35 +36,73 @@ struct InstallerMasthead: View {
   var distribution: AuroraDistribution? = nil
   let device: MacHeaderDisplay
   var channel: ReleaseChannel? = nil
+  /// The plan on screen is a Reset or boot loader update, which names its
+  /// channel whichever it is.
+  var existingInstallation = false
   private static let markSpacing: CGFloat = 10
+  /// A text style, so the title follows the system's type sizes: 17 points
+  /// at the default size.
+  private static let titleFont = Font.title2
+  private static let channelSpacing: CGFloat = 8
   private static let deviceSymbolSpacing: CGFloat = 14
   private static let markSize: CGFloat = 32
   /// AuroraLogo.png's artwork starts 164 of 1024 pixels in; pulling the mark
   /// left by that margin puts the visible logo on the page column's edge.
   private static let markInset = markSize * 164 / 1024
 
+  /// Set while Developer mode is on; see `developerModeTurnOff`.
+  @Environment(\.developerModeTurnOff) private var developerModeTurnOff
+  /// The Developer mode badge's distance below the title row.
+  static let badgeSpacing: CGFloat = Space.s
+  /// The badge starts where the title's text does, under it.
+  static let badgeIndent = markSize + markSpacing - markInset
+
   var body: some View {
-    HStack(spacing: 16) {
+    // The badge is a row of the masthead, never laid over it: a long title
+    // keeps its width, and nothing below the masthead moves under it.
+    VStack(alignment: .leading, spacing: Self.badgeSpacing) {
+      titleRow
+      if let developerModeTurnOff {
+        DeveloperModeBadge(onTurnOff: developerModeTurnOff)
+          .fixedSize()
+          .padding(.leading, Self.badgeIndent)
+      }
+    }
+  }
+
+  private var titleRow: some View {
+    HStack(spacing: Space.l) {
       HStack(spacing: Self.markSpacing) {
+        // The title next to it already says "Aurora"; VoiceOver reads it once.
         AuroraMark().frame(width: Self.markSize, height: Self.markSize)
-        Text(distribution?.title ?? "Aurora").font(.system(size: 17, weight: .semibold))
-          .lineLimit(1)
-        if channel == .testing {
-          Text(PlainLanguage.channelNightly)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+          .accessibilityHidden(true)
+        HStack(alignment: .firstTextBaseline, spacing: Self.channelSpacing) {
+          Text(distribution?.title ?? "Aurora")
+            .font(Self.titleFont.weight(.semibold))
+            .lineLimit(1)
+          if let label = PlainLanguage.mastheadChannelLabel(
+            channel, existingInstallation: existingInstallation)
+          {
+            // The title's size in the secondary colour, on its baseline. A long
+            // title truncates before the channel name does.
+            Text(label)
+              .font(Self.titleFont)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
+          }
         }
       }
       .padding(.leading, -Self.markInset)
       Spacer(minLength: 16)
       HStack(spacing: Self.deviceSymbolSpacing) {
-        Image(systemName: device.symbol).font(.system(size: 23, weight: .regular))
+        Image(systemName: device.symbol).font(Self.titleFont).imageScale(.large)
           .frame(width: 30, height: 30)
           .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(device.name).font(.system(size: 12, weight: .medium))
+        VStack(alignment: .leading, spacing: Space.xxs) {
+          Text(device.name).font(InstallerTheme.detail.weight(.medium))
           if let chip = device.chip {
-            Text(chip).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(chip).font(InstallerTheme.caption).foregroundStyle(.secondary)
           }
         }
       }
@@ -73,4 +111,10 @@ struct InstallerMasthead: View {
     }
     .foregroundStyle(.primary)
   }
+}
+
+extension EnvironmentValues {
+  /// Turns Developer mode off. `nil` while Developer mode is off; while it is
+  /// on, every masthead shows the Developer mode badge with this action.
+  @Entry var developerModeTurnOff: (() -> Void)? = nil
 }

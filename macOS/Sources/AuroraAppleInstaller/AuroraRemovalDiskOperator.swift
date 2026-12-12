@@ -38,6 +38,14 @@
     var openFAT:
       @Sendable (_ device: String, _ blockSize: Int, _ size: UInt64) throws ->
         any RemovalFileReading = { try RemovalFATVolume.rawDevice($0, blockSize: $1, size: $2) }
+    /// Reads a Linux partition's primary Btrfs superblock from its raw device.
+    var readBtrfsSuperblock: @Sendable (RemovalPartition) -> NativeBtrfsSuperblock? = {
+      NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
+    }
+
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? {
+      readBtrfsSuperblock(partition)
+    }
 
     func snapshot() throws -> RemovalSnapshot {
       try snapshot(maximumPartitions: 32)
@@ -370,7 +378,7 @@
         (try? string(storeInfo, "ParentWholeDisk")) == snapshot.disk
       else {
         throw RemovalFailure(
-          message: "The running macOS isn’t the one removal returns the space to.")
+          message: "The macOS you’re running isn’t the one that gets the space back.")
       }
       return try uuid(root, "APFSVolumeGroupID")
     }
@@ -492,8 +500,13 @@
     /// Runs a fixed tool. With `timeout`, a tool that hasn't finished in that
     /// many seconds is stopped and removal refuses, rather than waiting on a
     /// disk service that stopped answering. A failure quotes the tool's last
-    /// line of standard error.
-    static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
+    /// line of standard error. When `onOutputLine` is provided, each non-empty
+    /// trimmed line of standard output (split on `\n` and `\r`) is delivered
+    /// incrementally while the tool runs.
+    static func systemRun(
+      _ executable: String, _ arguments: [String], timeout: Int? = nil,
+      onOutputLine: (@Sendable (String) -> Void)? = nil
+    )
       throws -> Data
     {
       let limit = 8 * 1_024 * 1_024
@@ -506,7 +519,7 @@
       process.standardOutput = outputPipe
       process.standardError = errorPipe
       process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
+      let output = BoundedStandardErrorCollector(limit: limit, onLine: onOutputLine)
       let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
         try output.start(reading: outputPipe.fileHandleForReading)
@@ -578,7 +591,7 @@
     }
     private func invalid() -> RemovalFailure {
       RemovalFailure(
-        message: "The internal macOS disk layout could not be verified.")
+        message: "Couldn’t verify the macOS disk layout.")
     }
   }
 
