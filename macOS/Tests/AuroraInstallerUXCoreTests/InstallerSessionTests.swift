@@ -41,8 +41,10 @@
       let environment = MockInstallerEnvironment()
       environment.pendingInstallation = true
       environment.resumeToRecovery = true
+      environment.hasCompletedInstallation = true
       let resumed = InstallerSession(environment: environment)
       await resumed.inspect()
+      XCTAssertEqual(environment.resumeCount, 1)
       guard case .awaitingRecovery = resumed.phase else { return XCTFail("Expected handoff") }
       XCTAssertFalse(resumed.canShareInstallStats)
     }
