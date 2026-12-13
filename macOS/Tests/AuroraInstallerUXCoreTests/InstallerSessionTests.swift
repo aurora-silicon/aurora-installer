@@ -31,6 +31,22 @@
       XCTAssertTrue(failure.plainDetail.contains("the disk wasn’t changed"))
     }
 
+    func testOnlyFreshRecoveryHandoffOffersStats() async throws {
+      let session = await ready(MockInstallerEnvironment())
+      XCTAssertFalse(session.canShareInstallStats)
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+      XCTAssertTrue(session.canShareInstallStats)
+
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.resumeToRecovery = true
+      let resumed = InstallerSession(environment: environment)
+      await resumed.inspect()
+      guard case .awaitingRecovery = resumed.phase else { return XCTFail("Expected handoff") }
+      XCTAssertFalse(resumed.canShareInstallStats)
+    }
+
     func testPendingJobResumesBeforeFreshInspectionAndNeverExecutesAgain() async throws {
       let environment = MockInstallerEnvironment()
       environment.pendingInstallation = true
@@ -2140,6 +2156,7 @@
   }
 
   final class MockInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
+    var resumeToRecovery = false
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(
@@ -2281,6 +2298,7 @@
       if let resumeError { throw resumeError }
       if let pendingInitialFailure { return .failedBeforeDiskChanges(pendingInitialFailure) }
       if pendingRecoveryRetry { return .requiresRecoveryAuthorization }
+      if resumeToRecovery { return .completed(Self.recoveryCompletion) }
       return .completed(
         CompletionDisplay(
           nextAction: .verifyInstalledSystem, headline: "Done", subheadline: "Restored",

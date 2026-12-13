@@ -5,6 +5,14 @@
 
   @MainActor
   final class ConfirmationSheetTests: XCTestCase {
+    func testOptionalSharingDefaultsToCancel() {
+      let sheet = ConfirmationSheet(
+        title: "Share?", message: "Optional", action: "Send once", cancelByDefault: true,
+        onConfirm: {}, onCancel: {})
+      XCTAssertEqual(sheet.returnKeyChoice, .cancel)
+      XCTAssertFalse(sheet.destructive)
+    }
+
     func testReturnPressesTheActionOnlyWhenItIsNotDestructive() {
       let plain = ConfirmationSheet(
         title: "t", message: "m", action: "a", onConfirm: {}, onCancel: {})

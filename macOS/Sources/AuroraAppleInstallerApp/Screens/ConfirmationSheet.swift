@@ -16,11 +16,12 @@ struct ConfirmationSheet: View {
   let message: String
   let action: String
   var destructive = false
+  var cancelByDefault = false
   let onConfirm: () -> Void
   let onCancel: () -> Void
 
   /// The button Return presses.
-  var returnKeyChoice: Choice { destructive ? .cancel : .action }
+  var returnKeyChoice: Choice { destructive || cancelByDefault ? .cancel : .action }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -47,6 +48,9 @@ struct ConfirmationSheet: View {
         if destructive {
           Button(action, role: .destructive, action: onConfirm)
             .auroraDangerButton(size: .large)
+        } else if cancelByDefault {
+          Button(action, action: onConfirm)
+            .auroraSecondaryButton(size: .large)
         } else {
           Button(action, action: onConfirm)
             .auroraPrimaryButton(size: .large)
