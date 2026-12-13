@@ -4,8 +4,7 @@
 
     sudo aurora-upgrade                 the one-time upgrade: checks, asks for
                                         confirmation, backs up, stages the new
-                                        firmware, and prepares the one Recovery
-                                        visit
+                                        firmware, and prepares Recovery
     sudo aurora-upgrade --check         the checks and the plan; writes nothing
     sudo aurora-upgrade --cancel        put the old firmware and startup volume
                                         back before Recovery has been started
@@ -29,6 +28,11 @@ import shlex
 import subprocess
 import sys
 
+_TOOLS_UPGRADE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_UPGRADE_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_UPGRADE_DIR)
+import aurora_owner
+
 TARGET = "27.2"
 MIN_FREE_MB = 2048
 GROW_TARGET_MB = 8192
@@ -45,8 +49,7 @@ WARNING_BASE = """
 This is a BREAKING CHANGE to how this Mac starts Linux.
 
   * It replaces the startup firmware of "{name}" ({old}) with macOS {target}'s.{grow_note}
-  * After this step, you must visit Recovery once: shut down, hold the power
-    button, and enter the Mac owner's password there. Have it ready.{fallback_note}
+  * {recovery_note}{fallback_note}
   * Linux, your files, and macOS are not changed.
   * Going back afterwards means reinstalling the startup firmware.
 
@@ -69,10 +72,10 @@ Next steps:
      paired 1TR (while the old LocalPolicy is set aside, no {target}
      recovery.img4 exists yet, so booting "{name}" directly falls back to
      unpaired System Fallback Recovery):
-       - From macOS (or Startup Disk in Recovery), select "{name}" as the
-         startup disk (or run `bless --mount "/Volumes/{name}" --setBoot`
-         with the Mac owner's password) so macOS generates the new {target}
-         LocalPolicy for "{name}".
+       - In Recovery, select "{name}" in Apple's Startup Disk and authorize
+         it there. If the app does not open, use Apple menu > Startup Disk.
+         If the volume is missing or asks for reinstallation, stop and
+         leave Recovery open.
   2. Shut down this Mac (do not just restart).
   3. Hold the power button until "Loading startup options" appears, then
      select "{name}" (now with its new {target} LocalPolicy as default) to
@@ -86,11 +89,9 @@ To undo everything before visiting Recovery (while still in Linux):
 """
 
 STAGE_ONLY_STEPS = """
-The new macOS {target} firmware is staged. It is not in use yet: Linux keeps
-starting with the old firmware until the stub's old policy is set aside and
-its Recovery enrolls the new firmware.
-
-To undo staging:
+The new macOS {target} firmware is staged. The old policy is still live.
+Stay in Linux. Do not enter Recovery from this checkpoint.
+Cancel staging before running the full upgrade.
   {cancel}
 """
 
@@ -324,16 +325,31 @@ def plan_stub_growth(sfdisk_data, stub_device, target_bytes=GROW_TARGET_MB << 20
       new_start, new_size: planned start LBA and sector count (if mode != "none")
       target_bytes: exact byte size (multiple of 4096)
     """
-    pt = sfdisk_data.get("partitiontable") or {}
-    disk = pt.get("device") or ""
-    sector_size = int(pt.get("sectorsize") or 4096)
-    if sector_size <= 0 or APFS_BLOCK_SIZE % sector_size != 0:
-        raise Stop(f"unsupported disk sector size {sector_size} on {disk or stub_device}")
-    first_lba = int(pt.get("firstlba") or 0)
-    last_lba = int(pt.get("lastlba") or 0)
-    parts = list(pt.get("partitions") or [])
-    if not disk or last_lba <= first_lba or not parts:
+    pt = sfdisk_data.get("partitiontable") if isinstance(sfdisk_data, dict) else None
+    if not isinstance(pt, dict) or pt.get("label") != "gpt" or pt.get("unit") != "sectors":
+        raise Stop(f"expected a GPT in sectors for {stub_device}")
+    disk = pt.get("device")
+    sector_size = pt.get("sectorsize")
+    first_lba, last_lba = pt.get("firstlba"), pt.get("lastlba")
+    parts = pt.get("partitions")
+    if (not isinstance(disk, str) or not disk or type(sector_size) is not int or sector_size not in (512, 4096)
+            or type(first_lba) is not int or type(last_lba) is not int or not 0 < first_lba < last_lba
+            or not isinstance(parts, list) or not parts):
         raise Stop(f"could not parse GPT layout for {stub_device}")
+    nodes = set()
+    for part in parts:
+        if not isinstance(part, dict):
+            raise Stop(f"invalid partition in GPT of {disk}")
+        name, start, size = part.get("node"), part.get("start"), part.get("size")
+        if (not isinstance(name, str) or not name or name in nodes
+                or type(start) is not int or type(size) is not int or size <= 0
+                or start < first_lba or start + size > last_lba + 1):
+            raise Stop(f"invalid partition in GPT of {disk}")
+        nodes.add(name)
+    ordered = sorted(parts, key=lambda p: p["start"])
+    for left, right in zip(ordered, ordered[1:]):
+        if left["start"] + left["size"] > right["start"]:
+            raise Stop(f"overlapping partitions in GPT of {disk}")
 
     target_bytes = _align_up(target_bytes, APFS_BLOCK_SIZE)
     target_sectors = target_bytes // sector_size
@@ -367,8 +383,7 @@ def plan_stub_growth(sfdisk_data, stub_device, target_bytes=GROW_TARGET_MB << 20
             "target_bytes": target_bytes,
         }
 
-    # Sort all partitions by start LBA and collect unallocated gaps.
-    ordered = sorted(parts, key=lambda p: int(p["start"]))
+    # Find the partition immediately after the stub in physical order.
     next_start_after_stub = last_lba + 1
     for p in ordered:
         ps = int(p["start"])
@@ -484,6 +499,8 @@ class Upgrade:
         self.stage_only = a.stage_only
         self.grow_stub_opt = a.grow_stub
         self.grow_target_mb = a.grow_target_mb
+        self.requested_owner = getattr(a, "owner", None)
+        self.esp_dir = getattr(a, "esp_dir", "/boot/efi/aurora")
         self.grow_plan = None
         self.group = chosen("apfs-preboot-uuid").upper()
         self.old = chosen("os-fw-version")
@@ -603,6 +620,12 @@ class Upgrade:
             raise Stop(f"already on macOS {self.old} firmware: nothing to upgrade")
         if "no update in progress" not in self.state:
             raise Stop("an upgrade is already staged; use --cancel to undo it")
+        # Check before disarming or changing partition geometry. Older
+        # helpers swap the image shared by the old and new boot directories.
+        if "update-firmware capability: preserve-recovery-image" not in self.state.splitlines():
+            raise Stop("Update aurora-stub before continuing. This version cannot confirm "
+                       "that each Recovery generation will keep its matching disk image. "
+                       "Nothing was changed.")
         check_stage1_alignment(self.state, TARGET)
         # A failed default restore leaves state even after the firmware
         # journal is gone. Starting again would lose the original selection.
@@ -646,12 +669,21 @@ class Upgrade:
                 f"reading GPT layout on {disk} failed ({e}). Nothing was changed."
             )
         plan = plan_stub_growth(sfdisk_data, self.stub, self.grow_target_mb << 20)
+        if plan["disk"] != disk:
+            raise Stop(f"GPT device does not match {disk}. Nothing was changed.")
+        if plan.get("reason") == "already-large-enough":
+            raise Stop(f"{self.stub} already spans at least {self.grow_target_mb} MiB but its container "
+                       f"has only {free_mb} MiB free. Check the partition and APFS sizes before choosing "
+                       "a larger --grow-target-mb. Nothing was changed.")
         if plan["mode"] == "none":
+            extra = self.grow_target_mb - ((plan["old_size"] * plan["sector_size"]) >> 20)
             raise Stop(
-                f'"{self.name}" ({self.stub}) is {total_mb} MB with only {free_mb} MB free '
-                f"(macOS {TARGET} staging needs at least {MIN_FREE_MB} MB free), and {disk} "
-                f"has no {self.grow_target_mb} MB unallocated GPT extent to grow it in place. "
-                f"Free {self.grow_target_mb} MB on {disk} and re-run with --grow-stub. Nothing was changed."
+                f'"{self.name}" ({self.stub}) is {total_mb} MiB with only {free_mb} MiB free '
+                f"(macOS {TARGET} staging needs at least {MIN_FREE_MB} MiB free), and {disk} "
+                f"has no suitable unallocated GPT space. Growth needs {extra} MiB immediately after "
+                f"{self.stub} or a separate aligned {self.grow_target_mb} MiB extent on the same disk. "
+                "Free space inside a filesystem does not count. The installer will not shrink other "
+                "partitions. Once the space is available, retry with --grow-stub. Nothing was changed."
             )
         if not self.grow_stub_opt:
             action = (
@@ -666,6 +698,7 @@ class Upgrade:
                 f"Re-run with --grow-stub to {action} while keeping the same partition, PARTUUID, "
                 "container UUID, and volume group. Nothing was changed."
             )
+        self.grow_layout = sfdisk_data
         self.grow_plan = plan
         print(
             f"Grow plan        {plan['mode']} {self.stub} on {plan['disk']} "
@@ -700,6 +733,18 @@ class Upgrade:
         if src_hash.digest() != dst_hash.digest():
             raise Stop(f"SHA-256 verification failed after copying {src_dev} into {dst_disk}")
 
+    def recheck_growth(self, disk):
+        """The user prompt, backup and relocation copy can each take minutes."""
+        try:
+            current = json.loads(out("sfdisk", "--json", disk))
+            if current != self.grow_layout or parent_disk_of(self.stub) != disk:
+                raise Stop(f"GPT layout changed on {disk}. Stopped before replacing the partition table.")
+            size = int(out("blockdev", "--getsize64", self.stub))
+            if size != self.grow_plan["old_size"] * self.grow_plan["sector_size"]:
+                raise Stop(f"{self.stub} size differs from the GPT. Stopped before replacing the partition table.")
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            raise Stop(f"could not recheck the growth plan on {disk}: {e}") from e
+
     def grow_stub(self):
         """Execute a pre-validated grow-in-place or relocate-and-grow plan on `self.stub`."""
         plan = self.grow_plan
@@ -711,25 +756,22 @@ class Upgrade:
         with open(os.open(gpt_backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
             f.write(gpt_dump)
 
+        # Update ONLY this stub's partition start+size in the GPT dump, keeping
+        # partition index, PARTUUID, type GUID, name, and attributes unchanged.
+        entry = (rf"^{re.escape(self.stub)}[ \t]*:[ \t]*start=[ \t]*{plan['old_start']},"
+                 rf"[ \t]*size=[ \t]*{plan['old_size']},")
+        replacement = f"{self.stub} : start={plan['new_start']}, size={plan['new_size']},"
+        patched_gpt, count = re.subn(entry, lambda _: replacement, gpt_dump, flags=re.MULTILINE)
+        if count != 1:
+            raise Stop(f"cannot match {self.stub} to its planned geometry in the GPT dump of {disk}")
+
+        self.recheck_growth(disk)
         if plan["mode"] == "relocate-and-grow":
             byte_len = plan["old_size"] * plan["sector_size"]
             byte_off = plan["new_start"] * plan["sector_size"]
             print(f"Copying {self.stub} ({byte_len >> 20} MB) verbatim to {disk} LBA {plan['new_start']} ...")
             self._copy_and_verify_extent(self.stub, disk, byte_off, byte_len)
-
-        # Update ONLY this stub's partition start+size in the GPT dump, keeping
-        # partition index, PARTUUID, type GUID, name, and attributes unchanged.
-        lines = []
-        updated = False
-        for line in gpt_dump.splitlines():
-            if ":" in line and line.split(":", 1)[0].strip() == self.stub:
-                line = re.sub(r"start=\s*\d+", f"start={plan['new_start']}", line, count=1)
-                line = re.sub(r"size=\s*\d+", f"size={plan['new_size']}", line, count=1)
-                updated = True
-            lines.append(line)
-        if not updated:
-            raise Stop(f"could not update {self.stub} entry in GPT dump for {disk}")
-        patched_gpt = "\n".join(lines) + "\n"
+            self.recheck_growth(disk)
 
         r = subprocess.run(["sfdisk", "--no-reread", disk], input=patched_gpt, text=True)
         if r.returncode != 0:
@@ -832,7 +874,15 @@ class Upgrade:
                 f"to {self.grow_target_mb} MB (keeping the same partition, PARTUUID, "
                 "container UUID, and volume group)."
             )
+        recovery_note = (
+            "Stage only. Stay in Linux and cancel staging before the full upgrade."
+            if self.stage_only else
+            "Allow for two Recovery visits. Authorize the startup volume first.\n"
+            f'    After shutdown, hold power again and select "{self.name}" to enroll the\n'
+            "    bootloader. Each visit may require the Mac owner's password."
+        )
         print(WARNING_BASE.format(
+            recovery_note=recovery_note,
             name=self.name,
             old=f"macOS {self.old}",
             target=TARGET,
@@ -1081,6 +1131,66 @@ class Upgrade:
         self.finish_rollback(state)
         return 0
 
+    def discover_owners(self, require_local_policy=False):
+        """Discover verified machine-owner accounts read-only via apfuse (never touches secrets)."""
+        apfs_devs = [dev for dev, kind in partitions() if kind == APFS_TYPE]
+        try:
+            return aurora_owner.discover_volume_group_owners(
+                self.stub,
+                self.group,
+                isc_device=self.isc,
+                other_apfs_devices=apfs_devs,
+                apfuse=self.apfuse,
+                require_local_policy=require_local_policy,
+            )
+        except aurora_owner.OwnerError as e:
+            raise Stop(str(e))
+
+    def show_owners(self):
+        result = self.discover_owners()
+        print(f'Startup volume   "{self.name}" ({self.stub}), volume group {result.volume_group}')
+        lp_state = (
+            "present" if result.local_policy_present
+            else ("retired" if result.local_policy_retired else "absent")
+        )
+        print(f"LocalPolicy      {lp_state}")
+        for owner in result.owners:
+            extra = f" ({owner.real_name})" if owner.real_name else ""
+            print(f"Verified owner   {owner.username}{extra} [{owner.uuid}]")
+        if self.requested_owner is not None:
+            try:
+                chosen_owner = aurora_owner.choose_owner(
+                    result, requested_username=self.requested_owner, interactive=False,
+                )
+            except aurora_owner.OwnerError as e:
+                raise Stop(str(e))
+            print(f"Confirmed owner  {chosen_owner.username}")
+        return 0
+
+    def stage_owner_job(self, *, stage1_object, stage1_sha256, bputil_flags=None, compress=False):
+        """Confirm a real volume-group owner read-only and stage ONLY the username on the ESP."""
+        result = self.discover_owners()
+        try:
+            owner = aurora_owner.choose_owner(
+                result,
+                requested_username=self.requested_owner,
+                interactive=sys.stdin.isatty(),
+            )
+            dest = aurora_owner.write_stage1_job(
+                self.esp_dir,
+                volume_group=result.volume_group,
+                volume_name=self.name,
+                owner=owner,
+                stage1_object=stage1_object,
+                stage1_sha256=stage1_sha256,
+                bputil_flags=bputil_flags,
+                compress=compress,
+            )
+        except aurora_owner.OwnerError as e:
+            raise Stop(str(e))
+        print(f"Staged ESP job   {dest} (owner {owner.username}; username only, no secret)")
+        return dest
+
     def dry_run(self):
         self.check()
         if self.grow_plan:
@@ -1109,8 +1219,11 @@ def main(argv=None):
                    help=f"target container size in MB when using --grow-stub (default: {GROW_TARGET_MB})")
     p.add_argument("--stage-only", action="store_true",
                    help="stage the new firmware without switching default or retiring the old policy")
+    p.add_argument("--owner", help="macOS machine-owner short name to verify for Recovery authorization")
+    p.add_argument("--esp-dir", default="/boot/efi/aurora",
+                   help="ESP directory for username-only Stage 1 job staging (default: /boot/efi/aurora)")
     g = p.add_mutually_exclusive_group()
-    for f in ("check", "cancel"):
+    for f in ("check", "cancel", "owners"):
         g.add_argument(f"--{f}", action="store_true")
     a = p.parse_args(argv)
     if os.geteuid():
@@ -1118,6 +1231,8 @@ def main(argv=None):
     if a.grow_target_mb < 4096:
         raise Stop("--grow-target-mb must be at least 4096 MB")
     u = Upgrade(a)
+    if a.owners:
+        return u.show_owners()
     if a.check:
         return u.dry_run()
     if a.cancel:

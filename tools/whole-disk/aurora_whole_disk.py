@@ -1725,6 +1725,18 @@ def cmd_claim(a):
     return 0
 
 
+REMOVE_MACOS_ENABLED = False
+DISABLED_ISSUE_URL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
+DISABLED_MESSAGE = (
+    f"Remove macOS is temporarily disabled: see issue #423 ({DISABLED_ISSUE_URL})."
+)
+
+
+def require_enabled():
+    if not REMOVE_MACOS_ENABLED:
+        raise Refusal(DISABLED_MESSAGE)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-whole-disk", description=__doc__.split("\n")[0])
     ap.add_argument("--chosen", default="/proc/device-tree/chosen", help=argparse.SUPPRESS)
@@ -1746,6 +1758,7 @@ def main(argv=None):
     c.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
+        require_enabled()
         return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim}[a.cmd](a)
     except Refusal as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)

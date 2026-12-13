@@ -126,6 +126,17 @@ struct MacOSRemovalNeedsOwner: Error, LocalizedError, Equatable {
 }
 
 enum MacOSRemoval {
+  /// Feature gate: Remove macOS is off by default until #423 is fixed and
+  /// verified on hardware.
+  static let isEnabled = false
+  static let disabledIssueURL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
+  static let disabledMessage =
+    "Remove macOS is temporarily disabled: see issue #423 (\(disabledIssueURL)). macOS was not removed."
+
+  static func requireEnabled() throws {
+    guard isEnabled else { throw MacOSRemovalRefusal(message: disabledMessage) }
+  }
+
   /// Typed in full to confirm. Lower case, so caps lock can't make it differ.
   static let phrase = "remove macos and all its data"
 

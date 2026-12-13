@@ -12,6 +12,11 @@ final class MacOSRemovalFlow {
 
   func start() {
     guard !running else { return }
+    guard MacOSRemoval.isEnabled else {
+      InstallerLog.shared.append("Remove macOS refused: " + MacOSRemoval.disabledMessage)
+      inform("Remove macOS is temporarily disabled", MacOSRemoval.disabledMessage)
+      return
+    }
     if RecoveryActions.isPreview {
       inform(
         "Remove macOS (preview)",

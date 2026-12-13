@@ -822,6 +822,17 @@ class SmallChecks(unittest.TestCase):
         finally:
             wd.run = orig
 
+    def test_remove_macos_disabled_by_default(self):
+        self.assertFalse(wd.REMOVE_MACOS_ENABLED)
+        with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
+            wd.require_enabled()
+        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err):
+                rc = wd.main(argv)
+            self.assertEqual(rc, 2)
+            self.assertIn("temporarily disabled: see issue #423", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

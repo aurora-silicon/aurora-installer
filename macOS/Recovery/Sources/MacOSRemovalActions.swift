@@ -152,6 +152,7 @@ extension RecoveryActions {
   /// Utilities → Remove macOS…. Throws `MacOSRemovalNeedsOwner` when the owner
   /// step comes first.
   static func prepareMacOSRemoval() throws -> MacOSRemovalPreparation {
+    try MacOSRemoval.requireEnabled()
     try recoveryOnly()
     _ = try installed()
     // Paired Recovery of this installation: after removal it is the Mac's
@@ -180,6 +181,7 @@ extension RecoveryActions {
   static func performMacOSRemoval(_ review: MacOSRemovalReview, phrase: String, password: Data)
     throws -> String
   {
+    try MacOSRemoval.requireEnabled()
     guard MacOSRemoval.confirms(phrase) else {
       throw RecoveryFailure(message: "The confirmation didn’t match. macOS was not removed.")
     }
@@ -223,6 +225,7 @@ extension RecoveryActions {
   }
 
   static func removeMacOS(dryRun: Bool) throws {
+    try MacOSRemoval.requireEnabled()
     let review: MacOSRemovalReview
     switch try prepareMacOSRemoval() {
     case .resumed(let message):
