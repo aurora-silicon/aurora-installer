@@ -934,15 +934,98 @@ class FlowTests(unittest.TestCase):
             )
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
-    def test_upgrade_staging_failure_rolls_back_without_touching_default(self):
+    def test_failed_stage_without_journal_verifies_before_reporting_restoration(self):
+        for args in ([], ["--stage-only"]):
+            for change in ("none", "binding", "enrollment", "status", "version"):
+                with self.subTest(args=args, change=change), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp, stub_rcs={"update-firmware": 1})
+                    state = env.backup_dir / f"{CONTAINER}-state.json"
+                    if change == "binding":
+                        env.rollback_report = env.rollback_report.replace("boot/active: yes", "boot/active: NO")
+                    elif change == "enrollment":
+                        env.rollback_report = env.rollback_report.replace(ENROLLED, "  enrolled Stage 1: none")
+                    elif change == "status":
+                        env.stub_rcs["readback"] = 1
+                    elif change == "version":
+                        env.rollback_report = env.rollback_report.replace("26.6.2", "27.2")
+                    with self.assertRaises(UG.Stop) as exc:
+                        self._run(env, args)
+                    self.assertEqual("old firmware is back" in str(exc.exception), change == "none")
+                    self.assertEqual(state.exists(), change != "none")
+                    self.assertEqual(env.events, [("stub", "update-firmware")])
+                    self.assertEqual(env.stub_calls[-1][1], "inspect")
+                    self.assertEqual(env.default_vol, "Aurora")
+                    if args:
+                        self.assertFalse(env.bless_calls)
+
+    def test_failed_stage_with_journal_verifies_undo_and_keeps_retry_record(self):
+        for args in ([], ["--stage-only"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, stub_rcs={"rollback": 1})
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                real = env.fake_run
+
+                def fail_after_write(cmd, **kw):
+                    reply = real(cmd, **kw)
+                    if cmd[1] == "update-firmware":
+                        return subprocess_result(1, "")
+                    return reply
+
+                env.fake_run = fail_after_write
+                with self.assertRaises(UG.Stop):
+                    self._run(env, args)
+                self.assertEqual(env.events, [("stub", "update-firmware"), ("stub", "rollback")])
+                self.assertTrue(state.exists())
+                self.assertTrue(env.journal.exists())
+                env.stub_rcs.clear()
+                env.events.clear()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.events, [("stub", "rollback")])
+                self.assertEqual(env.stub_calls[-1][1], "inspect")
+                self.assertFalse(state.exists())
+                if args:
+                    self.assertFalse(env.bless_calls)
+
+    def test_interrupted_stage_never_adopts_a_later_journal(self):
+        for args in ([], ["--stage-only"]):
+            for step in ("disarm", "update-firmware"):
+                with self.subTest(args=args, step=step), tempfile.TemporaryDirectory() as tmp:
+                    text = sample_inspect(state="armed: test") if step == "disarm" else sample_inspect()
+                    env = FakeEnv(tmp, inspect_text=text)
+                    state = env.backup_dir / f"{CONTAINER}-state.json"
+                    real = env.fake_run
+
+                    def interrupt(cmd, **kw):
+                        reply = real(cmd, **kw)
+                        if cmd[1] == step:
+                            raise KeyboardInterrupt
+                        return reply
+
+                    env.fake_run = interrupt
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run(env, args)
+                    self.assertTrue(state.exists())
+                    saved = state.read_bytes()
+                    env.fake_run = real
+                    env.events.clear()
+                    env.journal.write_bytes(b"separate transaction")
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertFalse(env.events)
+                    self.assertEqual(env.journal.read_bytes(), b"separate transaction")
+                    self.assertEqual(state.read_bytes(), saved)
+
+    def test_stage_only_cancel_checks_its_journal_without_startup_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = FakeEnv(tmp, stub_rcs={"update-firmware": 1})
-            with self.assertRaises(UG.Stop) as ctx:
-                self._run(env, [])
-            self.assertIn("old firmware is back", str(ctx.exception))
-            self.assertEqual(env.default_vol, "Aurora")
-            subs = [c[1] for c in env.stub_calls if c[1] != "inspect"]
-            self.assertEqual(subs, ["update-firmware", "rollback"])
+            env = FakeEnv(tmp)
+            self._run(env, ["--stage-only"])
+            env.events.clear()
+            env.journal.write_bytes(b"separate transaction")
+            with self.assertRaises(UG.Stop):
+                self._run(env, ["--cancel"])
+            self.assertFalse(env.events)
+            self.assertFalse(env.bless_calls)
+            self.assertEqual(env.journal.read_bytes(), b"separate transaction")
 
     def test_upgrade_multi_stub_does_not_switch_default(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -880,6 +880,9 @@ class Upgrade:
         if journal is None:
             # A lost final reply is possible. Only perform read-only verification.
             return False
+        if not state.get("journal_digest"):
+            raise Stop("Staging stopped before the firmware journal could be identified. "
+                       "Keep the backups and journal for inspection. Do not restart.")
         if "rollback_prefixes" not in state:
             if hashlib.sha256(journal).hexdigest() != state.get("journal_digest"):
                 raise Stop("Firmware journal changed before rollback. Keep the backups and do not restart.")
@@ -926,7 +929,8 @@ class Upgrade:
             return
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
-                or self.get_default_volume() not in (state.get("fallback"), state.get("original_default"))
+                or (not state.get("stage_only")
+                    and self.get_default_volume() not in (state.get("fallback"), state.get("original_default")))
                 or self.read_policy() != (False, state["policy_digest"])):
             raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
 
@@ -985,28 +989,41 @@ class Upgrade:
         self.backup()
         if self.grow_plan:
             self.grow_stub()
-        if "state: armed" in self.state and self.run("disarm", "--commit"):
-            raise Stop("the startup volume could not be prepared")
-        if self.firmware("--stage", "--commit"):
-            print("\nStaging failed; putting the old firmware back.")
-            self._rollback_staging()
-            raise Stop("the upgrade was not made; the old firmware is back")
-        if self.stage_only:
-            print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
-            return 0
+        # Disarm and staging can each stop after writing the stub. Record
+        # the source first so a retry cannot treat that as a legacy upgrade.
+        if self.read_journal(allow_missing=True) is not None:
+            raise Stop("A firmware journal appeared before staging. Keep the backups and check the pending update.")
         state = {
             "container": self.container,
             "name": self.name,
             "group": self.group,
             "source_firmware": self.old,
             "policy_digest": self.policy_digest,
-            "journal_digest": self.journal_digest(),
+            "stage_only": self.stage_only,
             "original_default": self.default,
             "fallback": self.fallback,
             "switched_default": False,
             "retired_policy": False,
         }
         self.save_state(state)
+        if "state: armed" in self.state and self.run("disarm", "--commit"):
+            raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
+                       f"Check recovery with `{self.cancel_command()}`.")
+        failed = self.firmware("--stage", "--commit")
+        journal = self.read_journal(allow_missing=bool(failed))
+        if journal is not None:
+            state["journal_digest"] = hashlib.sha256(journal).hexdigest()
+            self.save_state(state)
+        if failed:
+            print("\nStaging failed. Checking the original firmware and startup policy.")
+            self.check_restored_policy(state)
+            if self.rollback_needed(state):
+                self._rollback_staging()
+            self.finish_rollback(state)
+            raise Stop("the upgrade was not made; the old firmware is back")
+        if self.stage_only:
+            print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
+            return 0
         try:
             if self.switch_default:
                 print(f'Setting temporary default startup volume to "{self.fallback}" ...')
@@ -1045,7 +1062,7 @@ class Upgrade:
     def cancel(self):
         state = self.load_state()
         if not state:
-            # Older and stage-only upgrades may have just the helper journal.
+            # Older upgrades may have just the helper journal.
             print(f"No recovery record at {self.state_path()}. Only firmware rollback is available. "
                   "If the startup volume changed, retry with the original --backup-dir.")
         if state.get("rollback_verified"):
