@@ -394,6 +394,9 @@ import Foundation
       _ = try MacOSRemoval.resume(journal: roundTrip, installation: installation, now: half)
     }
 
+    precondition(!MacOSRemoval.isEnabled)
+    precondition(MacOSRemoval.disabledMessage.contains("temporarily disabled: see issue #423"))
+    refused("temporarily disabled: see issue #423") { try MacOSRemoval.requireEnabled() }
     precondition(MacOSRemoval.phrase == "remove macos and all its data")
     precondition(MacOSRemoval.confirms("remove macos and all its data"))
     precondition(MacOSRemoval.confirms("  remove macos and all its data "))
