@@ -751,6 +751,7 @@ class Upgrade:
         """Recover a lost helper reply without replaying an already completed rename."""
         retired, digest = self.read_policy()
         if (state.get("container") != self.container or state.get("group") != self.group
+                or state.get("source_firmware", self.old) != self.old
                 or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
                 or self.get_default_volume() != state.get("fallback")):
             raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
@@ -778,6 +779,34 @@ class Upgrade:
             state["retired_policy"] = False
             self.save_state(state)
 
+    def check_restored_policy(self, state):
+        # A retry after a partial undo can legitimately have a shorter journal.
+        # The original policies and the selected startup volume still have to agree.
+        if "policy_digest" not in state:
+            return
+        if (state.get("container") != self.container or state.get("group") != self.group
+                or state.get("source_firmware", self.old) != self.old
+                or self.get_default_volume() not in (state.get("fallback"), state.get("original_default"))
+                or self.read_policy() != (False, state["policy_digest"])):
+            raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
+
+    def verify_rollback(self, state):
+        if "policy_digest" not in state:
+            return
+        # rollback also returns success when its journal is missing. Read the
+        # resulting firmware and both policy bindings before changing the default.
+        self.check_restored_policy(state)
+        result = subprocess.run([self.tool, "inspect", *self.args()], capture_output=True, text=True)
+        report = result.stdout
+        lines = report.splitlines()
+        if (result.returncode or f"volume group {self.group}" not in lines
+                or not re.search(rf"^  version: +{re.escape(self.old)} \([^)]+\)$", report, re.MULTILINE)
+                or not re.search(r"^  boot/active: +[0-9A-F]+ \(same as Preboot\)$", report, re.MULTILINE)
+                or lines.count("    nsih is Preboot's boot/active: yes") != 2
+                or lines.count("    nsih is the Restore bundle's ticket: yes") != 2
+                or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
+            raise Stop("Cannot verify the original firmware after rollback. Keep the backups and do not restart.")
+
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
             raise Stop("the old firmware could not be put back: do not restart; "
@@ -802,6 +831,7 @@ class Upgrade:
             "container": self.container,
             "name": self.name,
             "group": self.group,
+            "source_firmware": self.old,
             "policy_digest": self.policy_digest,
             "journal_digest": self.journal_digest(),
             "original_default": self.default,
@@ -837,6 +867,7 @@ class Upgrade:
             # Roll back firmware first so a rollback failure keeps the fallback
             # default selected rather than pointing back at an un-restored stub.
             self._rollback_staging()
+            self.verify_rollback(state)
             if state["switched_default"] and state["original_default"]:
                 try:
                     self.set_default_volume(state["original_default"])
@@ -857,6 +888,8 @@ class Upgrade:
 
     def cancel(self):
         state = self.load_state()
+        if "policy_action" not in state and not state.get("retired_policy"):
+            self.check_restored_policy(state)
         self.restore_policy(state)
         rc = self.run("rollback", "--commit")
         if rc != 0:
@@ -864,6 +897,7 @@ class Upgrade:
                 "could not put the old firmware back; keeping the current default startup volume "
                 f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
             )
+        self.verify_rollback(state)
         if state.get("switched_default") and state.get("original_default"):
             self.set_default_volume(state["original_default"])
             state["switched_default"] = False

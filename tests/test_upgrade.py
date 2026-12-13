@@ -93,6 +93,18 @@ class FakeEnv:
         self.stub_calls = []
         self.bless_calls = []
         self.events = []
+        self.rollback_report = "\n".join([
+            f"volume group {VGID}",
+            f"  version:         {os_fw} (25G83)",
+            "Recovery:",
+            "  boot/active:     0123456789ABCDEF (same as Preboot)",
+            "LocalPolicy (test, read only):",
+            "    nsih is Preboot's boot/active: yes",
+            "    nsih is the Restore bundle's ticket: yes",
+            "    nsih is Preboot's boot/active: yes",
+            "    nsih is the Restore bundle's ticket: yes",
+            "journal /var/lib/aurora-stub/test.journal: no update in progress",
+        ])
         self.journal = self.tmp / f"{CONTAINER}.journal"
         self.policy_tree = policy_tree()
         self.interrupt = None
@@ -148,6 +160,8 @@ class FakeEnv:
                 self.events.append(("stub", sub))
             if sub == "inspect":
                 text = self.post_grow_inspect_text if (self._grew and self.post_grow_inspect_text) else self.inspect_text
+                if "--container-uuid" in cmd and ("stub", "rollback") in self.events:
+                    return subprocess_result(self.stub_rcs.get("readback", 0), self.rollback_report)
                 return subprocess_result(0, text)
             rc = self.stub_rcs.get(sub, 0)
             if sub == "update-firmware" and "--commit" in cmd and not rc:
@@ -592,8 +606,8 @@ class FlowTests(unittest.TestCase):
             self._run(env, [])
             path = env.backup_dir / f"{CONTAINER}-state.json"
             state = json.loads(path.read_text())
-            for key in ("policy_action", "policy_digest", "journal_digest", "group"):
-                del state[key]
+            for key in ("policy_action", "policy_digest", "journal_digest", "group", "source_firmware"):
+                state.pop(key, None)
             path.write_text(json.dumps(state))
             env.events.clear()
             self.assertEqual(self._run(env, ["--cancel"])[0], 0)
@@ -605,6 +619,67 @@ class FlowTests(unittest.TestCase):
             env = FakeEnv(tmp)
             env.policy_tree += policy_tree("11111111-1111-1111-1111-111111111111", retired=True)
             self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_prepare_failure_keeps_fallback_if_rollback_readback_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})
+            env.rollback_report = env.rollback_report.split("Recovery:")[0]
+            with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                self._run(env, [])
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_cancel_after_interrupted_rollback_checks_the_restored_generation(self):
+        for change in ("new firmware", "active", "ticket", "recovery", "unfinished", "inspect", "policy", "default"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.stub_rcs["rollback"] = 1
+                with self.assertRaises(UG.Stop):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.policy_tree, policy_tree())
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                saved = state.read_bytes()
+                env.stub_rcs.clear()
+                env.journal.unlink()
+                env.events.clear()
+                # The helper returns success for an empty journal, even if the
+                # original boot objects were never restored.
+                bad = {
+                    "new firmware": ("26.6.2", "27.2"),
+                    "active": ("boot/active: yes", "boot/active: NO"),
+                    "ticket": ("ticket: yes", "ticket: NO"),
+                    "recovery": ("same as Preboot", "DIFFERS from Preboot"),
+                    "unfinished": ("no update in progress", "pending"),
+                }
+                if change in bad:
+                    env.rollback_report = env.rollback_report.replace(*bad[change], 1)
+                elif change == "inspect":
+                    env.stub_rcs["readback"] = 1
+                elif change == "policy":
+                    env.policy_tree = policy_tree(content="b")
+                elif change == "default":
+                    env.default_vol = "Third volume"
+                before = env.default_vol
+                with self.assertRaises(UG.Stop):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.default_vol, before)
+                self.assertEqual(state.read_bytes(), saved)
+                self.assertFalse(any(e[0] == "bless-set" for e in env.events))
+
+    def test_cancel_after_lost_final_undo_reply_accepts_restored_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            env.stub_rcs["rollback"] = 1
+            with self.assertRaises(UG.Stop):
+                self._run(env, ["--cancel"])
+            env.journal.unlink()
+            env.stub_rcs.clear()
+            env.events.clear()
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events, [("stub", "rollback"), ("bless-set", "Aurora")])
+            self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
