@@ -182,6 +182,7 @@
     private var installConfConsumed = false
     private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
     private var removalPlan: (ticket: AuroraRemovalTicket, plan: AuroraRemovalPlan, expires: Date)?
+    private var paginationRetirementDeadline: Task<Void, Never>?
 
     public init(
       workingDirectory: URL,
@@ -255,10 +256,27 @@
     /// `delivered` fires once the connection that carried it has closed. A
     /// replacement hold refuses new work until the helper unregisters.
     func retireAfterCompletion(delivered: HelperReplyDelivery = .immediate) {
+      paginationRetirementDeadline?.cancel()
+      paginationRetirementDeadline = nil
       guard selfUninstaller.shouldRetire else { return }
       guard work.beginReplacement(token: UUID().uuidString) else { return }
       retirement.set()
       selfUninstaller.uninstallAfterRemoval(delivered: delivered)
+    }
+
+    /// Keeps the helper available while the app drains remaining paginated log
+    /// pages after a terminal status reply, while preserving bounded cleanup if
+    /// the client disconnects and never returns for the next page.
+    func deferRetirementForLogPagination(
+      timeout: Duration = LaunchdHelperSelfUninstaller.defaultDeliveryDeadline
+    ) {
+      guard selfUninstaller.shouldRetire, !isRetiring else { return }
+      paginationRetirementDeadline?.cancel()
+      paginationRetirementDeadline = Task.detached { [weak self] in
+        try? await Task.sleep(for: timeout, clock: .suspending)
+        guard !Task.isCancelled else { return }
+        await self?.retireAfterCompletion(delivered: .immediate)
+      }
     }
 
     public func recoveryAccount(
@@ -1065,8 +1083,12 @@
         reply(try JSONEncoder().encode(snapshot), nil)
         if snapshot.endsHelperWork {
           let server = server
-          let delivery = delivery
-          Task { await server.retireAfterCompletion(delivered: delivery) }
+          if snapshot.log?.more == true {
+            Task { await server.deferRetirementForLogPagination() }
+          } else {
+            let delivery = delivery
+            Task { await server.retireAfterCompletion(delivered: delivery) }
+          }
         }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))

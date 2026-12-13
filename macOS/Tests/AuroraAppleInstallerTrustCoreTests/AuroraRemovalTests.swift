@@ -1255,6 +1255,48 @@
       XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
     }
 
+    func testPaginatedTerminalStatusKeepsHelperAliveUntilFinalPage() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let uninstaller = RecordingSelfUninstaller()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(reject: false), removalDisks: FakeRemovalDisk(),
+        removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
+      let endpoint = ClosedEngineXPCServiceEndpoint(server: service, version: "28")
+
+      await service.deferRetirementForLogPagination(timeout: .seconds(5))
+      XCTAssertFalse(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 0)
+      let ping = await withCheckedContinuation { c in endpoint.ping { c.resume(returning: $0) } }
+      XCTAssertTrue(ping)
+
+      let finalDelivery = HelperReplyDelivery()
+      await service.retireAfterCompletion(delivered: finalDelivery)
+      XCTAssertTrue(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 1)
+      XCTAssertTrue(try XCTUnwrap(uninstaller.deliveries.first) === finalDelivery)
+    }
+
+    func testPaginatedTerminalStatusRetiresOnBoundedTimeoutIfClientAbandons() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let uninstaller = RecordingSelfUninstaller()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(reject: false), removalDisks: FakeRemovalDisk(),
+        removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
+
+      await service.deferRetirementForLogPagination(timeout: .milliseconds(50))
+      XCTAssertFalse(service.isRetiring)
+      for _ in 0..<100 where uninstaller.calls == 0 {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 1)
+      XCTAssertEqual(uninstaller.deliveries.first?.hasFired, true)
+    }
+
     func testCompletedRemovalPreservesJournalAndAcceptsAnotherRequest() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
