@@ -90,7 +90,8 @@ struct RecoveryHandoffView: View {
         HStack(spacing: Space.m) {
           if let session, session.canShareInstallStats,
             let report = InstallerTelemetry(
-              profile: selection.profileID, allowedProfiles: AuroraInstallationSelection.allProfileIDs)
+              profile: selection.profileID,
+              allowedProfiles: AuroraInstallationSelection.allProfileIDs)
           {
             ShareInstallerStats(report: report).disabled(busy)
             Spacer(minLength: 0)

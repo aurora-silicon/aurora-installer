@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+
 @testable import AuroraAppleInstallerApp
 
 final class InstallerTelemetryTests: XCTestCase {
