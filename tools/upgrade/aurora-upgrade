@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -36,6 +37,7 @@ IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217
         "UniversalMac_27.2_26B123_Restore.ipsw")
 CHOSEN = "/proc/device-tree/chosen/"
 JOURNAL_DIR = "/var/lib/aurora-stub"
+BACKUP_DIR = "/var/lib/aurora-upgrade"
 ISC_TYPE = "69646961-6700-11aa-aa11-00306543ecac"
 APFS_TYPE = "7c3457ef-0000-11aa-aa11-00306543ecac"
 
@@ -80,7 +82,7 @@ Next steps:
   5. Your Mac will restart into Linux on macOS {target} firmware.
 
 To undo everything before visiting Recovery (while still in Linux):
-  sudo aurora-upgrade --cancel
+  {cancel}
 """
 
 STAGE_ONLY_STEPS = """
@@ -89,7 +91,7 @@ starting with the old firmware until the stub's old policy is set aside and
 its Recovery enrolls the new firmware.
 
 To undo staging:
-  sudo aurora-upgrade --cancel
+  {cancel}
 """
 
 
@@ -455,6 +457,15 @@ class Upgrade:
     def args(self):
         return ["--device", self.stub, "--container-uuid", self.container, "--isc", self.isc]
 
+    def cancel_command(self):
+        command = ["sudo", "aurora-upgrade", "--cancel"]
+        if self.backups != BACKUP_DIR:
+            command.extend(["--backup-dir", os.path.join(os.getcwd(), self.backups)])
+        for name, path in (("aurora-stub", self.tool), ("aurora-bless", self.bless), ("apfuse", self.apfuse)):
+            if path != name:
+                command.extend(["--" + name, os.path.join(os.getcwd(), path) if os.sep in path else path])
+        return shlex.join(command)
+
     def state_path(self):
         return f"{self.backups}/{self.container}-state.json"
 
@@ -531,6 +542,17 @@ class Upgrade:
         if "no update in progress" not in self.state:
             raise Stop("an upgrade is already staged; use --cancel to undo it")
         check_stage1_alignment(self.state, TARGET)
+        # A failed default restore leaves state even after the firmware
+        # journal is gone. Starting again would lose the original selection.
+        try:
+            os.lstat(self.state_path())
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise Stop(f"Cannot check for a previous upgrade at {self.state_path()}: {e}") from e
+        else:
+            raise Stop(f"A previous upgrade still has a recovery record at {self.state_path()}. "
+                       "Check that upgrade before starting another. Keep the backups.")
         self.check_space()
         retired, self.policy_digest = self.read_policy()
         if retired:
@@ -841,6 +863,29 @@ class Upgrade:
                 or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
             raise Stop("Cannot verify the original firmware after rollback. Keep the backups and do not restart.")
 
+    def finish_rollback(self, state):
+        # The last startup selection write can fail or lose its reply.
+        # Record verified completion first so retry cannot undo a later update.
+        self.verify_rollback(state)
+        if "policy_digest" in state and not state.get("rollback_verified"):
+            state["rollback_verified"] = True
+            self.save_state(state)
+        original = state.get("original_default")
+        if state.get("switched_default") and original:
+            current = self.get_default_volume() if state.get("rollback_verified") else None
+            if current is not None and current not in (state.get("fallback"), original):
+                raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
+            if current != original:
+                try:
+                    self.set_default_volume(original)
+                except Stop as restore_err:
+                    raise Stop(
+                        f'The old firmware is back. The installer could not restore default startup volume '
+                        f'to "{original}" ({restore_err}). See the recovery state kept '
+                        f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
+                    ) from restore_err
+        self.remove_state()
+
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
             raise Stop("the old firmware could not be put back: do not restart; "
@@ -859,7 +904,7 @@ class Upgrade:
             self._rollback_staging()
             raise Stop("the upgrade was not made; the old firmware is back")
         if self.stage_only:
-            print(STAGE_ONLY_STEPS.format(target=TARGET))
+            print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
             return 0
         state = {
             "container": self.container,
@@ -901,27 +946,24 @@ class Upgrade:
             # Roll back firmware first so a rollback failure keeps the fallback
             # default selected rather than pointing back at an un-restored stub.
             self._rollback_staging()
-            self.verify_rollback(state)
-            if state["switched_default"] and state["original_default"]:
-                try:
-                    self.set_default_volume(state["original_default"])
-                    state["switched_default"] = False
-                    self.save_state(state)
-                except Stop as restore_err:
-                    raise Stop(
-                        f'the old firmware is back, but could not restore default startup volume '
-                        f'to "{state["original_default"]}" ({restore_err}); recovery state kept '
-                        f'in {self.state_path()}. Run `sudo aurora-upgrade --cancel` to finish restoring.'
-                    )
-            self.remove_state()
+            self.finish_rollback(state)
             if self.switch_default:
                 raise Stop("the upgrade was not made; the old firmware and startup volume are back")
             raise Stop("the upgrade was not made; the old firmware is back")
-        print(RECOVERY_STEPS.format(name=self.name, target=TARGET))
+        print(RECOVERY_STEPS.format(name=self.name, target=TARGET, cancel=self.cancel_command()))
         return 0
 
     def cancel(self):
         state = self.load_state()
+        if not state:
+            # Older and stage-only upgrades may have just the helper journal.
+            print(f"No recovery record at {self.state_path()}. Only firmware rollback is available. "
+                  "If the startup volume changed, retry with the original --backup-dir.")
+        if state.get("rollback_verified"):
+            if "policy_digest" not in state or "policy_action" in state or state.get("retired_policy"):
+                raise Stop("Inconsistent recovery record. Keep the backups and do not restart.")
+            self.finish_rollback(state)
+            return 0
         if "policy_action" not in state and not state.get("retired_policy"):
             self.check_restored_policy(state)
         self.restore_policy(state)
@@ -931,12 +973,7 @@ class Upgrade:
                 "could not put the old firmware back; keeping the current default startup volume "
                 f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
             )
-        self.verify_rollback(state)
-        if state.get("switched_default") and state.get("original_default"):
-            self.set_default_volume(state["original_default"])
-            state["switched_default"] = False
-            self.save_state(state)
-        self.remove_state()
+        self.finish_rollback(state)
         return 0
 
     def dry_run(self):
@@ -958,7 +995,7 @@ def main(argv=None):
     p.add_argument("--apfuse", default="apfuse")
     p.add_argument("--ipsw", default=IPSW)
     p.add_argument("--basesystem", help="a decrypted BaseSystem image")
-    p.add_argument("--backup-dir", default="/var/lib/aurora-upgrade")
+    p.add_argument("--backup-dir", default=BACKUP_DIR)
     p.add_argument("--fallback", help="temporary default startup volume during Recovery (single-stub Macs)")
     p.add_argument("--grow-stub", action="store_true",
                    help="if the stub container lacks free space for staging, grow (or relocate+grow) it in place "
