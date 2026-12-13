@@ -195,6 +195,41 @@ def policy_snapshot(listing, group):
     return saved in roots, digest
 
 
+def restored_policy_pairs(report):
+    """Require both bindings on each role in each reported policy generation."""
+    # The inventory digest separately verifies full file names and hashes.
+    # inspect abbreviates the name and adds headings for multiple generations.
+    sections = re.split(r"^LocalPolicy \(.*?, read only\):$", report, flags=re.MULTILINE)
+    if len(sections) != 2:
+        return False
+    policy = sections[1].lstrip("\n")
+    policy = re.split(r"^\S", policy, maxsplit=1, flags=re.MULTILINE)[0]
+    generation = None
+    roles = []
+    checks = ["    nsih is Preboot's boot/active: yes", "    nsih is the Restore bundle's ticket: yes"]
+    for line in policy.splitlines():
+        if line.startswith("  generation "):
+            header = re.fullmatch(r"  generation ([0-9a-fA-F]{16})…:", line)
+            if not header or (generation is not None and roles != [checks, checks]):
+                return False
+            generation = header[1].lower()
+            roles = []
+        elif line.startswith(("  boot", "  recovery")):
+            role = re.fullmatch(r"  (boot|recovery) policy ([0-9a-fA-F]{16})…", line)
+            if not role or len(roles) >= 2 or role[1] != ("boot", "recovery")[len(roles)]:
+                return False
+            if generation is None:
+                generation = role[2].lower()
+            if role[2].lower() != generation:
+                return False
+            roles.append([])
+        elif line.startswith("    nsih is "):
+            if not roles:
+                return False
+            roles[-1].append(line)
+    return roles == [checks, checks]
+
+
 def parse_container_space(inspect_text):
     """Return (total_mb, free_mb) from `aurora-stub inspect` output, or (None, None)."""
     for raw in inspect_text.splitlines():
@@ -802,8 +837,7 @@ class Upgrade:
         if (result.returncode or f"volume group {self.group}" not in lines
                 or not re.search(rf"^  version: +{re.escape(self.old)} \([^)]+\)$", report, re.MULTILINE)
                 or not re.search(r"^  boot/active: +[0-9A-F]+ \(same as Preboot\)$", report, re.MULTILINE)
-                or lines.count("    nsih is Preboot's boot/active: yes") != 2
-                or lines.count("    nsih is the Restore bundle's ticket: yes") != 2
+                or not restored_policy_pairs(report)
                 or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
             raise Stop("Cannot verify the original firmware after rollback. Keep the backups and do not restart.")
 

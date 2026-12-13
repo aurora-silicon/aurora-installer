@@ -99,8 +99,10 @@ class FakeEnv:
             "Recovery:",
             "  boot/active:     0123456789ABCDEF (same as Preboot)",
             "LocalPolicy (test, read only):",
+            "  boot policy 1111111111111111…",
             "    nsih is Preboot's boot/active: yes",
             "    nsih is the Restore bundle's ticket: yes",
+            "  recovery policy 1111111111111111…",
             "    nsih is Preboot's boot/active: yes",
             "    nsih is the Restore bundle's ticket: yes",
             "journal /var/lib/aurora-stub/test.journal: no update in progress",
@@ -666,6 +668,44 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(env.default_vol, before)
                 self.assertEqual(state.read_bytes(), saved)
                 self.assertFalse(any(e[0] == "bless-set" for e in env.events))
+
+    def test_cancel_checks_each_generation_before_restoring_default(self):
+        # Newer helpers report every generation. Counting two positive
+        # answers across the entire listing can combine unrelated policies.
+        for case in ("split", "wrong role", "wrong name", "mismatch", "both valid"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.events.clear()
+                report = env.rollback_report
+                start = report.index("  boot policy")
+                end = report.index("journal ")
+                pair = report[start:end]
+                boot, recovery = pair.split("  recovery policy ")
+                recovery = "  recovery policy " + recovery
+                other = pair.replace("1111111111111111", "2222222222222222")
+                if case == "wrong role":
+                    policies = boot + boot
+                elif case == "wrong name":
+                    policies = boot + recovery.replace("1111111111111111", "2222222222222222")
+                else:
+                    first = "  generation 1111111111111111…:\n"
+                    second = "  generation 2222222222222222…:\n"
+                    if case == "split":
+                        pair = boot + "  recovery: none\n"
+                        other = "  boot: none\n" + other[other.index("  recovery policy "):]
+                    if case == "mismatch":
+                        other = other.replace(": yes", ": NO")
+                    policies = first + pair + second + other
+                env.rollback_report = report[:start] + policies + report[end:]
+                if case == "both valid":
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.default_vol, "Aurora")
+                else:
+                    with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.default_vol, "Macintosh HD")
+                    self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
     def test_cancel_after_lost_final_undo_reply_accepts_restored_files(self):
         with tempfile.TemporaryDirectory() as tmp:
