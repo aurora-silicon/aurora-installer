@@ -15,6 +15,18 @@ sudo aurora-upgrade --cancel                 # restore old policy, startup volum
 
 ## How it works
 
+### Interrupted preparation
+
+The preflight uses `apfuse info` and `apfuse walk` to check the iSCPreboot policy files. Install `apfuse` alongside `aurora-stub` before you start.
+
+Before you enter Recovery, run `sudo aurora-upgrade --cancel` from the original Linux session to undo a staged upgrade. Use the same backup directory you selected for the upgrade. If cancellation itself stops during a policy rename, you can repeat the command in that session.
+
+For new upgrades the installer records each intended rename before asking the helper to move the policy. On retry it checks the volume group, file hashes, firmware journal and current startup selection. If the original policy is already back in place, cancellation proceeds directly to firmware rollback. It restores the original startup selection last. Upgrades started with an earlier installer lack these records and retain the earlier cancellation behavior.
+
+If the policy inventory is ambiguous or the journal or default has changed, keep the fallback selected and preserve the backups and journal for inspection. After Recovery has started, do not cancel or restore an earlier policy. A saved policy alongside a replacement blocks a new upgrade until the earlier upgrade is accounted for. Do not delete the saved policy to make the check pass.
+
+### Upgrade steps
+
 1. Verifies the Mac's system firmware meets the `27.2` floor, the current stub
    is older than `27.2`, the bootloader is 16 KiB aligned, the stub container
    has enough free space (or plans an in-place grow / relocate-and-grow into an
@@ -30,8 +42,8 @@ sudo aurora-upgrade --cancel                 # restore old policy, startup volum
 4. On a single-stub Mac, temporarily switches the default startup volume to
    macOS (or `--fallback`) and sets aside the stub's old boot policy
    (`aurora-stub policy-retire --from-this-stub --commit`) so Recovery can
-   create a fresh `27.2` policy and enroll the bootloader. If any step fails,
-   the original default startup volume and old firmware are restored
+   create a fresh `27.2` policy and enroll the bootloader. If preparation fails,
+   the installer checks whether it can restore the old state
    automatically.
 5. Prints numbered instructions for Recovery, including creating the new `27.2`
    `LocalPolicy` (`bless --mount "/Volumes/<stub>" --setBoot` or Startup Disk)

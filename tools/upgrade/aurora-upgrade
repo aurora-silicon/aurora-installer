@@ -35,6 +35,7 @@ APFS_BLOCK_SIZE = 4096
 IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
         "UniversalMac_27.2_26B123_Restore.ipsw")
 CHOSEN = "/proc/device-tree/chosen/"
+JOURNAL_DIR = "/var/lib/aurora-stub"
 ISC_TYPE = "69646961-6700-11aa-aa11-00306543ecac"
 APFS_TYPE = "7c3457ef-0000-11aa-aa11-00306543ecac"
 
@@ -157,6 +158,41 @@ def check_stage1_alignment(inspect_text, target=TARGET):
                 f"macOS {target} refuses non-16 KiB-aligned bootloaders. "
                 "Update and enroll a 16 KiB-aligned bootloader first. Nothing was changed."
             )
+
+
+def policy_snapshot(listing, group):
+    """Hash the policy inventory, ignoring only the target directory rename."""
+    live = f"/{group}/LocalPolicy".casefold()
+    saved = live + ".before-upgrade"
+    roots, files = set(), {}
+    for row in listing.splitlines():
+        fields = row.split("\t")
+        path = fields[0].casefold()
+        parts = path.split("/")
+        if len(parts) < 3 or parts[2] not in ("localpolicy", "localpolicy.before-upgrade"):
+            continue
+        root = "/".join(parts[:3])
+        if root in (live, saved):
+            roots.add(root)
+            path = live + path[len(root):]
+        if len(fields) != 12:
+            raise Stop("Incomplete startup policy listing. Keep the backup and do not restart.")
+        if len(parts) == 3 and fields[1] == "d":
+            continue
+        if (fields[1] != "f" or not re.fullmatch(r"[0-9a-f]{64}", fields[-1])
+                or not fields[6].isdigit() or int(fields[6]) == 0):
+            raise Stop("Cannot verify a startup policy file. Keep the backup and do not restart.")
+        if path in files:
+            raise Stop("Ambiguous saved startup policy. Keep the backup and do not restart.")
+        files[path] = fields[-1]
+    if len(roots) != 1:
+        raise Stop("Missing or ambiguous saved startup policy. Keep the backup and do not restart.")
+    # The target must have a matching main and Recovery pair in one generation.
+    if not any(re.fullmatch(re.escape(live) + r"/[0-9a-f]{96}\.img4", path)
+               and path[:-5] + ".recovery.img4" in files for path in files):
+        raise Stop("The startup policy pair is incomplete. Keep the backup and do not restart.")
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    return saved in roots, digest
 
 
 def parse_container_space(inspect_text):
@@ -393,7 +429,17 @@ class Upgrade:
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.state_path())
+        self.sync_state_dir()
+
+    def sync_state_dir(self):
+        fd = os.open(self.backups, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def load_state(self):
         try:
@@ -405,6 +451,7 @@ class Upgrade:
     def remove_state(self):
         try:
             os.remove(self.state_path())
+            self.sync_state_dir()
         except FileNotFoundError:
             pass
 
@@ -450,6 +497,9 @@ class Upgrade:
             raise Stop("an upgrade is already staged; use --cancel to undo it")
         check_stage1_alignment(self.state, TARGET)
         self.check_space()
+        retired, self.policy_digest = self.read_policy()
+        if retired:
+            raise Stop("This volume already has a saved startup policy. Verify the previous upgrade first.")
         if not self.stage_only:
             self.default = self.get_default_volume()
             volumes = self.list_volumes()
@@ -673,6 +723,61 @@ class Upgrade:
         if input("Type UPGRADE to go on, anything else to stop: ").strip() != "UPGRADE":
             raise Stop("stopped. Nothing was changed.")
 
+    def read_policy(self):
+        try:
+            info = out(self.apfuse, "info", self.isc)
+            slots = re.findall(r"^volume slot ([0-9]+): iSCPreboot$", info, re.MULTILINE)
+            if len(slots) != 1:
+                raise Stop("Cannot identify the iSCPreboot volume for startup policy checks.")
+            listing = out(self.apfuse, "walk", "--no-xattrs", f"--volume={slots[0]}", self.isc)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise Stop(f"Cannot read startup policies via {self.apfuse}.") from e
+        return policy_snapshot(listing, self.group)
+
+    def journal_digest(self):
+        # aurora-stub's default journal is scoped to the APFS container.
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", self.container):
+            raise Stop("Cannot identify the firmware journal.")
+        try:
+            with open(os.path.join(JOURNAL_DIR, self.container + ".journal"), "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise Stop("Cannot read the firmware journal. Keep the fallback selected.") from e
+        if not data:
+            raise Stop("Empty firmware journal. Keep the fallback selected.")
+        return hashlib.sha256(data).hexdigest()
+
+    def reconcile_policy(self, state):
+        """Recover a lost helper reply without replaying an already completed rename."""
+        retired, digest = self.read_policy()
+        if (state.get("container") != self.container or state.get("group") != self.group
+                or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
+                or self.get_default_volume() != state.get("fallback")):
+            raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
+        if retired and state["policy_action"] == "check":
+            raise Stop("Another operation set aside the startup policy. Keep the fallback selected.")
+        return retired
+
+    def restore_policy(self, state):
+        if "policy_action" in state:
+            if state["policy_action"] not in ("check", "retire", "retired", "restore"):
+                raise Stop("Unknown startup policy operation. Keep the fallback selected.")
+            if self.reconcile_policy(state):
+                state["policy_action"] = "restore"
+                self.save_state(state)
+                if self.run("policy-restore", "--commit") or self.reconcile_policy(state):
+                    raise Stop("Could not verify startup policy restoration. Do not restart.")
+            state.pop("policy_action")
+            state["retired_policy"] = False
+            self.save_state(state)
+        elif state.get("retired_policy"):
+            # Compatibility with state written before durable rename intents.
+            if self.run("policy-restore", "--commit"):
+                raise Stop("could not restore the old startup policy; do not restart; "
+                           f"the backups are in {self.backups}")
+            state["retired_policy"] = False
+            self.save_state(state)
+
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
             raise Stop("the old firmware could not be put back: do not restart; "
@@ -696,6 +801,9 @@ class Upgrade:
         state = {
             "container": self.container,
             "name": self.name,
+            "group": self.group,
+            "policy_digest": self.policy_digest,
+            "journal_digest": self.journal_digest(),
             "original_default": self.default,
             "fallback": self.fallback,
             "switched_default": False,
@@ -710,12 +818,22 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.set_default_volume(self.fallback)
-            if self.run("policy-retire", "--from-this-stub", "--commit"):
+            # Do not claim a retirement already performed by another process.
+            state["policy_action"] = "check"
+            self.save_state(state)
+            self.reconcile_policy(state)
+            state["policy_action"] = "retire"
+            self.save_state(state)
+            if (self.run("policy-retire", "--from-this-stub", "--commit")
+                    or not self.reconcile_policy(state)):
                 raise Stop("could not prepare the startup policy for Recovery")
+            state["policy_action"] = "retired"
             state["retired_policy"] = True
             self.save_state(state)
         except Stop as e:
-            print(f"\nPrepare step failed ({e}); putting everything back.")
+            print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")
+            if state.get("policy_action"):
+                self.restore_policy(state)
             # Roll back firmware first so a rollback failure keeps the fallback
             # default selected rather than pointing back at an un-restored stub.
             self._rollback_staging()
@@ -739,12 +857,7 @@ class Upgrade:
 
     def cancel(self):
         state = self.load_state()
-        if state.get("retired_policy"):
-            if self.run("policy-restore", "--commit"):
-                raise Stop("could not restore the old startup policy; do not restart; "
-                           f"the backups are in {self.backups}")
-            state["retired_policy"] = False
-            self.save_state(state)
+        self.restore_policy(state)
         rc = self.run("rollback", "--commit")
         if rc != 0:
             raise Stop(

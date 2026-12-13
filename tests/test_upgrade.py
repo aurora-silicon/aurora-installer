@@ -55,6 +55,14 @@ def sample_inspect(
     ])
 
 
+def policy_tree(group=VGID, *, retired=False, content="a"):
+    root = f"/{group}/LocalPolicy" + (".before-upgrade" if retired else "")
+    rows = [f"{root}\td\t0755\t0\t0\t3\t0\t1\t1\t1\t0\t-\n"]
+    for part in (".img4", ".recovery.img4", ".fuos.im4m"):
+        rows.append(f"{root}/{'1' * 96}{part}\tf\t0644\t0\t0\t1\t64\t1\t1\t1\t1\t{content * 64}\n")
+    return "".join(rows)
+
+
 class FakeEnv:
     def __init__(
         self,
@@ -85,6 +93,9 @@ class FakeEnv:
         self.stub_calls = []
         self.bless_calls = []
         self.events = []
+        self.journal = self.tmp / f"{CONTAINER}.journal"
+        self.policy_tree = policy_tree()
+        self.interrupt = None
         self.get_boot_queue = []
         self.set_boot_fail_on = set()
         self.parent_disk = None
@@ -96,6 +107,10 @@ class FakeEnv:
         self._grew = False
 
     def fake_out(self, *cmd):
+        if cmd == ("apfuse", "info", str(self.isc_img)):
+            return "volume slot 2: iSCPreboot\n"
+        if cmd == ("apfuse", "walk", "--no-xattrs", "--volume=2", str(self.isc_img)):
+            return self.policy_tree
         if cmd[0] == "lsblk":
             if "PKNAME" in cmd:
                 if self.parent_disk:
@@ -135,6 +150,17 @@ class FakeEnv:
                 text = self.post_grow_inspect_text if (self._grew and self.post_grow_inspect_text) else self.inspect_text
                 return subprocess_result(0, text)
             rc = self.stub_rcs.get(sub, 0)
+            if sub == "update-firmware" and "--commit" in cmd and not rc:
+                self.journal.write_bytes(b"staged")
+            if sub in ("policy-retire", "policy-restore") and not rc:
+                if self.interrupt == (sub, "before"):
+                    raise KeyboardInterrupt
+                retire = sub == "policy-retire"
+                if self.policy_tree != policy_tree(retired=not retire):
+                    return subprocess_result(1, "")
+                self.policy_tree = policy_tree(retired=retire)
+                if self.interrupt == (sub, "after"):
+                    raise KeyboardInterrupt
             return subprocess_result(rc, "")
         if cmd[0] == "aurora-bless":
             self.bless_calls.append(list(cmd))
@@ -300,6 +326,7 @@ class FlowTests(unittest.TestCase):
         orig_chosen = UG.chosen
         with (
             mock.patch.object(UG.os, "geteuid", return_value=0),
+            mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
             mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
@@ -477,6 +504,107 @@ class FlowTests(unittest.TestCase):
             self.assertIn("old firmware could not be put back", str(ctx.exception))
             self.assertEqual(env.default_vol, "Macintosh HD")
             self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_cancel_recovers_on_each_side_of_both_policy_renames(self):
+        for command in ("policy-retire", "policy-restore"):
+            for when in ("before", "after"):
+                with self.subTest(command=command, when=when), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    if command == "policy-restore":
+                        self._run(env, [])
+                    env.interrupt = command, when
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run(env, [] if command == "policy-retire" else ["--cancel"])
+                    self.assertEqual(env.default_vol, "Macintosh HD")
+                    saved = env.policy_tree == policy_tree(retired=True)
+                    env.interrupt = None
+                    env.events.clear()
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    expected = [("stub", "policy-restore")] if saved else []
+                    self.assertEqual(env.events, expected + [("stub", "rollback"), ("bless-set", "Aurora")])
+                    self.assertEqual(env.policy_tree, policy_tree())
+                    self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_cancel_keeps_fallback_when_retirement_is_uncertain(self):
+        for change in ("both", "missing", "different", "unreadable", "journal", "default", "sibling"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.interrupt = "policy-retire", "after"
+                with self.assertRaises(KeyboardInterrupt):
+                    self._run(env, [])
+                env.interrupt = None
+                env.events.clear()
+                if change == "both":
+                    env.policy_tree += policy_tree(content="b")
+                elif change == "missing":
+                    env.policy_tree = ""
+                elif change == "different":
+                    env.policy_tree = policy_tree(retired=True, content="b")
+                elif change == "unreadable":
+                    env.policy_tree = env.policy_tree.replace("a" * 64, "unreadable")
+                elif change == "journal":
+                    env.journal.write_bytes(b"later update")
+                elif change == "default":
+                    env.default_vol = "Third volume"
+                else:
+                    env.policy_tree += policy_tree("11111111-1111-1111-1111-111111111111")
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                previous = state.read_bytes()
+                with self.assertRaises(UG.Stop):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.events, [])
+                self.assertEqual(state.read_bytes(), previous)
+
+    def test_saved_target_policy_stops_before_growth_or_backup(self):
+        for args in (["--check"], ["--stage-only"], ["--grow-stub"], []):
+            for saved in (policy_tree(retired=True), policy_tree(retired=True).splitlines(True)[0]):
+                with self.subTest(args=args, saved=saved), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    env.policy_tree += saved
+                    with self.assertRaisesRegex(UG.Stop, "saved startup policy"):
+                        self._run(env, args)
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(env.bless_calls, [])
+                    self.assertFalse(env.backup_dir.exists())
+
+    def test_external_retirement_between_check_and_prepare_is_not_ours_to_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            run = env.fake_run
+
+            def external_retire(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[1] == "--set-boot":
+                    env.policy_tree = policy_tree(retired=True)
+                return result
+
+            env.fake_run = external_retire
+            with self.assertRaisesRegex(UG.Stop, "Another operation"):
+                self._run(env, [])
+            with self.assertRaisesRegex(UG.Stop, "Another operation"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [("stub", "update-firmware"), ("bless-set", "Macintosh HD")])
+            self.assertEqual(env.default_vol, "Macintosh HD")
+
+    def test_legacy_state_still_cancels_before_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            path = env.backup_dir / f"{CONTAINER}-state.json"
+            state = json.loads(path.read_text())
+            for key in ("policy_action", "policy_digest", "journal_digest", "group"):
+                del state[key]
+            path.write_text(json.dumps(state))
+            env.events.clear()
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events, [("stub", "policy-restore"), ("stub", "rollback"),
+                                         ("bless-set", "Aurora")])
+
+    def test_sibling_saved_policy_does_not_block_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.policy_tree += policy_tree("11111111-1111-1111-1111-111111111111", retired=True)
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
 
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
