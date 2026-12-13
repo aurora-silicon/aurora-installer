@@ -20,7 +20,15 @@ helper="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
 [[ $(/usr/bin/lipo -archs "$helper") == "arm64" ]] || exit 1
 [[ $(/usr/bin/lipo -archs "$app/Contents/MacOS/AuroraInstaller") == "arm64" ]] || exit 1
 helper_requirement=$(private_code_requirement "$helper" "$INSTALLER_HELPER_IDENTIFIER")
-[[ $(/usr/bin/plutil -extract helper_code_signing_requirement raw -o - "$app/Contents/Resources/Release/release.json") == "$helper_requirement" ]] || exit 1
+release_dir="$app/Contents/Resources/Release"
+[[ -f "$release_dir/release.json" ]] || {
+  echo "Missing root release descriptor: $release_dir/release.json" >&2
+  exit 1
+}
+for descriptor in "$release_dir/release.json" "$release_dir/Profiles/"*/release.json; do
+  [[ -f $descriptor ]] || continue
+  [[ $(/usr/bin/plutil -extract helper_code_signing_requirement raw -o - "$descriptor") == "$helper_requirement" ]] || exit 1
+done
 [[ $(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist") == "never" ]] || exit 1
 /usr/bin/codesign --verify --strict -R="$app_requirement" "$app"
 /usr/bin/codesign --verify --strict -R="$helper_requirement" "$helper"
@@ -30,20 +38,12 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/root/Applications" "$work/root/Library/LaunchDaemons" "$work/root/Library/PrivilegedHelperTools" "$work/scripts"
 /usr/bin/ditto "$app" "$work/root/Applications/$INSTALLER_APP_NAME.app"
-/usr/bin/install -m 755 "$helper" "$work/root/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER"
+staged_app="$work/root/Applications/$INSTALLER_APP_NAME.app"
 plist="$work/root/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
-python3 - "$plist" "$app_requirement" "$INSTALLER_HELPER_IDENTIFIER" <<'PY'
-import plistlib
-import sys
-with open(sys.argv[1], 'wb') as output:
-    plistlib.dump({
-        'Label': sys.argv[3],
-        'Program': '/Library/PrivilegedHelperTools/' + sys.argv[3],
-        'MachServices': {sys.argv[3]: True},
-        'UserName': 'root',
-        'EnvironmentVariables': {'OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT': sys.argv[2]},
-    }, output)
-PY
+/bin/bash "$root/Packaging/pkg/derive-daemon-plist" "$staged_app" "$plist" \
+  "$work/root/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER" >/dev/null
+/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+  -string "$app_requirement" "$plist"
 /bin/bash "$root/Packaging/private-test/render-identity.sh" "$root/Packaging/private-test/scripts/preinstall" "$work/scripts/preinstall"
 /bin/bash "$root/Packaging/private-test/render-identity.sh" "$root/Packaging/private-test/scripts/postinstall" "$work/postinstall.template"
 plist_digest=$(/usr/bin/shasum -a 256 "$plist")

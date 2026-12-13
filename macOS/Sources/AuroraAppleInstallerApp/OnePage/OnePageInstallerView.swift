@@ -862,8 +862,8 @@ struct EncryptDiskToggle: View {
       .controlSize(.regular)
       .font(InstallerTheme.body)
       .disabled(!enabled)
-      // One help paragraph: the password, and that nothing else unlocks the disk.
-      Text(PlainLanguage.encryptLinuxDiskPassword + " " + PlainLanguage.encryptLinuxDiskNoRecovery)
+      // One help paragraph: the password, and the recovery key shown once after setup.
+      Text(PlainLanguage.encryptLinuxDiskPassword + " " + PlainLanguage.encryptLinuxDiskRecoveryKey)
         .auroraHelpText()
         .padding(.leading, Space.l)
     }
@@ -1133,21 +1133,36 @@ struct InstallPanel: View {
         }
         VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
           ForEach(Array(progress.stepLabels.enumerated()), id: \.offset) { index, label in
-            HStack(spacing: Space.m) {
+            let isActive = index == progress.stepIndex && !done(index)
+            HStack(alignment: .top, spacing: Space.m) {
               stepMark(index).frame(width: 18, height: 18).accessibilityHidden(true)
-              Text(label).font(
-                InstallerTheme.body.weight(index == progress.stepIndex ? .medium : .regular)
-              )
-              .foregroundStyle(
-                index <= progress.stepIndex ? InstallerTheme.text : InstallerTheme.secondaryText)
+              VStack(alignment: .leading, spacing: Space.xxs) {
+                Text(label).font(
+                  InstallerTheme.body.weight(index == progress.stepIndex ? .medium : .regular)
+                )
+                .foregroundStyle(
+                  index <= progress.stepIndex ? InstallerTheme.text : InstallerTheme.secondaryText)
+                if isActive, let detail = progress.statusDetail, !detail.isEmpty {
+                  Text(detail)
+                    .font(InstallerTheme.detail)
+                    .foregroundStyle(.secondary)
+                }
+              }
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(stepState(index))
           }
         }
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-          Text("\(elapsed(at: context.date)) elapsed").monospacedDigit()
-            .font(InstallerTheme.detail).foregroundStyle(.secondary)
+          VStack(alignment: .leading, spacing: Space.s) {
+            Text("\(elapsed(at: context.date)) elapsed").monospacedDigit()
+              .font(InstallerTheme.detail).foregroundStyle(.secondary)
+            if progress.showsResizeSlowReassurance(at: context.date) {
+              Text(PlainLanguage.installResizeSlowReassurance)
+                .auroraHelpText()
+                .frame(maxWidth: 420, alignment: .leading)
+            }
+          }
         }
         // The activity log is for when something is wrong.
         if progress.degraded {

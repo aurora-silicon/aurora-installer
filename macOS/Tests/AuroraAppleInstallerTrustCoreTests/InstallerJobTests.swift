@@ -225,6 +225,200 @@
         try jobs.abandon(InstallerJobAbandonRequest(ticket: unadmitted.ticket), initiatingUID: 501))
     }
 
+    func testPriorBootInterruptedJobDoesNotDeadlockHelperWorkStateAndCanBeAbandoned() throws {
+      let root = try workspace()
+      let request = try request()
+      let first = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-session-1" })
+      XCTAssertTrue(try first.begin(request, initiatingUID: 501))
+      let packageURL = root.appendingPathComponent(
+        "imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: packageURL, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let package = ImportedEngineHandoffPackage(
+        packageURL: packageURL, manifestURL: packageURL, requestURL: packageURL,
+        identityURL: packageURL, metadataURL: packageURL, payloadURL: packageURL,
+        bindingDigest: request.ticket.bindingDigest,
+        planDigest: String(repeating: "a", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try first.admitted(request.ticket.identifier, package: package)
+
+      // After a reboot, the interrupted record stays visible for audit but
+      // never locks HelperWorkState.
+      let work = HelperWorkState()
+      let restarted = InstallerJobRegistry(
+        workingDirectory: root, work: work, abandonEligibility: { _ in false },
+        currentBootSessionUUID: { "boot-session-2" })
+      XCTAssertTrue(work.isIdle)
+      XCTAssertTrue(work.beginReplacement(token: "replacement"))
+      work.cancelReplacement(token: "replacement")
+
+      let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
+      let snapshot = try restarted.status(status, initiatingUID: 501)
+      XCTAssertEqual(snapshot.phase, .interrupted)
+      XCTAssertEqual(snapshot.startOverAvailable, true)
+
+      // Abandoning a prior-boot interrupted record must not release an
+      // unrelated HelperWorkState hold.
+      try work.beginJob()
+      XCTAssertEqual(
+        try restarted.abandon(
+          InstallerJobAbandonRequest(ticket: request.ticket), initiatingUID: 501)?.path,
+        packageURL.path)
+      XCTAssertFalse(work.isIdle, "unrelated work hold must stay intact")
+      work.endJob()
+
+      // Once abandoned, a new installation job starts cleanly.
+      XCTAssertTrue(try restarted.begin(try self.request(), initiatingUID: 501))
+    }
+
+    func testLegacyInterruptedRecordFallsBackToBootTimeAndFailsClosedWithoutBootInfo() throws {
+      let root = try workspace()
+      let request = try request()
+      let first = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { nil })
+      XCTAssertTrue(try first.begin(request, initiatingUID: 501))
+
+      // Verify the saved record has no bootSessionUUID (legacy format: 1).
+      let recordURL = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(request.ticket.identifier.uuidString.lowercased() + ".json")
+      let saved = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
+      XCTAssertNil(saved["bootSessionUUID"])
+
+      // Without boot session UUID or boot time, fail closed as same-boot.
+      let unknownBootWork = HelperWorkState()
+      let unknownBoot = InstallerJobRegistry(
+        workingDirectory: root, work: unknownBootWork,
+        currentBootSessionUUID: { nil }, currentBootTime: { nil })
+      XCTAssertFalse(unknownBootWork.isIdle)
+      XCTAssertEqual(
+        try unknownBoot.status(
+          InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501
+        ).startOverAvailable, false)
+
+      // Created after boot time -> same boot -> holds work.
+      let sameBootWork = HelperWorkState()
+      let sameBoot = InstallerJobRegistry(
+        workingDirectory: root, work: sameBootWork,
+        currentBootSessionUUID: { "boot-session-2" },
+        currentBootTime: { Date().addingTimeInterval(-3600) })
+      XCTAssertFalse(sameBootWork.isIdle)
+      XCTAssertEqual(
+        try sameBoot.status(
+          InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501
+        ).startOverAvailable, false)
+
+      // Created before boot time -> prior boot -> idle work and abandonable.
+      let priorBootWork = HelperWorkState()
+      let priorBoot = InstallerJobRegistry(
+        workingDirectory: root, work: priorBootWork,
+        currentBootSessionUUID: { "boot-session-2" },
+        currentBootTime: { Date().addingTimeInterval(60) })
+      XCTAssertTrue(priorBootWork.isIdle)
+      XCTAssertEqual(
+        try priorBoot.status(
+          InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501
+        ).startOverAvailable, true)
+      XCTAssertNil(
+        try priorBoot.abandon(
+          InstallerJobAbandonRequest(ticket: request.ticket), initiatingUID: 501))
+    }
+
+    func testSameBootInterruptedJobHoldsWorkUntilUnlockedAbandonReleasesIt() throws {
+      let root = try workspace()
+      let request = try request()
+      let first = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-session-1" })
+      XCTAssertTrue(try first.begin(request, initiatingUID: 501))
+      let packageURL = root.appendingPathComponent(
+        "imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: packageURL, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let package = ImportedEngineHandoffPackage(
+        packageURL: packageURL, manifestURL: packageURL, requestURL: packageURL,
+        identityURL: packageURL, metadataURL: packageURL, payloadURL: packageURL,
+        bindingDigest: request.ticket.bindingDigest,
+        planDigest: String(repeating: "a", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try first.admitted(request.ticket.identifier, package: package)
+
+      final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored = false
+        var value: Bool {
+          get { lock.withLock { stored } }
+          set { lock.withLock { stored = newValue } }
+        }
+      }
+      let unlocked = Flag()
+      let work = HelperWorkState()
+      let restarted = InstallerJobRegistry(
+        workingDirectory: root, work: work,
+        abandonEligibility: { _ in unlocked.value },
+        currentBootSessionUUID: { "boot-session-1" })
+      let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
+      let abandon = InstallerJobAbandonRequest(ticket: request.ticket)
+
+      // Same-boot interrupted job conservatively holds work while journal is locked.
+      XCTAssertFalse(work.isIdle)
+      XCTAssertFalse(work.beginReplacement(token: "replacement"))
+      XCTAssertEqual(try restarted.status(status, initiatingUID: 501).startOverAvailable, false)
+      XCTAssertThrowsError(try restarted.abandon(abandon, initiatingUID: 501)) {
+        XCTAssertEqual($0 as? InstallerJobError, .invalidRequest)
+      }
+      XCTAssertFalse(work.isIdle)
+
+      // Once flock confirms no live writer, abandon succeeds and releases work cleanly.
+      unlocked.value = true
+      XCTAssertEqual(try restarted.status(status, initiatingUID: 501).startOverAvailable, true)
+      XCTAssertEqual(try restarted.abandon(abandon, initiatingUID: 501)?.path, packageURL.path)
+      XCTAssertTrue(work.isIdle)
+      XCTAssertTrue(work.beginReplacement(token: "replacement"))
+      work.cancelReplacement(token: "replacement")
+      XCTAssertTrue(try restarted.begin(try self.request(), initiatingUID: 501))
+    }
+
+    func testPriorBootInterruptedRecoveryRetryAcquiresAndReleasesHelperWorkState() throws {
+      let root = try workspace()
+      let request = try request()
+      let first = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-session-1" })
+      XCTAssertTrue(try first.begin(request, initiatingUID: 501))
+      let packageURL = root.appendingPathComponent(
+        "imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: packageURL, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let package = ImportedEngineHandoffPackage(
+        packageURL: packageURL, manifestURL: packageURL, requestURL: packageURL,
+        identityURL: packageURL, metadataURL: packageURL, payloadURL: packageURL,
+        bindingDigest: request.ticket.bindingDigest,
+        planDigest: String(repeating: "a", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try first.admitted(request.ticket.identifier, package: package)
+
+      let work = HelperWorkState()
+      let restarted = InstallerJobRegistry(
+        workingDirectory: root, work: work, retryEligibility: { _ in true },
+        interruptedRetryEligibility: { _ in true },
+        currentBootSessionUUID: { "boot-session-2" })
+      XCTAssertTrue(work.isIdle)
+      let retry = InstallerJobRecoveryRequest(ticket: request.ticket, attempt: UUID())
+      XCTAssertTrue(try restarted.beginRecoveryRetry(retry, initiatingUID: 501))
+      XCTAssertFalse(work.isIdle, "active retry must acquire work")
+      XCTAssertFalse(work.beginReplacement(token: "replacement"))
+      _ = restarted.finish(
+        request.ticket.identifier, result: .success((Data("done\n".utf8), .recorded)))
+      XCTAssertTrue(work.isIdle)
+    }
+
     private func workspace() throws -> URL {
       let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       try FileManager.default.createDirectory(
@@ -433,6 +627,47 @@
       XCTAssertEqual(calls, 3)
     }
 
+    func testARunningJobOutlastsAHelperThatStopsAnsweringButNotOneThatIsGone() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil)
+      }
+      typealias Answer = Result<InstallerJobSnapshot, any Error>
+      let running: Answer = .success(snapshot(.running))
+      let timeout: Answer = .failure(EngineXPCSubmissionError.helperUnresponsive)
+      let refused: Answer = .failure(EngineXPCSubmissionError.connectionFailed)
+      // macOS stalls the helper well past eight status timeouts, then it answers.
+      var script: [Answer] = [running]
+      script += Array(repeating: timeout, count: 20)
+      script.append(.success(snapshot(.succeeded)))
+      let stalled = JobObservationFixture(responses: script)
+      let result = try await InstallerJobObservation.wait(
+        fetch: { _ in try await stalled.next() }, sleep: { _ in })
+      XCTAssertEqual(result.phase, .succeeded)
+      let stalledCalls = await stalled.calls
+      XCTAssertEqual(stalledCalls, 22)
+
+      // Before any snapshot nothing says the job runs, and refused connections
+      // stay bounded either way.
+      let unanswered: [[Answer]] = [
+        Array(repeating: timeout, count: 9), [running] + Array(repeating: refused, count: 9),
+      ]
+      for responses in unanswered {
+        let source = JobObservationFixture(responses: responses)
+        do {
+          _ = try await InstallerJobObservation.wait(
+            fetch: { _ in try await source.next() }, sleep: { _ in })
+          XCTFail("Expected the helper to be reported unavailable")
+        } catch { XCTAssertEqual(error as? InstallerJobError, .unavailable) }
+      }
+    }
+
     func testUnresolvedAdmissionIsBoundedAndNeverReportedAsNotAdmitted() async throws {
       let source = JobObservationFixture(
         responses: Array(
@@ -506,6 +741,161 @@
         InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
       XCTAssertNil(older.preparationStep)
       XCTAssertEqual(older.phase, .running)
+    }
+
+    func testStatusDetailRoundTripsAndDecodesAsNilWhenAbsentFromOlderHelpers() throws {
+      let request = try request()
+      let snapshot = InstallerJobSnapshot(
+        identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+        selection: request.ticket.selection, phase: .running, plan: nil, transcript: nil,
+        installConf: nil, failure: nil, journal: Data(), journalOffset: 0, recoveryAttempt: nil,
+        recoveryRetryAvailable: false, startOverAvailable: nil, preparationStep: "apfs_preparation",
+        statusDetail: "Shrinking macOS container (40%)…")
+      let encoded = try JSONEncoder().encode(snapshot)
+      let decoded = try JSONDecoder().decode(InstallerJobSnapshot.self, from: encoded)
+      XCTAssertEqual(decoded.statusDetail, "Shrinking macOS container (40%)…")
+
+      var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertEqual(fields["statusDetail"] as? String, "Shrinking macOS container (40%)…")
+      fields.removeValue(forKey: "statusDetail")
+      let older = try JSONDecoder().decode(
+        InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+      XCTAssertNil(older.statusDetail)
+      XCTAssertEqual(older.preparationStep, "apfs_preparation")
+    }
+
+    func testStatusDetailTracksLiveUpdatesClearsOnStepChangeAndForgetsWhenFinished() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
+      jobs.noteDetail(request.ticket.identifier, detail: "Ignored before begin")
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      jobs.noteDetail(request.ticket.identifier, detail: "Shrinking macOS container (20%)…")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Repeating the same step does not clear the active detail.
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Moving to the next step clears the previous step's detail.
+      jobs.note(request.ticket.identifier, step: "stub_files")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.noteDetail(request.ticket.identifier, detail: "Still running")
+      XCTAssertEqual(try jobs.status(status, initiatingUID: 501).statusDetail, "Still running")
+      jobs.finish(request.ticket.identifier, result: .failure(InstallerJobError.interrupted))
+      jobs.noteDetail(request.ticket.identifier, detail: "After finish")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+    }
+
+    func testObservationReportsEachStatusDetailChangeAndClearsOnCompletion() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase, detail: String?) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil, preparationStep: "apfs_preparation", statusDetail: detail)
+      }
+      let source = JobObservationFixture(responses: [
+        .success(snapshot(.running, detail: nil)),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Shrinking macOS container (40%)…")),
+        .success(snapshot(.succeeded, detail: nil)),
+      ])
+      let reported = DetailLog()
+      let onDetail: @Sendable (String?) -> Void = { reported.append($0) }
+      let result = try await InstallerJobObservation.observingStatusDetail(onDetail) {
+        try await InstallerJobObservation.wait(
+          fetch: { _ in try await source.next() }, sleep: { _ in })
+      }
+      XCTAssertEqual(result.phase, .succeeded)
+      XCTAssertEqual(
+        reported.values,
+        ["Checking macOS container…", "Shrinking macOS container (40%)…", nil])
+    }
+
+    func testSnapshotRoundTripsStartedAtAndDecodesOlderSnapshotsWithoutIt() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      let beforeBegin = Date()
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      let afterBegin = Date()
+      let status = try jobs.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501)
+      let startedAt = try XCTUnwrap(status.startedAt)
+      XCTAssertGreaterThanOrEqual(
+        startedAt.timeIntervalSince1970, beforeBegin.timeIntervalSince1970 - 1)
+      XCTAssertLessThanOrEqual(
+        startedAt.timeIntervalSince1970, afterBegin.timeIntervalSince1970 + 1)
+
+      let encoded = try JSONEncoder().encode(status)
+      let roundTripped = try JSONDecoder().decode(InstallerJobSnapshot.self, from: encoded)
+      XCTAssertEqual(
+        try XCTUnwrap(roundTripped.startedAt).timeIntervalSinceReferenceDate,
+        startedAt.timeIntervalSinceReferenceDate,
+        accuracy: 0.001)
+
+      var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertNotNil(fields["startedAt"])
+      fields.removeValue(forKey: "startedAt")
+      let older = try JSONDecoder().decode(
+        InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+      XCTAssertNil(older.startedAt)
+      XCTAssertEqual(older.identifier, request.ticket.identifier)
+    }
+
+    func testObserveJobForwardsPreparationStepAndStartedAtOnReattach() async throws {
+      let request = try request()
+      let hint = PendingInstallerJob(
+        ticket: request.ticket,
+        helperMachServiceName: "invalid.aurora.installer.helper",
+        helperCodeSigningRequirement: #"identifier "invalid.aurora.installer.helper""#)
+      let submitter = try AuthenticatedEngineXPCSubmitter(
+        machServiceName: hint.helperMachServiceName,
+        helperCodeSigningRequirement: hint.helperCodeSigningRequirement)
+      let originalStart = Date(timeIntervalSince1970: 1_760_000_000)
+
+      func snapshot(_ phase: InstallerJobPhase, step: String?) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil, preparationStep: step, startedAt: originalStart)
+      }
+
+      let source = JobObservationFixture(responses: [
+        .success(snapshot(.preparing, step: "source_owner")),
+        .success(snapshot(.preparing, step: "source_owner")),
+        .success(snapshot(.running, step: "stub_files_preflight")),
+        .success(snapshot(.succeeded, step: nil)),
+      ])
+      let reportedSteps = StepLog()
+      let reportedStarts = DateLog()
+
+      let terminal = try await submitter.observeJob(
+        hint,
+        otherBuild: true,
+        preparation: { reportedSteps.append($0) },
+        startedAt: { reportedStarts.append($0) },
+        fetchStatus: { _, _, _ in try await source.next() },
+        sleep: { _ in })
+
+      XCTAssertEqual(terminal.phase, .succeeded)
+      XCTAssertEqual(reportedSteps.steps, ["source_owner", "stub_files_preflight"])
+      XCTAssertEqual(reportedStarts.dates, [originalStart])
     }
 
     func testTerminalResultSurvivesHelperRestartWithTheSameHandoffOutcome() throws {
@@ -718,6 +1108,141 @@
       try FileManager.default.createSymbolicLink(at: file, withDestinationURL: linkURL)
       XCTAssertThrowsError(try store.load())
     }
+
+    func testPriorBootInterruptedRetryCannotConsumeDifferentSameBootInterruptedHold() throws {
+      let root = try workspace()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      // 1. Create and admit a prior-boot job (boot-1) that becomes interrupted on reboot.
+      let boot1 = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-1" })
+      let priorReq = try self.request()
+      XCTAssertTrue(try boot1.begin(priorReq, initiatingUID: 501))
+      let pkgURL = root.appendingPathComponent("imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: pkgURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let pkg = ImportedEngineHandoffPackage(
+        packageURL: pkgURL, manifestURL: pkgURL, requestURL: pkgURL, identityURL: pkgURL,
+        metadataURL: pkgURL, payloadURL: pkgURL, bindingDigest: priorReq.ticket.bindingDigest,
+        planDigest: String(repeating: "a", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try boot1.admitted(priorReq.ticket.identifier, package: pkg)
+
+      // 2. Helper starts on boot-2: priorReq is marked interrupted (prior-boot, holds no work).
+      //    Start a second job on boot-2 (same-boot) by writing a second preparing record
+      //    directly in the same directory to simulate two interrupted records present together.
+      let boot2Init = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-2" })
+      let priorStatus = try boot2Init.status(
+        InstallerJobStatusRequest(ticket: priorReq.ticket, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(priorStatus.phase, .interrupted)
+
+      // Persist a separate same-boot preparing record on boot-2 via a fresh workspace and copy it in.
+      let scratch = try workspace()
+      defer { try? FileManager.default.removeItem(at: scratch) }
+      let sameBootReg = InstallerJobRegistry(
+        workingDirectory: scratch, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-2" })
+      let sameBootReq = try self.request()
+      XCTAssertTrue(try sameBootReg.begin(sameBootReq, initiatingUID: 501))
+      let sameBootFile = sameBootReq.ticket.identifier.uuidString.lowercased() + ".json"
+      let src = scratch.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(sameBootFile)
+      let dst = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(sameBootFile)
+      try FileManager.default.copyItem(at: src, to: dst)
+      XCTAssertEqual(chmod(dst.path, 0o600), 0)
+
+      // 3. Helper restarts on boot-2 with BOTH records present.
+      //    Only sameBootReq owns the interrupted work hold; priorReq is retry-eligible.
+      let work = HelperWorkState()
+      let restarted = InstallerJobRegistry(
+        workingDirectory: root, work: work,
+        retryEligibility: { _ in true },
+        interruptedRetryEligibility: { _ in true },
+        abandonEligibility: { _ in true },
+        currentBootSessionUUID: { "boot-2" })
+      let retryReq = InstallerJobRecoveryRequest(ticket: priorReq.ticket, attempt: UUID())
+      XCTAssertThrowsError(try restarted.beginRecoveryRetry(retryReq, initiatingUID: 501)) {
+        XCTAssertEqual($0 as? ClosedEngineHelperError, .busy)
+      }
+      // Same-boot hold MUST remain intact after the rejected retry attempt.
+      XCTAssertFalse(work.beginReplacement(token: "replacement"))
+      let afterReject = try restarted.status(
+        InstallerJobStatusRequest(ticket: priorReq.ticket, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(afterReject.phase, .interrupted)
+
+      // Abandoning priorReq does NOT release sameBootReq's hold either.
+      _ = try restarted.abandon(
+        InstallerJobAbandonRequest(ticket: priorReq.ticket), initiatingUID: 501)
+      XCTAssertFalse(work.beginReplacement(token: "replacement"))
+    }
+
+    func testCurrentBootRetryWithoutBootSessionUUIDUsesLatestAttemptTimeForFallback() throws {
+      let root = try workspace()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let bootTime = Date().addingTimeInterval(-60)
+
+      // 1. Create and admit a job on a prior boot (backdated createdAt < bootTime).
+      let boot1 = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-1" })
+      let req = try self.request()
+      XCTAssertTrue(try boot1.begin(req, initiatingUID: 501))
+      let pkgURL = root.appendingPathComponent("imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: pkgURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let pkg = ImportedEngineHandoffPackage(
+        packageURL: pkgURL, manifestURL: pkgURL, requestURL: pkgURL, identityURL: pkgURL,
+        metadataURL: pkgURL, payloadURL: pkgURL, bindingDigest: req.ticket.bindingDigest,
+        planDigest: String(repeating: "b", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try boot1.admitted(req.ticket.identifier, package: pkg)
+
+      // Backdate createdAt to before bootTime and clear bootSessionUUID to simulate legacy record.
+      let jobFile = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(req.ticket.identifier.uuidString.lowercased() + ".json")
+      var json = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: jobFile)) as? [String: Any])
+      json["createdAt"] = bootTime.addingTimeInterval(-3600).timeIntervalSinceReferenceDate
+      json.removeValue(forKey: "lastAttemptAt")
+      json.removeValue(forKey: "bootSessionUUID")
+      try JSONSerialization.data(withJSONObject: json).write(to: jobFile, options: .atomic)
+      XCTAssertEqual(chmod(jobFile.path, 0o600), 0)
+
+      // 2. Helper boots on current boot where bootSessionUUID is unavailable, bootTime is known.
+      //    Original job is prior-boot (createdAt < bootTime), so retry is admitted without prior hold.
+      let workAfterBoot = HelperWorkState()
+      let booted = InstallerJobRegistry(
+        workingDirectory: root, work: workAfterBoot,
+        retryEligibility: { _ in true },
+        interruptedRetryEligibility: { _ in true },
+        abandonEligibility: { _ in false },
+        currentBootSessionUUID: { nil },
+        currentBootTime: { bootTime })
+      let retry = InstallerJobRecoveryRequest(ticket: req.ticket, attempt: UUID())
+      XCTAssertTrue(try booted.beginRecoveryRetry(retry, initiatingUID: 501))
+
+      // 3. Helper restarts while that current-boot retry is still .preparing.
+      //    Must be classified as SAME-BOOT (via lastAttemptAt >= bootTime), holding work and
+      //    denying Start over when abandonEligibility is false.
+      let workAfterCrash = HelperWorkState()
+      let restarted = InstallerJobRegistry(
+        workingDirectory: root, work: workAfterCrash,
+        retryEligibility: { _ in true },
+        interruptedRetryEligibility: { _ in true },
+        abandonEligibility: { _ in false },
+        currentBootSessionUUID: { nil },
+        currentBootTime: { bootTime })
+      XCTAssertFalse(workAfterCrash.beginReplacement(token: "replacement"))
+      let status = try restarted.status(
+        InstallerJobStatusRequest(ticket: req.ticket, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(status.phase, .interrupted)
+      XCTAssertEqual(status.startOverAvailable, false)
+    }
   }
 
   private actor JobObservationFixture {
@@ -753,5 +1278,21 @@
     private var recorded: [String] = []
     var steps: [String] { lock.withLock { recorded } }
     func append(_ step: String) { lock.withLock { recorded.append(step) } }
+  }
+
+  /// Status details an observation reported, in order.
+  private final class DetailLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String?] = []
+    var values: [String?] { lock.withLock { recorded } }
+    func append(_ value: String?) { lock.withLock { recorded.append(value) } }
+  }
+
+  /// Start timestamps an observation reported, in order.
+  private final class DateLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Date] = []
+    var dates: [Date] { lock.withLock { recorded } }
+    func append(_ date: Date) { lock.withLock { recorded.append(date) } }
   }
 #endif

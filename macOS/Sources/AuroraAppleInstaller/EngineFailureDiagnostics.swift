@@ -48,6 +48,14 @@
     /// network and free space are not the cause. Older apps show this as
     /// unclassified.
     case peripheralInputs = 13
+    /// macOS APFS verification failed before resizing the startup container
+    /// (diskutil error -69716: Storage system verify or repair failed). Older
+    /// apps show this as unclassified.
+    case apfsVerificationFailed = 14
+    /// macOS failed while resizing APFS container structures (diskutil error
+    /// -69606: A problem occurred while resizing APFS Container structures).
+    /// Older apps show this as unclassified.
+    case apfsResizeFailed = 15
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."
@@ -273,20 +281,27 @@
   final class BoundedStandardErrorCollector: @unchecked Sendable {
     static let defaultLimit = 65_536
     static let maximumBytesPerCallback = 262_144
+    static let maximumLineBufferBytes = 65_536
 
     enum SetupError: Error { case descriptorUnavailable }
 
     private let lock = NSLock()
     private let limit: Int
+    private let onLine: (@Sendable (String) -> Void)?
     private var buffer = Data()
+    private var lineBuffer = Data()
     private var truncated = false
     private var source: (any DispatchSourceRead)?
     private let drained = DispatchSemaphore(value: 0)
     private let queue = DispatchQueue(
       label: InstallerProductIdentity.appIdentifier + ".engine-stderr")
 
-    init(limit: Int = BoundedStandardErrorCollector.defaultLimit) {
+    init(
+      limit: Int = BoundedStandardErrorCollector.defaultLimit,
+      onLine: (@Sendable (String) -> Void)? = nil
+    ) {
       self.limit = limit
+      self.onLine = onLine
     }
 
     deinit {
@@ -322,6 +337,7 @@
           } else if count < 0 && errno == EAGAIN {
             return
           } else {
+            self?.flushLine()
             source?.cancel()
             return
           }
@@ -338,6 +354,15 @@
     /// Waits for EOF until the deadline, then cancels the reader, and returns
     /// the retained tail.
     func finish(timeout: DispatchTime = .now() + 5) -> (data: Data, truncated: Bool) {
+      finish(timeout: timeout, flush: true)
+    }
+
+    /// Stops reading now; safe to call more than once.
+    func cancel() {
+      _ = finish(timeout: .now(), flush: false)
+    }
+
+    private func finish(timeout: DispatchTime, flush: Bool) -> (data: Data, truncated: Bool) {
       if let source = lock.withLock({ self.source }) {
         if drained.wait(timeout: timeout) == .timedOut {
           source.cancel()
@@ -345,22 +370,56 @@
         }
         lock.withLock { self.source = nil }
       }
+      if flush { flushLine() }
       return lock.withLock { (buffer, truncated) }
     }
 
-    /// Stops reading now; safe to call more than once.
-    func cancel() {
-      _ = finish(timeout: .now())
-    }
-
     func append(_ chunk: Data) {
-      lock.withLock {
+      let lines: [String] = lock.withLock {
         buffer.append(chunk)
         if buffer.count > limit {
           buffer = Data(buffer.suffix(limit))
           truncated = true
         }
+        guard onLine != nil else { return [] }
+        lineBuffer.append(chunk)
+        return drainCompleteLinesLocked()
       }
+      if let onLine {
+        for line in lines { onLine(line) }
+      }
+    }
+
+    private func flushLine() {
+      guard let onLine else { return }
+      let trailing: String? = lock.withLock {
+        guard !lineBuffer.isEmpty else { return nil }
+        let raw = String(decoding: lineBuffer, as: UTF8.self)
+        lineBuffer.removeAll(keepingCapacity: false)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+      }
+      if let trailing { onLine(trailing) }
+    }
+
+    private func drainCompleteLinesLocked() -> [String] {
+      var lines = [String]()
+      var start = lineBuffer.startIndex
+      while let delimiter = lineBuffer[start...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+        if delimiter > start {
+          let trimmed = String(decoding: lineBuffer[start..<delimiter], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty { lines.append(trimmed) }
+        }
+        start = lineBuffer.index(after: delimiter)
+      }
+      if start > lineBuffer.startIndex {
+        lineBuffer = Data(lineBuffer[start...])
+      }
+      if lineBuffer.count > Self.maximumLineBufferBytes {
+        lineBuffer = Data(lineBuffer.suffix(Self.maximumLineBufferBytes))
+      }
+      return lines
     }
   }
 

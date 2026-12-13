@@ -16,6 +16,7 @@
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
+      var cameraCalibration: Data?
       /// The ADT Wi-Fi board, and the board's files from the stub restore
       /// image's System volume, a tree with a `wifi` directory. Without a
       /// tree the stub's image is one the recipes do not cover; with
@@ -175,10 +176,13 @@
               })
           },
           factoryFiles: { _ in
-            [
+            var records = [
               "BWC2-synthetic": self.inputs.value.local["factory"]!,
               "HmCA-synthetic": Data("synthetic factory ALS".utf8),
+              "trustobject-current": Data("synthetic trust record".utf8),
             ]
+            records["iCCl-synthetic"] = self.cameraCalibration
+            return records
           },
           admitESPFilesystem: { _ in },
           wifiBoard: { self.wifiBoard },
@@ -189,6 +193,11 @@
               root: root, prefix: "wifi",
               tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
             return NativeSystemWiFiFirmware.Extracted(build: "26B123", snapshot: snapshot)
+          },
+          stubISPANE: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeISPANEInputs.Extracted(
+              build: "26B123", board: machine, data: Data("synthetic ispane".utf8))
           },
           audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
@@ -242,6 +251,8 @@
           encoding: .utf8)
         XCTAssertTrue(manifest.contains("apple/isp_1921_01XX.dat"))
         XCTAssertTrue(manifest.contains("apple/isp_2224_01XX.dat"))
+        XCTAssertEqual(manifest.contains("apple/ispane-j314s.afpp"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/ispane-j274.afpp"))
         XCTAssertTrue(manifest.contains("asmedia/asm2214a-apple.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
@@ -258,6 +269,9 @@
         XCTAssertEqual(
           manifest.contains("apple/audio-tuning/speaker-thiele-small.bin"), machine == "j314s")
         let outputs = try vendorOutputs(fixture)
+        XCTAssertEqual(
+          outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
         XCTAssertTrue(
           outputs.fallback.contains(
@@ -369,6 +383,21 @@
         _ = try await other.prepareVendor()
         XCTFail("another board's Wi-Fi files must be refused")
       } catch {}
+    }
+
+    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
+        _ = try await fixture.prepareVendor()
+        let outputs = try vendorOutputs(fixture)
+        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
+        if hasRecord { expected.append("iCCl-synthetic") }
+        XCTAssertEqual(
+          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
+          expected.map { "com.apple.factorydata/" + $0 }.sorted())
+        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
+      }
     }
 
     func testAmbientLightAbsenceAndCalibrationPublicationHaveSeparateContracts() throws {

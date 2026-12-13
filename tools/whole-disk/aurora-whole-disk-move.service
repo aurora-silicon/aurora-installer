@@ -13,7 +13,11 @@ Documentation=https://github.com/aurora-silicon/aurora-distributions/blob/main/d
 # cancels the pending mounts and the next start reads the table afresh.
 # Any other failure leaves the disk consistent and the boot goes on.
 DefaultDependencies=no
-ConditionPathExists=/proc/device-tree/chosen/asahi,efi-system-partition
+# "|" makes the pair triggering: the unit runs when either name exists. A
+# further "|" Condition would join this OR; a plain one must hold as well.
+# LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,.
+ConditionPathExists=|/proc/device-tree/chosen/aurora,efi-system-partition
+ConditionPathExists=|/proc/device-tree/chosen/asahi,efi-system-partition
 Wants=local-fs-pre.target
 After=systemd-udev-trigger.service systemd-remount-fs.service
 Before=local-fs-pre.target shutdown.target

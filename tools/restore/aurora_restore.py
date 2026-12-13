@@ -40,9 +40,9 @@ import urllib.request
 
 _here = os.path.dirname(os.path.abspath(__file__))
 # Installed: the WHOLE-DISK disk rules and apfs_ro.py sit beside this file. In
-# the repository they are tools/whole-disk/ and tools/wifi-firmware/.
+# the repository they are tools/whole-disk/ and asahi_firmware/.
 sys.path[:0] = [_here, os.path.join(_here, "..", "whole-disk"),
-                os.path.join(_here, "..", "wifi-firmware")]
+                os.path.join(_here, "..", "..", "asahi_firmware")]
 import aurora_whole_disk as wd  # noqa: E402
 
 Refusal = wd.Refusal
@@ -493,8 +493,8 @@ def native_routes(chosen):
     """The recoveryOS this Mac already has and the macOS major its own
     "Reinstall macOS" offers, from the versions the boot loader reports:
     Aurora's paired Recovery runs the startup container's macOS
-    (chosen/asahi,os-fw-version); System Recovery is updated with the system
-    firmware (chosen/asahi,system-fw-version) and can't install below it."""
+    (chosen/aurora,os-fw-version); System Recovery is updated with the system
+    firmware (chosen/aurora,system-fw-version) and can't install below it."""
     out = []
     for key, name, how in (
             ("os_fw", "Aurora's Recovery",
