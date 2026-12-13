@@ -103,6 +103,10 @@ class Stop(Exception):
     pass
 
 
+class StartupChanged(Stop):
+    """A startup choice made since preflight must survive a stopped upgrade."""
+
+
 def out(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
@@ -702,6 +706,22 @@ class Upgrade:
         except (OSError, subprocess.CalledProcessError) as e:
             raise Stop(f"cannot read the default startup volume via {self.bless}: {e}")
 
+    def require_default(self, expected, *, staged=False):
+        if self.stage_only:
+            return
+        try:
+            current = self.get_default_volume()
+        except (Stop, UnicodeError):
+            reason = "Cannot confirm the default startup volume."
+        else:
+            if current == expected:
+                return
+            reason = "The default startup volume changed during the upgrade."
+        if staged:
+            raise StartupChanged(f"{reason} Do not restart. Keep the backups and recovery record. "
+                                 f"Check the startup selection before cancelling with `{self.cancel_command()}`.")
+        raise StartupChanged(f"{reason} Check the selection before starting the upgrade again.")
+
     def list_volumes(self):
         try:
             return parse_bless_volumes(out(self.bless, "--list-volumes"))
@@ -1185,9 +1205,12 @@ class Upgrade:
     def upgrade(self):
         self.check()
         self.confirm()
+        self.require_default(self.default)
         self.backup()
+        self.require_default(self.default)
         if self.grow_plan:
             self.grow_stub()
+            self.require_default(self.default)
         # Disarm and staging can each stop after writing the stub. Record
         # the source first so a retry cannot treat that as a legacy upgrade.
         if self.read_journal(allow_missing=True) is not None:
@@ -1205,6 +1228,7 @@ class Upgrade:
             "retired_policy": False,
         }
         self.save_state(state)
+        self.require_default(self.default, staged=True)
         if "state: armed" in self.state and self.run("disarm", "--commit"):
             raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
                        f"Check recovery with `{self.cancel_command()}`.")
@@ -1223,6 +1247,7 @@ class Upgrade:
         if self.stage_only:
             print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
             return 0
+        self.require_default(self.default, staged=True)
         try:
             if self.switch_default:
                 print(f'Setting temporary default startup volume to "{self.fallback}" ...')
@@ -1230,6 +1255,7 @@ class Upgrade:
                 # read-back still knows the startup default may need restoring.
                 state["switched_default"] = True
                 self.save_state(state)
+                self.require_default(self.default, staged=True)
                 self.set_default_volume(self.fallback)
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
@@ -1237,12 +1263,20 @@ class Upgrade:
             self.reconcile_policy(state)
             state["policy_action"] = "retire"
             self.save_state(state)
+            self.require_default(self.fallback, staged=True)
             if (self.run("policy-retire", "--from-this-stub", "--commit")
                     or not self.reconcile_policy(state)):
                 raise Stop("could not prepare the startup policy for Recovery")
             state["policy_action"] = "retired"
             state["retired_policy"] = True
             self.save_state(state)
+        except StartupChanged:
+            # Before the first policy check the switch is only an intent.
+            # Cancellation must not undo another user's choice of fallback.
+            if "policy_action" not in state:
+                state["switched_default"] = False
+                self.save_state(state)
+            raise
         except Stop as e:
             print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")
             if state.get("policy_action"):
@@ -1255,6 +1289,7 @@ class Upgrade:
             if self.switch_default:
                 raise Stop("the upgrade was not made; the old firmware and startup volume are back")
             raise Stop("the upgrade was not made; the old firmware is back")
+        self.require_default(self.fallback, staged=True)
         print(RECOVERY_STEPS.format(name=self.name, target=TARGET, cancel=self.cancel_command()))
         return 0
 

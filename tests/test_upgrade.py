@@ -717,14 +717,17 @@ class FlowTests(unittest.TestCase):
     def test_upgrade_default_readback_failure_restores_default_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
-            # 1st --get-boot (preflight check): "Aurora"
-            # 2nd --get-boot (read-back after switching to Macintosh HD): fails
-            # 3rd --get-boot (read-back after restoring Aurora): "Aurora"
-            env.get_boot_queue = [
-                "Aurora",
-                UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"]),
-                "Aurora",
-            ]
+            # Fail the first read after the switch, regardless of the
+            # number of read-only checks before the NVRAM write.
+            run = env.fake_run
+
+            def fail_readback(cmd, **kwargs):
+                result = run(cmd, **kwargs)
+                if "--set-boot" in cmd and env.default_vol == "Macintosh HD":
+                    env.get_boot_queue.append(UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"]))
+                return result
+
+            env.fake_run = fail_readback
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, [])
             self.assertIn("old firmware and startup volume are back", str(ctx.exception))
@@ -1265,6 +1268,104 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.events)
             self.assertFalse(env.bless_calls)
             self.assertEqual(env.journal.read_bytes(), b"separate transaction")
+
+    def test_startup_change_during_confirmation_stops_before_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            confirm = UG.Upgrade.confirm
+
+            def change_default(upgrade):
+                confirm(upgrade)
+                env.default_vol = "Other"
+
+            with mock.patch.object(UG.Upgrade, "confirm", change_default):
+                with self.assertRaisesRegex(UG.Stop, "startup volume"):
+                    self._run(env, [])
+            self.assertFalse(env.backup_dir.exists())
+            self.assertFalse(env.events)
+
+    def test_startup_change_during_backup_stops_before_growth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            backup = UG.Upgrade.backup
+
+            def change_default(upgrade):
+                backup(upgrade)
+                env.default_vol = "Other"
+
+            with mock.patch.object(UG.Upgrade, "backup", change_default):
+                with self.assertRaisesRegex(UG.Stop, "startup volume"):
+                    self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertFalse(env.sfdisk_writes)
+            self.assertFalse(env.events)
+            self.assertFalse(env.journal.exists())
+            self.assertEqual(env.default_vol, "Other")
+
+    def test_startup_change_during_staging_keeps_selection_and_records(self):
+        for active in (False, True):
+            for choice in ("Other", "unreadable", "Aurora Linux" if active else "Aurora"):
+                with self.subTest(active=active, choice=choice), tempfile.TemporaryDirectory() as tmp:
+                    initial = "Aurora" if active else "Aurora Linux"
+                    volumes = "1) *Aurora\n2) Aurora Linux" if active else "1) Aurora\n2) *Aurora Linux"
+                    env = FakeEnv(tmp, default_vol=initial, volumes=volumes + "\n3) Other\n")
+                    env.sibling("Aurora Linux", enrolled=True)
+                    run = env.fake_run
+
+                    def change_default(cmd, **kwargs):
+                        result = run(cmd, **kwargs)
+                        if cmd[1] == "update-firmware":
+                            if choice == "unreadable":
+                                env.get_boot_queue.append(UG.subprocess.CalledProcessError(1, ["aurora-bless"]))
+                            else:
+                                env.default_vol = choice
+                        return result
+
+                    with mock.patch.object(env, "fake_run", change_default):
+                        with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                            self._run(env, [])
+                    self.assertEqual(env.default_vol, initial if choice == "unreadable" else choice)
+                    self.assertEqual(env.events, [("stub", "update-firmware")])
+                    self.assertEqual(env.journal.read_bytes(), env.staged_journal)
+                    path = env.backup_dir / f"{CONTAINER}-state.json"
+                    state = json.loads(path.read_text())
+                    self.assertFalse(state["switched_default"])
+                    self.assertFalse(state["retired_policy"])
+                    # Return to the original selection before cancelling.
+                    env.default_vol = initial
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(env.events[-1], ("stub", "rollback"))
+                    self.assertFalse(any("--set-boot" in cmd for cmd in env.bless_calls))
+
+    def test_startup_change_while_saving_intent_stops_the_next_step(self):
+        for step in ("switch", "retire", "retired"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                save = UG.Upgrade.save_state
+
+                def change_default(upgrade, state):
+                    save(upgrade, state)
+                    if state.get("switched_default") and state.get("policy_action", "switch") == step:
+                        env.default_vol = "Other"
+
+                with mock.patch.object(UG.Upgrade, "save_state", change_default):
+                    with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                        self._run(env, [])
+                self.assertEqual(env.default_vol, "Other")
+                self.assertTrue(env.journal.exists())
+                state = json.loads((env.backup_dir / f"{CONTAINER}-state.json").read_text())
+                self.assertEqual(state["switched_default"], step != "switch")
+                self.assertEqual(state["retired_policy"], step == "retired")
+                self.assertEqual(env.events.count(("stub", "policy-retire")), int(step == "retired"))
+                self.assertNotIn(("stub", "rollback"), env.events)
+
+                # If the user chose the planned fallback before the installer
+                # wrote anything to NVRAM, cancellation must leave it alone.
+                env.default_vol = "Macintosh HD"
+                env.events.clear()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.default_vol, "Macintosh HD" if step == "switch" else "Aurora")
+                self.assertEqual(env.events.count(("stub", "rollback")), 1)
 
     def test_upgrade_multi_stub_does_not_switch_default(self):
         with tempfile.TemporaryDirectory() as tmp:
