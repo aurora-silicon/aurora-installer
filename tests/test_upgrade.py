@@ -28,6 +28,8 @@ UG = load_upgrade_module()
 
 VGID = "49CCA624-02AB-43EA-97CA-88353FCAAE43"
 CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
+ENROLLED = '  enrolled Stage 1: kernelcache.custom.0123456789ABCDEF…, 65536 bytes, "test", bound to its manifest: yes'
+
 
 
 def sample_inspect(
@@ -94,9 +96,12 @@ class FakeEnv:
         self.stub_calls = []
         self.bless_calls = []
         self.events = []
+        self.staged_journal = b"staged"
         self.rolled_back = False
         self.rollback_report = "\n".join([
             f"volume group {VGID}",
+            "state: installed",
+            ENROLLED,
             f"  version:         {os_fw} (25G83)",
             "Recovery:",
             "  boot/active:     0123456789ABCDEF (same as Preboot)",
@@ -104,6 +109,9 @@ class FakeEnv:
             "  boot policy 1111111111111111…",
             "    nsih is Preboot's boot/active: yes",
             "    nsih is the Restore bundle's ticket: yes",
+            "    coih is SHA-384 of the fuOS manifest: yes",
+            "    coih names the enrolled object: yes",
+            "    the enrolled object carries that manifest: yes",
             "  recovery policy 1111111111111111…",
             "    nsih is Preboot's boot/active: yes",
             "    nsih is the Restore bundle's ticket: yes",
@@ -164,7 +172,7 @@ class FakeEnv:
                 self.events.append(("stub", sub))
             if sub == "inspect":
                 text = self.post_grow_inspect_text if (self._grew and self.post_grow_inspect_text) else self.inspect_text
-                if "--container-uuid" in cmd and self.rolled_back:
+                if "--container-uuid" in cmd and (self.rolled_back or not self.journal.exists()):
                     return subprocess_result(self.stub_rcs.get("readback", 0), self.rollback_report)
                 return subprocess_result(0, text)
             rc = self.stub_rcs.get(sub, 0)
@@ -172,7 +180,7 @@ class FakeEnv:
                 self.rolled_back = True
                 self.journal.unlink(missing_ok=True)
             if sub == "update-firmware" and "--commit" in cmd and not rc:
-                self.journal.write_bytes(b"staged")
+                self.journal.write_bytes(self.staged_journal)
             if sub in ("policy-retire", "policy-restore") and not rc:
                 if self.interrupt == (sub, "before"):
                     raise KeyboardInterrupt
@@ -808,6 +816,73 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(env.default_vol, "Macintosh HD")
                     self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
+    def test_cancel_only_resumes_the_original_rollback(self):
+        header = f"aurora-stub journal 1\ncontainer\t{CONTAINER}\n"
+        first = (f"step\tbundle\tPreboot\t{VGID}\t11\n"
+                 "op\tmkdir\tRestore.next\nop\twrite\tRestore.next/file\t5\t" + "a" * 64 + "\t644\n")
+        last = f"step\tswap\tSystem\t{VGID}\t12\nop\trename\told\tnew\n"
+        staged = header + first + last
+        remaining = header + first
+        undo = f"step\tundo bundle\tPreboot\t{VGID}\tpending\nop\tremove\tRestore.next\t2\n"
+        swap = f"step\tundo swap\tSystem\t{VGID}\tpending\nop\trename\tnew\told\n"
+        for label, journal, allowed in (
+            ("full", staged, True),
+            ("shorter", remaining, True),
+            ("pending rename", staged + swap, True),
+            ("pending removal", remaining + undo, True),
+            ("later update", header + last, False),
+            ("different checkpoint", remaining.replace("\t11\n", "\t21\n"), False),
+            ("partial step", remaining.split("op\twrite")[0], False),
+            ("changed operation", remaining.replace("file", "other"), False),
+            ("wrong volume", remaining + undo.replace(VGID, CONTAINER), False),
+            ("wrong inverse", staged + swap.replace("new\told", "old\tnew"), False),
+            ("extra operation", remaining + undo + "op\tremove\tother\t1\n", False),
+            ("empty", "", False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.staged_journal = staged.encode()
+                self._run(env, [])
+                env.stub_rcs["rollback"] = 1
+                with self.assertRaises(UG.Stop):
+                    self._run(env, ["--cancel"])
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                saved = state.read_bytes()
+                self.assertNotIn(b"Restore.next", saved)
+                env.stub_rcs.clear()
+                env.events.clear()
+                env.journal.write_bytes(journal.encode())
+                if allowed:
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.events, [("stub", "rollback"), ("bless-set", "Aurora")])
+                else:
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(env.default_vol, "Macintosh HD")
+                    self.assertEqual(state.read_bytes(), saved)
+                    self.assertEqual(env.journal.read_bytes(), journal.encode())
+
+    def test_cancel_requires_a_bootable_enrolled_stage1(self):
+        for text, replacement in (
+            ("state: installed", "state: NOT BOOTABLE: no enrolled Stage 1"),
+            ("state: installed", "state: incomplete: missing Recovery app"),
+            ("state: installed", "state: INCONSISTENT"),
+            ("state: installed", ""),
+            (ENROLLED, "  enrolled Stage 1: none"),
+            ("bound to its manifest: yes", "bound to its manifest: NO"),
+            ("coih names the enrolled object: yes", "coih names the enrolled object: NO"),
+            ("the enrolled object carries that manifest: yes", ""),
+        ):
+            with self.subTest(text=text, replacement=replacement), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.rollback_report = env.rollback_report.replace(text, replacement)
+                with self.assertRaisesRegex(UG.Stop, "Cannot verify"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.default_vol, "Macintosh HD")
+                self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
     def test_cancel_after_lost_final_undo_reply_accepts_restored_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -819,7 +894,7 @@ class FlowTests(unittest.TestCase):
             env.stub_rcs.clear()
             env.events.clear()
             self.assertEqual(self._run(env, ["--cancel"])[0], 0)
-            self.assertEqual(env.events, [("stub", "rollback"), ("bless-set", "Aurora")])
+            self.assertEqual(env.events, [("bless-set", "Aurora")])
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):

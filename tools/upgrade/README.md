@@ -27,6 +27,10 @@ If the firmware is back but the startup selection could not be restored, keep th
 
 For new upgrades the installer records each intended rename before asking the helper to move the policy. On retry it checks the volume group, file hashes, firmware journal and current startup selection. If the original policy is already back in place, cancellation proceeds directly to firmware rollback. It restores the original startup selection last, after a fresh inspection confirms the original firmware, matching Preboot and Recovery directories, both policy bindings and an empty journal. When the helper lists several generations, each must have a matching boot and Recovery pair. Checks from different generations cannot be combined. An empty journal alone cannot distinguish a completed rollback from a lost journal. Upgrades started with an earlier installer lack these records and retain the earlier cancellation behavior.
 
+Before undo starts, the installer records hashes of the complete journal steps that can remain after an interruption. It checks any pending undo against the last remaining step. A missing journal triggers read-only verification. An unrelated or unrecognized partial journal stops cancellation. Keep the original backup directory and journal if this happens. A partial rollback started before these hashes were saved may require manual review.
+
+The final check also requires a usable startup state and an enrolled Stage 1 bound to its manifest and boot policy. An armed stub can pass if its original enrollment remains intact.
+
 If the policy inventory is ambiguous or the journal or default has changed, keep the fallback selected and preserve the backups and journal for inspection. After Recovery has started, do not cancel or restore an earlier policy. A saved policy alongside a replacement blocks a new upgrade until the earlier upgrade is accounted for. Do not delete the saved policy to make the check pass.
 
 ### Upgrade steps

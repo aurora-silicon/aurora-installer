@@ -197,6 +197,63 @@ def policy_snapshot(listing, group):
     return saved in roots, digest
 
 
+def rollback_prefixes(journal):
+    """Hash only whole steps. Version 1 rollback removes steps newest first."""
+    if not journal.startswith(b"aurora-stub journal 1\n"):
+        return [hashlib.sha256(journal).hexdigest()]
+    prefixes = []
+    digest = hashlib.sha256()
+    for line in journal.splitlines(keepends=True):
+        if line.startswith(b"step\t"):
+            prefixes.append(digest.hexdigest())
+        digest.update(line)
+    # No header-only journal. The helper removes the file after the last step.
+    return prefixes[1:] + [digest.hexdigest()]
+
+
+def matches_rollback(journal, prefixes):
+    if hashlib.sha256(journal).hexdigest() in prefixes:
+        return True
+    if not journal.startswith(b"aurora-stub journal 1\n"):
+        return False
+    # An interrupted undo appends a pending step before committing APFS.
+    # Require the exact preceding checkpoint and the inverse of its last
+    # step. Only the helper can settle whether that undo actually landed.
+    original, sep, undo = journal.rpartition(b"\nstep\tundo ")
+    if not sep or not journal.endswith(b"\n") or hashlib.sha256(original + b"\n").hexdigest() not in prefixes:
+        return False
+    _, sep, step = original.rpartition(b"\nstep\t")
+    header, *ops = step.split(b"\n")
+    pending, *actual = undo[:-1].split(b"\n")
+    name, tab, xid = header.rpartition(b"\t")
+    if not sep or not tab or not xid.isdigit() or pending != name + b"\tpending":
+        return False
+
+    # aurora-stub edit::inverse removes a newly made directory as a unit.
+    # A remove's entry count is observed at commit, not a path to undo.
+    mkdir = b"op\tmkdir\t"
+    dirs = tuple(op.removeprefix(mkdir).lower() + b"/" for op in ops if op.startswith(mkdir))
+    expected = []
+    for op in reversed(ops):
+        fields = op.split(b"\t")
+        if len(fields) < 3 or fields[0] != b"op":
+            return False
+        kind, path = fields[1:3]
+        if kind == b"rename" and len(fields) == 4:
+            expected.append(b"op\trename\t" + fields[3] + b"\t" + path)
+        elif kind in (b"write", b"mkdir", b"symlink"):
+            if not path.lower().startswith(dirs):
+                expected.append(b"op\tremove\t" + path)
+        else:
+            return False
+    for i, op in enumerate(actual):
+        if op.startswith(b"op\tremove\t"):
+            actual[i], _, count = op.rpartition(b"\t")
+            if not re.fullmatch(rb"[1-9][0-9]*", count):
+                return False
+    return bool(expected) and actual == expected
+
+
 def restored_policy_pairs(report):
     """Require both bindings on each role in each reported policy generation."""
     # The inventory digest separately verifies full file names and hashes.
@@ -209,10 +266,15 @@ def restored_policy_pairs(report):
     generation = None
     roles = []
     checks = ["    nsih is Preboot's boot/active: yes", "    nsih is the Restore bundle's ticket: yes"]
+    pair = [checks + [
+        "    coih is SHA-384 of the fuOS manifest: yes",
+        "    coih names the enrolled object: yes",
+        "    the enrolled object carries that manifest: yes",
+    ], checks]
     for line in policy.splitlines():
         if line.startswith("  generation "):
             header = re.fullmatch(r"  generation ([0-9a-fA-F]{16})…:", line)
-            if not header or (generation is not None and roles != [checks, checks]):
+            if not header or (generation is not None and roles != pair):
                 return False
             generation = header[1].lower()
             roles = []
@@ -225,11 +287,11 @@ def restored_policy_pairs(report):
             if role[2].lower() != generation:
                 return False
             roles.append([])
-        elif line.startswith("    nsih is "):
+        elif line.startswith(("    nsih is ", "    coih is ", "    coih names ", "    the enrolled object ")):
             if not roles:
                 return False
             roles[-1].append(line)
-    return roles == [checks, checks]
+    return roles == pair
 
 
 def parse_container_space(inspect_text):
@@ -791,18 +853,41 @@ class Upgrade:
             raise Stop(f"Cannot read startup policies via {self.apfuse}.") from e
         return policy_snapshot(listing, self.group)
 
-    def journal_digest(self):
+    def read_journal(self, *, allow_missing=False):
         # aurora-stub's default journal is scoped to the APFS container.
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", self.container):
             raise Stop("Cannot identify the firmware journal.")
         try:
             with open(os.path.join(JOURNAL_DIR, self.container + ".journal"), "rb") as f:
                 data = f.read()
+        except FileNotFoundError as e:
+            if allow_missing:
+                return None
+            raise Stop("Missing firmware journal. Keep the fallback selected.") from e
         except OSError as e:
             raise Stop("Cannot read the firmware journal. Keep the fallback selected.") from e
         if not data:
             raise Stop("Empty firmware journal. Keep the fallback selected.")
-        return hashlib.sha256(data).hexdigest()
+        return data
+
+    def journal_digest(self):
+        return hashlib.sha256(self.read_journal()).hexdigest()
+
+    def rollback_needed(self, state):
+        if "policy_digest" not in state:
+            return True
+        journal = self.read_journal(allow_missing=True)
+        if journal is None:
+            # A lost final reply is possible. Only perform read-only verification.
+            return False
+        if "rollback_prefixes" not in state:
+            if hashlib.sha256(journal).hexdigest() != state.get("journal_digest"):
+                raise Stop("Firmware journal changed before rollback. Keep the backups and do not restart.")
+            state["rollback_prefixes"] = rollback_prefixes(journal)
+            self.save_state(state)
+        elif not matches_rollback(journal, state["rollback_prefixes"]):
+            raise Stop("Cannot match the remaining firmware journal. Keep the backups and do not restart.")
+        return True
 
     def reconcile_policy(self, state):
         """Recover a lost helper reply without replaying an already completed rename."""
@@ -837,8 +922,6 @@ class Upgrade:
             self.save_state(state)
 
     def check_restored_policy(self, state):
-        # A retry after a partial undo can legitimately have a shorter journal.
-        # The original policies and the selected startup volume still have to agree.
         if "policy_digest" not in state:
             return
         if (state.get("container") != self.container or state.get("group") != self.group
@@ -856,7 +939,12 @@ class Upgrade:
         result = subprocess.run([self.tool, "inspect", *self.args()], capture_output=True, text=True)
         report = result.stdout
         lines = report.splitlines()
+        states = [line for line in lines if line.startswith("state:")]
+        enrolled = [line for line in lines if line.startswith("  enrolled Stage 1:")]
         if (result.returncode or f"volume group {self.group}" not in lines
+                or len(states) != 1 or not re.fullmatch(r"state: (installed|armed: .+)", states[0])
+                or len(enrolled) != 1 or not enrolled[0].startswith("  enrolled Stage 1: kernelcache.custom.")
+                or not enrolled[0].endswith(", bound to its manifest: yes")
                 or not re.search(rf"^  version: +{re.escape(self.old)} \([^)]+\)$", report, re.MULTILINE)
                 or not re.search(r"^  boot/active: +[0-9A-F]+ \(same as Preboot\)$", report, re.MULTILINE)
                 or not restored_policy_pairs(report)
@@ -945,7 +1033,8 @@ class Upgrade:
                 self.restore_policy(state)
             # Roll back firmware first so a rollback failure keeps the fallback
             # default selected rather than pointing back at an un-restored stub.
-            self._rollback_staging()
+            if self.rollback_needed(state):
+                self._rollback_staging()
             self.finish_rollback(state)
             if self.switch_default:
                 raise Stop("the upgrade was not made; the old firmware and startup volume are back")
@@ -967,8 +1056,7 @@ class Upgrade:
         if "policy_action" not in state and not state.get("retired_policy"):
             self.check_restored_policy(state)
         self.restore_policy(state)
-        rc = self.run("rollback", "--commit")
-        if rc != 0:
+        if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
                 "could not put the old firmware back; keeping the current default startup volume "
                 f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
