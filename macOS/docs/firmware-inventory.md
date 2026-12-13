@@ -16,3 +16,9 @@ For fresh installation rows, run `python3 tools/check-firmware-inventory.py --co
 This mode reports missing, extra, differing and invalid counts separately. Unlisted files outside those two sets are ignored. Additional listed files are still checked. Without this option the checker accepts partial inventories and ignores all unlisted files.
 
 Treat an unreadable or unverified source as an incomplete test row. Hash matching verifies collection and conversion. Kernel calibration application and inputs handed through the device tree require separate runtime rows.
+
+## Touchscreen firmware
+
+When the selected restore identity includes `Ap,TouchASICFW`, include `apple/tpkiwifw-<machine>.bin` in the vendor inventory. Compute the expected HIDF from the matching restore component and this Mac’s own GpCD record using the native Kiwi converter. The raw IM4P alone cannot satisfy this check. Include the GpCD record in the local inventory if present.
+
+The standalone `asahi-fwextract` rebuild reads the selected component through `fud_firmware/<machine>/Ap,TouchASICFW.im4p` in this Mac’s fallback archive. It uses each local value that passes the image’s property checks and keeps the image default for other properties. Without a selected component it produces no touchscreen image. If the selected component cannot be converted or the archive has ambiguous inputs, the rebuild fails before replacing the previous vendor package.

@@ -34,6 +34,7 @@ import hashlib
 import json
 import mmap
 import os
+import plistlib
 import re
 import signal
 import stat
@@ -151,23 +152,68 @@ def read_gpt(disk):
             "last": (t["lastlba"] + 1) * ss, "parts": parts}
 
 
+REQUIRED_PREBOOT_FILES = (
+    "AdminUserRecoveryInfo.plist",
+    "AllUsersInfo.plist",
+    "CryptoUserInfo.plist",
+    "secureaccesstoken.plist",
+)
+STUB_MARKERS = ("/Aurora/Recovery/State/installation.json", "/Finish Installation.app")
+
+
+def _apfs_exists(vol, path):
+    try:
+        vol.resolve(path)
+        return True
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return False
+
+
+def _apfs_read(vol, path):
+    try:
+        ino, _ = vol.resolve(path)
+        return vol.read_file(ino)
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return None
+
+
+def _plist_contains_uuid(value, expected):
+    if isinstance(value, str):
+        return value.upper() == expected
+    if isinstance(value, (list, tuple)):
+        return any(_plist_contains_uuid(item, expected) for item in value)
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and k.upper() == expected) or _plist_contains_uuid(v, expected)
+            for k, v in value.items()
+        )
+    return False
+
+
 def container_info(node):
-    """Volumes of the APFS container on `node`: (name, role, group, encrypted).
-    The device is closed again before this returns: `move` re-points the
-    partition afterwards, and the kernel won't while it is open."""
+    """Volumes of the APFS container on `node`: (name, role, group, encrypted,
+    aurora_stub). The device is closed again before this returns: `move`
+    re-points the partition afterwards, and the kernel won't while it is open."""
     fd = os.open(node, os.O_RDONLY | os.O_CLOEXEC)
     try:
         src = type("_Fd", (), {"pread": staticmethod(lambda n, off: os.pread(fd, n, off))})
         c = apfs_ro.Container(src)
-        return [{"name": v.name, "role": v.role, "group": v.group.upper(),
-                 "encrypted": v.encrypted} for v in c.volumes()]
+        out = []
+        for v in c.volumes():
+            stub = (v.role == apfs_ro.ROLE_SYSTEM
+                    and any(_apfs_exists(v, marker) for marker in STUB_MARKERS))
+            out.append({"name": v.name, "role": v.role, "group": v.group.upper(),
+                        "encrypted": v.encrypted, "aurora_stub": stub})
+        return out
     finally:
         os.close(fd)
 
 
 def looks_like_macos(vols):
-    """A System volume and an Update volume; installer-made startup
-    containers have no Update volume."""
+    """A System volume and an Update volume, excluding Aurora startup
+    containers (which may also carry an Update volume after firmware updates)."""
+    if any(v.get("aurora_stub") for v in vols):
+        return False
     return (any(v["role"] == apfs_ro.ROLE_SYSTEM for v in vols)
             and any(v["role"] == ROLE_UPDATE for v in vols))
 
@@ -257,29 +303,79 @@ OWNER_PHASES = {
 }
 
 
+def _missing_preboot_files(container, group, username, generated_uid):
+    """Verify the four Preboot recovery metadata plists for this owner."""
+    if not group or not username or not generated_uid:
+        return list(REQUIRED_PREBOOT_FILES)
+    try:
+        preboot = container.volume(role=ROLE_PREBOOT)
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return list(REQUIRED_PREBOOT_FILES)
+    expected = generated_uid.upper()
+    base = f"/{group.upper()}/var/db"
+    missing = []
+    for name in REQUIRED_PREBOOT_FILES:
+        raw = _apfs_read(preboot, f"{base}/{name}")
+        if raw is None:
+            missing.append(name)
+            continue
+        try:
+            data = plistlib.loads(raw)
+        except Exception:
+            missing.append(name)
+            continue
+        if name == "AdminUserRecoveryInfo.plist":
+            entry = data.get(username) if isinstance(data, dict) else None
+            guid = entry.get("GeneratedUID") if isinstance(entry, dict) else None
+            if not isinstance(guid, str) or guid.upper() != expected:
+                missing.append(name)
+        elif name in ("AllUsersInfo.plist", "CryptoUserInfo.plist"):
+            if not _plist_contains_uuid(data, expected):
+                missing.append(name)
+        elif name == "secureaccesstoken.plist":
+            token = data.get("SecureAccessToken") if isinstance(data, dict) else None
+            if not isinstance(token, (bytes, bytearray)) or not token:
+                missing.append(name)
+    return missing
+
+
 def owner_state(node, group=None):
     """What this installation's startup container says about its own owner:
-    Aurora Recovery's receipt and the recovery account it records. Recovery
-    checks the account itself (APFS volume owner, password) before removing
-    anything; this only tells whether that can succeed. Only a finalized
-    account of this installation's own volume group passes."""
-    def read(vol, path):
-        try:
-            ino, _ = vol.resolve(path)
-            return vol.read_file(ino)
-        except (apfs_ro.ApfsError, OSError, KeyError):
-            return None
+    Aurora Recovery's receipt, promoted SystemVersion metadata, Preboot
+    recovery plists, and the recovery account record. Recovery verifies live
+    APFS volume ownership, FileVault recovery key availability, Activation
+    Lock, and the owner's password before removing anything."""
     try:
-        vol = apfs_ro.Container(node).volume(role=apfs_ro.ROLE_SYSTEM)
+        c = apfs_ro.Container(node)
+        vol = c.volume(role=apfs_ro.ROLE_SYSTEM)
     except (apfs_ro.ApfsError, OSError) as e:
         return {"recovery": False, "account": None, "phase": None, "problem": f"unreadable ({e})"}
-    receipt = read(vol, "/Aurora/Recovery/State/installation.json")
-    pointer = read(vol, "/Aurora/Recovery/account-target.json")
-    recovery = receipt is not None and read(vol, "/aura") is not None
-    return owner_problem(recovery, pointer, group)
+    receipt = _apfs_read(vol, "/Aurora/Recovery/State/installation.json")
+    pointer = _apfs_read(vol, "/Aurora/Recovery/account-target.json")
+    recovery = receipt is not None and _apfs_read(vol, "/aura") is not None
+    promoted = (
+        not _apfs_exists(vol, "/.IAPhysicalMedia")
+        and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
+        and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
+    )
+    rec = None
+    if pointer:
+        try:
+            parsed = json.loads(pointer)
+            if isinstance(parsed, dict):
+                rec = parsed
+        except ValueError:
+            pass
+    preboot_missing = None
+    if recovery and rec and rec.get("phase") == "finalized":
+        target_group = group or ((rec.get("target") or {}).get("groupUUID"))
+        preboot_missing = _missing_preboot_files(
+            c, target_group, rec.get("username"), rec.get("generatedUID"))
+    return owner_problem(recovery, pointer, group, promoted=promoted,
+                         preboot_missing=preboot_missing)
 
 
-def owner_problem(recovery, pointer, group=None):
+def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missing=None):
     state = {"recovery": recovery, "account": None, "phase": None, "problem": None}
     rec = None
     if pointer:
@@ -306,6 +402,15 @@ def owner_problem(recovery, pointer, group=None):
     elif state["phase"] != "finalized":
         state["problem"] = OWNER_PHASES.get(
             state["phase"], f"the recovery account is in an unknown state ({state['phase']!r})")
+    elif promoted is False:
+        state["problem"] = ("this installation's startup container is still marked as installing "
+                            "(.IAPhysicalMedia present or SystemVersion.plist hidden); finish "
+                            "recovery account setup in Recovery first")
+    elif preboot_missing:
+        names = ", ".join(sorted(preboot_missing))
+        state["problem"] = (f"this installation's Preboot recovery metadata is incomplete "
+                            f"(missing or mismatched: {names}); finish recovery account setup "
+                            "in Recovery first")
     return state
 
 

@@ -252,6 +252,110 @@ class WholeDiskImage(unittest.TestCase):
         self.assertIn("no recovery account", wd.owner_problem(True, None, group)["problem"])
         self.assertIn("no Aurora Recovery", wd.owner_problem(False, pointer("finalized"),
                                                              group)["problem"])
+        self.assertIn("still marked as installing",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=False)["problem"])
+        self.assertIn("Preboot recovery metadata is incomplete",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=True,
+                                       preboot_missing=["CryptoUserInfo.plist"])["problem"])
+        self.assertIsNone(
+            wd.owner_problem(True, pointer("finalized"), group,
+                             promoted=True, preboot_missing=[])["problem"])
+
+    def test_aurora_stub_with_update_volume_not_misclassified_as_macos(self):
+        chosen = wd.read_chosen(self.chosen)
+        slot_group = "78A69912-55FA-4775-B4CF-8F1F27E04585"
+        slot_vols = [
+            {"name": "Aurora 27.2 - Data", "role": 0x40, "group": slot_group,
+             "encrypted": True, "aurora_stub": False},
+            {"name": "Aurora 27.2", "role": 0x1, "group": slot_group,
+             "encrypted": False, "aurora_stub": True},
+            {"name": "Preboot", "role": 0x10, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Recovery", "role": 0x4, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Update", "role": 0xC0, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+        ]
+        gpt = json.loads(json.dumps(self.gpt))
+        for p in gpt["parts"]:
+            if p["name"] == "boot":
+                p["type"] = wd.APFS
+        boot_node = next(p["node"] for p in gpt["parts"] if p["name"] == "boot")
+        layout = wd.classify(
+            gpt, chosen,
+            lambda n: slot_vols if n == boot_node else self.inspect(n))
+        self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
+        self.assertEqual([o["node"] for o in layout["others"]], [boot_node])
+
+    def test_owner_state_checks_promotion_and_preboot_plists(self):
+        import plistlib
+        from unittest import mock
+
+        group = wd.norm(fx.STUB_GROUP)
+        uid = "99999999-1111-4222-8333-444444444444"
+        pointer = json.dumps({
+            "username": "aurora-owner",
+            "generatedUID": uid,
+            "phase": "finalized",
+            "target": {"groupUUID": group},
+        }).encode()
+        sys_files = {
+            "/Aurora/Recovery/State/installation.json": b'{"status":"installed"}',
+            "/Aurora/Recovery/account-target.json": pointer,
+            "/aura": b"bin",
+            "/System/Library/CoreServices/SystemVersion.plist": b"<plist/>",
+        }
+        preboot_files = {
+            f"/{group}/var/db/AdminUserRecoveryInfo.plist": plistlib.dumps(
+                {"aurora-owner": {"GeneratedUID": uid}}),
+            f"/{group}/var/db/AllUsersInfo.plist": plistlib.dumps([{"GeneratedUID": uid}]),
+            f"/{group}/var/db/CryptoUserInfo.plist": plistlib.dumps({uid: {"UserName": "aurora-owner"}}),
+            f"/{group}/var/db/secureaccesstoken.plist": plistlib.dumps({"SecureAccessToken": b"tok"}),
+        }
+
+        class FakeVol:
+            def __init__(self, files):
+                self._files = files
+
+            def resolve(self, path):
+                if path not in self._files:
+                    raise KeyError(path)
+                return (path, 0)
+
+            def read_file(self, ino):
+                return self._files[ino]
+
+        class FakeContainer:
+            def __init__(self, s_files, p_files):
+                self._s, self._p = FakeVol(s_files), FakeVol(p_files)
+
+            def volume(self, role=None):
+                if role == wd.apfs_ro.ROLE_SYSTEM:
+                    return self._s
+                if role == wd.ROLE_PREBOOT:
+                    return self._p
+                raise KeyError(role)
+
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, preboot_files)):
+            self.assertIsNone(wd.owner_state("/dev/null", group)["problem"])
+
+        installing = dict(sys_files)
+        installing["/.IAPhysicalMedia"] = b"<plist/>"
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(installing, preboot_files)):
+            self.assertIn("still marked as installing",
+                          wd.owner_state("/dev/null", group)["problem"])
+
+        missing_token = dict(preboot_files)
+        del missing_token[f"/{group}/var/db/secureaccesstoken.plist"]
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, missing_token)):
+            prob = wd.owner_state("/dev/null", group)["problem"]
+            self.assertIn("Preboot recovery metadata is incomplete", prob)
+            self.assertIn("secureaccesstoken.plist", prob)
 
     def test_no_macos_and_two_macos(self):
         chosen = wd.read_chosen(self.chosen)

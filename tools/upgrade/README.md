@@ -89,6 +89,14 @@ The runner checks the selected volume group and reads its pairing status before 
 
 Closing the app returns status 75 to the caller. Enrollment is pending. Do not mark the operation complete, swap the installer markers, retry authentication or restart automatically. Verify the selected disk and the updated policy before entering paired power-button Recovery. Only a verified paired session proceeds to the Stage 1 prompt. An ordinary session cannot be converted to a power-button session by selecting a volume.
 
+## Reading the preflight
+
+If inspection fails for the booted group, resolve the reported helper error before retrying. A partial inspection does not establish that an upgrade is in progress. The enrolled Stage 1 and the installer’s pending `boot.bin` are checked separately.
+
+The preflight uses `apfuse` to check the Recovery app on the target and on other armed stubs, including with `--stage-only`. It reads the executable name from the app’s Info.plist and checks the launcher, step2.sh and boot.bin. An incomplete app can prevent Finish Installation from running even when the directory exists. If a check fails, inspect the named volume before retrying. Cancellation remains available independently.
+
+The normal upgrade also checks fallback volumes, including when you specify `--fallback`. The tool matches startup names to APFS volume groups and looks for a pair of boot and recovery policy files from the same generation in iSCPreboot. A sibling stub also needs a successful inspection that links the active boot directory and enrolled object to its policy. Ambiguous names, missing policies and pending installations can prevent selection. These checks cannot prove that a fallback boots. Keep a tested recovery path available.
+
 ## Tests
 
 ```sh
