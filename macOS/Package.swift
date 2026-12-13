@@ -15,6 +15,10 @@ let omarchySettings: [SwiftSetting] =
     || ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
   ? [.define("AURORA_ENABLE_OMARCHY")] : []
 
+let steamOSSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_ENABLE_STEAMOS"] == "1"
+  ? [.define("AURORA_ENABLE_STEAMOS")] : []
+
 /// Which front end the app builds as: `AURORA_FLAVOUR=omarchy` builds the
 /// Omarchy Mac Installer; anything else, or unset, the Aurora Installer. See
 /// docs/making-a-flavour.md.
@@ -112,7 +116,7 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCore",
       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
       path: "Sources/AuroraAppleInstaller",
-      swiftSettings: localPayloadTestSettings + omarchySettings,
+      swiftSettings: localPayloadTestSettings + omarchySettings + steamOSSettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(
