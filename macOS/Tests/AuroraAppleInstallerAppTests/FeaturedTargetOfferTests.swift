@@ -46,12 +46,19 @@
       XCTAssertEqual(link.page.absoluteString, "https://omarchy.org/#install")
       XCTAssertEqual(aurora.inDeveloperMode.externalTargets.map(\.id), ["omarchy"])
       XCTAssertTrue(InstallerFlavour.omarchy.externalTargets.isEmpty)
-      for list in [
-        DistributionRegistry.all, DeveloperMode.distributions(isOn: true),
-        DeveloperMode.distributions(isOn: false),
+      for (list, expected) in [
+        (DistributionRegistry.all, ["fedora", "arch", "nixos", "debian", "ubuntu", "windows"]),
+        (
+          DeveloperMode.distributions(isOn: true),
+          ["fedora", "arch", "nixos", "debian", "ubuntu", "windows"]
+        ),
+        (
+          DeveloperMode.distributions(isOn: false),
+          ["fedora", "arch", "nixos", "debian", "ubuntu"]
+        ),
       ] {
         for offered in [aurora.offered(from: list), AuroraWelcomeView.shown(list, in: aurora)] {
-          XCTAssertEqual(offered.map(\.targetID), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+          XCTAssertEqual(offered.map(\.targetID), expected)
           XCTAssertNil(aurora.featured(in: offered))
         }
       }

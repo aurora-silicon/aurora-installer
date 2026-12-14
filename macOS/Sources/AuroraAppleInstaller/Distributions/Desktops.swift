@@ -13,4 +13,7 @@ extension DesktopDescriptor {
   public static let hyprland = DesktopDescriptor(
     .hyprland, title: "Hyprland", blurb: "Omarchy’s tiling desktop", screenshot: "Omarchy-Desktop",
     illustration: .tiling)
+  /// Windows has one desktop; the chooser doesn't show it.
+  public static let windows = DesktopDescriptor(
+    .windows, title: "Windows", blurb: "Windows 11 on Arm", illustration: .panel)
 }

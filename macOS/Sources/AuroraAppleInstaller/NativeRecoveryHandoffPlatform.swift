@@ -506,14 +506,21 @@
         members: Set(espMembers.map(\.name)), firmware: firmware,
         overrideVersion: package.freshStubVersion,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
+      let windows = try WindowsSetupContract(metadata: metadata)
       try await Self.verifyESP(
         archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
-        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) })
+        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) },
+        windows: windows)
       for (part, livePart) in zip(
         evidence.installed.populatedPartitions.dropFirst(), liveParts.dropFirst())
       {
-        guard let member = archive.members.first(where: { $0.name == part.population }),
-          UInt64(member.sizeBytes) == part.installedBytes
+        // Windows' setup partition was made here; the payload has no image of it.
+        let made = windows != nil && part.name == "Boot"
+        guard
+          made
+            || archive.members.first(where: { $0.name == part.population }).map({
+              UInt64($0.sizeBytes) == part.installedBytes
+            }) == true
         else {
           throw NativeHandoffValidationError.changedContent
         }
@@ -550,7 +557,8 @@
 
     static func verifyESP(
       archive: IPSWArchive, espMembers: [IPSWArchiveMember], layout: [String: String],
-      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?
+      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?,
+      windows: WindowsSetupContract? = nil
     ) async throws {
       var treeHash = SHA256()
       var installedBytes: UInt64 = 0
@@ -572,7 +580,9 @@
           }
           continue
         }
-        let expected = try await archive.read(member, maximumBytes: 64 << 20)
+        let expected = try WindowsSetupContract.startupContent(
+          try await archive.read(member, maximumBytes: 64 << 20), at: relative,
+          espUUID: esp.partitionUuid, contract: windows)
         guard try espTree.read(relative, maximum: 64 << 20) == expected else {
           throw NativeHandoffValidationError.changedContent
         }

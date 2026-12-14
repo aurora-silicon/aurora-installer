@@ -56,7 +56,7 @@
         guard !systems.isEmpty else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].type == "EFI",
-          members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem",
+          NativePartitionType.isSystemPair(members[2].type, members[3].type),
           systems.contains(where: { members[1].name == espLabel(for: $0.label) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }

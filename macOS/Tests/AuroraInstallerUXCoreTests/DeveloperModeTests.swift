@@ -35,7 +35,7 @@
     }
 
     func testTheChooserHidesDeveloperOnlyDistributions() {
-      XCTAssertEqual(DeveloperMode.developerOnlyDistributions, [])
+      XCTAssertEqual(DeveloperMode.developerOnlyDistributions, [.windows])
       for distribution in DeveloperMode.developerOnlyDistributions {
         XCTAssertFalse(
           DeveloperMode.distributions(isOn: false).map(\.distribution).contains(distribution))

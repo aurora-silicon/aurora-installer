@@ -66,6 +66,7 @@ let package = Package(
     .target(
       name: "AuroraFirmware", exclude: ["PROVENANCE.md", "Resources"],
       plugins: ["AuroraFirmwareRecipePlugin"]),
+    .target(name: "AuroraWindowsMedia"),
     .executableTarget(
       name: "AuroraFirmwareCheck", dependencies: ["AuroraFirmware"],
       path: "Development/NativeFirmwareCheck"),
@@ -102,6 +103,11 @@ let package = Package(
       path: "Development/ReadinessCheck"
     ),
     .executableTarget(
+      name: "WindowsSetupCheck",
+      dependencies: ["AuroraAppleInstallerTrustCore"],
+      path: "Development/WindowsSetupCheck"
+    ),
+    .executableTarget(
       name: "InstallerDryRun",
       dependencies: ["AuroraAppleInstallerTrustCore", "AuroraFirmware", "AuroraInstallerUXCore"],
       path: "Development/InstallerDryRun"
@@ -117,7 +123,9 @@ let package = Package(
     ),
     .target(
       name: "AuroraAppleInstallerTrustCore",
-      dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
+      dependencies: [
+        "AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware", "AuroraWindowsMedia",
+      ],
       path: "Sources/AuroraAppleInstaller",
       swiftSettings: localPayloadTestSettings + omarchySettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
@@ -153,6 +161,7 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCoreTests",
       dependencies: [
         "AuroraAppleInstallerTrustCore", "RecoveryAccountCore", "NativeFirmwareFixtureSupport",
+        "AuroraWindowsMedia",
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],

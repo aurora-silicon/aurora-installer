@@ -34,6 +34,7 @@ struct OnePageInstallerView: View {
   /// names the channel the next preparation will actually fetch; `nil` when
   /// the bundle has no release descriptor to fetch from.
   let selection: AuroraInstallationSelection
+  private let windowsImage = WindowsImageChoice.shared
   let startAtPlan: Bool
   let channel: ReleaseChannel?
   let onChannelAvailability: (Bool) -> Void
@@ -625,6 +626,8 @@ struct OnePageInstallerView: View {
           .padding(.horizontal, Space.l)
           .padding(.vertical, Space.m)
         }
+      } else if let contract = windowsImage.contract {
+        WindowsImagePanel(choice: windowsImage, contract: contract, enabled: false)
       } else if selection.distribution.supportsDesktop {
         CautionCallout(text: "The Aurora disk won’t be encrypted.")
       }
@@ -780,7 +783,7 @@ struct OnePageInstallerView: View {
       .disabled(
         (!acknowledged && !Self.usesSpaceScreen(plan)) || session.isBusy
           || session.isEditingSize || session.planNeedsCheck
-          || !session.canStartWithCurrentPrefetch(for: plan)
+          || !session.canStartWithCurrentPrefetch(for: plan) || !windowsImage.isSatisfied
       )
       .keyboardShortcut(.defaultAction)
 
@@ -965,6 +968,11 @@ struct OnePageInstallerView: View {
         ) {
           EmptyView()
         }
+      }
+      // Windows: the user's own disc image, checked before Install.
+      if let contract = windowsImage.contract {
+        WindowsImagePanel(
+          choice: windowsImage, contract: contract, enabled: !locked && !session.isBusy)
       }
       PrefetchStrip(
         state: session.prefetchState,

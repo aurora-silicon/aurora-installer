@@ -49,7 +49,7 @@
       var result = [Part]()
       for (index, row) in rows.enumerated() {
         let name = ["EFI", "Boot", "Root"][index]
-        let type = index == 0 ? "EFI" : "Linux"
+        let type = NativePartitionType.expected(index, template: template)
         guard row["name"] as? String == name, row["type"] as? String == type,
           (row["expand"] as? Bool ?? false) == (index == 2),
           row["expand"] == nil || row["expand"] is Bool,
@@ -289,7 +289,7 @@
             RemovalPartition.self, from: file.readEvidence(receiptName))
           let offset = created.last?.end ?? stub.end
           guard saved.offset == offset, saved.size == part.bytes,
-            saved.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem"),
+            saved.type == NativePartitionType.reported(forLayout: part.type),
             saved.end <= end, let live = current.partitions.first(where: { $0.uuid == saved.uuid }),
             NativeESPLabelAdmission.matches(live, saved: saved, label: part.fatLabel)
           else { throw NativeOSPartitionError.changedLayout }
@@ -302,6 +302,9 @@
         guard
           NativeUpdateVolumeAdmission.matches(current, recorded: expected, stubStoreUUID: stub.uuid)
         else { throw NativeOSPartitionError.changedLayout }
+        guard let creationName = NativePartitionType(rawValue: part.type)?.creationName else {
+          throw NativeOSPartitionError.invalidMetadata
+        }
         let intent = receiptName + "-intent"
         guard try !file.containsEvidence(intent) else {
           throw NativeOSPartitionError.ambiguousMutation
@@ -327,14 +330,14 @@
           "/usr/sbin/diskutil",
           [
             "addPartition", predecessor.identifier,
-            "%" + part.type + "%", "%noformat%", String(part.bytes),
+            "%" + creationName + "%", "%noformat%", String(part.bytes),
           ], lease)
         var after = try platform.disks.snapshot()
         let known = Set(current.partitions.map(\.uuid))
         let added = after.partitions.filter { !known.contains($0.uuid) }
         guard added.count == 1, let new = added.first,
           new.offset == predecessor.end, new.size == part.bytes, new.end <= end,
-          new.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem")
+          new.type == NativePartitionType.reported(forLayout: part.type)
         else { throw NativeOSPartitionError.changedLayout }
         var remainder = after
         remainder.partitions.removeAll { $0.uuid == new.uuid }

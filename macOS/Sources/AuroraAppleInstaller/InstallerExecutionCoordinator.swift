@@ -24,7 +24,8 @@
       journalProgress: (@Sendable (Data) -> Void)? = nil,
       jobContext: InstallerJobExecutionContext? = nil,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      windowsSetup: WindowsSetupSelection? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -36,7 +37,8 @@
         journalProgress: journalProgress,
         jobContext: jobContext,
         stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
-        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
+        windowsSetup: windowsSetup
       )
     }
 
@@ -47,7 +49,8 @@
       handoffDirectory: URL,
       machineOwnerAuthorization: MachineOwnerAuthorization,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
-      jobContext: InstallerJobExecutionContext? = nil
+      jobContext: InstallerJobExecutionContext? = nil,
+      windowsSetup: WindowsSetupSelection? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -57,7 +60,8 @@
         machineOwnerAuthorization: machineOwnerAuthorization,
         operation: .retryRecoveryAuthorization,
         journalProgress: journalProgress,
-        jobContext: jobContext
+        jobContext: jobContext,
+        windowsSetup: windowsSetup
       )
     }
 
@@ -95,7 +99,8 @@
       journalProgress: (@Sendable (Data) -> Void)?,
       jobContext: InstallerJobExecutionContext?,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      windowsSetup: WindowsSetupSelection? = nil
     ) async throws -> InstallerExecutionProgress {
       let submitter = try AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
@@ -126,7 +131,8 @@
         developerStage1URL: prepared.developerStage1URL,
         developerStage2URL: prepared.developerStage2URL,
         stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
-        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
+        windowsSetup: windowsSetup
       )
       return try await execute(
         prepared,

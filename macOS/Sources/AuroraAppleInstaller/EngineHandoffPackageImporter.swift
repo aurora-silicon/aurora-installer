@@ -51,6 +51,9 @@
     /// its AEA1 header directly against Apple's CDN and verifies all segments
     /// through Apple's FCS key, falling back to Apple's CDN on any mismatch.
     public let stubRecoveryPrefetchURL: URL?
+    /// Microsoft's disc image and the edition to install; Windows only.
+    public let windowsImageURL: URL?
+    public let windowsEdition: Int?
 
     public init(
       packageURL: URL,
@@ -72,8 +75,12 @@
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
-      stubRecoveryPrefetchURL: URL? = nil
+      stubRecoveryPrefetchURL: URL? = nil,
+      windowsImageURL: URL? = nil,
+      windowsEdition: Int? = nil
     ) {
+      self.windowsImageURL = windowsImageURL
+      self.windowsEdition = windowsEdition
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
@@ -155,6 +162,16 @@
         candidateKinds: ["reinstall"], allowsRecoveryTemplate: true)
     }
 
+    /// The digest the retained disc image was copied and hashed against.
+    func windowsImageDigest(
+      _ package: ImportedEngineHandoffPackage, owner: uid_t = 0
+    ) throws -> SHA256Digest? {
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let manifest = try decodeManifest(
+        tree.read("manifest.json", maximum: Self.maximumControlFileBytes))
+      return manifest.windowsImage.flatMap { SHA256Digest(rawValue: $0.digest) }
+    }
+
     private func boundPlan(
       _ package: ImportedEngineHandoffPackage, owner: uid_t,
       intent: ImportedInstallationIntent, operation: String, candidateKinds: Set<String>,
@@ -189,6 +206,11 @@
           == manifest.stubRecoveryPrefetch.map({
             package.packageURL.appendingPathComponent($0.fileName)
           }),
+        package.windowsImageURL
+          == manifest.windowsImage.map({
+            package.packageURL.appendingPathComponent($0.fileName)
+          }),
+        package.windowsEdition == request.windowsEdition,
         identity.repairManifestDigest == nil
       else { throw EngineHandoffImportError.bindingMismatch }
       if intent == .reinstall {
@@ -344,6 +366,13 @@
           artifact, role: "stub-recovery-prefetch", from: sourceDescriptor,
           to: stubRecoveryPrefetchURL)
       }
+      let windowsImageURL = manifest.windowsImage.map {
+        package.appendingPathComponent($0.fileName)
+      }
+      if let artifact = manifest.windowsImage, let windowsImageURL {
+        try copyArtifact(
+          artifact, role: "windows-image", from: sourceDescriptor, to: windowsImageURL)
+      }
       keepPackage = true
       return ImportedEngineHandoffPackage(
         packageURL: package,
@@ -365,7 +394,8 @@
         stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
         developerStubName: request.developerStubName,
-        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
+        windowsImageURL: windowsImageURL, windowsEdition: request.windowsEdition
       )
     }
 
@@ -483,7 +513,10 @@
         developerStubName: request.developerStubName,
         stubRecoveryPrefetchURL: manifest.stubRecoveryPrefetch.map {
           package.appendingPathComponent($0.fileName)
-        })
+        },
+        windowsImageURL: manifest.windowsImage.map {
+          package.appendingPathComponent($0.fileName)
+        }, windowsEdition: request.windowsEdition)
     }
 
     private func readRetainedFile(
@@ -775,6 +808,7 @@
           manifestKeys.insert("stub_recovery_prefetch")
         }
         if rawObject["payload_source"] != nil { manifestKeys.insert("payload_source") }
+        if rawObject["windows_image"] != nil { manifestKeys.insert("windows_image") }
         if rawObject["repair_manifest"] != nil {
           manifestKeys.insert("repair_manifest")
         }
@@ -786,6 +820,7 @@
         for key in [
           "engine", "metadata", "payload", "restore_image", "repair_manifest",
           "recovery_template", "custom_stage1", "custom_stage2", "stub_recovery_prefetch",
+          "windows_image",
         ]
         where object[key] != nil {
           guard let artifact = object[key] as? [String: Any],
@@ -828,6 +863,9 @@
           manifest.artifacts.allSatisfy(validArtifact),
           manifest.restoreImage.fileName == RestoreImageHelper.fileName,
           manifest.restoreImage.sizeBytes <= RestoreImageHelper.maximumBytes,
+          manifest.windowsImage == nil
+            || (manifest.windowsImage?.fileName == WindowsSetupContract.imageFileName
+              && manifest.windowsImage!.sizeBytes <= WindowsSetupContract.maximumImageBytes),
           manifest.recoveryTemplate == nil
             || (manifest.recoveryTemplate?.fileName == NativeRecoveryTemplate.archiveFileName
               && manifest.recoveryTemplate!.sizeBytes
@@ -869,6 +907,7 @@
         if object?["stub_override"] != nil { allowedKeys.insert("stub_override") }
         if object?["developer_install_mode"] != nil { allowedKeys.insert("developer_install_mode") }
         if object?["developer_stub_name"] != nil { allowedKeys.insert("developer_stub_name") }
+        if object?["windows_edition"] != nil { allowedKeys.insert("windows_edition") }
         _ = try exactObject(
           data,
           keys: allowedKeys,
@@ -877,6 +916,11 @@
         let request = try JSONDecoder().decode(ImportedRequest.self, from: data)
         if let stubOverride = request.stubOverride {
           guard stubOverride.isWellFormed, request.operation == "install",
+            ["free", "resize"].contains(request.candidateKind)
+          else { throw EngineHandoffImportError.invalidRequest }
+        }
+        if let edition = request.windowsEdition {
+          guard (1...64).contains(edition), request.operation == "install",
             ["free", "resize"].contains(request.candidateKind)
           else { throw EngineHandoffImportError.invalidRequest }
         }
@@ -1015,6 +1059,7 @@
         request.planDigest == identity.planDigest,
         request.planDigest == lengthPrefixedDigest(planFields),
         engineBound,
+        (manifest.windowsImage == nil) == (request.windowsEdition == nil),
         manifest.metadata.digest == identity.metadataDigest,
         manifest.payload.digest == identity.payloadDigest,
         manifest.repairManifest?.digest == identity.repairManifestDigest,
@@ -1101,12 +1146,13 @@
     let customStage2: ImportedArtifactRecord?
     let stubRecoveryPrefetch: ImportedArtifactRecord?
     let payloadSource: ImportedPayloadSource?
+    let windowsImage: ImportedArtifactRecord?
 
     var artifacts: [ImportedArtifactRecord] {
       var list = [metadata, payload, restoreImage]
       for optional in [
         engine, repairManifest, recoveryTemplate, customStage1, customStage2,
-        stubRecoveryPrefetch,
+        stubRecoveryPrefetch, windowsImage,
       ] {
         if let record = optional { list.append(record) }
       }
@@ -1168,6 +1214,7 @@
       case customStage2 = "custom_stage2"
       case stubRecoveryPrefetch = "stub_recovery_prefetch"
       case payloadSource = "payload_source"
+      case windowsImage = "windows_image"
     }
   }
 
@@ -1225,6 +1272,7 @@
     let stubOverride: StubOverrideChoice?
     let developerInstallMode: DeveloperInstallMode?
     let developerStubName: String?
+    let windowsEdition: Int?
 
     enum CodingKeys: String, CodingKey {
       case format
@@ -1242,6 +1290,7 @@
       case stubOverride = "stub_override"
       case developerInstallMode = "developer_install_mode"
       case developerStubName = "developer_stub_name"
+      case windowsEdition = "windows_edition"
     }
   }
 

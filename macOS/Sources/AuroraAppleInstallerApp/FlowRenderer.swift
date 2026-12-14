@@ -196,7 +196,42 @@
         await saveShareQuestion(failing, selection, name: "share-question-failed", save: save)
       }
 
+      await renderWindows(save: save)
       await renderInstallerLog(selection: selection, save: save)
+    }
+
+    /// Windows' plan page: before a file is chosen, and with a wrong one.
+    private static func renderWindows(save: (NSBitmapImageRep?, String) -> Void) async {
+      let selection = AuroraInstallationSelection(distribution: .windows)
+      let metadata = """
+        {"os_list":[{"omarchy_target":"apple-silicon-full-os","layout_kind":"windows-setup-v1",
+        "windows_setup":{"kind":"windows-setup-v1","image_bytes":8528523264,"setup_image_index":2,
+        "image_sha256":"\(String(repeating: "0", count: 64))",
+        "image_title":"Windows 11 (multi-edition ISO for Arm64), English",
+        "editions":[{"index":1,"name":"Windows 11 Home"},{"index":3,"name":"Windows 11 Pro"}]}}]}
+        """
+      guard let contract = try? WindowsSetupContract(metadata: Data(metadata.utf8)) else { return }
+      DeveloperMode.shared.isOn = true
+      defer {
+        DeveloperMode.shared.isOn = false
+        WindowsImageChoice.shared.use(nil)
+      }
+      save(
+        await render(
+          AuroraWelcomeView(selection: .constant(selection), device: .simulation, onContinue: {})),
+        "windows-chooser")
+      let plan = await inspected(.partitions, selection: selection)
+      guard let session = plan.session,
+        let shrink = plan.layout?.options.first(where: { $0.kind == .shrink })
+      else { return }
+      WindowsImageChoice.shared.use(contract)
+      await session.install(into: shrink.target)
+      session.continueToPlanReview()
+      save(await page(session, selection), "windows-plan")
+      save(await page(session, selection, dark: true), "windows-plan-dark")
+      WindowsImageChoice.shared.choose(URL(fileURLWithPath: "/etc/hosts"))
+      try? await Task.sleep(for: .milliseconds(300))
+      save(await page(session, selection), "windows-plan-wrong-file")
     }
 
     /// The question at the end over the page it covers, and its report.
