@@ -1923,6 +1923,49 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(disk.read_bytes(), bytes(16 << 20))
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
 
+    def test_changes_during_copy_stop_before_partition_update(self):
+        for event in ("unplug", "charge", "default", "journal", "record", "state", "dump", "backup"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                env.chassis.write_bytes(b"laptop\0")
+                charge = env.supply("bat", "Battery", "System").parent / "capacity"
+                charge.write_text("51\n")
+                cable = env.supply("adapter", "USB", "System", "1")
+                backup = env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk"
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                copied = []
+                copy = UG.Upgrade._copy_and_verify_extent
+
+                def changed(*a):
+                    copy(*a)
+                    copied.append(event)
+                    if event == "unplug":
+                        cable.write_text("0\n")
+                    elif event == "charge":
+                        charge.write_text("50\n")
+                    elif event == "default":
+                        env.default_vol = "Other"
+                    elif event == "journal":
+                        env.journal.write_bytes(b"pending")
+                    elif event == "record":
+                        (Path(tmp) / f"{CONTAINER}.upgrade-state.json").write_text("pending")
+                    elif event == "state":
+                        state.write_text("pending")
+                    elif event == "dump":
+                        env.sfdisk_dump += "# changed\n"
+                    else:
+                        backup.write_text("changed")
+
+                with mock.patch.object(UG.Upgrade, "_copy_and_verify_extent", changed):
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertEqual(copied, [event])
+                self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
+                self.assertFalse(any("--commit" in cmd for cmd in env.stub_calls))
+                self.assertFalse(any(tag == "bless-set" for tag, _ in env.events))
+                if event == "state":
+                    self.assertEqual(state.read_text(), "pending")
+
     def test_layout_drift_before_and_after_copy_stops_gpt_write(self):
         for change_at in (2, 3):
             with self.subTest(change_at=change_at), tempfile.TemporaryDirectory() as tmp:

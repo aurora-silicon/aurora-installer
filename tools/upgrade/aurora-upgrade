@@ -899,17 +899,7 @@ class Upgrade:
         if not self.grow_stub_opt:
             check_external_power()
         check_stage1_alignment(self.state, TARGET)
-        # A failed default restore leaves state even after the firmware
-        # journal is gone. Starting again would lose the original selection.
-        try:
-            os.lstat(self.state_path())
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            raise Stop(f"Cannot check for a previous upgrade at {self.state_path()}: {e}") from e
-        else:
-            raise Stop(f"A previous upgrade still has a recovery record at {self.state_path()}. "
-                       "Check that upgrade before starting another. Keep the backups.")
+        self.require_no_recovery_record()
         check_recovery_app(self.apfuse, self.stub, self.state)
         for dev, report in self.armed_siblings.items():
             if "state: incomplete: armed with an invalid recovery app" in report.stdout.splitlines():
@@ -1015,7 +1005,25 @@ class Upgrade:
         if src_hash.digest() != dst_hash.digest():
             raise Stop(f"SHA-256 verification failed after copying {src_dev} into {dst_disk}")
 
+    def require_no_recovery_record(self):
+        # A failed default restore leaves state even after the firmware
+        # journal is gone. Starting again would lose the original selection.
+        try:
+            os.lstat(self.state_path())
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise Stop(f"Cannot check for a previous upgrade at {self.state_path()}: {e}") from e
+        else:
+            raise Stop(f"A previous upgrade still has a recovery record at {self.state_path()}. "
+                       "Check that upgrade before starting another. Keep the backups.")
+
     def check_growth_inputs(self, disk, backup, dump, *, sync=False):
+        self.check_upgrade_record()
+        self.require_no_recovery_record()
+        if self.read_journal(allow_missing=True) is not None:
+            raise Stop("A firmware journal appeared before the partition update. Keep the backups and check the pending update.")
+        self.require_default(self.default)
         try:
             current = out("sfdisk", "-d", disk)
         except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
@@ -1023,6 +1031,7 @@ class Upgrade:
         if current != dump:
             raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
         self.verify_gpt_backup(backup, dump, sync=sync)
+        check_external_power(growing=True)
 
     def save_gpt_backup(self, path, dump):
         # A previous attempt can leave a valid recovery copy. Never truncate it.
@@ -1383,6 +1392,7 @@ class Upgrade:
             self.check_upgrade_record()
             self.require_default(self.default)
             check_external_power(growing=True)
+        self.require_no_recovery_record()
         # Disarm and staging can each stop after writing the stub. Record
         # the source first so a retry cannot treat that as a legacy upgrade.
         if self.read_journal(allow_missing=True) is not None:
