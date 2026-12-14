@@ -115,7 +115,7 @@ def check_external_power():
 
     def optional(path):
         try:
-            return path.read_text().strip()
+            return path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return None
 
@@ -125,12 +125,12 @@ def check_external_power():
             # Drivers may omit scope on system supplies. Only exclude explicit peripherals.
             if optional(supply / "scope") == "Device":
                 continue
-            kind = (supply / "type").read_text().strip()
+            kind = (supply / "type").read_text(encoding="utf-8").strip()
             if kind == "Battery":
                 battery = True
             elif kind in ("Mains", "USB") and optional(supply / "online") == "1":
                 online = True
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise Stop(f"Cannot check external power. Check the power adapter and try again. {e}") from e
     if battery and not online:
         raise Stop("Connect the power adapter to this Mac and try again. Keep any existing backups.")

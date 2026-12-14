@@ -631,6 +631,20 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.events)
             self.assertFalse(env.backup_dir.exists())
 
+    def test_undecodable_power_supply_stops_before_backup(self):
+        for field in ("type", "scope", "online"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.supply("battery", "Battery", "System")
+                cable = env.supply("usb", "USB", "System", "1")
+                (cable.parent / field).write_bytes(b"\xff\n")
+                with self.assertRaisesRegex(UG.Stop, "Cannot check external power"):
+                    self._run(env, [])
+                self.assertFalse(env.events)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.sfdisk_writes)
+                self.assertFalse(any("--commit" in cmd for cmd in env.stub_calls))
+
     def test_power_loss_before_growth_or_staging(self):
         for method in ("confirm", "backup", "grow_stub"):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as tmp:
