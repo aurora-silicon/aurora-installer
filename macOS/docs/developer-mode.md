@@ -2,6 +2,20 @@
 
 Developer mode shows options that regular users never need. Press **Command-D** in the installer window (or choose **Installation > Developer Mode**) to turn it on. Press Command-D again, or click **Turn Off** on the badge at the top of the window, to turn it off.
 
+## Choose a profile and channel at launch
+
+Start the installer app from Terminal with the distribution and desktop you want to review.
+
+```sh
+open -a "Aurora Installer" --args --profile nixos-gnome --channel nightly
+```
+
+Use the app executable for scripts that need the exit status. Quit a running copy first. The separate AuroraInstallerCLI utility handles offline tasks.
+
+* `--profile` accepts a public profile ID offered by this build, such as `nixos-kde`, `fedora-gnome` or `arch-minimal`. The app loads its bundled release descriptor. The signed catalog still determines which payload this Mac can install.
+* `--channel` accepts `stable`, `beta`, `nightly` or `edge`. The catalog names `rc` and `testing` also select Beta and Nightly. Omit this option to keep automatic channel selection for the profile.
+* Both options accept a space or an equals sign. Missing values, unsupported choices and repeated options stop the launch. The chooser and channel menu remain available for reviewing and changing the initial selection. Installation still requires confirmation.
+
 ## What it shows
 
 | Option | Regular | Developer mode |

@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import Darwin
 import SwiftUI
 
 enum ActiveInstallExitAction: Equatable, Sendable {
@@ -320,12 +321,29 @@ struct AuroraAppleInstallerApp: App {
   /// the URLs already signed into this build; changing it restarts the check so
   /// nothing planned against one channel is installed from the other.
   @State private var liveSession: InstallerSession?
-  /// The flavour's featured target (Omarchy) until the person picks another.
-  @State private var selection =
-    InstallerFlavour.current.featured(
-      in: InstallerFlavour.current.offered(from: DistributionRegistry.installable)
-    )
-    .map { AuroraInstallationSelection($0) } ?? AuroraInstallationSelection()
+  @State private var selection: AuroraInstallationSelection
+
+  init() {
+    let flavour = InstallerFlavour.current
+    let offered = flavour.offered(from: DistributionRegistry.installable)
+    do {
+      let launch = try InstallerLaunchSelection(
+        arguments: Array(CommandLine.arguments.dropFirst()),
+        allowsSelection: InstallerBuildProfile.current.showsReleaseChannels, offered: offered
+      ) { selection in
+        _ = try LiveInstallerEnvironment.releaseConfiguration(for: selection)
+      }
+      let initial =
+        launch.profile ?? flavour.featured(in: offered).map { AuroraInstallationSelection($0) }
+        ?? AuroraInstallationSelection()
+      _selection = State(initialValue: initial)
+      if let channel = launch.channel { ReleaseChannelPreference().select(channel) }
+    } catch {
+      FileHandle.standardError.write(Data("Aurora Installer: \(error)\n".utf8))
+      exit(EX_USAGE)
+    }
+  }
+
   @State private var choosingSystem = true
   @State private var checkedPendingInstallation = false
   @State private var showsRemoval = false
