@@ -367,5 +367,67 @@ class PinLabelTests(unittest.TestCase):
         self.assertLess(max(limit['booted_bytes']), min(limit['rejected_bytes']))
 
 
+
+class ImportChosenNamesTests(unittest.TestCase):
+    # import-machine-profile reads aura's aurora, /chosen names first; LEGACY-ASAHI(2027-02-28):
+    # profiles captured under aura builds before the rename carry only asahi, (m1n1) names.
+    def convert(self, chosen):
+        spec = importlib.util.spec_from_file_location('import_profile', HERE / 'import-machine-profile.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        raw = {'compatible': ['apple,j413', 'apple,t8112'], 'model': 'm', 'kernel': 'k', 'chosen': chosen,
+               'disk': {'size': 1, 'block_size': 4096, 'partitions': []}}
+        return mod.convert(raw, 'n', 'd', 'c')
+
+    def test_aurora_names_first_then_legacy(self):
+        legacy = {'asahi,iboot1-version': 'a1', 'asahi,system-fw-version': 'a2', 'asahi,iboot2-version': 'a3',
+                  'asahi,os-fw-version': 'a4', 'asahi,m1n1-stage1-version': 'a5',
+                  'asahi,m1n1-stage2-version': 'a6'}
+        out = self.convert(legacy)
+        self.assertEqual(list(out['firmware'].values()), ['a1', 'a2', 'a3', 'a4'])
+        self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('a5', 'a6'))
+        new = {'aurora,iboot1-version': 'n1', 'aurora,system-fw-version': 'n2', 'aurora,iboot2-version': 'n3',
+               'aurora,os-fw-version': 'n4', 'aurora,aura-stage1-version': 'n5',
+               'aurora,aura-stage2-version': 'n6'}
+        for chosen in (new, dict(legacy, **new)):
+            out = self.convert(chosen)
+            self.assertEqual(list(out['firmware'].values()), ['n1', 'n2', 'n3', 'n4'])
+            self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('n5', 'n6'))
+        with self.assertRaises(KeyError):
+            self.convert({})
+
+    def test_empty_or_whitespace_aurora_falls_back_to_legacy(self):
+        legacy = {'asahi,iboot1-version': 'a1', 'asahi,system-fw-version': 'a2', 'asahi,iboot2-version': 'a3',
+                  'asahi,os-fw-version': 'a4', 'asahi,m1n1-stage1-version': 'a5',
+                  'asahi,m1n1-stage2-version': 'a6'}
+        for bad in ('', '   \n', None):
+            chosen = dict(legacy, **{
+                'aurora,iboot1-version': bad, 'aurora,system-fw-version': bad,
+                'aurora,iboot2-version': bad, 'aurora,os-fw-version': bad,
+                'aurora,aura-stage1-version': bad, 'aurora,aura-stage2-version': bad,
+            })
+            out = self.convert(chosen)
+            self.assertEqual(list(out['firmware'].values()), ['a1', 'a2', 'a3', 'a4'])
+            self.assertEqual((out['running']['stage1'], out['running']['stage2']), ('a5', 'a6'))
+
+    def test_collect_dt_str_and_uuid_reject_degenerate_values(self):
+        import pathlib, tempfile
+        spec = importlib.util.spec_from_file_location('collect_profile', HERE / 'collect-machine-profile.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            for name, raw in (('empty', b''), ('nul', b'\0'), ('ws', b' \t\n\0'),
+                              ('leadnul', b'\0trailing'), ('baduuid', b'not-a-uuid\0'),
+                              ('gooduuid', b'11111111-2222-3333-4444-555555555555\0')):
+                (p / name).write_bytes(raw)
+            self.assertIsNone(mod.dt_str(p / 'empty'))
+            self.assertIsNone(mod.dt_str(p / 'nul'))
+            self.assertIsNone(mod.dt_str(p / 'ws'))
+            self.assertIsNone(mod.dt_str(p / 'leadnul'))
+            self.assertIsNone(mod.dt_uuid(p / 'baduuid'))
+            self.assertEqual(mod.dt_uuid(p / 'gooduuid'), '11111111-2222-3333-4444-555555555555')
+
+
 if __name__ == '__main__':
     unittest.main()

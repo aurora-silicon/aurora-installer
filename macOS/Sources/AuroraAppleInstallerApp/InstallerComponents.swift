@@ -334,10 +334,17 @@ struct TechnicalDetailText: View {
   }
 }
 
+private struct InstallerDrawsBorderedButtonsKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
   /// Kept for the screenshot harness, which sets it: the installer's own
   /// button style draws the same in an offscreen render and in the window.
-  @Entry var installerDrawsBorderedButtons = false
+  var installerDrawsBorderedButtons: Bool {
+    get { self[InstallerDrawsBorderedButtonsKey.self] }
+    set { self[InstallerDrawsBorderedButtonsKey.self] = newValue }
+  }
 }
 
 /// Native macOS buttons tinted by the user's system accent colour (or the

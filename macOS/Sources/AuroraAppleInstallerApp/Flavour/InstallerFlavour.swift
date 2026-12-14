@@ -370,8 +370,15 @@ extension InstallerFlavour {
     artwork: OmarchyArtwork())
 }
 
+private struct InstallerFlavourKey: EnvironmentKey {
+  static let defaultValue: InstallerFlavour = .current
+}
+
 extension EnvironmentValues {
   /// The flavour the screens draw. The app uses `InstallerFlavour.current`;
   /// previews and the screenshot tests set either.
-  @Entry var installerFlavour: InstallerFlavour = .current
+  var installerFlavour: InstallerFlavour {
+    get { self[InstallerFlavourKey.self] }
+    set { self[InstallerFlavourKey.self] = newValue }
+  }
 }

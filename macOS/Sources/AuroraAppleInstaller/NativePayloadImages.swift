@@ -78,7 +78,8 @@
         receipt.layout.parts.count == 3,
         NativeESPLabelAdmission.matches(
           baseline, recorded: recordedLayout,
-          espUUID: receipt.partitions[0].uuid, label: receipt.layout.parts[0].fatLabel)
+          espUUID: receipt.partitions[0].uuid, label: receipt.layout.parts[0].fatLabel,
+          stubStoreUUID: receipt.stubUUID)
       else { throw NativeOSPartitionError.changedLayout }
       let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
       guard baseline.disk == approved.storeIdentifier,
@@ -102,7 +103,10 @@
       // before each image is checked or written.
       try platform.disks.verifySourceOwner(package, authorization, sourceBootstrap, baseline)
       let verify: @Sendable (RemovalPartition) throws -> Void = { partition in
-        guard try self.platform.disks.snapshot() == baseline else {
+        guard
+          NativeUpdateVolumeAdmission.matches(
+            try self.platform.disks.snapshot(), recorded: baseline, stubStoreUUID: receipt.stubUUID)
+        else {
           throw NativeOSPartitionError.changedLayout
         }
         try self.platform.disks.verifyPartition(partition, baseline.disk)
@@ -127,9 +131,13 @@
           }
           try verify(partition)
         } else {
-          identity = try await NativeRawImageWriter.write(
-            archive: archive, member: member,
-            partition: partition, platform: platform.writer, verify: verify)
+          identity = try await InstallerPerformance.measuring(
+            "payload_image_write", bytes: UInt64(member.sizeBytes)
+          ) {
+            try await NativeRawImageWriter.write(
+              archive: archive, member: member,
+              partition: partition, platform: platform.writer, verify: verify)
+          }
           try file.publishEvidence(encode(identity), identifier: name)
         }
       }

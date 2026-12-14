@@ -234,7 +234,7 @@
       }
       guard !stubHasLibrary else {
         return
-          "its startup container holds a full system (a Library folder), unlike a startup container made by the Asahi installer"
+          "its startup container holds a full system (a Library folder), unlike a startup container made by the Aurora installer"
       }
       guard stubBootObject != nil else {
         return "its startup container has no bootloader boot object (Finish Installation.app)"
@@ -417,7 +417,7 @@
     }
 
     static func foreign(_ parts: [RemovalPartition], _ snapshot: RemovalSnapshot) -> String {
-      "Found \(parts.count == 1 ? "a partition that isn’t" : "partitions that aren’t") part of an installation made with the Asahi installer: \(list(parts, snapshot)). Removal only deletes partitions it can prove belong to one installation, so it stopped."
+      "Found \(parts.count == 1 ? "a partition that isn’t" : "partitions that aren’t") part of an installation made with the Aurora installer: \(list(parts, snapshot)). Removal only deletes partitions it can prove belong to one installation, so it stopped."
     }
 
     static func several(_ parts: [RemovalPartition], _ snapshot: RemovalSnapshot) -> String {

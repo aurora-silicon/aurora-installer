@@ -239,7 +239,7 @@
           },
           "j616s": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "27.2"
           },
           "j623": {
             "expert": false,
@@ -283,7 +283,7 @@
           },
           "j773g": {
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "27.2"
           },
           "j773s": {
             "expert": false,
@@ -475,13 +475,16 @@
               "j415",
               "j473",
               "j493",
+              "j514s",
               "j516s",
               "j616c",
+              "j616s",
               "j704",
               "j714c",
               "j714s",
               "j716c",
               "j716s",
+              "j773g",
               "j775c",
               "j775d",
               "j813",

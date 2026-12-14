@@ -421,6 +421,70 @@ final class TransportTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(TransientTransport.isTransient(HTTPServerError(status: 502)))
     XCTAssertFalse(TransientTransport.isTransient(RestoreFailure("final")))
   }
+
+  /// A sealed recipe's range (Wi-Fi, camera ANE and speaker tuning from a
+  /// stub's restore image) rides out a network drop like the restore image's
+  /// own ranges, and a drop that outlasts the backoff still reads as one.
+  func testRecipeRangeWaitsOutTransientFailuresAndKeepsThemTransient() async throws {
+    let image = Data((0..<64).map { UInt8($0) })
+    let fixture = RangeExchangeFixture(image: image)
+    let source = SourceRecord(
+      sizeBytes: image.count, sha256: image.sha256,
+      url: "https://updates.cdn-apple.com/fixture.ipsw")
+    let expected = Data(image[12..<20])
+    let record = RangeRecord(offset: 2, size: 8, sha256: expected.sha256)
+    fixture.answers = [
+      (206, 3, URLError(.networkConnectionLost)), (503, 0, nil), (206, 0, URLError(.timedOut)),
+      (206, 99, nil),
+    ]
+    let bytes = try await fetchRange(source, record: record, base: 10, exchange: fixture.exchange)
+    XCTAssertEqual(bytes, expected)
+    XCTAssertEqual(fixture.ranges, Array(repeating: "bytes=12-19", count: 4))
+    XCTAssertEqual(fixture.waits, [.seconds(1), .seconds(2), .seconds(4)])
+
+    // Bounded like every range: six attempts, then the last transient error
+    // as it is, so the installer reports an interrupted download.
+    fixture.answers = Array(repeating: (206, 1, URLError(.networkConnectionLost)), count: 9)
+    fixture.ranges = []
+    fixture.waits = []
+    do {
+      _ = try await fetchRange(source, record: record, base: 10, exchange: fixture.exchange)
+      XCTFail("An endlessly failing recipe range was accepted")
+    } catch {
+      XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+      XCTAssertTrue(TransientTransport.isTransient(recipeFetchFailure(error)))
+    }
+    XCTAssertEqual(fixture.ranges.count, 6)
+    XCTAssertEqual(fixture.waits.count, 5)
+
+    // A wrong answer keeps its three quick tries and is never transient.
+    fixture.answers = [(200, 99, nil), (200, 99, nil), (200, 99, nil), (206, 99, nil)]
+    fixture.ranges = []
+    fixture.waits = []
+    do {
+      _ = try await fetchRange(source, record: record, base: 10, exchange: fixture.exchange)
+      XCTFail("A whole-image answer was accepted as a range")
+    } catch {
+      XCTAssertFalse(TransientTransport.isTransient(recipeFetchFailure(error)), "\(error)")
+      XCTAssertTrue(recipeFetchFailure(error) is RestoreFailure)
+    }
+    XCTAssertEqual(fixture.ranges.count, 3)
+    XCTAssertEqual(fixture.waits, [.milliseconds(250), .milliseconds(500)])
+  }
+
+  func testRecipeFetchFailureKeepsCancellationAndTransientErrors() {
+    XCTAssertTrue(recipeFetchFailure(CancellationError()) is CancellationError)
+    XCTAssertTrue(recipeFetchFailure(URLError(.cancelled)) is CancellationError)
+    for code in TransientTransport.codes {
+      XCTAssertEqual((recipeFetchFailure(URLError(code)) as? URLError)?.code, code)
+    }
+    XCTAssertEqual(
+      recipeFetchFailure(HTTPServerError(status: 503)) as? HTTPServerError,
+      HTTPServerError(status: 503))
+    let final = recipeFetchFailure(URLError(.badServerResponse))
+    XCTAssertTrue(final is RestoreFailure)
+    XCTAssertFalse(TransientTransport.isTransient(final))
+  }
 }
 
 /// Answers range requests from an in-memory image, as scripted.

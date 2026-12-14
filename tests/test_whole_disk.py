@@ -19,7 +19,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "whole-disk"))
-sys.path.insert(0, os.path.join(HERE, "..", "tools", "wifi-firmware"))
+sys.path.insert(0, os.path.join(HERE, "..", "asahi_firmware"))
 import apfs_ro  # noqa: E402
 import aurora_whole_disk as wd  # noqa: E402
 import whole_disk_fixtures as fx  # noqa: E402
@@ -37,6 +37,41 @@ class Slice:
         with open(self.path, "rb") as f:
             f.seek(self.start + off)
             return f.read(n)
+
+
+class ProductName(unittest.TestCase):
+    def test_product_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(wd.product_name(d), "Aurora")
+            for text, name in [("Omarchy\n", "Omarchy"), ("", "Aurora"), ("a\nb", "Aurora"),
+                               ("$(reboot)", "Aurora"), ("x" * 40, "Aurora")]:
+                with open(os.path.join(d, "product"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                with self.subTest(text=text):
+                    self.assertEqual(wd.product_name(d), name)
+
+    def test_messages_use_the_product_name(self):
+        group = "326D29E1-E8AC-4D6E-BD52-753C93AE5386"
+        source = os.path.join(HERE, "..", "tools", "whole-disk", "aurora_whole_disk.py")
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(source, d)
+            with open(os.path.join(d, "product"), "w", encoding="utf-8") as f:
+                f.write("Omarchy\n")
+            code = ("import aurora_whole_disk as wd, sys\n"
+                    f"print(wd.owner_problem(False, None, {group!r})['problem'])\n"
+                    f"print(wd.owner_problem(True, None, {group!r})['problem'])\n"
+                    "print(wd.OWNER_PHASES['creating'])\n"
+                    "print(wd.CLAIM_NAME)\n")
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+                [d, os.path.join(HERE, "..", "asahi_firmware")]))
+            out = subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                                 capture_output=True, text=True).stdout
+        self.assertIn("no Omarchy Recovery", out)
+        self.assertIn("Omarchy Installer → Utilities → Create Recovery Account…", out)
+        self.assertIn("Open Omarchy Installer", out)
+        # The partition name on disk is not a message: it never changes.
+        self.assertEqual(out.splitlines()[-1], "Aurora (from macOS)")
+        self.assertEqual(out.replace("Aurora (from macOS)", "").count("Aurora"), 0)
 
 
 @unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
@@ -252,6 +287,110 @@ class WholeDiskImage(unittest.TestCase):
         self.assertIn("no recovery account", wd.owner_problem(True, None, group)["problem"])
         self.assertIn("no Aurora Recovery", wd.owner_problem(False, pointer("finalized"),
                                                              group)["problem"])
+        self.assertIn("still marked as installing",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=False)["problem"])
+        self.assertIn("Preboot recovery metadata is incomplete",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=True,
+                                       preboot_missing=["CryptoUserInfo.plist"])["problem"])
+        self.assertIsNone(
+            wd.owner_problem(True, pointer("finalized"), group,
+                             promoted=True, preboot_missing=[])["problem"])
+
+    def test_aurora_stub_with_update_volume_not_misclassified_as_macos(self):
+        chosen = wd.read_chosen(self.chosen)
+        slot_group = "78A69912-55FA-4775-B4CF-8F1F27E04585"
+        slot_vols = [
+            {"name": "Aurora 27.2 - Data", "role": 0x40, "group": slot_group,
+             "encrypted": True, "aurora_stub": False},
+            {"name": "Aurora 27.2", "role": 0x1, "group": slot_group,
+             "encrypted": False, "aurora_stub": True},
+            {"name": "Preboot", "role": 0x10, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Recovery", "role": 0x4, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Update", "role": 0xC0, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+        ]
+        gpt = json.loads(json.dumps(self.gpt))
+        for p in gpt["parts"]:
+            if p["name"] == "boot":
+                p["type"] = wd.APFS
+        boot_node = next(p["node"] for p in gpt["parts"] if p["name"] == "boot")
+        layout = wd.classify(
+            gpt, chosen,
+            lambda n: slot_vols if n == boot_node else self.inspect(n))
+        self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
+        self.assertEqual([o["node"] for o in layout["others"]], [boot_node])
+
+    def test_owner_state_checks_promotion_and_preboot_plists(self):
+        import plistlib
+        from unittest import mock
+
+        group = wd.norm(fx.STUB_GROUP)
+        uid = "99999999-1111-4222-8333-444444444444"
+        pointer = json.dumps({
+            "username": "aurora-owner",
+            "generatedUID": uid,
+            "phase": "finalized",
+            "target": {"groupUUID": group},
+        }).encode()
+        sys_files = {
+            "/Aurora/Recovery/State/installation.json": b'{"status":"installed"}',
+            "/Aurora/Recovery/account-target.json": pointer,
+            "/aura": b"bin",
+            "/System/Library/CoreServices/SystemVersion.plist": b"<plist/>",
+        }
+        preboot_files = {
+            f"/{group}/var/db/AdminUserRecoveryInfo.plist": plistlib.dumps(
+                {"aurora-owner": {"GeneratedUID": uid}}),
+            f"/{group}/var/db/AllUsersInfo.plist": plistlib.dumps([{"GeneratedUID": uid}]),
+            f"/{group}/var/db/CryptoUserInfo.plist": plistlib.dumps({uid: {"UserName": "aurora-owner"}}),
+            f"/{group}/var/db/secureaccesstoken.plist": plistlib.dumps({"SecureAccessToken": b"tok"}),
+        }
+
+        class FakeVol:
+            def __init__(self, files):
+                self._files = files
+
+            def resolve(self, path):
+                if path not in self._files:
+                    raise KeyError(path)
+                return (path, 0)
+
+            def read_file(self, ino):
+                return self._files[ino]
+
+        class FakeContainer:
+            def __init__(self, s_files, p_files):
+                self._s, self._p = FakeVol(s_files), FakeVol(p_files)
+
+            def volume(self, role=None):
+                if role == wd.apfs_ro.ROLE_SYSTEM:
+                    return self._s
+                if role == wd.ROLE_PREBOOT:
+                    return self._p
+                raise KeyError(role)
+
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, preboot_files)):
+            self.assertIsNone(wd.owner_state("/dev/null", group)["problem"])
+
+        installing = dict(sys_files)
+        installing["/.IAPhysicalMedia"] = b"<plist/>"
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(installing, preboot_files)):
+            self.assertIn("still marked as installing",
+                          wd.owner_state("/dev/null", group)["problem"])
+
+        missing_token = dict(preboot_files)
+        del missing_token[f"/{group}/var/db/secureaccesstoken.plist"]
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, missing_token)):
+            prob = wd.owner_state("/dev/null", group)["problem"]
+            self.assertIn("Preboot recovery metadata is incomplete", prob)
+            self.assertIn("secureaccesstoken.plist", prob)
 
     def test_no_macos_and_two_macos(self):
         chosen = wd.read_chosen(self.chosen)
@@ -285,6 +424,33 @@ class WholeDiskImage(unittest.TestCase):
         other = dict(wd.read_chosen(self.chosen), esp=self.byname["boot"]["uuid"])
         with self.assertRaisesRegex(wd.Refusal, "EFI partition isn't on this disk"):
             wd.classify(self.gpt, other, self.inspect)
+
+    def test_chosen_aurora_names_first(self):
+        # setUp writes the legacy asahi, names (LEGACY-ASAHI(2027-02-28)); aurora, ones win.
+        legacy = wd.read_chosen(self.chosen)
+        self.assertEqual((legacy["os_fw"], legacy["system_fw"], legacy["iboot1"]),
+                         ("13.5", "26.6.2", "mBoot-18000.161.10"))
+        for k, v in {"aurora,efi-system-partition": U["esp"], "aurora,os-fw-version": "27.2",
+                     "aurora,system-fw-version": "27.2.1", "aurora,iboot1-version": "iBoot-2"}.items():
+            with open(os.path.join(self.chosen, k), "wb") as f:
+                f.write(v.encode() + b"\0")
+        new = wd.read_chosen(self.chosen)
+        self.assertEqual((new["esp"], new["os_fw"], new["system_fw"], new["iboot1"]),
+                         (wd.norm(U["esp"]), "27.2", "27.2.1", "iBoot-2"))
+        for k in ("efi-system-partition", "os-fw-version", "system-fw-version", "iboot1-version"):
+            os.unlink(os.path.join(self.chosen, "asahi," + k))
+        self.assertEqual(wd.read_chosen(self.chosen), new)
+
+    def test_chosen_degenerate_aurora_falls_back_to_legacy(self):
+        # Empty, leading-NUL, whitespace, non-ASCII, or malformed aurora,* must not mask valid asahi,*.
+        for bad_esp in (b"", b"\0", b"  \n\0", b"\0" + U["esp"].encode(), b"not-a-uuid\0", b"\xff\xfe\0"):
+            with open(os.path.join(self.chosen, "aurora,efi-system-partition"), "wb") as f:
+                f.write(bad_esp)
+            with open(os.path.join(self.chosen, "aurora,os-fw-version"), "wb") as f:
+                f.write(b"\0ignored")
+            got = wd.read_chosen(self.chosen)
+            self.assertEqual(got["esp"], wd.norm(self.byname["esp"]["uuid"]))
+            self.assertEqual(got["os_fw"], "13.5")
 
     def test_chosen_required(self):
         with self.assertRaisesRegex(wd.Refusal, "device tree"):
@@ -486,7 +652,13 @@ class V2Planner(unittest.TestCase):
         plan, v2, states = self.walk()
         self.assertTrue(wd.move_gate(self.gpt(states[0][0]), self.chosen))
         self.assertTrue(wd.move_gate(self.gpt(states[1][0]), self.chosen))
-        self.assertFalse(wd.move_gate(self.gpt(states[2][0]), self.chosen))
+        # All three moved, the space now before the root: an encrypted root
+        # is moved by `move` as well.
+        self.assertTrue(wd.move_gate(self.gpt(states[2][0]), self.chosen))
+        moved = dict(states[2][0])
+        moved["root"] = (states[2][0]["boot"][0] + states[2][0]["boot"][1],
+                         sum(states[2][0]["root"]) - sum(states[2][0]["boot"]))
+        self.assertFalse(wd.move_gate(self.gpt(moved), self.chosen))
         with_macos = dict(self.rows, macos=(513, 6144))
         self.assertFalse(wd.move_gate(self.gpt(with_macos), self.chosen))
 
@@ -615,6 +787,28 @@ class RawGpt(unittest.TestCase):
         self.assertEqual(wd.entry_info(a)["first"] * 512, macos["start"])
         self.check_only(before, after, {root["uuid"], wd.norm(uid)})
 
+    def test_move_and_extend_keeps_the_entry_and_its_end(self):
+        """An encrypted root's entry: new first LBA, old last LBA, nothing
+        else, in one table write."""
+        self.make(512)
+        root, macos = self.by["root"], self.by["macos"]
+        self.edit_raw(512, [("delete", macos["uuid"])])
+        gpt = wd.read_gpt(self.img)
+        before = wd.gpt_raw_entries(self.img, 512)
+        end = root["start"] + root["size"]
+        gpt = wd.gpt_edit(self.img, gpt, [("move", root["uuid"], macos["start"]),
+                                          ("extend", root["uuid"], end)])
+        moved = next(p for p in gpt["parts"] if p["uuid"] == root["uuid"])
+        self.assertEqual((moved["start"], moved["start"] + moved["size"]), (macos["start"], end))
+        after = wd.gpt_raw_entries(self.img, 512)
+        self.check_only(before, after, {root["uuid"]})
+        b = bytes.fromhex(before[root["uuid"]]["primary"][1])
+        a = bytes.fromhex(after[root["uuid"]]["primary"][1])
+        self.assertEqual(after[root["uuid"]]["primary"][0], before[root["uuid"]]["primary"][0])
+        self.assertEqual(a[:32] + a[40:], b[:32] + b[40:])  # all but the first LBA
+        with self.assertRaisesRegex(wd.Refusal, "sector boundary"):
+            wd.gpt_edit(self.img, gpt, [("extend", root["uuid"], macos["start"])])
+
     def test_torn_primary_falls_back_to_backup(self):
         self.make(512)
         with open(self.img, "r+b") as f:
@@ -734,6 +928,121 @@ class RawGpt(unittest.TestCase):
                          live["last"])
 
 
+class ProgressReports(unittest.TestCase):
+    """The optional progress command (AURORA_WHOLE_DISK_PROGRESS)."""
+
+    class Child:
+        def __init__(self, running):
+            self.running = running
+
+        def poll(self):
+            return None if self.running else 0
+
+    def reporter(self, command="show --now", running=False):
+        self.now, self.calls = 0.0, []
+
+        def start(argv, **kw):
+            self.calls.append(argv)
+            self.assertTrue(kw["start_new_session"])
+            return self.Child(running)
+
+        old = os.environ.get(wd.PROGRESS_ENV)
+        if command is None:
+            os.environ.pop(wd.PROGRESS_ENV, None)
+        else:
+            os.environ[wd.PROGRESS_ENV] = command
+        self.addCleanup(lambda: os.environ.pop(wd.PROGRESS_ENV, None) if old is None
+                        else os.environ.__setitem__(wd.PROGRESS_ENV, old))
+        def pause(seconds):
+            self.now += seconds
+
+        return wd.Progress(clock=lambda: self.now, start=start, pause=pause)
+
+    def test_nothing_is_started_without_the_variable(self):
+        p = self.reporter(command=None)
+        p.measure(100, "Moving")
+        p.add(50)
+        p.say(100, "Restarting")
+        self.assertEqual(self.calls, [])
+
+    def test_bytes_become_a_percentage_between_the_bounds_with_the_time_left(self):
+        p = self.reporter()
+        p.measure(1000, "Moving", lo=10, hi=100)
+        self.assertEqual(self.calls, [["show", "--now", "10", "Moving."]])
+        self.now = 2
+        p.add(100)
+        self.assertEqual(self.calls[-1], ["show", "--now", "19", "Moving."])
+        self.now = 10
+        p.add(400)  # half done in 10 s: 10 s to go
+        self.assertEqual(self.calls[-1], ["show", "--now", "55", "Moving, less than a minute left."])
+        self.now = 200
+        p.add(1)  # slower by more than a minute: the estimate may go up
+        self.assertEqual(self.calls[-1][3], "Moving, about 4 minutes left.")
+        self.now = 202
+        p.add(1)
+        self.assertEqual(self.calls[-1][3], "Moving, about 4 minutes left.")
+        self.now = 1000
+        p.add(10_000)
+        self.assertEqual(self.calls[-1][2], "100")
+        p.done()
+        p.add(1)
+        self.assertEqual(len(self.calls), 6)
+
+    def test_the_estimate_does_not_waver_at_a_minute_boundary(self):
+        p = self.reporter()
+        p.measure(1000, "Moving")
+        self.now = 100
+        p.add(400)  # 150 s to go: 3 minutes
+        self.now = 101
+        p.add(110)  # 97 s: 2 minutes
+        self.now = 130
+        p.add(1)  # 124 s, which alone would say 3 again
+        self.assertEqual([c[3] for c in self.calls[1:]],
+                         ["Moving, about 3 minutes left.", "Moving, about 2 minutes left.",
+                          "Moving, about 2 minutes left."])
+
+    def test_the_last_report_before_a_restart_is_held(self):
+        p = self.reporter()
+        p.say(100, "Restarting", hold=3)
+        self.assertEqual(self.calls, [["show", "--now", "100", "Restarting"]])
+        self.assertEqual(self.now, 3)
+
+    def test_a_held_report_gives_up_on_a_report_that_never_ends(self):
+        p = self.reporter(running=True)
+        p.say(1, "Moving")
+        p.say(100, "Restarting", hold=3)
+        self.assertEqual(len(self.calls), 1)
+        self.assertLess(self.now, 4)
+
+    def test_at_most_one_report_a_second_while_measuring(self):
+        p = self.reporter()
+        p.measure(1000, "Moving")
+        for _ in range(5):
+            self.now += 0.3
+            p.add(1)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_report_is_skipped_while_the_one_before_still_runs(self):
+        p = self.reporter(running=True)
+        p.say(None, "Growing")
+        self.assertEqual(self.calls, [["show", "--now", "", "Growing"]])
+        self.now = 60
+        p.say(100, "Restarting")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_missing_command_is_ignored(self):
+        os.environ[wd.PROGRESS_ENV] = "/nonexistent/progress-command"
+        self.addCleanup(os.environ.pop, wd.PROGRESS_ENV, None)
+        p = wd.Progress()
+        p.say(1, "Moving")
+        self.assertIsNone(p.child)
+
+    def test_time_left(self):
+        self.assertEqual(wd.time_left(1), "less than a minute left")
+        self.assertEqual(wd.time_left(2), "about 2 minutes left")
+        self.assertEqual(wd.time_left(182), "about 3 h 2 min left")
+
+
 class SmallChecks(unittest.TestCase):
     def test_read_gpt_needs_sector_size(self):
         orig = wd.run
@@ -794,6 +1103,93 @@ class SmallChecks(unittest.TestCase):
             self.assertEqual(wd.root_devices("/"), ["/dev/null"])
         finally:
             wd.run = orig
+
+    def test_remove_macos_disabled_by_default(self):
+        self.assertFalse(wd.REMOVE_MACOS_ENABLED)
+        with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
+            wd.require_enabled()
+        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err):
+                rc = wd.main(argv)
+            self.assertEqual(rc, 2)
+            self.assertIn("temporarily disabled: see issue #423", err.getvalue())
+
+
+class EncryptedRoot(unittest.TestCase):
+    """An encrypted (dm-crypt) root: what is read of the mapping and what
+    of the partition has to be copied. The move itself is in image-test.sh."""
+
+    CRYPT = {"node": "/dev/dm-0", "name": "root", "part": "/dev/vda6", "offset": 16 * MIB,
+             "length": 100 * 1024 * MIB}
+
+    def test_crypt_table(self):
+        line = "0 419397632 crypt aes-xts-plain64 :64:logon:cryptsetup:x-d0 0 259:6 32768 " \
+            "1 allow_discards\n"
+        self.assertEqual(wd.parse_crypt_table(line), (32768 * 512, 419397632 * 512))
+        for bad in ("",
+                    "0 100 linear 259:6 0\n",
+                    "0 100 crypt aes-xts-plain64 0 0 259:6\n",                 # too short
+                    "8 100 crypt aes-xts-plain64 0 0 259:6 32768\n",           # not from 0
+                    "0 100 crypt aes-xts-plain64 0 8 259:6 32768\n",           # iv offset
+                    "0 100 crypt aes-xts-plain64 0 x 259:6 32768\n",
+                    line + "419397632 8 crypt aes-xts-plain64 0 0 259:6 9\n"):  # two segments
+            with self.subTest(table=bad), self.assertRaises(wd.Refusal):
+                wd.parse_crypt_table(bad)
+
+    def test_what_is_copied(self):
+        c, part = self.CRYPT, 16 * MIB + 100 * 1024 * MIB
+        # The LUKS header and the file system, never more than the partition.
+        self.assertEqual(wd.crypt_need(c, 40 * 1024 * MIB, part), 16 * MIB + 40 * 1024 * MIB)
+        self.assertEqual(wd.crypt_need(c, 40 * 1024 * MIB + 1, part),
+                         16 * MIB + 40 * 1024 * MIB + 4096)
+        self.assertEqual(wd.crypt_need(c, 100 * 1024 * MIB, part), part)
+        # The file system a hole can take is what crypt_need then fits into
+        # it, also when the hole isn't a whole number of MiB.
+        for hole in (50 * 1024 * MIB, 50 * 1024 * MIB + 4096, 16 * MIB + 5, 3 * MIB):
+            room = wd.crypt_fs_room(c, hole)
+            self.assertEqual(room % MIB, 0)
+            if room:
+                self.assertLessEqual(wd.crypt_need(c, room, part), hole)
+            else:
+                self.assertLess(hole, 17 * MIB)
+
+    def with_tools(self, kind, show):
+        saved = {k: getattr(wd, k) for k in ("run", "crypt_mapping")}
+        wd.run = lambda argv, input=None, check=True: {
+            "findmnt": "btrfs\n", "btrfs": show, "lsblk": kind}[argv[0]]
+        wd.crypt_mapping = lambda node: dict(self.CRYPT, node=node)
+        self.addCleanup(lambda: [setattr(wd, k, v) for k, v in saved.items()])
+
+    def test_encrypted_root_counts_as_its_partition_only_when_asked(self):
+        self.with_tools("crypt\n", "\tdevid 1 size 10 used 5 path /dev/null\n")
+        crypt = wd.root_crypt("/")
+        self.assertEqual(crypt["node"], "/dev/null")
+        # Without it (the claim that adds a plain partition) it still refuses.
+        with self.assertRaisesRegex(wd.Refusal, "unencrypted"):
+            wd.root_devices("/")
+        wd.run = lambda argv, input=None, check=True: {
+            "findmnt": "btrfs\n", "btrfs": "\tdevid 1 size 10 used 5 path /dev/null\n",
+            "lsblk": "part\n" if argv[-1] == "/dev/zero" else "crypt\n"}[argv[0]]
+        self.assertEqual(wd.root_devices("/", None, dict(crypt, part="/dev/zero")), ["/dev/zero"])
+
+    def test_plain_or_two_device_root_is_not_encrypted(self):
+        self.with_tools("part\n", "\tdevid 1 size 10 used 5 path /dev/null\n")
+        self.assertIsNone(wd.root_crypt("/"))
+        self.with_tools("crypt\n", "\tdevid 1 size 10 used 5 path /dev/null\n"
+                                   "\tdevid 2 size 10 used 5 path /dev/zero\n")
+        self.assertIsNone(wd.root_crypt("/"))
+
+    def test_plan_names_the_encrypted_copy(self):
+        plan = {"moves": {}, "root": {"uuid": "U", "start": 900, "end": 1000},
+                "newRoot": {"start": 100, "size": 800}}
+        saved = wd.MOVED
+        wd.MOVED = ()
+        try:
+            self.assertIn("copied as it is to byte 100", wd.plan_lines(plan, self.CRYPT)[-1])
+            self.assertNotIn("copied as it is", wd.plan_lines(plan)[-1])
+        finally:
+            wd.MOVED = saved
 
 
 if __name__ == "__main__":

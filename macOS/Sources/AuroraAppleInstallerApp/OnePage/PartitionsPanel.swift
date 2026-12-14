@@ -3,9 +3,16 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
+private struct PartitionMenuPreviewRowKey: EnvironmentKey {
+  static let defaultValue: String? = nil
+}
+
 extension EnvironmentValues {
   /// Debug renders only: the row whose ⋯ menu is drawn open.
-  @Entry var partitionMenuPreviewRow: String? = nil
+  var partitionMenuPreviewRow: String? {
+    get { self[PartitionMenuPreviewRowKey.self] }
+    set { self[PartitionMenuPreviewRowKey.self] = newValue }
+  }
 }
 
 // MARK: - The screen

@@ -1131,8 +1131,8 @@ struct EncryptDiskToggle: View {
       .controlSize(.regular)
       .font(InstallerTheme.body)
       .disabled(!enabled)
-      // One help paragraph: the password, and that nothing else unlocks the disk.
-      Text(PlainLanguage.encryptLinuxDiskPassword + " " + PlainLanguage.encryptLinuxDiskNoRecovery)
+      // One help paragraph: the password, and the recovery key shown once after setup.
+      Text(PlainLanguage.encryptLinuxDiskPassword + " " + PlainLanguage.encryptLinuxDiskRecoveryKey)
         .auroraHelpText()
         .padding(.leading, Space.l)
     }
@@ -1454,24 +1454,40 @@ struct InstallPanel: View {
           spacing: Space.s
         ) {
           ForEach(Array(progress.stepLabels.enumerated()), id: \.offset) { index, label in
-            HStack(spacing: Space.s) {
+            let isActive = index == progress.stepIndex && !done(index)
+            HStack(alignment: .top, spacing: Space.s) {
               stepMark(index).frame(width: 16, height: 16).accessibilityHidden(true)
-              Text(Self.label(label, targetName: targetName, flavour: flavour.id))
-                .font(
-                  InstallerTheme.detail.weight(index == progress.stepIndex ? .semibold : .regular)
-                )
-                .foregroundStyle(
-                  index <= progress.stepIndex
-                    ? flavour.palette.text.color : flavour.palette.secondaryText.color
-                )
-                .lineLimit(1)
-                .truncationMode(.tail)
+              VStack(alignment: .leading, spacing: Space.xxs) {
+                Text(Self.label(label, targetName: targetName, flavour: flavour.id))
+                  .font(
+                    InstallerTheme.detail.weight(index == progress.stepIndex ? .semibold : .regular)
+                  )
+                  .foregroundStyle(
+                    index <= progress.stepIndex
+                      ? flavour.palette.text.color : flavour.palette.secondaryText.color
+                  )
+                  .lineLimit(1)
+                  .truncationMode(.tail)
+                if isActive, let detail = progress.statusDetail, !detail.isEmpty {
+                  Text(detail)
+                    .font(InstallerTheme.caption)
+                    .foregroundStyle(flavour.palette.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+              }
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(stepState(index))
           }
         }
         .padding(.top, Space.xs)
+        TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
+          if progress.showsResizeSlowReassurance(at: context.date) {
+            Text(PlainLanguage.installResizeSlowReassurance)
+              .auroraHelpText()
+              .frame(maxWidth: 420, alignment: .leading)
+          }
+        }
         // The activity log is for when something is wrong.
         if progress.degraded {
           Text(PlainLanguage.installDegraded).auroraHelpText()

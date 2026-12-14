@@ -128,6 +128,9 @@
       let directory = (installed as NSString).deletingLastPathComponent
       if !fileManager.fileExists(atPath: directory) {
         try launchd.runAsRoot(["/bin/mkdir", "-p", directory], label: setup)
+        try launchd.runAsRoot(["/bin/chmod", "1755", directory], label: setup)
+      } else if needsDirectoryTraversalFix(directory, owner: owner) {
+        try launchd.runAsRoot(["/bin/chmod", "1755", directory], label: setup)
       }
       // A root job can read the app's own temporary folder wherever the app
       // runs from; folders such as Downloads would need the person's consent.
@@ -141,13 +144,15 @@
       try fileManager.copyItem(at: bundledHelper, to: staged)
 
       let stagedInstalled = "\(installed).staged-\(UUID().uuidString)"
+      var stagedCopied = false
       var stagedInTools = true
       defer {
-        if stagedInTools && fileManager.fileExists(atPath: stagedInstalled) {
+        if stagedInTools && stagedCopied {
           try? launchd.runAsRoot(["/bin/rm", "-f", stagedInstalled], label: setup)
         }
       }
       try launchd.runAsRoot(["/bin/cp", "-X", staged.path, stagedInstalled], label: setup)
+      stagedCopied = true
       try launchd.runAsRoot(["/bin/chmod", "0755", stagedInstalled], label: setup)
       try verifyInstalledCopy(stagedInstalled, requirement: helperRequirement, owner: owner)
       guard let embedded = try readEmbeddedJob(stagedInstalled) else {
@@ -327,6 +332,22 @@
       }
       job["Program"] = program
       return job
+    }
+
+    /// True when `directory` is an owner-only regular directory (not group- or
+    /// world-writable) whose permissions lack world read/traverse bits (e.g.
+    /// 0700), which would prevent the unprivileged installer from verifying
+    /// the staged helper binary inside it.
+    static func needsDirectoryTraversalFix(_ directory: String, owner: uid_t) -> Bool {
+      var status = stat()
+      guard lstat(directory, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFDIR,
+        status.st_uid == owner,
+        status.st_mode & 0o022 == 0
+      else {
+        return false
+      }
+      return status.st_mode & 0o005 != 0o005
     }
 
     /// A root-owned regular file in a directory only root can change, with

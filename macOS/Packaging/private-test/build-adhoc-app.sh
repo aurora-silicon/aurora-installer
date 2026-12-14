@@ -22,10 +22,17 @@ helper="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
 [[ $(/usr/bin/lipo -archs "$helper") == "arm64" ]] || exit 1
 [[ $(/usr/bin/lipo -archs "$app/Contents/MacOS/AuroraInstaller") == "arm64" ]] || exit 1
 helper_requirement=$(private_code_requirement "$helper" "$INSTALLER_HELPER_IDENTIFIER")
-descriptor="$app/Contents/Resources/Release/release.json"
-chmod u+w "$descriptor"
-/usr/bin/plutil -replace helper_code_signing_requirement -string "$helper_requirement" "$descriptor"
-chmod 444 "$descriptor"
+release_dir="$app/Contents/Resources/Release"
+[[ -f "$release_dir/release.json" ]] || {
+  echo "Missing root release descriptor: $release_dir/release.json" >&2
+  exit 1
+}
+for descriptor in "$release_dir/release.json" "$release_dir/Profiles/"*/release.json; do
+  [[ -f $descriptor ]] || continue
+  chmod u+w "$descriptor"
+  /usr/bin/plutil -replace helper_code_signing_requirement -string "$helper_requirement" "$descriptor"
+  chmod 444 "$descriptor"
+done
 /usr/bin/plutil -insert AuroraPrivateExactBuild -bool true "$app/Contents/Info.plist"
 # The external system daemon is generated only after the app is sealed. Never
 # leave a usable identifier-only registration path inside the signed bundle.

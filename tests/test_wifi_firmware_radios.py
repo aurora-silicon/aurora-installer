@@ -262,6 +262,24 @@ class BroadcomBluetoothTest(Case):
         kw.setdefault("probe", lambda name, text: True)
         return super().update(esp, macos, log_text="", **kw)
 
+    def test_skipped_archive_entry_is_separate_from_board_requirements(self):
+        needed = {f"brcm/brcmbt4387c2-apple,hokkaido-u.{ext}" for ext in ("bin", "ptb")}
+        part = awf.BroadcomBluetooth(BOARD, needed)
+        source = self.root / "bluetooth"
+        source.mkdir()
+        for name, data in self.BT.items():
+            (source / name).write_bytes(data)
+        (source / "Unrelated.bin").write_bytes(b"unrecognized")
+        with self.assertLogs("asahi_firmware.bluetooth", "WARNING") as logs:
+            complete = part.convert({awf.BLUETOOTH: source})
+        self.assertNotIn("Unrelated", "\n".join(logs.output))
+        self.assertEqual(part.missing(complete, {}), [])
+        for file in source.glob("*.ptb"):
+            file.unlink()
+        with self.assertLogs("asahi_firmware.bluetooth", "WARNING"):
+            partial = part.convert({awf.BLUETOOTH: source})
+        self.assertEqual(part.missing(partial, {}), ["brcm/brcmbt4387c2-apple,hokkaido-u.ptb"])
+
     def test_bluetooth_follows_with_wifi(self):
         tree = wifi_tree("old")
         esp = make_esp(self.root, tree)

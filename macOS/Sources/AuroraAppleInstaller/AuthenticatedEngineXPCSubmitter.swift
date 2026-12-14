@@ -573,13 +573,17 @@
     ) async throws -> InstallerJobSnapshot {
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
-      let timer = Task {
-        try await Task.sleep(for: .seconds(8))
-        handle.invalidate()
-      }
-      defer { timer.cancel() }
+      var timer: Task<Void, any Error>?
+      defer { timer?.cancel() }
       let bytes: Data = try await withCheckedThrowingContinuation { continuation in
         let gate = EngineXPCReplyGate(continuation: continuation)
+        // A helper that accepts no peer in time is busy or stalled, not gone:
+        // a helper that is gone fails the connection at once.
+        timer = Task {
+          try await Task.sleep(for: .seconds(8))
+          gate.resume(throwing: EngineXPCSubmissionError.helperUnresponsive)
+          handle.invalidate()
+        }
         connection.interruptionHandler = {
           gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
         }
@@ -632,7 +636,9 @@
             request: request, packageDirectory: directoryHandle,
             machineOwner: authorization.username, password: authorization.password, reply: reply)
         }
-      } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+      } catch let error as EngineXPCSubmissionError
+        where error == .connectionFailed || error == .helperUnresponsive
+      {
         // Observe only. Never resend credentials or replay a possibly admitted job.
       } catch let error as InstallerJobError where error == .notAdmitted {
         try? context.store.clear()
@@ -748,7 +754,9 @@
             request: request, machineOwner: authorization.username,
             password: authorization.password, reply: reply)
         }
-      } catch let error as EngineXPCSubmissionError where error == .connectionFailed {
+      } catch let error as EngineXPCSubmissionError
+        where error == .connectionFailed || error == .helperUnresponsive
+      {
         // Observe this exact attempt; credentials are never resent automatically.
       } catch let error as InstallerJobError where error == .notAdmitted {
         try store.save(hint)
@@ -768,32 +776,54 @@
     /// `otherBuild` observes a job another build of this installer recorded.
     /// While it watches, the helper's log lines for the job join this app's
     /// Installer Log.
-    public func observeJob(_ hint: PendingInstallerJob, otherBuild: Bool = false) async throws
+    public func observeJob(
+      _ hint: PendingInstallerJob,
+      otherBuild: Bool = false,
+      preparation: (@Sendable (String) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil
+    ) async throws
       -> InstallerJobSnapshot
     {
+      try await observeJob(
+        hint, otherBuild: otherBuild, preparation: preparation, startedAt: startedAt,
+        fetchStatus: { offset, logSequence, logRing in
+          try await self.jobStatus(
+            hint, journalOffset: offset, otherBuild: otherBuild, logSequence: logSequence,
+            logRing: logRing)
+        })
+    }
+
+    func observeJob(
+      _ hint: PendingInstallerJob,
+      otherBuild: Bool = false,
+      preparation: (@Sendable (String) -> Void)? = nil,
+      startedAt: (@Sendable (Date) -> Void)? = nil,
+      fetchStatus:
+        @escaping @Sendable (UInt64, UInt64?, UUID?) async throws -> InstallerJobSnapshot,
+      sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> InstallerJobSnapshot {
       let log = InstallerLog.current.map {
         HelperLogReader.reader(for: hint.ticket.identifier, into: $0)
       }
+      let preparationHandler = preparation ?? jobContext?.preparation
       return try await InstallerJobObservation.wait(
         fetch: { offset in
-          let snapshot = try await self.jobStatus(
-            hint, journalOffset: offset, otherBuild: otherBuild, logSequence: log?.cursor,
-            logRing: log?.ring)
+          let snapshot = try await fetchStatus(offset, log?.cursor, log?.ring)
           log?.read(snapshot.log)
           if let log, snapshot.phase != .preparing, snapshot.phase != .running {
             // The job is over: fetch the lines still waiting, its failure
             // among them, then end what it was running.
             try await log.drain {
-              try await self.jobStatus(
-                hint, journalOffset: snapshot.journalOffset, otherBuild: otherBuild,
-                logSequence: log.cursor, logRing: log.ring
-              ).log
+              try await fetchStatus(snapshot.journalOffset, log.cursor, log.ring).log
             }
             log.finish()
           }
           return snapshot
         },
-        journal: journalProgress, preparation: jobContext?.preparation)
+        journal: journalProgress,
+        preparation: preparationHandler,
+        startedAt: startedAt,
+        sleep: sleep)
     }
 
     public func writeInstallConf(

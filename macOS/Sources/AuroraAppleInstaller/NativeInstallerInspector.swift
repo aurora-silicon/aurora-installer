@@ -181,7 +181,8 @@
             for name in ["SystemVersion.plist", "SystemVersion-disabled.plist"] {
               guard
                 let data = try tree.read(
-                  ["System", "Library", "CoreServices", name], limit: 65_536)
+                  ["System", "Library", "CoreServices", name], limit: 65_536,
+                  allowPermissionDenied: stub)
               else {
                 continue
               }
