@@ -203,14 +203,7 @@
     /// Windows' plan page: before a file is chosen, and with a wrong one.
     private static func renderWindows(save: (NSBitmapImageRep?, String) -> Void) async {
       let selection = AuroraInstallationSelection(distribution: .windows)
-      let metadata = """
-        {"os_list":[{"omarchy_target":"apple-silicon-full-os","layout_kind":"windows-setup-v1",
-        "windows_setup":{"kind":"windows-setup-v1","image_bytes":8528523264,"setup_image_index":2,
-        "image_sha256":"\(String(repeating: "0", count: 64))",
-        "image_title":"Windows 11 (multi-edition ISO for Arm64), English",
-        "editions":[{"index":1,"name":"Windows 11 Home"},{"index":3,"name":"Windows 11 Pro"}]}}]}
-        """
-      guard let contract = try? WindowsSetupContract(metadata: Data(metadata.utf8)) else { return }
+      guard let contract = InstallerSimulationEnvironment.windowsContract else { return }
       DeveloperMode.shared.isOn = true
       defer {
         DeveloperMode.shared.isOn = false
