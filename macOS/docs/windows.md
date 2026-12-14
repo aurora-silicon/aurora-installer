@@ -42,6 +42,8 @@ swift build --product WindowsSetupCheck
   aurora-windows-j813.zip installer_data.json Windows11.iso 3 /tmp/windows-e2e
 ```
 
+`WindowsDiskImageTests` runs the engine's partition stage and the setup partition writer with the real disk tools on an attached disk image. It is skipped unless `AURORA_WINDOWS_DISK_TEST` names its folder, and stops if macOS does not report a disk image. `test-e2e.sh --disk` installs Windows from the disk it leaves.
+
 The virtual machine has no Apple hardware. It does not show that the firmware, the storage driver or any other driver works on a Mac.
 
 ## Not supported

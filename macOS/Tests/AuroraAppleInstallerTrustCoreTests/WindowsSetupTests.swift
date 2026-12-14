@@ -92,6 +92,31 @@
           }, available: 80 << 20))
     }
 
+    func testTheWindowsPartitionStartsAndEndsOnWholeMegabytes() throws {
+      // A Mac's partitions are 24 KiB off: diskutil would move Root's ends.
+      let start: UInt64 = (64 << 20) + 24576
+      let available: UInt64 = 80 << 20
+      let layout = try NativeOSPartitionPlan(
+        metadata: Self.metadata(), available: available, start: start)
+      let sizes = layout.parts.map(\.bytes)
+      let root = start + sizes[0] + sizes[1]
+      XCTAssertEqual(sizes[0], 8 << 20)
+      XCTAssertEqual(sizes[1], (17 << 20) - 24576)
+      XCTAssertEqual(root % (1 << 20), 0)
+      XCTAssertEqual((root + sizes[2]) % (1 << 20), 0)
+      XCTAssertTrue(layout.fills(to: start + available, last: root + sizes[2]))
+      XCTAssertFalse(layout.fills(to: start + available + (1 << 20), last: root + sizes[2]))
+      XCTAssertFalse(layout.fills(to: root, last: root + sizes[2]))
+      // Linux's layout doesn't depend on where it starts, and leaves nothing.
+      let linux = try NativeOSPartitionPlan(
+        metadata: NativeOSPartitionTests.metadata(), available: available, start: start)
+      XCTAssertEqual(
+        linux,
+        try NativeOSPartitionPlan(metadata: NativeOSPartitionTests.metadata(), available: available)
+      )
+      XCTAssertFalse(linux.fills(to: start + available, last: start + available - 4096))
+    }
+
     func testSetupNamesExactlyTheTwoPartitionsMadeForIt() {
       XCTAssertEqual(
         String(

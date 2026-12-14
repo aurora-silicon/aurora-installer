@@ -3,20 +3,31 @@
 # the installer's own code for the setup partition, and starts the result.
 #
 #   test-e2e.sh CHECK PAYLOAD.zip installer_data.json WINDOWS.iso EDITION OUTPUT
+#   test-e2e.sh --disk DISK.img OUTPUT
+#
+# The second form installs from a disk the engine itself partitioned: run
+# WindowsDiskImageTests with AURORA_WINDOWS_DISK_TEST set to a folder holding
+# payload.zip (with a windows/winpe/shutdown.tag file), installer_data.json and
+# windows.iso, then pass that folder's disk.img.
 #
 # CHECK is the built WindowsSetupCheck. Needs QEMU (hvf) and about 45 GB free.
 # Nothing here opens a real disk. The VM has no Apple hardware: this proves the
 # installation and that Windows reaches its first page, not that drivers work.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
-check=$1 payload=$2 metadata=$3 image=$4 edition=$5 output=$6
+made=
+if [[ $1 == "--disk" ]]; then
+  made=$2 output=$3
+else
+  check=$1 payload=$2 metadata=$3 image=$4 edition=$5 output=$6
+fi
 share=$(dirname "$(dirname "$(command -v qemu-system-aarch64)")")/share/qemu
 mkdir -p "$output"
 output=$(cd "$output" && pwd -P)
 read -r offset setup windows < <(python3 -I "$here/test-disk.py" ids)
 
 # The same payload, but setup shuts the machine down instead of restarting.
-python3 -I - "$payload" "$output/$(basename "$payload")" <<'PY'
+[[ -n $made ]] || python3 -I - "$payload" "$output/$(basename "$payload")" <<'PY'
 import sys
 import zipfile
 
@@ -62,7 +73,8 @@ log() {
   local device part folder
   device=$(hdiutil attach -nomount -readonly -imagekey diskimage-class=CRawDiskImage \
     -blocksize 4096 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
-  part="${device}s5"
+  # By name: partitions are numbered by when they were made.
+  part=$(diskutil list "$device" | awk '/ WINSETUP / { print $NF }')
   diskutil mount readOnly "$part" >/dev/null
   folder=$(diskutil info -plist "$part" | plutil -extract MountPoint raw -)
   tr -d '\r' < "$folder/aurora/setup.log" || true
@@ -76,6 +88,15 @@ expect() {
   grep -qF "$text" "$output/$name.log" || { echo "FAILED $name: no \"$text\""; exit 1; }
   echo "ok $name"
 }
+
+if [[ -n $made ]]; then
+  cp -c "$made" "$output/disk.img" 2>/dev/null || cp "$made" "$output/disk.img"
+  start install 1500 "$output/disk.img"
+  expect install "Done. Restarting into Windows"
+  start welcome "${WELCOME_SECONDS:-240}" "$output/disk.img"
+  echo "Look at $output/welcome.png: it must show Windows' first welcome page."
+  exit 0
+fi
 
 "$check" write "$output/$(basename "$payload")" "$metadata" "$image" "$edition" "$offset" \
   "$setup" "$windows" "$output/setup.img"

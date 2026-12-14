@@ -117,7 +117,9 @@
         liveParts.append(live)
         offset = live.end
       }
-      guard offset == end else { throw NativeOSPartitionError.changedLayout }
+      guard receipt.layout.fills(to: end, last: offset) else {
+        throw NativeOSPartitionError.changedLayout
+      }
       // The owner is resolved from the baseline, which `verify` reads again
       // before each image is checked or written.
       try platform.disks.verifySourceOwner(package, authorization, sourceBootstrap, baseline)

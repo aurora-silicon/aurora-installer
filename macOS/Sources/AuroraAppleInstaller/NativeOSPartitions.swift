@@ -26,7 +26,18 @@
     let parts: [Part]
     let installIDs: ImageIDs?
 
-    init(metadata: Data, available: UInt64) throws {
+    /// Whether partitions ending at `last` use all the space up to `end`.
+    /// macOS starts and ends a Microsoft partition on whole megabytes, so a
+    /// Windows layout may leave less than one unused at the end.
+    func fills(to end: UInt64, last: UInt64?) -> Bool {
+      guard let last, last <= end else { return false }
+      return parts.last?.type == NativePartitionType.windows.rawValue
+        ? end - last < NativeInspectionMath.unit : last == end
+    }
+
+    /// `start` is where the first partition goes on the disk; only a Windows
+    /// layout depends on it.
+    init(metadata: Data, available: UInt64, start: UInt64 = 0) throws {
       guard let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
         let templates = document["os_list"] as? [[String: Any]]
       else { throw NativeOSPartitionError.invalidMetadata }
@@ -77,6 +88,23 @@
           Part(
             name: name, type: type, bytes: bytes,
             fatLabel: index == 0 ? fatLabel : nil, volumeID: volumeID))
+      }
+      if result[2].type == NativePartitionType.windows.rawValue {
+        // diskutil moves a Microsoft partition's ends to whole megabytes, and
+        // a Mac's other partitions don't end on them. Boot takes up the
+        // difference, so Root is made exactly as asked.
+        let end = NativeInspectionMath.alignDown(try NativeInspectionMath.add(start, available))
+        let boot = try NativeInspectionMath.add(
+          start, NativeInspectionMath.add(result[0].bytes, result[1].bytes))
+        let root = try NativeInspectionMath.alignUp(boot)
+        guard end > root else { throw NativeOSPartitionError.invalidMetadata }
+        func sized(_ part: Part, _ bytes: UInt64) -> Part {
+          Part(
+            name: part.name, type: part.type, bytes: bytes, fatLabel: part.fatLabel,
+            volumeID: part.volumeID)
+        }
+        result[1] = sized(result[1], result[1].bytes + (root - boot))
+        result[2] = sized(result[2], end - root)
       }
       parts = result
       installIDs = try Self.imageIDs(template["aurora_install_ids"], volumeID: result[0].volumeID)
@@ -203,7 +231,8 @@
         throw NativeOSPartitionError.invalidMetadata
       }
       let layout = try NativeOSPartitionPlan(
-        metadata: bytes, available: approved.lengthBytes - firmware.stubBytes)
+        metadata: bytes, available: approved.lengthBytes - firmware.stubBytes,
+        start: NativeInspectionMath.add(approved.offsetBytes, firmware.stubBytes))
       return NativeOSPartitionsExecution(
         package: package, approved: approved, layout: layout,
         stubBytes: firmware.stubBytes, owner: owner, platform: platform)
@@ -381,7 +410,7 @@
       guard
         NativeUpdateVolumeAdmission.matches(current, recorded: expected, stubStoreUUID: stub.uuid),
         created.count == layout.parts.count,
-        created.last?.end == end,
+        layout.fills(to: end, last: created.last?.end),
         NativeUpdateVolumeAdmission.matches(
           try platform.disks.snapshot(), recorded: current, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
