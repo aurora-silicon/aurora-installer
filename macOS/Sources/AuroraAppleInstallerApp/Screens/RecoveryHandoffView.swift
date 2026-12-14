@@ -88,6 +88,14 @@ struct RecoveryHandoffView: View {
     } actions: {
       VStack(alignment: .trailing, spacing: Space.xs) {
         HStack(spacing: Space.m) {
+          if let session, session.canShareInstallStats,
+            let report = InstallerTelemetry(
+              profile: selection.profileID,
+              allowedProfiles: AuroraInstallationSelection.allProfileIDs)
+          {
+            ShareInstallerStats(report: report).disabled(busy)
+            Spacer(minLength: 0)
+          }
           if let onReinstall {
             Button("Reset or Erase…", action: onReinstall)
               .auroraSecondaryButton()

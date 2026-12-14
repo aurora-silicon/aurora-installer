@@ -77,6 +77,7 @@
       guard case .awaitingRecovery(let handoff) = session.phase else {
         return XCTFail("Expected the Recovery steps, got \(session.phase)")
       }
+      XCTAssertFalse(session.canShareInstallStats)
       XCTAssertEqual(handoff.headline, PlainLanguage.bootLoaderUpdateHeadline)
       let name = try XCTUnwrap(layout.row("disk0s4")?.name)
       XCTAssertTrue(handoff.steps.last?.detail?.contains(name) == true, "\(handoff.steps)")
