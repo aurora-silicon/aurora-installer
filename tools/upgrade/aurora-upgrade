@@ -526,6 +526,16 @@ def plan_stub_growth(sfdisk_data, stub_device, target_bytes=GROW_TARGET_MB << 20
     }
 
 
+def kernel_extent(device):
+    """Read Linux partition bounds in bytes, including on 4Kn disks."""
+    st = os.stat(device)
+    if not stat.S_ISBLK(st.st_mode):
+        raise Stop(f"{device} is no longer a block device.")
+    entry = Path("/sys/dev/block") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    # Linux reports both sysfs values in 512-byte units regardless of GPT sector size.
+    return tuple(int((entry / field).read_text(encoding="ascii")) * 512 for field in ("start", "size"))
+
+
 def parent_disk_of(part_device):
     """Return the parent whole-disk path (e.g. /dev/nvme0n1 for /dev/nvme0n1p7)."""
     pkname = out("lsblk", "-rnpo", "PKNAME", part_device).strip().splitlines()
@@ -943,6 +953,12 @@ class Upgrade:
         plan = plan_stub_growth(sfdisk_data, self.stub, self.grow_target_mb << 20)
         if plan["disk"] != disk:
             raise Stop(f"GPT device does not match {disk}. Nothing was changed.")
+        partition_mb = (plan["old_size"] * plan["sector_size"]) >> 20
+        if partition_mb > total_mb:
+            raise Stop(f"{self.stub} already spans {partition_mb} MiB, but APFS reports {total_mb} MiB. "
+                       "A previous resize may be incomplete. Keep all backups. Do not increase "
+                       "--grow-target-mb. Check the partition mapping and APFS before retrying. "
+                       "No changes made on this attempt.")
         if plan.get("reason") == "already-large-enough":
             raise Stop(f"{self.stub} already spans at least {self.grow_target_mb} MiB but its container "
                        f"has only {free_mb} MiB free. Check the partition and APFS sizes before choosing "
@@ -1018,12 +1034,15 @@ class Upgrade:
             raise Stop(f"A previous upgrade still has a recovery record at {self.state_path()}. "
                        "Check that upgrade before starting another. Keep the backups.")
 
-    def check_growth_inputs(self, disk, backup, dump, *, sync=False):
+    def require_growth_state(self):
         self.check_upgrade_record()
         self.require_no_recovery_record()
         if self.read_journal(allow_missing=True) is not None:
-            raise Stop("A firmware journal appeared before the partition update. Keep the backups and check the pending update.")
+            raise Stop("A firmware journal appeared during stub growth. Keep the backups and check the pending update.")
         self.require_default(self.default)
+
+    def check_growth_inputs(self, disk, backup, dump, *, sync=False):
+        self.require_growth_state()
         try:
             current = out("sfdisk", "-d", disk)
         except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
@@ -1080,6 +1099,34 @@ class Upgrade:
         except (OSError, subprocess.CalledProcessError, ValueError) as e:
             raise Stop(f"could not recheck the growth plan on {disk}: {e}") from e
 
+    def verify_published_growth(self, backup, dump):
+        """A successful partx invocation alone does not verify the live mapping."""
+        plan = self.grow_plan
+        disk = plan["disk"]
+        pt = self.grow_layout["partitiontable"]
+        expected = dict(pt, partitions=[
+            dict(part, start=plan["new_start"], size=plan["new_size"])
+            if part["node"] == self.stub else part for part in pt["partitions"]
+        ])
+        try:
+            refresh = subprocess.run(["partx", "-u", "--nr", str(plan["part_index"]), disk])
+            if refresh.returncode:
+                raise Stop(f"Linux could not refresh {self.stub} on {disk}.")
+            if subprocess.run(["blockdev", "--flushbufs", self.stub]).returncode:
+                raise Stop(f"Linux could not flush the buffers for {self.stub}.")
+            current = json.loads(out("sfdisk", "--json", disk))
+            if current != dict(self.grow_layout, partitiontable=expected) or parent_disk_of(self.stub) != disk:
+                raise Stop("The partition table differs from the intended layout.")
+            bounds = plan["new_start"] * plan["sector_size"], plan["target_bytes"]
+            if kernel_extent(self.stub) != bounds:
+                raise Stop("Linux still reports a different partition offset or size.")
+            self.verify_gpt_backup(backup, dump, sync=False)
+            self.require_growth_state()
+            check_external_power(growing=True)
+        except (OSError, subprocess.CalledProcessError, ValueError, Stop) as e:
+            raise Stop(f"The partition table changed but APFS resize has not started. {e} "
+                       f"Keep all backups in {self.backups}. Check the layout before retrying.") from e
+
     def grow_stub(self):
         """Execute a pre-validated grow-in-place or relocate-and-grow plan on `self.stub`."""
         plan = self.grow_plan
@@ -1115,10 +1162,7 @@ class Upgrade:
         r = subprocess.run(["sfdisk", "--no-reread", disk], input=patched_gpt, text=True)
         if r.returncode != 0:
             raise Stop(f"sfdisk failed updating {self.stub} on {disk}; backup is in {gpt_backup}")
-        r = subprocess.run(["partx", "-u", "--nr", str(plan["part_index"]), disk])
-        if r.returncode != 0:
-            raise Stop(f"partx -u failed for {self.stub}; backup is in {gpt_backup}")
-        subprocess.run(["blockdev", "--flushbufs", self.stub], stderr=subprocess.DEVNULL)
+        self.verify_published_growth(gpt_backup, gpt_dump)
 
         target_blocks = plan["target_bytes"] // APFS_BLOCK_SIZE
         print(f"Growing APFS container {self.stub} to {target_blocks} blocks ({plan['target_bytes'] >> 20} MB) ...")

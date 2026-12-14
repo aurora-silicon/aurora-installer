@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import plistlib
+import re
 import shlex
 import tempfile
 import unittest
@@ -145,6 +146,7 @@ class FakeEnv:
         self.get_boot_queue = []
         self.set_boot_fail_on = set()
         self.parent_disk = None
+        self.extent = None
         self.sfdisk_json = None
         self.sfdisk_dump = None
         self.sfdisk_writes = []
@@ -277,9 +279,14 @@ class FakeEnv:
         if cmd[0] == "sfdisk":
             self.sfdisk_writes.append(kw.get("input", ""))
             self.events.append(("sfdisk", cmd[-1]))
+            start, size = re.search(r"start=(\d+), size=(\d+),", kw["input"]).groups()
+            self.sfdisk_json["partitiontable"]["partitions"][0].update(start=int(start), size=int(size))
             return subprocess_result(0, "")
         if cmd[0] == "partx":
             self.events.append(("partx", cmd[-1]))
+            pt = self.sfdisk_json["partitiontable"]
+            part = pt["partitions"][0]
+            self.extent = tuple(part[key] * pt["sectorsize"] for key in ("start", "size"))
             return subprocess_result(0, "")
         if cmd[0] == "blockdev":
             return subprocess_result(0, "")
@@ -439,6 +446,7 @@ class FlowTests(unittest.TestCase):
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
             mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
+            mock.patch.object(UG, "kernel_extent", side_effect=lambda _: env.extent),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
             mock.patch("builtins.input", return_value=user_input),
             redirect_stdout(buf),
@@ -1859,10 +1867,83 @@ class FlowTests(unittest.TestCase):
                 self._run(env, ["--check", "--grow-stub"])
             pt["lastlba"] = 3_000_000
             pt["partitions"].pop()
+            env.inspect_text = sample_inspect(container_mb=8192, free_mb=162)
             pt["partitions"][0]["size"] = 2_097_152
             with self.assertRaisesRegex(UG.Stop, "already spans.*larger --grow-target-mb"):
                 self._run(env, ["--check", "--grow-stub"])
             self.assertEqual(env.events, [])
+
+    def test_kernel_extent_uses_512_byte_units_for_linux_sysfs(self):
+        dev = mock.Mock(st_mode=UG.stat.S_IFBLK, st_rdev=os.makedev(8, 1))
+        with mock.patch.object(UG.os, "stat", return_value=dev), \
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=["2048\n", "8192\n"]) as read:
+            self.assertEqual(UG.kernel_extent("/dev/test1"), (1 << 20, 4 << 20))
+        self.assertEqual([c.args[0] for c in read.call_args_list],
+                         [Path("/sys/dev/block/8:1/start"), Path("/sys/dev/block/8:1/size")])
+
+    def test_growth_rechecks_after_partition_publication(self):
+        for event in ("refresh", "offset", "size", "table", "flush", "power", "pending", "default", "backup"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                battery = env.supply("bat", "Battery", "System").parent
+                (battery / "capacity").write_text("51\n")
+                adapter = env.supply("usb", "USB", "System", "1")
+                backup = env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk"
+                original = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    result = original(cmd, **kw)
+                    if cmd[0] == "partx":
+                        start, size = env.extent
+                        if event == "refresh":
+                            return subprocess_result(1, "")
+                        if event == "offset":
+                            env.extent = (start - 4096, size)
+                        elif event == "size":
+                            env.extent = (start, size - 4096)
+                        elif event == "table":
+                            env.sfdisk_json["partitiontable"]["partitions"][1]["size"] += 1
+                        elif event == "power":
+                            adapter.write_text("0\n")
+                        elif event == "pending":
+                            env.journal.write_bytes(b"pending")
+                        elif event == "default":
+                            env.default_vol = "Other"
+                        elif event == "backup":
+                            backup.write_bytes(b"changed")
+                    if cmd[:2] == ["blockdev", "--flushbufs"] and event == "flush":
+                        return subprocess_result(1, "")
+                    return result
+
+                env.fake_run = interrupt
+                with self.assertRaisesRegex(UG.Stop, "partition table changed but APFS resize has not started"):
+                    self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertTrue(backup.exists())
+                self.assertEqual(len(env.sfdisk_writes), 1)
+                self.assertFalse(env.apfuse_calls or any("--commit" in cmd for cmd in env.stub_calls))
+
+    def test_growth_retry_when_only_the_partition_is_larger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            original = env.fake_run
+
+            def stop(cmd, **kw):
+                result = original(cmd, **kw)
+                if cmd[0] == "sfdisk":
+                    raise KeyboardInterrupt
+                return result
+
+            env.fake_run = stop
+            with self.assertRaises(KeyboardInterrupt):
+                self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            env.fake_run = original
+            saved = {p.name: p.read_bytes() for p in env.backup_dir.iterdir()}
+            for target in ("4096", "6144"):
+                with self.assertRaisesRegex(UG.Stop, "4096 MiB.*APFS reports 2384 MiB.*Keep all backups"):
+                    self._run(env, ["--check", "--grow-stub", "--grow-target-mb", target])
+            self.assertFalse(env.apfuse_calls)
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertEqual({p.name: p.read_bytes() for p in env.backup_dir.iterdir()}, saved)
 
     def test_gpt_backup_retry_after_verified_copy(self):
         args = ["--grow-stub", "--grow-target-mb", "4096"]
