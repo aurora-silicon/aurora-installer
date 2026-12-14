@@ -953,6 +953,128 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(env.events, [("stub", "update-firmware"), ("bless-set", "Macintosh HD")])
             self.assertEqual(env.default_vol, "Macintosh HD")
 
+    def test_unidentified_startup_volume_preserves_journal_guidance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.inspections[str(env.stub_img)] = subprocess_result(1, "")
+            env.journal.write_bytes(b"\xff")
+            for mode in (["--check"], ["--cancel"]):
+                with self.assertRaisesRegex(UG.Stop, "Keep any upgrade record, journal and backups") as error:
+                    self._run(env, mode)
+                self.assertIn("aurora-stub inspect", str(error.exception))
+                self.assertNotIn("--cancel", str(error.exception))
+                self.assertEqual(env.journal.read_bytes(), b"\xff")
+                self.assertEqual(env.events, [])
+
+    def test_unified_upgrade_owns_the_journal_until_finalized(self):
+        for mode in ([], ["--check"], ["--stage-only"], ["--cancel"]):
+            for case in ("preflight", "backed-up", "staged", "policy-reset", "policy-commit-ambiguous",
+                         "ready-for-recovery", "closing", "unreadable", "unknown-helper",
+                         "warning", "ambiguous", "missing-flags", "bad-flags", "duplicate", "wrong-path"):
+                with self.subTest(mode=mode, case=case), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    record = env.tmp / f"{CONTAINER}.upgrade-state.json"
+                    record.write_text("record")
+                    if case == "staged":
+                        env.journal.write_bytes(b"staged")
+                    original = env.fake_run
+                    seen = []
+
+                    def report(cmd, **kwargs):
+                        if cmd[1] != "upgrade-stub":
+                            return original(cmd, **kwargs)
+                        self.assertEqual(cmd, ["aurora-stub", "upgrade-stub", "--status",
+                                               "--device", str(env.stub_img), "--container-uuid",
+                                               CONTAINER, "--isc", str(env.isc_img)])
+                        seen.append(cmd)
+                        if case == "unreadable":
+                            raise OSError("unavailable")
+                        path = "other" if case == "wrong-path" else record
+                        phase = case if case in ("preflight", "backed-up", "staged", "policy-reset",
+                                                 "policy-commit-ambiguous", "ready-for-recovery",
+                                                 "closing") else "finalized"
+                        text = f"  upgrade state:   {phase} ({path})\n"
+                        if case == "duplicate":
+                            text += f"  upgrade state:   closing ({path})\n"
+                        if case == "warning":
+                            text += "  ACTION REQUIRED: Check policy status.\n"
+                        if case == "bad-flags":
+                            text += "  saved flags:     unknown, ambiguous=NO\n"
+                        elif case != "missing-flags":
+                            ambiguous = "yes" if case == "ambiguous" else "NO"
+                            text += ("  saved flags:     retired=yes, commit_sent=yes, "
+                                     f"committed=yes, ambiguous={ambiguous}\n")
+                        return subprocess_result(2 if case == "unknown-helper" else 0, text)
+
+                    env.fake_run = report
+                    with mock.patch.object(UG.Upgrade, "confirm") as confirm:
+                        with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status"):
+                            self._run(env, mode)
+                        confirm.assert_not_called()
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(record.read_text(), "record")
+                    self.assertEqual(env.events, [])
+                    self.assertFalse(env.backup_dir.exists())
+                    if case == "staged":
+                        self.assertEqual(env.journal.read_bytes(), b"staged")
+
+    def test_unified_record_appearing_during_prompt_or_backup(self):
+        for hook in ("confirm", "backup"):
+            with self.subTest(hook=hook), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                record = env.tmp / f"{CONTAINER}.upgrade-state.json"
+                with mock.patch.object(UG.Upgrade, hook, side_effect=lambda: record.mkdir()):
+                    with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status"):
+                        self._run(env, [])
+                self.assertFalse(env.backup_dir.exists())
+                self.assertEqual(env.events, [])
+
+    def test_unified_record_appearing_during_growth_keeps_the_backups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            record = env.tmp / f"{CONTAINER}.upgrade-state.json"
+            with mock.patch.object(UG.Upgrade, "grow_stub", side_effect=lambda: record.mkdir()):
+                with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status"):
+                    self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertTrue(env.backup_dir.exists())
+            self.assertTrue(record.is_dir())
+            self.assertFalse(env.journal.exists())
+            self.assertEqual(env.events, [])
+
+    def test_legacy_cancel_keeps_unified_history(self):
+        for case in ("sibling", "done", "conflict"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.events.clear()
+                container = OTHER_GROUP if case == "sibling" else CONTAINER
+                record = env.tmp / f"{container}.upgrade-state.json"
+                record.write_text("record")
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                before = state.read_bytes(), env.journal.read_bytes()
+                original = env.fake_run
+
+                def report(cmd, **kwargs):
+                    if cmd[1] != "upgrade-stub":
+                        return original(cmd, **kwargs)
+                    self.assertNotEqual(case, "sibling")
+                    phase = "closing" if case == "conflict" else "finalized"
+                    return subprocess_result(0, f"  upgrade state:   {phase} ({record})\n"
+                                             "  saved flags:     retired=yes, commit_sent=NO, "
+                                             "committed=NO, ambiguous=NO\n")
+
+                env.fake_run = report
+                if case == "conflict":
+                    with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status"):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(before, (state.read_bytes(), env.journal.read_bytes()))
+                    self.assertEqual(env.events, [])
+                else:
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(state.exists())
+                    self.assertIn(("stub", "rollback"), env.events)
+                self.assertEqual(record.read_text(), "record")
+
     def test_legacy_state_still_cancels_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
