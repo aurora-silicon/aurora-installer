@@ -95,6 +95,8 @@ Closing the app returns status 75 to the caller. Enrollment is pending. Do not m
 
 ## Reading the preflight
 
+A partial `--check` can exit successfully when the stub needs growth or is armed for Finish Installation. In either case the installer skips the firmware dry run. It has not checked the restore image or its paired Recovery image. If you proceed with growth and staging fails, restoring the old firmware leaves the larger container and any partition move in place. Keep the backups.
+
 If inspection fails for the booted group, resolve the reported helper error before retrying. A partial inspection does not establish that an upgrade is in progress. The enrolled Stage 1 and the installer’s pending `boot.bin` are checked separately.
 
 The preflight uses `apfuse` to check the Recovery app on the target and on other armed stubs, including with `--stage-only`. It reads the executable name from the app’s Info.plist and checks the launcher, step2.sh and boot.bin. An incomplete app can prevent Finish Installation from running even when the directory exists. If a check fails, inspect the named volume before retrying. Cancellation remains available independently.

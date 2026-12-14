@@ -850,6 +850,7 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check"])
             self.assertEqual(rc, 0)
             self.assertIn("disarmed automatically", text)
+            self.assertIn("skipped the restore image and its paired Recovery image", text)
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
 
     def test_check_refuses_below_system_fw_floor(self):
@@ -1834,6 +1835,16 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(disk.read_bytes(), bytes(16 << 20))
                 self.assertEqual(env.sfdisk_writes, [])
 
+    def test_failed_stage_after_growth_reports_retained_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            env.stub_rcs["update-firmware"] = 1
+            with self.assertRaisesRegex(UG.Stop, "new partition layout remain in place"):
+                self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertTrue(env.backup_dir.exists())
+            self.assertFalse(any(tag == "bless-set" for tag, _ in env.events))
+
     def test_cramped_stub_refuses_without_grow_flag_and_relocates_with_grow_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             env, disk_img, stub_node = self.cramped_stub(tmp)
@@ -1848,6 +1859,9 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])
             self.assertEqual(rc, 0)
             self.assertIn("Grow plan        relocate-and-grow", text)
+            self.assertIn("skipped the restore image and its paired Recovery image", text)
+            self.assertIn("larger container and new partition layout stay in place", text)
+            self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
             self.assertEqual(env.sfdisk_writes, [])
 
             # Full upgrade with --grow-stub: copies verbatim + verifies SHA, updates only stub's start/size,
@@ -1872,6 +1886,7 @@ class FlowTests(unittest.TestCase):
             )
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
+            self.assertIn("checks the restore image after growth", text)
 
 
 if __name__ == "__main__":

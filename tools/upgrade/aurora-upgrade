@@ -1144,6 +1144,8 @@ class Upgrade:
                 f"\n  * Before staging, it will {self.grow_plan['mode']} {self.stub} "
                 f"to {self.grow_target_mb} MB (keeping the same partition, PARTUUID, "
                 "container UUID, and volume group)."
+                "\n  * The installer checks the restore image after growth. If staging fails,"
+                "\n    the larger container and new partition layout stay in place."
             )
         recovery_note = (
             "Stage only. Stay in Linux and cancel staging before the full upgrade."
@@ -1351,6 +1353,9 @@ class Upgrade:
             if self.rollback_needed(state):
                 self._rollback_staging()
             self.finish_rollback(state)
+            if self.grow_plan:
+                raise Stop("The old firmware is back. The larger container and new partition "
+                           "layout remain in place. Keep the backups.")
             raise Stop("the upgrade was not made; the old firmware is back")
         if self.stage_only:
             print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
@@ -1487,11 +1492,14 @@ class Upgrade:
     def dry_run(self):
         self.check()
         if self.grow_plan:
-            print("Note             staging dry-run skipped until the stub container is grown (--grow-stub)")
+            print("Partial check    skipped the restore image and its paired Recovery image. "
+                  "The installer checks them after growing the stub. "
+                  "If staging fails, the larger container and new partition layout stay in place.")
             return 0
         if "state: armed" in self.state:
-            print("Note             startup volume is armed for Finish Installation "
-                  "(will be disarmed automatically before staging)")
+            print("Partial check    skipped the restore image and its paired Recovery image. "
+                  "The startup volume is armed for Finish Installation and will be "
+                  "disarmed automatically before staging.")
             return 0
         return self.firmware("--dry-run")
 
