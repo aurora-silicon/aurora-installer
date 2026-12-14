@@ -120,6 +120,10 @@ def check_external_power(*, growing=False):
             return None
 
     battery = online = False
+    mains_seen = mains_online = False
+    adapters = ("Mains", "USB")
+    if growing:
+        adapters += ("USB_DCP", "USB_CDP", "USB_ACA", "USB_C", "USB_PD", "USB_PD_DRP")
     try:
         for supply in POWER_SUPPLIES.iterdir():
             # Drivers may omit scope on system supplies. Only exclude explicit peripherals.
@@ -138,14 +142,23 @@ def check_external_power(*, growing=False):
                         raise Stop("Stub growth requires a battery reading above 50%. "
                                    "Connect the power adapter and check the battery.")
                 battery = True
-            elif kind in ("Mains", "USB") and optional(supply / "online") == "1":
-                online = True
+            elif kind in adapters:
+                connected = optional(supply / "online") == "1"
+                online |= connected
+                if kind == "Mains":
+                    mains_seen = True
+                    mains_online |= connected
+            elif growing:
+                raise Stop(f"Cannot grow the stub with an unrecognized host power supply at {supply}.")
         if not battery:
             # A missing driver can leave a laptop with only its AC adapter visible.
             chassis = optional(Path(CHOSEN).parent / "chassis-type") or ""
             if chassis.removesuffix("\0") not in ("desktop", "all-in-one", "server"):
                 raise Stop("Cannot confirm power without a host battery reading. "
                            "Check the battery driver and try again.")
+            # Idle USB-C ports on a Mac mini don't measure its AC input.
+            if growing and mains_seen and not mains_online:
+                raise Stop("Cannot confirm external power. Check the mains supply before growing the stub.")
     except (OSError, UnicodeDecodeError) as e:
         raise Stop(f"Cannot check external power. Check the power adapter and try again. {e}") from e
     if battery and not online:
@@ -872,7 +885,8 @@ class Upgrade:
             raise Stop("Update aurora-stub before continuing. This version cannot confirm "
                        "that each Recovery generation will keep its matching disk image. "
                        "Nothing was changed.")
-        check_external_power()
+        if not self.grow_stub_opt:
+            check_external_power()
         check_stage1_alignment(self.state, TARGET)
         # A failed default restore leaves state even after the firmware
         # journal is gone. Starting again would lose the original selection.
@@ -893,8 +907,9 @@ class Upgrade:
                 raise Stop(f"cannot inspect the armed Recovery app on {dev}. Nothing was changed.")
             check_recovery_app(self.apfuse, dev, report.stdout)
         self.check_space()
-        if self.grow_plan:
-            check_external_power(growing=True)
+        # Select the power policy after the read-only plan determines if growth is needed.
+        if self.grow_stub_opt:
+            check_external_power(growing=bool(self.grow_plan))
         retired, self.policy_digest = self.read_policy()
         if retired:
             raise Stop("This volume already has a saved startup policy. Verify the previous upgrade first.")

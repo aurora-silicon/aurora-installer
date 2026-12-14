@@ -705,6 +705,58 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.backup_dir.exists())
                 self.assertFalse(env.sfdisk_writes)
 
+    def test_growth_distinguishes_idle_usb_ports_from_desktop_mains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            env.supply("keyboard", "Battery", "Device")
+            env.supply("mouse", "Battery", "Device")
+            port = env.supply("port1", "USB", None, "0")
+            env.supply("port2", "USB", None, "0")
+            args = ["--grow-stub", "--grow-target-mb", "4096"]
+            self.assertEqual(self._run(env, ["--check", *args])[0], 0)
+            mains = env.supply("ac", "Mains", None, "0")
+            for online in ("0", "1"):
+                port.write_text(online)
+                with self.assertRaisesRegex(UG.Stop, "mains"):
+                    self._run(env, args)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.sfdisk_writes)
+            mains.write_text("1")
+            self.assertEqual(self._run(env, ["--check", *args])[0], 0)
+
+    def test_growth_checks_usb_charger_types_and_ignores_peripherals(self):
+        for kind in ("USB_DCP", "USB_CDP", "USB_ACA", "USB_C", "USB_PD", "USB_PD_DRP"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                env.chassis.write_bytes(b"laptop\0")
+                bat = env.supply("battery", "Battery", "System").parent
+                (bat / "capacity").write_text("51")
+                env.supply("peripheral", kind, "Device", "1")
+                port = env.supply("port", kind, None, "0")
+                args = ["--check", "--grow-stub", "--grow-target-mb", "4096"]
+                with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                    self._run(env, args)
+                port.write_text("1")
+                self.assertEqual(self._run(env, args)[0], 0)
+
+    def test_growth_refuses_unrecognized_host_supply(self):
+        for chassis in ("desktop", "laptop"):
+            with self.subTest(chassis=chassis), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                env.chassis.write_bytes(chassis.encode() + b"\0")
+                if chassis == "laptop":
+                    bat = env.supply("battery", "Battery", "System").parent
+                    (bat / "capacity").write_text("51")
+                env.supply("ac", "Mains", None, "1")
+                other = env.supply("unidentified", "Unknown", "System", "1").parent
+                args = ["--grow-stub", "--grow-target-mb", "4096"]
+                with self.assertRaisesRegex(UG.Stop, "unrecognized host power"):
+                    self._run(env, args)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.sfdisk_writes)
+                (other / "scope").write_text("Device")
+                self.assertEqual(self._run(env, ["--check", *args])[0], 0)
+
     def test_growth_refuses_a_discharging_host_even_with_external_power_online(self):
         for charger in ("Mains", "USB"):
             with self.subTest(charger=charger), tempfile.TemporaryDirectory() as tmp:
