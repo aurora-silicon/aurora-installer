@@ -110,8 +110,8 @@ class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
 
 
-def check_external_power():
-    """Follow the Linux power supply scope used by aurora-stub upgrade-stub."""
+def check_external_power(*, growing=False):
+    """Recheck the host supplies before each upgrade step that can write."""
 
     def optional(path):
         try:
@@ -127,9 +127,22 @@ def check_external_power():
                 continue
             kind = (supply / "type").read_text(encoding="utf-8").strip()
             if kind == "Battery":
+                if optional(supply / "present") not in (None, "1"):
+                    raise Stop("Cannot confirm power from the host battery. Check the battery and try again.")
+                if growing:
+                    charge = optional(supply / "capacity") or ""
+                    if not re.fullmatch(r"[0-9]{1,3}", charge) or not 50 < int(charge) <= 100:
+                        raise Stop("Stub growth requires a battery reading above 50%. "
+                                   "Connect the power adapter and check the battery.")
                 battery = True
             elif kind in ("Mains", "USB") and optional(supply / "online") == "1":
                 online = True
+        if not battery:
+            # A missing driver can leave a laptop with only its AC adapter visible.
+            chassis = optional(Path(CHOSEN).parent / "chassis-type") or ""
+            if chassis.removesuffix("\0") not in ("desktop", "all-in-one", "server"):
+                raise Stop("Cannot confirm power without a host battery reading. "
+                           "Check the battery driver and try again.")
     except (OSError, UnicodeDecodeError) as e:
         raise Stop(f"Cannot check external power. Check the power adapter and try again. {e}") from e
     if battery and not online:
@@ -877,6 +890,8 @@ class Upgrade:
                 raise Stop(f"cannot inspect the armed Recovery app on {dev}. Nothing was changed.")
             check_recovery_app(self.apfuse, dev, report.stdout)
         self.check_space()
+        if self.grow_plan:
+            check_external_power(growing=True)
         retired, self.policy_digest = self.read_policy()
         if retired:
             raise Stop("This volume already has a saved startup policy. Verify the previous upgrade first.")
@@ -1276,16 +1291,16 @@ class Upgrade:
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
-        check_external_power()
+        check_external_power(growing=bool(self.grow_plan))
         self.backup()
         self.check_upgrade_record()
         self.require_default(self.default)
-        check_external_power()
+        check_external_power(growing=bool(self.grow_plan))
         if self.grow_plan:
             self.grow_stub()
             self.check_upgrade_record()
             self.require_default(self.default)
-            check_external_power()
+            check_external_power(growing=True)
         # Disarm and staging can each stop after writing the stub. Record
         # the source first so a retry cannot treat that as a legacy upgrade.
         if self.read_journal(allow_missing=True) is not None:

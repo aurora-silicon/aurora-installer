@@ -9,6 +9,8 @@ Use the Linux installation booted through the volume you intend to upgrade. Keep
 3. Use a compatible installer and APFS helper. The helper must preserve each Recovery generation's disk image. If a check refuses the hardware, bootloader, space or layout, stop before staging. A hardware trial that used a local build does not qualify a release.
 4. Run `sudo aurora-upgrade` and read the breaking-change confirmation. Use `--grow-stub` only when the plan identifies an appropriate free extent. Check the verified backups of the container and iSCPreboot. Growth must also preserve the partition number, partition UUID, container and volume group. The command does not shrink Linux to make space.
 
+On a laptop, keep the power adapter connected. Before growing the stub, charge the battery above 50%. If the command cannot detect the host battery, check that Linux reports the battery and its charge before retrying. A mouse or keyboard battery does not count.
+
 ## Staging and policy renewal
 
 The installer stages the new firmware from the restore image and verifies personalized boot objects on Preboot and Recovery. Each existing Recovery directory must keep resolving to its own image throughout staging and rollback. Changing the common image while leaving an older signed root pointing to it breaks that guarantee.

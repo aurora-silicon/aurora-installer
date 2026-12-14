@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import os
 import plistlib
@@ -100,6 +101,8 @@ class FakeEnv:
         self.supplies.mkdir(exist_ok=True)
         self.chosen = self.tmp / "chosen"
         self.chosen.mkdir()
+        self.chassis = self.tmp / "chassis-type"
+        self.chassis.write_bytes(b"desktop\0")
         (self.chosen / "apfs-preboot-uuid").write_bytes(VGID.encode() + b"\0")
         (self.chosen / "aurora,os-fw-version").write_bytes(os_fw.encode() + b"\0")
         (self.chosen / "aurora,system-fw-version").write_bytes(sys_fw.encode() + b"\0")
@@ -433,6 +436,7 @@ class FlowTests(unittest.TestCase):
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
+            mock.patch.object(UG, "CHOSEN", str(env.chosen)),
             mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
@@ -645,20 +649,100 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes)
                 self.assertFalse(any("--commit" in cmd for cmd in env.stub_calls))
 
-    def test_power_loss_before_growth_or_staging(self):
-        for method in ("confirm", "backup", "grow_stub"):
-            with self.subTest(method=method), tempfile.TemporaryDirectory() as tmp:
+    def test_missing_laptop_battery_never_identifies_a_desktop(self):
+        for chassis in (b"laptop\0", b"unknown\0", None):
+            for args in (["--check"], [], ["--stage-only"], ["--grow-stub"]):
+                with self.subTest(chassis=chassis, args=args), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    if chassis is None:
+                        env.chassis.unlink()
+                    else:
+                        env.chassis.write_bytes(chassis)
+                    env.supply("mouse", "Battery", "Device")
+                    env.supply("charger", "Mains", None, "1")
+                    with self.assertRaisesRegex(UG.Stop, "host battery"):
+                        self._run(env, args)
+                    self.assertFalse(env.events)
+                    self.assertFalse(env.backup_dir.exists())
+
+    def test_battery_free_desktop_profiles(self):
+        for chassis in ("desktop", "all-in-one", "server"):
+            with self.subTest(chassis=chassis), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.chassis.write_bytes(chassis.encode() + b"\0")
+                self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_absent_host_battery_with_stale_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.chassis.write_bytes(b"laptop\0")
+            bat = env.supply("battery", "Battery", None).parent
+            (bat / "capacity").write_text("51\n")
+            (bat / "present").write_text("0\n")
+            env.supply("charger", "USB", None, "1")
+            with self.assertRaisesRegex(UG.Stop, "host battery"):
+                self._run(env, [])
+            self.assertFalse(env.events)
+            self.assertFalse(env.backup_dir.exists())
+
+    def test_grow_requires_valid_host_charge_above_half(self):
+        for level in (None, "", "-1", "abc", "50", "51", "100", "101"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
                 env, _, _ = self.cramped_stub(tmp)
-                env.supply("battery", "Battery", None)
+                env.chassis.write_bytes(b"laptop\0")
+                bat = env.supply("battery", "Battery", None).parent
+                (bat / "present").write_text("1\n")
+                if level is not None:
+                    (bat / "capacity").write_text(level + "\n")
+                env.supply("mouse", "Battery", "Device")
+                env.supply("charger", "USB", None, "1")
+                args = ["--check", "--grow-stub", "--grow-target-mb", "4096"]
+                if level in ("51", "100"):
+                    self.assertEqual(self._run(env, args)[0], 0)
+                else:
+                    with self.assertRaisesRegex(UG.Stop, "above 50%"):
+                        self._run(env, args)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.sfdisk_writes)
+
+    def test_battery_driver_disappears_after_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.chassis.write_bytes(b"laptop\0")
+            bat = env.supply("battery", "Battery", "System").parent
+            env.supply("charger", "Mains", None, "1")
+            original = UG.Upgrade.backup
+
+            def lose_battery(upgrade):
+                original(upgrade)
+                bat.rename(env.tmp / "disconnected")
+
+            with mock.patch.object(UG.Upgrade, "backup", lose_battery):
+                with self.assertRaisesRegex(UG.Stop, "host battery"):
+                    self._run(env, [])
+            self.assertTrue(env.backup_dir.exists())
+            self.assertFalse(env.events)
+            self.assertFalse(env.journal.exists())
+
+    def test_power_loss_before_growth_or_staging(self):
+        steps = ("confirm", "backup", "grow_stub")
+        for method, drop in itertools.product(steps, ("unplug", "charge")):
+            with self.subTest(method=method, drop=drop), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                bat = env.supply("battery", "Battery", None).parent
+                (bat / "capacity").write_text("51\n")
                 cable = env.supply("usb", "USB", "System", "1")
                 original = getattr(UG.Upgrade, method)
 
-                def unplug(upgrade):
+                def lose_power(upgrade):
                     original(upgrade)
-                    cable.write_text("0\n")
+                    if drop == "unplug":
+                        cable.write_text("0\n")
+                    else:
+                        (bat / "capacity").write_text("50\n")
 
-                with mock.patch.object(UG.Upgrade, method, unplug):
-                    with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                with mock.patch.object(UG.Upgrade, method, lose_power):
+                    with self.assertRaisesRegex(UG.Stop, "power adapter" if drop == "unplug" else "above 50%"):
                         self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
                 self.assertEqual(env.backup_dir.exists(), method != "confirm")
                 self.assertEqual(bool(env.sfdisk_writes), method == "grow_stub")
