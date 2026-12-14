@@ -39,6 +39,10 @@
     public static let developerStage1Prompt = "Bundled default (.macho)"
     public static let developerStage1Choose = "Choose…"
     public static let developerStage1Clear = "Use bundled"
+    public static let developerStage2Label = "Aura Stage 2"
+    public static let developerStage2Prompt = "Bundled default (boot.bin)"
+    public static let developerStage2Choose = "Choose…"
+    public static let developerStage2Clear = "Use bundled"
     public static let developerSameAs = "Same as:"
     public static let developerFooter =
       "Not for daily use. You can remove it later from Installation."

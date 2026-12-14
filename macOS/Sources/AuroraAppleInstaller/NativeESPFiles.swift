@@ -23,6 +23,8 @@
     /// aura's secure-flavour Stage 1 object, which holds a key block, when the
     /// payload ships one. Recovery enrolls it for the owner's own key.
     var secureStage1MachO: Data? = nil
+    /// Developer mode's local custom Aura Stage 2 binary written at `stage2Path`.
+    var customStage2Data: Data? = nil
     let windowMilliseconds: UInt32
     let firmware: String
     let usesLegacyStage1: Bool
@@ -136,6 +138,16 @@
       entries.removeAll {
         $0.member.name == NativeBootChain.secureStage1MachO || $0.path == secure
       }
+    }
+
+    /// Developer mode's custom Aura Stage 2 binary in place of the release's
+    /// `stage2Path` ESP file.
+    mutating func useCustomStage2(_ data: Data) throws {
+      guard !data.isEmpty, UInt64(data.count) <= MachOBootObject.maximumCustomStage2Bytes else {
+        throw NativeBootChainError.missingConfinedStage2
+      }
+      entries.removeAll { $0.path == stage2Path }
+      customStage2Data = data
     }
 
     static func safeFATPath(_ path: String) -> Bool {
@@ -275,6 +287,12 @@
       if let customURL = package.customStage1URL {
         try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
       }
+      if let customStage2URL = package.customStage2URL {
+        try plan.useCustomStage2(
+          tree.read(
+            customStage2URL.lastPathComponent,
+            maximum: Int(MachOBootObject.maximumCustomStage2Bytes)))
+      }
       return NativeESPFilesExecution(
         package: package, approved: approved, plan: plan,
         owner: owner, environment: environment, disks: disks)
@@ -410,6 +428,24 @@
           try file.publishEvidence(encode(identity), identifier: receiptName)
         }
         entries.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+      }
+      if let customStage2 = plan.customStage2Data {
+        let receiptName = "native-esp-custom-stage2"
+        let identity: NativeStubFileIdentity
+        if try file.containsEvidence(receiptName) {
+          identity = try JSONDecoder().decode(
+            NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
+          guard identity.bytes == customStage2.count,
+            try espStore.identity(plan.stage2Path, maximum: customStage2.count) == identity
+          else { throw NativeHandoffValidationError.changedContent }
+        } else {
+          identity = try await espStore.data(customStage2, at: plan.stage2Path)
+          try file.publishEvidence(encode(identity), identifier: receiptName)
+        }
+        entries.append(
+          Entry(
+            member: MachOBootObject.customStage2FileName, path: plan.stage2Path,
+            identity: identity))
       }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {

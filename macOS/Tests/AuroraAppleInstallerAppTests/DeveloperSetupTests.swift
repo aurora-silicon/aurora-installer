@@ -10,11 +10,11 @@
   final class DeveloperSetupTests: XCTestCase {
     private func request(
       _ stub: DeveloperStubOption, custom: String = "", mode: DeveloperBootMode = .chainload,
-      stage1: String = ""
+      stage1: String = "", stage2: String = ""
     ) -> DeveloperSetupRequest {
       DeveloperSetupRequest(
         stub: stub, customStub: custom, mode: mode, stubName: "Aurora Developer",
-        stubSize: "2.5 GB", customStage1Path: stage1)
+        stubSize: "2.5 GB", customStage1Path: stage1, customStage2Path: stage2)
     }
 
     func testTheSelectorMatchesEachBoardsRealPolicyAndNeverOffersUnsupportedStubs() {
@@ -62,6 +62,11 @@
       XCTAssertEqual(
         request(options[0], mode: .chainload, stage1: "/tmp/aura-boot.macho").commandLine,
         "--chainload --stage1 /tmp/aura-boot.macho")
+      XCTAssertEqual(
+        request(
+          options[0], mode: .install, stage1: "/tmp/aura-boot.macho", stage2: "/tmp/boot.bin"
+        ).commandLine,
+        "--proxy-marker --stage1 /tmp/aura-boot.macho --stage2 /tmp/boot.bin")
     }
 
     func testOnlyInstallGoesOnToTheChooserAndHasASpaceStep() {
@@ -72,9 +77,9 @@
       }
     }
 
-    func testTheLiveInstallerSupportsBothDeveloperModesAndStubLayout() {
+    func testTheLiveInstallerSupportsInstallModeAndStubLayout() {
       let live = LiveDeveloperSetup()
-      XCTAssertEqual(DeveloperBootMode.allCases.filter { live.supports($0) }.count, 2)
+      XCTAssertEqual(DeveloperBootMode.allCases.filter { live.supports($0) }, [.install])
       XCTAssertTrue(live.setsStubLayout)
       let simulated = SimulatedDeveloperSetup()
       XCTAssertEqual(DeveloperBootMode.allCases.filter { simulated.supports($0) }.count, 2)

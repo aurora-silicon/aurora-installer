@@ -24,6 +24,7 @@
     private var mode: DeveloperInstallMode?
     private var customStubName: String?
     private var stage1Path: String?
+    private var stage2Path: String?
 
     public init() {}
 
@@ -37,6 +38,7 @@
             mode = nil
             customStubName = nil
             stage1Path = nil
+            stage2Path = nil
           }
         }
       }
@@ -89,6 +91,42 @@
           return value.isEmpty ? nil : value
         }
         if argument == "--stage1", index + 1 < arguments.count {
+          let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty || value.hasPrefix("--") ? nil : value
+        }
+      }
+      return nil
+    }
+
+    /// Custom Aura Stage 2 boot binary path in Developer mode, or `nil` to use
+    /// the release's bundled Stage 2.
+    public var customStage2Path: String? {
+      get { lock.withLock { on ? stage2Path : nil } }
+      set {
+        lock.withLock {
+          let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          stage2Path = on && !trimmed.isEmpty ? trimmed : nil
+        }
+      }
+    }
+
+    /// Effective custom Stage 2 path: CLI `--stage2` wins, else Developer
+    /// setup's choice.
+    public var effectiveStage2Path: String? {
+      Self.stage2Argument() ?? customStage2Path
+    }
+
+    /// `--stage2 PATH` or `--stage2=PATH`.
+    public static func stage2Argument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> String? {
+      for (index, argument) in arguments.enumerated() {
+        if argument.hasPrefix("--stage2=") {
+          let value = String(argument.dropFirst("--stage2=".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty ? nil : value
+        }
+        if argument == "--stage2", index + 1 < arguments.count {
           let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
           return value.isEmpty || value.hasPrefix("--") ? nil : value
         }

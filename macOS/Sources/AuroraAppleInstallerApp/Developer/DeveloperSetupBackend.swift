@@ -114,6 +114,9 @@ struct DeveloperSetupRequest: Equatable, Sendable {
   /// Optional path to a custom Aura Stage 1 Mach-O boot object, or empty to
   /// use the release's bundled Stage 1.
   var customStage1Path: String = ""
+  /// Optional path to a custom Aura Stage 2 boot binary, or empty to use the
+  /// release's bundled Stage 2.
+  var customStage2Path: String = ""
 
   /// The version or build the engine is asked for, or nil for the default.
   var requestedStub: String? {
@@ -130,12 +133,19 @@ struct DeveloperSetupRequest: Equatable, Sendable {
     return trimmed.isEmpty ? nil : trimmed
   }
 
+  /// Trimmed custom Aura Stage 2 path, or nil for the bundled Stage 2.
+  var requestedStage2Path: String? {
+    let trimmed = customStage2Path.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
   /// The real `aurora-installer` arguments that ask for the same setup, unquoted.
   var commandArguments: [String] {
     var arguments = [String]()
     if let requestedStub { arguments += ["--stub-version", requestedStub] }
     arguments.append(mode.commandLineFlags)
     if let stage1 = requestedStage1Path { arguments += ["--stage1", stage1] }
+    if let stage2 = requestedStage2Path { arguments += ["--stage2", stage2] }
     if let cleaned = DeveloperStubLayout.sanitizedStubName(stubName),
       cleaned != DeveloperStubLayout.defaultStubName
     {
@@ -163,18 +173,20 @@ struct DeveloperSetupRequest: Equatable, Sendable {
     return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 
-  /// The stub and optional custom Stage 1 this request picks.
+  /// The stub and optional custom Stage 1 / Stage 2 this request picks.
   var stubPick: DeveloperStubPick {
     DeveloperStubPick(
-      option: stub.id, requested: requestedStub, stage1: requestedStage1Path)
+      option: stub.id, requested: requestedStub, stage1: requestedStage1Path,
+      stage2: requestedStage2Path)
   }
 }
 
-/// A stub and Stage 1 pick. A check and the "at my own risk" tick belong to one.
+/// A stub and Stage 1 / Stage 2 pick. A check and the "at my own risk" tick belong to one.
 struct DeveloperStubPick: Hashable, Sendable {
   var option: String
   var requested: String?
   var stage1: String? = nil
+  var stage2: String? = nil
 }
 
 /// What the backend says about a stub pick, in the screen's words.
@@ -353,7 +365,7 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
       .defaultStubSize
   }
 
-  func supports(_ mode: DeveloperBootMode) -> Bool { true }
+  func supports(_ mode: DeveloperBootMode) -> Bool { mode == .install }
   var setsStubLayout: Bool { true }
 
   /// Resolves `request` against the sealed policy first and then Apple's live
@@ -363,6 +375,15 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
     if let stage1 = request.requestedStage1Path {
       do {
         _ = try MachOBootObject.loadCustomStage1(at: URL(fileURLWithPath: stage1))
+      } catch {
+        return DeveloperStubCheck(
+          refusal: (error as? LocalizedError)?.errorDescription ?? "\(error)",
+          caution: nil, needsConfirm: false)
+      }
+    }
+    if let stage2 = request.requestedStage2Path {
+      do {
+        _ = try MachOBootObject.loadCustomStage2(at: URL(fileURLWithPath: stage2))
       } catch {
         return DeveloperStubCheck(
           refusal: (error as? LocalizedError)?.errorDescription ?? "\(error)",
@@ -412,5 +433,6 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
       DeveloperStubLayout.sanitizedStubName(request.stubName)
       ?? DeveloperStubLayout.defaultStubName
     DeveloperMode.shared.customStage1Path = request.requestedStage1Path
+    DeveloperMode.shared.customStage2Path = request.requestedStage2Path
   }
 }

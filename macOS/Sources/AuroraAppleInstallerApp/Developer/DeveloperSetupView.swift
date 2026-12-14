@@ -31,7 +31,7 @@ struct DeveloperSetupView: View {
 
   init(
     device: MacHeaderDisplay, channel: ReleaseChannel? = nil,
-    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .chainload,
+    backend: any DeveloperSetupBackend, initialMode: DeveloperBootMode = .install,
     initialStub: DeveloperStubOption? = nil, initialCustomStub: String = "",
     onContinue: @escaping (DeveloperSetupRequest) -> Void,
     onReplaceStage1: (() -> Void)? = nil, onErase: (() -> Void)? = nil
@@ -237,8 +237,15 @@ struct DeveloperSetupView: View {
   private var layoutSection: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       labelledField(PlainLanguage.developerStubNameLabel, text: $request.stubName)
-      labelledField(PlainLanguage.developerStubSizeLabel, text: $request.stubSize)
+      VStack(alignment: .leading, spacing: Space.xs) {
+        SectionLabel(text: PlainLanguage.developerStubSizeLabel)
+        Text(request.stubSize)
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .accessibilityLabel("\(PlainLanguage.developerStubSizeLabel): \(request.stubSize)")
+      }
       stage1Field
+      stage2Field
       if !backend.setsStubLayout {
         Text(PlainLanguage.developerNotAvailable)
           .font(InstallerTheme.caption)
@@ -279,6 +286,40 @@ struct DeveloperSetupView: View {
     }
     if panel.runModal() == .OK, let url = panel.url {
       request.customStage1Path = url.path
+    }
+  }
+
+  private var stage2Field: some View {
+    VStack(alignment: .leading, spacing: Space.xs) {
+      SectionLabel(text: PlainLanguage.developerStage2Label)
+      HStack(spacing: Space.s) {
+        TextField(
+          PlainLanguage.developerStage2Label, text: $request.customStage2Path,
+          prompt: Text(PlainLanguage.developerStage2Prompt)
+        )
+        .textFieldStyle(.roundedBorder)
+        .labelsHidden()
+        .autocorrectionDisabled()
+        Button(PlainLanguage.developerStage2Choose) { chooseCustomStage2() }
+          .buttonStyle(.bordered)
+        if request.requestedStage2Path != nil {
+          Button(PlainLanguage.developerStage2Clear) { request.customStage2Path = "" }
+            .buttonStyle(.bordered)
+        }
+      }
+    }
+  }
+
+  private func chooseCustomStage2() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    if let bin = UTType(filenameExtension: "bin") {
+      panel.allowedContentTypes = [bin]
+    }
+    if panel.runModal() == .OK, let url = panel.url {
+      request.customStage2Path = url.path
     }
   }
 

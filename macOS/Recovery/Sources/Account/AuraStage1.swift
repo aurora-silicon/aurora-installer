@@ -355,6 +355,9 @@ public enum MachOBootObject {
   /// File name used when a Developer mode handoff carries a custom Stage 1.
   public static let customStage1FileName = "custom-stage1.macho"
   public static let maximumCustomStage1Bytes: UInt64 = 64 << 20
+  /// File name used when a Developer mode handoff carries a custom Stage 2.
+  public static let customStage2FileName = "custom-stage2.bin"
+  public static let maximumCustomStage2Bytes: UInt64 = 32 << 20
 
   /// Extracts the embedded raw Aura Stage 1 image from `__TEXT_EXEC` of a
   /// Mach-O Stage 1 boot object, checking that it holds one complete version 1
@@ -416,6 +419,26 @@ public enum MachOBootObject {
     }
     let raw = try extractRaw(data)
     return (data, raw)
+  }
+
+  /// Reads and validates a local custom Aura Stage 2 binary (`1 ..< 32 MiB`).
+  public static func loadCustomStage2(at url: URL) throws -> Data {
+    let values = try url.resourceValues(
+      forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard values.isRegularFile == true, values.isSymbolicLink != true else {
+      throw Invalid(reason: "custom Stage 2 must be a regular file")
+    }
+    if let size = values.fileSize, UInt64(max(0, size)) > maximumCustomStage2Bytes {
+      throw Invalid(reason: "custom Stage 2 exceeds 32 MiB")
+    }
+    let data = try Data(contentsOf: url)
+    guard !data.isEmpty else {
+      throw Invalid(reason: "custom Stage 2 is empty")
+    }
+    guard UInt64(data.count) <= maximumCustomStage2Bytes else {
+      throw Invalid(reason: "custom Stage 2 exceeds 32 MiB")
+    }
+    return data
   }
 
   /// The kcrz kmutil should derive for an unpadded object: load address to the

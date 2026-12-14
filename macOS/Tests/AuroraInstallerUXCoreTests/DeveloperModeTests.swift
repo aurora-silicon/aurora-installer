@@ -75,6 +75,26 @@
       XCTAssertNil(DeveloperMode().stubOverride)
     }
 
+    func testTheStage2ArgumentAndModeLifecycle() {
+      XCTAssertEqual(
+        DeveloperMode.stage2Argument(["app", "--stage2", "/tmp/boot.bin"]), "/tmp/boot.bin")
+      XCTAssertEqual(
+        DeveloperMode.stage2Argument(["app", "--stage2=/tmp/boot.bin"]), "/tmp/boot.bin")
+      XCTAssertNil(DeveloperMode.stage2Argument(["app", "--stage2"]))
+      XCTAssertNil(DeveloperMode.stage2Argument(["app", "--stage2", "--simulate"]))
+      XCTAssertNil(DeveloperMode.stage2Argument(["app"]))
+      let mode = DeveloperMode()
+      mode.customStage2Path = "/tmp/boot.bin"
+      XCTAssertNil(mode.customStage2Path, "ignored while Developer mode is off")
+      mode.isOn = true
+      mode.customStage2Path = " /tmp/boot.bin "
+      XCTAssertEqual(mode.customStage2Path, "/tmp/boot.bin")
+      mode.isOn = false
+      XCTAssertNil(mode.customStage2Path)
+      mode.isOn = true
+      XCTAssertNil(mode.customStage2Path, "turning it off forgets Stage 2")
+    }
+
     func testTheModeIsNeverSaved() {
       XCTAssertFalse(DeveloperMode().isOn)
       let defaults = UserDefaults.standard.dictionaryRepresentation().keys

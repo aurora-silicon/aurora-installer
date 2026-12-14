@@ -59,6 +59,8 @@
     public let developerStubName: String?
     /// Optional local custom Mach-O Aura Stage 1 binary for Developer mode.
     public let developerStage1URL: URL?
+    /// Optional local custom Aura Stage 2 binary for Developer mode.
+    public let developerStage2URL: URL?
 
     public init(
       host: AppleSiliconHostInspection,
@@ -72,12 +74,14 @@
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
-      developerStage1URL: URL? = nil
+      developerStage1URL: URL? = nil,
+      developerStage2URL: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.developerStage1URL = developerStage1URL
+      self.developerStage2URL = developerStage2URL
       self.host = host
       self.release = release
       self.configuration = configuration
@@ -100,6 +104,8 @@
     public let developerStubName: String?
     /// Custom Mach-O Aura Stage 1 binary carried into the handoff package.
     public let developerStage1URL: URL?
+    /// Custom Aura Stage 2 binary carried into the handoff package.
+    public let developerStage2URL: URL?
 
     fileprivate init(
       review: InstallerPlanReview,
@@ -107,7 +113,8 @@
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
-      developerStage1URL: URL? = nil
+      developerStage1URL: URL? = nil,
+      developerStage2URL: URL? = nil
     ) {
       self.review = review
       self.candidateRequest = candidateRequest
@@ -115,6 +122,7 @@
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
       self.developerStage1URL = developerStage1URL
+      self.developerStage2URL = developerStage2URL
     }
   }
 
@@ -203,7 +211,8 @@
         stubOverride: isFresh ? request.stubOverride : nil,
         developerInstallMode: isFresh ? request.developerInstallMode : nil,
         developerStubName: isFresh ? request.developerStubName : nil,
-        developerStage1URL: request.developerStage1URL
+        developerStage1URL: request.developerStage1URL,
+        developerStage2URL: isFresh ? request.developerStage2URL : nil
       )
     }
   }

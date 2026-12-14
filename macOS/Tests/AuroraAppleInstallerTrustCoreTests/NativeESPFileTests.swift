@@ -431,6 +431,21 @@
       XCTAssertEqual(errno, EIO)
     }
 
+    func testCustomStage2ReplacesTheBundledStage2AndRecordsItsReceipt() async throws {
+      let custom = Data("custom-aura-stage2-binary".utf8)
+      let fixture = try await Fixture(customStage2: custom)
+      defer { try? FileManager.default.removeItem(at: fixture.images.base.root) }
+      try await fixture.prepare()
+      let stage2URL = fixture.esp.appendingPathComponent(fixture.plan.stage2Path)
+      XCTAssertEqual(try Data(contentsOf: stage2URL), custom)
+      let receipt = try JSONDecoder().decode(
+        NativeESPFilesExecution.Receipt.self, from: Data(contentsOf: fixture.receipt))
+      let entry = try XCTUnwrap(receipt.files.first { $0.path == fixture.plan.stage2Path })
+      XCTAssertEqual(entry.member, MachOBootObject.customStage2FileName)
+      XCTAssertEqual(entry.identity.bytes, custom.count)
+      XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(custom))
+    }
+
     final class Fixture: @unchecked Sendable {
       let images: NativePayloadImageTests.Fixture
       let plan: NativeESPPayloadPlan
@@ -445,7 +460,7 @@
       init(
         deviceIdentifier: String = "apple,j700", machO: Bool = false,
         machOSource: ((Data) -> Data)? = nil, secureStage1StandIn: Bool = false,
-        customStage1: Data? = nil
+        customStage1: Data? = nil, customStage2: Data? = nil
       ) async throws {
         let images = try await NativePayloadImageTests.Fixture(deviceIdentifier: deviceIdentifier)
         self.images = images
@@ -464,6 +479,7 @@
           try NativeESPFileTests.addSecureStage1StandIn(to: &plan)
         }
         if let customStage1 { try plan.useCustomStage1(customStage1) }
+        if let customStage2 { try plan.useCustomStage2(customStage2) }
         self.plan = plan
         esp = images.base.mounts.appendingPathComponent("disk0s5")
         try FileManager.default.createDirectory(
