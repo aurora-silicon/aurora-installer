@@ -130,6 +130,9 @@ def check_external_power(*, growing=False):
                 if optional(supply / "present") not in (None, "1"):
                     raise Stop("Cannot confirm power from the host battery. Check the battery and try again.")
                 if growing:
+                    if (optional(supply / "status") or "").lower() == "discharging":
+                        raise Stop("The host battery is discharging. Check the power adapter "
+                                   "before growing the stub.")
                     charge = optional(supply / "capacity") or ""
                     if not re.fullmatch(r"[0-9]{1,3}", charge) or not 50 < int(charge) <= 100:
                         raise Stop("Stub growth requires a battery reading above 50%. "

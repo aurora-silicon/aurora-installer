@@ -705,6 +705,26 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.backup_dir.exists())
                 self.assertFalse(env.sfdisk_writes)
 
+    def test_growth_refuses_a_discharging_host_even_with_external_power_online(self):
+        for charger in ("Mains", "USB"):
+            with self.subTest(charger=charger), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                env.chassis.write_bytes(b"laptop\0")
+                env.supply("adapter", charger, None, "1")
+                bat = env.supply("battery", "Battery", "System").parent
+                (bat / "capacity").write_text("51\n")
+                (bat / "status").write_text("Discharging\n")
+                args = ["--grow-stub", "--grow-target-mb", "4096"]
+                with self.assertRaisesRegex(UG.Stop, "discharging"):
+                    self._run(env, args)
+                self.assertFalse(env.events)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.sfdisk_writes)
+                (bat / "status").write_text("Not charging\n")
+                mouse = env.supply("mouse", "Battery", "Device").parent
+                (mouse / "status").write_text("Discharging\n")
+                self.assertEqual(self._run(env, ["--check", *args])[0], 0)
+
     def test_battery_driver_disappears_after_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
