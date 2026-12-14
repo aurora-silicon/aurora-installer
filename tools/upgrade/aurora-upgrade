@@ -1015,6 +1015,50 @@ class Upgrade:
         if src_hash.digest() != dst_hash.digest():
             raise Stop(f"SHA-256 verification failed after copying {src_dev} into {dst_disk}")
 
+    def check_growth_inputs(self, disk, backup, dump, *, sync=False):
+        try:
+            current = out("sfdisk", "-d", disk)
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
+            raise Stop(f"Cannot recheck the partition table on {disk}. Keep the backups.") from e
+        if current != dump:
+            raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
+        self.verify_gpt_backup(backup, dump, sync=sync)
+
+    def save_gpt_backup(self, path, dump):
+        # A previous attempt can leave a valid recovery copy. Never truncate it.
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        except OSError as e:
+            raise Stop(f"Cannot create the partition table backup at {path}. Check the backup directory.") from e
+        else:
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(dump.encode("utf-8"))
+                    f.flush()
+            except OSError as e:
+                raise Stop(f"Cannot finish the partition table backup at {path}. Keep all backups and check storage.") from e
+
+    def verify_gpt_backup(self, path, dump, *, sync):
+        expected = dump.encode("utf-8")
+
+        def open_backup(name, flags):
+            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+        try:
+            with open(path, "rb", opener=open_backup) as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(len(expected) + 1) != expected:
+                    raise Stop(f"Partition table backup {path} does not match the current GPT. "
+                               "Keep all backups and check the disk layout before retrying.")
+                if sync:
+                    # Also sync a matching file left by an interrupted attempt.
+                    os.fsync(f.fileno())
+            if sync:
+                self.sync_state_dir()
+        except OSError as e:
+            raise Stop(f"Cannot verify the partition table backup at {path}. Keep all backups and check storage.") from e
+
     def recheck_growth(self, disk):
         """The user prompt, backup and relocation copy can each take minutes."""
         try:
@@ -1034,9 +1078,10 @@ class Upgrade:
             return
         disk = plan["disk"]
         gpt_backup = f"{self.backups}/{self.container}-gpt-before-grow.sfdisk"
-        gpt_dump = out("sfdisk", "-d", disk)
-        with open(os.open(gpt_backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-            f.write(gpt_dump)
+        try:
+            gpt_dump = out("sfdisk", "-d", disk)
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
+            raise Stop(f"Cannot read the partition table on {disk}. Keep the backups.") from e
 
         # Update ONLY this stub's partition start+size in the GPT dump, keeping
         # partition index, PARTUUID, type GUID, name, and attributes unchanged.
@@ -1048,12 +1093,15 @@ class Upgrade:
             raise Stop(f"cannot match {self.stub} to its planned geometry in the GPT dump of {disk}")
 
         self.recheck_growth(disk)
+        self.save_gpt_backup(gpt_backup, gpt_dump)
+        self.check_growth_inputs(disk, gpt_backup, gpt_dump, sync=True)
         if plan["mode"] == "relocate-and-grow":
             byte_len = plan["old_size"] * plan["sector_size"]
             byte_off = plan["new_start"] * plan["sector_size"]
             print(f"Copying {self.stub} ({byte_len >> 20} MB) verbatim to {disk} LBA {plan['new_start']} ...")
             self._copy_and_verify_extent(self.stub, disk, byte_off, byte_len)
             self.recheck_growth(disk)
+            self.check_growth_inputs(disk, gpt_backup, gpt_dump)
 
         r = subprocess.run(["sfdisk", "--no-reread", disk], input=patched_gpt, text=True)
         if r.returncode != 0:

@@ -1864,6 +1864,65 @@ class FlowTests(unittest.TestCase):
                 self._run(env, ["--check", "--grow-stub"])
             self.assertEqual(env.events, [])
 
+    def test_gpt_backup_retry_after_verified_copy(self):
+        args = ["--grow-stub", "--grow-target-mb", "4096"]
+        for change in ("same", "neighbor", "short"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                backup = env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk"
+                copy = UG.Upgrade._copy_and_verify_extent
+
+                def interrupted(*a):
+                    copy(*a)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(UG.Upgrade, "_copy_and_verify_extent", interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run(env, args)
+                self.assertEqual(backup.read_text(), env.sfdisk_dump)
+                self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
+                if change == "neighbor":
+                    env.sfdisk_json["partitiontable"]["partitions"][1]["size"] += 1
+                    env.sfdisk_dump = env.sfdisk_dump.replace(" 245,", " 246,")
+                elif change == "short":
+                    backup.write_bytes(backup.read_bytes()[:20])
+                before = backup.read_bytes(), backup.stat().st_ino, backup.stat().st_mtime_ns
+                if change == "same":
+                    self.assertEqual(self._run(env, args)[0], 0)
+                    self.assertEqual(len(env.sfdisk_writes), 1)
+                else:
+                    with mock.patch.object(UG.Upgrade, "_copy_and_verify_extent") as second:
+                        with self.assertRaisesRegex(UG.Stop, "backup .*does not match"):
+                            self._run(env, args)
+                        second.assert_not_called()
+                    self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
+                self.assertEqual((backup.read_bytes(), backup.stat().st_ino, backup.stat().st_mtime_ns), before)
+
+    def test_gpt_backup_sync_failure_stops_before_copy(self):
+        for target in ("file", "directory"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                sync = os.fsync
+                seen = []
+
+                expected = env.backup_dir
+                if target == "file":
+                    expected = expected / f"{CONTAINER}-gpt-before-grow.sfdisk"
+
+                def fail(fd):
+                    if expected.exists() and os.path.samestat(os.fstat(fd), expected.stat()):
+                        seen.append(target)
+                        raise OSError("sync failed")
+                    return sync(fd)
+
+                with mock.patch.object(UG.os, "fsync", fail):
+                    with self.assertRaisesRegex(UG.Stop, "partition table backup"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertEqual(seen, [target])
+                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+                self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
+
     def test_layout_drift_before_and_after_copy_stops_gpt_write(self):
         for change_at in (2, 3):
             with self.subTest(change_at=change_at), tempfile.TemporaryDirectory() as tmp:
