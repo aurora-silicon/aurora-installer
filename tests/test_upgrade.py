@@ -931,6 +931,50 @@ class FlowTests(unittest.TestCase):
             self.assertIn("Nothing was changed", str(ctx.exception))
             self.assertFalse(env.backup_dir.exists())
 
+    def test_retry_after_growth_preserves_earlier_backups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            env.chassis.write_bytes(b"laptop\0")
+            bat = env.supply("battery", "Battery", "System").parent
+            (bat / "capacity").write_text("51\n")
+            cable = env.supply("usb", "USB", "System", "1")
+            grow = UG.Upgrade.grow_stub
+            original = env.stub_img.read_bytes()
+
+            def stop_after_growth(upgrade):
+                grow(upgrade)
+                # The fake helper updates the report only. Model the changed
+                # container length that a real successful resize leaves behind.
+                env.stub_img.write_bytes(original + bytes(4096))
+                cable.write_text("0\n")
+
+            args = ["--grow-stub", "--grow-target-mb", "4096"]
+            with mock.patch.object(UG.Upgrade, "grow_stub", stop_after_growth):
+                with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                    self._run(env, args)
+            self.assertTrue(env._grew)
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertFalse(env.journal.exists())
+            old = env.backup_dir
+            saved = {p.name: p.read_bytes() for p in old.iterdir()}
+            self.assertEqual(len(saved), 3)
+            first = old / f"{CONTAINER}-26.6.2.img.zst"
+            self.assertEqual(real_subprocess_run(
+                ["zstd", "-qdc", first], capture_output=True, check=True).stdout, original)
+            cable.write_text("1\n")
+            with self.assertRaisesRegex(UG.Stop, "failed verification") as stopped:
+                self._run(env, args)
+            self.assertNotIn("remove or move", str(stopped.exception))
+            self.assertIn("--backup-dir", str(stopped.exception))
+            self.assertFalse(env.journal.exists())
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            env.backup_dir = Path(tmp) / "second attempt"
+            self.assertEqual(self._run(env, args)[0], 0)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.default_vol, "Aurora")
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, saved)
+
     def test_upgrade_refuses_truncated_or_mismatched_reused_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)

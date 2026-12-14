@@ -1108,8 +1108,11 @@ class Upgrade:
             print(f"Verifying existing backup {path} ...")
             if not self._verify_backup(dev, path):
                 raise Stop(
-                    f"existing backup {path} failed verification (corrupt or does not match {dev}); "
-                    "remove or move it aside and retry. Nothing was changed."
+                    f"The existing backup {path} failed verification against {dev}. "
+                    "Growth can leave a valid backup of the smaller container. "
+                    "Keep all backups and check for a pending upgrade. If none is pending, "
+                    "retry with --backup-dir pointing to a new empty directory. "
+                    "Use that same directory for --cancel if needed. No upgrade started."
                 )
             print(f"Backup           {path} (verified, kept from before)")
             return
