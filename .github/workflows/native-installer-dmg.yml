@@ -12,11 +12,11 @@ on:
         required: true
       version:
         description: Installer marketing version
-        default: '0.1.0'
+        default: '0.2.0'
         required: true
       release-tag:
         description: Immutable installer release tag (vX.Y.Z, vX.Y.Z-rc.N, or vX.Y.Z-alpha.N)
-        default: 'v0.1.0-alpha.4'
+        default: 'v0.2.0-alpha.1'
         required: true
       stable-release-tag:
         description: Published installer tag for the signed Stable catalogs to use as the app default

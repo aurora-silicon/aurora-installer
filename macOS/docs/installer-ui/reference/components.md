@@ -72,7 +72,7 @@ One sheet at a time. `sheetTitle` in `text` (never accent), one line of message,
 
 ## About panel and Legal window (both stages)
 
-About: a small fixed panel (`NSPanel`, 360 wide; a SwiftUI `Window` scene in Stage 1): mark 96 · "Aurora Installer" (`sheetTitle`) · "Version 0.1.0" with "Build 2611301059" in `caption` secondary and selectable, both read from the bundle's Info.plist · one line: "Installs Linux on your Apple silicon Mac." · links: Website · GitHub · Legal and Trademarks. The mark hosts the canary egg. It is a custom panel because the standard About panel cannot host the egg and its credits box is where today's crammed legal text came from.
+About: a small fixed panel (`NSPanel`, 360 wide; a SwiftUI `Window` scene in Stage 1): mark 96 · "Aurora Installer" (`sheetTitle`) · "Version 0.2.0" with "Build 2611301059" in `caption` secondary and selectable, both read from the bundle's Info.plist · one line: "Installs Linux on your Apple silicon Mac." · links: Website · GitHub · Legal and Trademarks. The mark hosts the canary egg. It is a custom panel because the standard About panel cannot host the egg and its credits box is where today's crammed legal text came from.
 
 Links in Recovery: try `NSWorkspace.open`; if it returns false, show the URL as selectable text in place.
 

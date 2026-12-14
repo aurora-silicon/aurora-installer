@@ -69,7 +69,7 @@ if [[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]]; then
   swift_test_arguments=(-Xswiftc -O -Xswiftc -gnone)
 fi
 
-marketing_version="${AURORA_APP_VERSION:-0.1.0}"
+marketing_version="${AURORA_APP_VERSION:-0.2.0}"
 # The app replaces a helper that reports another build, so a developer build
 # defaults to its UTC build minute (YYMMDDHHMM): each one replaces the helper
 # an earlier one left, without anyone tracking numbers by hand.

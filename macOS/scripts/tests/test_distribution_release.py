@@ -691,11 +691,12 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
 
     def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
         cases = (
-            ("v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
-            ("v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
-            ("v0.1.0", False, "Aurora Installer 0.1.0"),
+            ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
+            ("0.1.0", "v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
+            ("0.1.0", "v0.1.0", False, "Aurora Installer 0.1.0"),
+            ("0.2.0", "v0.2.0-alpha.1", True, "Aurora Installer 0.2.0 Alpha 1"),
         )
-        for release_tag, expect_prerelease, expected_title in cases:
+        for app_version, release_tag, expect_prerelease, expected_title in cases:
             with self.subTest(release_tag=release_tag):
                 workdir = self.root / f"pub-{release_tag}"
                 (workdir / "download").mkdir(parents=True)
@@ -705,7 +706,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 result = self.run_step("Publish the notarized installer release", {
                     "GH_TOKEN": "stub",
                     "PROFILES_REVISION": "b" * 40,
-                    "APP_VERSION": "0.1.0",
+                    "APP_VERSION": app_version,
                     "RELEASE_TAG": release_tag,
                     "GITHUB_SHA": "c" * 40,
                     "GITHUB_SERVER_URL": "https://github.com",
