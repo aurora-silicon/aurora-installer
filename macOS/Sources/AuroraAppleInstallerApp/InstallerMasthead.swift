@@ -113,8 +113,15 @@ struct InstallerMasthead: View {
   }
 }
 
+private struct DeveloperModeTurnOffKey: EnvironmentKey {
+  static var defaultValue: (() -> Void)? { nil }
+}
+
 extension EnvironmentValues {
   /// Turns Developer mode off. `nil` while Developer mode is off; while it is
   /// on, every masthead shows the Developer mode badge with this action.
-  @Entry var developerModeTurnOff: (() -> Void)? = nil
+  var developerModeTurnOff: (() -> Void)? {
+    get { self[DeveloperModeTurnOffKey.self] }
+    set { self[DeveloperModeTurnOffKey.self] = newValue }
+  }
 }

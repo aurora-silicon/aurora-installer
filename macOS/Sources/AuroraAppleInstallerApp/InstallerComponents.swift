@@ -334,10 +334,17 @@ struct TechnicalDetailText: View {
   }
 }
 
+private struct InstallerDrawsBorderedButtonsKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
   /// Offscreen renders can't capture Liquid Glass, so they draw the bordered
   /// style macOS 15 uses. The app never sets this.
-  @Entry var installerDrawsBorderedButtons = false
+  var installerDrawsBorderedButtons: Bool {
+    get { self[InstallerDrawsBorderedButtonsKey.self] }
+    set { self[InstallerDrawsBorderedButtonsKey.self] = newValue }
+  }
 }
 
 /// Glass on macOS 26, bordered before it. A prominent button is the one

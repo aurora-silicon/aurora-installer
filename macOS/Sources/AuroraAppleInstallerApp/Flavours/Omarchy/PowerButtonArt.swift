@@ -136,27 +136,30 @@ private struct KeyHalo: View {
   }
 }
 
-#Preview("MacBook") {
-  PowerButtonArt(family: .notebook)
-    .frame(width: 470, height: 290)
-    .background(OmarchyPalette.panel)
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .padding(30)
-    .background(OmarchyPalette.ink)
-}
+struct PowerButtonArtPreviews: PreviewProvider {
+  static var previews: some View {
+    Group {
+      PowerButtonArt(family: .notebook)
+        .frame(width: 470, height: 290)
+        .background(OmarchyPalette.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(30)
+        .background(OmarchyPalette.ink)
+        .previewDisplayName("MacBook")
 
-#Preview("Mac mini / Studio") {
-  PowerButtonArt(family: .desktopRear)
-    .frame(width: 470, height: 290)
-    .background(OmarchyPalette.panel)
-    .padding(30)
-    .background(OmarchyPalette.ink)
-}
+      PowerButtonArt(family: .desktopRear)
+        .frame(width: 470, height: 290)
+        .background(OmarchyPalette.panel)
+        .padding(30)
+        .background(OmarchyPalette.ink)
+        .previewDisplayName("Mac mini / Studio")
 
-#Preview("No art") {
-  PowerButtonArt(family: .desktopUnderside)
-    .frame(width: 470, height: 290)
-    .foregroundStyle(OmarchyPalette.text)
-    .padding(30)
-    .background(OmarchyPalette.ink)
+      PowerButtonArt(family: .desktopUnderside)
+        .frame(width: 470, height: 290)
+        .foregroundStyle(OmarchyPalette.text)
+        .padding(30)
+        .background(OmarchyPalette.ink)
+        .previewDisplayName("No art")
+    }
+  }
 }

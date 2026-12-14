@@ -70,6 +70,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+chmod -R a+rX "$APP"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework AppKit Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"

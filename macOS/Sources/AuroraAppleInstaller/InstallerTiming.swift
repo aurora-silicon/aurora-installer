@@ -34,14 +34,18 @@
     /// Told the name of each measured step as it starts, so a person can see
     /// what the attempt is doing before its first journal record.
     private let observer: (@Sendable (String) -> Void)?
+    /// Told short live progress details inside a step, such as APFS resize progress.
+    private let detailObserver: (@Sendable (String?) -> Void)?
 
     init(
       operation: String, origin: UInt64 = InstallerTimingRecorder.now(), started: Date = Date(),
       bootSession: String = InstallerTimingRecorder.currentBootSession(),
-      observer: (@Sendable (String) -> Void)? = nil
+      observer: (@Sendable (String) -> Void)? = nil,
+      detailObserver: (@Sendable (String?) -> Void)? = nil
     ) {
       self.operation = operation
       self.observer = observer
+      self.detailObserver = detailObserver
       self.origin = origin
       self.started = started
       self.bootSession = bootSession
@@ -68,13 +72,16 @@
     }
 
     /// Runs `body` with a fresh recorder for one attempt of `operation`.
-    /// `observe` is told the name of each measured step as it starts.
+    /// `observe` is told the name of each measured step as it starts, and
+    /// `observeDetail` is told live status detail updates within a step.
     static func attempt<T>(
       _ operation: String, isolation: isolated (any Actor)? = #isolation,
       observe: (@Sendable (String) -> Void)? = nil,
+      observeDetail: (@Sendable (String?) -> Void)? = nil,
       _ body: () async throws -> T
     ) async rethrows -> T {
-      let recorder = InstallerTimingRecorder(operation: operation, observer: observe)
+      let recorder = InstallerTimingRecorder(
+        operation: operation, observer: observe, detailObserver: observeDetail)
       return try await $current.withValue(recorder) {
         try await body()
       }
@@ -83,6 +90,11 @@
     /// A measured step starts.
     func begin(_ name: String) {
       observer?(name)
+    }
+
+    /// Live status detail for the active step, or `nil` to clear it.
+    func detail(_ text: String?) {
+      detailObserver?(text)
     }
 
     var entries: [Entry] { lock.withLock { recorded } }

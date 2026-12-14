@@ -261,10 +261,7 @@ func extractFirmwareRecipe(
       decoded = try await decodeRanges(recipe, fetched: fetched)
     } catch {
       try Task.checkCancellation()
-      if error is CancellationError || (error as? URLError)?.code == .cancelled {
-        throw CancellationError()
-      }
-      throw RestoreFailure(error.localizedDescription, fallback: true)
+      throw recipeFetchFailure(error)
     }
   }
   let total =
@@ -278,6 +275,19 @@ func extractFirmwareRecipe(
   try assembleRangeFiles(recipe, decoded: decoded, output: output, workspace: workspace)
   progress(FirmwareExtractionProgress(stage: .complete, completedBytes: total, totalBytes: total))
   return total
+}
+
+/// What a failed recipe download or decode is thrown as. A cancellation stays
+/// a cancellation. A transient transport failure (a lost connection, a
+/// timeout, a server error) stays itself, so the installer reports it as an
+/// interrupted download it can resume rather than as a firmware failure.
+/// Anything else becomes a `RestoreFailure`.
+func recipeFetchFailure(_ error: any Error) -> any Error {
+  if error is CancellationError || (error as? URLError)?.code == .cancelled {
+    return CancellationError()
+  }
+  if TransientTransport.isTransient(error) { return error }
+  return RestoreFailure(error.localizedDescription, fallback: true)
 }
 
 // Retained for decoder regression tests; native callers use the admitted plan API.

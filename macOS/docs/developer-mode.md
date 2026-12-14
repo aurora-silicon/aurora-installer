@@ -6,8 +6,8 @@ Developer mode shows options that regular users never need. Press **Command-D** 
 
 | Option | Regular | Developer mode |
 | --- | --- | --- |
-| Release channels | Stable, Nightly | Stable, Release candidate, Nightly, Edge |
-| Edge as the launch default where the Mac is family-qualified (#176) | no | yes |
+| Release channels | Stable, Beta, Nightly, Edge | Stable, Beta, Nightly, Edge |
+| Edge as the launch default where a verified catalog qualifies this Mac (#176) | yes | yes |
 | Distributions marked developer-only (no signed catalog yet) | hidden | shown |
 | macOS stub override (Installation > macOS Stub) | hidden | shown when an override could pick more than one stub on this Mac |
 
@@ -17,7 +17,7 @@ Developer mode shows options that regular users never need. Press **Command-D** 
 - It lasts for this launch only and is never saved. Every launch starts in the regular mode.
 - It can be turned on or off while choosing a system or reviewing a plan, never while an installation or removal runs.
 - Turning it on changes nothing on screen; it only adds choices.
-- Turning it off drops a developer-only channel, distribution or stub, and the plan on screen starts again with the regular defaults. An existing Edge installation is still reset or updated from Edge; the channel menu keeps showing the channel in use.
+- Turning it off drops a developer-only distribution or stub, and the plan on screen starts again with the regular defaults. Explicit channel picks stay for this launch, and an existing installation is still reset or updated from its recorded channel.
 - The Installer Log records each change ("Developer mode is on." / "Developer mode is off.").
 - It only chooses among channels and profiles already signed into the app. It never adds a source the app wasn't built to trust.
 

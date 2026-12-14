@@ -212,34 +212,10 @@ private struct EncryptionShortcut: ViewModifier {
 
 // MARK: - Previews
 
-#Preview("Credit footer") {
-  OmarchyCredit(onAurora: {})
-    .padding(30)
-    .frame(width: 480, alignment: .leading)
-    .background(OmarchyPalette.ink)
-    .environment(\.colorScheme, .dark)
-}
-
-#Preview("Product mark") {
-  OmarchyProductMark()
-    .foregroundStyle(OmarchyPalette.text)
-    .padding(30)
-    .background(OmarchyPalette.ink)
-    .environment(\.colorScheme, .dark)
-}
-
-#Preview("Built on Aurora") {
-  BuiltOnAuroraCard()
-    .foregroundStyle(OmarchyPalette.text)
-    .padding(24)
-    .frame(width: 480)
-    .background(OmarchyPalette.panel)
-    .environment(\.colorScheme, .dark)
-}
-
-#Preview("Encryption toast, Command-E") {
-  struct Demo: View {
+struct OmarchyBrandingPreviews: PreviewProvider {
+  private struct EncryptionToastDemo: View {
     @State private var encrypted = true
+
     var body: some View {
       VStack(spacing: 16) {
         EncryptionToast(isOn: true)
@@ -251,5 +227,33 @@ private struct EncryptionShortcut: ViewModifier {
       .omarchyEncryptionShortcut(isOn: $encrypted)
     }
   }
-  return Demo()
+
+  static var previews: some View {
+    Group {
+      OmarchyCredit(onAurora: {})
+        .padding(30)
+        .frame(width: 480, alignment: .leading)
+        .background(OmarchyPalette.ink)
+        .environment(\.colorScheme, .dark)
+        .previewDisplayName("Credit footer")
+
+      OmarchyProductMark()
+        .foregroundStyle(OmarchyPalette.text)
+        .padding(30)
+        .background(OmarchyPalette.ink)
+        .environment(\.colorScheme, .dark)
+        .previewDisplayName("Product mark")
+
+      BuiltOnAuroraCard()
+        .foregroundStyle(OmarchyPalette.text)
+        .padding(24)
+        .frame(width: 480)
+        .background(OmarchyPalette.panel)
+        .environment(\.colorScheme, .dark)
+        .previewDisplayName("Built on Aurora")
+
+      EncryptionToastDemo()
+        .previewDisplayName("Encryption toast, Command-E")
+    }
+  }
 }

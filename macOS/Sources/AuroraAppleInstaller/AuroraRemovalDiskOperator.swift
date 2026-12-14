@@ -38,6 +38,14 @@
     var openFAT:
       @Sendable (_ device: String, _ blockSize: Int, _ size: UInt64) throws ->
         any RemovalFileReading = { try RemovalFATVolume.rawDevice($0, blockSize: $1, size: $2) }
+    /// Reads a Linux partition's primary Btrfs superblock from its raw device.
+    var readBtrfsSuperblock: @Sendable (RemovalPartition) -> NativeBtrfsSuperblock? = {
+      NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
+    }
+
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? {
+      readBtrfsSuperblock(partition)
+    }
 
     func snapshot() throws -> RemovalSnapshot {
       try snapshot(maximumPartitions: 32)
@@ -492,8 +500,13 @@
     /// Runs a fixed tool. With `timeout`, a tool that hasn't finished in that
     /// many seconds is stopped and removal refuses, rather than waiting on a
     /// disk service that stopped answering. A failure quotes the tool's last
-    /// line of standard error.
-    static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
+    /// line of standard error. When `onOutputLine` is provided, each non-empty
+    /// trimmed line of standard output (split on `\n` and `\r`) is delivered
+    /// incrementally while the tool runs.
+    static func systemRun(
+      _ executable: String, _ arguments: [String], timeout: Int? = nil,
+      onOutputLine: (@Sendable (String) -> Void)? = nil
+    )
       throws -> Data
     {
       let limit = 8 * 1_024 * 1_024
@@ -506,7 +519,7 @@
       process.standardOutput = outputPipe
       process.standardError = errorPipe
       process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
+      let output = BoundedStandardErrorCollector(limit: limit, onLine: onOutputLine)
       let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
         try output.start(reading: outputPipe.fileHandleForReading)
@@ -631,6 +644,10 @@
     }
 
     func read(_ components: [String], limit: Int) throws -> Data? {
+      try read(components, limit: limit, allowPermissionDenied: false)
+    }
+
+    func read(_ components: [String], limit: Int, allowPermissionDenied: Bool) throws -> Data? {
       let path = components.joined(separator: "/")
       var directory = dup(root)
       guard directory >= 0 else { throw Self.failure(path) }
@@ -640,7 +657,7 @@
         let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? 0 : O_DIRECTORY)
         let next = openat(directory, component, flags)
         if next < 0 {
-          if errno == ENOENT { return nil }
+          if errno == ENOENT || (allowPermissionDenied && errno == EACCES) { return nil }
           throw Self.failure(path)
         }
         var info = stat()

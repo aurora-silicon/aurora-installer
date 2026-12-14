@@ -1086,6 +1086,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
     -> InstallerRestorationResult
   {
+    try await resumeInstallation(journal: journal, preparation: { _ in }, startedAt: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void
+  ) async throws -> InstallerRestorationResult {
+    try await resumeInstallation(
+      journal: journal, preparation: preparation, startedAt: startedAt, statusDetail: { _ in })
+  }
+
+  func resumeInstallation(
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    startedAt: @escaping @Sendable (Date) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> InstallerRestorationResult {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     let store = try Self.pendingJobStore()
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
@@ -1100,7 +1120,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
-    let snapshot = try await client.observeJob(hint, otherBuild: true)
+    let snapshot = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+      try await client.observeJob(
+        hint, otherBuild: true, preparation: preparation, startedAt: startedAt)
+    }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
       return .requiresRecoveryAuthorization
@@ -1133,9 +1156,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       try await client.waitForHelper(attempts: 10)
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
-      if snapshot.recoveryRetryAvailable { _ = try requireMatchingJobDevice(snapshot) }
+      let retryAvailable =
+        snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: snapshot.recoveryRetryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
@@ -1213,7 +1237,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   ) async throws -> CompletionDisplay {
     try await execute(
       operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
-      journal: journal, preparation: { _ in })
+      journal: journal, preparation: { _ in }, statusDetail: { _ in })
   }
 
   func execute(
@@ -1223,8 +1247,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     journal: @escaping @Sendable (Data) -> Void,
     preparation: @escaping @Sendable (String) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      journal: journal, preparation: preparation, statusDetail: { _ in })
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
+    let activity = InstallerActivityToken(reason: "Installing Aurora")
+    defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
-      return try await retryPendingRecovery(authorization: authorization, journal: journal)
+      return try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await retryPendingRecovery(authorization: authorization, journal: journal)
+      }
     }
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
@@ -1257,12 +1298,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     let workspace = try installerWorkspace()
     let lane = lock.withLock { selectedLane }
+    let (keyboard, keymap) = await MainActor.run {
+      (currentKeyboardLayout(), currentKeyboardKeymap())
+    }
+    let conf: InstallConf
+    do {
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+    } catch InstallConfError.documentTooLarge {
+      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+    }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
       bindingDigest: prepared.review.identity.bindingDigest, selection: selection,
-      store: pendingStore,
-      installConf: try InstallConf(encrypt: encryptLinuxDisk, lane: lane),
-      preparation: preparation)
+      store: pendingStore, installConf: conf, preparation: preparation)
     let coordinator = InstallerExecutionCoordinator()
     let progress: InstallerExecutionProgress
     InstallerLog.progress(
@@ -1275,30 +1324,32 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return "The installation service reported: \(error)"
     }
     do {
-      progress = try await InstallerLog.redacting(authorization, failure: failure) {
-        switch operation {
-        case .install:
-          try await coordinator.execute(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
-        case .updateBootLoader:
-          throw InstallerAppError.approvalUnavailable
-        case .retryRecoveryAuthorization:
-          try await coordinator.retryRecoveryAuthorization(
-            prepared,
-            approval: approval,
-            configuration: configuration,
-            handoffDirectory: workspace.handoff,
-            machineOwnerAuthorization: authorization,
-            journalProgress: journal,
-            jobContext: jobContext
-          )
+      progress = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
+        try await InstallerLog.redacting(authorization, failure: failure) {
+          switch operation {
+          case .install:
+            try await coordinator.execute(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          case .updateBootLoader:
+            throw InstallerAppError.approvalUnavailable
+          case .retryRecoveryAuthorization:
+            try await coordinator.retryRecoveryAuthorization(
+              prepared,
+              approval: approval,
+              configuration: configuration,
+              handoffDirectory: workspace.handoff,
+              machineOwnerAuthorization: authorization,
+              journalProgress: journal,
+              jobContext: jobContext
+            )
+          }
         }
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
@@ -1739,5 +1790,36 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
+  }
+}
+
+/// Prevents App Nap, idle sleep, and silent termination while the app drives
+/// or observes an active installation.
+private final class InstallerActivityToken: @unchecked Sendable {
+  private let lock = NSLock()
+  private var token: (any NSObjectProtocol)?
+
+  init(reason: String) {
+    token = ProcessInfo.processInfo.beginActivity(
+      options: [
+        .userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled,
+        .automaticTerminationDisabled,
+      ],
+      reason: reason
+    )
+  }
+
+  deinit {
+    end()
+  }
+
+  func end() {
+    let active = lock.withLock { () -> (any NSObjectProtocol)? in
+      defer { token = nil }
+      return token
+    }
+    if let active {
+      ProcessInfo.processInfo.endActivity(active)
+    }
   }
 }

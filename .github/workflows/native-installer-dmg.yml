@@ -1,4 +1,4 @@
-name: Build native installer prerelease
+name: Build native installer release
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ on:
         default: '0.1.0'
         required: true
       release-tag:
-        description: Prerelease tag
+        description: Immutable installer release tag (vX.Y.Z, vX.Y.Z-rc.N, or vX.Y.Z-alpha.N)
         default: 'v0.1.0-alpha.4'
         required: true
       stable-release-tag:
@@ -23,7 +23,7 @@ on:
         default: ''
         required: false
       publish-release:
-        description: Publish a prerelease after building; disable for a signed local rebuild
+        description: Publish a GitHub release after building; disable for a signed local rebuild
         type: boolean
         default: true
         required: true
@@ -59,6 +59,7 @@ jobs:
         env:
           PROFILES_REVISION: ${{ inputs.profiles-revision }}
           APP_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
           STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
           LOCAL_PAYLOAD_TEST: ${{ inputs.test-local-payloads }}
           PUBLISH_RELEASE: ${{ inputs.publish-release }}
@@ -70,7 +71,9 @@ jobs:
           fi
           [[ $PROFILES_REVISION =~ ^[0-9a-f]{40}$ ]]
           [[ $APP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ -z $STABLE_RELEASE_TAG || $STABLE_RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ ]]
+          [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|rc)\.[1-9][0-9]*)?$ ]]
+          [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+          [[ -z $STABLE_RELEASE_TAG || $STABLE_RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|rc)\.[1-9][0-9]*)?$ ]]
           [[ $(uname -m) == arm64 ]]
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -334,7 +337,7 @@ jobs:
           path: ${{ runner.temp }}/download/*.dmg
           if-no-files-found: error
           retention-days: 14
-  prerelease:
+  release:
     if: inputs.publish-release && !inputs.test-local-payloads
     needs: build
     runs-on: ubuntu-24.04
@@ -364,7 +367,7 @@ jobs:
         with:
           name: notarized-installer-dmg
           path: download
-      - name: Publish the notarized installer prerelease
+      - name: Publish the notarized installer release
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILES_REVISION: ${{ inputs.profiles-revision }}
@@ -375,7 +378,21 @@ jobs:
           set -euo pipefail
           printf 'Native installer %s.\n\nSource: `%s`\nProfiles: `%s`\nBuild evidence: %s/%s/actions/runs/%s\n\nSigned and notarized DMG for twelve distribution profiles. Nightly and Edge read their signed catalogs at install time. A NixOS KDE Reset and encrypted first boot passed on MacBook Neo; the other profiles still require physical installation qualification.\n' \
             "$APP_VERSION" "$GITHUB_SHA" "$PROFILES_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
-          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ ]]
-          alpha_number=${RELEASE_TAG##*.}
+          if [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION Alpha ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION RC ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION"
+            release_args=()
+          else
+            echo "Unsupported release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" download/*.dmg --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --prerelease --title "Aurora Installer $APP_VERSION Alpha $alpha_number" --notes-file notes.md
+            --target "$GITHUB_SHA" ${release_args[@]+"${release_args[@]}"} --title "$title" --notes-file notes.md

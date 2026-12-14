@@ -322,7 +322,7 @@
       }
       // Other models must not receive the OLED-only restore image.
       XCTAssertNotEqual(
-        try choose("apple,j616s", chip: 0x6040, boot: "mBoot-99999.1.1").version, "27.2")
+        try choose("apple,j614s", chip: 0x6040, boot: "mBoot-99999.1.1").version, "27.2")
       XCTAssertThrowsError(try choose("apple,j999", chip: 0x6050, boot: "mBoot-99999.1.1"))
     }
 

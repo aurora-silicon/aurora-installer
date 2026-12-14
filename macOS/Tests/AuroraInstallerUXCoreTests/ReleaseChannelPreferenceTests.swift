@@ -120,35 +120,99 @@
       XCTAssertEqual(picked, .edge)
     }
 
-    func testAFailedEdgeCheckNeverFallsBackToNightly() async throws {
-      // An Edge catalog that couldn't be fetched or verified says nothing
-      // about this Mac. Edge stays the channel, so preparing it fetches again.
+    func testAFailedEdgeCheckKeepsDescriptorDefaultAndAllowsExplicitEdge() async throws {
+      // An Edge catalog that couldn't be fetched or verified must never
+      // auto-select or cache Edge outside Developer mode. Keep the descriptor
+      // default until a verified catalog qualifies this Mac, while still
+      // honouring an explicit user choice of Edge.
       let configuration = try Self.bundledConfiguration()
       for failure in [ReleaseChannelCheckFailure.network, .verification] {
+        XCTAssertEqual(
+          ReleaseChannelPreference.launchDefault(
+            descriptorDefault: .stable,
+            edge: EdgeCatalogCheck(availability: .checkFailed(failure))),
+          .stable, "\(failure) stable")
+        XCTAssertEqual(
+          ReleaseChannelPreference.launchDefault(
+            descriptorDefault: .rc,
+            edge: EdgeCatalogCheck(availability: .checkFailed(failure))),
+          .rc, "\(failure) beta")
+        XCTAssertEqual(
+          ReleaseChannelPreference.launchDefault(
+            descriptorDefault: .testing,
+            edge: EdgeCatalogCheck(availability: .checkFailed(failure))),
+          .testing, "\(failure) nightly")
+
         let preference = ReleaseChannelPreference(
-          store: ReleaseChannelPreference.Store(), deviceIdentifier: "apple,j313")
+          store: ReleaseChannelPreference.Store(),
+          deviceIdentifier: DeveloperMode.edgeDecidingDevice("apple,j313", isOn: false))
         let channel = await preference.resolve(
           configuration: configuration, profileID: "fedora-kde",
           checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .checkFailed(failure))]).check)
-        XCTAssertEqual(channel, .edge, "\(failure)")
+        XCTAssertEqual(channel, .testing, "\(failure)")
+        XCTAssertEqual(
+          preference.resolve(configuration: configuration, profileID: "fedora-kde"),
+          .testing, "\(failure) cached")
+
+        // Explicit user choice of Edge still wins, and switching back works.
+        preference.select(.edge)
+        let explicitEdge = await preference.resolve(
+          configuration: configuration, profileID: "fedora-kde",
+          checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .checkFailed(failure))]).check)
+        XCTAssertEqual(explicitEdge, .edge, "\(failure) explicit edge")
+        preference.select(.testing)
+        let backToNightly = await preference.resolve(
+          configuration: configuration, profileID: "fedora-kde",
+          checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .checkFailed(failure))]).check)
+        XCTAssertEqual(backToNightly, .testing, "\(failure) back to nightly")
       }
+    }
+
+    func testNeoLaunchDefaultAndSwitchBackToNightlyOutsideDeveloperMode() async throws {
+      let configuration = try Self.bundledConfiguration()
+      let preference = ReleaseChannelPreference(
+        store: store,
+        deviceIdentifier: DeveloperMode.edgeDecidingDevice("apple,j700", isOn: false))
+
+      let qualified = await preference.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([Self.proven]).check)
+      XCTAssertEqual(qualified, .edge)
+
+      let emptyProfile = await preference.resolve(
+        configuration: configuration, profileID: "arch-kde",
+        checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .noRelease)]).check)
+      XCTAssertEqual(emptyProfile, .testing)
+
+      let failedProfile = await preference.resolve(
+        configuration: configuration, profileID: "nixos-gnome",
+        checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .checkFailed(.network))]).check)
+      XCTAssertEqual(failedProfile, .testing)
+
+      preference.select(.testing)
+      let switched = await preference.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([Self.proven]).check)
+      XCTAssertEqual(switched, .testing)
     }
 
     @MainActor
     func testCheckingAgainRedecidesOnlyADefaultFromAFailedCheck() async throws {
       let configuration = try Self.bundledConfiguration()
-      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j313")
+      let preference = ReleaseChannelPreference(
+        store: store,
+        deviceIdentifier: DeveloperMode.edgeDecidingDevice("apple,j313", isOn: false))
       let offline = EdgeCatalogCheck(availability: .checkFailed(.network))
       let first = await preference.resolve(
         configuration: configuration, profileID: "fedora-kde",
         checkEdge: EdgeAnswers([offline]).check)
-      XCTAssertEqual(first, .edge)
+      XCTAssertEqual(first, .testing)
 
-      // Still unreachable: Edge stays, and can be decided again later.
+      // Still unreachable: descriptor default stays, and can be decided again.
       let stillOffline = await preference.checkAgain(
         profileID: "fedora-kde", read: { offline }, isCurrent: { true })
-      XCTAssertEqual(stillOffline, .edge)
-      // The same read that refreshes the menu decides the default.
+      XCTAssertEqual(stillOffline, .testing)
+      // The same read that refreshes the menu settles the default once verified.
       let again = await preference.checkAgain(
         profileID: "fedora-kde", read: { EdgeCatalogCheck(availability: .noRelease) },
         isCurrent: { true })
@@ -164,6 +228,20 @@
         configuration: configuration, profileID: "fedora-kde",
         checkEdge: EdgeAnswers([Self.proven]).check)
       XCTAssertEqual(resolved, .testing)
+
+      // When a retry returns a verified qualified catalog, launch default upgrades.
+      let upgrade = ReleaseChannelPreference(
+        store: ReleaseChannelPreference.Store(),
+        deviceIdentifier: DeveloperMode.edgeDecidingDevice("apple,j700", isOn: false))
+      let failedVerify = await upgrade.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .checkFailed(.verification))]).check)
+      XCTAssertEqual(failedVerify, .testing)
+      let upgraded = await upgrade.checkAgain(
+        profileID: "fedora-kde", read: { Self.proven }, isCurrent: { true })
+      XCTAssertEqual(upgraded, .edge)
+      XCTAssertEqual(
+        upgrade.resolve(configuration: configuration, profileID: "fedora-kde"), .edge)
     }
 
     @MainActor
@@ -172,7 +250,7 @@
       // reading: the new profile's channel stands, and the old profile's
       // default isn't decided from the late answer either.
       let configuration = try Self.bundledConfiguration()
-      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j313")
+      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j700")
       let offline = EdgeCatalogCheck(availability: .checkFailed(.network))
       _ = await preference.resolve(
         configuration: configuration, profileID: "fedora-kde",
@@ -183,13 +261,13 @@
         profileID: "fedora-kde",
         read: {
           onScreen = "arch-kde"
-          return EdgeCatalogCheck(availability: .noRelease)
+          return Self.proven
         },
         isCurrent: { onScreen == "fedora-kde" })
 
       XCTAssertNil(stale)
       XCTAssertEqual(
-        preference.resolve(configuration: configuration, profileID: "fedora-kde"), .edge)
+        preference.resolve(configuration: configuration, profileID: "fedora-kde"), .testing)
       let unanswered = await preference.checkAgain(
         profileID: "fedora-kde", read: { nil }, isCurrent: { true })
       XCTAssertNil(unanswered)

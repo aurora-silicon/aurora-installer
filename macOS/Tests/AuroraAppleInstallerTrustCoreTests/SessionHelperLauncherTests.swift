@@ -483,6 +483,62 @@
       return try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
     }
 
+    func testReplacementRepairsPrivateHelperToolsDirectoryAndLeavesNoStagedFiles() throws {
+      let fileManager = FileManager.default
+      let root = try temporaryDirectory()
+      defer { try? fileManager.removeItem(at: root) }
+      let bundled = try copyOfTrue(in: root, named: "bundled")
+      let tools = root.appendingPathComponent("PrivilegedHelperTools", isDirectory: true)
+      try fileManager.createDirectory(
+        at: tools, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let installed = tools.appendingPathComponent("helper.label")
+      let startupJob = root.appendingPathComponent("helper.label.plist")
+      let launchd = FakeLaunchd()
+      let jobData = try embeddedJob()
+
+      XCTAssertTrue(
+        SessionHelperLauncher.needsDirectoryTraversalFix(tools.path, owner: geteuid()))
+
+      try SessionHelperLauncher.replace(
+        label: "helper.label", bundledHelper: bundled,
+        helperRequirement: Self.trueOrFalseRequirement, launchd: launchd,
+        installed: installed.path, persistentJob: startupJob.path, owner: geteuid(),
+        readEmbeddedJob: { _ in jobData })
+
+      XCTAssertTrue(launchd.calls.contains("root:/bin/chmod 1755 \(tools.path)"))
+      var status = stat()
+      XCTAssertEqual(lstat(tools.path, &status), 0)
+      XCTAssertEqual(status.st_mode & 0o7777, 0o1755)
+      XCTAssertFalse(
+        SessionHelperLauncher.needsDirectoryTraversalFix(tools.path, owner: geteuid()))
+      XCTAssertEqual(try fileManager.contentsOfDirectory(atPath: tools.path), ["helper.label"])
+    }
+
+    func testCreatingHelperToolsDirectorySetsStandardMode() throws {
+      let fileManager = FileManager.default
+      let root = try temporaryDirectory()
+      defer { try? fileManager.removeItem(at: root) }
+      let bundled = try copyOfTrue(in: root, named: "bundled")
+      let tools = root.appendingPathComponent("PrivilegedHelperTools", isDirectory: true)
+      let installed = tools.appendingPathComponent("helper.label")
+      let startupJob = root.appendingPathComponent("helper.label.plist")
+      let launchd = FakeLaunchd()
+      let jobData = try embeddedJob()
+
+      try SessionHelperLauncher.replace(
+        label: "helper.label", bundledHelper: bundled,
+        helperRequirement: Self.trueOrFalseRequirement, launchd: launchd,
+        installed: installed.path, persistentJob: startupJob.path, owner: geteuid(),
+        readEmbeddedJob: { _ in jobData })
+
+      XCTAssertTrue(launchd.calls.contains("root:/bin/mkdir -p \(tools.path)"))
+      XCTAssertTrue(launchd.calls.contains("root:/bin/chmod 1755 \(tools.path)"))
+      var status = stat()
+      XCTAssertEqual(lstat(tools.path, &status), 0)
+      XCTAssertEqual(status.st_mode & 0o7777, 0o1755)
+      XCTAssertEqual(try fileManager.contentsOfDirectory(atPath: tools.path), ["helper.label"])
+    }
+
     private func temporaryDirectory() throws -> URL {
       let root = FileManager.default.temporaryDirectory
         .appendingPathComponent(UUID().uuidString, isDirectory: true)

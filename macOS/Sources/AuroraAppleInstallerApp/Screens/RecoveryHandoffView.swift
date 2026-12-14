@@ -34,6 +34,24 @@ struct RecoveryHandoffView: View {
     session?.recoveryTargetDetail
   }
 
+  private let prepareTitle = "Prepare and Shut Down…"
+
+  private var handoffSteps: [RecoveryStep] {
+    let target = PlainLanguage.recoveryTargetLabel(
+      volumeName: "“\(displayVolumeName)”", targetDetail: displayTargetDetail)
+    return [
+      RecoveryStep(
+        number: 1, title: "Click Prepare and Shut Down", detail: "Save your work first."),
+      RecoveryStep(number: 2, title: "Hold the power button", detail: guide.holdInstruction),
+      RecoveryStep(
+        number: 3, title: "Finish installation",
+        detail: "Choose \(target), then Finish Installation."),
+      RecoveryStep(
+        number: 4, title: "Sign in to Recovery",
+        detail: "If Recovery asks for a disk, choose macOS, then enter the Mac owner’s password."),
+    ]
+  }
+
   var body: some View {
     InstallerPageLayout {
       InstallerMasthead(distribution: selection.distribution, device: device)
@@ -57,20 +75,15 @@ struct RecoveryHandoffView: View {
             }.frame(width: 242, height: 160)
           }
           VStack(alignment: .leading, spacing: Space.s) {
-            ForEach(
-              PlainLanguage.recoverySteps(
-                for: [], volumeName: displayVolumeName, targetDetail: displayTargetDetail)
-            ) { step in
+            ForEach(handoffSteps) { step in
               RecoveryStepRow(step: step)
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
         }
         CautionCallout(text: "Don’t restart normally yet. Unfinished setup can cause a boot loop.")
-        Text(
-          "Have the Mac owner’s macOS password ready. You’ll create your recovery account in Recovery."
-        )
-        .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+        Text("You’ll create your recovery account in Recovery.")
+          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
       }.font(InstallerTheme.body)
     } actions: {
       VStack(alignment: .trailing, spacing: Space.xs) {
@@ -84,7 +97,7 @@ struct RecoveryHandoffView: View {
             .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
             .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
           // Return opens the confirmation; the sheet guards the shutdown.
-          Button(PlainLanguage.recoveryShutDown) { showingShutdownConfirmation = true }
+          Button(prepareTitle) { showingShutdownConfirmation = true }
             .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
         }
         if let shutdownNote {
@@ -96,8 +109,9 @@ struct RecoveryHandoffView: View {
       }
     }
     .foregroundStyle(InstallerTheme.text)
-    // The same Shut Down confirmation as a boot loader update. The request
-    // starts once the sheet is gone, so a following alert can present.
+    // The Shut Down confirmation a boot loader update uses too, its action
+    // naming the preparation it also runs. The request starts once the sheet
+    // is gone, so a following alert can present.
     .sheet(
       isPresented: $showingShutdownConfirmation,
       onDismiss: {
@@ -109,6 +123,7 @@ struct RecoveryHandoffView: View {
       ConfirmationSheet.shutDown(
         volumeName: displayVolumeName,
         targetDetail: displayTargetDetail,
+        action: PlainLanguage.prepareAndShutDownConfirmationAction,
         onConfirm: {
           shutdownConfirmed = true
           showingShutdownConfirmation = false

@@ -9,9 +9,9 @@
   /// in the regular mode. While it is on, the window shows a "Developer mode"
   /// badge with a button that turns it off.
   ///
-  /// Regular users see the Stable and Nightly channels. Developer mode adds
-  /// Release candidate and Edge, any distribution that is not ready for
-  /// everyone, and the macOS stub override once the engine offers choices.
+  /// All four release channels (Stable, Beta, Nightly, and Edge) are shown to
+  /// everyone. Developer mode adds distributions that are not ready for
+  /// everyone and the macOS stub override once the engine offers choices.
   /// It only chooses among channels and profiles already signed into this
   /// build, so it can never add a source the app was not built to trust.
   public final class DeveloperMode: @unchecked Sendable {
@@ -140,16 +140,14 @@
       return nil
     }
 
-    /// The channels everyone sees.
-    public static let everyoneChannels: [ReleaseChannel] = [.stable, .testing]
+    /// The channels everyone sees: Stable, Beta, Nightly, and Edge in menu order.
+    public static let everyoneChannels: [ReleaseChannel] = ReleaseChannel.allCases
 
     public static func isDeveloperChannel(_ channel: ReleaseChannel) -> Bool {
       !everyoneChannels.contains(channel)
     }
 
-    /// The Release channel menu's items. Outside Developer mode the channel
-    /// in use is still listed, so an existing Edge installation can be reset
-    /// or updated from the channel it came from.
+    /// The Release channel menu's items in menu order: Stable, Beta, Nightly, Edge.
     public static func menuChannels(isOn: Bool, inUse: ReleaseChannel?) -> [ReleaseChannel] {
       ReleaseChannel.allCases.filter { isOn || !isDeveloperChannel($0) || $0 == inUse }
     }
@@ -183,10 +181,11 @@
         ? AuroraInstallationSelection() : selection
     }
 
-    /// The Mac whose Edge support may make Edge the launch default. Edge is a
-    /// developer channel, so outside Developer mode no Mac does.
-    public static func edgeDecidingDevice(_ deviceIdentifier: String?, isOn: Bool) -> String? {
-      isOn ? deviceIdentifier : nil
+    /// The Mac whose Edge support may make Edge the launch default. Edge is
+    /// public, so any Mac listed in `edgeQualification.devices` qualifies
+    /// regardless of Developer mode.
+    public static func edgeDecidingDevice(_ deviceIdentifier: String?, isOn _: Bool) -> String? {
+      deviceIdentifier
     }
   }
 

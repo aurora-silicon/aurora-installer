@@ -35,6 +35,16 @@
       }
     }
 
+    private struct MultiDeviceRootPreservedReinstall: NativePreservedReinstallExecuting {
+      func execute(
+        _ package: ImportedEngineHandoffPackage, journal: URL,
+        authorization: MachineOwnerAuthorization, installConf: InstallConf
+      ) async throws -> Data {
+        throw NativePreservedInstallError.multiDeviceRoot(
+          rootIdentifier: "disk0s7", deviceCount: 2, peerIdentifiers: ["disk0s3"])
+      }
+    }
+
     private struct MarkerPreservedReinstall: NativePreservedReinstallExecuting {
       let marker: URL
       func execute(
@@ -93,6 +103,31 @@
         XCTAssertEqual(report.notice.reason, .macOSUpdateRequired)
         XCTAssertTrue(report.notice.diskUnchanged)
         XCTAssertEqual(report.notice.summary, "This Mac needs macOS 14.8.3 or later.")
+      }
+    }
+
+    func testPreservedReinstallRefusesMultiDeviceBtrfsRootWithDiskUnchanged() async throws {
+      let fixture = try makeFixture(installationIntent: .reinstall)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, preservedReinstall: MultiDeviceRootPreservedReinstall())
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization(),
+          operation: .install, installConf: try InstallConf(encrypt: true, lane: "stable"))
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          XCTFail("Expected typed multi-device Btrfs refusal")
+          return
+        }
+        XCTAssertEqual(report.notice.reason, .unclassified)
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(report.notice.summary.contains("disk0s7"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("2-device Btrfs"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("disk0s3"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("Partitions"), report.notice.summary)
+        XCTAssertLessThanOrEqual(
+          report.notice.summary.count, EngineFailureNotice.maximumSummaryCharacters)
       }
     }
 
@@ -390,9 +425,23 @@
     private struct NativeAPFSFixture: NativeAPFSPreparing, NativeAPFSExecuting {
       let marker: URL
       var recordMutation = false
+      var retireCompleted = false
       func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
         any NativeAPFSExecuting
       )? { self }
+      func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+        -> Bool
+      {
+        guard retireCompleted else { return false }
+        do {
+          let file = try NativeInstallJournalFile(
+            url: journal, package: package, owner: geteuid())
+          try file.transaction { try file.retire() }
+          return true
+        } catch {
+          return false
+        }
+      }
       func prepareTarget(
         journal: URL, authorization: MachineOwnerAuthorization,
         sourceBootstrap: NativeSourceBootstrap
@@ -580,6 +629,157 @@
           XCTAssertEqual(report.notice.summary, summary)
         }
       }
+    }
+
+    func testAPFSResizeVerificationFailurePreservesJournalBackedDiskState() async throws {
+      for layoutUnchanged in [true, false] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = closureExecutor(
+          fixture,
+          files: ShortOfSpaceFilesFixture(
+            prepareError: APFSResizeVerificationFailure(layoutUnchanged: layoutUnchanged)),
+          recordMutation: true)
+        await assertThrowsErrorAsync(
+          try await executor.execute(
+            fixture.package, authorization: try machineOwnerAuthorization())
+        ) {
+          guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+            return XCTFail("Expected a typed APFS verification failure")
+          }
+          XCTAssertEqual(report.notice.reason, .apfsVerificationFailed)
+          XCTAssertFalse(report.notice.diskUnchanged)
+          XCTAssertTrue(report.notice.summary.contains("-69716"), report.notice.summary)
+          XCTAssertEqual(
+            report.notice.summary.contains("partition layout still matches"),
+            layoutUnchanged)
+        }
+      }
+    }
+
+    func testAPFSResizeContainerFailurePreservesJournalBackedDiskState() async throws {
+      for layoutUnchanged in [true, false] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = closureExecutor(
+          fixture,
+          files: ShortOfSpaceFilesFixture(
+            prepareError: APFSResizeContainerFailure(layoutUnchanged: layoutUnchanged)),
+          recordMutation: true)
+        await assertThrowsErrorAsync(
+          try await executor.execute(
+            fixture.package, authorization: try machineOwnerAuthorization())
+        ) {
+          guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+            return XCTFail("Expected a typed APFS resize container failure")
+          }
+          XCTAssertEqual(report.notice.reason, .apfsResizeFailed)
+          XCTAssertFalse(report.notice.diskUnchanged)
+          XCTAssertTrue(report.notice.summary.contains("-69606"), report.notice.summary)
+          XCTAssertEqual(
+            report.notice.summary.contains("Partition sizes match the pre-resize layout"),
+            layoutUnchanged)
+          XCTAssertEqual(
+            report.notice.summary.contains(
+              "internal APFS structures could not be confirmed unchanged"),
+            layoutUnchanged)
+        }
+      }
+    }
+
+    func testExecutorInvokesAbandonedAPFSStartRetirementOnlyOnFreshInstall() async throws {
+      final class CallRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var calls: Int { lock.withLock { count } }
+        func record() { lock.withLock { count += 1 } }
+      }
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(pendingDisk: true), evidence: [:],
+        for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: fixture.root, bindingDigest: fixture.package.bindingDigest))
+      let recorder = CallRecorder()
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        firmwarePreparer: FirmwareMarker(url: fixture.root.appendingPathComponent("fw")),
+        apfsPreparer: NativeAPFSFixture(marker: apfs),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")),
+        retireAbandonedAPFSStartJournal: { _ in
+          recorder.record()
+          try? FileManager.default.removeItem(at: journal)
+          return true
+        })
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertEqual(recorder.calls, 1)
+
+      // Recovery retry never invokes abandoned APFS-start retirement.
+      _ = try? await executor.execute(
+        fixture.package, authorization: try machineOwnerAuthorization(),
+        operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(recorder.calls, 1)
+    }
+
+    func testExecutorRetiresRemovedCompletedJournalBeforePreflightSoPreDiskFailureReportsUnchanged()
+      async throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(stages: 3, completion: true),
+        evidence: [
+          "apfs-target-prepared": NativeAdmissionTestData.evidence,
+          "stub-and-esp-installed": NativeAdmissionTestData.evidence,
+          "recovery-handoff-prepared": NativeAdmissionTestData.evidence,
+        ],
+        for: fixture.package)
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: NativeAPFSFixture(marker: apfs, retireCompleted: true),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")))
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      let retired = fixture.root.appendingPathComponent("retired-execution-journals")
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: retired.path).count, 1)
     }
 
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
@@ -797,6 +997,45 @@
       XCTAssertFalse(
         executor.canResumeInterruptedRecoveryAuthorization(
           identity, in: fixture.package.packageURL.deletingLastPathComponent()))
+    }
+
+    func testZeroByteAndPreMutationJournalsCanBeAbandonedOnlyWhenUnlocked() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let workingDirectory = fixture.package.packageURL.deletingLastPathComponent()
+      let identity = InstallerJobPlanIdentity(package: fixture.package)
+      let executor = fixtureExecutor(effectiveUserID: { 0 })
+
+      // 0-byte journal: provably unmutated once flock confirms no live writer.
+      try writeRetainedJournal(Data(), evidence: [:], for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory, bindingDigest: fixture.package.bindingDigest))
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      let descriptor = open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(descriptor, 0)
+      defer { close(descriptor) }
+      XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(identity, in: workingDirectory),
+        "held journal lease must refuse abandon even when 0 bytes")
+      XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      // Pre-mutation journal (inspection/inventory/plan only) verifies identity and flock.
+      let preMutation = try NativeAdmissionTestData.journal()
+      try preMutation.write(to: journal)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(
+          InstallerJobPlanIdentity(
+            bindingDigest: identity.bindingDigest,
+            planDigest: String(repeating: "c", count: 64),
+            deviceIdentifier: identity.deviceIdentifier,
+            storeIdentifier: identity.storeIdentifier),
+          in: workingDirectory))
     }
 
     func testUnsafeExistingJournalDirectoryIsRejected() async throws {
@@ -1097,7 +1336,9 @@
       rejectPayload: Bool = false,
       rejectFirmwareSelection: NativeFirmwareSelectionError? = nil,
       rejectSourceOwner: Bool = false,
-      sourceOwnerError: (any Error & Sendable)? = nil
+      sourceOwnerError: (any Error & Sendable)? = nil,
+      retireAbandonedAPFSStartJournal:
+        (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) -> NativeInstallerExecutor {
       NativeInstallerExecutor(
         effectiveUserID: effectiveUserID, expectedFileOwnerID: expectedFileOwnerID,
@@ -1137,7 +1378,8 @@
           try Data("{}".utf8).write(to: manifest)
           return PreparedNativeRecoveryTemplate(
             directory: directory, app: app, manifest: manifest, requirement: "fixture")
-        })
+        },
+        retireAbandonedAPFSStartJournal: retireAbandonedAPFSStartJournal)
     }
 
     private func makeFixture(

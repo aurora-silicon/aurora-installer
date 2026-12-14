@@ -75,9 +75,11 @@ struct ConfirmationSheet: View {
 extension ConfirmationSheet {
   /// The one Shut Down confirmation, for an installation's Recovery hand-off
   /// and for a boot loader update alike. Shutting down isn't destructive, so
-  /// Shut Down stays the Return default.
+  /// the action stays the Return default. A caller that does more than shut
+  /// down names it in `action`.
   static func shutDown(
     volumeName: String = "Aurora", targetDetail: String? = nil, updatingBootLoader: Bool = false,
+    action: String = PlainLanguage.shutdownConfirmationAction,
     onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void
   ) -> ConfirmationSheet {
     ConfirmationSheet(
@@ -86,7 +88,7 @@ extension ConfirmationSheet {
         ? PlainLanguage.bootLoaderShutdownBody
         : PlainLanguage.shutdownConfirmationBody(
           volumeName: volumeName, targetDetail: targetDetail),
-      action: PlainLanguage.shutdownConfirmationAction,
+      action: action,
       onConfirm: onConfirm, onCancel: onCancel)
   }
 

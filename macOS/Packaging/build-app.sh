@@ -371,8 +371,10 @@ fi
 if [[ -d "$release_directory/Profiles" ]]; then
   /usr/bin/ditto "$release_directory/Profiles" "$resources/Release/Profiles"
 fi
-# Sealed inputs may come from a private staging directory. The installed app
-# runs as the desktop user, even when PackageKit makes the bundle root-owned.
+# Sealed inputs and checked-out resources may come from a private staging
+# directory (for example under umask 077). The installed app runs as the
+# desktop user, even when PackageKit makes the bundle root-owned.
+chmod -R a+rX "$assembled_app"
 /usr/bin/find "$resources/Release" -type d -exec chmod 0755 {} +
 /usr/bin/find "$resources/Release" -type f -exec chmod 0444 {} +
 # The app runs only its compiled native engine: no interpreter, script or
@@ -426,6 +428,9 @@ plutil -replace \
 plutil -lint \
   "$contents/Info.plist" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
+chmod 0644 \
+  "$contents/Info.plist" \
+  "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if grep -q REPLACED_DURING_PACKAGING \
   "$contents/Info.plist" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name"; then
