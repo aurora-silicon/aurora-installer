@@ -113,9 +113,17 @@ class StartupChanged(Stop):
 def check_external_power(*, growing=False):
     """Recheck the host supplies before each upgrade step that can write."""
 
+    def attribute(path):
+        # Only trim normal sysfs line padding. str.strip() alone also drops
+        # control characters that can turn a malformed reading into "1".
+        value = path.read_text(encoding="ascii").strip(" \t\r\n")
+        if not value.isprintable():
+            raise Stop(f"Cannot check external power. Invalid reading at {path}. Check the power supply.")
+        return value
+
     def optional(path):
         try:
-            return path.read_text(encoding="utf-8").strip()
+            return attribute(path)
         except FileNotFoundError:
             return None
 
@@ -129,7 +137,7 @@ def check_external_power(*, growing=False):
             # Drivers may omit scope on system supplies. Only exclude explicit peripherals.
             if optional(supply / "scope") == "Device":
                 continue
-            kind = (supply / "type").read_text(encoding="utf-8").strip()
+            kind = attribute(supply / "type")
             if kind == "Battery":
                 if optional(supply / "present") not in (None, "1"):
                     raise Stop("Cannot confirm power from the host battery. Check the battery and try again.")
@@ -152,8 +160,11 @@ def check_external_power(*, growing=False):
                 raise Stop(f"Cannot grow the stub with an unrecognized host power supply at {supply}.")
         if not battery:
             # A missing driver can leave a laptop with only its AC adapter visible.
-            chassis = optional(Path(CHOSEN).parent / "chassis-type") or ""
-            if chassis.removesuffix("\0") not in ("desktop", "all-in-one", "server"):
+            try:
+                chassis = (Path(CHOSEN).parent / "chassis-type").read_bytes()
+            except FileNotFoundError:
+                chassis = b""
+            if chassis.removesuffix(b"\0") not in (b"desktop", b"all-in-one", b"server"):
                 raise Stop("Cannot confirm power without a host battery reading. "
                            "Check the battery driver and try again.")
             # Idle USB-C ports on a Mac mini don't measure its AC input.

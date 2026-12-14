@@ -649,6 +649,28 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes)
                 self.assertFalse(any("--commit" in cmd for cmd in env.stub_calls))
 
+    def test_malformed_readings_do_not_authorize_upgrade(self):
+        cases = [
+            ("online", b"1\x1c\n", False), ("online", "1\u00a0".encode(), False),
+            ("present", b"1\x1f", False), ("capacity", b"51\x1c", True),
+            ("capacity", b"+51", True), ("capacity", b"0051", True),
+            ("status", b"Discharging\x00", True),
+        ]
+        for field, value, grow in cases:
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as tmp:
+                env = self.cramped_stub(tmp)[0] if grow else FakeEnv(tmp)
+                env.chassis.write_bytes(b"laptop\0")
+                battery = env.supply("battery", "Battery", "System").parent
+                (battery / "capacity").write_text("51\n")
+                cable = env.supply("usb", "USB", "System", "1")
+                (cable if field == "online" else battery / field).write_bytes(value)
+                args = ["--grow-stub", "--grow-target-mb", "4096"] if grow else []
+                with mock.patch.object(UG.Upgrade, "confirm") as confirm:
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, args)
+                    confirm.assert_not_called()
+                self.assertFalse(env.events or env.sfdisk_writes or env.backup_dir.exists())
+
     def test_missing_laptop_battery_never_identifies_a_desktop(self):
         for chassis in (b"laptop\0", b"unknown\0", None):
             for args in (["--check"], [], ["--stage-only"], ["--grow-stub"]):
