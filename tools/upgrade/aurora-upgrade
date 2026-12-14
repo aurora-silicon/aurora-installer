@@ -30,6 +30,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 _TOOLS_UPGRADE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +44,7 @@ GROW_TARGET_MB = 8192
 APFS_BLOCK_SIZE = 4096
 IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
         "UniversalMac_27.2_26B123_Restore.ipsw")
+POWER_SUPPLIES = Path("/sys/class/power_supply")
 CHOSEN = "/proc/device-tree/chosen/"
 JOURNAL_DIR = "/var/lib/aurora-stub"
 BACKUP_DIR = "/var/lib/aurora-upgrade"
@@ -106,6 +108,32 @@ class Stop(Exception):
 
 class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
+
+
+def check_external_power():
+    """Follow the Linux power supply scope used by aurora-stub upgrade-stub."""
+
+    def optional(path):
+        try:
+            return path.read_text().strip()
+        except FileNotFoundError:
+            return None
+
+    battery = online = False
+    try:
+        for supply in POWER_SUPPLIES.iterdir():
+            # Drivers may omit scope on system supplies. Only exclude explicit peripherals.
+            if optional(supply / "scope") == "Device":
+                continue
+            kind = (supply / "type").read_text().strip()
+            if kind == "Battery":
+                battery = True
+            elif kind in ("Mains", "USB") and optional(supply / "online") == "1":
+                online = True
+    except OSError as e:
+        raise Stop(f"Cannot check external power. Check the power adapter and try again. {e}") from e
+    if battery and not online:
+        raise Stop("Connect the power adapter to this Mac and try again. Keep any existing backups.")
 
 
 def out(*cmd):
@@ -828,6 +856,7 @@ class Upgrade:
             raise Stop("Update aurora-stub before continuing. This version cannot confirm "
                        "that each Recovery generation will keep its matching disk image. "
                        "Nothing was changed.")
+        check_external_power()
         check_stage1_alignment(self.state, TARGET)
         # A failed default restore leaves state even after the firmware
         # journal is gone. Starting again would lose the original selection.
@@ -1247,13 +1276,16 @@ class Upgrade:
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
+        check_external_power()
         self.backup()
         self.check_upgrade_record()
         self.require_default(self.default)
+        check_external_power()
         if self.grow_plan:
             self.grow_stub()
             self.check_upgrade_record()
             self.require_default(self.default)
+            check_external_power()
         # Disarm and staging can each stop after writing the stub. Record
         # the source first so a retry cannot treat that as a legacy upgrade.
         if self.read_journal(allow_missing=True) is not None:

@@ -96,6 +96,8 @@ class FakeEnv:
         stub_rcs=None,
     ):
         self.tmp = Path(tmp)
+        self.supplies = self.tmp / "power_supply"
+        self.supplies.mkdir(exist_ok=True)
         self.chosen = self.tmp / "chosen"
         self.chosen.mkdir()
         (self.chosen / "apfs-preboot-uuid").write_bytes(VGID.encode() + b"\0")
@@ -175,6 +177,14 @@ class FakeEnv:
             report = report.replace("recovery marker: disabled", "recovery marker: .IAPhysicalMedia (armed)")
             report += "\n  none (no LocalPolicy yet)\n"
         self.inspections["other"] = subprocess_result(0, report)
+
+    def supply(self, name, kind, scope, online=None):
+        folder = self.supplies / name
+        folder.mkdir()
+        for field, value in (("type", kind), ("scope", scope), ("online", online)):
+            if value is not None:
+                (folder / field).write_text(value + "\n")
+        return folder / "online"
 
     def fake_out(self, *cmd):
         if cmd == ("apfuse", "info", str(self.isc_img)):
@@ -422,6 +432,7 @@ class FlowTests(unittest.TestCase):
         with (
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
+            mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
@@ -590,6 +601,57 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(env.events, [])
                 self.assertEqual(env.default_vol, "Aurora")
 
+    def test_power_check_ignores_peripherals_and_requires_a_host_charger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.supply("mouse", "Battery", "Device")
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+            env.events.clear()
+            env.supply("battery", "Battery", "System")
+            env.supply("accessory", "USB", "Device", "1")
+            mains = env.supply("charger", "Mains", None, "0")
+            for args in (["--check"], [], ["--stage-only"], ["--grow-stub"]):
+                with self.subTest(args=args), self.assertRaisesRegex(UG.Stop, "power adapter"):
+                    self._run(env, args)
+                self.assertEqual(env.events, [])
+                self.assertFalse(env.backup_dir.exists())
+            mains.write_text("1\n")
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_missing_charger_status_and_unreadable_supply_stop_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.supply("battery", "Battery", "Unknown")
+            online = env.supply("usb", "USB", "System")
+            with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                self._run(env, ["--check"])
+            online.mkdir()
+            with self.assertRaisesRegex(UG.Stop, "Cannot check external power"):
+                self._run(env, [])
+            self.assertFalse(env.events)
+            self.assertFalse(env.backup_dir.exists())
+
+    def test_power_loss_before_growth_or_staging(self):
+        for method in ("confirm", "backup", "grow_stub"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                env.supply("battery", "Battery", None)
+                cable = env.supply("usb", "USB", "System", "1")
+                original = getattr(UG.Upgrade, method)
+
+                def unplug(upgrade):
+                    original(upgrade)
+                    cable.write_text("0\n")
+
+                with mock.patch.object(UG.Upgrade, method, unplug):
+                    with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertEqual(env.backup_dir.exists(), method != "confirm")
+                self.assertEqual(bool(env.sfdisk_writes), method == "grow_stub")
+                self.assertFalse(any("--commit" in cmd for cmd in env.stub_calls))
+                self.assertFalse(env.journal.exists())
+                self.assertEqual(env.default_vol, "Aurora")
+
     def test_stage_only_stays_in_linux_and_can_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -599,6 +661,7 @@ class FlowTests(unittest.TestCase):
             self.assertNotIn("two Recovery visits", text)
             self.assertEqual(env.events, [("stub", "update-firmware")])
             env.events.clear()
+            env.supply("battery", "Battery", "System")
             rc, _ = self._run(env, ["--cancel"])
             self.assertEqual(rc, 0)
             self.assertEqual(env.events, [("stub", "rollback")])
