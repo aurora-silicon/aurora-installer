@@ -161,11 +161,6 @@
     public static func boardPolicy(
       for deviceIdentifier: String, respectingHostFloors: Bool = false
     ) -> BoardStubPolicy? {
-      guard deviceIdentifier.hasPrefix("apple,"),
-        let policy = try? NativeInspectionPolicy.sealed()
-      else { return nil }
-      let model = String(deviceIdentifier.dropFirst(6))
-      guard let device = policy.devices[model], !device.expert else { return nil }
       let liveHardware: NativeInspectionHardware? =
         if respectingHostFloors,
           let identity = try? AppleSiliconHostInspector().inspectIdentity(),
@@ -176,6 +171,17 @@
         } else {
           nil
         }
+      return boardPolicy(for: deviceIdentifier, hardware: liveHardware)
+    }
+
+    static func boardPolicy(
+      for deviceIdentifier: String, hardware liveHardware: NativeInspectionHardware?
+    ) -> BoardStubPolicy? {
+      guard deviceIdentifier.hasPrefix("apple,"),
+        let policy = try? NativeInspectionPolicy.sealed()
+      else { return nil }
+      let model = String(deviceIdentifier.dropFirst(6))
+      guard let device = policy.devices[model], !device.expert else { return nil }
       let chipMin = liveHardware.flatMap { policy.chipMinimum[String($0.chipID)] }
       let minimum: String
       if let chipMin,
@@ -185,10 +191,13 @@
       } else {
         minimum = device.minimum
       }
-      let eligible = policy.firmware.filter { entry in
+      let candidates = policy.firmware.filter { entry in
         guard !entry.expert,
           (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
         else { return false }
+        return true
+      }
+      let eligible = candidates.filter { entry in
         if let hw = liveHardware {
           guard let boot = hw.bootVersion, let macOS = hw.macOSVersion,
             let recovery = hw.recoveryVersion,
@@ -204,7 +213,11 @@
       let qualifiedChoices = boardEntries.map {
         StubOverrideChoice(version: $0.version, build: $0.build)
       }.filter { seen.insert($0).inserted }
-      let defaultChoice = qualifiedChoices.last
+      // A host shortfall can leave older choices available for an explicit
+      // override. Selecting Default sends no override, so never promise one
+      // of those versions when the board's usual default is unavailable.
+      let preferred = candidates.last { $0.models?.contains(model) ?? true }?.stubChoice
+      let defaultChoice = preferred.flatMap { qualifiedChoices.contains($0) ? $0 : nil }
       let edgeEntry = eligible.last { entry in
         entry.version == "27.2"
           && (defaultChoice.map { $0.version != entry.version } ?? true)

@@ -14,6 +14,7 @@
     /// The channel a qualified default stub belongs to, after its version:
     /// "13.5 (Qualified Default)", "27.2 (Edge)".
     public static let developerStubQualifiedNote = "Qualified Default"
+    public static let developerStubAutomatic = "Automatic"
     public static let developerStubCustom = "Custom"
     public static let developerStubCustomNote = "Any version or build"
     public static let developerStubCustomLabel = "Any macOS version or build"

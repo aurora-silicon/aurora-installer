@@ -281,19 +281,18 @@ enum DeveloperStubOptions {
   ) -> (options: [DeveloperStubOption], defaultStubSize: String) {
     guard let deviceIdentifier,
       let policy = NativeStubOverride.boardPolicy(
-        for: deviceIdentifier, respectingHostFloors: respectingHostFloors)
+        for: deviceIdentifier, respectingHostFloors: respectingHostFloors),
+      let defaultVersion = policy.defaultChoice?.version
     else {
       return (
         [
           DeveloperStubOption(
-            request: PlainLanguage.developerStubDefault,
-            note: PlainLanguage.developerStubQualifiedNote, isDefault: true),
+            request: PlainLanguage.developerStubAutomatic, note: "", isDefault: true),
           .custom,
-        ], "2.5 GB"
+        ], PlainLanguage.developerStubAutomatic
       )
     }
     var rows = [DeveloperStubOption]()
-    let defaultVersion = policy.defaultChoice?.version ?? policy.minimumVersion
     rows.append(
       DeveloperStubOption(
         request: defaultVersion, note: PlainLanguage.developerStubQualifiedNote, isDefault: true))
