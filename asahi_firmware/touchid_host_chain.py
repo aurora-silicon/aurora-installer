@@ -46,10 +46,10 @@ class ChainError(Exception):
 
 
 class Certificate(object):
-    __slots__ = ("kind", "der", "cn", "not_before")
+    __slots__ = ("kind", "der")
 
-    def __init__(self, kind, der, cn, not_before):
-        self.kind, self.der, self.cn, self.not_before = kind, der, cn, not_before
+    def __init__(self, kind, der):
+        self.kind, self.der = kind, der
 
 
 def element(b, off, end):
@@ -118,16 +118,6 @@ def single(attrs, oid):
     return values[0] if len(values) == 1 else None
 
 
-def _time(b, el):
-    """notBefore as a sortable 'YYYYMMDDHHMMSS' string ('' if unknown)."""
-    text = bytes(b[el[1]:el[2]]).decode("ascii", "replace").rstrip("Z")
-    if el[0] == 0x17 and len(text) >= 12:
-        return ("19" if text[:2] >= "50" else "20") + text[:12]
-    if el[0] == 0x18 and len(text) >= 14:
-        return text[:14]
-    return ""
-
-
 def certificate(b, off, end=None):
     """The host leaf or its intermediate at `off`, or None."""
     end = len(b) if end is None else end
@@ -156,20 +146,18 @@ def certificate(b, off, end=None):
     if issuer_cn is None or subject_cn is None:
         return None
     der = bytes(b[off:outer[2]])
-    validity = children(b, fields[3], 2)
-    not_before = _time(b, validity[0]) if validity else ""
     if subject_cn == LEAF_ISSUER and issuer_cn == INTERMEDIATE_ISSUER:
-        return Certificate(INTERMEDIATE, der, subject_cn, not_before)
+        return Certificate(INTERMEDIATE, der)
     if (issuer_cn == LEAF_ISSUER and LEAF_CN.match(subject_cn)
             and single(subject, OID_OU) == LEAF_UNIT
             and single(subject, OID_O) == ORGANIZATION):
-        return Certificate(LEAF, der, subject_cn, not_before)
+        return Certificate(LEAF, der)
     return None
 
 
 class Found(object):
     def __init__(self):
-        self.leaves = {}          # der -> Certificate
+        self.leaves = set()
         self.intermediates = set()
         self.adjacent = []        # (leaf der, intermediate der)
 
@@ -187,7 +175,7 @@ def scan_der(b, found):
             off += 1
             continue
         if cert.kind == LEAF:
-            found.leaves[cert.der] = cert
+            found.leaves.add(cert.der)
             last_leaf = (cert.der, off + len(cert.der))
         else:
             found.intermediates.add(cert.der)
@@ -240,12 +228,11 @@ def is_chain(data):
 
 
 class ChainScanner(object):
-    """Accumulates the certificates found in each blob (a file, or a chunk
-    of a disk). One blob may hold both certificates, back to back or in
-    separate records; the same bytes may appear in several blobs."""
+    """Accumulate certificates across files, including identical copies
+    and files containing both certificates in separate records."""
 
     def __init__(self):
-        self.leaves = {}
+        self.leaves = set()
         self.intermediates = set()
         self.paired = {}
 
@@ -258,23 +245,13 @@ class ChainScanner(object):
         if not found.adjacent and len(found.leaves) == 1 and len(found.intermediates) == 1:
             self.paired.setdefault(next(iter(found.leaves)), set()).update(found.intermediates)
 
-    def result(self, newest_of_one_key=False):
-        """leaf || intermediate, or None when there is no leaf.
-
-        Exactly one distinct leaf is required. With newest_of_one_key, several
-        leaves that all name the same enclave key (the same CN) resolve to the
-        one with the latest notBefore: re-issued copies of one Mac's
-        certificate, which the kernel accepts alike."""
+    def result(self):
+        """Only byte-identical copies count as a single leaf."""
         if not self.leaves:
             return None
-        leaves = list(self.leaves.values())
-        if len(leaves) > 1:
-            if not newest_of_one_key or len({c.cn for c in leaves}) != 1:
-                raise ChainError(f"{len(leaves)} different host certificate chains")
-            leaves.sort(key=lambda c: (c.not_before, c.der))
-            if leaves[-1].not_before == leaves[-2].not_before:
-                raise ChainError(f"{len(leaves)} host certificates with the same notBefore")
-        leaf = leaves[-1].der
+        if len(self.leaves) != 1:
+            raise ChainError(f"{len(self.leaves)} different host certificate chains")
+        leaf = next(iter(self.leaves))
         candidates = self.paired.get(leaf) or self.intermediates
         if not candidates:
             raise ChainError("a host certificate without its intermediate")

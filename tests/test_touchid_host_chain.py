@@ -10,12 +10,13 @@ import os
 import pathlib
 import plistlib
 import shutil
-import struct
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -76,11 +77,11 @@ def pem(der):
     return f"-----BEGIN CERTIFICATE-----\n{body}-----END CERTIFICATE-----\n"
 
 
-def result(*blobs, **kw):
+def result(*blobs):
     s = thc.ChainScanner()
     for b in blobs:
         s.add(b)
-    return s.result(**kw)
+    return s.result()
 
 
 class ParserTest(unittest.TestCase):
@@ -103,15 +104,14 @@ class ParserTest(unittest.TestCase):
         other = chain(leaf("f" * 64, serial=9))
         with self.assertRaises(thc.ChainError):
             result(chain(), other)
-        with self.assertRaises(thc.ChainError):
-            result(chain(), other, newest_of_one_key=True)
 
-    def test_newest_copy_of_one_key(self):
+    def test_reissued_leaf_is_ambiguous(self):
         old = chain(leaf(serial=3, not_before="250101000000Z"))
         new = chain(leaf(serial=4, not_before="260301000000Z"))
         with self.assertRaises(thc.ChainError):
             result(old, new)
-        self.assertEqual(result(new, old, newest_of_one_key=True), new)
+        with self.assertRaises(thc.ChainError):
+            result(new, old)
 
     def test_absent_and_incomplete(self):
         self.assertIsNone(result())
@@ -239,86 +239,120 @@ class CollectionTest(unittest.TestCase):
             self.assertEqual([fw.data for _, fw in col.files()], [chain()])
 
 
-def gpt_image(path, sector, part_first, part_last, payloads, type_guid=tool.ISC_TYPE):
-    """A sparse disk image: a GPT naming one container partition, and
-    payloads written at absolute offsets."""
-    with open(path, "wb") as f:
-        f.truncate((part_last + 34) * sector)
-        entry = bytearray(128)
-        entry[0:16] = type_guid.bytes_le
-        entry[16:32] = uuid.uuid4().bytes_le
-        struct.pack_into("<QQ", entry, 32, part_first, part_last)
-        entry[56:56 + 40] = tool.ISC_NAME.encode("utf-16-le")
-        header = bytearray(92)
-        header[0:8] = b"EFI PART"
-        struct.pack_into("<QII", header, 72, 2, 128, 128)
-        f.seek(sector)
-        f.write(header)
-        f.seek(2 * sector)
-        f.write(entry)
-        f.seek(part_first * sector + 32)
-        f.write(b"NXSB")
-        for offset, data in payloads:
-            f.seek(offset)
-            f.write(data)
-
-
 class ToolTest(unittest.TestCase):
-    def test_carve_across_chunk_boundaries(self):
-        with tempfile.TemporaryDirectory() as d:
-            img = os.path.join(d, "disk.img")
-            sector, first, last = 4096, 64, 64 + 255
-            base = first * sector
-            # The chain straddles the first chunk boundary; a base64 copy
-            # sits later; a different key's chain lies outside the partition.
-            payloads = [(base + 8192 - 100, chain()),
-                        (base + 300000, base64.b64encode(chain())),
-                        ((last + 2) * sector, chain(leaf("e" * 64)))]
-            gpt_image(img, sector, first, last, payloads)
-            fd = os.open(img, os.O_RDONLY)
-            try:
-                self.assertEqual(tool.find_isc(fd), (base, (last + 1) * sector))
-                self.assertEqual(
-                    tool.carve(fd, base, (last + 1) * sector, chunk=8192, overlap=4096).result(),
-                    chain())
-            finally:
-                os.close(fd)
-            self.assertEqual(tool.collect(disk=img, chunk=8192, overlap=4096), chain())
+    def setUp(self):
+        self.esp = uuid.uuid4()
+        self.parent = "/dev/nvme1n1"
+        self.boot = dict(name=self.parent + "p8", pkname=self.parent, partuuid=str(self.esp))
+        self.isc = dict(name=self.parent + "p2", pkname=self.parent, parttype=tool.ISC_TYPE,
+                        partuuid=str(uuid.uuid4()))
+        self.volume = str(uuid.uuid4())
+        self.info = ("container\n  xid          121\nvolume slot 7: Hardware\n"
+                     f"  uuid         {self.volume}\n  role         hardware(0x0140)\n"
+                     "  encrypted    false\n").encode()
 
-    def test_512_byte_sectors_and_device_argument(self):
-        with tempfile.TemporaryDirectory() as d:
-            img = os.path.join(d, "disk.img")
-            gpt_image(img, 512, 40, 40 + 2047, [(40 * 512 + 5000, chain())])
-            self.assertEqual(tool.collect(disk=img), chain())
-            part = os.path.join(d, "part.img")
-            with open(img, "rb") as f:
-                f.seek(40 * 512)
-                pathlib.Path(part).write_bytes(f.read(2048 * 512))
-            self.assertEqual(tool.collect(device=part), chain())
+    def test_boot_store_binding(self):
+        rows = [self.boot, self.isc, dict(self.isc, pkname="/dev/nvme0n1")]
+        for chosen in (str(self.esp).upper().encode() + b"\0", self.esp.bytes):
+            self.assertEqual(tool.internal_isc(rows, chosen),
+                             (self.isc["name"], self.isc["partuuid"]))
 
-    def test_absent_and_stale_copies(self):
-        with tempfile.TemporaryDirectory() as d:
-            img = os.path.join(d, "disk.img")
-            gpt_image(img, 4096, 64, 64 + 63, [])
-            self.assertIsNone(tool.collect(disk=img))
-            old = chain(leaf(serial=3, not_before="250101000000Z"))
-            gpt_image(img, 4096, 64, 64 + 63, [(64 * 4096 + 9000, old),
-                                               (64 * 4096 + 90000, chain())])
-            self.assertEqual(tool.collect(disk=img), chain())
-            gpt_image(img, 4096, 64, 64 + 63, [(64 * 4096 + 9000, chain()),
-                                               (64 * 4096 + 90000, chain(leaf("e" * 64)))])
-            with self.assertRaises(thc.ChainError):
-                tool.collect(disk=img)
-
-    def test_no_container_partition(self):
-        with tempfile.TemporaryDirectory() as d:
-            img = os.path.join(d, "disk.img")
-            gpt_image(img, 4096, 64, 127, [], type_guid=uuid.uuid4())
-            # The name still matches; a disk with neither is refused.
-            self.assertIsNone(tool.collect(disk=img))
-            pathlib.Path(img).write_bytes(bytes(1 << 16))
+    def test_internal_controller_and_device_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            platform = root / "ans"
+            part = platform / "disk" / "part"
+            part.mkdir(parents=True)
+            (root / "platform").mkdir()
+            (root / "nvme-apple").mkdir()
+            (platform / "subsystem").symlink_to(root / "platform")
+            (platform / "driver").symlink_to(root / "nvme-apple")
+            (part / "dev").write_text("0:0")
             with self.assertRaises(tool.Refused):
-                tool.collect(disk=img)
+                tool.verify_internal(str(part), part.parent)
+            node = mock.Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(7, 3))
+            real_stat = os.stat
+
+            def inspect(path, *args, **kw):
+                return node if path == str(part) and not kw else real_stat(path, *args, **kw)
+
+            with mock.patch.object(tool.os, "stat", side_effect=inspect):
+                with self.assertRaises(tool.Refused):
+                    tool.verify_internal(str(part), part.parent)
+                (part / "dev").write_text("7:3")
+                tool.verify_internal(str(part), part.parent)
+                (platform / "driver").unlink()
+                (platform / "driver").symlink_to(root / "platform")
+                with self.assertRaises(tool.Refused):
+                    tool.verify_internal(str(part), part.parent)
+
+    def test_refuse_wrong_or_ambiguous_store(self):
+        for rows in ([self.boot], [self.isc], [self.boot, self.isc, self.isc],
+                     [self.boot, self.isc, self.boot],
+                     [self.boot, dict(self.isc, pkname="/dev/nvme0n1")],
+                     [self.boot, dict(self.isc, parttype="other")]):
+            with self.assertRaises(tool.Refused):
+                tool.internal_isc(rows, self.esp.bytes)
+
+    @staticmethod
+    def entry(path, size, kind="f"):
+        return f"{path}\t{kind}\t0600\t0\t0\t1\t{size}\t0\t0\t0\t8\t-\n".encode()
+
+    def collect(self, files, *, infos=None, listing=None):
+        inventory = iter(infos or [self.info, self.info])
+
+        def read(reader, action, *args):
+            self.assertEqual(reader, "apfuse")
+            self.assertIn(self.isc["name"], args)
+            if action == "info":
+                return next(inventory)
+            self.assertIn("--volume=7", args)
+            self.assertIn("--volume_uuid=" + self.volume.upper(), args)
+            if action == "walk":
+                self.assertIn("--no-content", args)
+                self.assertIn("--no-xattrs", args)
+                if listing is not None:
+                    return listing
+                return b"".join(self.entry(p, len(data)) for p, data in files.items())
+            self.assertEqual(action, "cat")
+            return files[args[0]]
+
+        partition = self.isc["name"], self.isc["partuuid"]
+        with mock.patch.object(tool, "live_partition", return_value=partition), \
+                mock.patch.object(tool, "read_command", side_effect=read):
+            return tool.collect()
+
+    def test_live_volume_only(self):
+        listing = (self.entry("/live", len(chain())) + self.entry("/link", 1, "l")
+                   + self.entry("/large", (1 << 20) + 1) + self.entry("/dir", 0, "d"))
+        self.assertEqual(self.collect({"/live": chain()}, listing=listing), chain())
+        self.assertIsNone(self.collect({}))
+        self.assertEqual(self.collect({"/one": chain(), "/copy": chain()}), chain())
+
+    def test_multiple_live_leaves_refused_even_with_same_subject(self):
+        with self.assertRaises(thc.ChainError):
+            self.collect({"/one": chain(), "/two": chain(leaf(serial=4))})
+
+    def test_refuse_missing_duplicate_unreadable_or_wrong_role(self):
+        for info in (b"container\n", self.info + self.info,
+                     self.info + b"volume slot 1 (oid 42): unreadable\n",
+                     self.info.replace(b"hardware", b"preboot"),
+                     self.info.replace(b"Hardware", b"Preboot"),
+                     self.info.replace(b"false", b"true")):
+            with self.assertRaises(tool.Refused):
+                self.collect({}, infos=[info])
+
+    def test_recheck_checkpoint_and_uuid(self):
+        for changed in (self.info.replace(b"121\n", b"122\n"),
+                        self.info.replace(self.volume.encode(), str(uuid.uuid4()).encode())):
+            with self.assertRaises(tool.Refused):
+                self.collect({"/one": chain()}, infos=[self.info, changed])
+
+    def test_refuse_partial_or_malformed_listing(self):
+        for listing in (b"truncated", self.entry("/../bad", 1), self.entry("/one", 1),
+                        self.entry("/file", 0) * 2, self.entry("/sub/" * 18, 0)):
+            with self.assertRaises(tool.Refused):
+                self.collect({"/one": chain()}, listing=listing)
 
     def test_write_is_atomic_and_keeps_a_different_chain(self):
         with tempfile.TemporaryDirectory() as d:
@@ -346,15 +380,16 @@ class ToolTest(unittest.TestCase):
 
     def test_main_check_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
-            img = os.path.join(d, "disk.img")
-            gpt_image(img, 4096, 64, 127, [(64 * 4096 + 5000, chain())])
             out = os.path.join(d, "out.der")
-            self.assertEqual(tool.main(["--disk", img, "-o", out, "--check"]), 0)
-            self.assertFalse(os.path.exists(out))
-            self.assertEqual(tool.main(["--disk", img, "-o", out]), 0)
-            self.assertEqual(pathlib.Path(out).read_bytes(), chain())
-            gpt_image(img, 4096, 64, 127, [])
-            self.assertEqual(tool.main(["--disk", img, "-o", out]), 2)
+            with mock.patch.object(tool, "collect", return_value=chain()):
+                self.assertEqual(tool.main(["-o", out, "--check"]), 0)
+                self.assertFalse(os.path.exists(out))
+                self.assertEqual(tool.main(["-o", out]), 0)
+                self.assertEqual(pathlib.Path(out).read_bytes(), chain())
+            for failure, status in ((None, 2), (thc.ChainError("ambiguous"), 1)):
+                with mock.patch.object(tool, "collect", side_effect=[failure]):
+                    self.assertEqual(tool.main(["-o", out, "--force"]), status)
+                    self.assertEqual(pathlib.Path(out).read_bytes(), chain())
 
 
 if __name__ == "__main__":

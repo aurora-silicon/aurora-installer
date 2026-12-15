@@ -1,124 +1,144 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: MIT
-"""stac_host_chain: the Touch ID keyboard host certificate chain, from Linux.
+"""Collect the live Hardware volume's Touch ID keyboard certificate chain.
 
-New installs collect this Mac's chain at install time. For a system
-installed before that, this reads it from the Mac's own iBoot System
-Container (the APFS container holding the Hardware volume, where macOS
-keeps it) and writes apple/stac-host-chain.der for the kernel.
-
-The disk is opened O_RDONLY and read as raw bytes: nothing is mounted and
-nothing on it is written. The chain is found by content, with the same
-rules as the installer (asahi_firmware.touchid_host_chain), in chunks that
-overlap so a record across a chunk boundary is still seen whole.
-
-    python3 -I tools/stac-host-chain/stac_host_chain.py [--check]
-        [--disk /dev/nvme0n1 | --device PARTITION_OR_IMAGE] [-o OUT] [--force]
+Use apfuse only for info, walk and cat. Never mount the container or search
+unallocated space, snapshots, other volumes or an imported disk image.
 """
-import argparse, os, pathlib, stat, struct, sys, uuid
+import argparse
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+import uuid
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tools" / "upgrade"))
 
-from asahi_firmware.touchid_host_chain import ChainError, ChainScanner, FILENAME, \
-    is_chain  # noqa: E402
+from asahi_firmware.touchid_host_chain import ChainError, ChainScanner, FILENAME, is_chain  # noqa: E402
+from aurora_owner import ISC_TYPE, parse_apfuse_info  # noqa: E402
 
-DEFAULT_DISK = "/dev/nvme0n1"
-ISC_TYPE = uuid.UUID("69646961-6700-11aa-aa11-00306543ecac")
-ISC_NAME = "iBootSystemContainer"
-# Where the running system's vendor firmware is unpacked, as in
-# tools/speaker-tuning; the first that exists is the default output.
+CHOSEN_ESP = pathlib.Path("/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition")
 RUNNING_BUNDLES = ("/lib/firmware/vendor/apple", "/run/aurora-firmware/vendorfw/apple")
-CHUNK = 4 << 20
-OVERLAP = 128 << 10
 
 
 class Refused(Exception):
     """Nothing was written."""
 
 
-def open_ro(path):
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    mode = os.fstat(fd).st_mode
-    if not (stat.S_ISBLK(mode) or stat.S_ISREG(mode)):
-        os.close(fd)
-        raise Refused(f"{path} is not a block device or an image file")
-    return fd
-
-
-def size_of(fd):
-    return os.lseek(fd, 0, os.SEEK_END)
-
-
-def is_container(fd, offset=0):
-    """An APFS container superblock (NXSB) at offset."""
-    return os.pread(fd, 36, offset)[32:36] == b"NXSB"
-
-
-def find_isc(fd):
-    """(start, end) in bytes of the one iBoot System Container partition,
-    by GPT type GUID or partition name."""
-    for sector in (4096, 512):
-        header = os.pread(fd, 92, sector)
-        if len(header) < 92 or header[:8] != b"EFI PART":
-            continue
-        table, count, size = struct.unpack_from("<QII", header, 72)
-        if not (1 <= count <= 256 and 128 <= size <= 1024 and size % 8 == 0):
-            raise Refused("the GPT header is not plausible")
-        entries = os.pread(fd, count * size, table * sector)
-        found = []
-        for i in range(count):
-            entry = entries[i * size:(i + 1) * size]
-            if len(entry) < 128 or entry[:16] == bytes(16):
-                continue
-            first, last = struct.unpack_from("<QQ", entry, 32)
-            name = entry[56:128].decode("utf-16-le", "replace").split("\0")[0]
-            if entry[:16] == ISC_TYPE.bytes_le or name == ISC_NAME:
-                if last < first:
-                    raise Refused(f"GPT entry {i + 1} has a negative size")
-                found.append((first * sector, (last + 1) * sector))
-        if len(found) != 1:
-            raise Refused(f"{len(found)} iBoot System Container partitions in the GPT")
-        return found[0]
-    raise Refused("no GPT on the disk")
-
-
-def carve(fd, start, end, chunk=CHUNK, overlap=OVERLAP):
-    """Scans [start, end) in chunks that overlap by `overlap` bytes."""
-    if chunk <= overlap:
-        raise ValueError("chunk must be larger than overlap")
-    scanner = ChainScanner()
-    pos = start
-    while pos < end:
-        n = min(chunk, end - pos)
-        data = os.pread(fd, n, pos)
-        if len(data) != n:
-            raise Refused(f"short read at byte {pos}")
-        scanner.add(data)
-        if pos + n >= end:
-            break
-        pos += n - overlap
-    return scanner
-
-
-def collect(disk=DEFAULT_DISK, device=None, chunk=CHUNK, overlap=OVERLAP):
-    """The chain, or None when the container holds none.
-
-    APFS is copy-on-write, so earlier copies of the certificate may still
-    be in free blocks. Copies that name the same enclave key resolve to the
-    newest; leaves for different keys are refused."""
-    fd = open_ro(device or disk)
+def read_command(*args):
     try:
-        if device is not None and is_container(fd):
-            start, end = 0, size_of(fd)
-        else:
-            start, end = find_isc(fd)
-            if not is_container(fd, start):
-                raise Refused("the iBoot System Container partition holds no APFS container")
-        return carve(fd, start, end, chunk, overlap).result(newest_of_one_key=True)
-    finally:
-        os.close(fd)
+        return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise Refused(f"{os.path.basename(args[0])} read failed") from None
+
+
+def unique(items, label):
+    if len(items) != 1:
+        raise Refused(f"expected one {label}, found {len(items)}")
+    return items[0]
+
+
+def internal_isc(rows, chosen):
+    """The bootloader names the ESP. Require its physical internal NVMe
+    parent and the unique iBoot System Container on that same disk."""
+    try:
+        esp = uuid.UUID(bytes=chosen) if len(chosen) == 16 else uuid.UUID(
+            chosen.rstrip(b"\0").decode("ascii"))
+    except ValueError:
+        raise Refused("invalid boot partition identity") from None
+    if not esp.int:
+        raise Refused("missing boot partition identity")
+    boot = unique([r for r in rows if (r.get("partuuid") or "").lower() == str(esp)],
+                  "boot partition")
+    parent = boot.get("pkname") or ""
+    if not re.fullmatch(r"/dev/nvme[0-9]+n[0-9]+", parent):
+        raise Refused("boot partition is not on NVMe")
+    isc = unique([r for r in rows if r.get("pkname") == parent and
+                  (r.get("parttype") or "").lower() == ISC_TYPE], "iBoot System Container")
+    device = isc.get("name") or ""
+    if not re.fullmatch(re.escape(parent) + r"p[0-9]+", device) or not isc.get("partuuid"):
+        raise Refused("invalid container partition identity")
+    return device, isc["partuuid"]
+
+
+def verify_internal(device, sys_block=pathlib.Path("/sys/class/block")):
+    # Match aurora-touchid-setup. External NVMe drives can have an ESP too.
+    node = (sys_block / os.path.basename(device)).resolve(strict=True)
+    platform = next((p for p in node.parents if (p / "subsystem").resolve().name == "platform"
+                     and (p / "subsystem").exists()), None)
+    if platform is None or (platform / "driver").resolve(strict=True).name != "nvme-apple":
+        raise Refused("cannot verify the internal Apple NVMe controller")
+    source = os.stat(device)
+    number = f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}"
+    if not stat.S_ISBLK(source.st_mode) or (node / "dev").read_text().strip() != number:
+        raise Refused("container partition does not match the internal device")
+
+
+def live_partition():
+    rows = json.loads(read_command("lsblk", "-Jlp", "-o", "NAME,PKNAME,PARTTYPE,PARTUUID"))
+    device, partuuid = internal_isc(rows["blockdevices"], CHOSEN_ESP.read_bytes())
+    verify_internal(device)
+    return device, partuuid
+
+
+def hardware_identity(apfuse):
+    device, partuuid = live_partition()
+    info = read_command(apfuse, "info", device).decode("utf-8")
+    volumes = parse_apfuse_info(info)
+    if len(volumes) != info.count("\nvolume slot ") or any(not v.role for v in volumes):
+        raise Refused("incomplete APFS volume inventory")
+    hardware = unique([v for v in volumes if v.role.split("(")[0] == "hardware"],
+                      "Hardware role on the internal container")
+    if hardware.name != "Hardware" or not hardware.uuid or hardware.encrypted is not False:
+        raise Refused("invalid Hardware volume identity")
+    xid = unique(re.findall(r"^  xid +([0-9]+)$", info, re.M), "container checkpoint")
+    return device, partuuid, xid, hardware.slot, hardware.uuid
+
+
+def regular_files(listing):
+    """Use the same file, depth and byte limits as the native installer."""
+    total = 0
+    seen = set()
+    for row in listing.decode("utf-8").splitlines():
+        fields = row.split("\t")
+        if len(fields) != 12 or fields[1] not in ("f", "d", "l") or not fields[6].isdecimal():
+            raise Refused("invalid Hardware inventory record")
+        path = fields[0]
+        parts = path.split("/")
+        if (not path.startswith("/") or any(p in ("", ".", "..") for p in parts[1:])
+                or path in seen or "\ufffd" in path or "\0" in path):
+            raise Refused("invalid or duplicate Hardware path")
+        seen.add(path)
+        if len(seen) > 20000 or len(parts) - 2 > 16:
+            raise Refused("Hardware inventory exceeded scan limits")
+        size = int(fields[6])
+        if fields[1] == "f" and 0 < size <= 1 << 20:
+            total += size
+            if total > 128 << 20:
+                raise Refused("Hardware inventory exceeded the byte limit")
+            yield path, size
+
+
+def collect(apfuse="apfuse"):
+    before = hardware_identity(apfuse)
+    device, _, _, slot, volume_uuid = before
+    pin = (f"--volume={slot}", f"--volume_uuid={volume_uuid}")
+    listing = read_command(apfuse, "walk", device, *pin, "--no-content", "--no-xattrs")
+    scanner = ChainScanner()
+    for path, size in regular_files(listing):
+        data = read_command(apfuse, "cat", path, device, *pin)
+        if len(data) != size:
+            raise Refused("Hardware file length changed")
+        scanner.add(data)
+    if hardware_identity(apfuse) != before:
+        raise Refused("Hardware source changed during collection")
+    return scanner.result()
 
 
 def default_output(roots=RUNNING_BUNDLES):
@@ -182,21 +202,19 @@ def main(argv=None):
         prog="stac_host_chain",
         description="Read this Mac's Touch ID keyboard host certificate chain from its "
                     "iBoot System Container (read-only) and write it for the kernel.")
-    src = ap.add_mutually_exclusive_group()
-    src.add_argument("--disk", default=DEFAULT_DISK,
-                     help=f"internal disk whose GPT names the container (default {DEFAULT_DISK})")
-    src.add_argument("--device", help="the container partition, or an image of it")
+    ap.add_argument("--apfuse", default="apfuse", help="path to Aurora's apfuse reader")
     ap.add_argument("-o", "--output", help=f"output file (default: {default_output()})")
     ap.add_argument("--force", action="store_true", help="replace a different existing chain")
     ap.add_argument("--check", action="store_true", help="find the chain, write nothing")
     a = ap.parse_args(argv)
     try:
-        chain = collect(disk=a.disk, device=a.device)
-    except (ChainError, Refused, OSError) as e:
-        print(f"stac_host_chain: {e}", file=sys.stderr)
+        chain = collect(a.apfuse)
+    except (ChainError, Refused, OSError, ValueError, KeyError) as e:
+        reason = str(e) if isinstance(e, (ChainError, Refused)) else "unreadable source metadata"
+        print(f"stac_host_chain: {reason}", file=sys.stderr)
         return 1
     if chain is None:
-        print("stac_host_chain: no Touch ID keyboard host certificate chain on this Mac",
+        print("stac_host_chain: no Touch ID keyboard host certificate chain on the live Hardware volume",
               file=sys.stderr)
         return 2
     if a.check:
@@ -206,7 +224,8 @@ def main(argv=None):
     try:
         changed = write(output, chain, force=a.force)
     except (Refused, OSError) as e:
-        print(f"stac_host_chain: {e}", file=sys.stderr)
+        reason = str(e) if isinstance(e, Refused) else "output write failed"
+        print(f"stac_host_chain: {reason}", file=sys.stderr)
         return 1
     print(f"{output}: {'written' if changed else 'already holds this chain'} ({len(chain)} bytes)")
     return 0
