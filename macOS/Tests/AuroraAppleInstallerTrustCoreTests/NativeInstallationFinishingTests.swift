@@ -129,6 +129,9 @@
           package: base.package, approved: base.approved, plan: plan, peripherals: peripherals,
           owner: geteuid(), environment: environment, disks: esp.images.platform.disks,
           ambientLight: { self.machine == "j314s" ? Data("synthetic generic ALS".utf8) : nil },
+          touchIDHostChain: { _ in
+            self.machine == "j314s" ? Data(SyntheticHostChain.chain()) : nil
+          },
           openImage: { _, parent in
             self.imageOpens += 1
             let directory = parent.appendingPathComponent("firmware-image-" + UUID().uuidString)
@@ -264,6 +267,7 @@
         XCTAssertEqual(manifest.contains("apple/tpkiwifw-"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/aop-als-cal.bin"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/HmCA-synthetic"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/stac-host-chain.der"), machine == "j314s")
         XCTAssertFalse(manifest.contains("apple/tpmtfw-j274.bin"))
         let aid = machine == "j314s" ? "AID8" : "AID1"
         XCTAssertTrue(
@@ -276,6 +280,8 @@
           outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
         XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
+        XCTAssertEqual(
+          outputs.fallback.contains("apple/stac-host-chain.der"), machine == "j314s")
         XCTAssertTrue(
           outputs.fallback.contains(
             "audio-tuning/" + aid + "/DSP/Strips/builtin_speaker_out_general.austrip"))

@@ -21,6 +21,10 @@
     var environment: NativeHandoffEnvironment = .live
     var disks: NativeAPFSPlatform = .live
     var ambientLight: @Sendable () throws -> Data? = { try NativeAmbientLightInputs.live() }
+    /// The host certificate chain a Touch ID keyboard pairs with.
+    var touchIDHostChain: @Sendable (String) throws -> Data? = {
+      try NativeTouchIDHostChain.live(storeIdentifier: $0)
+    }
     var openImage: @Sendable (URL, URL) throws -> NativeFirmwareMountedImage = {
       try NativeFirmwareMountedImage.open(image: $0, parent: $1)
     }
@@ -411,6 +415,11 @@
             NativeBluetoothCalibrationInputs.files(factory: factory),
             source: "machine:calibration", into: &outputs, sources: &sources)
         }
+        let hostChain = try InstallerPerformance.measure("vendor_touchid_host_chain") {
+          try NativeTouchIDHostChain.collect { try touchIDHostChain(package.storeIdentifier) }
+        }
+        try merge(hostChain, source: "machine:hardware", into: &outputs, sources: &sources)
+        try merge(hostChain, into: &fallback)
         // The speaker protection's parameters: the model's Apple tuning from
         // the pinned restore image and this unit's calibration, stored like
         // the other per-machine firmware and never shipped.
