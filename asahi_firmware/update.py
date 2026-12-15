@@ -15,6 +15,7 @@ from .als import AlsFWCollection
 from .bluetooth_cal import BluetoothCalFWCollection
 from .audio_tuning import AudioTuningFWCollection
 from .centauri import CentauriFWCollection
+from .touchid_host_chain import TouchIDHostChainFWCollection
 
 def collect_firmware(source, raw_fw, pkg):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -45,6 +46,9 @@ def collect_firmware(source, raw_fw, pkg):
         pkg.add_files(sorted(col.files()))
 
         col = CentauriFWCollection(str(tmpdir.joinpath("centauri")))
+        pkg.add_files(sorted(col.files()))
+
+        col = TouchIDHostChainFWCollection(str(tmpdir))
         pkg.add_files(sorted(col.files()))
 
     col = KernelFWCollection(str(source))
