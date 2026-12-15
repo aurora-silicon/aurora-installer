@@ -20,6 +20,7 @@ The disk operations are performed by `aurora-stub` (aurora-silicon/apfs); this
 is the user-facing command.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
@@ -46,6 +48,7 @@ IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217
         "UniversalMac_27.2_26B123_Restore.ipsw")
 POWER_SUPPLIES = Path("/sys/class/power_supply")
 CHOSEN = "/proc/device-tree/chosen/"
+WRITER_LOCK = "/run/aurora-upgrade.lock"
 JOURNAL_DIR = "/var/lib/aurora-stub"
 BACKUP_DIR = "/var/lib/aurora-upgrade"
 ISC_TYPE = "69646961-6700-11aa-aa11-00306543ecac"
@@ -662,7 +665,33 @@ def select_fallback(stub_name, current_default, volumes, requested=None, *, elig
                "LocalPolicy files. Nothing was changed.")
 
 
+@contextmanager
+def writer_lock():
+    # Backup directories can differ. All writers share the startup selection
+    # and must serialize before reading the booted volume or planning growth.
+    try:
+        fd = os.open(WRITER_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        raise Stop(f"Cannot open the upgrade lock at {WRITER_LOCK}: {e}") from e
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Stop(f"Invalid upgrade lock at {WRITER_LOCK}.")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise Stop("An upgrade or cancellation is already running. Wait for it to finish.") from e
+        except OSError as e:
+            raise Stop(f"Cannot acquire the upgrade lock at {WRITER_LOCK}: {e}") from e
+        yield fd
+    finally:
+        # Never unlink or explicitly unlock. A helper can outlive the wrapper
+        # and still hold a reference to the same open file description.
+        os.close(fd)
+
+
 class Upgrade:
+    writer_fds = ()
+
     def __init__(self, a):
         self.tool = a.aurora_stub
         self.bless = a.aurora_bless
@@ -846,9 +875,12 @@ class Upgrade:
         except FileNotFoundError:
             pass
 
+    def run_helper(self, cmd, **kw):
+        return subprocess.run(cmd, pass_fds=self.writer_fds, **kw)
+
     def run(self, command, *more, **kw):
         sys.stdout.flush()
-        return subprocess.run([self.tool, command, *self.args(), *more], **kw).returncode
+        return self.run_helper([self.tool, command, *self.args(), *more], **kw).returncode
 
     def get_default_volume(self):
         try:
@@ -907,7 +939,7 @@ class Upgrade:
                 if len(groups) == 1 and groups[0] in allowed and aliases[name.casefold()] == set(groups)}
 
     def set_default_volume(self, name):
-        r = subprocess.run([self.bless, "--set-boot", name, "-y"])
+        r = self.run_helper([self.bless, "--set-boot", name, "-y"])
         if r.returncode != 0:
             raise Stop(f'could not set default startup volume to "{name}"')
         actual = self.get_default_volume()
@@ -1181,10 +1213,10 @@ class Upgrade:
             if part["node"] == self.stub else part for part in pt["partitions"]
         ])
         try:
-            refresh = subprocess.run(["partx", "-u", "--nr", str(plan["part_index"]), disk])
+            refresh = self.run_helper(["partx", "-u", "--nr", str(plan["part_index"]), disk])
             if refresh.returncode:
                 raise Stop(f"Linux could not refresh {self.stub} on {disk}.")
-            if subprocess.run(["blockdev", "--flushbufs", self.stub]).returncode:
+            if self.run_helper(["blockdev", "--flushbufs", self.stub]).returncode:
                 raise Stop(f"Linux could not flush the buffers for {self.stub}.")
             current = json.loads(out("sfdisk", "--json", disk))
             if current != dict(self.grow_layout, partitiontable=expected) or parent_disk_of(self.stub) != disk:
@@ -1231,14 +1263,14 @@ class Upgrade:
             self.recheck_growth(disk)
             self.check_growth_inputs(disk, gpt_backup, gpt_dump)
 
-        r = subprocess.run(["sfdisk", "--no-reread", disk], input=patched_gpt, text=True)
+        r = self.run_helper(["sfdisk", "--no-reread", disk], input=patched_gpt, text=True)
         if r.returncode != 0:
             raise Stop(f"sfdisk failed updating {self.stub} on {disk}; backup is in {gpt_backup}")
         self.verify_published_growth(gpt_backup, gpt_dump)
 
         target_blocks = plan["target_bytes"] // APFS_BLOCK_SIZE
         print(f"Growing APFS container {self.stub} to {target_blocks} blocks ({plan['target_bytes'] >> 20} MB) ...")
-        r = subprocess.run([self.apfuse, "resize", str(target_blocks), self.stub])
+        r = self.run_helper([self.apfuse, "resize", str(target_blocks), self.stub])
         if r.returncode != 0:
             raise Stop(f"apfuse resize failed on {self.stub}; backups are in {self.backups}")
         r = subprocess.run([self.apfuse, "space", "--check-allocation", self.stub])
@@ -1298,7 +1330,7 @@ class Upgrade:
         try:
             with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
                 with open(dev, "rb") as d:  # zstd refuses a block device's name
-                    subprocess.run(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
+                    self.run_helper(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
         except (OSError, subprocess.CalledProcessError) as e:
             try:
                 os.remove(tmp)
@@ -1728,14 +1760,13 @@ def main(argv=None):
         raise Stop("run it as root")
     if a.grow_target_mb < 4096:
         raise Stop("--grow-target-mb must be at least 4096 MB")
-    u = Upgrade(a)
-    if a.owners:
-        return u.show_owners()
-    if a.check:
-        return u.dry_run()
-    if a.cancel:
-        return u.cancel()
-    return u.upgrade()
+    if a.owners or a.check:
+        u = Upgrade(a)
+        return u.show_owners() if a.owners else u.dry_run()
+    with writer_lock() as fd:
+        u = Upgrade(a)
+        u.writer_fds = (fd,)
+        return u.cancel() if a.cancel else u.upgrade()
 
 
 if __name__ == "__main__":

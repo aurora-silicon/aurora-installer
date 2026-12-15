@@ -43,6 +43,12 @@ Linux never collects, stores, or transmits any macOS password:
 
 ## How it works
 
+### One upgrade at a time
+
+If an upgrade or cancellation is already running, wait for it to finish. The command takes a lock before inspecting the startup volumes and keeps it through backup, staging, preparation and any rollback. This applies even when the two commands use different backup directories. Read-only checks and owner discovery do not take this lock.
+
+The file at `/run/aurora-upgrade.lock` remains after the command exits. Its presence does not mean an operation is active. Leave it in place. Linux releases the lock when the command and its last helper holding the descriptor exit. Separate tools that modify the disk directly do not use this lock.
+
 ### Interrupted preparation
 
 The preflight uses `apfuse info` and `apfuse walk` to check the iSCPreboot policy files. Install `apfuse` alongside `aurora-stub` before you start.

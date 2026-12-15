@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -441,6 +442,7 @@ class FlowTests(unittest.TestCase):
         orig_chosen = UG.chosen
         with (
             mock.patch.object(UG.os, "geteuid", return_value=0),
+            mock.patch.object(UG, "WRITER_LOCK", env.tmp / "writer.lock"),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
@@ -1095,6 +1097,62 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(shlex.split(cmd), ["sudo", "aurora-upgrade", "--cancel",
                                                 "--backup-dir", os.path.join(os.getcwd(), "saved state"),
                                                 "--aurora-bless", os.path.join(os.getcwd(), "./tools/my bless")])
+
+    def test_one_writer_across_directories_before_inspection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            path = env.tmp / "writer.lock"
+            with path.open("wb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for mode in ([], ["--stage-only"], ["--grow-stub"], ["--cancel"]):
+                    with self.subTest(mode=mode), self.assertRaisesRegex(UG.Stop, "already running"):
+                        self._run(env, [*mode, "--backup-dir", str(env.tmp / "other")])
+                self.assertEqual(env.stub_calls, [])
+                self.assertEqual(env.events, [])
+                self.assertFalse((env.tmp / "other").exists())
+            inode = path.stat().st_ino
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(path.stat().st_ino, inode)
+
+    def test_writer_lock_is_held_by_modifying_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            path = env.tmp / "writer.lock"
+            run = env.fake_run
+            protected = []
+
+            def check(cmd, **kw):
+                if "--commit" in cmd or "--set-boot" in cmd or cmd[0] == "zstd":
+                    fd, = kw["pass_fds"]
+                    self.assertEqual(os.fstat(fd).st_ino, path.stat().st_ino)
+                    with path.open("rb") as contender, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    protected.append(cmd[1])
+                return run(cmd, **kw)
+
+            env.fake_run = check
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+            self.assertFalse(path.exists())
+            self.assertEqual(self._run(env, [])[0], 0)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(protected, ["-q", "-q", "update-firmware", "--set-boot", "policy-retire",
+                                         "policy-restore", "rollback", "--set-boot"])
+
+    def test_writer_lock_failure_stops_before_inspection_and_releases_on_interrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            path = env.tmp / "writer.lock"
+            path.mkdir()
+            with self.assertRaisesRegex(UG.Stop, "upgrade lock"):
+                self._run(env, [])
+            self.assertEqual(env.stub_calls, [])
+            path.rmdir()
+            with mock.patch.object(UG.Upgrade, "confirm", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self._run(env, [])
+            self.assertFalse(env.backup_dir.exists())
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
 
     def test_new_directory_cannot_hide_pending_startup_restore(self):
         for stop in ("automatic", "cancel", "rollback reply", "selection reply"):
