@@ -53,7 +53,9 @@ Before disarming or staging, the installer records the original firmware and sta
 
 Before you enter Recovery, run `sudo aurora-upgrade --cancel` from the original Linux session to undo a staged upgrade. Use the same backup directory you selected for the upgrade. If cancellation itself stops during a policy rename, you can repeat the command in that session.
 
-If you chose a custom backup directory or helper, use the cancellation command the installer printed. It includes those options and quotes paths with spaces. Without the recovery record, the helper can only undo firmware staging.
+If you chose a custom backup directory or helper, use the cancellation command the installer printed. It includes those options and quotes paths with spaces. If growth required a fresh backup directory, select the directory used for staging. Keep the earlier backup of the smaller container as well.
+
+Cancellation stops before rollback if it cannot find or read the recovery record. Check the path and whether the backup disk is mounted. Older full upgrades with a saved record can still be cancelled. Some older stage-only upgrades wrote a journal without a recovery record. In that case, stay in Linux and keep the journal and backups for manual review. The journal alone cannot tell the installer whether another directory holds a pending startup policy change.
 
 If the firmware is back but the startup selection could not be restored, keep the backup directory and retry cancellation. The installer checks the firmware and policies again and skips a startup selection that already succeeded. A later journal or an unexpected startup selection stops the retry. Finish this recovery before starting another upgrade in that directory.
 

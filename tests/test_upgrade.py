@@ -516,7 +516,7 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.backup_dir.exists())
             self.assertEqual(env.events, [])
 
-    def test_only_firmware_journal_suggests_cancel(self):
+    def test_only_firmware_journal_with_recovery_record_suggests_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
             for journal in ("", "journal file:", "journal file:\n  stage1 on System (PENDING, 1 operations)"):
@@ -526,8 +526,20 @@ class FlowTests(unittest.TestCase):
                 self.assertNotIn("--cancel", str(ctx.exception))
             env.inspect_text = sample_inspect(journal="journal file:\n  disarm on System (checkpoint 2, 2 operations)"
                                                        "\n  firmware-swap on Preboot (PENDING, 1 operations)")
-            with self.assertRaisesRegex(UG.Stop, "--cancel"):
+            with self.assertRaisesRegex(UG.Stop, "original --backup-dir") as ctx:
                 self._run(env, [])
+            self.assertNotIn("--cancel", str(ctx.exception))
+            self.assertEqual(env.events, [])
+            pending = env.inspect_text
+            env.inspect_text = sample_inspect()
+            env.backup_dir = Path(tmp) / "after growth"
+            self._run(env, ["--stage-only"])
+            env.events.clear()
+            env.inspect_text = pending
+            with self.assertRaisesRegex(UG.Stop, "--cancel") as ctx:
+                self._run(env, ["--check"])
+            self.assertEqual(shlex.split(str(ctx.exception).split("`")[1]),
+                             ["sudo", "aurora-upgrade", "--cancel", "--backup-dir", str(env.backup_dir)])
             self.assertEqual(env.events, [])
 
     def test_starred_ordinal_and_unenrolled_sibling(self):
@@ -1382,6 +1394,61 @@ class FlowTests(unittest.TestCase):
                     self.assertFalse(state.exists())
                     self.assertIn(("stub", "rollback"), env.events)
                 self.assertEqual(record.read_text(), "record")
+
+    def test_cancel_requires_the_staging_directory_even_after_growth(self):
+        for flags in ([], ["--stage-only"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                old = env.backup_dir
+                old.mkdir()
+                saved = old / f"{CONTAINER}-gpt-before-grow.sfdisk"
+                saved.write_bytes(b"before growth")
+                env.backup_dir = Path(tmp) / "after growth"
+                self._run(env, flags)
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                before = state.read_bytes(), env.journal.read_bytes(), env.default_vol, env.policy_tree
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "original --backup-dir"):
+                    self._run(env, ["--cancel", "--backup-dir", str(old)])
+                self.assertEqual(env.events, [])
+                self.assertEqual(before, (state.read_bytes(), env.journal.read_bytes(),
+                                          env.default_vol, env.policy_tree))
+                self.assertEqual(saved.read_bytes(), b"before growth")
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(state.exists())
+
+    def test_cancel_refuses_unusable_records_before_rollback(self):
+        for text in ("", "{}", "null", "[]", "{", '{"container": "other"}',
+                     json.dumps({"container": CONTAINER})):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, ["--stage-only"])
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                state.write_text(text)
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "recovery record"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.events, [])
+                self.assertEqual(state.read_text(), text)
+                self.assertEqual(env.journal.read_bytes(), env.staged_journal)
+
+    def test_cancel_rejects_inconsistent_staging_records(self):
+        for changes in ({"container": "other"}, {"name": "other"}, {"switched_default": "no"},
+                        {"group": "other"}, {"source_firmware": "other"}, {"stage_only": True},
+                        {"original_default": None}, {"fallback": ""}, {"retired_policy": 1}):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                path = env.backup_dir / f"{CONTAINER}-state.json"
+                path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+                before = path.read_bytes(), env.journal.read_bytes(), env.default_vol, env.policy_tree
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "recovery record"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.events, [])
+                self.assertEqual(before, (path.read_bytes(), env.journal.read_bytes(),
+                                          env.default_vol, env.policy_tree))
 
     def test_legacy_state_still_cancels_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

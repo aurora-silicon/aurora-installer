@@ -800,11 +800,40 @@ class Upgrade:
             os.close(fd)
 
     def load_state(self):
+        # The helper journal is shared across backup directories. Its presence
+        # cannot distinguish an older upgrade from a missing staging directory.
+        path = self.state_path()
+        message = (f"Cannot confirm the recovery record at {path}. Do not restart. "
+                   "Keep the backups and journal. Check the original --backup-dir used for staging "
+                   "before retrying. Older upgrades without a record need manual review.")
         try:
-            with open(self.state_path(), "r", encoding="utf-8") as f:
-                return json.load(f)
-        except FileNotFoundError:
-            return {}
+            with open(path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError) as e:
+            raise Stop(message) from e
+        # Even the original full upgrade recorded both startup selections and
+        # both flags. Stage-only records can have null selections.
+        if (not isinstance(state, dict) or state.get("container") != self.container
+                or state.get("name") != self.name
+                or not isinstance(state.get("switched_default"), bool)
+                or not isinstance(state.get("retired_policy"), bool)
+                or not isinstance(state.get("stage_only", False), bool)
+                or "original_default" not in state or "fallback" not in state):
+            raise Stop(message)
+        if state.get("stage_only"):
+            if ("policy_digest" not in state or state["switched_default"] or state["retired_policy"]
+                    or "policy_action" in state):
+                raise Stop(message)
+        elif not all(isinstance(state[k], str) and state[k] for k in ("original_default", "fallback")):
+            raise Stop(message)
+        if "policy_digest" in state:
+            if (state.get("group") != self.group or state.get("source_firmware", self.old) != self.old
+                    or (state["retired_policy"] and "policy_action" not in state)):
+                raise Stop(message)
+        elif any(k in state for k in ("group", "source_firmware", "journal_digest", "policy_action",
+                                      "rollback_prefixes", "rollback_verified")):
+            raise Stop(message)
+        return state
 
     def remove_state(self):
         try:
@@ -898,7 +927,9 @@ class Upgrade:
             raise Stop(f"already on macOS {self.old} firmware: nothing to upgrade")
         if not re.search(r"^journal .+: no update in progress$", self.state, re.MULTILINE):
             if re.search(r"^journal .+:\n(?:  [^\n]+\n)*?  firmware-[^ ]+ on ", self.state, re.MULTILINE):
-                raise Stop("a firmware update is in progress. Use --cancel only before Recovery starts.")
+                self.load_state()
+                raise Stop("A firmware update is in progress. Only before Recovery starts, "
+                           f"cancel with `{self.cancel_command()}`.")
             raise Stop("inspection did not confirm an empty update journal. Check aurora-stub inspect first.")
         # Check before disarming or changing partition geometry. Older
         # helpers swap the image shared by the old and new boot directories.
@@ -1525,10 +1556,6 @@ class Upgrade:
     def cancel(self):
         self.check_upgrade_record()
         state = self.load_state()
-        if not state:
-            # Older upgrades may have just the helper journal.
-            print(f"No recovery record at {self.state_path()}. Only firmware rollback is available. "
-                  "If the startup volume changed, retry with the original --backup-dir.")
         if state.get("rollback_verified"):
             if "policy_digest" not in state or "policy_action" in state or state.get("retired_policy"):
                 raise Stop("Inconsistent recovery record. Keep the backups and do not restart.")
