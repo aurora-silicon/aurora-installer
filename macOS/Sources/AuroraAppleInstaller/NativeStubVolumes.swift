@@ -79,7 +79,8 @@
         return result
       }
       func mutate(
-        _ arguments: [String], admit: (RemovalContainer, RemovalContainer) throws -> Void
+        _ buildArguments: (RemovalContainer) throws -> [String],
+        admit: (RemovalContainer, RemovalContainer) throws -> Void
       ) throws {
         try Task.checkCancellation()
         let fresh = try platform.snapshot()
@@ -95,11 +96,7 @@
           zip(kept, previous.volumes).allSatisfy({ $0.0.identifier == $0.1.identifier })
         else { throw NativeAPFSError.changedLayout }
         try platform.verifyPartition(target, current.disk)
-        if arguments.prefix(2) == ["apfs", "addVolume"] {
-          guard try platform.containerReference(target, before) == arguments[2] else {
-            throw NativeStubVolumeError.changedContainer
-          }
-        }
+        let arguments = try buildArguments(before)
         var commandError: (any Error)?
         do { try platform.command(arguments) } catch { commandError = error }
         let after = try platform.snapshot()
@@ -129,17 +126,23 @@
       }
 
       let data = try volume(dataUUID)
-      try mutate(["apfs", "changeVolumeRole", data.identifier, "D"]) { before, after in
+      try mutate { _ in
+        ["apfs", "changeVolumeRole", data.identifier, "D"]
+      } admit: { before, after in
         try replacing(before, after, uuid: dataUUID, name: label, roles: ["Data"])
       }
-      try mutate(["rename", try volume(dataUUID).identifier, label + " - Data"]) { before, after in
+      try mutate { _ in
+        ["rename", try volume(dataUUID).identifier, label + " - Data"]
+      } admit: { before, after in
         try replacing(before, after, uuid: dataUUID, name: label + " - Data", roles: ["Data"])
       }
-      let reference = try platform.containerReference(target, try container(current))
-      try mutate([
-        "apfs", "addVolume", reference, "apfs", label, "-role", "S", "-groupWith",
-        try volume(dataUUID).identifier,
-      ]) { before, after in
+      try mutate { before in
+        let reference = try platform.containerReference(target, before)
+        return [
+          "apfs", "addVolume", reference, "apfs", label, "-role", "S", "-groupWith",
+          try volume(dataUUID).identifier,
+        ]
+      } admit: { before, after in
         let added = after.volumes.filter { item in !before.volumes.contains { $0.uuid == item.uuid }
         }
         guard added.count == 1, let system = added.first, system.roles == ["System"],
@@ -160,9 +163,10 @@
       }
       for (role, short) in [("Preboot", "B"), ("Recovery", "R")] {
         if try container(current).volumes.contains(where: { $0.roles == [role] }) { continue }
-        let reference = try platform.containerReference(target, try container(current))
-        try mutate(["apfs", "addVolume", reference, "apfs", role, "-role", short]) {
-          before, after in
+        try mutate { before in
+          let reference = try platform.containerReference(target, before)
+          return ["apfs", "addVolume", reference, "apfs", role, "-role", short]
+        } admit: { before, after in
           let added = after.volumes.filter { item in
             !before.volumes.contains { $0.uuid == item.uuid }
           }

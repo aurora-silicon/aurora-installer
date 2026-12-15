@@ -9,7 +9,7 @@
         "j575d", "j614s", "j604", "j623", "j624", "j715", "j773g", "j614c", "j773s", "j575c",
         "j616c", "j516s", "j813", "j873g", "j704", "j815", "j804", "j833ct", "j714c", "j714s",
         "j716c", "j716s", "j775c", "j775d", "j873s", "k114c", "k114s", "k116c", "k116s",
-        "j415", "j493",
+        "j415", "j493", "j514c", "j516c",
       ]
       for board in experimental {
         XCTAssertTrue(ExperimentalMac.isExperimental("apple," + board), board)

@@ -378,7 +378,7 @@ class DistributionPayloadTests(unittest.TestCase):
                                         'apple,j624', 'apple,j715', 'apple,j773g', 'apple,j614c',
                                         'apple,j616c', 'apple,j773s', 'apple,j575c', 'apple,j516s', 'apple,j813',
                                         'apple,j873g', 'apple,j704', 'apple,j815', 'apple,j804', 'apple,j833ct',
-                                        'apple,j415', 'apple,j493'})
+                                        'apple,j415', 'apple,j493', 'apple,j514c', 'apple,j516c'})
         for identifier in list(caution) + ['apple,j314s', 'apple,j316s', 'apple,j314c', 'apple,j316c',
                                            'apple,j375c', 'apple,j375d']:
             self.assertIn(identifier.removeprefix('apple,') + 'ap', qualified)
@@ -398,6 +398,8 @@ class DistributionPayloadTests(unittest.TestCase):
         for board in ('j413', 'j415', 'j473', 'j493'):
             self.assertIn('27.2', qualified[board + 'ap'])
         self.assertIn('27.2', qualified['j514sap'])
+        self.assertIn('27.2', qualified['j514cap'])
+        self.assertIn('27.2', qualified['j516cap'])
         self.assertIn('27.2', qualified['j516sap'])
         self.assertIn('27.2', qualified['j616cap'])
         self.assertIn('27.2', qualified['j616sap'])

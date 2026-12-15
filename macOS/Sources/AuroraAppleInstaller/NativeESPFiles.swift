@@ -254,7 +254,7 @@
   }
 
   struct NativeESPFilesExecution: NativeESPFilesExecuting {
-    struct Entry: Codable {
+    struct Entry: Codable, Sendable {
       let member: String
       let path: String
       let identity: NativeStubFileIdentity
@@ -362,26 +362,74 @@
         namespace: approved.planDigest, verifyMount: environment.verifyMount,
         admitFilesystem: admitESPFilesystem)
       let systemStore = try store(systemURL, device: system.identifier)
-      var entries = [Entry]()
       // Keep the ESP layout written in every Developer boot mode (including
       // proxy-only) so NativeRecoveryInstallation and Recovery's manifest stay
       // consistent with Stage 1's stage2Path while aura-proxy opens the proxy.
-      for entry in plan.entries {
-        let receiptName =
-          "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
-        let identity: NativeStubFileIdentity
-        if try file.containsEvidence(receiptName) {
-          identity = try JSONDecoder().decode(
-            NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
-          guard identity.bytes == entry.member.sizeBytes,
-            try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
-          else { throw NativeHandoffValidationError.changedContent }
-        } else {
-          identity = try await espStore.member(
-            entry.member, archive: plan.archive, at: entry.path)
-          try file.publishEvidence(encode(identity), identifier: receiptName)
+      let entries: [Entry]
+      if plan.entries.count <= 1 {
+        var single = [Entry]()
+        for entry in plan.entries {
+          let receiptName =
+            "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
+          let identity: NativeStubFileIdentity
+          if try file.containsEvidence(receiptName) {
+            identity = try JSONDecoder().decode(
+              NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
+            guard identity.bytes == entry.member.sizeBytes,
+              try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
+            else { throw NativeHandoffValidationError.changedContent }
+          } else {
+            identity = try await espStore.member(
+              entry.member, archive: plan.archive, at: entry.path)
+            try file.publishEvidence(Self.encode(identity), identifier: receiptName)
+          }
+          single.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
         }
-        entries.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+        entries = single
+      } else {
+        let plannedEntries = plan.entries
+        let archive = plan.archive
+        let maxConcurrency = 4
+        let ordered = try await withThrowingTaskGroup(of: (Int, Entry).self) { group in
+          var next = 0
+          func submit(_ index: Int) {
+            let entry = plannedEntries[index]
+            group.addTask {
+              try Task.checkCancellation()
+              let receiptName =
+                "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
+              let identity: NativeStubFileIdentity
+              if try file.containsEvidence(receiptName) {
+                identity = try JSONDecoder().decode(
+                  NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
+                guard identity.bytes == entry.member.sizeBytes,
+                  try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
+                else { throw NativeHandoffValidationError.changedContent }
+              } else {
+                identity = try await espStore.member(entry.member, archive: archive, at: entry.path)
+                try file.publishEvidence(Self.encode(identity), identifier: receiptName)
+              }
+              return (index, Entry(member: entry.member.name, path: entry.path, identity: identity))
+            }
+          }
+          while next < min(maxConcurrency, plannedEntries.count) {
+            submit(next)
+            next += 1
+          }
+          var results = [Entry?](repeating: nil, count: plannedEntries.count)
+          while let (index, resolved) = try await group.next() {
+            results[index] = resolved
+            if next < plannedEntries.count {
+              submit(next)
+              next += 1
+            }
+          }
+          return results
+        }
+        entries = try ordered.map { entry in
+          guard let entry else { throw NativeStubFileError.writeFailed }
+          return entry
+        }
       }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {
@@ -419,7 +467,7 @@
       else { throw NativeOSPartitionError.changedLayout }
       try disks.verifyPartition(esp, snapshot.disk)
       try file.publishEvidence(
-        encode(
+        Self.encode(
           Receipt(
             plan: approved.planDigest, firmware: plan.firmware,
             groupUUID: group, espUUID: esp.uuid, files: entries, icon: icon, stage1: stage1Identity,
@@ -430,7 +478,7 @@
         identifier: "native-esp-files")
     }
 
-    private func encode<T: Encodable>(_ value: T) throws -> Data {
+    private static func encode<T: Encodable>(_ value: T) throws -> Data {
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
       return try encoder.encode(value)

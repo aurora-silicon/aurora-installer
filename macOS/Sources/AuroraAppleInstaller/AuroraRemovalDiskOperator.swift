@@ -54,48 +54,71 @@
     /// Native installation inspection uses the same neutral disk graph without
     /// imposing the removal workflow's small, deliberately bounded layout.
     func snapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
-      let target = try targetType().lowercased()
-      let root = try plist(["info", "-plist", "/"])
-      guard root["Internal"] as? Bool == true,
+      _ = try targetType().lowercased()
+      // Wave 1: root volume info, internal physical disk listing, and both
+      // APFS listings are independent read-only queries.
+      let initial = ParallelReads(count: 4)
+      DispatchQueue.concurrentPerform(iterations: 4) { index in
+        initial.set(
+          index,
+          Result { () throws -> Any in
+            switch index {
+            case 0: return try plist(["info", "-plist", "/"])
+            case 1: return try plist(["list", "-plist", "internal", "physical"])
+            case 2: return try volumeGroups()
+            default: return try plist(["apfs", "list", "-plist"])
+            }
+          })
+      }
+      guard let root = try initial.value(0) as? [String: Any],
+        root["Internal"] as? Bool == true,
         let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
         let store = stores.first?["APFSPhysicalStore"] as? String,
         let rootReference = root["APFSContainerReference"] as? String
       else { throw invalid() }
-      let physical = try plist(["info", "-plist", store])
-      let disk = try string(physical, "ParentWholeDisk")
-      let diskInfo = try plist(["info", "-plist", disk])
-      guard diskInfo["Internal"] as? Bool == true,
+      // Apple NVMe disks can report VirtualOrPhysical=Unknown in `info`.
+      // Require membership in diskutil's independent internal/physical listing;
+      // never infer that Unknown alone means a physical disk.
+      guard let list = try initial.value(1) as? [String: Any],
+        let whole = list["AllDisksAndPartitions"] as? [[String: Any]]
+      else { throw invalid() }
+      let matchingEntries = whole.filter { candidate in
+        (candidate["Partitions"] as? [[String: Any]] ?? []).contains {
+          $0["DeviceIdentifier"] as? String == store
+        }
+      }
+      guard matchingEntries.count == 1, let entry = matchingEntries.first else { throw invalid() }
+      let disk = try string(entry, "DeviceIdentifier")
+      guard whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
+        entry["Content"] as? String == "GUID_partition_scheme",
+        let records = entry["Partitions"] as? [[String: Any]], records.count <= maximumPartitions
+      else { throw invalid() }
+      let identifiers = try records.map { try string($0, "DeviceIdentifier") }
+      let storeMatches = identifiers.indices.filter { identifiers[$0] == store }
+      guard storeMatches.count == 1, let storeIndex = storeMatches.first else { throw invalid() }
+      // Wave 2: whole-disk info and each partition's info (including the root
+      // APFS physical store, queried once instead of twice) are independent.
+      let diskIndex = identifiers.count
+      let reads = ParallelReads(count: identifiers.count + 1)
+      DispatchQueue.concurrentPerform(iterations: identifiers.count + 1) { index in
+        reads.set(
+          index,
+          Result { () throws -> Any in
+            if index == diskIndex {
+              return try plist(["info", "-plist", disk])
+            }
+            return try plist(["info", "-plist", identifiers[index]])
+          })
+      }
+      guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
+        diskInfo["Internal"] as? Bool == true,
         diskInfo["WholeDisk"] as? Bool == true,
         ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
         diskInfo["Content"] as? String == "GUID_partition_scheme"
       else { throw invalid() }
-      // Apple NVMe disks can report VirtualOrPhysical=Unknown in `info`.
-      // Require membership in diskutil's independent internal/physical listing;
-      // never infer that Unknown alone means a physical disk.
-      let list = try plist(["list", "-plist", "internal", "physical"])
-      guard let whole = list["AllDisksAndPartitions"] as? [[String: Any]],
-        whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
-        let entry = whole.first(where: { $0["DeviceIdentifier"] as? String == disk }),
-        entry["Content"] as? String == "GUID_partition_scheme",
-        let records = entry["Partitions"] as? [[String: Any]], records.count <= maximumPartitions
+      guard let physical = try reads.value(storeIndex) as? [String: Any],
+        try string(physical, "ParentWholeDisk") == disk
       else { throw invalid() }
-      // Each partition's record and the two APFS listings are independent
-      // reads, so they run in parallel instead of one by one.
-      let identifiers = try records.map { try string($0, "DeviceIdentifier") }
-      let groupsIndex = identifiers.count
-      let apfsIndex = identifiers.count + 1
-      let reads = ParallelReads(count: identifiers.count + 2)
-      DispatchQueue.concurrentPerform(iterations: identifiers.count + 2) { index in
-        reads.set(
-          index,
-          Result { () throws -> Any in
-            switch index {
-            case groupsIndex: return try volumeGroups()
-            case apfsIndex: return try plist(["apfs", "list", "-plist"])
-            default: return try plist(["info", "-plist", identifiers[index]])
-            }
-          })
-      }
       let parts = try records.indices.map { index -> RemovalPartition in
         guard let info = try reads.value(index) as? [String: Any] else { throw invalid() }
         guard try string(info, "ParentWholeDisk") == disk else { throw invalid() }
@@ -107,8 +130,8 @@
           type: try string(info, "Content"), offset: offset, size: size,
           name: info["VolumeName"] as? String ?? "")
       }.sorted { $0.offset < $1.offset }
-      guard let groups = try reads.value(groupsIndex) as? [String: String],
-        let apfs = try reads.value(apfsIndex) as? [String: Any],
+      guard let groups = try initial.value(2) as? [String: String],
+        let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
       else { throw invalid() }
       var containers = [RemovalContainer]()

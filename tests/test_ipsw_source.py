@@ -550,6 +550,108 @@ class RemoteFileRanges(unittest.TestCase):
                         remotezip.RemoteFile(self.URL)
                 self.assertTrue(probe_resp.closed)
 
+    def test_loopback_keepalive_reuses_connection_and_coalesces_blocks(self):
+        # 3.5 MiB synthetic payload so multi-block coalescing and non-adjacent
+        # keep-alive reads are exercised over a real loopback HTTP/1.1 server.
+        block = remotezip.RemoteFile.BLOCK
+        payload = bytes(range(256)) * ((3 * block + 512) // 256)
+        connections = 0
+        ranges_seen = []
+        lock = threading.Lock()
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            def process_request(self, request, client_address):
+                nonlocal connections
+                with lock:
+                    connections += 1
+                super().process_request(request, client_address)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                lo, hi = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+                with lock:
+                    ranges_seen.append((lo, hi))
+                chunk = payload[lo:hi + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        server = TrackingServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/coalesce.ipsw"
+            with remotezip.RemoteFile(url) as rf:
+                # One 2.5 MiB read across blocks 0, 1, 2 coalesces into 1 range.
+                got = rf.pread(2 * block + 4096, 128)
+                self.assertEqual(got, payload[128:128 + 2 * block + 4096])
+                # A second read in block 3 reuses the same keep-alive socket.
+                tail = rf.pread(256, 3 * block + 16)
+                self.assertEqual(tail, payload[3 * block + 16:3 * block + 272])
+            self.assertEqual(ranges_seen, [(0, 3 * block - 1), (3 * block, len(payload) - 1)])
+            self.assertEqual(connections, 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_loopback_pool_rejects_200_without_reading_body_or_retrying(self):
+        payload = b"x" * 4096
+        gets = 0
+        lock = threading.Lock()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                nonlocal gets
+                with lock:
+                    gets += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/no-range.ipsw"
+            with remotezip.RemoteFile(url) as rf:
+                with self.assertRaisesRegex(remotezip.RemoteZipError, "does not serve byte ranges"):
+                    rf.pread(16, 0)
+            self.assertEqual(gets, 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

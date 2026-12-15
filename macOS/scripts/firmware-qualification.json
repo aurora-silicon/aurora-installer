@@ -94,6 +94,26 @@
           },
           "qualification": "not_hardware_qualified"
         },
+        "j514c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6031-j514c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6031-j514c.dts",
+          "manifest_identity": {
+            "device_class": "j514cap",
+            "chip_id": "0x6031",
+            "board_id": "0x44"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j516c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6031-j516c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6031-j516c.dts",
+          "manifest_identity": {
+            "device_class": "j516cap",
+            "chip_id": "0x6031",
+            "board_id": "0x46"
+          },
+          "qualification": "not_hardware_qualified"
+        },
         "j516s": {
           "device_tree": "arch/arm64/boot/dts/apple/t6030-j516s.dts",
           "evidence": "https://github.com/aurora-silicon/linux/blob/4925fc23681e06d1371c4c3f26b1da35a9f79233/arch/arm64/boot/dts/apple/t6030-j516s.dts",

@@ -272,9 +272,28 @@ public struct IPSWArchive: Sendable {
   /// Admit every local record, including unused files, before a payload can
   /// influence disk preparation. Bodies remain subject to their own read budget.
   public func validateEntries() async throws {
-    for member in members {
-      try Task.checkCancellation()
-      _ = try await recordOffset(for: member)
+    let ordered = members.sorted { $0.localHeaderOffset < $1.localHeaderOffset }
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      var next = 0
+      let limit = Self.rangesInFlight
+      while next < min(limit, ordered.count) {
+        let member = ordered[next]
+        next += 1
+        group.addTask {
+          try Task.checkCancellation()
+          _ = try await self.recordOffset(for: member)
+        }
+      }
+      while try await group.next() != nil {
+        if next < ordered.count {
+          let member = ordered[next]
+          next += 1
+          group.addTask {
+            try Task.checkCancellation()
+            _ = try await self.recordOffset(for: member)
+          }
+        }
+      }
     }
   }
 
@@ -290,7 +309,14 @@ public struct IPSWArchive: Sendable {
         && (member.compressionMethod != 0 || member.compressedSize == member.sizeBytes)
         && member.flags & ~0x080e == 0 && [0, 8].contains(member.compressionMethod),
       "Unsupported IPSW member type, encryption or compression.")
-    let header = try await Self.exact(source, offset: member.localHeaderOffset, count: 30)
+    let nextHeader = recordEnds[member.localHeaderOffset]!
+    // Read the 30-byte fixed header, the expected filename, and typical extra
+    // fields (such as ZIP64) in one bounded range to avoid a second RTT.
+    let available = min(
+      directoryOffset - member.localHeaderOffset, max(30, nextHeader - member.localHeaderOffset))
+    let probeCount = min(30 + member.name.utf8.count + 64, available)
+    let probe = try await Self.exact(source, offset: member.localHeaderOffset, count: probeCount)
+    let header = try probe.part(0, 30)
     try require(
       try header.little(0, 4) == 0x0403_4b50 && header.little(6, 2) == member.flags
         && header.little(8, 2) == member.compressionMethod,
@@ -298,9 +324,24 @@ public struct IPSWArchive: Sendable {
     let nameSize = try header.little(26, 2)
     let extraSize = try header.little(28, 2)
     let start = member.localHeaderOffset + 30
+    let variableCount = nameSize + extraSize
     try require(
-      start <= directoryOffset - nameSize - extraSize, "Invalid IPSW local header extent.")
-    let variable = try await Self.exact(source, offset: start, count: nameSize + extraSize)
+      start <= directoryOffset - variableCount, "Invalid IPSW local header extent.")
+    let variable: Data
+    if variableCount == 0 {
+      variable = Data()
+    } else if 30 + variableCount <= probe.count {
+      variable = try probe.part(30, variableCount)
+    } else {
+      let already = probe.count - 30
+      let tail = try await Self.exact(
+        source, offset: start + already, count: variableCount - already)
+      var combined = Data()
+      combined.reserveCapacity(variableCount)
+      if already > 0 { combined.append(try probe.part(30, already)) }
+      combined.append(tail)
+      variable = combined
+    }
     try require(
       try variable.part(0, nameSize) == Data(member.name.utf8), "IPSW local filename changed.")
     let localCRC = try header.little(14, 4)
@@ -318,8 +359,7 @@ public struct IPSWArchive: Sendable {
           && (local.compressed == 0 || local.compressed == member.compressedSize),
         "IPSW data-descriptor header disagrees with directory.")
     }
-    let dataOffset = start + nameSize + extraSize
-    let nextHeader = recordEnds[member.localHeaderOffset]!
+    let dataOffset = start + variableCount
     try require(
       dataOffset <= nextHeader - member.compressedSize, "IPSW member data overlaps another record.")
     return dataOffset
@@ -541,17 +581,19 @@ public struct IPSWArchive: Sendable {
         let previousInput = inflater.total_in
         let previousOutput = inflater.total_out
         // The extra byte detects output beyond the directory's declared size.
-        var output = Data(count: min(1 << 20, member.sizeBytes - produced + 1))
-        let capacity = output.count
-        let status = output.withUnsafeMutableBytes { target in
-          input.withUnsafeBytes { bytes in
-            inflater.next_in = UnsafeMutablePointer(
-              mutating: bytes.bindMemory(to: Bytef.self).baseAddress?.advanced(by: cursor))
-            inflater.avail_in = uInt(input.count - cursor)
-            inflater.next_out = target.bindMemory(to: Bytef.self).baseAddress
-            inflater.avail_out = uInt(capacity)
-            return inflate(&inflater, Z_NO_FLUSH)
-          }
+        // Allocate uninitialized storage so inflate overwrites it directly without
+        // zero-filling multi-gigabyte images first.
+        let capacity = min(1 << 20, member.sizeBytes - produced + 1)
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 64)
+        var owned = true
+        defer { if owned { raw.deallocate() } }
+        let status = input.withUnsafeBytes { bytes in
+          inflater.next_in = UnsafeMutablePointer(
+            mutating: bytes.bindMemory(to: Bytef.self).baseAddress?.advanced(by: cursor))
+          inflater.avail_in = uInt(input.count - cursor)
+          inflater.next_out = raw.assumingMemoryBound(to: Bytef.self)
+          inflater.avail_out = uInt(capacity)
+          return inflate(&inflater, Z_NO_FLUSH)
         }
         cursor += Int(inflater.total_in - previousInput)
         let count = Int(inflater.total_out - previousOutput)
@@ -561,8 +603,10 @@ public struct IPSWArchive: Sendable {
             && count <= member.sizeBytes - produced,
           "IPSW deflate stream is truncated or oversized.")
         if count > 0 {
-          // The buffer is handed on as it is; the next chunk gets its own.
-          output.count = count
+          owned = false
+          let output = Data(
+            bytesNoCopy: raw, count: count,
+            deallocator: .custom { pointer, _ in pointer.deallocate() })
           try await emit(output)
         }
         if status == Z_STREAM_END {

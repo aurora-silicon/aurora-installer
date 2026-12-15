@@ -21,6 +21,8 @@
       "apple,j614c",
       "apple,j773s",
       "apple,j575c",
+      "apple,j514c",
+      "apple,j516c",
       "apple,j516s",
       "apple,j813",
       "apple,j873g",

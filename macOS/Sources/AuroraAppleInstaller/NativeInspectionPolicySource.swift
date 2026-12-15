@@ -189,7 +189,7 @@
             "minimum": "13.7.8"
           },
           "j514c": {
-            "defaultMinimum": "14.8.3",
+            "defaultMinimum": "27.2",
             "expert": false,
             "minimum": "14.1"
           },
@@ -204,7 +204,7 @@
             "minimum": "14.1"
           },
           "j516c": {
-            "defaultMinimum": "14.8.3",
+            "defaultMinimum": "27.2",
             "expert": false,
             "minimum": "14.1"
           },
@@ -515,7 +515,9 @@
               "j415",
               "j473",
               "j493",
+              "j514c",
               "j514s",
+              "j516c",
               "j516s",
               "j616c",
               "j616s",
