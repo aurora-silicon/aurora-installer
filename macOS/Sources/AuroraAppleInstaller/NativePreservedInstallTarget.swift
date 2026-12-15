@@ -11,6 +11,9 @@
     /// unpadded (loading `m1n1/boot.bin`, or with no full execute window in
     /// Recovery's receipt). This installer only resets padded ones.
     case earlierStage1
+    /// The Linux root partition belongs to a multi-device Btrfs filesystem,
+    /// so Reset would overwrite only one member and orphan the others.
+    case multiDeviceRoot(rootIdentifier: String, deviceCount: UInt64, peerIdentifiers: [String])
   }
 
   /// Read-only admission of an existing compatible installation for a future

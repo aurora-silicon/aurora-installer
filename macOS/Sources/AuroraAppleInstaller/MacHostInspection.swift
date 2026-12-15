@@ -87,8 +87,28 @@
 
     public func inspect() throws -> AppleSiliconHostInspection {
       let identity = try inspectIdentity()
-      let storage = try ReadOnlyStorageProbe(commands: commands).inspect()
-      let powerSource = try readPowerSource()
+      let storageProbe = ReadOnlyStorageProbe(commands: commands)
+      let storageResult = LockedSlot<
+        Result<
+          (inspection: APFSStorageInspection, fileVaultEnabled: Bool, isInternal: Bool), any Error
+        >
+      >()
+      let powerResult = LockedSlot<Result<MacPowerSource, any Error>>()
+      DispatchQueue.concurrentPerform(iterations: 2) { index in
+        if index == 0 {
+          storageResult.set(Result { try storageProbe.inspect() })
+        } else {
+          powerResult.set(Result { try self.readPowerSource() })
+        }
+      }
+      guard let storageValue = storageResult.get() else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil-info-root")
+      }
+      let storage = try storageValue.get()
+      guard let powerValue = powerResult.get() else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("pmset-power")
+      }
+      let powerSource = try powerValue.get()
       let eligibility: AppleSiliconInstallEligibility
 
       if !storage.isInternal {
@@ -221,31 +241,51 @@
         return nil
       }
 
+      let identifiers = volumes.compactMap { volume -> APFSVolumeIdentifier? in
+        guard let name = volume["DeviceIdentifier"] as? String else { return nil }
+        return APFSVolumeIdentifier(name)
+      }
+      if identifiers.isEmpty { return nil }
+      let findings = LockedSnapshotFindings(count: identifiers.count)
+      DispatchQueue.concurrentPerform(iterations: identifiers.count) { index in
+        findings.set(index, self.volumeConstraint(for: identifiers[index]))
+      }
       var constraint: APFSSnapshotConstraint?
-      for volume in volumes {
-        guard let name = volume["DeviceIdentifier"] as? String,
-          let identifier = APFSVolumeIdentifier(name),
-          let listing = dictionary(for: .apfsSnapshots(identifier)),
-          let snapshots = listing["Snapshots"] as? [[String: Any]]
+      for index in identifiers.indices {
+        switch findings.value(index) {
+        case .timeMachine:
+          return .timeMachine
+        case .other:
+          constraint = .other
+        case nil:
+          break
+        }
+      }
+      return constraint
+    }
+
+    private func volumeConstraint(for identifier: APFSVolumeIdentifier) -> APFSSnapshotConstraint? {
+      guard let listing = dictionary(for: .apfsSnapshots(identifier)),
+        let snapshots = listing["Snapshots"] as? [[String: Any]]
+      else {
+        // An unmounted or locked volume must not hide evidence from other volumes.
+        return nil
+      }
+      var constraint: APFSSnapshotConstraint?
+      for snapshot in snapshots {
+        guard let limiting = snapshot["LimitingContainerShrink"] as? NSNumber,
+          CFGetTypeID(limiting) == CFBooleanGetTypeID(),
+          limiting.boolValue
         else {
-          // An unmounted or locked volume must not hide evidence from other volumes.
           continue
         }
-        for snapshot in snapshots {
-          guard let limiting = snapshot["LimitingContainerShrink"] as? NSNumber,
-            CFGetTypeID(limiting) == CFBooleanGetTypeID(),
-            limiting.boolValue
-          else {
-            continue
-          }
-          if let name = snapshot["SnapshotName"] as? String,
-            name.hasPrefix("com.apple.TimeMachine."),
-            name.hasSuffix(".local")
-          {
-            return .timeMachine
-          }
-          constraint = .other
+        if let name = snapshot["SnapshotName"] as? String,
+          name.hasPrefix("com.apple.TimeMachine."),
+          name.hasSuffix(".local")
+        {
+          return .timeMachine
         }
+        constraint = .other
       }
       return constraint
     }
@@ -531,5 +571,35 @@
       return value.boolValue
     }
 
+  }
+
+  private final class LockedSlot<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+
+    func set(_ value: Value) {
+      lock.withLock { stored = value }
+    }
+
+    func get() -> Value? {
+      lock.withLock { stored }
+    }
+  }
+
+  private final class LockedSnapshotFindings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: [APFSSnapshotConstraint?]
+
+    init(count: Int) {
+      results = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ value: APFSSnapshotConstraint?) {
+      lock.withLock { results[index] = value }
+    }
+
+    func value(_ index: Int) -> APFSSnapshotConstraint? {
+      lock.withLock { results[index] }
+    }
   }
 #endif

@@ -1,4 +1,4 @@
-name: Build native installer prerelease
+name: Build native installer release
 on:
   workflow_dispatch:
     inputs:
@@ -12,20 +12,31 @@ on:
         required: true
       version:
         description: Installer marketing version
-        default: '0.1.0'
+        default: '0.2.0'
         required: true
       release-tag:
-        description: Prerelease tag
-        default: 'v0.1.0-alpha.4'
+        description: Immutable installer release tag (vX.Y.Z, vX.Y.Z-rc.N, or vX.Y.Z-alpha.N)
+        default: 'v0.2.0-alpha.1'
         required: true
       stable-release-tag:
         description: Published installer tag for the signed Stable catalogs to use as the app default
         default: ''
         required: false
       publish-release:
-        description: Publish a prerelease after building; disable for a signed local rebuild
+        description: Publish a GitHub release after building; disable for a signed local rebuild
         type: boolean
         default: true
+        required: true
+      flavour:
+        description: Installer flavour (aurora = all distributions; omarchy = Omarchy only). Not aurora needs publish-release false
+        type: choice
+        options: [aurora, omarchy]
+        default: aurora
+        required: true
+      playground:
+        description: Play build that starts in simulation, with a Use Real Disk toggle; CI artifact only, publish-release must be false
+        type: boolean
+        default: false
         required: true
 permissions:
   contents: read
@@ -44,7 +55,11 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
       AURORA_DEVELOPER_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
+      # The release scripts need a published catalog for every enabled profile;
+      # Omarchy has none yet. The Aurora flavour offers Omarchy from its own config.
       AURORA_ENABLE_OMARCHY: '0'
+      AURORA_FLAVOUR: ${{ inputs.flavour }}
+      AURORA_PLAYGROUND: ${{ inputs.playground && '1' || '0' }}
       AURORA_LOCAL_PAYLOAD_TEST_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
       AURORA_SIGNING_KEYCHAIN_TIMEOUT: '5400'
     defaults:
@@ -59,18 +74,27 @@ jobs:
         env:
           PROFILES_REVISION: ${{ inputs.profiles-revision }}
           APP_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
           STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
           LOCAL_PAYLOAD_TEST: ${{ inputs.test-local-payloads }}
           PUBLISH_RELEASE: ${{ inputs.publish-release }}
+          FLAVOUR: ${{ inputs.flavour }}
+          PLAYGROUND: ${{ inputs.playground }}
         run: |
           set -euo pipefail
           if [[ $LOCAL_PAYLOAD_TEST == true && $PUBLISH_RELEASE == true ]]; then
             echo 'Local payload test builds are CI artifacts only and cannot be published.' >&2
             exit 1
           fi
+          if [[ (${PLAYGROUND:-false} == true || ${FLAVOUR:-aurora} != aurora) && $PUBLISH_RELEASE == true ]]; then
+            echo 'Play builds and non-Aurora flavours are CI artifacts only and cannot be published.' >&2
+            exit 1
+          fi
           [[ $PROFILES_REVISION =~ ^[0-9a-f]{40}$ ]]
           [[ $APP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ -z $STABLE_RELEASE_TAG || $STABLE_RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ ]]
+          [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|rc)\.[1-9][0-9]*)?$ ]]
+          [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+          [[ -z $STABLE_RELEASE_TAG || $STABLE_RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|rc)\.[1-9][0-9]*)?$ ]]
           [[ $(uname -m) == arm64 ]]
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -334,8 +358,8 @@ jobs:
           path: ${{ runner.temp }}/download/*.dmg
           if-no-files-found: error
           retention-days: 14
-  prerelease:
-    if: inputs.publish-release && !inputs.test-local-payloads
+  release:
+    if: inputs.publish-release && !inputs.test-local-payloads && !inputs.playground && inputs.flavour == 'aurora'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -364,7 +388,7 @@ jobs:
         with:
           name: notarized-installer-dmg
           path: download
-      - name: Publish the notarized installer prerelease
+      - name: Publish the notarized installer release
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILES_REVISION: ${{ inputs.profiles-revision }}
@@ -375,7 +399,21 @@ jobs:
           set -euo pipefail
           printf 'Native installer %s.\n\nSource: `%s`\nProfiles: `%s`\nBuild evidence: %s/%s/actions/runs/%s\n\nSigned and notarized DMG for twelve distribution profiles. Nightly and Edge read their signed catalogs at install time. A NixOS KDE Reset and encrypted first boot passed on MacBook Neo; the other profiles still require physical installation qualification.\n' \
             "$APP_VERSION" "$GITHUB_SHA" "$PROFILES_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
-          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ ]]
-          alpha_number=${RELEASE_TAG##*.}
+          if [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION Alpha ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION RC ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION"
+            release_args=()
+          else
+            echo "Unsupported release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" download/*.dmg --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --prerelease --title "Aurora Installer $APP_VERSION Alpha $alpha_number" --notes-file notes.md
+            --target "$GITHUB_SHA" ${release_args[@]+"${release_args[@]}"} --title "$title" --notes-file notes.md

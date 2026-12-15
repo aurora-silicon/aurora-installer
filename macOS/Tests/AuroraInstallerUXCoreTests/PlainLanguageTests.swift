@@ -165,7 +165,7 @@
 
     func testChannelBadgesNameEveryChannel() {
       XCTAssertEqual(PlainLanguage.badge(for: .stable), "Stable")
-      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Release candidate")
+      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Beta")
       XCTAssertEqual(PlainLanguage.badge(for: .testing), "Nightly")
       XCTAssertEqual(PlainLanguage.badge(for: .edge), "Edge")
     }
@@ -179,23 +179,23 @@
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
-        "Release candidate (Not available for this Mac)")
+        "Beta (Not available for this Mac)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
-        "Release candidate (Couldn’t load)")
+        "Beta (Couldn’t load)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.verification)),
-        "Release candidate (Couldn’t verify)")
+        "Beta (Couldn’t verify)")
     }
 
-    func testUnpublishedEdgeIsClearlyNamedAndCannotBeChosen() {
+    func testUnpublishedEdgeIsClearlyNamedAndStaysSelectable() {
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .notPublished),
         "Edge (No release)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .noRelease),
         "Edge (No release)")
-      XCTAssertFalse(
+      XCTAssertTrue(
         PlainLanguage.channelMenuItemEnabled(
           .edge, selected: .testing, availability: .notPublished))
       XCTAssertTrue(
@@ -222,13 +222,13 @@
       }
       XCTAssertEqual(label(.testing, existing: false), "Nightly")
       XCTAssertEqual(label(.edge, existing: false), "Edge")
-      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: false), "Beta")
       XCTAssertNil(label(.stable, existing: false))
       XCTAssertNil(label(nil, existing: false))
       XCTAssertEqual(label(.testing, existing: true), "Nightly")
       XCTAssertEqual(label(.edge, existing: true), "Edge")
       XCTAssertEqual(label(.stable, existing: true), "Stable")
-      XCTAssertEqual(label(.rc, existing: true), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: true), "Beta")
       XCTAssertNil(label(nil, existing: true))
     }
 
@@ -262,19 +262,98 @@
       XCTAssertNotEqual(rollback.headline, failure.headline)
     }
 
-    func testOnlyChannelsWithNothingForThisMacAreDisabled() {
+    func testEveryVisibleChannelStaysSelectableEvenWhenUnavailable() {
       func enabled(_ channel: ReleaseChannel, _ availability: ReleaseChannelAvailability?) -> Bool {
         PlainLanguage.channelMenuItemEnabled(
           channel, selected: .testing, availability: availability)
       }
-      XCTAssertFalse(enabled(.stable, .noRelease))
-      XCTAssertFalse(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
+      XCTAssertTrue(enabled(.stable, .noRelease))
+      XCTAssertTrue(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
       XCTAssertTrue(enabled(.rc, .available))
       XCTAssertTrue(enabled(.rc, nil))
-      // The channel in use stays chosen whatever it offers.
+      XCTAssertTrue(enabled(.edge, .notPublished))
       XCTAssertTrue(enabled(.testing, .noRelease))
+    }
+
+    func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
+        "Choose a distribution first to pick a channel")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: true, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: true, channelResolved: true, sessionCanChangeChannel: true),
+        "Use Simulation → Test Channel in simulation mode")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          installationStarted: true),
+        "Channel can’t be changed after installation starts")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          recoveryActive: true),
+        "Channel can’t be changed during Recovery setup")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          editingOrPromptActive: true),
+        "Finish the current prompt to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: true),
+        "Checking this Mac and available channels…")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false),
+        "Checking this Mac and available channels…")
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
+      let visible = DeveloperMode.menuChannels(isOn: false, inUse: .testing)
+      XCTAssertEqual(visible, [.stable, .rc, .testing, .edge])
+      XCTAssertEqual(visible.map(PlainLanguage.badge(for:)), ["Stable", "Beta", "Nightly", "Edge"])
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.rc, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.rc, availability: .available), "Beta")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.edge, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.edge, availability: .available), "Edge")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.testing, selected: .edge, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.testing, availability: .available), "Nightly")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.stable, selected: .edge, availability: .noRelease))
+      XCTAssertEqual(
+        PlainLanguage.channelMenuItem(.stable, availability: .noRelease),
+        "Stable (No Mac release yet)")
     }
 
     func testNoMacReleaseReadsApartFromAMissingModelAndAServerFailure() {
@@ -547,6 +626,88 @@
       XCTAssertFalse(remedy.contains("Check your internet connection"), remedy)
       XCTAssertTrue(remedy.contains("report"), remedy)
       XCTAssertFalse(display.replanAvailable)
+    }
+
+    func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS APFS verification failed before resizing the disk (error -69716). "
+        + "The partition layout still matches the pre-resize snapshot."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: false,
+          summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t verify your disk before resizing")
+      XCTAssertTrue(
+        matched.plainDetail.contains("partition layout still matches"), matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS APFS verification failed before resizing the disk (error -69716)."
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsVerificationFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
+    }
+
+    func testAPFSResizeFailureGuidesToBackupAndRecoveryFirstAid() throws {
+      let matchedSummary =
+        "macOS failed while resizing APFS container structures (error -69606). "
+        + "Partition sizes match the pre-resize layout, but internal APFS structures could "
+        + "not be confirmed unchanged."
+      let matched = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: matchedSummary),
+        technicalDetail: "detail")
+      XCTAssertEqual(matched.headline, "macOS couldn’t resize your disk")
+      XCTAssertTrue(
+        matched.plainDetail.contains("Partition sizes match the pre-resize layout"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("internal APFS structures could not be confirmed unchanged"),
+        matched.plainDetail)
+      XCTAssertTrue(
+        matched.plainDetail.contains("couldn’t confirm whether disk changes started"),
+        matched.plainDetail)
+      XCTAssertFalse(matched.plainDetail.contains("The disk wasn’t changed."), matched.plainDetail)
+      let matchedRemedy = try XCTUnwrap(matched.remedy)
+      XCTAssertTrue(matchedRemedy.contains("backup"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("macOS Recovery"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Disk Utility"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Show All Devices"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("First Aid"), matchedRemedy)
+      XCTAssertTrue(matchedRemedy.contains("Completed steps"), matchedRemedy)
+      XCTAssertFalse(matched.replanAvailable)
+
+      let summary = "macOS failed while resizing APFS container structures (error -69606)."
+      let changed = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: false, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertTrue(changed.plainDetail.contains("-69606"), changed.plainDetail)
+      XCTAssertFalse(changed.plainDetail.contains("Partition sizes match"), changed.plainDetail)
+      XCTAssertFalse(changed.replanAvailable)
+
+      let unchanged = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeFailed, exitStatus: 1, diskUnchanged: true, summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(unchanged.plainDetail, summary + " The disk wasn’t changed.")
+      let unchangedRemedy = try XCTUnwrap(unchanged.remedy)
+      XCTAssertTrue(unchangedRemedy.contains("backup"), unchangedRemedy)
+      XCTAssertTrue(unchangedRemedy.contains("First Aid"), unchangedRemedy)
+      XCTAssertFalse(unchanged.replanAvailable)
     }
 
     func testAPrebootAdminListRefusalTellsHowMacOSRebuildsTheList() throws {
@@ -1010,6 +1171,11 @@
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
       )
       XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
+      // As FileVault in Setup Assistant: a recovery key, shown once.
+      XCTAssertEqual(
+        PlainLanguage.encryptLinuxDiskRecoveryKey,
+        "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+      )
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
         "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."

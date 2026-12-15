@@ -5,33 +5,29 @@
   @testable import AuroraInstallerUXCore
 
   final class DeveloperModeTests: XCTestCase {
-    func testRegularUsersSeeStableAndNightlyOnly() {
-      XCTAssertEqual(DeveloperMode.menuChannels(isOn: false, inUse: .testing), [.stable, .testing])
-      XCTAssertEqual(DeveloperMode.menuChannels(isOn: false, inUse: nil), [.stable, .testing])
-      XCTAssertEqual(
-        DeveloperMode.menuChannels(isOn: true, inUse: .testing), ReleaseChannel.allCases)
+    func testRegularUsersSeeAllFourChannelsInOrder() {
+      let expected: [ReleaseChannel] = [.stable, .rc, .testing, .edge]
+      XCTAssertEqual(DeveloperMode.menuChannels(isOn: false, inUse: .testing), expected)
+      XCTAssertEqual(DeveloperMode.menuChannels(isOn: false, inUse: nil), expected)
+      XCTAssertEqual(DeveloperMode.menuChannels(isOn: true, inUse: .testing), expected)
+      XCTAssertEqual(DeveloperMode.menuChannels(isOn: false, inUse: .edge), expected)
     }
 
-    func testAnExistingEdgeInstallationStillShowsItsChannel() {
-      XCTAssertEqual(
-        DeveloperMode.menuChannels(isOn: false, inUse: .edge), [.stable, .testing, .edge])
-    }
-
-    func testTurningItOffDropsADeveloperChannelPick() {
-      XCTAssertNil(DeveloperMode.choiceAfterLeaving(.edge))
-      XCTAssertNil(DeveloperMode.choiceAfterLeaving(.rc))
+    func testTurningItOffKeepsEveryPublicChannelPick() {
       XCTAssertNil(DeveloperMode.choiceAfterLeaving(nil))
-      XCTAssertEqual(DeveloperMode.choiceAfterLeaving(.stable), .stable)
-      XCTAssertEqual(DeveloperMode.choiceAfterLeaving(.testing), .testing)
+      for channel in ReleaseChannel.allCases {
+        XCTAssertFalse(DeveloperMode.isDeveloperChannel(channel))
+        XCTAssertEqual(DeveloperMode.choiceAfterLeaving(channel), channel)
+      }
     }
 
-    func testEdgeDecidesTheDefaultOnlyInDeveloperMode() {
-      XCTAssertNil(DeveloperMode.edgeDecidingDevice("apple,j700", isOn: false))
+    func testEdgeDecidesTheDefaultWithoutDeveloperMode() {
+      XCTAssertEqual(DeveloperMode.edgeDecidingDevice("apple,j700", isOn: false), "apple,j700")
       XCTAssertEqual(DeveloperMode.edgeDecidingDevice("apple,j700", isOn: true), "apple,j700")
+      XCTAssertNil(DeveloperMode.edgeDecidingDevice(nil, isOn: false))
     }
 
-    func testAMacWithoutDeveloperModeReadsTheBundledDefault() async {
-      // With no Mac to decide from, the Edge check never runs.
+    func testAMacWithoutDeveloperModeStillResolvesExplicitOrDefaultChannel() async {
       let preference = ReleaseChannelPreference(
         store: ReleaseChannelPreference.Store(),
         deviceIdentifier: DeveloperMode.edgeDecidingDevice("apple,j700", isOn: false))
@@ -39,12 +35,15 @@
     }
 
     func testTheChooserHidesDeveloperOnlyDistributions() {
+      XCTAssertEqual(DeveloperMode.developerOnlyDistributions, [])
       for distribution in DeveloperMode.developerOnlyDistributions {
-        XCTAssertFalse(DeveloperMode.distributions(isOn: false).contains(distribution))
-        XCTAssertTrue(DeveloperMode.distributions(isOn: true).contains(distribution))
+        XCTAssertFalse(
+          DeveloperMode.distributions(isOn: false).map(\.distribution).contains(distribution))
+        XCTAssertTrue(
+          DeveloperMode.distributions(isOn: true).map(\.distribution).contains(distribution))
       }
-      XCTAssertTrue(DeveloperMode.distributions(isOn: false).contains(.debian))
-      XCTAssertEqual(DeveloperMode.distributions(isOn: true), AuroraDistribution.installable)
+      XCTAssertTrue(DeveloperMode.distributions(isOn: false).map(\.distribution).contains(.debian))
+      XCTAssertEqual(DeveloperMode.distributions(isOn: true), DistributionRegistry.installable)
       let regular = AuroraInstallationSelection()
       XCTAssertEqual(DeveloperMode.selectionAfterLeaving(regular), regular)
       let debian = AuroraInstallationSelection(distribution: .debian, desktop: .minimal)
@@ -74,6 +73,55 @@
       XCTAssertNil(DeveloperMode.stubVersionArgument(["app"]))
       // Outside Developer mode and without the argument nothing is asked for.
       XCTAssertNil(DeveloperMode().stubOverride)
+    }
+
+    func testTheStage2ArgumentAndModeLifecycle() {
+      XCTAssertEqual(
+        DeveloperMode.stage2Argument(["app", "--stage2", "/tmp/boot.bin"]), "/tmp/boot.bin")
+      XCTAssertEqual(
+        DeveloperMode.stage2Argument(["app", "--stage2=/tmp/boot.bin"]), "/tmp/boot.bin")
+      XCTAssertNil(DeveloperMode.stage2Argument(["app", "--stage2"]))
+      XCTAssertNil(DeveloperMode.stage2Argument(["app", "--stage2", "--simulate"]))
+      XCTAssertNil(DeveloperMode.stage2Argument(["app"]))
+      let mode = DeveloperMode()
+      mode.customStage2Path = "/tmp/boot.bin"
+      XCTAssertNil(mode.customStage2Path, "ignored while Developer mode is off")
+      mode.isOn = true
+      mode.customStage2Path = " /tmp/boot.bin "
+      XCTAssertEqual(mode.customStage2Path, "/tmp/boot.bin")
+      mode.isOn = false
+      XCTAssertNil(mode.customStage2Path)
+      mode.isOn = true
+      XCTAssertNil(mode.customStage2Path, "turning it off forgets Stage 2")
+    }
+
+    func testHasActiveOverridesTracksEverySetupOverrideAndClearsOnOff() {
+      let mode = DeveloperMode()
+      XCTAssertFalse(mode.hasActiveOverrides)
+      mode.isOn = true
+      XCTAssertFalse(mode.hasActiveOverrides)
+      mode.installMode = .installWithProxyMarker
+      XCTAssertTrue(mode.hasActiveOverrides)
+      mode.isOn = false
+      XCTAssertFalse(mode.hasActiveOverrides)
+
+      mode.isOn = true
+      mode.stubName = "Aurora Lab"
+      XCTAssertTrue(mode.hasActiveOverrides)
+      mode.isOn = false
+      XCTAssertFalse(mode.hasActiveOverrides)
+
+      mode.isOn = true
+      mode.customStage1Path = "/tmp/aura.macho"
+      XCTAssertTrue(mode.hasActiveOverrides)
+      mode.isOn = false
+      XCTAssertFalse(mode.hasActiveOverrides)
+
+      mode.isOn = true
+      mode.customStage2Path = "/tmp/boot.bin"
+      XCTAssertTrue(mode.hasActiveOverrides)
+      mode.isOn = false
+      XCTAssertFalse(mode.hasActiveOverrides)
     }
 
     func testTheModeIsNeverSaved() {

@@ -151,6 +151,22 @@
       XCTAssertEqual(plan["offset_bytes"] as? UInt64, offset + length - install)
     }
 
+    func testT6031PlansTheSamePinnedStubSizeAsInspection() async throws {
+      for device in ["apple,j514c", "apple,j516c"] {
+        let result = try await run(
+          machine(
+            device: device, chip: 0x6031, macOS: "27.2", boot: "mBoot-20457.41.3",
+            recovery: "26.2.123.0.0,0"))
+        let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
+        XCTAssertEqual(firmware["version"] as? String, "27.2", device)
+        XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872, device)
+        let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+        let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+        let plan = try XCTUnwrap(free["plan"] as? [String: Any])
+        XCTAssertEqual(plan["stub_bytes"] as? UInt64, 5_999_951_872, device)
+      }
+    }
+
     func testJ516sPlansThePinnedMacOS272StubAndAsksOlderMacOSToUpdate() async throws {
       let result = try await run(
         machine(

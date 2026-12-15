@@ -2,21 +2,18 @@ import AppKit
 import AuroraAppleInstallerTrustCore
 import SwiftUI
 
-/// KDE Plasma and GNOME show their projects' own screenshots (CC BY 4.0 and
-/// CC BY-SA 4.0, credited in About Aurora Installer); the minimal shell is drawn.
+/// A desktop's screenshot when its descriptor names one (KDE Plasma and GNOME
+/// show their projects' own, CC BY 4.0 and CC BY-SA 4.0, credited in About
+/// Aurora Installer), else its drawn illustration.
 struct DesktopPreview: View {
-  let desktop: AuroraDesktop
-
-  private var illustration: DesktopIllustration {
-    desktop.descriptor?.illustration ?? .shell
-  }
+  let desktop: DesktopDescriptor
 
   var body: some View {
     Group {
-      if let name = desktop.descriptor?.screenshot {
+      if let name = desktop.screenshot {
         screenshot(name)
       } else {
-        IllustratedDesktop(illustration: illustration)
+        IllustratedDesktop(illustration: desktop.illustration)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -28,7 +25,7 @@ struct DesktopPreview: View {
 
   @ViewBuilder
   private func screenshot(_ name: String) -> some View {
-    if let url = Bundle.main.url(forResource: name, withExtension: "png"),
+    if let url = InstallerResources.png(name),
       let image = NSImage(contentsOf: url)
     {
       GeometryReader { geometry in
@@ -37,7 +34,7 @@ struct DesktopPreview: View {
           .clipped()
       }
     } else {
-      IllustratedDesktop(illustration: illustration)
+      IllustratedDesktop(illustration: desktop.illustration)
     }
   }
 }

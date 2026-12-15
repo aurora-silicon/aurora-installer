@@ -63,25 +63,52 @@ class NotRegularFiles(unittest.TestCase):
     """Only regular files (or links to them) are read: an alias that leads
     to a socket or a FIFO, or a socket in the tree, is skipped."""
 
-    def collect(self, make):
+    def collect(self, make, sub=""):
         with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp, sub) if sub else pathlib.Path(tmp)
             for name, data in GOOD.items():
-                path = pathlib.Path(tmp) / name
+                path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-            make(pathlib.Path(tmp, "C-4387__s-C2"))
-            files = dict(WiFiFWCollection(tmp).files())
+            make(root / "C-4387__s-C2")
+            files = dict(WiFiFWCollection(str(root)).files())
         self.assertEqual(sorted(files), GOOD_NAMES)
 
-    def test_sockets_and_links_to_them_are_skipped(self):
+    def _bind_relative_socket(self, chip, name):
         import os, socket
-        def make(chip):
-            sock = socket.socket(socket.AF_UNIX)
-            self.addCleanup(sock.close)
-            sock.bind(str(chip / "fiji.trx"))
-            os.symlink("fiji.trx", chip / "bali.trx")
-            os.symlink("..", chip / "dir.trx")
-        self.collect(make)
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        prev = os.getcwd()
+        try:
+            os.chdir(chip)
+            sock.bind(name)
+        finally:
+            os.chdir(prev)
+
+    def _make_socket_and_links(self, chip):
+        import os
+        self._bind_relative_socket(chip, "fiji.trx")
+        os.symlink("fiji.trx", chip / "bali.trx")
+        os.symlink("..", chip / "dir.trx")
+
+    def test_sockets_and_links_to_them_are_skipped(self):
+        self.collect(self._make_socket_and_links)
+
+    def test_sockets_under_long_directory_are_skipped(self):
+        import os
+        before = os.getcwd()
+        self.collect(self._make_socket_and_links, sub=f"{'a' * 60}/{'b' * 60}")
+        self.assertEqual(os.getcwd(), before)
+
+    def test_socket_bind_failure_restores_cwd(self):
+        import os
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            chip = pathlib.Path(tmp)
+            (chip / "fiji.trx").write_bytes(b"occupied")
+            with self.assertRaises(OSError):
+                self._bind_relative_socket(chip, "fiji.trx")
+        self.assertEqual(os.getcwd(), before)
 
     def test_link_to_a_fifo_is_skipped(self):
         # Before: open() of the FIFO blocked the collector.

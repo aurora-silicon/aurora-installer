@@ -8,6 +8,8 @@ export AURORA_RECOVERY_BUILD="$MODE"
 APP="$OUT/Aurora Installer.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/AuroraLogo.png "$APP/Contents/Resources/AuroraLogo.png"
+# The Omarchy flavour's masthead mark (install-config "flavour": "omarchy").
+cp ../Resources/DistributionLogos/omarchy.png "$APP/Contents/Resources/OmarchyLogo.png"
 cp ../Packaging/AuroraInstaller.icns "$APP/Contents/Resources/AuroraInstaller.icns"
 if [[ $MODE == "preview" ]]; then
   cp ../Packaging/DistributionIcons/aurora.icns "$APP/Contents/Resources/"
@@ -65,11 +67,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>AuroraInstaller.icns</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+chmod -R a+rX "$APP"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework AppKit Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"

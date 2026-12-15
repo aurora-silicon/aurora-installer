@@ -1,27 +1,94 @@
 import AppKit
 import SwiftUI
 
-/// A flavour's colours, each a light and a dark value. Components read them
-/// from `\.installerFlavour`; nothing else in the app names a hex value.
+/// A flavour's colours. Interactive controls, text, surfaces and separators
+/// resolve through macOS semantic system colours (`NSColor.controlAccentColor`,
+/// `labelColor`, `windowBackgroundColor`, `separatorColor`), so both flavours
+/// follow macOS Light/Dark appearance, Increase Contrast and the user's system
+/// accent colour live. Fixed brand hex pairs stay minimal (e.g. brand glows
+/// and Omarchy's Osaka Jade brand accent).
 struct InstallerPalette: Sendable, Equatable {
-  /// One colour in the light and the dark appearance, as 0xRRGGBB.
-  struct Pair: Sendable, Equatable {
-    let light: UInt32
-    let dark: UInt32
-    init(_ light: UInt32, _ dark: UInt32) {
-      self.light = light
-      self.dark = dark
+  enum SystemColor: Sendable, Equatable {
+    case accent
+    case link
+    case windowBackground
+    case controlBackground
+    case unemphasizedControl
+    case separator
+    case grid
+    case label
+    case secondaryLabel
+    case tertiaryLabel
+    case systemRed
+    case systemOrange
+
+    var nsColor: NSColor {
+      switch self {
+      case .accent: .controlAccentColor
+      case .link: .linkColor
+      case .windowBackground: .windowBackgroundColor
+      case .controlBackground: .controlBackgroundColor
+      case .unemphasizedControl: .unemphasizedSelectedContentBackgroundColor
+      case .separator: .separatorColor
+      case .grid: .gridColor
+      case .label: .labelColor
+      case .secondaryLabel: .secondaryLabelColor
+      case .tertiaryLabel: .tertiaryLabelColor
+      case .systemRed: .systemRed
+      case .systemOrange: .systemOrange
+      }
     }
-    /// The same value in both appearances.
+
+    var color: Color {
+      switch self {
+      case .accent: .accentColor
+      default: Color(nsColor: nsColor)
+      }
+    }
+  }
+
+  /// One colour token: either a dynamic macOS semantic system colour or a
+  /// light/dark 0xRRGGBB pair for minimal brand accents.
+  struct Pair: Sendable, Equatable {
+    enum Backing: Sendable, Equatable {
+      case hex(light: UInt32, dark: UInt32)
+      case system(SystemColor)
+    }
+
+    let backing: Backing
+
+    init(_ light: UInt32, _ dark: UInt32) {
+      backing = .hex(light: light, dark: dark)
+    }
+    /// The same hex value in both appearances.
     init(_ both: UInt32) { self.init(both, both) }
 
-    var color: Color { Color(nsColor: nsColor) }
+    static func system(_ token: SystemColor) -> Pair {
+      Pair(backing: .system(token))
+    }
+
+    private init(backing: Backing) {
+      self.backing = backing
+    }
+
+    var isSystemAccent: Bool { backing == .system(.accent) }
+
+    var color: Color {
+      switch backing {
+      case .system(let token): token.color
+      case .hex: Color(nsColor: nsColor)
+      }
+    }
+
     var nsColor: NSColor {
-      let light = light
-      let dark = dark
-      return NSColor(name: nil) { appearance in
-        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return NSColor(hex: isDark ? dark : light)
+      switch backing {
+      case .system(let token):
+        return token.nsColor
+      case .hex(let light, let dark):
+        return NSColor(name: nil) { appearance in
+          let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+          return NSColor(hex: isDark ? dark : light)
+        }
       }
     }
   }
@@ -49,8 +116,7 @@ struct InstallerPalette: Sendable, Equatable {
   let onAccent: Pair
   /// Change, Back to …, Report on GitHub.
   let link: Pair
-  /// The brand gradient: the step bar's current step, the new system's part
-  /// of the disk bar, the progress fill. Two or more stops.
+  /// The progress and disk-bar gradient. Two or more stops.
   let gradient: [Pair]
   /// macOS's part of the disk bar, and the space macOS already uses in it.
   let macOSSegment: Pair
@@ -97,61 +163,62 @@ extension NSColor {
 }
 
 extension InstallerPalette {
-  /// The Aurora logo's colours: orange #F0A04B to lavender #C7BEE3 to blue
-  /// #4A66E0, on the mockups' night background. The light values keep the
-  /// same hues at readable contrast on white.
+  /// Native macOS semantic palette for Aurora Installer: follows Light/Dark
+  /// appearance and the user's macOS system accent colour live.
   static let aurora = InstallerPalette(
-    background: Pair(0xF6F7FB, 0x0E1117),
-    surface: Pair(0xFFFFFF, 0x161B25),
-    raised: Pair(0xEDEFF5, 0x222938),
-    border: Pair(0xE1E5EE, 0x232A37),
-    strongBorder: Pair(0xD3D8E3, 0x2F3849),
-    text: Pair(0x12151C, 0xE8ECF3),
-    secondaryText: Pair(0x4E586A, 0x9AA5B8),
-    tertiaryText: Pair(0x6A7487, 0x8592A6),
-    primary: Pair(0x3F5FD8, 0x3F5FD8),
+    background: .system(.windowBackground),
+    surface: .system(.controlBackground),
+    raised: .system(.unemphasizedControl),
+    border: .system(.separator),
+    strongBorder: .system(.grid),
+    text: .system(.label),
+    secondaryText: .system(.secondaryLabel),
+    tertiaryText: .system(.tertiaryLabel),
+    primary: .system(.accent),
     onPrimary: Pair(0xFFFFFF),
-    accent: Pair(0xB8681A, 0xF0A04B),
-    onAccent: Pair(0xFFFFFF, 0x1A1208),
-    link: Pair(0x3451C4, 0x9DB0F5),
-    gradient: [Pair(0xF0A04B), Pair(0xC7BEE3), Pair(0x4A66E0)],
+    accent: .system(.accent),
+    onAccent: Pair(0xFFFFFF),
+    link: .system(.link),
+    gradient: [.system(.accent), .system(.accent)],
     macOSSegment: Pair(0xDDE1EA, 0x2B3240),
     macOSUsed: Pair(0xC4CAD6, 0x3E4757),
     noticeSurface: Pair(0xFFF5E6, 0x1E1A14),
     noticeBorder: Pair(0xF2D7AE, 0x3A2E1F),
     noticeText: Pair(0x6B4A16, 0xE8C79A),
-    danger: Pair(0xC9302C, 0xFF8A80),
+    danger: .system(.systemRed),
     dangerSurface: Pair(0xFDECEA, 0x2A1A1A),
-    glow: [Pair(0xF0A04B), Pair(0x3F5FD8)],
-    glowOpacity: 0.14,
-    developer: Pair(0xA35200, 0xFFB35C),
-    onDeveloper: Pair(0xFFFFFF, 0x1A1208))
+    glow: [Pair(0xF0A04B), .system(.accent)],
+    glowOpacity: 0.10,
+    developer: .system(.systemOrange),
+    onDeveloper: Pair(0xFFFFFF))
 
-  /// Omarchy's Osaka Jade: green #8BCF5A on #0F1814.
+  /// Omarchy Mac flavour: follows macOS Light/Dark appearance, semantic
+  /// surfaces/labels, and the user's macOS accent colour on standard controls,
+  /// keeping Osaka Jade (#8BCF5A) only for minimal Omarchy brand accents.
   static let omarchy = InstallerPalette(
-    background: Pair(0xF4F8F3, 0x0F1814),
-    surface: Pair(0xFFFFFF, 0x142019),
-    raised: Pair(0xE8F0E6, 0x1F2D25),
-    border: Pair(0xD9E5D6, 0x1F2D25),
-    strongBorder: Pair(0xC6D6C2, 0x2E4236),
-    text: Pair(0x101A14, 0xE3ECE5),
-    secondaryText: Pair(0x4A5E51, 0x94A69A),
-    tertiaryText: Pair(0x5F7366, 0x7E9184),
-    primary: Pair(0x3E7F1C, 0x8BCF5A),
-    onPrimary: Pair(0xFFFFFF, 0x0F1814),
-    accent: Pair(0x3E7F1C, 0x8BCF5A),
-    onAccent: Pair(0xFFFFFF, 0x0F1814),
-    link: Pair(0x2F6A12, 0xC2EE9E),
-    gradient: [Pair(0x6FB23F), Pair(0xC2EE9E), Pair(0x6FB23F)],
+    background: .system(.windowBackground),
+    surface: .system(.controlBackground),
+    raised: .system(.unemphasizedControl),
+    border: .system(.separator),
+    strongBorder: .system(.grid),
+    text: .system(.label),
+    secondaryText: .system(.secondaryLabel),
+    tertiaryText: .system(.tertiaryLabel),
+    primary: .system(.accent),
+    onPrimary: Pair(0xFFFFFF),
+    accent: .system(.accent),
+    onAccent: Pair(0xFFFFFF),
+    link: .system(.link),
+    gradient: [Pair(0x3E7F1C, 0x6FB23F), Pair(0x6FB23F, 0xC2EE9E), Pair(0x3E7F1C, 0x6FB23F)],
     macOSSegment: Pair(0xDCE5DA, 0x1F2D25),
     macOSUsed: Pair(0xC3D0C0, 0x2E4236),
     noticeSurface: Pair(0xEEF8E6, 0x16241B),
     noticeBorder: Pair(0xCFE6BD, 0x2C4235),
     noticeText: Pair(0x2F5418, 0xC2EE9E),
-    danger: Pair(0xC2334F, 0xF7768E),
+    danger: .system(.systemRed),
     dangerSurface: Pair(0xFCEBEE, 0x2A161B),
-    glow: [Pair(0x8BCF5A), Pair(0x2C4235)],
-    glowOpacity: 0.12,
-    developer: Pair(0x8A5A00, 0xE0AF68),
-    onDeveloper: Pair(0xFFFFFF, 0x0F1814))
+    glow: [Pair(0x3E7F1C, 0x8BCF5A), Pair(0x2C4235)],
+    glowOpacity: 0.10,
+    developer: .system(.systemOrange),
+    onDeveloper: Pair(0xFFFFFF))
 }

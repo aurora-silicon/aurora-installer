@@ -39,6 +39,15 @@
       try await NativeSystemWiFiFirmware.stub(
         source: $1, machine: $2, board: $3, owner: $0, workingDirectory: $4)
     }
+    /// This Mac's camera ANE networks (`ispane.afpp`) from the stub restore
+    /// image's System volume: (owner, stub source, machine, working directory).
+    /// Nil when the image or board carries no camera ANE networks.
+    typealias StubISPANE =
+      @Sendable (uid_t, URL, String, URL) async throws -> NativeISPANEInputs.Extracted?
+    var stubISPANE: StubISPANE = {
+      try await NativeISPANEInputs.stub(
+        source: $1, machine: $2, owner: $0, workingDirectory: $3)
+    }
     /// This Mac's speaker tuning: the model's `AID<n>` files from the pinned
     /// restore image, extracted under the working directory, and this
     /// unit's `speaker-thiele-small`.
@@ -128,7 +137,52 @@
         directory: work,
         recipeSHA256: peripherals?.recipeSHA256 ?? NativeStubFileStore.hash(plan.manifest),
         owner: owner)
+      let workParent = package.packageURL.deletingLastPathComponent()
       return try await PreparedNativePeripheralInputs.withCleanup(cleanup) {
+        let board = usesPreparedPeripherals ? nil : try wifiBoard()
+        // Overlap independent CDN range extractions (Wi-Fi, camera ANE, and
+        // speaker tuning) with local FUD/Centauri/kernel decoding, Recovery
+        // image mount, and factory-data collection. Each recipe extracts into
+        // its own content-addressed directory under `workParent`.
+        let ownerID = owner
+        let sourceURL = plan.source.sourceURL
+        let machine = source.machine
+        let stubWiFi = self.stubWiFi
+        let stubISPANE = self.stubISPANE
+        let audioTuning = self.audioTuning
+        async let stubWiFiTask: NativeSystemWiFiFirmware.Extracted? = {
+          guard let board else { return nil }
+          return try await InstallerPerformance.measuring("vendor_stub_wifi") {
+            try await stubWiFi(ownerID, sourceURL, machine, board, workParent)
+          }
+        }()
+        async let ispANETask: NativeISPANEInputs.Extracted? = InstallerPerformance.measuring(
+          "vendor_isp_ane"
+        ) {
+          do {
+            return try await stubISPANE(ownerID, sourceURL, machine, workParent)
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch {
+            InstallerLog.record(.error, "Camera ANE networks not collected: \(error)")
+            return nil
+          }
+        }
+        async let audioTuningTask:
+          (tuning: (package: [String: Data], fallback: [String: Data]), build: String?) =
+            InstallerPerformance.measuring("vendor_audio_tuning") {
+              let snapshot: Result<NativeAudioTuningInputs.Snapshot?, any Error>
+              do {
+                snapshot = .success(try await audioTuning(ownerID, workParent))
+              } catch is CancellationError {
+                throw CancellationError()
+              } catch {
+                snapshot = .failure(error)
+              }
+              let collected = try NativeAudioTuningInputs.collect(
+                { _ in try snapshot.get() }, owner: ownerID)
+              return (collected, (try? snapshot.get())?.build)
+            }
         let sourceRecords = try InstallerPerformance.measure("vendor_source_records") {
           try self.sourceRecords(file, binding: binding, target: target)
         }
@@ -193,7 +247,7 @@
           try merge(
             FirmwareImage.controllerFirmware(in: decoded.bytes), source: "stub:kernel",
             into: &outputs, sources: &sources)
-          // The ProRes engine's power-up rows (chips with the T6041 engine),
+          // The ProRes engine's power-up rows (chips with APRI firmware),
           // read from the stub's kernel like the rest and never shipped. A
           // kernel the reader does not understand leaves ProRes off.
           if let proresName = ProResInitFirmware.name(forChipID: source.chipID) {
@@ -209,6 +263,25 @@
               }
             } catch let failure as ProResInitFirmware.Failure {
               InstallerLog.record(.error, "ProRes initialization rows not collected: \(failure)")
+            }
+          }
+          // The engine outside the SCODEC block has its own rows and file.
+          if let standaloneName = ProResInitFirmware.name(
+            forChipID: source.chipID, standalone: true)
+          {
+            do {
+              if let rows = try ProResInitFirmware.extract(
+                from: decoded.bytes, chipID: source.chipID, standalone: true)
+              {
+                try merge(
+                  [standaloneName: rows], source: "stub:kernel", into: &outputs,
+                  sources: &sources)
+              } else {
+                InstallerLog.record(.error, "ProRes standalone engine rows not in this kernel.")
+              }
+            } catch let failure as ProResInitFirmware.Failure {
+              InstallerLog.record(
+                .error, "ProRes standalone engine rows not collected: \(failure)")
             }
           }
         }
@@ -227,7 +300,7 @@
             target.root("Recovery").appendingPathComponent(recoveryPath),
             package.packageURL.deletingLastPathComponent())
         }
-        try await NativeFirmwareMountedImage.withCleanup(image) {
+        let (radio, cameraBinaries) = try await NativeFirmwareMountedImage.withCleanup(image) {
           let imageTree = try InstallerPerformance.measure("vendor_image_tree") {
             try NativeHandoffFileTree(
               image.root, protected: true, owner: owner,
@@ -238,81 +311,7 @@
             try NativeFirmwareInputFiles.snapshot(
               root: image.root, prefix: "usr/share/firmware", tree: imageTree, owner: owner)
           }
-          for (name, data) in radio.files { fallback["firmware/" + name] = data }
-          // The image's radio aliases stay links in the fallback archive.
-          for (name, target) in radio.links {
-            radioLinks["firmware/" + name] = String(target.split(separator: "/").last!)
-          }
-          var wifi = try BroadcomFirmware.wifi(
-            subtree(radio.files, "wifi/"), links: sublinks(radio.links, "wifi/"))
-          var wifiSource = "stub:recovery"
-          let bluetooth = try BroadcomFirmware.bluetooth(
-            subtree(radio.files, "bluetooth/"), links: sublinks(radio.links, "bluetooth/"))
-          if !usesPreparedPeripherals {
-            let board = try wifiBoard()
-            // For every covered IPSW (26B123, 25G83, ...), Wi-Fi firmware
-            // comes exclusively from the IPSW System volume by its sealed
-            // range recipe — never from the stub's Recovery volume or the
-            // running macOS. Uncovered legacy stubs (plain 12.x/13.x disk
-            // images) keep their own Recovery image's Wi-Fi set.
-            if let board,
-              let extracted = try await InstallerPerformance.measuring(
-                "vendor_stub_wifi",
-                {
-                  try await stubWiFi(
-                    owner, plan.source.sourceURL, source.machine, board,
-                    package.packageURL.deletingLastPathComponent())
-                })
-            {
-              let system = extracted.snapshot
-              let systemSet = try BroadcomFirmware.wifi(system.files, links: system.links)
-              guard BroadcomFirmware.carriesWiFi(systemSet, board: board) else {
-                InstallerLog.record(
-                  .error,
-                  "Stub System volume Wi-Fi extraction carried no firmware for board \(board).")
-                throw NativeFirmwareInputFailure.invalidSource
-              }
-              wifi = try BroadcomFirmware.replacingWiFi([:], board: board, with: systemSet)
-              wifiSource = "ipsw:" + extracted.build
-              // Keep only the IPSW Wi-Fi inputs in the fallback archive so a
-              // later rebuild on Linux reproduces the same IPSW-sourced set.
-              fallback = fallback.filter { !$0.key.hasPrefix("firmware/wifi/") }
-              radioLinks = radioLinks.filter { !$0.key.hasPrefix("firmware/wifi/") }
-              for (name, data) in system.files { fallback["firmware/wifi/" + name] = data }
-              for (name, target) in system.links {
-                radioLinks["firmware/wifi/" + name] = String(target.split(separator: "/").last!)
-              }
-            }
-            // An M4 Pro or M4 Max package must bring up its own board's radios.
-            if let required = BroadcomFirmware.m4ProMaxWiFi[source.machine] {
-              guard let board else {
-                InstallerLog.record(
-                  .error,
-                  "No Wi-Fi board identified for \(source.machine) (\(required.chip)).")
-                throw NativeFirmwareInputFailure.invalidSource
-              }
-              let missingWiFi = BroadcomFirmware.missingWiFi(
-                wifi, chip: required.chip, board: board)
-              let missingBT = BroadcomFirmware.missingBluetooth(
-                bluetooth, chip: required.chip, board: board)
-              guard missingWiFi.isEmpty && missingBT.isEmpty else {
-                InstallerLog.record(
-                  .error,
-                  "Stub radio firmware for \(source.machine) (\(board)) is incomplete: "
-                    + "missing Wi-Fi \(missingWiFi.count), Bluetooth \(missingBT.count).")
-                throw NativeFirmwareInputFailure.invalidSource
-              }
-            }
-          }
-          guard usesPreparedPeripherals || (!wifi.isEmpty && !bluetooth.isEmpty) else {
-            InstallerLog.record(
-              .error,
-              "Stub radio firmware set is empty (wifi=\(wifi.count), bluetooth=\(bluetooth.count))."
-            )
-            throw NativeFirmwareInputFailure.invalidSource
-          }
-          try merge(wifi, source: wifiSource, into: &outputs, sources: &sources)
-          try merge(bluetooth, source: "stub:recovery", into: &outputs, sources: &sources)
+          var cameras = [(name: String, data: Data)]()
           try InstallerPerformance.measure("vendor_cameras") {
             for path in [
               "usr/sbin/appleh13camerad", "usr/sbin/appleh16camerad",
@@ -321,14 +320,85 @@
               if try !imageTree.isAbsent(path) {
                 let data = try imageTree.read(path, maximum: 16 << 20)
                 let name = String(path.split(separator: "/").last!)
-                try merge([name: data], into: &fallback)
-                if !usesPreparedPeripherals {
-                  try merge(
-                    NeoFirmwareConversions.camera(data, requireNeoSet: false),
-                    source: "stub:recovery", into: &outputs, sources: &sources)
-                }
+                cameras.append((name: name, data: data))
               }
             }
+          }
+          return (radio, cameras)
+        }
+        for (name, data) in radio.files { fallback["firmware/" + name] = data }
+        // The image's radio aliases stay links in the fallback archive.
+        for (name, target) in radio.links {
+          radioLinks["firmware/" + name] = String(target.split(separator: "/").last!)
+        }
+        var wifi = try BroadcomFirmware.wifi(
+          subtree(radio.files, "wifi/"), links: sublinks(radio.links, "wifi/"))
+        var wifiSource = "stub:recovery"
+        let bluetooth = try BroadcomFirmware.bluetooth(
+          subtree(radio.files, "bluetooth/"), links: sublinks(radio.links, "bluetooth/"))
+        if !usesPreparedPeripherals {
+          // For every covered IPSW (26B123, 25G83, ...), Wi-Fi firmware
+          // comes exclusively from the IPSW System volume by its sealed
+          // range recipe — never from the stub's Recovery volume or the
+          // running macOS. Uncovered legacy stubs (plain 12.x/13.x disk
+          // images) keep their own Recovery image's Wi-Fi set.
+          if let board, let extracted = try await stubWiFiTask {
+            let system = extracted.snapshot
+            let systemSet = try BroadcomFirmware.wifi(system.files, links: system.links)
+            guard BroadcomFirmware.carriesWiFi(systemSet, board: board) else {
+              InstallerLog.record(
+                .error,
+                "Stub System volume Wi-Fi extraction carried no firmware for board \(board).")
+              throw NativeFirmwareInputFailure.invalidSource
+            }
+            wifi = try BroadcomFirmware.replacingWiFi([:], board: board, with: systemSet)
+            wifiSource = "ipsw:" + extracted.build
+            // Keep only the IPSW Wi-Fi inputs in the fallback archive so a
+            // later rebuild on Linux reproduces the same IPSW-sourced set.
+            fallback = fallback.filter { !$0.key.hasPrefix("firmware/wifi/") }
+            radioLinks = radioLinks.filter { !$0.key.hasPrefix("firmware/wifi/") }
+            for (name, data) in system.files { fallback["firmware/wifi/" + name] = data }
+            for (name, target) in system.links {
+              radioLinks["firmware/wifi/" + name] = String(target.split(separator: "/").last!)
+            }
+          }
+          // An M4 Pro or M4 Max package must bring up its own board's radios.
+          if let required = BroadcomFirmware.m4ProMaxWiFi[source.machine] {
+            guard let board else {
+              InstallerLog.record(
+                .error,
+                "No Wi-Fi board identified for \(source.machine) (\(required.chip)).")
+              throw NativeFirmwareInputFailure.invalidSource
+            }
+            let missingWiFi = BroadcomFirmware.missingWiFi(
+              wifi, chip: required.chip, board: board)
+            let missingBT = BroadcomFirmware.missingBluetooth(
+              bluetooth, chip: required.chip, board: board)
+            guard missingWiFi.isEmpty && missingBT.isEmpty else {
+              InstallerLog.record(
+                .error,
+                "Stub radio firmware for \(source.machine) (\(board)) is incomplete: "
+                  + "missing Wi-Fi \(missingWiFi.count), Bluetooth \(missingBT.count).")
+              throw NativeFirmwareInputFailure.invalidSource
+            }
+          }
+        }
+        guard usesPreparedPeripherals || centauri != nil || (!wifi.isEmpty && !bluetooth.isEmpty)
+        else {
+          InstallerLog.record(
+            .error,
+            "Stub radio firmware set is empty (wifi=\(wifi.count), bluetooth=\(bluetooth.count))."
+          )
+          throw NativeFirmwareInputFailure.invalidSource
+        }
+        try merge(wifi, source: wifiSource, into: &outputs, sources: &sources)
+        try merge(bluetooth, source: "stub:recovery", into: &outputs, sources: &sources)
+        for (name, data) in cameraBinaries {
+          try merge([name: data], into: &fallback)
+          if !usesPreparedPeripherals {
+            try merge(
+              NeoFirmwareConversions.camera(data, requireNeoSet: false),
+              source: "stub:recovery", into: &outputs, sources: &sources)
           }
         }
         let factory = try InstallerPerformance.measure("vendor_factory") {
@@ -360,23 +430,16 @@
             NativeBluetoothCalibrationInputs.files(factory: factory),
             source: "machine:calibration", into: &outputs, sources: &sources)
         }
+        if let ispANE = try await ispANETask {
+          try merge(
+            [ispANE.packageName: ispANE.data], source: "ipsw:" + ispANE.build,
+            into: &outputs, sources: &sources)
+          try merge([ispANE.fallbackName: ispANE.data], into: &fallback)
+        }
         // The speaker protection's parameters: the model's Apple tuning from
         // the pinned restore image and this unit's calibration, stored like
         // the other per-machine firmware and never shipped.
-        let (tuning, audioBuild) = try await InstallerPerformance.measuring("vendor_audio_tuning") {
-          let snapshot: Result<NativeAudioTuningInputs.Snapshot?, any Error>
-          do {
-            snapshot = .success(
-              try await audioTuning(owner, package.packageURL.deletingLastPathComponent()))
-          } catch is CancellationError {
-            throw CancellationError()
-          } catch {
-            snapshot = .failure(error)
-          }
-          let collected = try NativeAudioTuningInputs.collect(
-            { _ in try snapshot.get() }, owner: owner)
-          return (collected, (try? snapshot.get())?.build)
-        }
+        let (tuning, audioBuild) = try await audioTuningTask
         let audioSource = audioBuild.map { "ipsw:" + $0 } ?? "ipsw:speaker-tuning"
         for (name, data) in tuning.package {
           let provenance =
@@ -396,73 +459,51 @@
           "vendorfw/manifest.txt": archives.manifest,
           "vendorfw/u-boot/asmedia/asm2214a-apple.bin": outputs["asmedia/asm2214a-apple.bin"]!,
         ]
-        var files = [String: NativeStubFileIdentity]()
-        try InstallerPerformance.measure("vendor_write") {
-          for (name, bytes) in published {
-            try NativeFirmwareInputFiles.write(bytes, to: work.appendingPathComponent(name))
-            files[name] = NativeStubFileIdentity(
-              bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
-          }
-        }
         let aliases = Dictionary(
           uniqueKeysWithValues: source.fud.map {
             ("fud_firmware/" + source.machine + "/" + $0.component + ".im4p", "../" + $0.member)
           }
         ).merging(radioLinks) { first, _ in first }
-        try InstallerPerformance.measure("vendor_fallback") {
-          let fallbackArchive = try FirmwarePackageBuilder.fallback(
+        let fallbackArchive = try InstallerPerformance.measure("vendor_fallback") {
+          try FirmwarePackageBuilder.fallback(
             fallback.keys.sorted().map { FirmwarePackageInput(name: $0, bytes: fallback[$0]!) },
             symbolicLinks: aliases)
-          try NativeFirmwareInputFiles.write(
-            fallbackArchive, to: work.appendingPathComponent("asahi/all_firmware.tar.gz"))
         }
-        let workTree = try InstallerPerformance.measure("vendor_work_tree") {
-          try NativeHandoffFileTree(work, protected: true, owner: owner)
-        }
-        let workStore = NativeStubFileStore(tree: workTree, owner: owner)
-        let fallbackIdentity = try InstallerPerformance.measure("vendor_fallback_identity") {
-          try workStore.identity("asahi/all_firmware.tar.gz", maximum: 256 << 20)
-        }
-        var installerData = ["asahi/all_firmware.tar.gz": fallbackIdentity]
-        try InstallerPerformance.measure("vendor_stub_info") {
+        let stubInfoBytes = try InstallerPerformance.measure("vendor_stub_info") {
           let sourceReceipt =
             try JSONSerialization.jsonObject(
               with: file.readEvidence("native-stub-files")) as! [String: Any]
-          try NativeFirmwareInputFiles.write(
-            JSONSerialization.data(
-              withJSONObject: sourceReceipt["stub_info"]!, options: [.sortedKeys]),
-            to: work.appendingPathComponent("asahi/stub_info.json"))
-          installerData["asahi/stub_info.json"] = try workStore.identity(
-            "asahi/stub_info.json", maximum: 1 << 20)
+          return try JSONSerialization.data(
+            withJSONObject: sourceReceipt["stub_info"]!, options: [.sortedKeys])
         }
-        try await InstallerPerformance.measuring("vendor_installer_data") {
-          for record in sourceRecords where record.installerDataName != nil {
-            let name = record.installerDataName!
-            guard NativeHandoffEvidence.safeRelative(name), !name.utf8.contains(UInt8(ascii: "/"))
-            else {
-              throw NativeFirmwareInputFailure.invalidSource
-            }
+        let installerDataRecords = try sourceRecords.compactMap {
+          record -> (name: String, record: NativeStubFilesExecution.Installed)? in
+          guard let name = record.installerDataName else { return nil }
+          guard NativeHandoffEvidence.safeRelative(name), !name.utf8.contains(UInt8(ascii: "/"))
+          else {
+            throw NativeFirmwareInputFailure.invalidSource
+          }
+          return (name, record)
+        }
+        var files = [String: NativeStubFileIdentity]()
+        var installerData = [String: NativeStubFileIdentity]()
+        try await InstallerPerformance.measuring("vendor_esp_publish") {
+          for name in published.keys.sorted() {
+            files[name] = try await espStore.data(published[name]!, at: name, maximum: 256 << 20)
+          }
+          installerData["asahi/all_firmware.tar.gz"] = try await espStore.data(
+            fallbackArchive, at: "asahi/all_firmware.tar.gz", maximum: 256 << 20)
+          installerData["asahi/stub_info.json"] = try await espStore.data(
+            stubInfoBytes, at: "asahi/stub_info.json", maximum: 1 << 20)
+          for (name, record) in installerDataRecords {
             let inputTree = try target.tree(record.role)
-            let descriptor = try inputTree.fileDescriptor(record.path)
-            defer { close(descriptor) }
-            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            guard fcntl(descriptor, F_GETPATH, &path) == 0 else {
-              throw NativeFirmwareInputFailure.invalidSource
-            }
-            let identity = try await workStore.local(
-              URL(fileURLWithPath: String(cString: path)), at: "asahi/" + name, compressed: false)
+            let identity = try await espStore.file(
+              inputTree, path: record.path, identity: record.identity, owner: owner,
+              at: "asahi/" + name)
             guard identity == record.identity else {
               throw NativeFirmwareInputFailure.invalidSource
             }
             installerData["asahi/" + name] = identity
-          }
-        }
-        try await InstallerPerformance.measuring("vendor_esp_publish") {
-          for (name, identity) in files.merging(
-            installerData, uniquingKeysWith: { first, _ in first })
-          {
-            _ = try await espStore.file(
-              workTree, path: name, identity: identity, owner: owner, at: name)
           }
         }
         try InstallerPerformance.measure("vendor_verify") { try target.verifyUnchanged() }

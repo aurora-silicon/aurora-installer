@@ -22,6 +22,22 @@ struct InstallConfiguration: Decodable {
   let secureBootKeys: StartupKeyOwner?
   /// A lab install also trusts Aurora's lab key. Set only by lab tooling.
   let secureBootLabKey: Bool?
+  // Presentation only, from Stage 1. Each is optional and must be a string; a
+  // value Recovery doesn't know is ignored, so a cosmetic hint never stops
+  // setup. Absent keeps today's look.
+  /// The appearance Stage 1 ran in: "dark" or "light".
+  let appearance: String?
+  /// The installer front end: "aurora" or "omarchy".
+  let flavour: String?
+  /// The installed system as people know it, such as "Fedora Remix".
+  let distributionName: String?
+  /// The release channel, such as "nightly"; the masthead shows it unless stable.
+  let channel: String?
+
+  /// The optional keys that only change how Recovery looks.
+  static let presentationKeys: Set<String> = [
+    "appearance", "flavour", "distributionName", "channel",
+  ]
 
   static func decode(_ data: Data) throws -> InstallConfiguration {
     let keys: Set<String> = [
@@ -31,10 +47,11 @@ struct InstallConfiguration: Decodable {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       Set(object.keys).subtracting([
         "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey",
-      ]) == keys
+      ]).subtracting(presentationKeys) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
         && (object["secureBootLabKey"] == nil || object["secureBootLabKey"] is Bool)
+        && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)
     // An unpadded Stage 1 loads the standard Stage 2, and a padded one the confined one.
@@ -58,5 +75,12 @@ struct InstallConfiguration: Decodable {
       try bootstrap.validate()
     }
     return config
+  }
+
+  /// A short single-line name with no control characters, for the
+  /// presentation names.
+  static func isDisplayName(_ value: String, limit: Int) -> Bool {
+    !value.isEmpty && value.count <= limit
+      && value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
   }
 }

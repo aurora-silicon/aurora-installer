@@ -4,7 +4,7 @@ Use this only for a clean-install acceptance test with unpublished payloads. The
 
 ## Build the test DMG
 
-1. In **Actions → Build native installer prerelease**, select the installer branch containing this feature.
+1. In **Actions → Build native installer release**, select the installer branch containing this feature.
 2. Set `profiles-revision` to the full 40-character commit SHA from `aurora-silicon/aurora-distributions` containing the nine signed `site/installer/Profiles` catalogs. This can be an unmerged branch commit after its catalog-signing CI has committed the signed catalogs. The workflow reads that exact revision and verifies the signatures; it does not sign catalogs or download payloads.
 3. Set `version` and `release-tag` to the values already pinned by those catalogs. The tag is only a catalog consistency check for this run; it does not need to exist on GitHub.
 4. Set **test-local-payloads = true** and **publish-release = false**. The workflow rejects the combination of a local-source test build and publication, and the publication job independently excludes test builds.

@@ -2,6 +2,7 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import RecoveryAccountCore
 
   public enum ImportedInstallationIntent: Equatable, Sendable {
     case fresh
@@ -21,6 +22,10 @@
     public let payloadURL: URL
     public let restoreImageURL: URL?
     public let recoveryTemplateURL: URL?
+    /// Verified custom Mach-O Aura Stage 1 binary carried in Developer mode.
+    public let customStage1URL: URL?
+    /// Verified custom Aura Stage 2 binary carried in Developer mode.
+    public let customStage2URL: URL?
     public let bindingDigest: String
     public let planDigest: String
     public let deviceIdentifier: String
@@ -43,6 +48,8 @@
       payloadURL: URL,
       restoreImageURL: URL? = nil,
       recoveryTemplateURL: URL? = nil,
+      customStage1URL: URL? = nil,
+      customStage2URL: URL? = nil,
       bindingDigest: String,
       planDigest: String,
       deviceIdentifier: String,
@@ -63,6 +70,8 @@
       self.payloadURL = payloadURL
       self.restoreImageURL = restoreImageURL
       self.recoveryTemplateURL = recoveryTemplateURL
+      self.customStage1URL = customStage1URL
+      self.customStage2URL = customStage2URL
       self.bindingDigest = bindingDigest
       self.planDigest = planDigest
       self.deviceIdentifier = deviceIdentifier
@@ -155,6 +164,10 @@
         package.payloadURL == package.packageURL.appendingPathComponent(manifest.payload.fileName),
         package.restoreImageURL
           == package.packageURL.appendingPathComponent(manifest.restoreImage.fileName),
+        package.customStage1URL
+          == manifest.customStage1.map({ package.packageURL.appendingPathComponent($0.fileName) }),
+        package.customStage2URL
+          == manifest.customStage2.map({ package.packageURL.appendingPathComponent($0.fileName) }),
         identity.repairManifestDigest == nil
       else { throw EngineHandoffImportError.bindingMismatch }
       if intent == .reinstall {
@@ -265,6 +278,20 @@
         try copyArtifact(
           artifact, role: "recovery-template", from: sourceDescriptor, to: recoveryTemplateURL)
       }
+      let customStage1URL = manifest.customStage1.map {
+        package.appendingPathComponent($0.fileName)
+      }
+      if let artifact = manifest.customStage1, let customStage1URL {
+        try copyArtifact(
+          artifact, role: "custom-stage1", from: sourceDescriptor, to: customStage1URL)
+      }
+      let customStage2URL = manifest.customStage2.map {
+        package.appendingPathComponent($0.fileName)
+      }
+      if let artifact = manifest.customStage2, let customStage2URL {
+        try copyArtifact(
+          artifact, role: "custom-stage2", from: sourceDescriptor, to: customStage2URL)
+      }
       keepPackage = true
       return ImportedEngineHandoffPackage(
         packageURL: package,
@@ -275,6 +302,8 @@
         payloadURL: payloadURL,
         restoreImageURL: restoreImageURL,
         recoveryTemplateURL: recoveryTemplateURL,
+        customStage1URL: customStage1URL,
+        customStage2URL: customStage2URL,
         bindingDigest: identity.bindingDigest,
         planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier,
@@ -341,6 +370,12 @@
         payloadURL: package.appendingPathComponent(manifest.payload.fileName),
         restoreImageURL: package.appendingPathComponent(manifest.restoreImage.fileName),
         recoveryTemplateURL: manifest.recoveryTemplate.map {
+          package.appendingPathComponent($0.fileName)
+        },
+        customStage1URL: manifest.customStage1.map {
+          package.appendingPathComponent($0.fileName)
+        },
+        customStage2URL: manifest.customStage2.map {
           package.appendingPathComponent($0.fileName)
         },
         bindingDigest: identity.bindingDigest, planDigest: request.planDigest,
@@ -591,6 +626,8 @@
         ]
         if rawObject["format"] as? Int == 1 { manifestKeys.insert("engine") }
         if rawObject["recovery_template"] != nil { manifestKeys.insert("recovery_template") }
+        if rawObject["custom_stage1"] != nil { manifestKeys.insert("custom_stage1") }
+        if rawObject["custom_stage2"] != nil { manifestKeys.insert("custom_stage2") }
         if rawObject["repair_manifest"] != nil {
           manifestKeys.insert("repair_manifest")
         }
@@ -600,7 +637,8 @@
           error: .invalidManifest
         )
         for key in [
-          "engine", "metadata", "payload", "restore_image", "repair_manifest", "recovery_template",
+          "engine", "metadata", "payload", "restore_image", "repair_manifest",
+          "recovery_template", "custom_stage1", "custom_stage2",
         ]
         where object[key] != nil {
           guard let artifact = object[key] as? [String: Any],
@@ -627,7 +665,15 @@
           manifest.restoreImage.sizeBytes <= RestoreImageHelper.maximumBytes,
           manifest.recoveryTemplate == nil
             || (manifest.recoveryTemplate?.fileName == NativeRecoveryTemplate.archiveFileName
-              && manifest.recoveryTemplate!.sizeBytes <= NativeRecoveryTemplate.maximumArchiveBytes)
+              && manifest.recoveryTemplate!.sizeBytes
+                <= NativeRecoveryTemplate.maximumArchiveBytes),
+          manifest.customStage1 == nil
+            || (manifest.customStage1?.fileName == MachOBootObject.customStage1FileName
+              && manifest.customStage1!.sizeBytes <= MachOBootObject.maximumCustomStage1Bytes),
+          manifest.customStage2 == nil
+            || (manifest.customStage2?.fileName == MachOBootObject.customStage2FileName
+              && manifest.customStage2!.sizeBytes > 0
+              && manifest.customStage2!.sizeBytes <= MachOBootObject.maximumCustomStage2Bytes)
         else {
           throw EngineHandoffImportError.invalidManifest
         }
@@ -875,12 +921,15 @@
     let restoreImage: ImportedArtifactRecord
     let repairManifest: ImportedArtifactRecord?
     let recoveryTemplate: ImportedArtifactRecord?
+    let customStage1: ImportedArtifactRecord?
+    let customStage2: ImportedArtifactRecord?
 
     var artifacts: [ImportedArtifactRecord] {
-      [metadata, payload, restoreImage]
-        + (engine.map { [$0] } ?? [])
-        + (repairManifest.map { [$0] } ?? [])
-        + (recoveryTemplate.map { [$0] } ?? [])
+      var list = [metadata, payload, restoreImage]
+      for optional in [engine, repairManifest, recoveryTemplate, customStage1, customStage2] {
+        if let record = optional { list.append(record) }
+      }
+      return list
     }
 
     enum CodingKeys: String, CodingKey {
@@ -894,6 +943,8 @@
       case restoreImage = "restore_image"
       case repairManifest = "repair_manifest"
       case recoveryTemplate = "recovery_template"
+      case customStage1 = "custom_stage1"
+      case customStage2 = "custom_stage2"
     }
   }
 

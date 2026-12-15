@@ -115,14 +115,10 @@
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
       let target = try metadata.target()
-      let minimum: String
-      if enforceDeviceMinimum {
-        minimum =
-          try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
-          ? chip : device.minimum
-      } else {
-        minimum = chip
-      }
+      let minimum =
+        stubOverride == nil && enforceDeviceMinimum
+        ? try policy.defaultMinimum(chip: chip, device: device)
+        : try policy.hardwareMinimum(chip: chip, device: device)
       if let stubOverride, let raw = stubOverride.sourceURL {
         // A Custom stub from Apple's catalog. Only a stub older than this
         // chip's and board's minimum provably can't start this Mac; its

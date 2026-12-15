@@ -1,14 +1,15 @@
 #if os(macOS)
   import AuroraAppleInstallerTrustCore
+  import CryptoKit
   import XCTest
   @testable import AuroraAppleInstallerApp
 
   final class DistributionNoticeTests: XCTestCase {
     func testEveryDistributionSaysItIsNotFromItsUpstream() {
-      for distribution in AuroraDistribution.allCases {
+      for distribution in DistributionRegistry.all {
         let text = String(AuroraWelcomeView.notice(for: distribution).characters)
-        XCTAssertTrue(text.contains("not provided"), distribution.rawValue)
-        XCTAssertFalse(text.contains("]("), "markdown left unparsed for \(distribution.rawValue)")
+        XCTAssertTrue(text.contains("not provided"), distribution.id)
+        XCTAssertFalse(text.contains("]("), "markdown left unparsed for \(distribution.id)")
       }
     }
 
@@ -34,19 +35,14 @@
     }
 
     func testOnlyTheAuroraLogoAndLicensedScreenshotsAreBundled() throws {
-      let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .deletingLastPathComponent().deletingLastPathComponent()
-      let resources = root.appendingPathComponent("Resources")
+      let resources = Self.packageRoot.appendingPathComponent("Resources")
       let images = try FileManager.default.contentsOfDirectory(atPath: resources.path)
         .filter { $0.hasSuffix(".png") || $0.hasSuffix(".svg") }
       XCTAssertEqual(Set(images), ["AuroraLogo.png", "KDE-Desktop.png", "GNOME-Desktop.png"])
-      let manifest =
-        try JSONSerialization.jsonObject(
-          with: Data(contentsOf: resources.appendingPathComponent("BrandSources/manifest.json")))
-        as? [String: [String: String]]
+      let manifest = try Self.brandManifest()
       for screenshot in ["KDE-Desktop.png", "GNOME-Desktop.png"] {
-        XCTAssertNotNil(manifest?[screenshot]?["license"], screenshot)
-        XCTAssertNotNil(manifest?[screenshot]?["attribution"], screenshot)
+        XCTAssertNotNil(manifest[screenshot]?["license"], screenshot)
+        XCTAssertNotNil(manifest[screenshot]?["attribution"], screenshot)
       }
       let credits = TrademarkNotice.credits.string
       XCTAssertTrue(credits.contains("KDE Plasma screenshot by the KDE Community, CC BY 4.0"))
@@ -54,10 +50,69 @@
       let brand = try FileManager.default.contentsOfDirectory(
         atPath: resources.appendingPathComponent("BrandSources").path)
       XCTAssertEqual(brand, ["manifest.json"])
+      // Startup volumes are Aurora's product branding: no project's mark.
       let icons = try FileManager.default.contentsOfDirectory(
-        atPath: root.appendingPathComponent("Packaging/DistributionIcons").path
+        atPath: Self.packageRoot.appendingPathComponent("Packaging/DistributionIcons").path
       ).filter { $0.hasSuffix(".icns") }
       XCTAssertEqual(icons, ["aurora.icns"])
+    }
+
+    func testEveryDistributionLogoHasARecordedSourceLicenceAndCondition() throws {
+      // Each logo is one its project's terms allow; the manifest records where
+      // it came from, the licence or permission and the condition of use.
+      let directory = Self.packageRoot.appendingPathComponent("Resources/DistributionLogos")
+      let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        .filter { !$0.hasPrefix(".") }
+      XCTAssertEqual(
+        Set(files),
+        [
+          "omarchy.png", "fedora.png", "fedora@2x.png", "fedora-dark.png", "fedora-dark@2x.png",
+          "arch.png", "arch@2x.png", "arch-dark.png", "arch-dark@2x.png",
+          "nixos.png", "nixos@2x.png", "debian.png", "debian@2x.png",
+        ])
+      let manifest = try Self.brandManifest()
+      for file in files {
+        let record = manifest["DistributionLogos/" + file]
+        XCTAssertNotNil(record?["source"], file)
+        XCTAssertNotNil(record?["license"], file)
+        XCTAssertNotNil(record?["attribution"], file)
+        XCTAssertEqual(
+          record?["sha256"], try Self.sha256(directory.appendingPathComponent(file)), file)
+        if file != "omarchy.png" {
+          XCTAssertNotNil(record?["license_basis"], file)
+          XCTAssertNotNil(record?["condition"], file)
+          XCTAssertNotNil(record?["source_sha256"], file)
+        }
+      }
+      // Every descriptor logo is bundled; Arch Linux ARM's logo is used under
+      // written permission (2026-12-02) and Fedora's is the Remix mark.
+      for distribution in DistributionRegistry.all {
+        guard let logo = distribution.logo else { continue }
+        XCTAssertTrue(files.contains(logo + ".png"), distribution.id)
+      }
+      XCTAssertTrue(
+        manifest["DistributionLogos/fedora.png"]?["source"]?.hasSuffix(
+          "Fedora_Remix_secondary_mark.svg") ?? false)
+      XCTAssertNotNil(manifest["DistributionLogos/arch.png"]?["permission"])
+      XCTAssertNotNil(manifest["DistributionLogos: not used"]?["steamos"])
+      let credits = TrademarkNotice.credits.string
+      XCTAssertTrue(credits.contains("Fedora Remix mark"))
+      XCTAssertTrue(credits.contains("NixOS Logo\u{201D} by Simon Frankau"))
+      XCTAssertTrue(credits.contains("from github.com/NixOS/branding, CC BY 4.0"))
+      XCTAssertTrue(credits.contains("Debian Open Use Logo, Copyright (c) 1999 Software in the"))
+    }
+
+    private static let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+
+    private static func brandManifest() throws -> [String: [String: String]] {
+      let url = packageRoot.appendingPathComponent("Resources/BrandSources/manifest.json")
+      return try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String: String]])
+    }
+
+    private static func sha256(_ url: URL) throws -> String {
+      SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
     }
 
     func testTheChooserNamesUpstreamsOnlyAsTheirTermsAllow() {
@@ -76,16 +131,22 @@
 
     func testTilesNameTheBaseWhileTheFullNameStaysForHeadersAndVoiceOver() {
       // The tile names only the base; the installation keeps its full name,
-      // which the tile's accessibility label, the notice and the masthead use.
+      // which the tile's accessibility value, the notice and the masthead use.
       XCTAssertEqual(
-        AuroraDistribution.installable.filter { $0 != .omarchy }.map(\.shortTitle),
+        DistributionRegistry.installable.filter { $0.distribution != .omarchy }.map(\.shortTitle),
         ["Fedora Remix", "Arch Linux ARM", "NixOS", "Debian"])
       XCTAssertEqual(AuroraDistribution.omarchy.shortTitle, "Omarchy")
-      for distribution in AuroraDistribution.allCases {
-        XCTAssertFalse(distribution.shortTitle.contains("Aurora"), distribution.rawValue)
+      for distribution in DistributionRegistry.all {
+        XCTAssertFalse(distribution.shortTitle.contains("Aurora"), distribution.id)
+        // Label in name: the spoken label starts with the visible name.
+        XCTAssertTrue(
+          AuroraWelcomeView.tileAccessibilityLabel(for: distribution)
+            .hasPrefix(distribution.shortTitle), distribution.id)
         XCTAssertEqual(
-          AuroraWelcomeView.tileAccessibilityLabel(for: distribution), distribution.title)
+          AuroraWelcomeView.tileAccessibilityValue(for: distribution), distribution.title)
       }
+      XCTAssertEqual(AuroraWelcomeView.tileAccessibilityLabel(for: .fedora), "Fedora Remix")
+      XCTAssertEqual(AuroraWelcomeView.tileAccessibilityLabel(for: .debian), "Debian, Testing")
       XCTAssertEqual(AuroraDistribution.debian.tileSubtitle, "Testing")
       XCTAssertNil(AuroraDistribution.fedora.tileSubtitle)
     }

@@ -155,7 +155,7 @@ struct SpeakerTuningRestoreImagesTests {
   @Test func theCompiledInPinResolvesEveryBoard() throws {
     #expect(try SpeakerTuningRestoreImages.release == "27.2")
     let pin = try SpeakerTuningRestoreImages.index(SpeakerTuningRestoreImages.embeddedIndex())
-    #expect(pin.images.map(\.build) == ["26B123", "26B8125"])
+    #expect(pin.images.map(\.build) == ["26B123", "26B8125", "26B7124"])
     var seen = Set<String>()
     var boards = 0
     for image in pin.images {

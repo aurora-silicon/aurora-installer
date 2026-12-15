@@ -25,10 +25,10 @@ xcrun swiftc Sources/Account/AuraStage1.swift Tools/ExecuteWindowTool.swift -o "
 "$out/aura-execute-window" --help >/dev/null
 compile_run installer-log Sources/InstallerLog.swift Tests/InstallerLogCheck.swift
 compile_run command-log Sources/InstallerLog.swift Tests/CommandLogCheck.swift
-compile_run log-view Sources/InstallerTheme.swift Sources/LogTextView.swift Tests/LogTextViewCheck.swift
+compile_run log-view Sources/Design/AuroraDesign.swift Sources/Design/AuroraStyle.swift Sources/InstallerTheme.swift Sources/LogTextView.swift Tests/LogTextViewCheck.swift
 compile_run sheet-presenter Sources/SheetPresenter.swift Tests/SheetPresenterCheck.swift
 compile_run primary-action Sources/RecoveryPrimaryAction.swift Sources/RecoveryAccountForm.swift Tests/RecoveryPrimaryActionCheck.swift
-compile_run busy-action Sources/InstallerTheme.swift Sources/RecoveryTheme.swift Sources/RecoveryPrimaryAction.swift Sources/RecoveryBusyAction.swift Sources/RecoverySheet.swift Tests/RecoveryBusyActionCheck.swift
+compile_run busy-action Sources/Design/AuroraDesign.swift Sources/Design/AuroraStyle.swift Sources/InstallerTheme.swift Sources/RecoveryTheme.swift Sources/RecoveryPrimaryAction.swift Sources/RecoveryBusyAction.swift Sources/RecoverySheet.swift Tests/RecoveryBusyActionCheck.swift
 compile_run log-menu Sources/RecoveryLogMenu.swift Tests/RecoveryLogMenuCheck.swift
 compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/Account/Ed25519.swift Sources/Account/StartupKeys.swift Sources/BootSelection.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
 compile_run file-transaction Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Tests/RecoveryFileTransactionCheck.swift

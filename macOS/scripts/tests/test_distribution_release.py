@@ -14,10 +14,6 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
-VECTORS = (Path(__file__).resolve().parents[2]
-           / "Tests/AuroraAppleInstallerTrustCoreTests/Fixtures/legacy-testing-catalog-vectors.json")
-
-
 def delivery_model(profile, run="41"):
     """A model of the published development delivery lineage."""
     repository = {"fedora": "fedora-aurora", "arch": "alarm-aurora", "nixos": "nixos-aurora",
@@ -27,24 +23,6 @@ def delivery_model(profile, run="41"):
             "payloadArtifact": {"sourceURL": f"https://github.com/aurora-silicon/{repository}/releases/download/"
                                              f"payload-{profile}-{run}/{name}",
                                 "fileName": name, "sizeBytes": 1}}
-
-
-class LegacyTestingVectorTests(unittest.TestCase):
-    def test_undeclared_testing_vectors_match_the_app(self):
-        # ReleaseChannelAvailabilityTests runs the same vectors through
-        # ReleaseCatalogChannelPolicy.validate, so both accept the same catalogs.
-        cases = json.loads(VECTORS.read_text())["cases"]
-        self.assertTrue(cases)
-        for case in cases:
-            with self.subTest(case=case["name"]):
-                catalog = {"schemaVersion": 5, "sequence": 1, "models": case["models"]}
-                self.assertEqual(module.is_legacy_testing_catalog(catalog, set(module.PROFILES)),
-                                 case["acceptedAsTesting"])
-                if case["acceptedAsTesting"]:
-                    module.check_bundled_default(catalog, "testing", set(module.PROFILES), "vector")
-                else:
-                    with self.assertRaises(ValueError):
-                        module.check_bundled_default(catalog, "testing", set(module.PROFILES), "vector")
 
 
 class DistributionReleaseTests(unittest.TestCase):
@@ -80,10 +58,8 @@ class DistributionReleaseTests(unittest.TestCase):
                                        for channel in ("stable", "rc", "testing", "edge")}}
             (directory / "release.json").write_text(json.dumps(descriptor))
             (directory / "trust-root.ed25519.pub").write_bytes(self.public)
-            catalog = {"schemaVersion": 5, "sequence": 1, "models": [delivery_model(profile)]}
-            if profile in module.DEBIAN_PROFILES:
-                # Debian has no catalogs from before the channel field.
-                catalog["channel"] = "testing"
+            catalog = {"channel": "testing", "schemaVersion": 5, "sequence": 1,
+                       "models": [delivery_model(profile)]}
             (directory / "catalog.json").write_text(json.dumps(catalog))
             self.sign(directory)
         (release / "release.json").write_text(json.dumps(descriptor))
@@ -130,13 +106,12 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True)
         self.assertEqual(json.loads((output / "catalog.json").read_text())["channel"], "testing")
 
-    def create_stable_catalogs(self):
-        tag = "v0.1.0-alpha.23"
+    def create_stable_catalogs(self, tag="v0.1.0-alpha.23"):
         # Every delivered profile, Debian included, needs its Stable catalog.
         for profile in module.PROFILES + module.DEBIAN_PROFILES:
             directory = self.profiles / profile
             stable = directory / "channels/stable"
-            stable.mkdir(parents=True)
+            stable.mkdir(parents=True, exist_ok=True)
             catalog = json.loads((directory / "catalog.json").read_bytes())
             catalog.update(channel="stable", sequence=2)
             catalog["installer"] = {
@@ -202,6 +177,28 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True, stable_release_tag="v0.1.0-alpha.22")
         self.assertFalse(output.exists())
 
+    def test_stable_default_accepts_final_rc_and_alpha_release_tags(self):
+        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.1.0-alpha.28"):
+            with self.subTest(tag=tag):
+                self.create_stable_catalogs(tag=tag)
+                output = self.root / f"output-{tag}"
+                with patch.object(module, "ROOT", self.root):
+                    module.prepare(self.profiles, output, sealed=True, stable_release_tag=tag)
+                catalog = json.loads((output / "Profiles/fedora-gnome/catalog.json").read_text())
+                self.assertEqual(
+                    catalog["installer"]["downloadURL"],
+                    "https://github.com/aurora-silicon/aurora-installer/releases/tag/" + tag,
+                )
+
+    def test_stable_default_refuses_invalid_release_tags(self):
+        for tag in ("v0.1.0-alpha.0", "v0.1.0-rc.0", "v0.1.0-beta.1", "0.1.0", "v0.1.0-", "v0.1"):
+            with self.subTest(tag=tag):
+                output = self.root / f"output-invalid-{tag}"
+                with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
+                        ValueError, "invalid Stable installer release tag"):
+                    module.prepare(self.profiles, output, sealed=True, stable_release_tag=tag)
+                self.assertFalse(output.exists())
+
     def test_a_delivery_signed_for_another_channel_emits_no_release(self):
         for channel in ("stable", "rc", "edge", "", 5):
             with self.subTest(channel=channel):
@@ -225,31 +222,22 @@ class DistributionReleaseTests(unittest.TestCase):
             descriptor["default_channel"] = channel
             path.write_text(json.dumps(descriptor))
 
-    def assert_refused_undeclared(self, profile, edit):
-        self.rewrite(profile, edit)
+    def test_an_undeclared_bundled_default_is_refused(self):
+        # Every channel's bundled default catalog must declare that channel,
+        # including Testing deliveries matching the former development lineage.
+        self.rewrite("fedora-kde", lambda catalog: catalog.pop("channel", None))
         output = self.root / "output"
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
-                ValueError, f"undeclared bundled catalog must be a Testing development delivery: {profile}"):
+                ValueError, "the bundled default catalog must declare testing: fedora-kde"):
             module.prepare(self.profiles, output, sealed=True)
         self.assertFalse(output.exists())
-
-    def test_an_undeclared_bundled_default_must_be_of_the_delivery_lineage(self):
-        # The app reads an undeclared catalog as Testing only when every model
-        # is of the published development delivery lineage.
-        def foreign(catalog):
-            catalog["models"][0]["payloadArtifact"]["sourceURL"] = "https://downloads.example.com/payload.zip"
-        self.assert_refused_undeclared("nixos-gnome", foreign)
-
-    def test_an_undeclared_bundled_default_of_only_disabled_macs_is_refused(self):
-        def disabled(catalog):
-            catalog["models"] = [{"deviceIdentifier": "apple,j274", "status": "disabled"}]
-        self.assert_refused_undeclared("arch-kde", disabled)
 
     def test_the_bundled_default_must_be_the_default_channel(self):
         self.set_default("stable")
         output = self.root / "output"
+        self.rewrite("fedora-gnome", lambda catalog: catalog.pop("channel", None))
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
-                ValueError, "undeclared bundled catalog"):
+                ValueError, "must declare stable"):
             module.prepare(self.profiles, output, sealed=True)
         self.declare("testing")
         with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
@@ -590,6 +578,174 @@ class DistributionReleaseTests(unittest.TestCase):
                 with patch.object(module, "ROOT", self.root), self.assertRaises(error):
                     module.prepare(self.profiles, output, sealed=True)
                 self.assertFalse(output.exists())
+
+
+def extract_workflow_step_run(workflow_path, step_name):
+    lines = workflow_path.read_text().splitlines()
+    marker = f"- name: {step_name}"
+    for index, line in enumerate(lines):
+        if line.strip() == marker:
+            step_indent = len(line) - len(line.lstrip())
+            for run_index in range(index + 1, len(lines)):
+                current = lines[run_index]
+                if current.strip() and (len(current) - len(current.lstrip())) <= step_indent:
+                    break
+                if current.strip() == "run: |":
+                    body_indent = None
+                    script = []
+                    for body_line in lines[run_index + 1:]:
+                        if body_line.strip():
+                            indent = len(body_line) - len(body_line.lstrip())
+                            if body_indent is None:
+                                body_indent = indent
+                            if indent < body_indent:
+                                break
+                            script.append(body_line[body_indent:])
+                        elif body_indent is not None:
+                            script.append("")
+                    return "\n".join(script) + "\n"
+    raise AssertionError(f"missing workflow step run block: {step_name}")
+
+
+class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
+    WORKFLOW = Path(__file__).resolve().parents[3] / ".github/workflows/native-installer-dmg.yml"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        uname_shim = self.bin / "uname"
+        uname_shim.write_text("#!/bin/sh\necho arm64\n")
+        uname_shim.chmod(0o755)
+        self.gh_log = self.root / "gh-args.json"
+        gh_shim = self.bin / "gh"
+        gh_shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(os.environ['GH_ARGS_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
+        )
+        gh_shim.chmod(0o755)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_step(self, step_name, env, cwd=None):
+        script = extract_workflow_step_run(self.WORKFLOW, step_name)
+        merged_env = os.environ.copy()
+        merged_env["PATH"] = f"{self.bin}:{merged_env.get('PATH', '')}"
+        merged_env["GH_ARGS_LOG"] = str(self.gh_log)
+        merged_env.update(env)
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=cwd or self.root,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_validate_immutable_inputs_accepts_final_rc_and_alpha_tags(self):
+        for release_tag, stable_tag in (
+            ("v0.1.0", ""),
+            ("v0.1.0-rc.1", ""),
+            ("v0.1.0-alpha.28", ""),
+            ("v0.1.0", "v0.1.0"),
+            ("v0.1.0", "v0.1.0-rc.1"),
+            ("v0.1.0-rc.2", "v0.1.0-alpha.28"),
+        ):
+            with self.subTest(release_tag=release_tag, stable_tag=stable_tag):
+                result = self.run_step("Validate immutable inputs", {
+                    "PROFILES_REVISION": "a" * 40,
+                    "APP_VERSION": "0.1.0",
+                    "RELEASE_TAG": release_tag,
+                    "STABLE_RELEASE_TAG": stable_tag,
+                    "LOCAL_PAYLOAD_TEST": "false",
+                    "PUBLISH_RELEASE": "true",
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_validate_immutable_inputs_rejects_bad_or_mismatched_tags(self):
+        cases = (
+            ("0.1.0", "v0.1.0-alpha.0", ""),
+            ("0.1.0", "v0.1.0-rc.0", ""),
+            ("0.1.0", "v0.1.0-beta.1", ""),
+            ("0.1.0", "0.1.0", ""),
+            ("0.2.0", "v0.1.0", ""),
+            ("0.1.0", "v0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-rc.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0", "0.1.0"),
+        )
+        for app_version, release_tag, stable_tag in cases:
+            with self.subTest(app_version=app_version, release_tag=release_tag, stable_tag=stable_tag):
+                result = self.run_step("Validate immutable inputs", {
+                    "PROFILES_REVISION": "a" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "STABLE_RELEASE_TAG": stable_tag,
+                    "LOCAL_PAYLOAD_TEST": "false",
+                    "PUBLISH_RELEASE": "true",
+                })
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
+        cases = (
+            ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
+            ("0.1.0", "v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
+            ("0.1.0", "v0.1.0", False, "Aurora Installer 0.1.0"),
+            ("0.2.0", "v0.2.0-alpha.1", True, "Aurora Installer 0.2.0 Alpha 1"),
+        )
+        for app_version, release_tag, expect_prerelease, expected_title in cases:
+            with self.subTest(release_tag=release_tag):
+                workdir = self.root / f"pub-{release_tag}"
+                (workdir / "download").mkdir(parents=True)
+                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                if self.gh_log.exists():
+                    self.gh_log.unlink()
+                result = self.run_step("Publish the notarized installer release", {
+                    "GH_TOKEN": "stub",
+                    "PROFILES_REVISION": "b" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "GITHUB_SHA": "c" * 40,
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
+                    "GITHUB_RUN_ID": "12345",
+                }, cwd=workdir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = json.loads(self.gh_log.read_text())
+                self.assertEqual(argv[:4], ["release", "create", release_tag, "download/AuroraInstaller.dmg"])
+                self.assertEqual("--prerelease" in argv, expect_prerelease)
+                title_index = argv.index("--title")
+                self.assertEqual(argv[title_index + 1], expected_title)
+
+    def test_publish_step_rejects_invalid_or_mismatched_tags(self):
+        for app_version, release_tag in (
+            ("0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0-rc.0"),
+            ("0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "0.1.0"),
+            ("0.2.0", "v0.1.0"),
+        ):
+            with self.subTest(app_version=app_version, release_tag=release_tag):
+                workdir = self.root / f"bad-{app_version}-{release_tag}"
+                (workdir / "download").mkdir(parents=True)
+                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                if self.gh_log.exists():
+                    self.gh_log.unlink()
+                result = self.run_step("Publish the notarized installer release", {
+                    "GH_TOKEN": "stub",
+                    "PROFILES_REVISION": "b" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "GITHUB_SHA": "c" * 40,
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
+                    "GITHUB_RUN_ID": "12345",
+                }, cwd=workdir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists())
 
 
 if __name__ == "__main__":

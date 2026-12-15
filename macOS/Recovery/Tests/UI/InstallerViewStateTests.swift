@@ -46,7 +46,7 @@ final class InstallerViewStateTests: XCTestCase {
     let window = InstallerWindow()
     let controller = InstallerView(model: model)
     window.contentViewController = controller
-    window.setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    window.setFrame(InstallerWindow.frame, display: false)
     window.alphaValue = 0
     window.ignoresMouseEvents = true
     // Sheets need their window on screen; keep every sheet invisible too.
@@ -112,13 +112,15 @@ final class InstallerViewStateTests: XCTestCase {
     return (prompt, field)
   }
 
-  func testLaunchCheckSpinsLeftOfACentredDisabledContinue() throws {
+  func testLaunchCheckSpinsLeftOfATrailingDisabledContinue() throws {
     let model = InstallerModel()
     let (window, controller) = show(model)
     let action = try primary(controller)
     XCTAssertEqual(action.button.title, "Continue")
     let idle = frame(action.button)
-    XCTAssertEqual(idle.midX, window.frame.width / 2, accuracy: 0.5, "Continue is centred")
+    XCTAssertEqual(
+      idle.maxX, window.frame.width - CGFloat(AuroraDesign.Space.margin), accuracy: 0.5,
+      "Continue sits at the trailing margin, as in Stage 1")
     XCTAssertTrue(action.button.isEnabled)
     XCTAssertTrue(action.spinner.isHidden)
 
@@ -309,7 +311,7 @@ final class InstallerViewStateTests: XCTestCase {
 
   func testEveryPrimaryButtonWaitsInPlace() throws {
     let model = InstallerModel()
-    let (_, controller) = show(model)
+    let (window, controller) = show(model)
     model.stage = .account
     model.accountUsername = "aurora-owner"
     model.accountPassword = "secret"
@@ -318,7 +320,8 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(action.button.title, "Create Account")
     XCTAssertTrue(action.button.isEnabled)
     var idle = frame(action.button)
-    XCTAssertEqual(idle.midX, 390, accuracy: 0.5)
+    XCTAssertEqual(
+      idle.maxX, window.frame.width - CGFloat(AuroraDesign.Space.margin), accuracy: 0.5)
     model.creatingAccount = true
     XCTAssertEqual(action.wait, .creatingAccount)
     XCTAssertEqual(action.button.title, "Create Account", "the title stays while it waits")
@@ -330,7 +333,7 @@ final class InstallerViewStateTests: XCTestCase {
     action = try primary(controller)
     XCTAssertEqual(action.button.title, "Restart")
     idle = frame(action.button)
-    XCTAssertEqual(idle.midX, 390, accuracy: 0.5)
+    XCTAssertEqual(idle.midX, window.frame.width / 2, accuracy: 0.5, "the done page centres it")
     model.restartingCompletedSetup = true
     XCTAssertEqual(action.wait, .restarting)
     XCTAssertFalse(action.button.isEnabled)
@@ -345,13 +348,13 @@ final class InstallerViewStateTests: XCTestCase {
     // The completion screen without an account.
     model.stage = .complete
     var shown = labels(in: controller.view)
-    XCTAssertTrue(shown.contains("Restart to start using Aurora Linux."), "\(shown)")
+    XCTAssertTrue(shown.contains { $0.contains("Restart to begin using it.") }, "\(shown)")
     XCTAssertFalse(shown.contains { $0.contains("startup owner") }, "\(shown)")
     // The account is created but isn't an owner: the same screen, rebuilt
     // in place, says Aurora starts without it.
     model.accountNeedsAuthorization = true
     shown = labels(in: controller.view)
-    XCTAssertTrue(shown.contains("Restart to start using Aurora Linux."), "\(shown)")
+    XCTAssertTrue(shown.contains { $0.contains("Restart to begin using it.") }, "\(shown)")
     XCTAssertTrue(shown.contains { $0.contains("isn’t a startup owner yet") }, "\(shown)")
     XCTAssertEqual(try primary(controller).button.title, "Restart")
     // The account screen, new and resumed, asks for nothing beyond the account.
@@ -360,7 +363,7 @@ final class InstallerViewStateTests: XCTestCase {
       model.stage = .account
       shown = labels(in: controller.view)
       XCTAssertTrue(
-        shown.contains { $0.contains("Aurora Linux starts without it") }, "\(started): \(shown)")
+        shown.contains { $0.contains("starts without it") }, "\(started): \(shown)")
       model.stage = .complete
     }
     // No screen of this flow, and no title, mentions authorizing users in

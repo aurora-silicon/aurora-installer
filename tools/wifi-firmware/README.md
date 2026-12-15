@@ -3,7 +3,7 @@
 Radio firmware is per-model, per-version data, so a Linux install takes it
 from one source only: Apple's restore image (IPSW) of the macOS version its
 stub firmware runs, for its board. The boot chain reports that version as
-`/chosen/asahi,os-fw-version` (for example 26.6.2 or 27.2); the board is the
+`/chosen/aurora,os-fw-version` (`asahi,` from aura builds before the rename; for example 26.6.2 or 27.2); the board is the
 device tree's first compatible (`apple,j413`). Nothing is read from an
 installed macOS: updating or erasing macOS changes nothing here.
 
@@ -30,7 +30,8 @@ are read from the restore image itself, not its System volume: the one image
 this board's build identity (macOS Customer variant) names for `Wireless1,*`,
 and the board's ticket beside it; they are joined as the native installer's
 `CentauriFirmware` does (`asahi_firmware/centauri.py`) and kept in
-`asahi/all_firmware.tar.gz` under `centauri/<board>/`, so a later
+`aurora/all_firmware.tar.gz` (or legacy `asahi/all_firmware.tar.gz`) under
+`centauri/<board>/`, so a later
 `asahi-fwupdate` gives the same file. A restore image that names more than
 one N1 image, lacks the ticket or is not the build it is listed as refuses. The
 identity is the one the native installer's stub plan uses: this board's device
@@ -78,7 +79,8 @@ follows its stub firmware.
    Bluetooth firmware and PTB name the ESP has for the board. MT7932: every
    Wi-Fi file and a Bluetooth image of each kind, each with the layout its
    driver checks. When the ESP already holds exactly this set, and
-   `asahi/all_firmware.tar.gz`'s raw trees convert to it too, nothing
+   `aurora/all_firmware.tar.gz` (or legacy `asahi/all_firmware.tar.gz`)'s raw
+   trees convert to it too, nothing
    happens. The raw trees are compared by what they convert to, not byte
    for byte: the installer took them from the Recovery image, which lacks
    files no converter reads. A radio whose files this macOS does not ship
@@ -91,7 +93,8 @@ follows its stub firmware.
    checked once both are built.
 5. **Rebuild.** `vendorfw/` is rebuilt with the new files and every other
    file kept, by path, hash and mode (checked before anything is written).
-   On Broadcom Macs `asahi/all_firmware.tar.gz` gets the macOS trees under
+   On Broadcom Macs `aurora/all_firmware.tar.gz` (or legacy
+   `asahi/all_firmware.tar.gz`) gets the macOS trees under
    `firmware/wifi/` and `firmware/bluetooth/`, so a later rebuild
    (`asahi-fwupdate`) gives the same set.
 6. **Swap.** Both are backed up to `/var/lib/aurora-rollback/wifi-firmware-*`

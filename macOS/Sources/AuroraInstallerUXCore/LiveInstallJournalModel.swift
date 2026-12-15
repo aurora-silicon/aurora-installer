@@ -37,8 +37,19 @@
     /// The preparation step under way, an index into
     /// `PlainLanguage.installPreparationSteps`.
     public private(set) var preparationStep = 0
+    /// Short live detail for the active step, such as APFS resize progress.
+    /// Advisory display text only: it never alters trust-validated journal state.
+    public private(set) var statusDetail: String?
+    /// When the active APFS preparation step ("Making room on the disk") began.
+    public private(set) var makingRoomStartedAt: Date?
 
     public init() {}
+
+    /// Updates the advisory secondary detail shown under the active step.
+    public mutating func updateStatusDetail(_ detail: String?) {
+      let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+      statusDetail = trimmed?.isEmpty == false ? trimmed : nil
+    }
 
     /// Moves the preparation on to `step`. Steps only move forward, so a late
     /// report never undoes a later step.
@@ -100,7 +111,17 @@
         || checkpoints.contains { $0.phase == "preserved_reinstall" }
     }
 
-    public mutating func consume(_ chunk: Data) {
+    /// Whether the active step is making room on the disk (APFS preparation).
+    public var isMakingRoomOnDisk: Bool {
+      let labels = stepLabels
+      let index = stepIndex
+      let fractions = stepFractions
+      guard labels.indices.contains(index) else { return false }
+      let completed = fractions.indices.contains(index) && fractions[index] >= 1
+      return !completed && labels[index] == PlainLanguage.installMakingRoomStep
+    }
+
+    public mutating func consume(_ chunk: Data, at date: Date = Date()) {
       guard !chunk.isEmpty else {
         return
       }
@@ -109,7 +130,7 @@
       } else {
         raw.append(chunk)
       }
-      revalidate()
+      revalidate(at: date)
     }
 
     public mutating func reset() {
@@ -120,6 +141,8 @@
       lastEventName = nil
       feed = []
       preparationStep = 0
+      statusDetail = nil
+      makingRoomStartedAt = nil
       preservesStage1 = false
       updatesBootLoader = false
     }
@@ -179,11 +202,13 @@
         stepLabels: stepLabels,
         feed: feed,
         degraded: degraded,
-        startedAt: startedAt
+        startedAt: startedAt,
+        statusDetail: completion == nil ? statusDetail : nil,
+        makingRoomStartedAt: isMakingRoomOnDisk ? makingRoomStartedAt : nil
       )
     }
 
-    private mutating func revalidate() {
+    private mutating func revalidate(at date: Date) {
       guard raw.last == 0x0A else {
         degraded = true
         return
@@ -199,6 +224,13 @@
       checkpoints = validated.checkpoints
       completion = validated.completion
       rebuildFeed()
+      if isMakingRoomOnDisk {
+        if makingRoomStartedAt == nil {
+          makingRoomStartedAt = date
+        }
+      } else {
+        makingRoomStartedAt = nil
+      }
     }
 
     private mutating func rebuildFeed() {

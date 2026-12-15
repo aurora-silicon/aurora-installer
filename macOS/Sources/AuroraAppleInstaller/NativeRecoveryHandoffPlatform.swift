@@ -269,7 +269,7 @@
       }
       let esp = evidence.installed.populatedPartitions[0]
       let espURL = try mounts.mounted(
-        esp.partitionIdentifier, uuid: esp.partitionUuid, key: "DiskUUID")
+        esp.partitionIdentifier, uuid: esp.partitionUuid, key: "DiskUUID", browsable: false)
       let espTree = try NativeHandoffFileTree(
         espURL, protected: false, owner: environment.owner,
         volumeRoot: true, volumeDevice: esp.partitionIdentifier,
@@ -326,7 +326,10 @@
           }
         }
       }
-      guard try environment.snapshot() == before else {
+      guard
+        NativeUpdateVolumeAdmission.matches(
+          try environment.snapshot(), recorded: before, stubStoreUUID: container.storeUUID)
+      else {
         throw NativeHandoffValidationError.changedLayout
       }
       return NativePreparedRecoveryHandoff(

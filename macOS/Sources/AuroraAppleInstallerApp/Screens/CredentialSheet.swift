@@ -21,6 +21,7 @@ struct CredentialSheet: View {
 
   @State private var input = CredentialInput(username: "")
   @FocusState private var focus: Field?
+  @Environment(\.installerFlavour) private var flavour
 
   private enum Field: Hashable {
     case username
@@ -31,7 +32,8 @@ struct CredentialSheet: View {
     VStack(alignment: .leading, spacing: Space.l) {
       Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
         .font(InstallerTheme.sheetTitle)
-        .foregroundStyle(InstallerTheme.accent)
+        .foregroundStyle(flavour.palette.text.color)
+        .accessibilityAddTraits(.isHeader)
 
       Text(
         isSimulation
@@ -72,10 +74,11 @@ struct CredentialSheet: View {
       if !context.isVerifying, let message = errorMessage {
         HStack(alignment: .top, spacing: Space.s) {
           Image(systemName: "exclamationmark.triangle")
-          Text(message).foregroundStyle(InstallerTheme.danger)
+            .foregroundStyle(flavour.palette.danger.color)
+            .accessibilityHidden(true)
+          Text(message).foregroundStyle(flavour.palette.danger.color)
         }
         .font(InstallerTheme.detail)
-        .foregroundStyle(InstallerTheme.secondaryText)
         .lineSpacing(InstallerTheme.helpLineSpacing)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
@@ -89,7 +92,6 @@ struct CredentialSheet: View {
           }
           .auroraSecondaryButton(size: .large)
           .fixedSize()
-          .focusEffectDisabled()
         }
         Spacer(minLength: 0)
         NativeSpinner().controlSize(.small)
@@ -101,7 +103,6 @@ struct CredentialSheet: View {
           .auroraSecondaryButton(size: .large)
           .fixedSize()
           .keyboardShortcut(.cancelAction)
-          .focusEffectDisabled()
         Button(primaryTitle, action: submit)
           .auroraPrimaryButton(size: .large)
           .fixedSize()
@@ -113,8 +114,8 @@ struct CredentialSheet: View {
     .padding(Space.xl)
     .frame(width: 456)
     .auroraTypography()
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
     .disabled(context.isVerifying)
     .onAppear {
       input.username = isSimulation ? "simulation" : NSUserName()
@@ -166,14 +167,14 @@ struct CredentialSheet: View {
     VStack(alignment: .leading, spacing: Space.xs) {
       Text(label)
         .font(InstallerTheme.control)
-        .foregroundStyle(InstallerTheme.secondaryText)
+        .foregroundStyle(flavour.palette.secondaryText.color)
       content()
         .controlSize(.large)
-        .frame(height: 36)
+        .frame(minHeight: 32)
       if let reason {
         Text(reason)
           .font(InstallerTheme.detail)
-          .foregroundStyle(InstallerTheme.secondaryText)
+          .foregroundStyle(flavour.palette.secondaryText.color)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
