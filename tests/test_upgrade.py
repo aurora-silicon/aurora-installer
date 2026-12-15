@@ -1096,6 +1096,100 @@ class FlowTests(unittest.TestCase):
                                                 "--backup-dir", os.path.join(os.getcwd(), "saved state"),
                                                 "--aurora-bless", os.path.join(os.getcwd(), "./tools/my bless")])
 
+    def test_new_directory_cannot_hide_pending_startup_restore(self):
+        for stop in ("automatic", "cancel", "rollback reply", "selection reply"):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                if stop == "automatic":
+                    env.stub_rcs["policy-retire"] = 1
+                else:
+                    self._run(env, [])
+                if stop in ("automatic", "cancel"):
+                    env.set_boot_fail_on.add("Aurora")
+                run = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    result = run(cmd, **kw)
+                    if ((stop == "rollback reply" and cmd[1] == "rollback")
+                            or (stop == "selection reply" and "--set-boot" in cmd)):
+                        raise KeyboardInterrupt
+                    return result
+
+                error = KeyboardInterrupt if stop.endswith("reply") else UG.Stop
+                with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(error):
+                    self._run(env, [] if stop == "automatic" else ["--cancel"])
+                self.assertFalse(env.journal.exists())
+                state = env.backup_dir / f"{CONTAINER}-state.json"
+                before = state.read_bytes()
+                env.stub_rcs.clear()
+                env.set_boot_fail_on.clear()
+                env.events.clear()
+                if env.default_vol != "Aurora":
+                    env.volumes = "1) *Macintosh HD\n2) Aurora\n"
+                other = Path(tmp) / "second directory"
+                for flags in (["--check"], ["--stage-only"], ["--grow-stub"], []):
+                    with self.assertRaisesRegex(UG.Stop, "previous upgrade"):
+                        self._run(env, [*flags, "--backup-dir", str(other)])
+                    self.assertFalse(other.exists())
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(state.read_bytes(), before)
+                # A stale copy in a different directory cannot finish the original restore.
+                other.mkdir()
+                (other / state.name).write_bytes(before)
+                with self.assertRaisesRegex(UG.Stop, "previous upgrade"):
+                    self._run(env, ["--cancel", "--backup-dir", str(other)])
+                self.assertEqual(env.events, [])
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.events, [] if stop == "selection reply" else [("bless-set", "Aurora")])
+                self.assertFalse(state.exists())
+                env.volumes = "1) Macintosh HD\n2) *Aurora\n"
+                self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_restore_marker_survives_missing_backup_and_sync_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+            state = env.backup_dir / f"{CONTAINER}-state.json"
+            sync = UG.Upgrade.sync_directory
+
+            def fail_marker(directory):
+                if Path(directory) == Path(tmp):
+                    raise OSError("directory sync failed")
+                sync(directory)
+
+            env.events.clear()
+            with mock.patch.object(UG.Upgrade, "sync_directory", side_effect=fail_marker):
+                with self.assertRaisesRegex(UG.Stop, "Cannot record pending"):
+                    self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [("stub", "policy-restore")])
+            self.assertTrue(env.journal.exists())
+            self.assertEqual(marker.readlink(), state.resolve())
+            env.events.clear()
+            saved = env.backup_dir.rename(Path(tmp) / "off line")
+            with self.assertRaisesRegex(UG.Stop, "previous upgrade"):
+                self._run(env, ["--check"])
+            self.assertEqual(env.events, [])
+            saved.rename(env.backup_dir)
+            alias = Path(tmp) / "same directory"
+            alias.symlink_to(env.backup_dir)
+            self.assertEqual(self._run(env, ["--cancel", "--backup-dir", str(alias)])[0], 0)
+            self.assertFalse(marker.is_symlink())
+            self.assertFalse(state.exists())
+
+    def test_restore_marker_never_replaces_another_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+            marker.write_bytes(b"unknown")
+            env.events.clear()
+            with self.assertRaisesRegex(UG.Stop, "Cannot check for a previous upgrade"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [])
+            self.assertEqual(marker.read_bytes(), b"unknown")
+            self.assertTrue(env.journal.exists())
+
     def test_new_upgrade_preserves_unfinished_default_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})

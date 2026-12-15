@@ -793,7 +793,11 @@ class Upgrade:
         self.sync_state_dir()
 
     def sync_state_dir(self):
-        fd = os.open(self.backups, os.O_RDONLY | os.O_DIRECTORY)
+        self.sync_directory(self.backups)
+
+    @staticmethod
+    def sync_directory(directory):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
@@ -1052,7 +1056,44 @@ class Upgrade:
         if src_hash.digest() != dst_hash.digest():
             raise Stop(f"SHA-256 verification failed after copying {src_dev} into {dst_disk}")
 
+    def restore_marker(self):
+        return os.path.join(JOURNAL_DIR, str(uuid.UUID(self.container)).upper() + ".startup-restore")
+
+    def restore_target(self):
+        # Resolve directory aliases, but never redirect recovery via a file link.
+        return os.path.join(os.path.realpath(self.backups), os.path.basename(self.state_path()))
+
+    def check_restore_marker(self, *, resume=False):
+        # Read the link itself. Even an unmounted backup must block a new upgrade.
+        marker = self.restore_marker()
+        try:
+            target = os.readlink(marker)
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            raise Stop(f"Cannot check for a previous upgrade at {marker}. Keep the backups.") from e
+        if resume and target == self.restore_target():
+            return True
+        raise Stop(f"A previous upgrade still needs startup restoration. Check its recovery record "
+                   f"at {target!r}. Use the original --backup-dir for cancellation. Do not restart.")
+
+    def reserve_startup_restore(self, state):
+        # Rollback can remove the journal before the startup selection is back.
+        # Publish the location atomically. Never replace another recovery path.
+        if not state["switched_default"]:
+            return
+        try:
+            try:
+                os.symlink(self.restore_target(), self.restore_marker())
+            except FileExistsError:
+                if not self.check_restore_marker(resume=True):
+                    raise Stop("Startup restoration changed. Keep the backups and do not restart.")
+            self.sync_directory(JOURNAL_DIR)
+        except OSError as e:
+            raise Stop("Cannot record pending startup restoration. Keep the backups and do not restart.") from e
+
     def require_no_recovery_record(self):
+        self.check_restore_marker()
         # A failed default restore leaves state even after the firmware
         # journal is gone. Starting again would lose the original selection.
         try:
@@ -1344,6 +1385,7 @@ class Upgrade:
 
     def rollback_needed(self, state):
         if "policy_digest" not in state:
+            self.reserve_startup_restore(state)
             return True
         journal = self.read_journal(allow_missing=True)
         if journal is None:
@@ -1359,6 +1401,7 @@ class Upgrade:
             self.save_state(state)
         elif not matches_rollback(journal, state["rollback_prefixes"]):
             raise Stop("Cannot match the remaining firmware journal. Keep the backups and do not restart.")
+        self.reserve_startup_restore(state)
         return True
 
     def reconcile_policy(self, state):
@@ -1433,6 +1476,8 @@ class Upgrade:
             self.save_state(state)
         original = state.get("original_default")
         if state.get("switched_default") and original:
+            # Also cover recovery records written before the marker existed.
+            self.reserve_startup_restore(state)
             current = self.get_default_volume() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
@@ -1445,6 +1490,13 @@ class Upgrade:
                         f'to "{original}" ({restore_err}). See the recovery state kept '
                         f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
+            # Keep the record available for retry until the marker is durably gone.
+            if self.check_restore_marker(resume=True):
+                try:
+                    os.unlink(self.restore_marker())
+                    self.sync_directory(JOURNAL_DIR)
+                except OSError as e:
+                    raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
         self.remove_state()
 
     def _rollback_staging(self):
@@ -1556,6 +1608,8 @@ class Upgrade:
     def cancel(self):
         self.check_upgrade_record()
         state = self.load_state()
+        if self.check_restore_marker(resume=True) and not state["switched_default"]:
+            raise Stop("Inconsistent startup restoration record. Keep the backups and do not restart.")
         if state.get("rollback_verified"):
             if "policy_digest" not in state or "policy_action" in state or state.get("retired_policy"):
                 raise Stop("Inconsistent recovery record. Keep the backups and do not restart.")
