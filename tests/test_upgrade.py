@@ -1464,6 +1464,98 @@ class FlowTests(unittest.TestCase):
                 env.volumes = "1) Macintosh HD\n2) *Aurora\n"
                 self.assertEqual(self._run(env, ["--check"])[0], 0)
 
+    def test_cancel_stops_on_a_different_backup_mount_and_retries_on_the_original(self):
+        for stage_only in (False, True):
+            phases = ["load_state", "rollback_needed", "rollback"]
+            if not stage_only:
+                phases.extend(["policy-restore", "set_default_volume"])
+            for phase in phases:
+                with self.subTest(stage_only=stage_only, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, ["--stage-only"] if stage_only else [])
+                    env.events.clear()
+                    saved = Path(tmp) / "original"
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    method = "run" if phase in ("policy-restore", "rollback") else phase
+                    original = getattr(UG.Upgrade, method)
+                    before = []
+
+                    def disconnect(u, *args, **kwargs):
+                        reply = original(u, *args, **kwargs)
+                        if not saved.exists() and (method != "run" or args[0] == phase):
+                            before.extend(env.events)
+                            env.backup_dir.rename(saved)
+                            env.backup_dir.mkdir()
+                            record.write_bytes(b"different disk")
+                        return reply
+
+                    with mock.patch.object(UG.Upgrade, method, disconnect), self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, before)
+                    self.assertEqual(record.read_bytes(), b"different disk")
+                    self.assertTrue((saved / record.name).exists())
+                    if phase == "set_default_volume":
+                        self.assertTrue((Path(tmp) / f"{CONTAINER}.startup-restore").is_symlink())
+                    env.backup_dir.rename(Path(tmp) / "other")
+                    saved.rename(env.backup_dir)
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(record.exists())
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertEqual(env.events.count(("stub", "rollback")), 1)
+
+    def test_cancel_refuses_replaced_record_or_record_in_parent(self):
+        for phase in ("replace", "parent"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.events.clear()
+                path = env.backup_dir / f"{CONTAINER}-state.json"
+                load = UG.Upgrade.load_state
+
+                def replace(u):
+                    state = load(u)
+                    path.rename(path.with_suffix(".saved"))
+                    path.write_bytes(b"another record")
+                    return state
+
+                if phase == "parent":
+                    with self.assertRaisesRegex(UG.Stop, "original --backup-dir"):
+                        self._run(env, ["--cancel", "--backup-dir", str(env.backup_dir / "offline")])
+                    self.assertFalse((env.backup_dir / "offline").exists())
+                else:
+                    with mock.patch.object(UG.Upgrade, "load_state", replace), self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(path.read_bytes(), b"another record")
+                self.assertFalse(env.events)
+                self.assertTrue(env.journal.exists())
+
+    def test_cancel_does_not_redirect_startup_restoration_through_a_changed_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            original = Path(tmp) / "original"
+            other = Path(tmp) / "other"
+            original.mkdir()
+            other.mkdir()
+            env.backup_dir.symlink_to(original)
+            self._run(env, [])
+            env.events.clear()
+            reserve = UG.Upgrade.reserve_startup_restore
+
+            def redirect(u, state):
+                env.backup_dir.unlink()
+                env.backup_dir.symlink_to(other)
+                reserve(u, state)
+
+            with mock.patch.object(UG.Upgrade, "reserve_startup_restore", redirect), self.assertRaises(UG.Stop):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [("stub", "policy-restore")])
+            self.assertFalse((Path(tmp) / f"{CONTAINER}.startup-restore").is_symlink())
+            self.assertFalse(list(other.iterdir()))
+            env.backup_dir.unlink()
+            env.backup_dir.symlink_to(original)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.default_vol, "Aurora")
+
     def test_restore_marker_survives_missing_backup_and_sync_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
