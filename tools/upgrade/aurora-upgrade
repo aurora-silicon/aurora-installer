@@ -711,7 +711,7 @@ class BackupChanged(Stop):
 
 
 class BackupStorage:
-    """Keep the selected directory open across confirmation, copying and staging."""
+    """Keep the selected directory open through staging or cancellation."""
 
     def __init__(self, stack, path):
         if not path:
@@ -913,8 +913,9 @@ class Upgrade:
         return f"{self.backups}/{self.container}-state.json"
 
     def save_state(self, data):
-        directory = self.storage.fd if self.storage else None
-        path = self.state_path() if directory is None else os.path.basename(self.state_path())
+        self.storage.check()
+        directory = self.storage.fd
+        path = os.path.basename(self.state_path())
         tmp = path + ".tmp"
         try:
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
@@ -923,12 +924,11 @@ class Upgrade:
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
+            self.storage.check()
             os.replace(tmp, path, src_dir_fd=directory, dst_dir_fd=directory)
-            if directory is None:
-                self.sync_state_dir()
-            else:
-                sync_backup_directory(directory)
-                self.storage.check()
+            sync_backup_directory(directory)
+            self.storage.files[self.state_path()] = self.storage.stamp(self.state_path())
+            self.storage.check()
         except OSError as e:
             raise BackupChanged(f"Cannot save {self.state_path()}. Keep the backups and do not restart.") from e
 
@@ -955,8 +955,23 @@ class Upgrade:
                    "Keep the backups and journal. Check the original --backup-dir used for staging "
                    "before retrying. Older upgrades without a record need manual review.")
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            if self.storage:
+                # A missing backup directory can leave only its parent open.
+                # Never use a record in that parent to authorize cancellation.
+                if self.storage.parent != self.storage.target:
+                    raise Stop(message)
+                self.storage.check()
+                self.storage.files.setdefault(path, self.storage.stamp(path))
+
+            def open_record(name, flags):
+                if self.storage:
+                    return os.open(os.path.basename(name), flags | os.O_NOFOLLOW, dir_fd=self.storage.fd)
+                return os.open(name, flags)
+
+            with open(path, "r", encoding="utf-8", opener=open_record) as f:
                 state = json.load(f)
+            if self.storage:
+                self.storage.check()
         except (OSError, ValueError) as e:
             raise Stop(message) from e
         # Even the original full upgrade recorded both startup selections and
@@ -985,15 +1000,9 @@ class Upgrade:
 
     def remove_state(self):
         try:
-            if self.storage:
-                self.storage.check()
-                os.unlink(os.path.basename(self.state_path()), dir_fd=self.storage.fd)
-                sync_backup_directory(self.storage.fd)
-            else:
-                os.remove(self.state_path())
-                self.sync_state_dir()
-        except FileNotFoundError:
-            pass
+            self.storage.check()
+            os.unlink(os.path.basename(self.state_path()), dir_fd=self.storage.fd)
+            sync_backup_directory(self.storage.fd)
         except OSError as e:
             raise BackupChanged("Cannot confirm removal of the recovery record. Keep the backups.") from e
 
@@ -1215,7 +1224,9 @@ class Upgrade:
 
     def restore_target(self):
         # Resolve directory aliases, but never redirect recovery via a file link.
-        return os.path.join(os.path.realpath(self.backups), os.path.basename(self.state_path()))
+        # A directory alias can change between reading the record and
+        # publishing this marker. Keep the originally selected location.
+        return os.path.join(self.storage.target, os.path.basename(self.state_path()))
 
     def check_restore_marker(self, *, resume=False):
         # Read the link itself. Even an unmounted backup must block a new upgrade.
@@ -1236,6 +1247,7 @@ class Upgrade:
         # Publish the location atomically. Never replace another recovery path.
         if not state["switched_default"]:
             return
+        self.storage.check()
         try:
             try:
                 os.symlink(self.restore_target(), self.restore_marker())
@@ -1602,6 +1614,7 @@ class Upgrade:
             if self.reconcile_policy(state):
                 state["policy_action"] = "restore"
                 self.save_state(state)
+                self.check_recovery_record(state)
                 if self.run("policy-restore", "--commit") or self.reconcile_policy(state):
                     raise Stop("Could not verify startup policy restoration. Do not restart.")
             state.pop("policy_action")
@@ -1609,6 +1622,7 @@ class Upgrade:
             self.save_state(state)
         elif state.get("retired_policy"):
             # Compatibility with state written before durable rename intents.
+            self.check_recovery_record(state)
             if self.run("policy-restore", "--commit"):
                 raise Stop("could not restore the old startup policy; do not restart; "
                            f"the backups are in {self.backups}")
@@ -1661,6 +1675,7 @@ class Upgrade:
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
             if current != original:
+                self.check_recovery_record(state)
                 try:
                     self.set_default_volume(original)
                 except Stop as restore_err:
@@ -1669,6 +1684,7 @@ class Upgrade:
                         f'to "{original}" ({restore_err}). See the recovery state kept '
                         f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
+            self.check_recovery_record(state)
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
                 try:
@@ -1684,14 +1700,19 @@ class Upgrade:
                        f"the backups are in {self.backups}")
 
     def upgrade(self):
+        with self.backup_storage():
+            return self.prepare_upgrade()
+
+    @contextmanager
+    def backup_storage(self):
         with ExitStack() as stack:
             self.storage = BackupStorage(stack, self.backups)
             try:
-                return self.prepare_upgrade()
+                yield
             finally:
                 self.storage = None
 
-    def check_staging_record(self, state):
+    def check_recovery_record(self, state):
         self.storage.check_writable()
         try:
             saved = self.load_state()
@@ -1737,12 +1758,12 @@ class Upgrade:
         self.storage.check()
         self.save_state(state)
         self.require_default(self.default, staged=True)
-        self.check_staging_record(state)
+        self.check_recovery_record(state)
         if "state: armed" in self.state:
             if self.run("disarm", "--commit"):
                 raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
                            f"Check recovery with `{self.cancel_command()}`.")
-            self.check_staging_record(state)
+            self.check_recovery_record(state)
         failed = self.firmware("--stage", "--commit")
         journal = self.read_journal(allow_missing=bool(failed))
         if journal is not None:
@@ -1752,6 +1773,7 @@ class Upgrade:
             print("\nStaging failed. Checking the original firmware and startup policy.")
             self.check_restored_policy(state)
             if self.rollback_needed(state):
+                self.check_recovery_record(state)
                 self._rollback_staging()
             self.finish_rollback(state)
             if self.grow_plan:
@@ -1759,6 +1781,7 @@ class Upgrade:
                            "layout remain in place. Keep the backups.")
             raise Stop("the upgrade was not made; the old firmware is back")
         if self.stage_only:
+            self.check_recovery_record(state)
             print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
             return 0
         self.require_default(self.default, staged=True)
@@ -1770,7 +1793,7 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.require_default(self.default, staged=True)
-                self.check_staging_record(state)
+                self.check_recovery_record(state)
                 self.set_default_volume(self.fallback)
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
@@ -1779,7 +1802,7 @@ class Upgrade:
             state["policy_action"] = "retire"
             self.save_state(state)
             self.require_default(self.fallback, staged=True)
-            self.check_staging_record(state)
+            self.check_recovery_record(state)
             if (self.run("policy-retire", "--from-this-stub", "--commit")
                     or not self.reconcile_policy(state)):
                 raise Stop("could not prepare the startup policy for Recovery")
@@ -1802,16 +1825,22 @@ class Upgrade:
             # Roll back firmware first so a rollback failure keeps the fallback
             # default selected rather than pointing back at an un-restored stub.
             if self.rollback_needed(state):
+                self.check_recovery_record(state)
                 self._rollback_staging()
             self.finish_rollback(state)
             if self.switch_default:
                 raise Stop("the upgrade was not made; the old firmware and startup volume are back")
             raise Stop("the upgrade was not made; the old firmware is back")
         self.require_default(self.fallback, staged=True)
+        self.check_recovery_record(state)
         print(RECOVERY_STEPS.format(name=self.name, target=TARGET, cancel=self.cancel_command()))
         return 0
 
     def cancel(self):
+        with self.backup_storage():
+            return self.cancel_saved()
+
+    def cancel_saved(self):
         self.check_upgrade_record()
         state = self.load_state()
         if self.check_restore_marker(resume=True) and not state["switched_default"]:
@@ -1824,11 +1853,13 @@ class Upgrade:
         if "policy_action" not in state and not state.get("retired_policy"):
             self.check_restored_policy(state)
         self.restore_policy(state)
-        if self.rollback_needed(state) and self.run("rollback", "--commit"):
-            raise Stop(
-                "could not put the old firmware back; keeping the current default startup volume "
-                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
-            )
+        if self.rollback_needed(state):
+            self.check_recovery_record(state)
+            if self.run("rollback", "--commit"):
+                raise Stop(
+                    "could not put the old firmware back; keeping the current default startup volume "
+                    f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+                )
         self.finish_rollback(state)
         return 0
 
