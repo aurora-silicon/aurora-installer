@@ -689,6 +689,23 @@ def writer_lock():
         os.close(fd)
 
 
+def sync_backup_directory(fd):
+    # FAT can leave a rename and the new file length in separate dirty
+    # directory entries even after fsync on the file and directory.
+    os.fsync(fd)
+    if sys.platform.startswith("linux"):
+        import ctypes
+        try:
+            syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        except AttributeError as e:
+            raise OSError("Cannot sync the backup filesystem") from e
+        syncfs.argtypes = [ctypes.c_int]
+        syncfs.restype = ctypes.c_int
+        if syncfs(fd) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+
 class BackupChanged(Stop):
     """Stop without starting another disk operation on uncertain storage."""
 
@@ -752,6 +769,25 @@ class BackupStorage:
                     raise BackupChanged(message)
         except OSError as e:
             raise BackupChanged(message) from e
+
+    def check_writable(self):
+        # A disconnected disk can still pass cached stat and read checks.
+        # Require a fresh write on the pinned directory before each commit.
+        self.check()
+        name = f".aurora-check-{uuid.uuid4().hex}"
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
+            with os.fdopen(fd, "wb", buffering=0) as probe:
+                try:
+                    if probe.write(b"1") != 1:
+                        raise OSError("Short write to backup storage")
+                    os.fsync(fd)
+                finally:
+                    os.unlink(name, dir_fd=self.fd)
+            sync_backup_directory(self.fd)
+        except OSError as e:
+            raise BackupChanged(f"Cannot write to {self.path}. Keep all backups and do not restart.") from e
+        self.check()
 
 
 class Upgrade:
@@ -891,13 +927,17 @@ class Upgrade:
             if directory is None:
                 self.sync_state_dir()
             else:
-                os.fsync(directory)
+                sync_backup_directory(directory)
                 self.storage.check()
         except OSError as e:
             raise BackupChanged(f"Cannot save {self.state_path()}. Keep the backups and do not restart.") from e
 
     def sync_state_dir(self):
-        self.sync_directory(self.backups)
+        fd = os.open(self.backups, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            sync_backup_directory(fd)
+        finally:
+            os.close(fd)
 
     @staticmethod
     def sync_directory(directory):
@@ -948,12 +988,14 @@ class Upgrade:
             if self.storage:
                 self.storage.check()
                 os.unlink(os.path.basename(self.state_path()), dir_fd=self.storage.fd)
-                os.fsync(self.storage.fd)
+                sync_backup_directory(self.storage.fd)
             else:
                 os.remove(self.state_path())
                 self.sync_state_dir()
         except FileNotFoundError:
             pass
+        except OSError as e:
+            raise BackupChanged("Cannot confirm removal of the recovery record. Keep the backups.") from e
 
     def run_helper(self, cmd, **kw):
         return subprocess.run(cmd, pass_fds=self.writer_fds, **kw)
@@ -1234,7 +1276,7 @@ class Upgrade:
         if current != dump:
             raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
         self.verify_gpt_backup(backup, dump, sync=sync)
-        self.storage.check()
+        self.storage.check_writable()
         check_external_power(growing=True)
 
     def save_gpt_backup(self, path, dump):
@@ -1307,7 +1349,7 @@ class Upgrade:
             if kernel_extent(self.stub) != bounds:
                 raise Stop("Linux still reports a different partition offset or size.")
             self.verify_gpt_backup(backup, dump, sync=False)
-            self.storage.check()
+            self.storage.check_writable()
             self.require_growth_state()
             check_external_power(growing=True)
         except (OSError, subprocess.CalledProcessError, ValueError, Stop) as e:
@@ -1450,7 +1492,7 @@ class Upgrade:
         try:
             self._backup_device(self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst")
             self._backup_device(self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst")
-            os.fsync(self.storage.fd)
+            sync_backup_directory(self.storage.fd)
         except (OSError, subprocess.CalledProcessError) as e:
             raise Stop(f"Cannot finish backups in {self.backups}. Check storage before retrying: {e}") from e
         self.storage.check()
@@ -1650,7 +1692,7 @@ class Upgrade:
                 self.storage = None
 
     def check_staging_record(self, state):
-        self.storage.check()
+        self.storage.check_writable()
         try:
             saved = self.load_state()
         except Stop as e:
