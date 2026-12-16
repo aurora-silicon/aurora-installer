@@ -116,6 +116,10 @@ class StaleGeometry(Refusal):
     pass
 
 
+class PostSwitchMismatch(Refusal):
+    pass
+
+
 class TooBig(Refusal):
     """An encrypted root whose file system doesn't fit the freed space yet."""
 
@@ -1837,7 +1841,8 @@ def _move_one(disk, gpt, part, dst, key, end=None):
         finally:
             dev.close()
     if node_sum != dst_sum:
-        raise Refusal(f"{moved['node']} doesn't read as the copy after the switch; stop and check.")
+        raise PostSwitchMismatch(
+            f"{moved['node']} doesn't read as the copy after the switch; stop and check.")
     print(f"Moved the {what} to byte {dst} (sha256 {dst_sum}).", flush=True)
     return after, dst_sum
 
@@ -2566,6 +2571,9 @@ def main(argv=None):
     except StaleGeometry as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 3 if a.cmd == "initramfs" else 2
+    except PostSwitchMismatch as e:
+        print(f"aurora-whole-disk: {e}", file=sys.stderr)
+        return 4 if a.cmd == "initramfs" else 2
     except (Refusal, OSError) as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 2

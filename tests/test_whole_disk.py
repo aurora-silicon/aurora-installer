@@ -768,6 +768,24 @@ class Initramfs(unittest.TestCase):
         self.assertIn("No removal record", message)
         self.assertEqual(len(self.edits), 4)
 
+    def test_post_switch_root_checksum_mismatch_returns_four(self):
+        direct = wd.Direct
+
+        def mismatching_root(node, write=False):
+            dev = direct(node, write)
+            if node == self.root["node"]:
+                dev.sha256 = lambda off, size: "mismatch"
+            return dev
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_root):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn(f"{self.root['node']} doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(wd.read_record(self.path), self.record)
+        self.assertEqual(wd.read_record(self.done)["phase"], "moving")
+        self.mocks["initramfs_grow"].assert_not_called()
+
     def test_resumes_after_copy_switch_or_growth_failure(self):
         with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
                 self.fail_at(point, "table-esp"))):

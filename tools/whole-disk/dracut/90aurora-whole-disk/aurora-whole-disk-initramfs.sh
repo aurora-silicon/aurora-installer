@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # Dracut sources hooks, including on images where /bin/sh is not Bash.
-/bin/bash <<'AURORA_HOOK' || die "Aurora partition geometry is stale; restart before mounting root."
+/bin/bash <<'AURORA_HOOK' || die "Aurora partition geometry is stale or post-switch verification failed; refusing to mount root."
 aurora_whole_disk_initramfs() {
   local output rc line
   [[ ! -e /run/aurora-whole-disk/initramfs-ran ]] || return 0
@@ -21,6 +21,8 @@ aurora_whole_disk_initramfs() {
   done <<< "$output"
   if (( rc == 3 )); then
     reboot -f
+    return "$rc"
+  elif (( rc == 4 )); then
     return "$rc"
   elif (( rc == 0 )); then
     mkdir -p /run/aurora-whole-disk
