@@ -19,6 +19,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 TOOLS_UPGRADE = REPO / "tools" / "upgrade"
@@ -484,6 +485,68 @@ class OwnerDiscoveryTests(unittest.TestCase):
             job_path.write_text(json.dumps(tampered))
             with self.assertRaises(AO.OwnerError):
                 AO.read_stage1_job(job_path)
+
+
+class JobPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.path = self.directory / "stage1-job.json"
+        self.path.write_bytes(b"prior job")
+
+    def publish(self):
+        return AO._publish_stage1_job(self.directory, b"new job")
+
+    def test_file_sync_failure_keeps_original(self):
+        with patch.object(os, "fsync", side_effect=OSError("storage full")):
+            with self.assertRaisesRegex(AO.OwnerError, "Cannot save"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"prior job")
+        self.assertEqual(list(self.directory.iterdir()), [self.path])
+
+    def test_directory_sync_failure_stops_after_rename(self):
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertEqual(self.path.read_bytes(), b"new job")
+                raise OSError("directory flush failed")
+            self.assertEqual(self.path.read_bytes(), b"prior job")
+
+        with patch.object(os, "fsync", side_effect=sync) as flush:
+            with self.assertRaisesRegex(AO.OwnerError, "Stay in Linux"):
+                self.publish()
+            self.assertEqual(flush.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), b"new job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_syncfs_required_before_publication(self):
+        with patch("ctypes.CDLL", side_effect=OSError("unavailable")):
+            with self.assertRaisesRegex(AO.OwnerError, "No job was written"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"prior job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_volume_flush_failure_stops_handoff(self):
+        with patch("ctypes.CDLL") as libc:
+            libc.return_value.syncfs.return_value = -1
+            with self.assertRaisesRegex(AO.OwnerError, "Stay in Linux"):
+                self.publish()
+            libc.return_value.syncfs.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), b"new job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_compare_all_bytes_after_volume_flush(self):
+        def changed(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
+            self.assertEqual(self.path.read_bytes(), b"new job")
+            self.path.write_bytes(b"new job ")
+            return 0
+
+        with patch("ctypes.CDLL") as libc:
+            libc.return_value.syncfs.side_effect = changed
+            with self.assertRaisesRegex(AO.OwnerError, "saved job differs"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"new job ")
 
 
 class RecoveryEnrolSecurityTests(unittest.TestCase):
@@ -1242,6 +1305,17 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
                         bputil_flags="-nc",
                         compress=True,
                     )
+                    if sys.platform == "linux":
+                        with patch("ctypes.CDLL") as libc, patch("builtins.print") as output:
+                            libc.return_value.syncfs.return_value = -1
+                            with self.assertRaisesRegex(ug.Stop, "Stay in Linux"):
+                                u.stage_owner_job(
+                                    stage1_object="stage1.macho",
+                                    stage1_sha256="b" * 64,
+                                    bputil_flags="-nc",
+                                    compress=True,
+                                )
+                            output.assert_not_called()
                 finally:
                     AO.discover_volume_group_owners = orig_discover
             finally:
