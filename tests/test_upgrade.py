@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -20,15 +21,16 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "upgrade" / "aurora-upgrade"
 
 
-def load_upgrade_module():
-    loader = importlib.machinery.SourceFileLoader("aurora_upgrade", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("aurora_upgrade", loader)
+def load_upgrade_module(path=SCRIPT):
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
 UG = load_upgrade_module()
+progress = load_upgrade_module(REPO / "tests" / "fixtures" / "upgrade_progress.py")
 
 VGID = "49CCA624-02AB-43EA-97CA-88353FCAAE43"
 CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
@@ -2355,6 +2357,92 @@ class FlowTests(unittest.TestCase):
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
             self.assertIn("checks the restore image after growth", text)
+
+
+class ProgressRetryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.upgrade = object.__new__(UG.Upgrade)
+        self.upgrade.backups = tmp.name
+        self.upgrade.container = CONTAINER
+        self.record = Path(self.upgrade.state_path())
+        self.progress = Path(tmp.name) / f"{CONTAINER}.installer-trial"
+        self.upgrade.name = "Aurora"
+        self.upgrade.group = VGID
+        self.upgrade.old = "13.5"
+        self.first = dict(image_attempt="1" * 64, container=CONTAINER, name="Aurora",
+                          switched_default=False, retired_policy=False, group=VGID,
+                          policy_digest="a" * 64, original_default="Rescue", fallback="Rescue")
+        self.second = dict(self.first, image_attempt="2" * 64)
+
+    def test_retry_saved_before_progress(self):
+        self.upgrade.save_state(self.first)
+        original = self.record.stat().st_ino
+        for _ in range(2):
+            progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.stat().st_ino, original)
+        binding = hashlib.sha256(self.record.read_bytes()).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+        with self.assertRaisesRegex(ValueError, "different saved"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertEqual(json.loads(self.record.read_bytes()), self.first)
+
+    def test_stale_progress_cannot_strand_new_state(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        self.upgrade.remove_state()  # Previous fixture left progress behind.
+        with self.assertRaisesRegex(ValueError, "previous progress"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.progress.read_bytes(), original)
+
+    def test_archive_needs_verified_rollback_and_unchanged_progress(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        digest = hashlib.sha256(self.progress.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            progress.archive(self.upgrade, self.progress)
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        self.progress.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            progress.archive(self.upgrade, self.progress)
+        self.assertEqual(self.progress.read_bytes(), b"changed")
+
+    def test_crash_during_archival_then_new_attempt(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        verified = dict(self.first, rollback_verified=True, image_progress=digest)
+        self.upgrade.save_state(verified)
+        for active in (True, False):
+            with self.subTest(active=active):
+                # Lose the reply after linking, then again after unlinking.
+                effects = [KeyboardInterrupt] if active else [None, KeyboardInterrupt]
+                with mock.patch.object(self.upgrade, "sync_directory", side_effect=effects):
+                    with self.assertRaises(KeyboardInterrupt):
+                        progress.archive(self.upgrade, self.progress)
+                self.assertEqual(self.progress.exists(), active)
+                self.assertEqual(self.upgrade.load_state(), verified)
+        archived = progress.archive(self.upgrade, self.progress)
+        self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
+        self.upgrade.remove_state()
+        progress.begin(self.upgrade, self.progress, self.second)
+        self.assertNotEqual(self.progress.read_bytes(), original)
+        self.assertEqual(archived.read_bytes(), original)
+        self.assertEqual(list(archived.parent.glob("*.done")), [archived])
+
+    def test_archive_collision_keeps_both_files(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        other = self.progress.with_name(f"{self.progress.name}.{digest}.done")
+        for content in (b"unexpected", original):
+            other.write_bytes(content)
+            with self.assertRaises(ValueError):
+                progress.archive(self.upgrade, self.progress)
+            self.assertEqual(other.read_bytes(), content)
+            self.assertEqual(self.progress.read_bytes(), original)
 
 
 if __name__ == "__main__":
