@@ -32,7 +32,8 @@ import Foundation
       ("unknown", "unused"), ("allowCustomBootArguments", 1),
       ("allowCustomBootArguments", "true"), ("secureBootKeys", "mine"),
       ("secureBootKeys", true), ("secureBootKeys", "Aurora"), ("secureBootLabKey", "true"),
-      ("secureBootLabKey", 1),
+      ("secureBootLabKey", 1), ("measuredBoot", "on"), ("measuredBoot", 1),
+      ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
     ] as [(String, Any)] {
       var changed = value
       changed[key] = bad
@@ -55,6 +56,15 @@ import Foundation
       chosen["secureBootKeys"] = owner.rawValue
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: chosen))
       precondition(decoded.secureBootKeys == owner)
+    }
+    // Measured boot and enforcing are optional booleans; absent is no policy.
+    precondition(config.measuredBoot == nil && config.secureBootEnforce == nil)
+    for on in [false, true] {
+      var scoped = value
+      scoped["measuredBoot"] = on
+      scoped["secureBootEnforce"] = !on
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
+      precondition(decoded.measuredBoot == on && decoded.secureBootEnforce == !on)
     }
     for allowed in [false, true] {
       var scoped = value

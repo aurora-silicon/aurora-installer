@@ -22,6 +22,10 @@ struct InstallConfiguration: Decodable {
   let secureBootKeys: StartupKeyOwner?
   /// A lab install also trusts Aurora's lab key. Set only by lab tooling.
   let secureBootLabKey: Bool?
+  /// Measured boot and attestation; absent writes no policy, which is off.
+  let measuredBoot: Bool?
+  /// Enforcing startup security; only ever an explicit opt-in.
+  let secureBootEnforce: Bool?
   // Presentation only, from Stage 1. Each is optional and must be a string; a
   // value Recovery doesn't know is ignored, so a cosmetic hint never stops
   // setup. Absent keeps today's look.
@@ -46,11 +50,14 @@ struct InstallConfiguration: Decodable {
     ]
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       Set(object.keys).subtracting([
-        "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey",
+        "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey", "measuredBoot",
+        "secureBootEnforce",
       ]).subtracting(presentationKeys) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
         && (object["secureBootLabKey"] == nil || object["secureBootLabKey"] is Bool)
+        && (object["measuredBoot"] == nil || object["measuredBoot"] is Bool)
+        && (object["secureBootEnforce"] == nil || object["secureBootEnforce"] is Bool)
         && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)
