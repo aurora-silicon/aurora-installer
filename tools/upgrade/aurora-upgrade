@@ -31,7 +31,7 @@ import stat
 import subprocess
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
@@ -689,8 +689,74 @@ def writer_lock():
         os.close(fd)
 
 
+class BackupChanged(Stop):
+    """Stop without starting another disk operation on uncertain storage."""
+
+
+class BackupStorage:
+    """Keep the selected directory open across confirmation, copying and staging."""
+
+    def __init__(self, stack, path):
+        if not path:
+            raise Stop("Choose a nonempty backup directory path.")
+        self.stack = stack
+        self.path = Path(path)
+        self.files = {}
+        # Do not create anything until confirmation. Hold the closest existing
+        # ancestor if the user selected a new directory on an external disk.
+        try:
+            self.parent = self.target = self.path.resolve()
+            while True:
+                try:
+                    self.fd = self.open_dir(self.parent)
+                    break
+                except FileNotFoundError:
+                    if self.parent == self.parent.parent:
+                        raise
+                    self.parent = self.parent.parent
+        except OSError as e:
+            raise Stop(f"Cannot open backup location {path}. Check the original storage.") from e
+
+    def open_dir(self, path, *, parent=None):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        self.stack.callback(os.close, fd)
+        return fd
+
+    def prepare(self):
+        self.check()
+        try:
+            for name in self.target.relative_to(self.parent).parts:
+                os.mkdir(name, mode=0o700, dir_fd=self.fd)
+                os.fsync(self.fd)
+                self.parent /= name
+                self.fd = self.open_dir(name, parent=self.fd)
+                self.check()
+        except OSError as e:
+            raise Stop(f"Cannot create backup directory {self.path}. Check the original storage.") from e
+
+    @staticmethod
+    def stamp(path):
+        s = os.lstat(path)
+        if not stat.S_ISREG(s.st_mode):
+            raise BackupChanged(f"Cannot verify backup file {path}. Keep all backups and do not restart.")
+        return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+    def check(self):
+        message = (f"Backup storage changed at {self.path}. Keep all backups and reconnect the "
+                   "original storage. Check the recovery record before restarting or retrying.")
+        try:
+            if self.path.resolve() != self.target or not os.path.samestat(self.parent.stat(), os.fstat(self.fd)):
+                raise BackupChanged(message)
+            for path, expected in self.files.items():
+                if self.stamp(path) != expected:
+                    raise BackupChanged(message)
+        except OSError as e:
+            raise BackupChanged(message) from e
+
+
 class Upgrade:
     writer_fds = ()
+    storage = None
 
     def __init__(self, a):
         self.tool = a.aurora_stub
@@ -811,15 +877,24 @@ class Upgrade:
         return f"{self.backups}/{self.container}-state.json"
 
     def save_state(self, data):
-        os.makedirs(self.backups, mode=0o700, exist_ok=True)
-        tmp = self.state_path() + ".tmp"
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.state_path())
-        self.sync_state_dir()
+        directory = self.storage.fd if self.storage else None
+        path = self.state_path() if directory is None else os.path.basename(self.state_path())
+        tmp = path + ".tmp"
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            with open(os.open(tmp, flags, 0o600, dir_fd=directory), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path, src_dir_fd=directory, dst_dir_fd=directory)
+            if directory is None:
+                self.sync_state_dir()
+            else:
+                os.fsync(directory)
+                self.storage.check()
+        except OSError as e:
+            raise BackupChanged(f"Cannot save {self.state_path()}. Keep the backups and do not restart.") from e
 
     def sync_state_dir(self):
         self.sync_directory(self.backups)
@@ -870,8 +945,13 @@ class Upgrade:
 
     def remove_state(self):
         try:
-            os.remove(self.state_path())
-            self.sync_state_dir()
+            if self.storage:
+                self.storage.check()
+                os.unlink(os.path.basename(self.state_path()), dir_fd=self.storage.fd)
+                os.fsync(self.storage.fd)
+            else:
+                os.remove(self.state_path())
+                self.sync_state_dir()
         except FileNotFoundError:
             pass
 
@@ -1154,12 +1234,14 @@ class Upgrade:
         if current != dump:
             raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
         self.verify_gpt_backup(backup, dump, sync=sync)
+        self.storage.check()
         check_external_power(growing=True)
 
     def save_gpt_backup(self, path, dump):
         # A previous attempt can leave a valid recovery copy. Never truncate it.
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(os.path.basename(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o600, dir_fd=self.storage.fd)
         except FileExistsError:
             pass
         except OSError as e:
@@ -1225,6 +1307,7 @@ class Upgrade:
             if kernel_extent(self.stub) != bounds:
                 raise Stop("Linux still reports a different partition offset or size.")
             self.verify_gpt_backup(backup, dump, sync=False)
+            self.storage.check()
             self.require_growth_state()
             check_external_power(growing=True)
         except (OSError, subprocess.CalledProcessError, ValueError, Stop) as e:
@@ -1253,6 +1336,7 @@ class Upgrade:
             raise Stop(f"cannot match {self.stub} to its planned geometry in the GPT dump of {disk}")
 
         self.recheck_growth(disk)
+        self.storage.check()
         self.save_gpt_backup(gpt_backup, gpt_dump)
         self.check_growth_inputs(disk, gpt_backup, gpt_dump, sync=True)
         if plan["mode"] == "relocate-and-grow":
@@ -1309,7 +1393,9 @@ class Upgrade:
         return a.digest() == b.digest()
 
     def _backup_device(self, dev, path):
-        if os.path.exists(path):
+        self.storage.check()
+        if os.path.lexists(path):
+            self.storage.files[path] = self.storage.stamp(path)
             print(f"Verifying existing backup {path} ...")
             if not self._verify_backup(dev, path):
                 raise Stop(
@@ -1319,6 +1405,9 @@ class Upgrade:
                     "retry with --backup-dir pointing to a new empty directory. "
                     "Use that same directory for --cancel if needed. No upgrade started."
                 )
+            with open(path, "rb") as f:
+                os.fsync(f.fileno())
+            self.storage.check()
             print(f"Backup           {path} (verified, kept from before)")
             return
         size = int(out("blockdev", "--getsize64", dev))
@@ -1327,28 +1416,44 @@ class Upgrade:
             raise Stop(f"not enough free disk space for a backup in {self.backups}. Nothing was changed.")
         print(f"Backing up {dev} to {path} ...")
         tmp = path + ".part"
-        try:
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        name = os.path.basename(tmp)
+        directory = self.storage.fd
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+        with open(os.open(name, flags, 0o600, dir_fd=directory), "wb") as f:
+            try:
                 with open(dev, "rb") as d:  # zstd refuses a block device's name
                     self.run_helper(["zstd", "-q", "-T0", "-3", "-c"], check=True, stdin=d, stdout=f)
-        except (OSError, subprocess.CalledProcessError) as e:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise Stop(f"could not create backup {path}: {e}. Nothing was changed.")
-        if not self._verify_backup(dev, tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise Stop("the backup does not read back. Nothing was changed.")
-        os.rename(tmp, path)
+                os.fsync(f.fileno())
+                self.storage.check()
+                self.storage.files[tmp] = self.storage.stamp(tmp)
+                if not self._verify_backup(dev, tmp):
+                    raise Stop("the backup does not read back. Nothing was changed.")
+                self.storage.check()
+                os.rename(name, os.path.basename(path), src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                # Only discard a partial copy if it is still the file we wrote.
+                try:
+                    partial = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if os.path.samestat(os.fstat(f.fileno()), partial):
+                        os.unlink(name, dir_fd=directory)
+                except OSError:
+                    pass
+        verified = self.storage.files.pop(tmp)
+        published = self.storage.stamp(path)
+        # Moving the file can update ctime, but must preserve the verified inode.
+        if published[:-1] != verified[:-1]:
+            raise BackupChanged(f"Backup changed during publication at {path}. Keep all backups.")
+        self.storage.files[path] = published
 
     def backup(self):
-        os.makedirs(self.backups, mode=0o700, exist_ok=True)
-        self._backup_device(self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst")
-        self._backup_device(self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst")
+        self.storage.prepare()
+        try:
+            self._backup_device(self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst")
+            self._backup_device(self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst")
+            os.fsync(self.storage.fd)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise Stop(f"Cannot finish backups in {self.backups}. Check storage before retrying: {e}") from e
+        self.storage.check()
 
     def confirm(self):
         if self.stage_only:
@@ -1537,12 +1642,31 @@ class Upgrade:
                        f"the backups are in {self.backups}")
 
     def upgrade(self):
+        with ExitStack() as stack:
+            self.storage = BackupStorage(stack, self.backups)
+            try:
+                return self.prepare_upgrade()
+            finally:
+                self.storage = None
+
+    def check_staging_record(self, state):
+        self.storage.check()
+        try:
+            saved = self.load_state()
+        except Stop as e:
+            raise BackupChanged(str(e)) from e
+        if saved != state:
+            raise BackupChanged("Recovery record changed. Keep the backups and do not restart.")
+
+    def prepare_upgrade(self):
         self.check()
         self.confirm()
+        self.storage.check()
         self.check_upgrade_record()
         self.require_default(self.default)
         check_external_power(growing=bool(self.grow_plan))
         self.backup()
+        self.storage.check()
         self.check_upgrade_record()
         self.require_default(self.default)
         check_external_power(growing=bool(self.grow_plan))
@@ -1568,11 +1692,15 @@ class Upgrade:
             "switched_default": False,
             "retired_policy": False,
         }
+        self.storage.check()
         self.save_state(state)
         self.require_default(self.default, staged=True)
-        if "state: armed" in self.state and self.run("disarm", "--commit"):
-            raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
-                       f"Check recovery with `{self.cancel_command()}`.")
+        self.check_staging_record(state)
+        if "state: armed" in self.state:
+            if self.run("disarm", "--commit"):
+                raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
+                           f"Check recovery with `{self.cancel_command()}`.")
+            self.check_staging_record(state)
         failed = self.firmware("--stage", "--commit")
         journal = self.read_journal(allow_missing=bool(failed))
         if journal is not None:
@@ -1600,6 +1728,7 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.require_default(self.default, staged=True)
+                self.check_staging_record(state)
                 self.set_default_volume(self.fallback)
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
@@ -1608,12 +1737,15 @@ class Upgrade:
             state["policy_action"] = "retire"
             self.save_state(state)
             self.require_default(self.fallback, staged=True)
+            self.check_staging_record(state)
             if (self.run("policy-retire", "--from-this-stub", "--commit")
                     or not self.reconcile_policy(state)):
                 raise Stop("could not prepare the startup policy for Recovery")
             state["policy_action"] = "retired"
             state["retired_policy"] = True
             self.save_state(state)
+        except BackupChanged:
+            raise
         except StartupChanged:
             # Before the first policy check the switch is only an intent.
             # Cancellation must not undo another user's choice of fallback.
