@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -12,7 +13,7 @@ import re
 import shlex
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -20,15 +21,16 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "upgrade" / "aurora-upgrade"
 
 
-def load_upgrade_module():
-    loader = importlib.machinery.SourceFileLoader("aurora_upgrade", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("aurora_upgrade", loader)
+def load_upgrade_module(path=SCRIPT):
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
 UG = load_upgrade_module()
+progress = load_upgrade_module(REPO / "tests" / "fixtures" / "upgrade_progress.py")
 
 VGID = "49CCA624-02AB-43EA-97CA-88353FCAAE43"
 CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
@@ -1118,6 +1120,267 @@ class FlowTests(unittest.TestCase):
             self.assertIn("failed verification", str(ctx.exception))
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
 
+    def test_replaced_storage_never_receives_state_or_reaches_a_commit(self):
+        for phase in ("confirm", "backup", "save_state"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                target = env.backup_dir
+                target.mkdir()
+                disconnected = env.tmp / "disconnected"
+                original = getattr(UG.Upgrade, phase)
+
+                def replace(u, *args, **kwargs):
+                    result = original(u, *args, **kwargs)
+                    target.rename(disconnected)
+                    target.mkdir()
+                    return result
+
+                with mock.patch.object(UG.Upgrade, phase, replace):
+                    with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                        self._run(env, [])
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertFalse(env.events or env.journal.exists())
+                if phase == "save_state":
+                    target.rmdir()
+                    disconnected.rename(target)
+                    rc, _ = self._run(env, ["--cancel"])
+                    self.assertEqual(rc, 0)
+                    self.assertFalse((target / f"{CONTAINER}-state.json").exists())
+
+    def test_retargeted_output_alias_between_copies_stops_the_second_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            source = env.tmp / "first"
+            other = env.tmp / "other"
+            source.mkdir()
+            other.mkdir()
+            env.backup_dir.symlink_to(source)
+            original = UG.Upgrade._backup_device
+
+            def switch(u, *args):
+                result = original(u, *args)
+                env.backup_dir.unlink()
+                env.backup_dir.symlink_to(other)
+                return result
+
+            with mock.patch.object(UG.Upgrade, "_backup_device", switch):
+                with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertEqual(list(other.iterdir()), [])
+            self.assertEqual([p.name for p in source.iterdir()], [f"{CONTAINER}-26.6.2.img.zst"])
+
+    def test_missing_or_replaced_raw_image_stops_before_growth(self):
+        for kind in ("remove", "replace", "append"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                backup = UG.Upgrade.backup
+
+                def change(u):
+                    backup(u)
+                    path = env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst"
+                    if kind == "remove":
+                        path.unlink()
+                    elif kind == "replace":
+                        path.rename(path.with_suffix(".old"))
+                        path.write_bytes(b"different backup")
+                    else:
+                        with path.open("ab") as f:
+                            f.write(b"changed")
+
+                with mock.patch.object(UG.Upgrade, "backup", change):
+                    with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+
+    def test_raw_image_and_directory_sync_failure_stop_before_recovery_record(self):
+        for kind in ("file", "directory"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                sync = os.fsync
+                seen = []
+
+                def fail(fd):
+                    expected = env.backup_dir
+                    if kind == "file":
+                        expected = expected / f"{CONTAINER}-26.6.2.img.zst.part"
+                    if expected.exists() and os.path.samestat(os.fstat(fd), expected.stat()):
+                        seen.append(kind)
+                        raise OSError("simulated storage failure")
+                    sync(fd)
+
+                with mock.patch.object(UG.os, "fsync", fail), self.assertRaises(UG.Stop):
+                    self._run(env, [])
+                self.assertEqual(seen, [kind])
+                self.assertFalse(env.events or env.journal.exists())
+                self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_linux_syncfs_failure_at_publication_stops_before_commit(self):
+        for target in ("images", "gpt", "record"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                grow = target != "record"
+                env = self.cramped_stub(tmp)[0] if grow else FakeEnv(tmp)
+                saved = env.backup_dir
+                seen = []
+
+                def flush(fd):
+                    self.assertTrue(os.path.samestat(os.fstat(fd), saved.stat()))
+                    self.assertEqual(len(list(saved.glob("*.img.zst"))), 2)
+                    if (saved / f"{CONTAINER}-state.json").exists():
+                        seen.append("record")
+                    elif (saved / f"{CONTAINER}-gpt-before-grow.sfdisk").exists():
+                        seen.append("gpt")
+                    else:
+                        seen.append("images")
+                    return -1 if seen[-1] == target else 0
+
+                with mock.patch.object(UG.sys, "platform", "linux"), mock.patch("ctypes.CDLL") as libc, \
+                        mock.patch("ctypes.get_errno", return_value=5):
+                    libc.return_value.syncfs.side_effect = flush
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"] if grow else [])
+                self.assertEqual(seen, ["images"] if target == "images" else ["images", target])
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+
+    def test_fresh_write_failure_with_readable_backups_stops_before_next_commit(self):
+        for phase, stop_at in (("copy", 1), ("gpt", 2), ("resize", 3),
+                               ("stage", 1), ("switch", 2), ("retire", 3)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                grow = phase in ("copy", "gpt", "resize")
+                env = self.cramped_stub(tmp)[0] if grow else FakeEnv(tmp)
+                sync = os.fsync
+                checks = []
+
+                def fail(fd):
+                    for path in env.backup_dir.glob(".aurora-check-*"):
+                        if os.path.samestat(os.fstat(fd), path.stat()):
+                            checks.append(path)
+                            if len(checks) == stop_at:
+                                raise OSError("disk disconnected")
+                    sync(fd)
+
+                with mock.patch.object(UG.os, "fsync", fail), self.assertRaisesRegex(UG.Stop, "Cannot write"):
+                    self._run(env, ["--grow-stub", "--grow-target-mb", "4096"] if grow else [])
+                self.assertEqual(len(checks), stop_at)
+                self.assertFalse(any(env.backup_dir.glob(".aurora-check-*")))
+                self.assertEqual(bool(env.sfdisk_writes), phase == "resize")
+                self.assertFalse(env.apfuse_calls)
+                if phase == "resize":
+                    self.assertEqual([event for event, _ in env.events], ["sfdisk", "partx"])
+                    continue
+                expected = []
+                if phase in ("switch", "retire"):
+                    expected.append(("stub", "update-firmware"))
+                if phase == "retire":
+                    expected.append(("bless-set", "Macintosh HD"))
+                self.assertEqual(env.events, expected)
+
+    def test_write_check_flushes_its_removal_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            sync = UG.sync_backup_directory
+            checked = []
+            opened = os.open
+
+            def track(path, *args, **kw):
+                fd = opened(path, *args, **kw)
+                if str(path).startswith(".aurora-check-"):
+                    checked.append(env.backup_dir / path)
+                return fd
+
+            def fail(fd):
+                if checked:
+                    self.assertFalse(checked[0].exists())
+                    self.assertTrue(os.path.samestat(os.fstat(fd), env.backup_dir.stat()))
+                    raise OSError("cannot flush cleanup")
+                sync(fd)
+
+            with mock.patch.object(UG.os, "open", track), mock.patch.object(UG, "sync_backup_directory", fail):
+                with self.assertRaisesRegex(UG.Stop, "Cannot write"):
+                    self._run(env, ["--stage-only"])
+            self.assertEqual(len(checked), 1)
+            self.assertFalse(env.events)
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_interruption_before_initial_state_reuses_both_backups_via_an_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            with mock.patch.object(UG.Upgrade, "save_state", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            saved = {p.name: p.read_bytes() for p in env.backup_dir.iterdir()}
+            self.assertEqual(len(saved), 2)
+            alias = env.tmp / "same disk"
+            alias.symlink_to(env.backup_dir)
+            self.assertEqual(self._run(env, ["--backup-dir", str(alias)])[0], 0)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual({p.name: p.read_bytes() for p in env.backup_dir.iterdir()}, saved)
+
+    def test_changed_storage_for_new_backup_subdirectory_stops_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir.mkdir()
+            target = env.backup_dir / "new" / "backups"
+            saved = env.tmp / "saved"
+            confirm = UG.Upgrade.confirm
+
+            def disconnect(u):
+                confirm(u)
+                env.backup_dir.rename(saved)
+                env.backup_dir.mkdir()
+
+            with mock.patch.object(UG.Upgrade, "confirm", disconnect):
+                with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                    self._run(env, ["--backup-dir", str(target)])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertFalse(list(env.backup_dir.iterdir()) or list(saved.iterdir()))
+
+    def test_recovery_record_must_match_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            save = UG.Upgrade.save_state
+
+            def changed(u, state):
+                save(u, dict(state, original_default="Changed"))
+
+            with mock.patch.object(UG.Upgrade, "save_state", changed):
+                with self.assertRaisesRegex(UG.Stop, "Recovery record changed"):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_storage_change_after_disarm_stops_firmware_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed"))
+            run = env.fake_run
+            saved = env.tmp / "saved"
+
+            def disconnect(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[:2] == ["aurora-stub", "disarm"]:
+                    env.backup_dir.rename(saved)
+                    env.backup_dir.mkdir()
+                return result
+
+            env.fake_run = disconnect
+            with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                self._run(env, [])
+            self.assertEqual(env.events, [("stub", "disarm")])
+            self.assertFalse(list(env.backup_dir.iterdir()))
+            self.assertTrue((saved / f"{CONTAINER}-state.json").exists())
+
+    def test_new_backup_subdirectories_are_created_only_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            args = ["--backup-dir", str(env.backup_dir / "external" / "copies")]
+            with self.assertRaisesRegex(UG.Stop, "stopped"):
+                self._run(env, args, user_input="no")
+            self.assertFalse(env.backup_dir.exists())
+            self.assertEqual(self._run(env, args)[0], 0)
+            self.assertEqual(self._run(env, [*args, "--cancel"])[0], 0)
+
     def test_upgrade_accepts_verified_reused_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -1298,6 +1561,98 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(state.exists())
                 env.volumes = "1) Macintosh HD\n2) *Aurora\n"
                 self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_cancel_stops_on_a_different_backup_mount_and_retries_on_the_original(self):
+        for stage_only in (False, True):
+            phases = ["load_state", "rollback_needed", "rollback"]
+            if not stage_only:
+                phases.extend(["policy-restore", "set_default_volume"])
+            for phase in phases:
+                with self.subTest(stage_only=stage_only, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, ["--stage-only"] if stage_only else [])
+                    env.events.clear()
+                    saved = Path(tmp) / "original"
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    method = "run" if phase in ("policy-restore", "rollback") else phase
+                    original = getattr(UG.Upgrade, method)
+                    before = []
+
+                    def disconnect(u, *args, **kwargs):
+                        reply = original(u, *args, **kwargs)
+                        if not saved.exists() and (method != "run" or args[0] == phase):
+                            before.extend(env.events)
+                            env.backup_dir.rename(saved)
+                            env.backup_dir.mkdir()
+                            record.write_bytes(b"different disk")
+                        return reply
+
+                    with mock.patch.object(UG.Upgrade, method, disconnect), self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, before)
+                    self.assertEqual(record.read_bytes(), b"different disk")
+                    self.assertTrue((saved / record.name).exists())
+                    if phase == "set_default_volume":
+                        self.assertTrue((Path(tmp) / f"{CONTAINER}.startup-restore").is_symlink())
+                    env.backup_dir.rename(Path(tmp) / "other")
+                    saved.rename(env.backup_dir)
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(record.exists())
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertEqual(env.events.count(("stub", "rollback")), 1)
+
+    def test_cancel_refuses_replaced_record_or_record_in_parent(self):
+        for phase in ("replace", "parent"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                env.events.clear()
+                path = env.backup_dir / f"{CONTAINER}-state.json"
+                load = UG.Upgrade.load_state
+
+                def replace(u):
+                    state = load(u)
+                    path.rename(path.with_suffix(".saved"))
+                    path.write_bytes(b"another record")
+                    return state
+
+                if phase == "parent":
+                    with self.assertRaisesRegex(UG.Stop, "original --backup-dir"):
+                        self._run(env, ["--cancel", "--backup-dir", str(env.backup_dir / "offline")])
+                    self.assertFalse((env.backup_dir / "offline").exists())
+                else:
+                    with mock.patch.object(UG.Upgrade, "load_state", replace), self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(path.read_bytes(), b"another record")
+                self.assertFalse(env.events)
+                self.assertTrue(env.journal.exists())
+
+    def test_cancel_does_not_redirect_startup_restoration_through_a_changed_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            original = Path(tmp) / "original"
+            other = Path(tmp) / "other"
+            original.mkdir()
+            other.mkdir()
+            env.backup_dir.symlink_to(original)
+            self._run(env, [])
+            env.events.clear()
+            reserve = UG.Upgrade.reserve_startup_restore
+
+            def redirect(u, state):
+                env.backup_dir.unlink()
+                env.backup_dir.symlink_to(other)
+                reserve(u, state)
+
+            with mock.patch.object(UG.Upgrade, "reserve_startup_restore", redirect), self.assertRaises(UG.Stop):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [("stub", "policy-restore")])
+            self.assertFalse((Path(tmp) / f"{CONTAINER}.startup-restore").is_symlink())
+            self.assertFalse(list(other.iterdir()))
+            env.backup_dir.unlink()
+            env.backup_dir.symlink_to(original)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_restore_marker_survives_missing_backup_and_sync_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2316,7 +2671,9 @@ class FlowTests(unittest.TestCase):
                     expected = expected / f"{CONTAINER}-gpt-before-grow.sfdisk"
 
                 def fail(fd):
-                    if expected.exists() and os.path.samestat(os.fstat(fd), expected.stat()):
+                    # Skip the earlier sync of the two raw backup images.
+                    if ((env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk").exists()
+                            and expected.exists() and os.path.samestat(os.fstat(fd), expected.stat())):
                         seen.append(target)
                         raise OSError("sync failed")
                     return sync(fd)
@@ -2329,7 +2686,7 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
 
     def test_changes_during_copy_stop_before_partition_update(self):
-        for event in ("unplug", "charge", "default", "journal", "record", "state", "dump", "backup"):
+        for event in ("unplug", "charge", "default", "journal", "record", "state", "dump", "backup", "raw"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
                 env, _, _ = self.cramped_stub(tmp)
                 env.chassis.write_bytes(b"laptop\0")
@@ -2358,6 +2715,8 @@ class FlowTests(unittest.TestCase):
                         state.write_text("pending")
                     elif event == "dump":
                         env.sfdisk_dump += "# changed\n"
+                    elif event == "raw":
+                        (env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst").unlink()
                     else:
                         backup.write_text("changed")
 
@@ -2460,6 +2819,115 @@ class FlowTests(unittest.TestCase):
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
             self.assertIn("checks the restore image after growth", text)
+
+
+class ProgressRetryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.upgrade = object.__new__(UG.Upgrade)
+        self.upgrade.backups = tmp.name
+        self.attempt = ExitStack()
+        self.addCleanup(self.attempt.close)
+        self.start_attempt()
+        self.upgrade.container = CONTAINER
+        self.record = Path(self.upgrade.state_path())
+        self.progress = Path(tmp.name) / f"{CONTAINER}.installer-trial"
+        self.upgrade.name = "Aurora"
+        self.upgrade.group = VGID
+        self.upgrade.old = "13.5"
+        self.first = dict(image_attempt="1" * 64, container=CONTAINER, name="Aurora",
+                          switched_default=False, retired_policy=False, group=VGID,
+                          policy_digest="a" * 64, original_default="Rescue", fallback="Rescue")
+        self.second = dict(self.first, image_attempt="2" * 64)
+
+    def start_attempt(self):
+        # A new invocation must not inherit checks on a removed record.
+        self.attempt.close()
+        storage = getattr(self.upgrade, "backup_storage", nullcontext)
+        self.attempt.enter_context(storage())
+
+    def test_failed_progress_sync_can_resume_saved_attempt(self):
+        self.upgrade.save_state(self.first)
+        saved = self.record.read_bytes()
+        with mock.patch.object(progress.os, "fsync", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                progress.begin(self.upgrade, self.progress, self.first)
+        self.assertFalse(self.progress.exists())
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.read_bytes(), saved)
+        binding = hashlib.sha256(saved).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+
+    def test_retry_saved_before_progress(self):
+        self.upgrade.save_state(self.first)
+        original = self.record.stat().st_ino
+        for _ in range(2):
+            progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.stat().st_ino, original)
+        binding = hashlib.sha256(self.record.read_bytes()).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+        with self.assertRaisesRegex(ValueError, "different saved"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertEqual(json.loads(self.record.read_bytes()), self.first)
+
+    def test_stale_progress_cannot_strand_new_state(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        self.upgrade.remove_state()  # Previous fixture left progress behind.
+        with self.assertRaisesRegex(ValueError, "previous progress"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.progress.read_bytes(), original)
+
+    def test_archive_needs_verified_rollback_and_unchanged_progress(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        digest = hashlib.sha256(self.progress.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            progress.archive(self.upgrade, self.progress)
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        self.progress.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            progress.archive(self.upgrade, self.progress)
+        self.assertEqual(self.progress.read_bytes(), b"changed")
+
+    def test_crash_during_archival_then_new_attempt(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        verified = dict(self.first, rollback_verified=True, image_progress=digest)
+        self.upgrade.save_state(verified)
+        for active in (True, False):
+            with self.subTest(active=active):
+                # Lose the reply after linking, then again after unlinking.
+                effects = [KeyboardInterrupt] if active else [None, KeyboardInterrupt]
+                with mock.patch.object(self.upgrade, "sync_directory", side_effect=effects):
+                    with self.assertRaises(KeyboardInterrupt):
+                        progress.archive(self.upgrade, self.progress)
+                self.assertEqual(self.progress.exists(), active)
+                self.assertEqual(self.upgrade.load_state(), verified)
+        archived = progress.archive(self.upgrade, self.progress)
+        self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
+        self.upgrade.remove_state()
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.second)
+        self.assertNotEqual(self.progress.read_bytes(), original)
+        self.assertEqual(archived.read_bytes(), original)
+        self.assertEqual(list(archived.parent.glob("*.done")), [archived])
+
+    def test_archive_collision_keeps_both_files(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        other = self.progress.with_name(f"{self.progress.name}.{digest}.done")
+        for content in (b"unexpected", original):
+            other.write_bytes(content)
+            with self.assertRaises(ValueError):
+                progress.archive(self.upgrade, self.progress)
+            self.assertEqual(other.read_bytes(), content)
+            self.assertEqual(self.progress.read_bytes(), original)
 
 
 if __name__ == "__main__":
