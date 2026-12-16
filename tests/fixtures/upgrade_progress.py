@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 from pathlib import Path
 
 
@@ -36,10 +37,13 @@ def begin(upgrade, path, state):
     binding = hashlib.sha256(saved).hexdigest()
     initial = f"test-v1 {binding} - -\n".encode()
     if progress is None:
-        with path.open("xb") as stream:
+        # A failed flush must not leave an empty active file blocking retry.
+        # Publish without replacing any other writer's progress.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as stream:
             stream.write(initial)
             stream.flush()
             os.fsync(stream.fileno())
+            os.link(stream.name, path)
     elif progress != initial:
         raise ValueError("progress already advanced or changed")
     else:

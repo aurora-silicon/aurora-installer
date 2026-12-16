@@ -13,7 +13,7 @@ import re
 import shlex
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -2365,6 +2365,9 @@ class ProgressRetryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.upgrade = object.__new__(UG.Upgrade)
         self.upgrade.backups = tmp.name
+        self.attempt = ExitStack()
+        self.addCleanup(self.attempt.close)
+        self.start_attempt()
         self.upgrade.container = CONTAINER
         self.record = Path(self.upgrade.state_path())
         self.progress = Path(tmp.name) / f"{CONTAINER}.installer-trial"
@@ -2375,6 +2378,25 @@ class ProgressRetryTests(unittest.TestCase):
                           switched_default=False, retired_policy=False, group=VGID,
                           policy_digest="a" * 64, original_default="Rescue", fallback="Rescue")
         self.second = dict(self.first, image_attempt="2" * 64)
+
+    def start_attempt(self):
+        # A new invocation must not inherit checks on a removed record.
+        self.attempt.close()
+        storage = getattr(self.upgrade, "backup_storage", nullcontext)
+        self.attempt.enter_context(storage())
+
+    def test_failed_progress_sync_can_resume_saved_attempt(self):
+        self.upgrade.save_state(self.first)
+        saved = self.record.read_bytes()
+        with mock.patch.object(progress.os, "fsync", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                progress.begin(self.upgrade, self.progress, self.first)
+        self.assertFalse(self.progress.exists())
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.read_bytes(), saved)
+        binding = hashlib.sha256(saved).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
 
     def test_retry_saved_before_progress(self):
         self.upgrade.save_state(self.first)
@@ -2426,6 +2448,7 @@ class ProgressRetryTests(unittest.TestCase):
         archived = progress.archive(self.upgrade, self.progress)
         self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
         self.upgrade.remove_state()
+        self.start_attempt()
         progress.begin(self.upgrade, self.progress, self.second)
         self.assertNotEqual(self.progress.read_bytes(), original)
         self.assertEqual(archived.read_bytes(), original)
