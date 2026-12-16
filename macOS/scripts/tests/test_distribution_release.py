@@ -17,7 +17,7 @@ spec.loader.exec_module(module)
 def delivery_model(profile, run="41"):
     """A model of the published development delivery lineage."""
     repository = {"fedora": "fedora-aurora", "arch": "alarm-aurora", "nixos": "nixos-aurora",
-                  "omarchy": "omarchy-aurora", "debian": "debian-aurora"}[profile.split("-")[0]]
+                  "omarchy": "omarchy-aurora", "debian": "debian-aurora", "ubuntu": "ubuntu-aurora"}[profile.split("-")[0]]
     name = f"{profile}-build-{run}.zip"
     return {"status": "enabled", "installationProfile": profile, "evidenceRevision": f"image-build-{run}",
             "payloadArtifact": {"sourceURL": f"https://github.com/aurora-silicon/{repository}/releases/download/"
@@ -106,13 +106,12 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True)
         self.assertEqual(json.loads((output / "catalog.json").read_text())["channel"], "testing")
 
-    def create_stable_catalogs(self):
-        tag = "v0.1.0-alpha.23"
+    def create_stable_catalogs(self, tag="v0.1.0-alpha.23"):
         # Every delivered profile, Debian included, needs its Stable catalog.
         for profile in module.PROFILES + module.DEBIAN_PROFILES:
             directory = self.profiles / profile
             stable = directory / "channels/stable"
-            stable.mkdir(parents=True)
+            stable.mkdir(parents=True, exist_ok=True)
             catalog = json.loads((directory / "catalog.json").read_bytes())
             catalog.update(channel="stable", sequence=2)
             catalog["installer"] = {
@@ -177,6 +176,28 @@ class DistributionReleaseTests(unittest.TestCase):
                 ValueError, "Stable catalog names a different installer release"):
             module.prepare(self.profiles, output, sealed=True, stable_release_tag="v0.1.0-alpha.22")
         self.assertFalse(output.exists())
+
+    def test_stable_default_accepts_final_rc_and_alpha_release_tags(self):
+        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.1.0-alpha.28"):
+            with self.subTest(tag=tag):
+                self.create_stable_catalogs(tag=tag)
+                output = self.root / f"output-{tag}"
+                with patch.object(module, "ROOT", self.root):
+                    module.prepare(self.profiles, output, sealed=True, stable_release_tag=tag)
+                catalog = json.loads((output / "Profiles/fedora-gnome/catalog.json").read_text())
+                self.assertEqual(
+                    catalog["installer"]["downloadURL"],
+                    "https://github.com/aurora-silicon/aurora-installer/releases/tag/" + tag,
+                )
+
+    def test_stable_default_refuses_invalid_release_tags(self):
+        for tag in ("v0.1.0-alpha.0", "v0.1.0-rc.0", "v0.1.0-beta.1", "0.1.0", "v0.1.0-", "v0.1"):
+            with self.subTest(tag=tag):
+                output = self.root / f"output-invalid-{tag}"
+                with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
+                        ValueError, "invalid Stable installer release tag"):
+                    module.prepare(self.profiles, output, sealed=True, stable_release_tag=tag)
+                self.assertFalse(output.exists())
 
     def test_a_delivery_signed_for_another_channel_emits_no_release(self):
         for channel in ("stable", "rc", "edge", "", 5):
@@ -273,6 +294,36 @@ class DistributionReleaseTests(unittest.TestCase):
         with patch.object(module, "ROOT", self.root):
             module.prepare(self.profiles, output, sealed=True)
         self.assertEqual({entry.name for entry in (output / "Profiles").iterdir()}, set(module.PROFILES))
+
+    def test_ubuntu_profiles_are_included_when_present_and_require_both(self):
+        import hashlib, shutil
+        fingerprint = "sha256:" + hashlib.sha256(self.public).hexdigest()
+        for profile in module.UBUNTU_PROFILES:
+            directory = self.profiles / profile
+            directory.mkdir(parents=True)
+            descriptor = {"schema_version": 3, "default_channel": "testing", "trust_root_fingerprint": fingerprint,
+                          "helper_mach_service_name": "invalid.example.installer.helper",
+                          "helper_code_signing_requirement": 'identifier "invalid.example.installer.helper"',
+                          "channels": {channel: {"catalog_url": "https://delivery.invalid/native/Profiles/"
+                                                 + profile + "/channels/" + ("edge-alpha" if channel == "edge" else channel) + "/catalog.signed.json"}
+                                       for channel in ("stable", "rc", "testing", "edge")}}
+            (directory / "release.json").write_text(json.dumps(descriptor))
+            (directory / "trust-root.ed25519.pub").write_bytes(self.public)
+            (directory / "catalog.json").write_text(json.dumps({
+                "schemaVersion": 5, "channel": "testing", "sequence": 1, "models": [delivery_model(profile)]}))
+            self.sign(directory)
+        output = self.root / "output"
+        with patch.object(module, "ROOT", self.root):
+            module.prepare(self.profiles, output, sealed=True)
+        self.assertEqual({entry.name for entry in (output / "Profiles").iterdir()},
+                         set(module.PROFILES) | set(module.DEBIAN_PROFILES) | set(module.UBUNTU_PROFILES))
+        self.assertEqual(module.UBUNTU_PROFILES, ("ubuntu-gnome", "ubuntu-minimal"))
+        shutil.rmtree(output)
+        shutil.rmtree(self.profiles / "ubuntu-minimal")
+        with patch.object(module, "ROOT", self.root):
+            with self.assertRaisesRegex(ValueError, "missing ubuntu-minimal"):
+                module.prepare(self.profiles, output, sealed=True)
+        self.assertFalse(output.exists())
 
     def test_engine_pinning_catalogs_emit_no_release(self):
         directory = self.profiles / "fedora-kde"
@@ -557,6 +608,174 @@ class DistributionReleaseTests(unittest.TestCase):
                 with patch.object(module, "ROOT", self.root), self.assertRaises(error):
                     module.prepare(self.profiles, output, sealed=True)
                 self.assertFalse(output.exists())
+
+
+def extract_workflow_step_run(workflow_path, step_name):
+    lines = workflow_path.read_text().splitlines()
+    marker = f"- name: {step_name}"
+    for index, line in enumerate(lines):
+        if line.strip() == marker:
+            step_indent = len(line) - len(line.lstrip())
+            for run_index in range(index + 1, len(lines)):
+                current = lines[run_index]
+                if current.strip() and (len(current) - len(current.lstrip())) <= step_indent:
+                    break
+                if current.strip() == "run: |":
+                    body_indent = None
+                    script = []
+                    for body_line in lines[run_index + 1:]:
+                        if body_line.strip():
+                            indent = len(body_line) - len(body_line.lstrip())
+                            if body_indent is None:
+                                body_indent = indent
+                            if indent < body_indent:
+                                break
+                            script.append(body_line[body_indent:])
+                        elif body_indent is not None:
+                            script.append("")
+                    return "\n".join(script) + "\n"
+    raise AssertionError(f"missing workflow step run block: {step_name}")
+
+
+class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
+    WORKFLOW = Path(__file__).resolve().parents[3] / ".github/workflows/native-installer-dmg.yml"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        uname_shim = self.bin / "uname"
+        uname_shim.write_text("#!/bin/sh\necho arm64\n")
+        uname_shim.chmod(0o755)
+        self.gh_log = self.root / "gh-args.json"
+        gh_shim = self.bin / "gh"
+        gh_shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(os.environ['GH_ARGS_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
+        )
+        gh_shim.chmod(0o755)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_step(self, step_name, env, cwd=None):
+        script = extract_workflow_step_run(self.WORKFLOW, step_name)
+        merged_env = os.environ.copy()
+        merged_env["PATH"] = f"{self.bin}:{merged_env.get('PATH', '')}"
+        merged_env["GH_ARGS_LOG"] = str(self.gh_log)
+        merged_env.update(env)
+        return subprocess.run(
+            ["bash", "-c", script],
+            cwd=cwd or self.root,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_validate_immutable_inputs_accepts_final_rc_and_alpha_tags(self):
+        for release_tag, stable_tag in (
+            ("v0.1.0", ""),
+            ("v0.1.0-rc.1", ""),
+            ("v0.1.0-alpha.28", ""),
+            ("v0.1.0", "v0.1.0"),
+            ("v0.1.0", "v0.1.0-rc.1"),
+            ("v0.1.0-rc.2", "v0.1.0-alpha.28"),
+        ):
+            with self.subTest(release_tag=release_tag, stable_tag=stable_tag):
+                result = self.run_step("Validate immutable inputs", {
+                    "PROFILES_REVISION": "a" * 40,
+                    "APP_VERSION": "0.1.0",
+                    "RELEASE_TAG": release_tag,
+                    "STABLE_RELEASE_TAG": stable_tag,
+                    "LOCAL_PAYLOAD_TEST": "false",
+                    "PUBLISH_RELEASE": "true",
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_validate_immutable_inputs_rejects_bad_or_mismatched_tags(self):
+        cases = (
+            ("0.1.0", "v0.1.0-alpha.0", ""),
+            ("0.1.0", "v0.1.0-rc.0", ""),
+            ("0.1.0", "v0.1.0-beta.1", ""),
+            ("0.1.0", "0.1.0", ""),
+            ("0.2.0", "v0.1.0", ""),
+            ("0.1.0", "v0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-rc.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0", "0.1.0"),
+        )
+        for app_version, release_tag, stable_tag in cases:
+            with self.subTest(app_version=app_version, release_tag=release_tag, stable_tag=stable_tag):
+                result = self.run_step("Validate immutable inputs", {
+                    "PROFILES_REVISION": "a" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "STABLE_RELEASE_TAG": stable_tag,
+                    "LOCAL_PAYLOAD_TEST": "false",
+                    "PUBLISH_RELEASE": "true",
+                })
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
+        cases = (
+            ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
+            ("0.1.0", "v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
+            ("0.1.0", "v0.1.0", False, "Aurora Installer 0.1.0"),
+            ("0.2.0", "v0.2.0-alpha.1", True, "Aurora Installer 0.2.0 Alpha 1"),
+        )
+        for app_version, release_tag, expect_prerelease, expected_title in cases:
+            with self.subTest(release_tag=release_tag):
+                workdir = self.root / f"pub-{release_tag}"
+                (workdir / "download").mkdir(parents=True)
+                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                if self.gh_log.exists():
+                    self.gh_log.unlink()
+                result = self.run_step("Publish the notarized installer release", {
+                    "GH_TOKEN": "stub",
+                    "PROFILES_REVISION": "b" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "GITHUB_SHA": "c" * 40,
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
+                    "GITHUB_RUN_ID": "12345",
+                }, cwd=workdir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = json.loads(self.gh_log.read_text())
+                self.assertEqual(argv[:4], ["release", "create", release_tag, "download/AuroraInstaller.dmg"])
+                self.assertEqual("--prerelease" in argv, expect_prerelease)
+                title_index = argv.index("--title")
+                self.assertEqual(argv[title_index + 1], expected_title)
+
+    def test_publish_step_rejects_invalid_or_mismatched_tags(self):
+        for app_version, release_tag in (
+            ("0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0-rc.0"),
+            ("0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "0.1.0"),
+            ("0.2.0", "v0.1.0"),
+        ):
+            with self.subTest(app_version=app_version, release_tag=release_tag):
+                workdir = self.root / f"bad-{app_version}-{release_tag}"
+                (workdir / "download").mkdir(parents=True)
+                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                if self.gh_log.exists():
+                    self.gh_log.unlink()
+                result = self.run_step("Publish the notarized installer release", {
+                    "GH_TOKEN": "stub",
+                    "PROFILES_REVISION": "b" * 40,
+                    "APP_VERSION": app_version,
+                    "RELEASE_TAG": release_tag,
+                    "GITHUB_SHA": "c" * 40,
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
+                    "GITHUB_RUN_ID": "12345",
+                }, cwd=workdir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists())
 
 
 if __name__ == "__main__":

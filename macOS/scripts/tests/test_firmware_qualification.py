@@ -74,10 +74,13 @@ class FirmwareQualificationTests(unittest.TestCase):
             for board, proof in experimental.items():
                 self.assertIn(board, supported, build + ' ' + board)
                 self.assertIn('apple,' + board, caution, build + ' ' + board)
-                self.assertEqual(self.policy['devices'][board], {'expert': False, 'minimum': '27.2'})
+                device = self.policy['devices'][board]
+                self.assertFalse(device['expert'])
+                if device.get('defaultMinimum', device['minimum']) != '27.2':
+                    self.assertEqual(device['requiredDefaultBuild'], build, board)
                 self.assertEqual(proof['qualification'], 'not_hardware_qualified')
                 chip = proof['manifest_identity']['chip_id']
-                self.assertIn(chip, ('0x6030', '0x6041', '0x6050', '0x8112', '0x8132', '0x8142', '0x8152'), board)
+                self.assertIn(str(int(chip, 16)), self.policy['chipMinimum'], board)
                 self.assertIn(proof['device_tree'],
                               ['arch/arm64/boot/dts/apple/t' + chip[2:] + '-' + board + suffix + '.dts'
                                for suffix in ('', '-fw27')])
@@ -88,12 +91,62 @@ class FirmwareQualificationTests(unittest.TestCase):
                 self.assertRegex(proof['manifest_identity']['board_id'], r'^0x[0-9a-f]{2}$')
 
     def test_experimental_admission_keeps_the_verified_source_pin(self):
-        expected = {'j415': '0x2e', 'j493': '0x2a', 'j516s': '0x06', 'j616c': '0x06',
-                    'j704': '0x22', 'j714c': '0x0a', 'j714s': '0x08', 'j716c': '0x0e',
-                    'j716s': '0x0c', 'j773g': '0x2a', 'j775c': '0x10', 'j775d': '0x12', 'j813': '0x24',
-                    'j815': '0x26', 'j873g': '0x24', 'j873s': '0x02'}
+        expected = {
+            'j180d': '0x08',
+            'j293': '0x24',
+            'j314c': '0x08',
+            'j314s': '0x08',
+            'j316c': '0x0a',
+            'j316s': '0x0a',
+            'j375c': '0x04',
+            'j375d': '0x0c',
+            'j414c': '0x04',
+            'j414s': '0x04',
+            'j415': '0x2e',
+            'j416c': '0x06',
+            'j416s': '0x06',
+            'j433': '0x28',
+            'j434': '0x2a',
+            'j456': '0x28',
+            'j457': '0x2a',
+            'j474s': '0x02',
+            'j475c': '0x0a',
+            'j475d': '0x0a',
+            'j493': '0x2a',
+            'j504': '0x22',
+            'j514c': '0x44',
+            'j514m': '0x44',
+            'j516c': '0x46',
+            'j516m': '0x46',
+            'j516s': '0x06',
+            'j575c': '0x02',
+            'j575d': '0x44',
+            'j604': '0x22',
+            'j613': '0x30',
+            'j614c': '0x04',
+            'j614s': '0x04',
+            'j616c': '0x06',
+            'j623': '0x24',
+            'j624': '0x26',
+            'j704': '0x22',
+            'j714c': '0x0a',
+            'j714s': '0x08',
+            'j715': '0x2e',
+            'j716c': '0x0e',
+            'j716s': '0x0c',
+            'j773g': '0x2a',
+            'j773s': '0x02',
+            'j775c': '0x10',
+            'j775d': '0x12',
+            'j815': '0x26',
+            'j873g': '0x24',
+            'j873s': '0x02',
+        }
         record = self.record['pins']['26B123']
-        self.assertEqual(set(record['boards']), {'j274', 'j313', 'j413', 'j473', 'j514s', 'j616s'})
+        self.assertEqual(
+            set(record['boards']),
+            {'j274', 'j313', 'j413', 'j473', 'j514s', 'j615', 'j616s', 'j700', 'j713', 'j813'},
+        )
         self.assertEqual({board: proof['manifest_identity']['board_id']
                           for board, proof in record['experimental_boards'].items()}, expected)
         pin = self.pinned['26B123']['pin']
@@ -103,6 +156,17 @@ class FirmwareQualificationTests(unittest.TestCase):
         oled = next(entry for entry in self.policy['firmware']
                     if '26B8125' in entry['sourceURL'])
         self.assertEqual(set(oled['models']), {'k114c', 'k114s', 'k116c', 'k116s'})
+
+    def test_every_supported_mac_has_one_required_default_on_272(self):
+        devices = self.policy['devices']
+        supported = {item[6:] for item in json.loads(SUPPORTED.read_text())['supported']}
+        rows = [f for f in self.policy['firmware'] if f['version'] == '27.2' and not f['expert']]
+        self.assertCountEqual([b for row in rows for b in row['models']], sorted(supported))
+        for row in rows:
+            for board in row['models']:
+                device = devices[board]
+                if device.get('defaultMinimum', device['minimum']) != '27.2':
+                    self.assertEqual(device['requiredDefaultBuild'], row['pin']['build'], board)
 
     def test_the_27_2_pin_is_last_so_it_wins_where_it_qualifies(self):
         # Selection keeps the last compatible entry in source order.

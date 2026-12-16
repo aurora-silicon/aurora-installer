@@ -61,265 +61,343 @@
           "24608": "13.1",
           "24609": "13.1",
           "24610": "13.4",
-          "24624": "14.8.3",
-          "24625": "14.8.3",
-          "24628": "14.8.3",
-          "24626": "26.6",
-          "24640": "26.6",
-          "24641": "26.6",
-          "24656": "27.2",
+          "24624": "14.1",
+          "24625": "14.1",
+          "24626": "15.3.2",
+          "24628": "14.1",
+          "24640": "15.1",
+          "24641": "15.1",
+          "24656": "26.3.1",
           "33027": "11.0",
           "33042": "12.4",
-          "33058": "14.8.3",
-          "33074": "26.6",
-          "33088": "26.6",
-          "33090": "26.6",
+          "33058": "13.7.8",
+          "33074": "15.1",
+          "33088": "26.3.1",
+          "33090": "26.0.1",
           "33106": "27.0"
         },
         "devices": {
           "j180d": {
             "expert": false,
-            "minimum": "13.4"
+            "minimum": "13.4",
+            "requiredDefaultBuild": "26B123"
           },
           "j274": {
             "expert": false,
-            "minimum": "11.0"
+            "minimum": "11.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j293": {
             "expert": false,
-            "minimum": "11.0"
+            "minimum": "11.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j313": {
             "expert": false,
-            "minimum": "11.0"
+            "minimum": "11.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j314c": {
             "expert": false,
-            "minimum": "12.0"
+            "minimum": "12.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j314s": {
             "expert": false,
-            "minimum": "12.0"
+            "minimum": "12.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j316c": {
             "expert": false,
-            "minimum": "12.0"
+            "minimum": "12.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j316s": {
             "expert": false,
-            "minimum": "12.0"
+            "minimum": "12.0",
+            "requiredDefaultBuild": "26B123"
           },
           "j375c": {
             "expert": false,
-            "minimum": "12.3"
+            "minimum": "12.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j375d": {
             "expert": false,
-            "minimum": "12.3"
+            "minimum": "12.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j413": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "12.4"
           },
           "j414c": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "13.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j414s": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "13.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j415": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "13.4"
           },
           "j416c": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "13.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j416s": {
             "expert": false,
-            "minimum": "13.2"
+            "minimum": "13.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j433": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "13.7.8",
+            "requiredDefaultBuild": "26B123"
           },
           "j434": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "13.7.8",
+            "requiredDefaultBuild": "26B123"
           },
           "j456": {
             "expert": false,
-            "minimum": "11.3"
+            "minimum": "11.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j457": {
             "expert": false,
-            "minimum": "11.3"
+            "minimum": "11.3",
+            "requiredDefaultBuild": "26B123"
           },
           "j473": {
-            "expert": false,
-            "minimum": "27.2"
-          },
-          "j474s": {
+            "defaultMinimum": "27.2",
             "expert": false,
             "minimum": "13.2"
           },
+          "j474s": {
+            "expert": false,
+            "minimum": "13.2",
+            "requiredDefaultBuild": "26B123"
+          },
           "j475c": {
             "expert": false,
-            "minimum": "13.4"
+            "minimum": "13.4",
+            "requiredDefaultBuild": "26B123"
           },
           "j475d": {
             "expert": false,
-            "minimum": "13.4"
+            "minimum": "13.4",
+            "requiredDefaultBuild": "26B123"
           },
           "j493": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "12.4"
           },
           "j504": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "13.7.8",
+            "requiredDefaultBuild": "26B123"
           },
           "j514c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.1"
           },
           "j514m": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j514s": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j516c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.1"
           },
           "j516m": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j516s": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "14.1"
           },
           "j575c": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.3.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j575d": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.3.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j604": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j613": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.4",
+            "requiredDefaultBuild": "26B123"
           },
           "j614c": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j614s": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j615": {
+            "defaultMinimum": "14.8.3",
             "expert": false,
-            "minimum": "14.8.3"
+            "minimum": "14.4",
+            "requiredDefaultBuild": "26B123"
           },
           "j616c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "15.1"
           },
           "j616s": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "15.1"
           },
           "j623": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j624": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j700": {
+            "defaultMinimum": "26.6",
             "expert": false,
-            "minimum": "26.6"
+            "minimum": "26.3.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j704": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.0.1"
           },
           "j713": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.3.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j714c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j714s": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j715": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.3.2",
+            "requiredDefaultBuild": "26B123"
           },
           "j716c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j716s": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j773g": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "15.1"
           },
           "j773s": {
+            "defaultMinimum": "26.6.2",
             "expert": false,
-            "minimum": "26.6.2"
+            "minimum": "15.1",
+            "requiredDefaultBuild": "26B123"
           },
           "j775c": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "27.0"
           },
           "j775d": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "27.0"
           },
           "j804": {
             "expert": false,
             "minimum": "27.2"
           },
           "j813": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j815": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "26.3.1"
           },
           "j833ct": {
             "expert": false,
             "minimum": "27.2"
           },
           "j873g": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "27.0"
           },
           "j873s": {
+            "defaultMinimum": "27.2",
             "expert": false,
-            "minimum": "27.2"
+            "minimum": "27.0"
           },
           "k114c": {
             "expert": false,
@@ -469,22 +547,59 @@
             "minimumMacOS": "27.2",
             "minimumRecovery": "26.2.123.0.0,0",
             "models": [
+              "j180d",
               "j274",
+              "j293",
               "j313",
+              "j314c",
+              "j314s",
+              "j316c",
+              "j316s",
+              "j375c",
+              "j375d",
               "j413",
+              "j414c",
+              "j414s",
               "j415",
+              "j416c",
+              "j416s",
+              "j433",
+              "j434",
+              "j456",
+              "j457",
               "j473",
+              "j474s",
+              "j475c",
+              "j475d",
               "j493",
+              "j504",
+              "j514c",
+              "j514m",
               "j514s",
+              "j516c",
+              "j516m",
               "j516s",
+              "j575c",
+              "j575d",
+              "j604",
+              "j613",
+              "j614c",
+              "j614s",
+              "j615",
               "j616c",
               "j616s",
+              "j623",
+              "j624",
+              "j700",
               "j704",
+              "j713",
               "j714c",
               "j714s",
+              "j715",
               "j716c",
               "j716s",
               "j773g",
+              "j773s",
               "j775c",
               "j775d",
               "j813",

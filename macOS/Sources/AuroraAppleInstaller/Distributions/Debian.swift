@@ -3,8 +3,8 @@ extension DistributionDescriptor {
   /// Aurora with a factual description. The tile shows the Debian Open Use
   /// Logo only to say what the entry installs, never as Aurora's branding.
   public static let debian = DistributionDescriptor(
-    distribution: .debian, title: "Aurora, based on Debian testing", shortTitle: "Debian",
-    tileSubtitle: "Testing", desktops: [.kde, .gnome, .minimal],
+    distribution: .debian, title: "Aurora, based on Debian testing", shortTitle: "Debian Testing",
+    desktops: [.kde, .gnome, .minimal],
     noticeMarkdown:
       "Aurora, based on Debian testing, is not provided or endorsed by the Debian project. "
       + "Debian is a registered trademark owned by Software in the Public Interest, Inc.",

@@ -3,10 +3,13 @@ import hashlib
 import gzip
 import importlib.util
 import json
+import os
 import re
 from pathlib import Path
 import plistlib
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -104,6 +107,212 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['partitions'][0]['volume_id'], '0xA1B2C3D4')
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
+
+    def uefi_boot_files(self):
+        # Exercise both lookup paths. The Neo takes the fallback, while the
+        # remaining execute-window Macs have a board-specific confined file.
+        directory = self.bundle / 'esp/m1n1'
+        members = []
+        for board in M4_OR_LATER:
+            name = 'boot-ctxr.bin' if board == 'j700' else f'boot-ctxr-{board}.bin'
+            (directory / name).write_bytes((directory / f'boot-{board}.bin').read_bytes())
+            members.append('esp/m1n1/' + name)
+        return sorted(members)
+
+    def test_uefi_preview_needs_no_os_images_and_qualifies_no_machine(self):
+        self.uefi_boot_files()
+        for name in ('image.json', 'boot.img', 'root.img', 'esp/EFI/BOOT/BOOTAA64.EFI'):
+            (self.bundle / name).unlink()
+        output = self.root / 'preview'
+        payload.assemble_uefi_only(self.bundle, output)
+        metadata = output / 'installer-data-uefi-only.json'
+        template, = json.loads(metadata.read_text())['os_list']
+        self.assertEqual(template['omarchy_target'], 'apple-silicon-uefi-only')
+        self.assertEqual(template['installation_profile'], 'uefi-only')
+        self.assertEqual(template['layout_kind'], 'uefi-only-v1')
+        self.assertEqual(template['aurora_stage1']['qualified_machines'], {})
+        partition, = template['partitions']
+        self.assertEqual([partition[key] for key in ('name', 'type', 'format', 'source', 'size')],
+                         ['EFI', 'EFI', 'fat', 'esp', '524288000B'])
+        self.assertIs(partition.get('expand', False), False)
+        self.assertNotIn('image', partition)
+        self.assertEqual(template['package'], 'uefi-only.zip')
+        self.assertFalse((output / 'delivery.json').exists())
+        preview = json.loads((output / 'preview.json').read_text())
+        self.assertEqual(preview['artifacts'], {
+            path.name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            for path in (metadata, output / template['package'])})
+        os.utime(self.bundle / 'esp/m1n1/boot.bin', (0, 0))
+        other = self.root / 'second'
+        payload.assemble_uefi_only(self.bundle, other)
+        self.assertEqual(json.loads((other / 'preview.json').read_text()), preview)
+        with self.assertRaises(ValueError):
+            payload.assemble_uefi_only(self.bundle, output)
+
+    def test_uefi_preview_never_completes_a_partial_bundle_in_place(self):
+        self.common_with_missing_oled()
+        manifest = (self.bundle / 'stage2.json').read_bytes()
+        self.assert_uefi_refused()
+        self.assertEqual((self.bundle / 'stage2.json').read_bytes(), manifest)
+        self.assertFalse(list((self.bundle / 'esp/m1n1').glob('boot-*k*.bin')))
+
+    def test_uefi_preview_copies_only_the_declared_boot_files_and_icon(self):
+        confined = self.uefi_boot_files()
+        self.write_secure_stage_one_macho()
+        (self.bundle / 'esp/m1n1/boot-j274.bin').write_bytes(b'undeclared')
+        (self.bundle / 'esp/aurora/notes.txt').write_bytes(b'unrelated')
+        output = self.root / 'preview'
+        payload.assemble_uefi_only(self.bundle, output)
+        template, = json.loads((output / 'installer-data-uefi-only.json').read_text())['os_list']
+        boards = json.loads((self.bundle / 'stage2.json').read_text())['boards']
+        members = {board: record['member'] for board, record in boards.items()}
+        self.assertEqual(template['aurora_stage2']['board_members'], members)
+        self.assertEqual(template['aurora_macho_boot'], {
+            'kind': 'padded-ctxr-v1', 'stage1_member': 'esp/aurora/stage1.macho',
+            'confined_members': confined})
+        files = ['esp/aurora/stage1.bin', 'esp/aurora/stage1.macho', 'esp/m1n1/boot.bin',
+                 *confined, *members.values()]
+        with zipfile.ZipFile(output / template['package']) as archive:
+            self.assertCountEqual(archive.namelist(), ['aurora-volume.icns', *files])
+            self.assertEqual(archive.read(template['icon']),
+                             (payload.ROOT / 'Packaging/DistributionIcons/aurora.icns').read_bytes())
+            for name in files:
+                self.assertEqual(archive.read(name), (self.bundle / name).read_bytes(), name)
+
+    def assert_uefi_refused(self):
+        output = self.root / 'preview'
+        with self.assertRaises(ValueError):
+            payload.assemble_uefi_only(self.bundle, output)
+        self.assertFalse(output.exists())
+
+    def test_uefi_preview_rejects_incomplete_or_mismatched_boot_files(self):
+        self.uefi_boot_files()
+        for name in ('stage2.json', 'esp/aurora/stage1.bin', 'esp/aurora/stage1.macho',
+                     'esp/m1n1/boot.bin', 'esp/m1n1/boot-j700.bin', 'esp/m1n1/boot-ctxr.bin'):
+            path = self.bundle / name
+            original = path.read_bytes()
+            with self.subTest(missing=name):
+                path.unlink()
+                self.assert_uefi_refused()
+            with self.subTest(empty=name):
+                path.write_bytes(b'')
+                self.assert_uefi_refused()
+            path.write_bytes(original)
+        for name in ('esp/aurora/stage1.bin', 'esp/m1n1/boot.bin', 'esp/m1n1/boot-j700.bin'):
+            path = self.bundle / name
+            original = path.read_bytes()
+            with self.subTest(mismatched=name):
+                path.write_bytes(b'x' * len(original))
+                self.assert_uefi_refused()
+            path.write_bytes(original)
+
+    def test_uefi_preview_checks_the_confined_file_selected_for_each_board(self):
+        self.uefi_boot_files()
+        directory = self.bundle / 'esp/m1n1'
+        for name in ('boot-ctxr-j713.bin', 'boot-ctxr.bin'):
+            with self.subTest(member=name):
+                path = directory / name
+                original = path.read_bytes()
+                path.write_bytes((directory / 'boot-j614s.bin').read_bytes())
+                self.assert_uefi_refused()
+                path.write_bytes(original)
+        (directory / 'boot-ctxr-j713.bin').write_bytes(device_tree(['apple,j713', 'apple,t6040']))
+        self.assert_uefi_refused()
+
+    def test_uefi_preview_rejects_missing_or_older_chip_on_required_execute_window_boards(self):
+        self.uefi_boot_files()
+        directory = self.bundle / 'esp/m1n1'
+        manifest_path = self.bundle / 'stage2.json'
+        original_manifest = manifest_path.read_text()
+        shared = directory / 'boot-ctxr.bin'
+        original_shared = shared.read_bytes()
+
+        # Required execute-window boards (J700 via shared fallback, and J713
+        # via dedicated or shared lookup): with or without the shared confined
+        # file, a missing or older chip compatible must be refused before
+        # checking the selected confined file.
+        for board, use_j700_dedicated in (('j700', False), ('j713', True)):
+            stage2 = directory / f'boot-{board}.bin'
+            original_stage2 = stage2.read_bytes()
+            dedicated_board = directory / f'boot-ctxr-{board}.bin'
+            original_dedicated_board = dedicated_board.read_bytes() if dedicated_board.exists() else None
+            j700_dedicated = directory / 'boot-ctxr-j700.bin'
+            if use_j700_dedicated:
+                j700_dedicated.write_bytes((directory / 'boot-j700.bin').read_bytes())
+                dedicated_board.unlink()
+            for compatibles in (
+                ['apple,' + board, 'apple,arm-platform'],
+                ['apple,' + board, 'apple,t8103', 'apple,arm-platform'],
+            ):
+                for keep_shared in (False, True):
+                    with self.subTest(board=board, compatibles=compatibles, keep_shared=keep_shared):
+                        stage2.write_bytes(
+                            f'dedicated-stage-two-fixture-{board}'.encode() + device_tree(compatibles)
+                        )
+                        manifest = json.loads(original_manifest)
+                        manifest['boards'][board + 'ap'].update(
+                            bytes=stage2.stat().st_size, sha256=payload.digest(stage2)
+                        )
+                        manifest_path.write_text(json.dumps(manifest))
+                        if keep_shared:
+                            shared.write_bytes(original_shared)
+                        else:
+                            shared.unlink(missing_ok=True)
+                        output = self.root / 'preview'
+                        with self.assertRaisesRegex(ValueError, f'execute-window chip for {board}'):
+                            payload.assemble_uefi_only(self.bundle, output)
+                        self.assertFalse(output.exists())
+            stage2.write_bytes(original_stage2)
+            shared.write_bytes(original_shared)
+            j700_dedicated.unlink(missing_ok=True)
+            if original_dedicated_board is not None:
+                dedicated_board.write_bytes(original_dedicated_board)
+            manifest_path.write_text(original_manifest)
+
+        # A supported pre-M4 board in stage2.json is not required to carry an execute-window chip.
+        self.write_neo_stage_two(boards=M4_OR_LATER + ('j71', 'j274', 'j999'))
+        self.uefi_boot_files()
+        output = self.root / 'preview-with-m1'
+        payload.assemble_uefi_only(self.bundle, output)
+        self.assertTrue((output / 'preview.json').is_file())
+
+    def test_uefi_preview_keeps_output_outside_the_source(self):
+        self.uefi_boot_files()
+        alias = self.root / 'esp-link'
+        alias.symlink_to(self.bundle / 'esp', target_is_directory=True)
+        for directory in (self.bundle, self.bundle / 'esp', alias):
+            with self.subTest(directory=directory):
+                with self.assertRaises(ValueError):
+                    payload.assemble_uefi_only(self.bundle, directory / 'preview')
+                self.assertFalse((directory / 'preview').exists())
+
+    def test_uefi_preview_rejects_linked_boot_directories(self):
+        self.uefi_boot_files()
+        for name in ('esp', 'esp/aurora', 'esp/m1n1'):
+            path = self.bundle / name
+            moved = path.rename(self.root / path.name)
+            path.symlink_to(moved, target_is_directory=True)
+            with self.subTest(directory=name):
+                self.assert_uefi_refused()
+            path.unlink()
+            moved.rename(path)
+
+    def test_uefi_preview_cli_rejects_distribution_options(self):
+        self.uefi_boot_files()
+        output = self.root / 'preview'
+        command = [sys.executable, SCRIPT, '--uefi-only-bundle', self.bundle, '--output', output]
+        for option in (['--filesystems', self.bundle], ['--recovery-app', self.app],
+                       ['--release-id', 'fixture'], ['--reuse-payload']):
+            with self.subTest(option=option):
+                result = subprocess.run(command + option, capture_output=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(output.exists())
+        result = subprocess.run([sys.executable, SCRIPT, '--filesystems', self.bundle, '--output', output],
+                                capture_output=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(output.exists())
+        subprocess.run(command, capture_output=True, check=True)
+        self.assertTrue((output / 'preview.json').is_file())
 
     def assembled(self, name):
         output = self.root / name
@@ -374,11 +583,12 @@ class DistributionPayloadTests(unittest.TestCase):
             'aurora_stage1']['qualified_machines']
         caution = supported_models.stage1_caution()
         t6050 = {'apple,' + board for board in payload.T6050_STAGE2_REQUIRED}
-        self.assertEqual(set(caution), t6050 | {'apple,j575d', 'apple,j614s', 'apple,j604', 'apple,j623',
-                                        'apple,j624', 'apple,j715', 'apple,j773g', 'apple,j614c',
-                                        'apple,j616c', 'apple,j773s', 'apple,j575c', 'apple,j516s', 'apple,j813',
-                                        'apple,j873g', 'apple,j704', 'apple,j815', 'apple,j804', 'apple,j833ct',
-                                        'apple,j415', 'apple,j493'})
+        firmware = json.loads((SCRIPT.parent / 'firmware-qualification.json').read_text())
+        experimental = firmware['pins']['26B123']['experimental_boards']
+        self.assertEqual(set(caution), t6050 | {'apple,' + b for b in experimental}
+                         | {'apple,j804', 'apple,j833ct', 'apple,j813'})
+        for board, versions in qualified.items():
+            self.assertIn('27.2', versions, board)
         for identifier in list(caution) + ['apple,j314s', 'apple,j316s', 'apple,j314c', 'apple,j316c',
                                            'apple,j375c', 'apple,j375d']:
             self.assertIn(identifier.removeprefix('apple,') + 'ap', qualified)
@@ -398,6 +608,11 @@ class DistributionPayloadTests(unittest.TestCase):
         for board in ('j413', 'j415', 'j473', 'j493'):
             self.assertIn('27.2', qualified[board + 'ap'])
         self.assertIn('27.2', qualified['j514sap'])
+        self.assertIn('27.2', qualified['j514cap'])
+        self.assertIn('27.2', qualified['j516cap'])
+        # The 15-inch M3 and 13-inch M4 MacBook Airs require the pinned 27.2 (26B123) stub.
+        self.assertIn('27.2', qualified['j615ap'])
+        self.assertIn('27.2', qualified['j713ap'])
         self.assertIn('27.2', qualified['j516sap'])
         self.assertIn('27.2', qualified['j616cap'])
         self.assertIn('27.2', qualified['j616sap'])
@@ -457,8 +672,9 @@ class DistributionPayloadTests(unittest.TestCase):
         observed = {}
         provenance = json.loads((payload.ROOT / 'Packaging/DistributionIcons/provenance.json').read_text())['icons']
         for distribution, layout in [('fedora', 'fedora'), ('arch', 'alarm'), ('nixos', 'nixos'), ('omarchy', 'alarm'),
-                                     ('debian', 'debian')]:
-            for desktop in (('hyprland',) if distribution == 'omarchy' else ('kde', 'gnome', 'minimal')):
+                                     ('debian', 'debian'), ('ubuntu', 'ubuntu')]:
+            desktops = ('hyprland',) if distribution == 'omarchy' else (('gnome', 'minimal') if distribution == 'ubuntu' else ('kde', 'gnome', 'minimal'))
+            for desktop in desktops:
                 profile = distribution + '-' + desktop
                 self.image.update(installation_profile=profile, layout_kind=layout + '-btrfs-v1')
                 (self.bundle / 'image.json').write_text(json.dumps(self.image))
@@ -497,6 +713,26 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['default_os_name'], 'Aurora, based on Debian testing')
         self.assertEqual(metadata['name'], 'Aurora, based on Debian testing (gnome)')
         self.assertEqual(metadata['layout_kind'], 'debian-btrfs-v1')
+
+    def test_ubuntu_profiles_require_the_ubuntu_layout(self):
+        for layout in ('debian-btrfs-v1', 'alarm-btrfs-v1', 'ubuntu-ext4-v1'):
+            self.image.update(installation_profile='ubuntu-gnome', layout_kind=layout)
+            (self.bundle / 'image.json').write_text(json.dumps(self.image))
+            with self.assertRaisesRegex(ValueError, 'incompatible filesystem layout'):
+                payload.assemble(self.bundle, self.app, self.root / layout, release_id='fixture')
+        for profile in ('ubuntu-kde', 'ubuntu-hyprland'):
+            self.image.update(installation_profile=profile, layout_kind='ubuntu-btrfs-v1')
+            (self.bundle / 'image.json').write_text(json.dumps(self.image))
+            with self.assertRaisesRegex(ValueError, 'unknown installation profile'):
+                payload.assemble(self.bundle, self.app, self.root / profile, release_id='fixture')
+        self.image.update(installation_profile='ubuntu-minimal', layout_kind='ubuntu-btrfs-v1')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'ubuntu-minimal'
+        payload.assemble(self.bundle, self.app, output, release_id='fixture')
+        metadata = json.loads((output / 'installer-data-ubuntu-minimal.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['default_os_name'], 'Aurora, based on Ubuntu 26.04')
+        self.assertEqual(metadata['name'], 'Aurora, based on Ubuntu 26.04 (minimal)')
+        self.assertEqual(metadata['layout_kind'], 'ubuntu-btrfs-v1')
 
     def test_resume_rejects_an_icon_from_another_distribution(self):
         from unittest.mock import patch

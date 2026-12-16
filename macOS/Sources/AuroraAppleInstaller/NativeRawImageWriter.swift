@@ -117,6 +117,11 @@
           UInt64(bytes.count) <= expected - received
         else { throw NativeRawImageError.invalidImage }
         received += UInt64(bytes.count)
+        if pending.isEmpty, bytes.count >= (1 << 20), bytes.count % 4096 == 0 {
+          try write(bytes, copied)
+          copied += UInt64(bytes.count)
+          return
+        }
         pending.append(bytes)
         try drain(force: false)
       }
@@ -133,9 +138,15 @@
         while pending.count >= (force ? 4096 : 1 << 20) {
           let count = min(4 << 20, pending.count - pending.count % 4096)
           guard count > 0 else { break }
-          try write(Data(pending.prefix(count)), copied)
-          copied += UInt64(count)
-          pending.removeFirst(count)
+          if count == pending.count {
+            try write(pending, copied)
+            copied += UInt64(count)
+            pending.removeAll(keepingCapacity: true)
+          } else {
+            try write(Data(pending.prefix(count)), copied)
+            copied += UInt64(count)
+            pending.removeFirst(count)
+          }
         }
       }
     }

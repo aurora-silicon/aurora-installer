@@ -48,16 +48,20 @@ struct InstallerLogView: View {
           ForEach(InstallerLogFilter.allCases) { Text($0.title).tag($0) }
         }
         .labelsHidden()
+        .accessibilityLabel("Log level filter")
         .pickerStyle(.menu)
         .fixedSize()
         Spacer(minLength: 12)
         InstallerLogSearchField(text: $search)
           .frame(width: 220)
         Button("Save…") { save(visible) }
+          .buttonStyle(.bordered)
+          .keyboardShortcut("s", modifiers: .command)
           .disabled(visible.isEmpty)
       }
       .padding(.horizontal, Space.m)
       .padding(.vertical, Space.s)
+      .background(.bar)
       Divider()
       InstallerLogTextView(entries: visible, search: search)
       Divider()
@@ -73,15 +77,22 @@ struct InstallerLogView: View {
     HStack(spacing: Space.s) {
       Text(
         visible == store.entries.count
-          ? "\(store.entries.count) lines" : "\(visible) of \(store.entries.count) lines")
+          ? "\(store.entries.count) lines" : "\(visible) of \(store.entries.count) lines"
+      )
+      .monospacedDigit()
       if !store.running.isEmpty {
         Divider().frame(height: 12)
-        ProgressView().controlSize(.mini)
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-          Text(Self.running(store.running, now: context.date))
-            .lineLimit(1)
-            .truncationMode(.tail)
+        HStack(spacing: Space.xs) {
+          ProgressView().controlSize(.mini).accessibilityHidden(true)
+          TimelineView(.periodic(from: .now, by: 1)) { context in
+            Text(Self.running(store.running, now: context.date))
+              .monospacedDigit()
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
       }
       Spacer(minLength: 8)
       if let url = store.file?.url {
@@ -93,6 +104,7 @@ struct InstallerLogView: View {
             .truncationMode(.middle)
         }
         .buttonStyle(.link)
+        .pointerStyle(.link)
         .help("Show the log file in Finder")
       }
     }
@@ -100,6 +112,7 @@ struct InstallerLogView: View {
     .foregroundStyle(.secondary)
     .padding(.horizontal, Space.m)
     .padding(.vertical, Space.xs)
+    .background(.bar)
   }
 
   /// `Running: helper/diskutil#21 (4 s), aurora.img.zst (1 min 02 s)`.
@@ -148,6 +161,7 @@ private struct InstallerLogSearchField: NSViewRepresentable {
     field.sendsSearchStringImmediately = true
     field.delegate = context.coordinator
     field.controlSize = .regular
+    field.setAccessibilityLabel("Search log")
     return field
   }
 
@@ -232,8 +246,9 @@ struct InstallerLogTextView: NSViewRepresentable {
   }
 
   static func text(_ entries: ArraySlice<InstallerLogEntry>, search: String) -> NSAttributedString {
-    let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-    let bold = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+    let fontSize = NSFont.preferredFont(forTextStyle: .caption1).pointSize
+    let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    let bold = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
     let paragraph = NSMutableParagraphStyle()
     // Wrapped lines start under the message, not under the time.
     let indent = (String(repeating: " ", count: 14 + sourceWidth + 1) as NSString)

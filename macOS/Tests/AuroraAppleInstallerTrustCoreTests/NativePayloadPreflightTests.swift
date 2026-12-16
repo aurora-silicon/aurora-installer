@@ -102,9 +102,14 @@
       for desktop in ["kde", "gnome", "minimal"] {
         try await validate(layout: "debian-btrfs-v1", profile: "debian-" + desktop)
       }
+      for desktop in ["gnome", "minimal"] {
+        try await validate(layout: "ubuntu-btrfs-v1", profile: "ubuntu-" + desktop)
+      }
       for (layout, profile) in [
         ("debian-btrfs-v1", "debian-hyprland"), ("debian-btrfs-v1", "arch-kde"),
         ("alarm-btrfs-v1", "debian-kde"), ("debian-ext4-v1", "debian-kde"),
+        ("ubuntu-btrfs-v1", "ubuntu-kde"), ("ubuntu-btrfs-v1", "ubuntu-hyprland"),
+        ("ubuntu-btrfs-v1", "debian-gnome"), ("debian-btrfs-v1", "ubuntu-gnome"),
       ] {
         do {
           try await validate(layout: layout, profile: profile)

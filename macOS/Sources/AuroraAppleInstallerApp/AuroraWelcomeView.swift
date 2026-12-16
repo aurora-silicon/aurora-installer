@@ -1,5 +1,6 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
+import AuroraInstallerUXCore
 import SwiftUI
 
 /// The chooser's fixed geometry. The page column is 640 points wide at every
@@ -16,7 +17,15 @@ enum DistributionChooserLayout {
   /// The tile name's room: the tile less its inner padding on both sides.
   static let tileTextWidth = tileWidth - 2 * Space.s
   static let desktopColumns = 3
+  static let desktopCardSpacing = Space.l
+  static let desktopCardWidth =
+    (columnWidth - desktopCardSpacing * CGFloat(desktopColumns - 1)) / CGFloat(desktopColumns)
   static let coordinateSpace = "distribution-chooser"
+  /// The hero card's height range: it grows into the room the window
+  /// gives the first screen, up to this, and the card with its chip row is
+  /// centred in any room left, so its text half never shows an empty band.
+  static let heroMinHeight: CGFloat = 180
+  static let heroMaxHeight: CGFloat = 260
 }
 
 struct AuroraWelcomeView: View {
@@ -24,18 +33,17 @@ struct AuroraWelcomeView: View {
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
   /// Developer mode may add distributions that aren't ready for everyone.
-  var distributions: [AuroraDistribution]
+  var distributions: [DistributionDescriptor]
   var onContinue: () -> Void
   /// Reports laid-out frames by identifier, for layout tests.
   private var onLayoutFrame: ((String, CGRect) -> Void)?
-  @State private var contentHeight: CGFloat = .infinity
   @FocusState private var focusedTile: Int?
   @FocusState private var focusedDesktop: AuroraDesktop?
 
   init(
     selection: Binding<AuroraInstallationSelection>, device: MacHeaderDisplay = .unknown,
     channel: ReleaseChannel? = nil,
-    distributions: [AuroraDistribution] = AuroraDistribution.installable,
+    distributions: [DistributionDescriptor] = DistributionRegistry.installable,
     onContinue: @escaping () -> Void, onLayoutFrame: ((String, CGRect) -> Void)? = nil
   ) {
     self._selection = selection
@@ -48,77 +56,262 @@ struct AuroraWelcomeView: View {
 
   private typealias Layout = DistributionChooserLayout
 
+  /// The selected distribution's data: from the shown list, else the
+  /// registry.
+  private var selectedDistribution: DistributionDescriptor? {
+    shown.first { $0.distribution == selection.distribution }
+      ?? selection.distribution.descriptor
+  }
+
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  /// What this flavour may show: a flavour with its own target list (the
+  /// Omarchy flavour lists only Omarchy) shows exactly that list, its
+  /// featured target included, whatever a caller hands it; a flavour
+  /// without one shows the list as given.
+  private var shown: [DistributionDescriptor] {
+    Self.shown(distributions, in: flavour)
+  }
+
+  nonisolated static func shown(
+    _ distributions: [DistributionDescriptor], in flavour: InstallerFlavour
+  ) -> [DistributionDescriptor] {
+    if !flavour.allowsDistributionPicker || flavour.targetOrder != nil {
+      return flavour.offered(from: distributions)
+    }
+    return distributions
+  }
+
+  /// Distributions shown on the "Other distributions" screen: omits the
+  /// featured hero entry (already presented on the first screen and reachable
+  /// via "Back to <featured>"), unless no other choices exist.
+  nonisolated static func listDistributions(
+    _ distributions: [DistributionDescriptor], in flavour: InstallerFlavour
+  ) -> [DistributionDescriptor] {
+    let all = shown(distributions, in: flavour)
+    guard let featured = flavour.featured(in: all) else { return all }
+    let others = all.filter { $0.targetID != featured.targetID }
+    return others.isEmpty ? all : others
+  }
+
+  private var listedDistributions: [DistributionDescriptor] {
+    Self.listDistributions(distributions, in: flavour)
+  }
+
+  /// The full list instead of the hero card.
+  @State private var showsAll = false
+  /// The Arch Linux ARM egg's toast and its click count.
+  @State private var egg: String?
+  @State private var archTaps = RepeatTapCounter(
+    needed: InstallerEasterEgg.archClicks, window: InstallerEasterEgg.archWindow)
+
+  /// The hero card's entry, when the flavour features one on offer here.
+  private var featured: DistributionDescriptor? { flavour.featured(in: shown) }
+  private var showsHero: Bool { featured != nil && !showsAll }
+
+  /// A single-target flavour's welcome, in place of the chooser.
+  private var welcome: (target: DistributionDescriptor, view: AnyView)? {
+    guard flavour.isSingleTarget(shown), let target = shown.first,
+      let view = flavour.artwork.welcome(target: target, onContinue: onContinue)
+    else { return nil }
+    return (target, view)
+  }
+
   var body: some View {
-    VStack(spacing: 0) {
-      // The same column as every other page: the logo's left edge to the
-      // device identity's right edge.
-      InstallerMasthead(device: device, channel: channel).inPageColumn().padding(.top, Space.l)
-      Text("Choose what to install")
-        .font(InstallerTheme.title)
-        .inPageColumn().padding(.top, Space.xl)
-      // The choices take their own height and scroll only when the window is
-      // too short for them, so no blank band opens above the notice.
-      ScrollView(.vertical) {
-        choices
-          .inPageColumn()
-          .padding(.vertical, Space.m)
-          .fixedSize(horizontal: false, vertical: true)
-          .onGeometryChange(for: CGFloat.self) {
-            $0.size.height
-          } action: {
-            contentHeight = $0
-          }
+    if let welcome {
+      InstallerPage(
+        header: InstallerPageHeader(device: device, channel: channel), step: .choose,
+        centersContent: true, scrolls: true, grows: true
+      ) {
+        welcome.view
+      } note: {
+        Text(OmarchyStrings.current.greeterHint)
+      } actions: {
+        Button("Install \(welcome.target.shortTitle)") {
+          select(welcome.target)
+          onContinue()
+        }
+        .auroraPrimaryButton()
+        .keyboardShortcut(.defaultAction)
       }
-      .scrollBounceBehavior(.basedOnSize)
-      .frame(maxHeight: contentHeight)
-      .layoutPriority(1)
-      .chooserFrame("choices", to: onLayoutFrame)
-      // The notice and Continue never scroll away.
-      Text(Self.notice(for: selection.distribution))
-        .font(InstallerTheme.caption).foregroundStyle(.secondary)
-        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-        .inPageColumn(alignment: .center).padding(.top, Space.s)
+      .onAppear {
+        // The one target is the choice, whatever came before.
+        let clamped = flavour.clampSelection(selection)
+        if selection != clamped { selection = clamped }
+      }
+    } else {
+      chooser
+    }
+  }
+
+  private var chooser: some View {
+    InstallerPage(
+      header: InstallerPageHeader(device: device, channel: channel), step: .choose,
+      title: "What would you like to install?", scrolls: true, grows: showsHero
+    ) {
+      Group {
+        if showsHero, let featured {
+          hero(featured)
+            .chooserFrame("hero", to: onLayoutFrame)
+            .transition(.opacity)
+        } else {
+          VStack(alignment: .leading, spacing: Space.m) {
+            if let featured {
+              Button {
+                select(featured)
+                showsAll = false
+              } label: {
+                Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
+              }
+              .buttonStyle(InstallerLinkButtonStyle())
+              .keyboardShortcut(.cancelAction)
+            }
+            choices
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(width: Layout.columnWidth, alignment: .center)
+              .frame(maxWidth: .infinity, alignment: .center)
+              .chooserFrame("choices", to: onLayoutFrame)
+          }
+          .transition(.opacity)
+        }
+      }
+      .animation(
+        reduceMotion ? nil : .easeInOut(duration: InstallerMotion.standard),
+        value: showsAll
+      )
+      .frame(maxHeight: .infinity, alignment: showsHero ? .center : .top)
+    } note: {
+      Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
         .chooserFrame("notice", to: onLayoutFrame)
-      Spacer(minLength: 0)
+    } actions: {
       Button("Continue", action: onContinue)
         .auroraPrimaryButton()
         .keyboardShortcut(.defaultAction)
         .chooserFrame("continue", to: onLayoutFrame)
-        .frame(minHeight: InstallerTheme.buttonHeight)
-        .inPageColumn(alignment: .trailing)
-        .padding(.top, Space.m).padding(.bottom, Space.l)
+    } onLayoutFrame: { id, frame in
+      onLayoutFrame?(id, frame)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color(nsColor: .windowBackgroundColor))
+    .installerEggToast($egg)
     .coordinateSpace(.named(Layout.coordinateSpace))
+    .onAppear {
+      // The hero is preselected by the app; coming back with another
+      // choice opens the list on it.
+      if let featured, selection.distribution != featured.distribution,
+        shown.contains(where: { $0.distribution == selection.distribution })
+      {
+        showsAll = true
+      }
+    }
+  }
+
+  /// Every pick goes through here.
+  private func select(_ distribution: DistributionDescriptor) {
+    selection.select(distribution)
+  }
+
+  /// A click on a tile. Selecting Arch Linux ARM shows nothing; three more
+  /// clicks on it while it is selected show the hidden "I use Arch, btw."
+  private func tapTile(_ distribution: DistributionDescriptor) {
+    let wasSelected = selection.distribution == distribution.distribution
+    select(distribution)
+    guard wasSelected, distribution.targetID == InstallerEasterEgg.archTargetID else {
+      archTaps.reset()
+      return
+    }
+    if archTaps.tap() { egg = PlainLanguage.easterEggArch }
+  }
+
+  // MARK: Hero
+
+  private func hero(_ featured: DistributionDescriptor) -> some View {
+    VStack(alignment: .leading, spacing: Space.m) {
+      FeaturedTargetCard(target: featured, note: flavour.featuredNote)
+        .frame(
+          minHeight: Layout.heroMinHeight, maxHeight: Layout.heroMaxHeight, alignment: .top
+        )
+        .chooserFrame("hero-card", to: onLayoutFrame)
+      let others = shown.filter { $0.targetID != featured.targetID }
+      if !others.isEmpty {
+        // One row on one centre line: label, chips and button share the
+        // button's height.
+        // Every other distribution keeps its chip as long as it can: the
+        // label goes first, then the last chips.
+        HStack(alignment: .center, spacing: Space.s) {
+          ViewThatFits(in: .horizontal) {
+            alsoAvailable(others, labelled: true)
+            alsoAvailable(others, labelled: false)
+            alsoAvailable(Array(others.prefix(3)), labelled: true)
+            alsoAvailable(Array(others.prefix(3)), labelled: false)
+            alsoAvailable(Array(others.prefix(2)), labelled: false)
+            EmptyView()
+          }
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("Also available")
+          Spacer(minLength: Space.m)
+          Button("Other distributions") {
+            if let firstOther = listedDistributions.first,
+              selection.distribution == featured.distribution
+            {
+              select(firstOther)
+            }
+            showsAll = true
+          }
+          .auroraSecondaryButton(size: .large)
+        }
+      }
+    }
+  }
+
+  private func alsoAvailable(_ entries: [DistributionDescriptor], labelled: Bool) -> some View {
+    HStack(spacing: Space.s) {
+      if labelled {
+        Text("Also available:")
+          .font(InstallerTheme.detail)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .fixedSize()
+      }
+      ForEach(entries) { entry in
+        Button {
+          select(entry)
+          showsAll = true
+        } label: {
+          HStack(spacing: Space.xs + Space.xxs) {
+            TargetLogo(target: entry, size: 18)
+            Text(entry.shortTitle).lineLimit(1).fixedSize()
+          }
+        }
+        .buttonStyle(InstallerChipButtonStyle())
+        .accessibilityLabel(entry.shortTitle)
+      }
+    }
   }
 
   private var choices: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      sectionTitle("Distribution")
+    VStack(alignment: .center, spacing: Space.s) {
+      SectionLabel(text: "Distribution")
       distributionGrid
-      if selection.distribution.supportsDesktop {
-        sectionTitle("Desktop").padding(.top, Space.m)
+      if selectedDistribution?.supportsDesktop == true {
+        SectionLabel(text: "Desktop").padding(.top, Space.s)
         desktopChoice
       }
     }
   }
 
-  /// Fixed-size tiles, four to a row, in reading order.
+  /// Fixed-size tiles, up to four per row, horizontally centered.
   private var distributionGrid: some View {
+    let distributions = listedDistributions
     let rows = stride(from: 0, to: distributions.count, by: Layout.tilesPerRow).map {
       Array(distributions.indices[$0..<min($0 + Layout.tilesPerRow, distributions.count)])
     }
-    return Grid(
-      alignment: .leading, horizontalSpacing: Layout.tileSpacing,
-      verticalSpacing: Layout.tileSpacing
-    ) {
+    return VStack(alignment: .center, spacing: Layout.tileSpacing) {
       ForEach(rows, id: \.first) { row in
-        GridRow {
+        HStack(spacing: Layout.tileSpacing) {
           ForEach(row, id: \.self) { index in
             distributionTile(distributions[index], index: index)
           }
         }
+        .frame(maxWidth: .infinity, alignment: .center)
       }
     }
     // Arrow keys move the choice like a radio group, a row at a time for
@@ -132,91 +325,107 @@ struct AuroraWelcomeView: View {
         case .down: Layout.tilesPerRow
         @unknown default: 0
         }
-      let current = focusedTile ?? distributions.firstIndex(of: selection.distribution) ?? 0
+      let current =
+        focusedTile
+        ?? distributions.firstIndex(where: { $0.distribution == selection.distribution }) ?? 0
       let next = current + step
       guard step != 0, distributions.indices.contains(next) else { return }
-      selection.selectDistribution(distributions[next])
+      select(distributions[next])
       focusedTile = next
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Distribution")
   }
 
-  private func distributionTile(_ distribution: AuroraDistribution, index: Int) -> some View {
+  private func distributionTile(_ distribution: DistributionDescriptor, index: Int) -> some View {
     SelectionCard(
-      selected: selection.distribution == distribution,
+      selected: selection.distribution == distribution.distribution,
       label: Self.tileAccessibilityLabel(for: distribution)
     ) {
-      selection.selectDistribution(distribution)
+      tapTile(distribution)
     } content: {
       VStack(spacing: Space.xs) {
-        DistributionMonogram(distribution: distribution)
+        // The logo where its terms allow one, else the monogram.
+        TargetLogo(target: distribution, size: Layout.monogramSize)
           .padding(.bottom, Space.xxs)
         // Never truncated or shrunk: the tile is sized for the longest name,
         // and the layout tests measure every name against it.
         Text(distribution.shortTitle).font(InstallerTheme.label)
           .lineLimit(1).fixedSize()
           .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
-        if let subtitle = distribution.tileSubtitle {
-          Text(subtitle).font(InstallerTheme.caption).foregroundStyle(.secondary)
-            .lineLimit(1).fixedSize()
-        }
       }
       .padding(.horizontal, Space.s)
       .frame(width: Layout.tileWidth, height: Layout.tileHeight)
     }
+    .accessibilityValue(Self.tileAccessibilityValue(for: distribution))
     .focused($focusedTile, equals: index)
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
   }
 
-  /// VoiceOver reads the installation's full name, not the tile's short one.
-  nonisolated static func tileAccessibilityLabel(for distribution: AuroraDistribution) -> String {
+  /// VoiceOver's label starts with the name the tile shows, so voice control
+  /// matches what is on screen.
+  nonisolated static func tileAccessibilityLabel(for distribution: DistributionDescriptor)
+    -> String
+  {
+    distribution.shortTitle
+  }
+
+  /// The installation's full name, read after the tile's name.
+  nonisolated static func tileAccessibilityValue(for distribution: DistributionDescriptor)
+    -> String
+  {
     distribution.title
   }
 
   @ViewBuilder private var desktopChoice: some View {
-    let desktops = selection.distribution.availableDesktops
+    let desktops = selectedDistribution?.desktops ?? []
     if desktops.count == 1, let desktop = desktops.first {
       // Nothing to choose: one row names the desktop instead of a lone card.
       HStack(spacing: Space.s) {
         Image(systemName: "macwindow").foregroundStyle(.secondary)
           .accessibilityHidden(true)
         Text(desktop.title).font(InstallerTheme.label)
-        Text(desktopDescription(desktop)).font(InstallerTheme.caption)
+        Text(desktop.blurb).font(InstallerTheme.caption)
           .foregroundStyle(.secondary)
       }
       .lineLimit(1)
+      .frame(maxWidth: .infinity, alignment: .center)
       .accessibilityElement(children: .combine)
       .chooserFrame("desktop-only", to: onLayoutFrame)
     } else {
-      // Always three columns, so a card is the same size whatever the count.
-      LazyVGrid(
-        columns: Array(
-          repeating: GridItem(.flexible(minimum: 0), spacing: Space.l, alignment: .top),
-          count: Layout.desktopColumns),
-        spacing: Space.l
-      ) {
-        ForEach(desktops) { desktop in
-          SelectionCard(
-            selected: selection.desktop == desktop,
-            label: desktop.title + ", " + desktopDescription(desktop)
-          ) {
-            selection.desktop = desktop
-          } content: {
-            VStack(alignment: .leading, spacing: Space.s) {
-              DesktopPreview(desktop: desktop).clipShape(RoundedRectangle(cornerRadius: 9))
-              Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
-              Text(desktopDescription(desktop)).font(InstallerTheme.caption)
-                .foregroundStyle(.secondary).lineLimit(1)
-            }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+      // Fixed three-column card width, centered horizontally whatever the count.
+      let rows = stride(from: 0, to: desktops.count, by: Layout.desktopColumns).map {
+        Array(desktops[$0..<min($0 + Layout.desktopColumns, desktops.count)])
+      }
+      VStack(alignment: .center, spacing: Space.m) {
+        ForEach(rows.indices, id: \.self) { rowIndex in
+          HStack(alignment: .top, spacing: Layout.desktopCardSpacing) {
+            ForEach(rows[rowIndex]) { desktop in
+              SelectionCard(
+                selected: selection.desktop == desktop.desktop,
+                label: desktop.title + ", " + desktop.blurb
+              ) {
+                selection.desktop = desktop.desktop
+              } content: {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                  DesktopPreview(desktop: desktop).clipShape(RoundedRectangle(cornerRadius: 9))
+                  Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
+                  Text(desktop.blurb).font(InstallerTheme.caption)
+                    .foregroundStyle(.secondary).lineLimit(1)
+                }
+                .padding(Space.s)
+                .frame(width: Layout.desktopCardWidth, alignment: .leading)
+              }
+              .focused($focusedDesktop, equals: desktop.desktop)
+              .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+            }
           }
-          .focused($focusedDesktop, equals: desktop)
-          .chooserFrame("desktop-\(desktop.rawValue)", to: onLayoutFrame)
+          .frame(maxWidth: .infinity, alignment: .center)
         }
       }
       .onMoveCommand { direction in
-        guard let current = desktops.firstIndex(of: focusedDesktop ?? selection.desktop)
-        else { return }
+        let focused = focusedDesktop ?? selection.desktop
+        guard let current = desktops.firstIndex(where: { $0.desktop == focused }) else { return }
         let next =
           switch direction {
           case .left: current - 1
@@ -224,30 +433,22 @@ struct AuroraWelcomeView: View {
           default: current
           }
         guard next != current, desktops.indices.contains(next) else { return }
-        selection.desktop = desktops[next]
-        focusedDesktop = desktops[next]
+        selection.desktop = desktops[next].desktop
+        focusedDesktop = desktops[next].desktop
       }
       .accessibilityElement(children: .contain)
       .accessibilityLabel("Desktop")
     }
   }
 
-  /// What each distribution's trademark terms ask a modified release to say.
-  static func noticeMarkdown(for distribution: AuroraDistribution) -> String {
-    distribution.descriptor?.noticeMarkdown ?? ""
-  }
-
-  static func notice(for distribution: AuroraDistribution) -> AttributedString {
-    let markdown = noticeMarkdown(for: distribution)
+  /// The distribution's trademark notice, with its markdown links live.
+  static func notice(for distribution: DistributionDescriptor) -> AttributedString {
+    let markdown = distribution.noticeMarkdown
     return (try? AttributedString(markdown: markdown)) ?? AttributedString(markdown)
   }
 
   private func sectionTitle(_ text: String) -> some View {
     Text(text).font(InstallerTheme.sectionLabel).foregroundStyle(.secondary)
-  }
-
-  private func desktopDescription(_ desktop: AuroraDesktop) -> String {
-    desktop.descriptor?.blurb ?? ""
   }
 }
 
@@ -276,18 +477,24 @@ private struct SelectionCardChrome<Content: View>: View {
   let selected: Bool
   @ViewBuilder var content: () -> Content
   @Environment(\.isFocused) private var focused
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered = false
   private let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
 
   var body: some View {
     content()
-      .background(InstallerTheme.card, in: shape)
+      .background(flavour.palette.surface.color, in: shape)
       .overlay {
         shape.strokeBorder(
           selected
-            ? InstallerTheme.accent
-            : (hovered ? Color.primary.opacity(0.25) : InstallerTheme.separator),
-          lineWidth: selected ? 2 : 1)
+            ? flavour.palette.accent.color
+            : (hovered
+              ? Color.primary.opacity(0.25)
+              : (contrast == .increased
+                ? flavour.palette.strongBorder.color : flavour.palette.border.color)),
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
       }
       .overlay {
         if focused {
@@ -302,34 +509,14 @@ private struct SelectionCardChrome<Content: View>: View {
           Image(systemName: "checkmark.circle.fill")
             .imageScale(.large)
             .symbolRenderingMode(.palette)
-            .foregroundStyle(.white, InstallerTheme.accent)
+            .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
             .padding(Space.s)
             .accessibilityHidden(true)
         }
       }
       .contentShape(shape)
       .onHover { hovered = $0 }
-  }
-}
-
-/// A neutral lettermark for a distribution. Upstream logos are left out: the
-/// Fedora logo is not licensed to remixes, and the others need permission or
-/// have no published terms for a third party's picker.
-private struct DistributionMonogram: View {
-  let distribution: AuroraDistribution
-
-  var body: some View {
-    Text(String(distribution.shortTitle.prefix(1)))
-      .font(.system(.title3, design: .rounded).weight(.semibold))
-      .foregroundStyle(.secondary)
-      .frame(
-        width: DistributionChooserLayout.monogramSize,
-        height: DistributionChooserLayout.monogramSize
-      )
-      .background(
-        InstallerTheme.track, in: RoundedRectangle(cornerRadius: InstallerTheme.controlRadius)
-      )
-      .accessibilityHidden(true)
+      .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
   }
 }
 
@@ -347,9 +534,13 @@ extension View {
 
 struct BrandImage: View {
   let name: String
-  init(_ name: String) { self.name = name }
+  var subdirectory: String?
+  init(_ name: String, in subdirectory: String? = nil) {
+    self.name = name
+    self.subdirectory = subdirectory
+  }
   var body: some View {
-    if let url = Bundle.main.url(forResource: name, withExtension: "png"),
+    if let url = InstallerResources.png(name, in: subdirectory),
       let image = NSImage(contentsOf: url)
     {
       Image(nsImage: image).resizable().interpolation(.high).scaledToFit()

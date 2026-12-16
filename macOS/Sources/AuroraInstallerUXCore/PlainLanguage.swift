@@ -435,10 +435,10 @@
     public static let doneHeadline = "Aurora is installed"
     public static let startOver = "Start over"
     public static let downloadInstaller = "Download installer"
-    public static let rcBadge = "Release candidate"
+    public static let rcBadge = "Beta"
     public static let channelMenuTitle = "Release channel"
     public static let channelStable = "Stable"
-    public static let channelRC = "Release candidate"
+    public static let channelRC = "Beta"
     public static let channelNightly = "Nightly"
     public static let channelEdge = "Edge"
     public static let channelEdgeNotPublished = "No release"
@@ -454,9 +454,9 @@
     public static let developerModeBadge = "Developer mode"
     public static let developerModeLeave = "Turn off"
     public static let developerModeBadgeHelp =
-      "Shows Edge, release candidates and other expert options. Press Command-D to turn it off."
+      "Shows expert options such as macOS stub overrides. Press Command-D to turn it off."
     public static let developerModeOnLog =
-      "Developer mode is on. Edge, release candidates and expert options are shown."
+      "Developer mode is on. Expert options are shown."
     public static let developerModeOffLog =
       "Developer mode is off. Developer-only choices were reset to their defaults."
     public static let developerStubMenuTitle = "macOS Stub"
@@ -483,9 +483,9 @@
     }
 
     /// The masthead's channel label. A new installation is labelled whenever
-    /// it reads a channel other than Stable, so Nightly, a release candidate
-    /// or Edge shows while it installs. A Reset or boot loader update of an
-    /// existing installation always names its channel, Stable included: it
+    /// it reads a channel other than Stable, so Beta, Nightly or Edge shows
+    /// while it installs. A Reset or boot loader update of an existing
+    /// installation always names its channel, Stable included: it
     /// reads the channel recorded for that installation, or Nightly when none
     /// was, which may differ from the channel the installed system follows.
     public static func mastheadChannelLabel(
@@ -516,15 +516,53 @@
       return "\(name) (\(state))"
     }
 
-    /// Whether the channel menu lets this item be chosen. The channel in use
-    /// always stays chosen; one not yet checked, or whose check failed, can
-    /// be chosen to try it.
+    /// Whether the channel menu lets this item be chosen. Every channel shown
+    /// in the menu stays selectable; if a channel has no payload for this Mac,
+    /// selecting it explains why in plain words on screen.
     public static func channelMenuItemEnabled(
       _ channel: ReleaseChannel,
       selected: ReleaseChannel?,
       availability: ReleaseChannelAvailability?
     ) -> Bool {
-      channel == selected || availability?.isSelectable ?? true
+      true
+    }
+
+    /// Plain-English explanation shown at the top of the Release channel menu
+    /// whenever changing channels is temporarily locked, so the menu is never
+    /// silently greyed out. Returns `nil` when channels can be chosen.
+    public static func channelMenuLockReason(
+      choosingSystem: Bool,
+      removalNeedsReview: Bool,
+      showsRemoval: Bool,
+      isSimulation: Bool,
+      channelResolved: Bool,
+      sessionCanChangeChannel: Bool?,
+      installationStarted: Bool = false,
+      recoveryActive: Bool = false,
+      editingOrPromptActive: Bool = false
+    ) -> String? {
+      if isSimulation {
+        return "Use Simulation → Test Channel in simulation mode"
+      }
+      if removalNeedsReview || showsRemoval {
+        return "Finish or close Erase Linux to change channels"
+      }
+      if choosingSystem {
+        return "Choose a distribution first to pick a channel"
+      }
+      if installationStarted {
+        return "Channel can’t be changed after installation starts"
+      }
+      if recoveryActive {
+        return "Channel can’t be changed during Recovery setup"
+      }
+      if editingOrPromptActive {
+        return "Finish the current prompt to change channels"
+      }
+      if !channelResolved || sessionCanChangeChannel != true {
+        return "Checking this Mac and available channels…"
+      }
+      return nil
     }
 
     public static var doneVerifiedRows: [PlanFactRow] {

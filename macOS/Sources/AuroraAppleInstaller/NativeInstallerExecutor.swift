@@ -553,9 +553,22 @@
       if let resize = error as? APFSResizeContainerFailure {
         return (.apfsResizeFailed, resize.summary)
       }
+      // A macOS tool's refusal is shown in its own words.
+      if let tool = error as? NativeToolFailure { return (.unclassified, tool.summary) }
+      if let disk = error as? RemovalFailure {
+        return (
+          .unclassified, "Disk preparation stopped: " + NativeToolFailure.masked(disk.message)
+        )
+      }
       let name = errorName(error)
       switch error {
       case is NativeRawImageError: return (.unclassified, "The Linux image could not be written.")
+      case NativeOSPartitionError.commandFailed:
+        return (
+          .unclassified,
+          "Disk preparation stopped: macOS didn't finish changing the partitions "
+            + "within five minutes."
+        )
       case is RestoreFailure:
         return (.recoveryPreparation, "The Recovery archive could not be prepared.")
       case NativeInstallAdmissionError.invalidJournal:

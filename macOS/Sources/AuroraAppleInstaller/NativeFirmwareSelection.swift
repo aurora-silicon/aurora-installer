@@ -115,14 +115,10 @@
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
       let target = try metadata.target()
-      let minimum: String
-      if enforceDeviceMinimum {
-        minimum =
-          try NativeInspectionPolicy.Version.atLeast(chip, device.minimum)
-          ? chip : device.minimum
-      } else {
-        minimum = chip
-      }
+      let minimum =
+        stubOverride == nil && enforceDeviceMinimum
+        ? try policy.defaultMinimum(chip: chip, device: device)
+        : try policy.hardwareMinimum(chip: chip, device: device)
       if let stubOverride, let raw = stubOverride.sourceURL {
         // A Custom stub from Apple's catalog. Only a stub older than this
         // chip's and board's minimum provably can't start this Mac; its
@@ -160,6 +156,15 @@
           return entry.models?.contains(model) ?? true
         }
       }()
+      let requiredDefaultBuild: String? = {
+        guard enforceDeviceMinimum, stubOverride == nil, let required = device.requiredDefaultBuild,
+          policy.firmware.contains(where: {
+            $0.pin?.build == required && !$0.expert && ($0.models?.contains(model) ?? true)
+              && (target.supportedFirmware?.contains($0.version) ?? true)
+          })
+        else { return nil }
+        return required
+      }()
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
       for entry in policy.firmware {
@@ -184,7 +189,8 @@
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
             || (entry.models?.contains(model) ?? true),
-          !entry.expert
+          !entry.expert,
+          requiredDefaultBuild == nil || entry.pin?.build == requiredDefaultBuild
         else { continue }
         // The lowest version this Mac and release may use at all names the
         // macOS update that makes one installable, as the backend's message does.

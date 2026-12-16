@@ -279,16 +279,20 @@
     /// Reads an opened regular file of `info.st_size` bytes and proves its
     /// size and modification time did not change meanwhile.
     private static func readWhole(_ fd: Int32, _ info: stat) throws -> Data {
-      let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-      var bytes = Data()
-      while bytes.count < info.st_size {
-        let chunk =
-          try file.read(upToCount: min(4 << 20, Int(info.st_size) - bytes.count)) ?? Data()
-        guard !chunk.isEmpty else { throw NativeHandoffValidationError.changedContent }
-        bytes.append(chunk)
+      let size = Int(info.st_size)
+      var bytes = Data(count: size)
+      try bytes.withUnsafeMutableBytes { buffer in
+        var offset = 0
+        while offset < size {
+          let requested = min(4 << 20, size - offset)
+          let got = pread(fd, buffer.baseAddress!.advanced(by: offset), requested, off_t(offset))
+          if got < 0 && errno == EINTR { continue }
+          guard got > 0 else { throw NativeHandoffValidationError.changedContent }
+          offset += got
+        }
       }
       var after = stat()
-      guard bytes.count == info.st_size, fstat(fd, &after) == 0,
+      guard bytes.count == size, fstat(fd, &after) == 0,
         info.st_size == after.st_size, info.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
         info.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
       else {
@@ -481,13 +485,19 @@
       for component in parts.dropLast() {
         var next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if next < 0, createParents, errno == ENOENT {
-          guard mkdirat(current, component, 0o755) == 0 else {
+          let created = mkdirat(current, component, 0o755) == 0
+          guard created || errno == EEXIST else {
             throw NativeHandoffValidationError.unsafePath
           }
           next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-          guard next >= 0, fchmod(next, 0o755) == 0, fsync(current) == 0 else {
-            if next >= 0 { close(next) }
+          guard next >= 0 else {
             throw NativeHandoffValidationError.unsafePath
+          }
+          if created {
+            guard fchmod(next, 0o755) == 0, fsync(current) == 0 else {
+              close(next)
+              throw NativeHandoffValidationError.unsafePath
+            }
           }
         }
         if next < 0, missingParent, errno == ENOENT { return try body(-1, parts.last!) }

@@ -334,27 +334,32 @@ struct TechnicalDetailText: View {
   }
 }
 
-extension EnvironmentValues {
-  /// Offscreen renders can't capture Liquid Glass, so they draw the bordered
-  /// style macOS 15 uses. The app never sets this.
-  @Entry var installerDrawsBorderedButtons = false
+private struct InstallerDrawsBorderedButtonsKey: EnvironmentKey {
+  static let defaultValue = false
 }
 
-/// Glass on macOS 26, bordered before it. A prominent button is the one
-/// default action on its page or sheet, filled with the accent colour.
+extension EnvironmentValues {
+  /// Kept for the screenshot harness, which sets it: the installer's own
+  /// button style draws the same in an offscreen render and in the window.
+  var installerDrawsBorderedButtons: Bool {
+    get { self[InstallerDrawsBorderedButtonsKey.self] }
+    set { self[InstallerDrawsBorderedButtonsKey.self] = newValue }
+  }
+}
+
+/// Native macOS buttons tinted by the user's system accent colour (or the
+/// Developer mode tint while Developer mode is active).
 struct AuroraButtonChrome: ViewModifier {
   var prominent = false
-  @Environment(\.installerDrawsBorderedButtons) private var bordered
+  @Environment(\.installerFlavour) private var flavour
 
-  func body(content: Content) -> some View {
-    if #available(macOS 26.0, *), !bordered {
-      if prominent {
-        content.buttonStyle(.glassProminent)
+  @ViewBuilder func body(content: Content) -> some View {
+    if prominent {
+      if flavour.palette.primary.isSystemAccent {
+        content.buttonStyle(.borderedProminent)
       } else {
-        content.buttonStyle(.glass)
+        content.buttonStyle(.borderedProminent).tint(flavour.palette.primary.color)
       }
-    } else if prominent {
-      content.buttonStyle(.borderedProminent)
     } else {
       content.buttonStyle(.bordered)
     }
@@ -362,14 +367,14 @@ struct AuroraButtonChrome: ViewModifier {
 }
 
 extension View {
-  func auroraPrimaryButton(size: ControlSize = .extraLarge) -> some View {
+  func auroraPrimaryButton(size: ControlSize = .large) -> some View {
     controlSize(size).modifier(AuroraButtonChrome(prominent: true))
   }
-  func auroraSecondaryButton(size: ControlSize = .extraLarge) -> some View {
-    controlSize(size).modifier(AuroraButtonChrome())
+  func auroraSecondaryButton(size: ControlSize = .large) -> some View {
+    controlSize(size).modifier(AuroraButtonChrome(prominent: false))
   }
-  func auroraDangerButton(size: ControlSize = .extraLarge) -> some View {
-    auroraSecondaryButton(size: size).tint(.red)
+  func auroraDangerButton(size: ControlSize = .large) -> some View {
+    controlSize(size).buttonStyle(.bordered).tint(Color(nsColor: .systemRed))
   }
 }
 

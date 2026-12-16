@@ -31,6 +31,28 @@ build_jobs="${AURORA_BUILD_JOBS:-10}"
   || fail "AURORA_BUILD_JOBS must be a positive integer"
 export CARGO_BUILD_JOBS="$build_jobs"
 
+# The front end (Package.swift reads the same variable): picks the app icon.
+# Resources/Flavours/Omarchy/ (including THIRD_PARTY_NOTICES-Omarchy.txt) is
+# bundled in both flavours because Aurora compiles the shared Omarchy views and
+# bundles OmarchyI18n.
+export AURORA_FLAVOUR="${AURORA_FLAVOUR:-aurora}"
+omarchy_flavour_resources="$package_directory/Resources/Flavours/Omarchy"
+case $AURORA_FLAVOUR in
+  aurora)
+    app_icon="$script_directory/AuroraInstaller.icns"
+    ;;
+  omarchy)
+    app_icon="$omarchy_flavour_resources/OmarchyInstaller.icns"
+    ;;
+  *)
+    fail "AURORA_FLAVOUR must be aurora or omarchy"
+    ;;
+esac
+[[ -d $omarchy_flavour_resources ]] \
+  || fail "flavour resources are missing: $omarchy_flavour_resources"
+[[ -f $app_icon ]] || fail "flavour icon is missing: $app_icon"
+app_icon_name="$(basename "$app_icon" .icns)"
+
 export AURORA_ENABLE_OMARCHY="${AURORA_ENABLE_OMARCHY-0}"
 [[ $AURORA_ENABLE_OMARCHY == "0" || $AURORA_ENABLE_OMARCHY == "1" ]] \
   || fail "AURORA_ENABLE_OMARCHY must be 0 or 1"
@@ -48,7 +70,7 @@ if [[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]]; then
   swift_test_arguments=(-Xswiftc -O -Xswiftc -gnone)
 fi
 
-marketing_version="${AURORA_APP_VERSION:-0.1.0}"
+marketing_version="${AURORA_APP_VERSION:-0.2.0}"
 # The app replaces a helper that reports another build, so a developer build
 # defaults to its UTC build minute (YYMMDDHHMM): each one replaces the helper
 # an earlier one left, without anyone tracking numbers by hand.
@@ -325,8 +347,11 @@ for asset in "$package_directory"/Resources/*.png; do
 done
 /usr/bin/ditto "$package_directory/Resources/BrandSources" "$resources/BrandSources"
 /usr/bin/ditto "$package_directory/Resources/DistributionLogos" "$resources/DistributionLogos"
-/usr/bin/ditto "$package_directory/Resources/OmarchyI18n" "$resources/OmarchyI18n"
-/usr/bin/ditto "$package_directory/Resources/Flavours/Omarchy" "$resources/Flavours/Omarchy"
+if [[ -d "$package_directory/Resources/OmarchyI18n" ]]; then
+  /usr/bin/ditto "$package_directory/Resources/OmarchyI18n" "$resources/OmarchyI18n"
+fi
+# OmarchyResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
+/usr/bin/ditto "$omarchy_flavour_resources" "$resources/Flavours/Omarchy"
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
@@ -342,9 +367,7 @@ if [[ $sealed_catalog_available == "true" ]]; then
     "$sealed_catalog_signature" \
     "$resources/Release/catalog.json.sig"
 fi
-install -m 0444 \
-  "$script_directory/AuroraInstaller.icns" \
-  "$resources/AuroraInstaller.icns"
+install -m 0444 "$app_icon" "$resources/$app_icon_name.icns"
 install -m 0444 "$script_directory/Info.plist" "$contents/Info.plist"
 install -m 0444 \
   "$script_directory/helper-daemon.plist" \
@@ -354,6 +377,7 @@ chmod 0644 "$contents/Info.plist"
 chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
 plutil -replace CFBundleShortVersionString \
   -string "$marketing_version" "$contents/Info.plist"
+plutil -replace CFBundleIconFile -string "$app_icon_name" "$contents/Info.plist"
 if [[ ${AURORA_PRIVATE_PLAIN_TEST:-0} == "1" ]]; then
   plutil -insert AuroraPrivatePlainTest -bool true "$contents/Info.plist"
 fi
@@ -371,8 +395,10 @@ fi
 if [[ -d "$release_directory/Profiles" ]]; then
   /usr/bin/ditto "$release_directory/Profiles" "$resources/Release/Profiles"
 fi
-# Sealed inputs may come from a private staging directory. The installed app
-# runs as the desktop user, even when PackageKit makes the bundle root-owned.
+# Sealed inputs and checked-out resources may come from a private staging
+# directory (for example under umask 077). The installed app runs as the
+# desktop user, even when PackageKit makes the bundle root-owned.
+chmod -R a+rX "$assembled_app"
 /usr/bin/find "$resources/Release" -type d -exec chmod 0755 {} +
 /usr/bin/find "$resources/Release" -type f -exec chmod 0444 {} +
 # The app runs only its compiled native engine: no interpreter, script or
@@ -426,6 +452,9 @@ plutil -replace \
 plutil -lint \
   "$contents/Info.plist" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
+chmod 0644 \
+  "$contents/Info.plist" \
+  "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if grep -q REPLACED_DURING_PACKAGING \
   "$contents/Info.plist" \
   "$contents/Library/LaunchDaemons/$daemon_plist_name"; then

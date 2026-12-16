@@ -384,7 +384,15 @@
    "url": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
    "manifest_sha256": "0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510",
    "identities": {
+    "j180d": {
+     "chip_id": "0x6022",
+     "n1_images": 0
+    },
     "j274": {
+     "chip_id": "0x8103",
+     "n1_images": 0
+    },
+    "j293": {
      "chip_id": "0x8103",
      "n1_images": 0
     },
@@ -392,28 +400,144 @@
      "chip_id": "0x8103",
      "n1_images": 0
     },
+    "j314c": {
+     "chip_id": "0x6001",
+     "n1_images": 0
+    },
+    "j314s": {
+     "chip_id": "0x6000",
+     "n1_images": 0
+    },
+    "j316c": {
+     "chip_id": "0x6001",
+     "n1_images": 0
+    },
+    "j316s": {
+     "chip_id": "0x6000",
+     "n1_images": 0
+    },
+    "j375c": {
+     "chip_id": "0x6001",
+     "n1_images": 0
+    },
+    "j375d": {
+     "chip_id": "0x6002",
+     "n1_images": 0
+    },
     "j413": {
      "chip_id": "0x8112",
+     "n1_images": 0
+    },
+    "j414c": {
+     "chip_id": "0x6021",
+     "n1_images": 0
+    },
+    "j414s": {
+     "chip_id": "0x6020",
      "n1_images": 0
     },
     "j415": {
      "chip_id": "0x8112",
      "n1_images": 0
     },
+    "j416c": {
+     "chip_id": "0x6021",
+     "n1_images": 0
+    },
+    "j416s": {
+     "chip_id": "0x6020",
+     "n1_images": 0
+    },
+    "j433": {
+     "chip_id": "0x8122",
+     "n1_images": 0
+    },
+    "j434": {
+     "chip_id": "0x8122",
+     "n1_images": 0
+    },
+    "j456": {
+     "chip_id": "0x8103",
+     "n1_images": 0
+    },
+    "j457": {
+     "chip_id": "0x8103",
+     "n1_images": 0
+    },
     "j473": {
      "chip_id": "0x8112",
+     "n1_images": 0
+    },
+    "j474s": {
+     "chip_id": "0x6020",
+     "n1_images": 0
+    },
+    "j475c": {
+     "chip_id": "0x6021",
+     "n1_images": 0
+    },
+    "j475d": {
+     "chip_id": "0x6022",
      "n1_images": 0
     },
     "j493": {
      "chip_id": "0x8112",
      "n1_images": 0
     },
+    "j504": {
+     "chip_id": "0x8122",
+     "n1_images": 0
+    },
+    "j514c": {
+     "chip_id": "0x6031",
+     "n1_images": 0
+    },
+    "j514m": {
+     "chip_id": "0x6034",
+     "n1_images": 0
+    },
     "j514s": {
      "chip_id": "0x6030",
      "n1_images": 0
     },
+    "j516c": {
+     "chip_id": "0x6031",
+     "n1_images": 0
+    },
+    "j516m": {
+     "chip_id": "0x6034",
+     "n1_images": 0
+    },
     "j516s": {
      "chip_id": "0x6030",
+     "n1_images": 0
+    },
+    "j575c": {
+     "chip_id": "0x6041",
+     "n1_images": 0
+    },
+    "j575d": {
+     "chip_id": "0x6032",
+     "n1_images": 0
+    },
+    "j604": {
+     "chip_id": "0x8132",
+     "n1_images": 0
+    },
+    "j613": {
+     "chip_id": "0x8122",
+     "n1_images": 0
+    },
+    "j614c": {
+     "chip_id": "0x6041",
+     "n1_images": 0
+    },
+    "j614s": {
+     "chip_id": "0x6040",
+     "n1_images": 0
+    },
+    "j615": {
+     "chip_id": "0x8122",
      "n1_images": 0
     },
     "j616c": {
@@ -424,8 +548,24 @@
      "chip_id": "0x6040",
      "n1_images": 0
     },
+    "j623": {
+     "chip_id": "0x8132",
+     "n1_images": 0
+    },
+    "j624": {
+     "chip_id": "0x8132",
+     "n1_images": 0
+    },
+    "j700": {
+     "chip_id": "0x8140",
+     "n1_images": 0
+    },
     "j704": {
      "chip_id": "0x8142",
+     "n1_images": 0
+    },
+    "j713": {
+     "chip_id": "0x8132",
      "n1_images": 0
     },
     "j714c": {
@@ -437,6 +577,10 @@
      "chip_id": "0x6050",
      "n1_images": 1,
      "n1_ticket": true
+    },
+    "j715": {
+     "chip_id": "0x8132",
+     "n1_images": 0
     },
     "j716c": {
      "chip_id": "0x6050",
@@ -450,6 +594,10 @@
     },
     "j773g": {
      "chip_id": "0x8132",
+     "n1_images": 0
+    },
+    "j773s": {
+     "chip_id": "0x6040",
      "n1_images": 0
     },
     "j775c": {

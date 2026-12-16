@@ -19,6 +19,15 @@ struct OnePageInstallerView: View {
   /// The row whose Erase or Reset sheet is open.
   @State private var erasingRow: DiskLayoutDisplay.Row?
   @State private var resettingRow: DiskLayoutDisplay.Row?
+  /// Ready to install is on screen instead of Space. Both are the engine's
+  /// plan review; this is presentation only.
+  @State private var showsReview = false
+  /// The distribution's encryption default is applied once per plan.
+  @State private var appliedEncryptionDefault = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.installerFlavour) private var flavour
+  /// Set while Developer mode is on (`InstallerWindowChrome`).
+  @Environment(\.developerModeTurnOff) private var developerModeTurnOff
   private let device: MacHeaderDisplay
   /// Which channel this Mac reads. Owned by the scene so the banner always
   /// names the channel the next preparation will actually fetch; `nil` when
@@ -67,12 +76,15 @@ struct OnePageInstallerView: View {
 
   #if DEBUG
     /// The flow renderer's page for a session it drives itself.
+    /// `showsReview` opens a new installation's plan on Ready to install
+    /// instead of Space, so the harness can draw each.
     init(
       renderingSession session: InstallerSession, selection: AuroraInstallationSelection,
-      selectedPartitionOption: String? = nil
+      selectedPartitionOption: String? = nil, showsReview: Bool = false
     ) {
       _session = State(initialValue: session)
       _selectedPartitionOption = State(initialValue: selectedPartitionOption)
+      _showsReview = State(initialValue: showsReview)
       device = .simulation
       self.selection = selection
       startAtPlan = false
@@ -96,6 +108,17 @@ struct OnePageInstallerView: View {
         RecoveryHandoffView(
           volumeName: "Aurora", session: session.isSimulation ? nil : session, selection: selection,
           device: device)
+      } else if case .done(let completion) = session.phase {
+        // All done (unified Finish screen for both flavours): its own full-window page.
+        InstallerDoneView(
+          headline: flavour.id == .omarchy && completion.nextAction == .verifyInstalledSystem
+            ? OmarchyStrings.current.finishTitle : completion.headline,
+          detail: completion.nextAction == .verifyInstalledSystem
+            ? "Restart your Mac to start \(targetName)." : completion.subheadline,
+          targetName: targetName, restartMessage: session.restartMessage
+        ) {
+          actions
+        }
       } else {
         installerPage
       }
@@ -188,6 +211,12 @@ struct OnePageInstallerView: View {
         })
     }
     .onChange(of: session.phase) { _, phase in
+      switch phase {
+      case .planReview, .awaitingInstall: break
+      default:
+        showsReview = false
+        appliedEncryptionDefault = false
+      }
       if case .partitions(_, let layout) = phase,
         let selected = selectedPartitionOption,
         !layout.options.contains(where: { $0.id == selected })
@@ -217,21 +246,155 @@ struct OnePageInstallerView: View {
   }
 
   private var installerPage: some View {
-    InstallerPageLayout(
-      showsFooter: session.phase != .inspecting && !showsActionsInline,
-      contentAlignment: pageContentAlignment,
-      footerAlignment: footerAlignment, scrollsContent: isPartitions
+    InstallerPage(
+      header: InstallerPageHeader(
+        device: device, channel: session.existingInstallationChannel ?? channel,
+        existingInstallation: session.existingInstallationChannel != nil),
+      step: flowStep, title: pageTitle,
+      centersContent: pageContentAlignment == .center,
+      scrolls: isPartitions || isReview || isInstalling,
+      grows: isInstalling
     ) {
-      header
-    } content: {
       VStack(alignment: .leading, spacing: Space.l) { stage }
+        .id(pageKey)
+        .transition(InstallerMotion.pageTransition(reduceMotion: reduceMotion))
+    } note: {
+      if isReview, case .planReview(let plan, _) = session.phase {
+        if flavour.id == .omarchy {
+          Text(plan.releaseDescription)
+        } else {
+          Text("\(OmarchyStrings.current.summaryPrompt) · \(plan.releaseDescription)")
+        }
+      } else if isSpace, flavour.id == .omarchy {
+        Text(OmarchyStrings.current.diskIntro)
+      }
     } actions: {
-      HStack(spacing: Space.l) { actions }
+      if session.phase != .inspecting && !showsActionsInline { actions }
     }
+    .animation(InstallerMotion.page(reduceMotion: reduceMotion), value: pageKey)
+    .modifier(
+      HiddenEncryptionOption(
+        key: hiddenEncryptionKey,
+        isOn: Binding(
+          get: { session.encryptLinuxDisk },
+          set: { if canChangeHiddenEncryption { session.setEncryptLinuxDisk($0) } })))
+  }
+
+  /// The flavour's Command-key encryption toggle: nil when the flavour shows
+  /// the option on screen instead. Fixed for the session, so the page keeps
+  /// its identity; the key only changes the plan while it can change.
+  private var hiddenEncryptionKey: Character? {
+    guard session.allowsEncryption else { return nil }
+    return flavour.hiddenOptions.first { $0.kind == .encryption }?.key
+  }
+
+  private var canChangeHiddenEncryption: Bool {
+    guard case .planReview = session.phase else { return false }
+    return !session.isBusy
+  }
+
+  /// Encryption starts as the distribution's data says (off for every
+  /// distribution but Omarchy), once per plan.
+  private func applyEncryptionDefault() {
+    guard !appliedEncryptionDefault, session.allowsEncryption,
+      let descriptor = selection.distribution.descriptor
+    else { return }
+    appliedEncryptionDefault = true
+    session.setEncryptLinuxDisk(descriptor.encryptsByDefault)
+  }
+
+  /// Space's Continue: always advances to the review/overview confirmation
+  /// screen (never auto-approving on Space, and with no extra checkboxes on
+  /// Space).
+  private func continueFromSpace() async {
+    if session.planNeedsCheck { await session.checkDraftAllocation() }
+    guard !session.planNeedsCheck else { return }
+    showsReview = true
+  }
+
+  /// The engine's phase as the flavour's steps: Space covers the checks and
+  /// the existing-installs list, Install covers Ready to install and the
+  /// copy, Finish the restart and Done.
+  private var flowStep: InstallerFlowStep? {
+    switch session.phase {
+    case .inspecting, .welcome, .partitions, .existingInstallRefused, .preparingPlan,
+      .planPrepared:
+      .space
+    case .planReview: isReview ? .review : .space
+    case .awaitingInstall: .review
+    case .installing: .install
+    case .awaitingRecovery: .restart
+    case .done: .done
+    case .unsupported, .failed: nil
+    }
+  }
+
+  private var targetName: String {
+    selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+  }
+
+  private var pageTitle: String? {
+    switch session.phase {
+    case .partitions:
+      return "Where should \(targetName) go?"
+    case .planReview(let plan, _):
+      if isReview || !Self.usesSpaceScreen(plan) {
+        return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
+      }
+      return "How much space for \(targetName)?"
+    case .awaitingInstall:
+      return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
+    default:
+      return nil
+    }
+  }
+
+  /// One id per screen, so a change of screen animates and a change inside
+  /// one doesn't.
+  private var pageKey: String {
+    switch session.phase {
+    case .planReview: isReview ? "review" : "space"
+    case .awaitingInstall: "review"
+    default: String(describing: flowStep) + String(describing: pageContentAlignment)
+    }
+  }
+
+  /// Every fresh installation gets the Space screen (interactive for a resize,
+  /// read-only for a fixed free-space extent); a reset or a boot loader update
+  /// has nothing to size and goes straight to the review.
+  static func usesSpaceScreen(_ plan: PlanDisplay) -> Bool {
+    !plan.preservesStage1 && !plan.updatesBootLoader
+  }
+
+  /// Ready to install is on screen.
+  private var isReview: Bool {
+    switch session.phase {
+    case .planReview(let plan, _): showsReview || !Self.usesSpaceScreen(plan)
+    case .awaitingInstall: true
+    default: false
+    }
+  }
+
+  /// The Space screen (the bar and presets) is on screen.
+  private var isSpace: Bool {
+    if case .planReview(let plan, _) = session.phase {
+      return !showsReview && Self.usesSpaceScreen(plan)
+    }
+    return false
   }
 
   private var isPartitions: Bool {
     if case .partitions = session.phase { true } else { false }
+  }
+
+  private var isInstalling: Bool {
+    if case .installing = session.phase { true } else { false }
+  }
+
+  /// Label for the back-to-first-screen button: never names a distribution
+  /// chooser in a single-target flavour (Omarchy).
+  private var returnToStartLabel: String {
+    flavour.allowsDistributionPicker ? PlainLanguage.chooseSystem : OmarchyStrings.current.back
   }
 
   /// Buttons end at the column's right edge; the install screen's warning
@@ -260,6 +423,12 @@ struct OnePageInstallerView: View {
   /// empty state does, instead of in the footer at the bottom of the window.
   private var showsActionsInline: Bool {
     Self.showsActionsInline(for: session.phase)
+  }
+
+  /// A flavour without Ready to install states Developer mode's startup
+  /// policy on its Space screen instead.
+  static func showsStartupSecurityLine(hasReview: Bool, developerMode: Bool) -> Bool {
+    developerMode && !hasReview
   }
 
   static func showsActionsInline(for phase: InstallerSessionPhase) -> Bool {
@@ -338,43 +507,44 @@ struct OnePageInstallerView: View {
       DownloadPanel(update: update)
 
     case .planReview(let plan, let acknowledged):
-      DiskSplitPanel(
-        plan: plan,
-        editable: plan.isResizable,
-        isBusy: session.isBusy,
-        pendingAllocationBytes: session.draftAllocationBytes,
-        onSizeChosen: { bytes in
-          session.setAcknowledged(false)
-          Task { await session.replan(auroraBytes: bytes) }
-        },
-        onEditingChange: { session.setSizeEditing($0) }
-      )
-      .id(session.planRevision)
-      PrefetchStrip(
-        state: session.prefetchState,
-        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
-      )
-      if plan.updatesBootLoader {
-        EmptyView()
-      } else if session.allowsEncryption {
-        EncryptDiskToggle(
-          isOn: session.encryptLinuxDisk,
-          enabled: !session.isBusy && !session.isEditingSize,
-          onChange: { session.setEncryptLinuxDisk($0) }
+      if !Self.usesSpaceScreen(plan) {
+        legacyReview(plan, acknowledged: acknowledged)
+      } else if showsReview {
+        readyToInstall(plan, acknowledged: acknowledged)
+      } else {
+        SpaceSplitCard(
+          plan: plan, targetName: targetName, isBusy: session.isBusy,
+          pendingAllocationBytes: session.draftAllocationBytes,
+          onSizeChosen: { bytes in
+            session.setAcknowledged(false)
+            Task { await session.replan(auroraBytes: bytes) }
+          },
+          onEditingChange: { session.setSizeEditing($0) }
         )
-      } else if selection.distribution.supportsDesktop {
-        CautionCallout(text: "The Aurora disk won’t be encrypted.")
+        .onAppear(perform: applyEncryptionDefault)
+        if let notice = session.allocationNotice {
+          CautionCallout(text: notice)
+        }
+        if !flavour.has(.review), session.prefetchState != .verified {
+          PrefetchStrip(
+            state: session.prefetchState,
+            onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+          )
+        }
+        // No Ready to install here: Space says what Developer mode allows.
+        if Self.showsStartupSecurityLine(
+          hasReview: flavour.has(.review), developerMode: developerModeTurnOff != nil)
+        {
+          DeveloperStartupSecurityLine()
+        }
       }
-      if let notice = session.allocationNotice {
-        CautionCallout(text: notice)
+
+    case .awaitingInstall(let plan, let helper, _) where Self.usesSpaceScreen(plan):
+      // Approved: the same Ready to install, no longer editable.
+      readyToInstall(plan, acknowledged: true, locked: true)
+      if !helper.isReady {
+        helperNote
       }
-      if let stubNote = plan.stubOverrideNote {
-        CautionCallout(text: stubNote)
-      }
-      if ExperimentalMac.thisMac, !plan.preservesStage1 {
-        experimentalNote
-      }
-      acknowledgement(acknowledged, plan: plan)
 
     case .awaitingInstall(let plan, let helper, _):
       DiskSplitPanel(plan: plan, editable: false, isBusy: false, onSizeChosen: { _ in })
@@ -398,13 +568,14 @@ struct OnePageInstallerView: View {
       }
 
     case .installing(let progress):
-      InstallPanel(progress: progress)
+      InstallPanel(progress: progress, targetName: targetName)
 
     case .awaitingRecovery(let handoff):
       recoveryPanel(handoff)
 
-    case .done(let completion):
-      donePanel(completion)
+    case .done:
+      // Drawn by InstallerDoneView instead of this page.
+      EmptyView()
 
     case .failed(let failure):
       messagePanel(
@@ -432,11 +603,12 @@ struct OnePageInstallerView: View {
         .disabled(!session.canCancelPlanPreparation)
 
     case .unsupported(let failure):
-      // A refusal is never a dead end: the person can always go back and
-      // choose another system. Check again shows only where it can help.
+      // A refusal is never a dead end: the person can always go back.
+      // Check again shows only where it can help.
       if let onChooseSystem {
-        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+        Button(returnToStartLabel, action: onChooseSystem)
           .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
           .disabled(session.isBusy)
       }
       if onChooseSystem == nil || PlainLanguage.checkAgainCanHelp(failure) {
@@ -457,8 +629,9 @@ struct OnePageInstallerView: View {
         .auroraDangerButton()
         .disabled(session.isBusy)
       if let onChooseSystem {
-        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+        Button(returnToStartLabel, action: onChooseSystem)
           .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
           .disabled(session.isBusy)
       }
       if host.existingInstalls.count == 1, !host.existingInstalls[0].partial {
@@ -473,8 +646,9 @@ struct OnePageInstallerView: View {
 
     case .partitions(_, let layout):
       if let onChooseSystem {
-        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+        Button(returnToStartLabel, action: onChooseSystem)
           .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
           .disabled(session.isBusy)
       }
       Button(PlainLanguage.checkContinue) {
@@ -489,9 +663,36 @@ struct OnePageInstallerView: View {
       )
       .keyboardShortcut(.defaultAction)
 
+    case .planReview(let plan, _) where Self.usesSpaceScreen(plan) && !showsReview:
+      if session.canCancelPlanPreparation {
+        Button("Stop checking", action: session.cancelPlanPreparation)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      } else if session.canReturnToPartitions {
+        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      } else if let onChooseSystem {
+        Button(OmarchyStrings.current.back, action: onChooseSystem)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      }
+      Button("Continue") {
+        Task { await continueFromSpace() }
+      }
+      .auroraPrimaryButton()
+      .disabled(session.isBusy || session.isEditingSize)
+      .keyboardShortcut(.defaultAction)
+
     case .planReview(let plan, let acknowledged):
-      if session.canReturnToPartitions {
-        Button("Back", action: session.returnToPartitions).auroraSecondaryButton()
+      if Self.usesSpaceScreen(plan) {
+        Button(OmarchyStrings.current.changeIt) { showsReview = false }
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      } else if session.canReturnToPartitions {
+        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
       }
       if session.canCancelPlanPreparation {
         Button("Stop checking", action: session.cancelPlanPreparation).auroraSecondaryButton()
@@ -504,7 +705,9 @@ struct OnePageInstallerView: View {
       }
       Button(planAction(plan)) {
         // Approve the exact plan and go straight to the password. If the
-        // helper is not ready the page stays here and says so.
+        // helper is not ready the page stays here and says so. On Ready to
+        // install, pressing Install is the acknowledgement (no backup gate).
+        if Self.usesSpaceScreen(plan) { session.setAcknowledged(true) }
         session.approve()
         if session.canStartInstallation {
           session.presentInstallCredentials()
@@ -512,14 +715,17 @@ struct OnePageInstallerView: View {
       }
       .auroraPrimaryButton()
       .disabled(
-        !acknowledged || session.isBusy || session.isEditingSize || session.planNeedsCheck
+        (!acknowledged && !Self.usesSpaceScreen(plan)) || session.isBusy
+          || session.isEditingSize || session.planNeedsCheck
           || session.prefetchState != .verified
       )
       .keyboardShortcut(.defaultAction)
 
     case .awaitingInstall(let plan, _, _):
       if session.canReturnToPartitions {
-        Button("Back", action: session.returnToPartitions).auroraSecondaryButton()
+        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
       }
       Button(planAction(plan)) {
         session.presentInstallCredentials()
@@ -542,9 +748,11 @@ struct OnePageInstallerView: View {
 
     case .done(let completion):
       if completion.nextAction == .verifyInstalledSystem {
-        Button("Restart") { session.restartInstalledSystem() }
-          .auroraPrimaryButton()
-          .keyboardShortcut(.defaultAction)
+        Button(flavour.id == .omarchy ? OmarchyStrings.current.finishReboot : "Restart") {
+          session.restartInstalledSystem()
+        }
+        .auroraPrimaryButton()
+        .keyboardShortcut(.defaultAction)
       } else {
         Button("Quit") { NSApplication.shared.terminate(nil) }
           .auroraPrimaryButton()
@@ -552,11 +760,12 @@ struct OnePageInstallerView: View {
       }
 
     case .failed(let failure):
-      // Until the disk changes, the person can go back and choose another
-      // system; after that, Start over is the way back.
+      // Until the disk changes, the person can go back; after that, Start over
+      // is the way back.
       if let onChooseSystem, !session.hasExecutionStarted {
-        Button(PlainLanguage.chooseSystem, action: onChooseSystem)
+        Button(returnToStartLabel, action: onChooseSystem)
           .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
           .disabled(!session.canInspect)
       }
       if session.canInspect, onChooseSystem == nil || PlainLanguage.checkAgainCanHelp(failure) {
@@ -588,6 +797,89 @@ struct OnePageInstallerView: View {
         .keyboardShortcut(.defaultAction)
       }
     }
+  }
+
+  // MARK: Review
+
+  /// A reset's or boot loader update's review, as before.
+  @ViewBuilder
+  private func legacyReview(_ plan: PlanDisplay, acknowledged: Bool) -> some View {
+    DiskSplitPanel(
+      plan: plan,
+      editable: plan.isResizable,
+      isBusy: session.isBusy,
+      pendingAllocationBytes: session.draftAllocationBytes,
+      onSizeChosen: { bytes in
+        session.setAcknowledged(false)
+        Task { await session.replan(auroraBytes: bytes) }
+      },
+      onEditingChange: { session.setSizeEditing($0) }
+    )
+    .id(session.planRevision)
+    PrefetchStrip(
+      state: session.prefetchState,
+      onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+    )
+    if plan.updatesBootLoader {
+      EmptyView()
+    } else if session.allowsEncryption {
+      EncryptDiskToggle(
+        isOn: session.encryptLinuxDisk,
+        enabled: !session.isBusy && !session.isEditingSize,
+        onChange: { session.setEncryptLinuxDisk($0) }
+      )
+    } else if selection.distribution.supportsDesktop {
+      CautionCallout(text: "The Aurora disk won’t be encrypted.")
+    }
+    if let notice = session.allocationNotice {
+      CautionCallout(text: notice)
+    }
+    if let stubNote = plan.stubOverrideNote {
+      CautionCallout(text: stubNote)
+    }
+    if ExperimentalMac.thisMac, !plan.preservesStage1 {
+      experimentalNote
+    }
+    acknowledgement(acknowledged, plan: plan)
+  }
+
+  /// Ready to install. `locked`: the plan is approved and nothing on it
+  /// changes any more.
+  private func readyToInstall(_ plan: PlanDisplay, acknowledged: Bool, locked: Bool = false)
+    -> some View
+  {
+    VStack(alignment: .leading, spacing: Space.m) {
+      if let descriptor = selection.distribution.descriptor {
+        ReadyToInstallView(
+          plan: plan, target: descriptor, selection: selection,
+          allocationBytes: session.draftAllocationBytes ?? plan.auroraBytes,
+          encryption: session.allowsEncryption
+            ? Binding(
+              get: { session.encryptLinuxDisk }, set: { session.setEncryptLinuxDisk($0) })
+            : nil,
+          encryptionEnabled: !locked && !session.isBusy && !session.isEditingSize,
+          developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
+          onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
+          onChangeSpace: locked ? nil : { showsReview = false }
+        ) {
+          EmptyView()
+        }
+      }
+      PrefetchStrip(
+        state: session.prefetchState,
+        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+      )
+      if let notice = session.allocationNotice {
+        CautionCallout(text: notice)
+      }
+      if let stubNote = plan.stubOverrideNote {
+        CautionCallout(text: stubNote)
+      }
+      if ExperimentalMac.thisMac {
+        experimentalNote
+      }
+    }
+    .onAppear { if !locked { applyEncryptionDefault() } }
   }
 
   // MARK: Pieces
@@ -640,7 +932,9 @@ struct OnePageInstallerView: View {
   /// The review's primary button for this plan.
   private func planAction(_ plan: PlanDisplay) -> String {
     if plan.updatesBootLoader { return PlainLanguage.bootLoaderUpdateAction }
-    return plan.preservesStage1 ? "Reset Linux" : PlainLanguage.planInstall
+    if plan.preservesStage1 { return "Reset Linux" }
+    return Self.usesSpaceScreen(plan)
+      ? OmarchyStrings.current.installYes : PlainLanguage.planInstall
   }
 
   private func acknowledgement(_ acknowledged: Bool, plan: PlanDisplay) -> some View {
@@ -714,36 +1008,6 @@ struct OnePageInstallerView: View {
     }
   }
 
-  @ViewBuilder
-  private func donePanel(_ completion: CompletionDisplay) -> some View {
-    if completion.nextAction == .verifyInstalledSystem {
-      VStack(spacing: Space.m) {
-        AuroraMark().frame(width: 72, height: 72)
-        Text(completion.headline)
-          .font(InstallerTheme.title)
-        Text("Restart your Mac to start Aurora.")
-          .font(InstallerTheme.body)
-          .foregroundStyle(InstallerTheme.secondaryText)
-        if let message = session.restartMessage {
-          CautionCallout(text: message).multilineTextAlignment(.leading)
-        }
-        inlineActions.padding(.top, Space.l)
-      }
-      .multilineTextAlignment(.center)
-      .frame(maxWidth: .infinity)
-    } else {
-      InstallerMessage(
-        symbol: "checkmark.circle.fill", tint: InstallerTheme.success,
-        headline: completion.headline,
-        lines: PlainLanguage.messageLines(completion.subheadline)
-      ) {
-        EmptyView()
-      } actions: {
-        actions
-      }
-    }
-  }
-
   // MARK: Plumbing
 
   private var credentialSheetBinding: Binding<Bool> {
@@ -764,6 +1028,7 @@ struct OnePageInstallerView: View {
 struct PrefetchStrip: View {
   let state: PayloadPrefetchState
   var onRetry: (() -> Void)?
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
     if showsStrip {
@@ -772,11 +1037,13 @@ struct PrefetchStrip: View {
           HStack {
             Text(PlainLanguage.prefetchTitle(for: state))
               .font(InstallerTheme.heading)
+              .foregroundStyle(flavour.palette.text.color)
             Spacer(minLength: 8)
             if let accessory {
               Text(accessory)
                 .font(InstallerTheme.detail)
-                .foregroundStyle(InstallerTheme.secondaryText)
+                .monospacedDigit()
+                .foregroundStyle(flavour.palette.secondaryText.color)
             }
           }
           if case .failed(let reason) = state {
@@ -785,6 +1052,7 @@ struct PrefetchStrip: View {
               .textSelection(.enabled)
             if let onRetry {
               Button(PlainLanguage.prefetchRetry, action: onRetry)
+                .auroraSecondaryButton(size: .regular)
             }
           } else {
             ProgressTrack(fraction: fraction)
@@ -792,6 +1060,7 @@ struct PrefetchStrip: View {
         }
       }
       .padding(.vertical, Space.s)
+      .accessibilityElement(children: .contain)
     }
   }
 
@@ -876,14 +1145,20 @@ struct EncryptDiskToggle: View {
 /// planning) keep the last position instead of resetting.
 struct DownloadPanel: View {
   let update: AssetProgressUpdate
+  @Environment(\.installerFlavour) private var flavour
 
   private var package: AssetProgressRow? { update.rows.first { $0.role == "payload" } }
 
   var body: some View {
     VStack(spacing: Space.xl) {
       VStack(spacing: Space.s) {
-        Text("Preparing to install").font(InstallerTheme.title)
-        Text(title).font(InstallerTheme.body).foregroundStyle(.secondary)
+        Text("Preparing to install")
+          .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
+          .accessibilityAddTraits(.isHeader)
+        Text(title)
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
       }
       VStack(spacing: Space.s) {
         ProgressTrack(fraction: fraction)
@@ -892,11 +1167,13 @@ struct DownloadPanel: View {
             Text(
               "\(PlainLanguage.bytes(package.bytesCompleted)) of \(PlainLanguage.bytes(package.totalBytes))"
             )
+            .monospacedDigit()
           }
           Spacer()
           if let fraction { Text("\(Int(fraction * 100))%").monospacedDigit() }
         }
-        .font(InstallerTheme.detail).foregroundStyle(.secondary)
+        .font(InstallerTheme.detail)
+        .foregroundStyle(flavour.palette.secondaryText.color)
       }
     }
     .frame(maxWidth: 420)
@@ -1076,6 +1353,7 @@ struct DiskSplitPanel: View {
 
 struct DiskSizePrompt: View {
   @Binding var input: DiskSizeInput
+  var targetName = "Aurora"
   let minimumBytes: UInt64
   let maximumBytes: UInt64
   let onApply: () -> Void
@@ -1084,12 +1362,12 @@ struct DiskSizePrompt: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      Text("Space for Aurora").font(InstallerTheme.sheetTitle)
+      Text("Space for \(targetName)").font(InstallerTheme.sheetTitle)
       HStack(spacing: Space.s) {
         TextField("Size", text: $input.text)
           .textFieldStyle(.roundedBorder).font(InstallerTheme.control)
           .frame(width: 110).focused($focused).autocorrectionDisabled()
-          .accessibilityLabel("Aurora size in gigabytes")
+          .accessibilityLabel("\(targetName) size in gigabytes")
           .onSubmit { if input.requestedBytes != nil { onApply() } }
         Text("GB").font(InstallerTheme.body).foregroundStyle(.secondary)
       }
@@ -1120,32 +1398,81 @@ struct DiskSizePrompt: View {
 
 /// Stage count and verified activity describe progress without inventing a
 /// percentage for operations whose duration is unknown.
+/// Installing (mockups Progress and OmarchyInstalling): the flavour's
+/// picture, "Installing <system>", a bar for the steps done, and the steps.
+/// Named after the selected system in every flavour, never "Aurora".
 struct InstallPanel: View {
   let progress: InstallProgressDisplay
+  var targetName = "Linux"
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    VStack {
-      VStack(alignment: .leading, spacing: Space.xl) {
-        VStack(alignment: .leading, spacing: Space.s) {
-          Text("Installing Aurora").font(InstallerTheme.title)
-            .accessibilityAddTraits(.isHeader)
-          Text(stepCount).font(InstallerTheme.body).foregroundStyle(.secondary)
+    if flavour.id == .omarchy {
+      OmarchyInstallingView(progress: progress, targetName: targetName)
+    } else {
+      auroraBody
+    }
+  }
+
+  private var auroraBody: some View {
+    VStack(spacing: Space.m) {
+      flavour.artwork.installing()
+        .frame(maxHeight: 96)
+      VStack(spacing: Space.xs) {
+        Text("Installing \(targetName)")
+          .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
+          .accessibilityAddTraits(.isHeader)
+        Text(Self.phaseLine(progress.phaseTitle))
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .multilineTextAlignment(.center)
+      }
+      VStack(alignment: .leading, spacing: Space.s) {
+        bar
+        HStack {
+          let percent = Int((fraction * 100).rounded())
+          Text("\(percent)% · \(stepCount)")
+            .accessibilityLabel("\(percent) percent, \(stepCount)")
+          Spacer(minLength: Space.m)
+          TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
+            Text("\(elapsed(at: context.date)) elapsed")
+              .accessibilityAddTraits(.updatesFrequently)
+          }
         }
-        VStack(alignment: .leading, spacing: Space.s + Space.xxs) {
+        .monospacedDigit()
+        .font(InstallerTheme.detail)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        LazyVGrid(
+          columns: [
+            GridItem(.flexible(minimum: 0), alignment: .leading),
+            GridItem(.flexible(minimum: 0), alignment: .leading),
+          ],
+          alignment: .leading,
+          spacing: Space.s
+        ) {
           ForEach(Array(progress.stepLabels.enumerated()), id: \.offset) { index, label in
             let isActive = index == progress.stepIndex && !done(index)
-            HStack(alignment: .top, spacing: Space.m) {
-              stepMark(index).frame(width: 18, height: 18).accessibilityHidden(true)
+            HStack(alignment: .top, spacing: Space.s) {
+              stepMark(index).frame(width: 16, height: 16).accessibilityHidden(true)
               VStack(alignment: .leading, spacing: Space.xxs) {
-                Text(label).font(
-                  InstallerTheme.body.weight(index == progress.stepIndex ? .medium : .regular)
-                )
-                .foregroundStyle(
-                  index <= progress.stepIndex ? InstallerTheme.text : InstallerTheme.secondaryText)
+                Text(Self.label(label, targetName: targetName, flavour: flavour.id))
+                  .font(
+                    InstallerTheme.detail.weight(index == progress.stepIndex ? .semibold : .regular)
+                  )
+                  .foregroundStyle(
+                    index <= progress.stepIndex
+                      ? flavour.palette.text.color : flavour.palette.secondaryText.color
+                  )
+                  .lineLimit(1)
+                  .truncationMode(.tail)
                 if isActive, let detail = progress.statusDetail, !detail.isEmpty {
                   Text(detail)
-                    .font(InstallerTheme.detail)
-                    .foregroundStyle(.secondary)
+                    .font(InstallerTheme.caption)
+                    .foregroundStyle(flavour.palette.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
               }
             }
@@ -1153,15 +1480,12 @@ struct InstallPanel: View {
             .accessibilityValue(stepState(index))
           }
         }
+        .padding(.top, Space.xs)
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-          VStack(alignment: .leading, spacing: Space.s) {
-            Text("\(elapsed(at: context.date)) elapsed").monospacedDigit()
-              .font(InstallerTheme.detail).foregroundStyle(.secondary)
-            if progress.showsResizeSlowReassurance(at: context.date) {
-              Text(PlainLanguage.installResizeSlowReassurance)
-                .auroraHelpText()
-                .frame(maxWidth: 420, alignment: .leading)
-            }
+          if progress.showsResizeSlowReassurance(at: context.date) {
+            Text(PlainLanguage.installResizeSlowReassurance)
+              .auroraHelpText()
+              .frame(maxWidth: 420, alignment: .leading)
           }
         }
         // The activity log is for when something is wrong.
@@ -1173,8 +1497,59 @@ struct InstallPanel: View {
               ? "No activity yet." : progress.feed.map(\.text).joined(separator: "\n"))
         }
       }
-      .padding(.vertical, Space.m)
+      .frame(maxWidth: 560)
     }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, Space.s)
+  }
+
+  /// The engine's step names with the selected system's name, and the
+  /// Omarchy flavour's own words for the boot step.
+  nonisolated static func label(
+    _ label: String, targetName: String, flavour: InstallerFlavour.Name
+  ) -> String {
+    if label == "Copying Aurora" { return "Copying \(targetName)" }
+    if flavour == .omarchy, label == "Preparing first startup" {
+      return "Setting up the Aurora boot layer"
+    }
+    return label
+  }
+
+  /// The engine's phase under the title; its old "Installing Aurora…"
+  /// would repeat the title with the wrong name.
+  nonisolated static func phaseLine(_ phaseTitle: String) -> String {
+    phaseTitle == "Installing Aurora…" ? "Copying the system…" : phaseTitle
+  }
+
+  private var fraction: Double {
+    let count = max(progress.stepLabels.count, 1)
+    return Double(progress.stepFractions.filter { $0 >= 1 }.count) / Double(count)
+  }
+
+  private var bar: some View {
+    GeometryReader { proxy in
+      ZStack(alignment: .leading) {
+        Capsule().fill(flavour.palette.raised.color)
+        Capsule()
+          .fill(
+            LinearGradient(
+              colors: flavour.palette.gradient.map(\.color), startPoint: .leading,
+              endPoint: .trailing)
+          )
+          .frame(width: max(8, proxy.size.width * fraction))
+      }
+      .overlay {
+        if contrast == .increased {
+          Capsule().strokeBorder(flavour.palette.strongBorder.color, lineWidth: 1)
+        }
+      }
+    }
+    .frame(height: 8)
+    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard), value: fraction)
+    .accessibilityElement()
+    .accessibilityLabel("Progress")
+    .accessibilityValue("\(Int((fraction * 100).rounded())) percent")
+    .accessibilityAddTraits(.updatesFrequently)
   }
 
   private var stepCount: String {
@@ -1192,11 +1567,12 @@ struct InstallPanel: View {
     progress.stepFractions.indices.contains(index) && progress.stepFractions[index] >= 1
   }
 
-  /// Done, under way, or still to come.
+  /// Done (a check in the flavour's accent), under way, or still to come.
   @ViewBuilder private func stepMark(_ index: Int) -> some View {
     if done(index) {
       Image(systemName: "checkmark.circle.fill").imageScale(.large)
-        .foregroundStyle(InstallerTheme.success)
+        .symbolRenderingMode(.palette)
+        .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
     } else if index == progress.stepIndex {
       NativeSpinner().controlSize(.small)
     } else {
@@ -1207,5 +1583,21 @@ struct InstallPanel: View {
   private func elapsed(at date: Date) -> String {
     let seconds = max(0, Int(date.timeIntervalSince(progress.startedAt)))
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
+  }
+}
+
+/// A flavour's off-screen encryption option: Command-<key> turns it over and
+/// a toast confirms it. No key: the page as it is.
+private struct HiddenEncryptionOption: ViewModifier {
+  let key: Character?
+  @Binding var isOn: Bool
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if let key {
+      content.omarchyEncryptionShortcut(isOn: $isOn, key: key)
+    } else {
+      content
+    }
   }
 }

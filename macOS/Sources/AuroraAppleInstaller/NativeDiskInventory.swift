@@ -154,7 +154,7 @@
     {
       // The runtime retains exhausted real macOS containers for exact
       // shortfalls, while avoiding new probes of unrelated stubs or data.
-      let hasOS = systems.contains { $0.version?.isEmpty == false }
+      let hasOS = systems.contains { $0.stub || $0.version?.isEmpty == false }
       if systems.contains(where: { !$0.stub && $0.version?.isEmpty == false }) { return true }
       let threshold: UInt64 =
         hasOS && diskSize >= 150 * 1024 * 1024 * 1024

@@ -54,7 +54,7 @@ class FWPackage(object):
         self._lock = None
         try:
             self._take_lock()
-            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w")
+            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w", bufsize=1 << 20)
             self.cpiofile = cpio.CPIO(self._stage(self.cpio_path))
         except BaseException:
             self.abort()

@@ -40,10 +40,11 @@ HERE = Path(__file__).resolve().parent
 MACOS = HERE.parents[1]
 REPO = MACOS.parent
 DISTROS = {'fedora': 'fedora-aurora', 'arch': 'alarm-aurora', 'nixos': 'nixos-aurora'}
-ALL_DISTROS = dict(DISTROS, omarchy='omarchy-aurora', debian='debian-aurora')
+ALL_DISTROS = dict(DISTROS, omarchy='omarchy-aurora', debian='debian-aurora', ubuntu='ubuntu-aurora')
 DESKTOPS = ('gnome', 'kde', 'minimal')
 DESKTOPS_BY_DISTRO = {distro: DESKTOPS for distro in DISTROS}
 DESKTOPS_BY_DISTRO['debian'] = DESKTOPS
+DESKTOPS_BY_DISTRO['ubuntu'] = ('gnome', 'minimal')
 DESKTOPS_BY_DISTRO['omarchy'] = ('hyprland',)
 MODES = ('fresh', 'side-by-side')
 
@@ -72,6 +73,19 @@ TRUST_ROOT_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
 
 # ---------------------------------------------------------------- pins
 
+def stage2_pin(workflow, gitlink):
+    """Use the gitlink for a shared checkout. An independent checkout needs a full SHA."""
+    if 'aura-stage2' not in workflow and 'repository: aurora-silicon/aura' not in workflow:
+        return gitlink
+    checkouts = re.split(r'(?m)^\s*- uses: actions/checkout@', workflow)[1:]
+    matches = [step for step in checkouts if re.search(r'(?m)^\s*path: aura-stage2\s*$', step)]
+    if len(matches) == 1 and re.search(r'(?m)^\s*repository: aurora-silicon/aura\s*$', matches[0]):
+        refs = re.findall(r'(?m)^\s*ref: (\S+)\s*$', matches[0])
+        if len(refs) == 1 and re.fullmatch('[0-9a-f]{40}', refs[0]):
+            return refs[0]
+    raise ValueError('Expected a pinned aura-stage2 checkout')
+
+
 def installer_pins():
     """The pins this installer tree ships: the aura submodule and U-Boot ref."""
     aura = subprocess.run(['git', '-C', str(REPO), 'ls-tree', 'HEAD', 'aura'], capture_output=True,
@@ -79,7 +93,8 @@ def installer_pins():
     workflow = (REPO / '.github/workflows/uefi-only-build.yaml').read_text()
     uboot = re.search(r'repository:\s*aurora-silicon/u-boot\s*\n(?:.*\n){0,3}?\s*ref:\s*([0-9a-f]{40})', workflow)
     label = re.search(r'Aurora U-Boot (\S+)', workflow)
-    return {'aura': aura[2] if len(aura) > 2 else None,
+    gitlink = aura[2] if len(aura) > 2 else None
+    return {'aura': gitlink, 'aura_stage2': stage2_pin(workflow, gitlink),
             'u_boot': uboot.group(1) if uboot else None,
             'u_boot_label': label.group(1) if label else None}
 
@@ -103,17 +118,27 @@ def aura_labels(version, commit, cache):
     return [described]
 
 
+def stage2_aura_labels(version, commit, cache, base, base_labels):
+    """A full checkout, as used by ALARM, also records the distance from the release."""
+    if base == commit:
+        return base_labels
+    labels = aura_labels(version, commit, cache)
+    if version in base_labels:
+        comparison = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/compare/%s...%s' %
+                                      (base, commit), cache, github_headers()))
+        count = comparison.get('ahead_by', 0)
+        if comparison['status'] == 'ahead' and comparison['behind_by'] == 0 and count > 0:
+            labels.append('%s-%d-g%s' % (version, count, commit[:8]))
+    return labels
+
+
 def is_pinned_aura(marker, labels):
     """Whether a `##aura_ver##LABEL` marker names one of the pinned labels."""
     return any(marker.endswith('##' + label) for label in labels)
 
 
 def distro_sources(path):
-    data = json.loads((Path(path) / 'sources.json').read_text())
-    uboot = data.get('uboot-aurora') or data.get('uboot-asahi') or {}
-    return {'aura': data.get('aura', {}).get('commit'), 'aura_version': data.get('aura', {}).get('version'),
-            'u_boot': uboot.get('commit'), 'kernel': data.get('kernel-aurora', {}).get('commit'),
-            'kernel_repository': data.get('kernel-aurora', {}).get('repository')}
+    return distro_sources_from(json.loads((Path(path) / 'sources.json').read_text()))
 
 
 def published_sources(repo, sha, cache):
@@ -357,6 +382,19 @@ def stage2_contents(data):
     return {'versions': sorted(version), 'device_trees': trees, 'u_boot': uboot}
 
 
+def check_uefi_archive(path, supported):
+    """Verify the actual ZIP member. Several device trees may serve the same board."""
+    with zipfile.ZipFile(path) as archive:
+        data = archive.read('esp/m1n1/boot.bin')
+    contents = stage2_contents(data)
+    if not contents['versions'] or not contents['u_boot']:
+        raise ValueError('UEFI archive lacks Aura or U-Boot')
+    boards = {tree.get('compatible') for tree in contents['device_trees']}
+    missing = set(supported) - boards
+    if missing:
+        raise ValueError('UEFI archive lacks device trees for ' + ', '.join(sorted(missing)))
+
+
 def fdt_root(blob):
     structure, strings = int.from_bytes(blob[8:12], 'big'), int.from_bytes(blob[12:16], 'big')
     position, depth, props = structure, 0, {}
@@ -473,6 +511,8 @@ def evaluate(machine, mode, distro, dry, context):
         checks.append(caution)
 
     # 4. Stage 2 composition for this board
+    pins = context['pins']
+    stage2_labels = pins.get('aura_stage2_labels', pins['aura_labels'])
     problems, published, notes2 = [], [], set()
     for desktop in desktops:
         chain, payload = dry[desktop].get('boot_chain'), profiles[desktop]['payload']
@@ -492,31 +532,35 @@ def evaluate(machine, mode, distro, dry, context):
             notes2.add('%s carries %d %s trees; aura boots the last' % (desktop, len(trees), machine['device_identifier']))
         if not contents['u_boot']:
             problems.append('%s: Stage 2 carries no U-Boot' % desktop)
-        if not any(is_pinned_aura(v, context['pins']['aura_labels']) for v in contents['versions']):
+        if not any(is_pinned_aura(v, stage2_labels) for v in contents['versions']):
             published.append('%s %s with U-Boot %s' % (
                 desktop, ', '.join(v.split('##')[-1] for v in contents['versions']), contents['u_boot']))
     checks.append(check('stage2', not problems, '; '.join(problems) or
                         'board Stage 2 carries only %s device trees and U-Boot' % machine['device_identifier'] +
                         ''.join('; ' + n for n in sorted(notes2))))
     checks.append(check('published stage2', not published, 'payload Stage 2 is not aura %s: %s' % (
-        context['pins']['aura_label'], '; '.join(published)) if published else 'payload Stage 2 is aura ' +
-        context['pins']['aura_label'], scope='published'))
+        stage2_labels[0], '; '.join(published)) if published else 'payload Stage 2 is aura ' +
+        stage2_labels[0], scope='published'))
     if sample.get('uses_execute_window'):
-        checks.extend(confined_stage2_checks(machine, dry, profiles, context['pins']['aura_labels']))
+        checks.extend(confined_stage2_checks(machine, dry, profiles, stage2_labels))
 
     # 5. U-Boot and aura pins: the distro branch, and the published image's sources
     branch, built = context['branches'][distro], context['built'][distro]
-    pins = context['pins']
+    stage2 = pins.get('aura_stage2', pins['aura'])
     for label, sources, scope in (('branch', branch, 'distro'), ('published image', built, 'published')):
         if sources is None:
             continue
         problems = []
         if sources['u_boot'] != pins['u_boot']:
             problems.append('U-Boot %s, pin %s' % ((sources['u_boot'] or '?')[:12], pins['u_boot'][:12]))
-        if sources['aura'] != pins['aura']:
-            problems.append('aura %s, pin %s' % ((sources['aura'] or '?')[:12], pins['aura'][:12]))
-        checks.append(check(label + ' pins', not problems, '; '.join(problems) or 'aura %s and U-Boot %s' % (
-            pins['aura'][:12], pins['u_boot'][:12]), scope=scope))
+        stage1 = sources.get('aura_stage1', sources['aura'])
+        if stage1 != pins['aura']:
+            problems.append('Stage 1 %s, pin %s' % ((stage1 or '?')[:12], pins['aura'][:12]))
+        if sources['aura'] != stage2:
+            problems.append('Stage 2 %s, pin %s' % ((sources['aura'] or '?')[:12], stage2[:12]))
+        checks.append(check(label + ' pins', not problems, '; '.join(problems) or
+                            'Stage 1 %s, Stage 2 %s and U-Boot %s' % (
+                                pins['aura'][:12], stage2[:12], pins['u_boot'][:12]), scope=scope))
     parity = context['parity']
     lag = parity['lagging'].get(distro)
     checks.append(check('distro parity', not lag, lag or 'kernel, aura and U-Boot match the other distributions',
@@ -558,7 +602,10 @@ def evaluate(machine, mode, distro, dry, context):
     selection = (MACOS / 'Recovery/Sources/BootSelection.swift').read_text()
     enrollment, how = enrollment_check(selection, sample.get('uses_execute_window', False),
                                        [dry[d].get('boot_chain') or {} for d in desktops])
-    steps = [c.get('plan', {}).get('required_human_steps') for c in sample.get('candidates', [])]
+    # Every new installation pairs Stage 1 in 1TR. Repairing or reinstalling
+    # a recognized installation keeps its enrolled Stage 1 and needs no 1TR.
+    steps = [c.get('plan', {}).get('required_human_steps') for c in sample.get('candidates', [])
+             if c.get('kind') not in ('repair', 'reinstall')]
     fresh_steps = all(s is None or 'enterOneTrueRecovery' in s for s in steps)
     ok = sample['one_true_recovery_boot_policy'] == expected and enrollment and fresh_steps
     checks.append(check('1tr', ok, 'bputil %s -v <group>, %s' % (' '.join(sample['one_true_recovery_boot_policy']), how)
@@ -785,13 +832,13 @@ def stage1_caution_list():
     return manifest.get('stage1_caution', {})
 
 
-TIP_BRANCHES = (('aura', 'aura', 'main'), ('U-Boot', 'u-boot', 'aurora-wip'), ('kernel', 'linux', 'aurora-wip'))
+TIP_BRANCHES = (('aura', 'aura', 'main'), ('U-Boot', 'u-boot', 'main'), ('kernel', 'linux', 'aurora-wip'))
 
 
 def tip_lag(branches, pins):
     """How far each pin sits behind the branch it ships from. Read live (branch
     heads move), and reported beside the matrix rather than failing a cell."""
-    pinned = {'aura': pins['aura'], 'U-Boot': pins['u_boot'],
+    pinned = {'aura': pins['aura_stage2'], 'U-Boot': pins['u_boot'],
               'kernel': next((b['kernel'] for b in branches.values() if b and b.get('kernel')), None)}
     rows = []
     for label, repo, branch in TIP_BRANCHES:
@@ -846,10 +893,14 @@ def main():
     Path(args.cache).mkdir(parents=True, exist_ok=True)
     constraints = json.loads((HERE / 'fixtures/constraints.json').read_text())
     pins = installer_pins()
-    version = fetch('https://raw.githubusercontent.com/aurora-silicon/aura/%s/VERSION' % pins['aura'],
-                    args.cache).decode().strip()
-    pins['aura_labels'] = aura_labels(version, pins['aura'], args.cache)
+    def version(commit):
+        return fetch('https://raw.githubusercontent.com/aurora-silicon/aura/%s/VERSION' % commit,
+                     args.cache).decode().strip()
+
+    pins['aura_labels'] = aura_labels(version(pins['aura']), pins['aura'], args.cache)
     pins['aura_label'] = pins['aura_labels'][0]
+    pins['aura_stage2_labels'] = stage2_aura_labels(
+        version(pins['aura_stage2']), pins['aura_stage2'], args.cache, pins['aura'], pins['aura_labels'])
     if args.stage1:
         pins['stage1_bytes'] = Path(args.stage1).stat().st_size
     else:
@@ -996,13 +1047,15 @@ def verify_parts(profile, parts, directory):
 
 def distro_sources_from(data):
     uboot = data.get('uboot-aurora') or data.get('uboot-asahi') or {}
-    return {'aura': data.get('aura', {}).get('commit'), 'aura_version': data.get('aura', {}).get('version'),
+    aura = data.get('aura', {})
+    stage1 = aura.get('extra_sources', {}).get('aura-stage1', aura)
+    return {'aura': aura.get('commit'), 'aura_stage1': stage1.get('commit'), 'aura_version': aura.get('version'),
             'u_boot': uboot.get('commit'), 'kernel': data.get('kernel-aurora', {}).get('commit'),
             'kernel_repository': data.get('kernel-aurora', {}).get('repository')}
 
 
 def markdown(report):
-    titles = {'fedora': 'Fedora', 'arch': 'Arch', 'nixos': 'NixOS', 'omarchy': 'Omarchy', 'debian': 'Debian'}
+    titles = {'fedora': 'Fedora', 'arch': 'Arch', 'nixos': 'NixOS', 'omarchy': 'Omarchy', 'debian': 'Debian', 'ubuntu': 'Ubuntu'}
     columns = ['Machine', 'Mode'] + [titles[d] + ' (today / at pin)' for d in report['built']]
     lines = ['Today: the installer with the signed catalogs it downloads now and live distro branches. At the pin:',
              'the installer against its own pins (checks of today\'s images left out, and floating distro-branch',

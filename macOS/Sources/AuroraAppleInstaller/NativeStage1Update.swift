@@ -482,9 +482,8 @@
       let approved = try EngineHandoffPackageImporter().stage1UpdatePlan(package, owner: owner)
       try await validatePayload(package)
       try validateSourceOwner(package, authorization)
-      let metadata = try NativeHandoffFileTree(
-        package.packageURL, protected: true, owner: owner
-      ).read(package.metadataURL.lastPathComponent, maximum: 65_536)
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65_536)
       guard SHA256Digest(hashing: metadata).rawValue == approved.metadataDigest else {
         throw NativePreservedInstallError.unavailable
       }
@@ -492,7 +491,7 @@
       guard facts.deviceIdentifier == package.deviceIdentifier,
         facts.disk.snapshot.disk == approved.storeIdentifier
       else { throw NativePreservedInstallError.changedLayout }
-      let firmware = try NativeFirmwareSelection.choose(
+      let firmware = try NativeFirmwareSelection.chooseForPreservedInstall(
         deviceIdentifier: package.deviceIdentifier,
         facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
         metadata: NativeInstallationMetadata(data: metadata),
@@ -518,10 +517,13 @@
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
       guard
-        let plan = try await NativeESPPayloadPlan.make(
+        var plan = try await NativeESPPayloadPlan.make(
           metadata: metadata, archive: archive, device: approved.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0], executeWindow: executeWindow)
       else { throw NativeStage1UpdateError.unsupportedStage1 }
+      if let customURL = package.customStage1URL {
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
+      }
       let candidate = try NativeStage1UpdateCandidate(plan: plan, espUUID: target.esp.uuid)
 
       let mounts = NativeHandoffMounts(environment)

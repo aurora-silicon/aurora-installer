@@ -165,7 +165,7 @@
 
     func testChannelBadgesNameEveryChannel() {
       XCTAssertEqual(PlainLanguage.badge(for: .stable), "Stable")
-      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Release candidate")
+      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Beta")
       XCTAssertEqual(PlainLanguage.badge(for: .testing), "Nightly")
       XCTAssertEqual(PlainLanguage.badge(for: .edge), "Edge")
     }
@@ -179,23 +179,23 @@
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
-        "Release candidate (Not available for this Mac)")
+        "Beta (Not available for this Mac)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
-        "Release candidate (Couldn’t load)")
+        "Beta (Couldn’t load)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.verification)),
-        "Release candidate (Couldn’t verify)")
+        "Beta (Couldn’t verify)")
     }
 
-    func testUnpublishedEdgeIsClearlyNamedAndCannotBeChosen() {
+    func testUnpublishedEdgeIsClearlyNamedAndStaysSelectable() {
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .notPublished),
         "Edge (No release)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .noRelease),
         "Edge (No release)")
-      XCTAssertFalse(
+      XCTAssertTrue(
         PlainLanguage.channelMenuItemEnabled(
           .edge, selected: .testing, availability: .notPublished))
       XCTAssertTrue(
@@ -222,13 +222,13 @@
       }
       XCTAssertEqual(label(.testing, existing: false), "Nightly")
       XCTAssertEqual(label(.edge, existing: false), "Edge")
-      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: false), "Beta")
       XCTAssertNil(label(.stable, existing: false))
       XCTAssertNil(label(nil, existing: false))
       XCTAssertEqual(label(.testing, existing: true), "Nightly")
       XCTAssertEqual(label(.edge, existing: true), "Edge")
       XCTAssertEqual(label(.stable, existing: true), "Stable")
-      XCTAssertEqual(label(.rc, existing: true), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: true), "Beta")
       XCTAssertNil(label(nil, existing: true))
     }
 
@@ -262,19 +262,98 @@
       XCTAssertNotEqual(rollback.headline, failure.headline)
     }
 
-    func testOnlyChannelsWithNothingForThisMacAreDisabled() {
+    func testEveryVisibleChannelStaysSelectableEvenWhenUnavailable() {
       func enabled(_ channel: ReleaseChannel, _ availability: ReleaseChannelAvailability?) -> Bool {
         PlainLanguage.channelMenuItemEnabled(
           channel, selected: .testing, availability: availability)
       }
-      XCTAssertFalse(enabled(.stable, .noRelease))
-      XCTAssertFalse(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
+      XCTAssertTrue(enabled(.stable, .noRelease))
+      XCTAssertTrue(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
       XCTAssertTrue(enabled(.rc, .available))
       XCTAssertTrue(enabled(.rc, nil))
-      // The channel in use stays chosen whatever it offers.
+      XCTAssertTrue(enabled(.edge, .notPublished))
       XCTAssertTrue(enabled(.testing, .noRelease))
+    }
+
+    func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
+        "Choose a distribution first to pick a channel")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: true, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: true, channelResolved: true, sessionCanChangeChannel: true),
+        "Use Simulation → Test Channel in simulation mode")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          installationStarted: true),
+        "Channel can’t be changed after installation starts")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          recoveryActive: true),
+        "Channel can’t be changed during Recovery setup")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          editingOrPromptActive: true),
+        "Finish the current prompt to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: true),
+        "Checking this Mac and available channels…")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false),
+        "Checking this Mac and available channels…")
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
+      let visible = DeveloperMode.menuChannels(isOn: false, inUse: .testing)
+      XCTAssertEqual(visible, [.stable, .rc, .testing, .edge])
+      XCTAssertEqual(visible.map(PlainLanguage.badge(for:)), ["Stable", "Beta", "Nightly", "Edge"])
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.rc, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.rc, availability: .available), "Beta")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.edge, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.edge, availability: .available), "Edge")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.testing, selected: .edge, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.testing, availability: .available), "Nightly")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.stable, selected: .edge, availability: .noRelease))
+      XCTAssertEqual(
+        PlainLanguage.channelMenuItem(.stable, availability: .noRelease),
+        "Stable (No Mac release yet)")
     }
 
     func testNoMacReleaseReadsApartFromAMissingModelAndAServerFailure() {

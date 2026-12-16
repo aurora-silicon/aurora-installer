@@ -6,7 +6,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private let model: InstallerModel
   private let log = InstallerLog.shared
   private let titleLabel = NSTextField(labelWithString: "")
-  private var titleWidthConstraint: NSLayoutConstraint?
+  private var backdrop: RecoveryBackdrop?
+  private var stepBar: NSView?
+  /// The content's top: under the page title, or under the masthead on the done page.
+  private var contentTopConstraints: (NSLayoutConstraint, NSLayoutConstraint)?
   private let content = NSView()
   private let footer = NSView()
   private var renderedStage: Stage?
@@ -16,7 +19,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var modifierMonitor: Any?
   private var debugButton: NSButton?
   private var proxyButton: NSButton?
-  private var progressIndicator: NSProgressIndicator?
+  private var progressBar: RecoveryProgressBar?
   private var operationLabel: NSTextField?
   private var accountUsernameField: NSTextField?
   private var accountPasswordField: NSSecureTextField?
@@ -61,19 +64,32 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   override func loadView() {
-    let root = NSView(frame: NSRect(x: 0, y: 0, width: 780, height: 660))
-    root.wantsLayer = true
-    root.layer?.backgroundColor = AuroraTheme.darkCGColor(AuroraTheme.window)
-    root.appearance = NSAppearance(named: .darkAqua)
+    let size = NSSize(width: AuroraDesign.Size.windowWidth, height: AuroraDesign.Size.windowHeight)
+    let root = RecoveryBackdrop(frame: NSRect(origin: .zero, size: size))
+    root.autoresizingMask = [.width, .height]
     view = root
+    backdrop = root
+    let margin = CGFloat(AuroraDesign.Space.margin)
 
-    let wordmark = AuroraWordmark(frame: .zero)
-    wordmark.translatesAutoresizingMaskIntoConstraints = false
-    root.addSubview(wordmark)
+    let masthead = RecoveryMasthead(
+      flavour: RecoveryBranding.flavour, product: RecoveryBranding.productName,
+      mark: RecoveryBranding.mark, channel: RecoveryBranding.channel,
+      machine: RecoveryBranding.machine)
+    root.addSubview(masthead)
+
+    // Stage 2 is always the last of Stage 1's four steps.
+    let steps = RecoveryStepBar(
+      flavour: RecoveryBranding.flavour,
+      current: AuroraDesign.Copy.steps(RecoveryBranding.flavour).count - 1)
+    root.addSubview(steps)
+    stepBar = steps
 
     titleLabel.font = AuroraTheme.title
     titleLabel.textColor = AuroraTheme.text
-    titleLabel.alignment = .center
+    titleLabel.alignment = .left
+    titleLabel.lineBreakMode = .byWordWrapping
+    titleLabel.maximumNumberOfLines = 0
+    titleLabel.preferredMaxLayoutWidth = CGFloat(AuroraDesign.Size.textWidth + 120)
     titleLabel.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(titleLabel)
 
@@ -83,24 +99,37 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     footer.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(footer)
 
-    let titleWidth = titleLabel.widthAnchor.constraint(equalToConstant: 600)
-    titleWidthConstraint = titleWidth
+    // The done page drops the step bar and title and centres its own heading
+    // under the masthead.
+    let contentBelowTitle = content.topAnchor.constraint(
+      equalTo: titleLabel.bottomAnchor, constant: CGFloat(AuroraDesign.Space.m))
+    let contentBelowMasthead = content.topAnchor.constraint(
+      equalTo: masthead.bottomAnchor, constant: CGFloat(AuroraDesign.Space.xl))
+    contentTopConstraints = (contentBelowTitle, contentBelowMasthead)
     NSLayoutConstraint.activate([
-      wordmark.topAnchor.constraint(equalTo: root.topAnchor, constant: 62),
-      wordmark.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-      wordmark.widthAnchor.constraint(equalToConstant: 400),
-      wordmark.heightAnchor.constraint(equalToConstant: 84),
-      titleLabel.topAnchor.constraint(equalTo: wordmark.bottomAnchor, constant: 24),
-      titleLabel.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-      titleWidth,
-      content.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 24),
-      content.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-      content.widthAnchor.constraint(equalToConstant: 510),
-      content.heightAnchor.constraint(equalToConstant: 292),
-      footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 32),
-      footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -32),
-      footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-      footer.heightAnchor.constraint(equalToConstant: 80),
+      masthead.topAnchor.constraint(
+        equalTo: root.topAnchor, constant: CGFloat(AuroraDesign.Space.mastheadTop)),
+      masthead.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: margin),
+      masthead.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -margin),
+      steps.topAnchor.constraint(
+        equalTo: masthead.bottomAnchor, constant: CGFloat(AuroraDesign.Space.stepBarTop)),
+      steps.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: margin),
+      steps.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -margin),
+      titleLabel.topAnchor.constraint(
+        equalTo: steps.bottomAnchor, constant: CGFloat(AuroraDesign.Space.xxl)),
+      titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: margin),
+      titleLabel.trailingAnchor.constraint(
+        lessThanOrEqualTo: root.trailingAnchor, constant: -margin),
+      contentBelowTitle,
+      content.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: margin),
+      content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -margin),
+      content.bottomAnchor.constraint(
+        equalTo: footer.topAnchor, constant: -CGFloat(AuroraDesign.Space.l)),
+      footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: margin),
+      footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -margin),
+      footer.bottomAnchor.constraint(
+        equalTo: root.bottomAnchor, constant: -CGFloat(AuroraDesign.Space.xxl)),
+      footer.heightAnchor.constraint(equalToConstant: 48),
     ])
     modifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
       [weak self] event in
@@ -124,11 +153,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       renderedStage = model.stage
       buildStage()
     }
-    titleLabel.stringValue = stageTitle
-    titleLabel.alignment = model.stage == .account ? .left : .center
-    titleWidthConstraint?.constant = model.stage == .account ? 380 : 600
+    titleLabel.attributedStringValue = AuroraStyle.text(
+      stageTitle, AuroraDesign.Typography.pageTitle, color: AuroraTheme.text)
     if let action = RecoveryPrimaryAction.resolve(primaryInputs) { primaryAction?.apply(action) }
-    progressIndicator?.doubleValue = model.progress * 100
+    progressBar?.fraction = model.progress
     operationLabel?.stringValue = model.currentOperation + "…"
     debugButton?.title = model.debugEnabled ? "Disable Debug" : "Enable Debug"
     proxyButton?.title = model.proxyEnabled ? "Disable Proxy" : "Enable Proxy"
@@ -172,23 +200,21 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       present(
         RecoverySheet(
           title: notice.title, message: notice.message,
-          width: 430, height: 210, body: NSView(), bodyHeight: 0, buttons: [done]))
+          width: CGFloat(AuroraDesign.Size.sheetWidth), height: 210, body: NSView(),
+          bodyHeight: 0, buttons: [done]))
     }
   }
 
   private var stageTitle: String {
     switch model.stage {
     case .welcome where updating: return "Update startup software"
-    case .welcome: return model.recoveryInterface ? "Repair startup" : "Finish setup"
+    case .welcome: return model.recoveryInterface ? "Repair startup" : "Approve " + systemName
     case .installing where updating: return "Updating startup software"
     case .installing:
-      return model.recoveryInterface ? "Restoring startup software" : "Setting up Aurora Linux"
+      return model.recoveryInterface ? "Restoring startup software" : "Finishing up"
     case .account:
       return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
-    case .complete:
-      if model.accountNeedsAuthorization { return "Authorize recovery account" }
-      if updating { return "Update complete" }
-      return model.recoveryInterface ? "Recovery complete" : "Installation complete"
+    case .complete: return doneTitle
     }
   }
 
@@ -213,13 +239,30 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     primaryAction = nil
     debugButton = nil
     proxyButton = nil
-    progressIndicator = nil
+    progressBar = nil
     operationLabel = nil
     accountUsernameField = nil
     accountPasswordField = nil
     accountConfirmationField = nil
     accountHint = nil
     skipButton = nil
+
+    // The done page is the mockups' celebration: no step bar or page title,
+    // a brighter glow and its own centred heading.
+    let done = model.stage == .complete
+    stepBar?.isHidden = done
+    titleLabel.isHidden = done
+    backdrop?.celebrating = done
+    if let constraints = contentTopConstraints {
+      // Deactivate before activating so the two never hold at once.
+      if done {
+        constraints.0.isActive = false
+        constraints.1.isActive = true
+      } else {
+        constraints.1.isActive = false
+        constraints.0.isActive = true
+      }
+    }
 
     switch model.stage {
     case .welcome: buildWelcome()
@@ -230,35 +273,47 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     buildFooter()
   }
 
+  /// What is being installed, as Stage 1 named it.
+  private var systemName: String { RecoveryBranding.systemName }
+
+  /// The finishing steps listed under the title.
+  private var checklistItems: [String] {
+    if updating {
+      return ["Approved by your Mac", "Updating the startup software", "Restart"]
+    }
+    if model.recoveryInterface {
+      return ["Restoring the startup software", "Restart"]
+    }
+    return [
+      "Approved by your Mac", "Setting " + systemName + " up to start",
+      "Restart into " + systemName,
+    ]
+  }
+
+  private func checklist(current: Int) -> NSStackView {
+    let stack = column(spacing: 10)
+    for (index, item) in checklistItems.enumerated() {
+      stack.addArrangedSubview(
+        RecoveryChecklistRow(
+          item, state: index < current ? .done : index == current ? .current : .ahead))
+    }
+    return stack
+  }
+
   private func buildWelcome() {
-    let stack = vertical(spacing: 9)
-    let (heading, detail) =
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.xl))
+    let detail =
       updating
-      ? (
-        "Update the startup software for your Mac.",
-        "This installs the startup software the Aurora installer\nprepared. Linux and its files stay as they are."
-      )
+      ? "This installs the startup software the installer prepared. Linux and its files stay as they are."
       : model.recoveryInterface
-        ? (
-          "Restore the startup software for your Mac.",
-          "Use the saved recovery files to repair your\nstartup software."
-        )
-        : (
-          "Finish setting up Aurora Linux on your Mac.",
-          "The final step installs the startup software for your\nselected Aurora volume."
-        )
-    stack.addArrangedSubview(label(heading, size: 15))
-    stack.addArrangedSubview(label(detail, size: 13))
-    let icon = volumeIcon()
-    stack.setCustomSpacing(44, after: stack.arrangedSubviews[1])
-    stack.addArrangedSubview(icon)
-    stack.setCustomSpacing(24, after: icon)
-    // Every Aurora startup volume carries the Aurora mark the window already
-    // shows, so its icon and name are left out; a blank line keeps the layout.
-    // Setup puts its advanced key choice there instead.
-    if updating || model.recoveryInterface {
-      stack.addArrangedSubview(label(" ", size: 14))
-    } else {
+        ? "Use the saved recovery files to repair the startup software for “"
+          + DestinationVolume.name + "”."
+        : "The last step installs the startup software for “" + DestinationVolume.name
+          + "”. Your Mac then asks for a password to allow the new system to start."
+    stack.addArrangedSubview(lede(detail))
+    stack.addArrangedSubview(checklist(current: 0))
+    // Setup puts its advanced key choice under the steps.
+    if !updating && !model.recoveryInterface {
       let keys = RecoveryTextButton(
         title: "Startup Security Keys…", target: self, action: #selector(startupKeysPressed))
       keys.identifier = NSUserInterfaceItemIdentifier("startupKeys")
@@ -268,40 +323,36 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   private func buildInstalling() {
-    let stack = vertical(spacing: 15)
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.m))
     stack.addArrangedSubview(
-      label(
+      lede(
         (updating ? "Updating " : model.recoveryInterface ? "Restoring " : "Setting up ")
-          + DestinationVolume.name,
-        size: 14))
-    let progress = NSProgressIndicator()
-    progress.isIndeterminate = false
-    progress.minValue = 0
-    progress.maxValue = 100
-    progress.controlSize = .regular
-    progress.style = .bar
-    progress.translatesAutoresizingMaskIntoConstraints = false
-    progress.widthAnchor.constraint(equalToConstant: 380).isActive = true
+          + DestinationVolume.name))
+    let progress = RecoveryProgressBar()
+    progress.setAccessibilityLabel("Progress")
     stack.addArrangedSubview(progress)
-    progressIndicator = progress
-    let operation = label("", size: 12)
+    progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    progressBar = progress
+    let operation = AuroraStyle.label(
+      "", AuroraDesign.Typography.detail, color: AuroraTheme.tertiaryText)
+    operation.maximumNumberOfLines = 1
+    operation.lineBreakMode = .byTruncatingTail
     stack.addArrangedSubview(operation)
     operationLabel = operation
+    let steps = checklist(current: model.recoveryInterface && !updating ? 0 : 1)
+    stack.addArrangedSubview(steps)
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xl), after: operation)
     place(stack)
   }
 
   private func buildAccount() {
-    let stack = vertical(spacing: 11)
-    stack.alignment = .leading
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.m))
     let message =
       model.accountAlreadyStarted
-      ? "Verify your recovery account’s password to resume authorization.\n\nYour Linux login is separate."
-      : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account.\n\nYour Linux login is separate."
-    let explanation = label(message, size: 12, alignment: .left)
-    explanation.maximumNumberOfLines = 0
-    explanation.preferredMaxLayoutWidth = 380
-    explanation.widthAnchor.constraint(equalToConstant: 380).isActive = true
-    stack.addArrangedSubview(explanation)
+      ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
+      : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
+    stack.addArrangedSubview(lede(message))
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.l), after: stack.arrangedSubviews[0])
 
     let username = NSTextField()
     username.stringValue = model.accountUsername
@@ -327,14 +378,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
     // Explains a disabled Create Account. It is last in a top-anchored
     // stack, so showing it moves nothing above it.
-    let hint = label("", size: 12, alignment: .left)
-    hint.textColor = AuroraTheme.danger
-    hint.preferredMaxLayoutWidth = 380
-    hint.widthAnchor.constraint(equalToConstant: 380).isActive = true
+    let hint = AuroraStyle.label(
+      "", AuroraDesign.Typography.detail, color: AuroraTheme.danger,
+      width: AuroraDesign.Size.fieldWidth)
     hint.isHidden = true
     stack.addArrangedSubview(hint)
     accountHint = hint
-    place(stack, top: 0)
+    place(stack)
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.view.window?.makeFirstResponder(
@@ -342,141 +392,179 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
   }
 
-  private func buildComplete() {
-    let stack = vertical(spacing: 13)
-    let subject = "Aurora Linux"
-    stack.addArrangedSubview(
-      label(
-        model.accountNeedsAuthorization
-          ? subject + " is ready for authorization."
-          : subject + " is ready to start.", size: 15))
-    stack.setCustomSpacing(39, after: stack.arrangedSubviews[0])
-    let icon = volumeIcon()
-    stack.addArrangedSubview(icon)
-    stack.setCustomSpacing(28, after: icon)
-    if model.accountNeedsAuthorization {
-      stack.addArrangedSubview(
-        label(
-          "Select “" + DestinationVolume.name + "”, click “Restart…”, then “Authorize Users…”.",
-          size: 12))
-      stack.addArrangedSubview(
-        label(
-          "Enter the credentials for your macOS account and the recovery account you just created.",
-          size: 12))
-    } else {
-      stack.addArrangedSubview(label("Restart to start using Aurora Linux.", size: 12))
-    }
-    place(stack)
+  private var doneTitle: String {
+    if model.accountNeedsAuthorization { return "Authorize recovery account" }
+    if updating { return "Update complete" }
+    return model.recoveryInterface ? "Recovery complete" : "You’re all set"
   }
 
-  /// The space the volume's icon used, left blank: the window already shows
-  /// the Aurora mark every Aurora startup volume carries.
-  private func volumeIcon() -> NSView {
-    let view = NSView()
-    view.translatesAutoresizingMaskIntoConstraints = false
-    view.widthAnchor.constraint(equalToConstant: 96).isActive = true
-    view.heightAnchor.constraint(equalToConstant: 96).isActive = true
-    return view
+  private func buildComplete() {
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
+    stack.alignment = .centerX
+
+    let side = AuroraDesign.Size.doneMark
+    let brand = RecoveryMark.view(
+      RecoveryBranding.mark, monogram: RecoveryMark.monogram(RecoveryBranding.productName),
+      side: side, label: RecoveryBranding.productName)
+    var marks: [NSView] = [brand]
+    // Aurora installs many systems: the mockup joins both marks. Omarchy's
+    // mark already is the system.
+    if RecoveryBranding.flavour == .aurora {
+      let joiner = AuroraStyle.label("+", AuroraDesign.Typography.joiner, color: AuroraTheme.joiner)
+      joiner.setAccessibilityElement(false)
+      marks.append(joiner)
+      marks.append(
+        RecoveryMark.view(
+          nil, monogram: RecoveryMark.monogram(systemName), side: side, label: systemName))
+    }
+    let markRow = NSStackView(views: marks)
+    markRow.orientation = .horizontal
+    markRow.alignment = .centerY
+    markRow.spacing = CGFloat(AuroraDesign.Space.l + 2)
+    stack.addArrangedSubview(markRow)
+
+    let heading = AuroraStyle.label(
+      doneTitle, AuroraDesign.Typography.doneTitle, color: AuroraTheme.text, alignment: .center)
+    heading.setAccessibilityRole(.staticText)
+    stack.addArrangedSubview(heading)
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.m), after: heading)
+
+    let message: String
+    if model.accountNeedsAuthorization {
+      message =
+        systemName + " is ready for authorization. Select “" + DestinationVolume.name
+        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created."
+    } else if updating || model.recoveryInterface {
+      message =
+        "The startup software for “" + DestinationVolume.name
+        + "” is ready. Restart to begin using it."
+    } else {
+      message =
+        systemName
+        + " is ready. Restart to begin using it. To switch systems later, hold the power button at startup and pick one."
+    }
+    stack.addArrangedSubview(
+      AuroraStyle.label(
+        message, AuroraDesign.Typography.lede, color: AuroraTheme.ledeText, alignment: .center,
+        width: AuroraDesign.Size.textWidth))
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xl), after: stack.arrangedSubviews.last!)
+
+    let cards = NSStackView(views: [
+      RecoveryInfoCard(caption: "Installed", value: systemName),
+      RecoveryInfoCard(caption: "Startup volume", value: DestinationVolume.name),
+    ])
+    cards.orientation = .horizontal
+    cards.alignment = .top
+    cards.spacing = CGFloat(AuroraDesign.Space.m)
+    stack.addArrangedSubview(cards)
+    content.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
+      stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+      stack.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
+    ])
   }
 
   private func buildFooter() {
-    let center = NSStackView()
-    center.orientation = model.stage == .account ? .vertical : .horizontal
-    center.spacing = model.stage == .account ? 6 : 12
-    center.alignment = model.stage == .account ? .centerX : .centerY
-    center.translatesAutoresizingMaskIntoConstraints = false
+    let row = NSStackView()
+    row.orientation = .horizontal
+    row.spacing = CGFloat(AuroraDesign.Space.m)
+    row.alignment = .centerY
+    row.translatesAutoresizingMaskIntoConstraints = false
+    // Actions sit at the trailing edge, as in Stage 1, with the primary last;
+    // the done page centres its one action. Each primary button keeps a
+    // spinner slot to its left; a centred one mirrors it on its right.
+    let centred = model.stage == .complete
 
-    // Each step's primary button keeps a spinner slot to its left. A lone
-    // button mirrors the slot on its right, so it stays centred in the window.
     switch model.stage {
     case .welcome:
       let restoring = model.recoveryInterface && !updating
-      let start = RecoveryPrimaryButton(
-        title: updating ? "Update" : restoring ? "Restore" : "Continue",
-        target: self, action: #selector(startPressed))
-      let action = RecoveryBusyAction(button: start, balanced: !restoring)
-      center.addArrangedSubview(action)
-      primaryAction = action
       if restoring {
         let debug = RecoverySecondaryButton(
           title: "Enable Debug", target: self, action: #selector(debugPressed))
         let proxy = RecoverySecondaryButton(
           title: "Enable Proxy", target: self, action: #selector(proxyPressed))
-        center.addArrangedSubview(debug)
-        center.addArrangedSubview(proxy)
+        row.addArrangedSubview(debug)
+        row.addArrangedSubview(proxy)
         debugButton = debug
         proxyButton = proxy
-        // Balance the spinner slot after the whole row, so it stays centred.
-        center.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: RecoveryBusyAction.slot)
       }
+      let start = RecoveryPrimaryButton(
+        title: updating ? "Update" : restoring ? "Restore" : "Continue",
+        target: self, action: #selector(startPressed))
+      let action = RecoveryBusyAction(button: start, balanced: false)
+      row.addArrangedSubview(action)
+      primaryAction = action
     case .installing: break
     case .account:
-      let account = RecoveryPrimaryButton(
-        title: "Create Account", target: self, action: #selector(accountPressed))
-      let action = RecoveryBusyAction(button: account)
-      center.addArrangedSubview(action)
-      primaryAction = action
       let skip = RecoveryTextButton(
         title: "Skip, Restart Now", target: self, action: #selector(skipPressed))
-      center.addArrangedSubview(skip)
+      row.addArrangedSubview(skip)
       skipButton = skip
+      let account = RecoveryPrimaryButton(
+        title: "Create Account", target: self, action: #selector(accountPressed))
+      let action = RecoveryBusyAction(button: account, balanced: false)
+      row.addArrangedSubview(action)
+      primaryAction = action
     case .complete:
       let restart = RecoveryPrimaryButton(
         title: "Restart", target: self, action: #selector(restartPressed))
       let action = RecoveryBusyAction(button: restart)
-      center.addArrangedSubview(action)
+      row.addArrangedSubview(action)
       primaryAction = action
     }
-    footer.addSubview(center)
+    footer.addSubview(row)
     NSLayoutConstraint.activate([
-      center.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
-      center.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+      row.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+      centred
+        ? row.centerXAnchor.constraint(equalTo: footer.centerXAnchor)
+        : row.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
     ])
   }
 
   private func fieldRow(_ title: String, field: NSTextField) -> NSStackView {
-    let row = vertical(spacing: 4)
-    row.alignment = .leading
-    row.addArrangedSubview(label(title, size: 12, alignment: .left))
-    field.font = AuroraTheme.body
-    field.textColor = AuroraTheme.text
-    field.isBezeled = true
-    field.bezelStyle = .roundedBezel
-    field.focusRingType = .exterior
-    field.translatesAutoresizingMaskIntoConstraints = false
-    field.widthAnchor.constraint(equalToConstant: 380).isActive = true
-    field.heightAnchor.constraint(equalToConstant: 28).isActive = true
-    row.addArrangedSubview(field)
+    let row = column(spacing: CGFloat(AuroraDesign.Space.labelGap))
+    let caption = AuroraStyle.label(
+      title, AuroraDesign.Typography.fieldLabel, color: AuroraTheme.fieldLabel)
+    caption.setAccessibilityElement(false)
+    field.setAccessibilityLabel(title)
+    row.addArrangedSubview(caption)
+    row.addArrangedSubview(RecoveryFieldBox(field))
     return row
   }
 
-  private func vertical(spacing: CGFloat) -> NSStackView {
+  /// A top-to-bottom, leading-aligned column.
+  private func column(spacing: CGFloat) -> NSStackView {
     let stack = NSStackView()
     stack.orientation = .vertical
-    stack.alignment = .centerX
+    stack.alignment = .leading
     stack.spacing = spacing
     stack.translatesAutoresizingMaskIntoConstraints = false
     return stack
   }
 
+  /// The paragraph under a page title.
+  private func lede(_ text: String) -> NSTextField {
+    AuroraStyle.label(
+      text, AuroraDesign.Typography.body, color: AuroraTheme.secondaryText,
+      width: AuroraDesign.Size.textWidth)
+  }
+
   private func label(
     _ text: String, size: CGFloat, alignment: NSTextAlignment = .center
   ) -> NSTextField {
-    let field = NSTextField(labelWithString: text)
-    field.font = AuroraTheme.font(size)
-    field.textColor = AuroraTheme.secondaryText
-    field.alignment = alignment
-    field.lineBreakMode = .byWordWrapping
-    field.maximumNumberOfLines = 0
-    return field
+    AuroraStyle.label(
+      text, AuroraDesign.TextStyle(size: Double(size), weight: .regular),
+      color: AuroraTheme.secondaryText, alignment: alignment)
   }
 
-  private func place(_ stack: NSStackView, top: CGFloat = 8) {
+  /// Pins a page's column under the title, across the content width.
+  private func place(_ stack: NSStackView) {
     content.addSubview(stack)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: content.topAnchor, constant: top),
-      stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-      stack.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
+      stack.topAnchor.constraint(equalTo: content.topAnchor),
+      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
     ])
   }
 
@@ -625,15 +713,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
     let field = NSSecureTextField()
     field.placeholderString = "Password"
-    field.font = AuroraTheme.body
-    field.textColor = AuroraTheme.text
-    field.isBezeled = true
-    field.bezelStyle = .roundedBezel
-    field.focusRingType = .exterior
-    field.translatesAutoresizingMaskIntoConstraints = false
-    // As wide as the message above it: the sheet's 28 pt margins, no more.
-    field.widthAnchor.constraint(equalToConstant: 430 - 56).isActive = true
-    field.heightAnchor.constraint(equalToConstant: 28).isActive = true
+    field.setAccessibilityLabel("Password")
+    // As wide as the message above it: the sheet's margins, no more.
+    let width = AuroraDesign.Size.sheetWidth
+    let box = RecoveryFieldBox(field, width: width - (AuroraDesign.Space.xxl - 4) * 2)
     authorizationField = field
     let cancel = RecoverySecondaryButton(
       title: "Cancel", target: self, action: #selector(cancelPanelPressed))
@@ -649,7 +732,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let panel = RecoverySheet(
       title: repair
         ? "Authorize startup disk" : updating ? "Authorize update" : "Authorize installation",
-      message: explanation, width: 430, height: 230, body: field, bodyHeight: 28,
+      message: explanation, width: CGFloat(width), height: 240, body: box,
+      bodyHeight: CGFloat(AuroraDesign.Size.fieldHeight),
       buttons: [cancel, proceed], accessory: spinner)
     present(panel, focus: field)
   }
@@ -732,14 +816,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       ),
       (.both, "Both", "This Mac accepts startup software signed by Aurora or by your own key."),
     ]
-    let body = vertical(spacing: 12)
-    body.alignment = .leading
+    let body = column(spacing: CGFloat(AuroraDesign.Space.m))
     startupKeyButtons = [:]
     let ownKeys = model.canHoldOwnKeys
     let current = ownKeys ? model.startupKeys : .aurora
     for (owner, title, detail) in choices {
-      let row = vertical(spacing: 2)
-      row.alignment = .leading
+      let row = column(spacing: CGFloat(AuroraDesign.Space.xxs))
       let button = NSButton(
         radioButtonWithTitle: title, target: self, action: #selector(startupKeyChosen(_:)))
       button.font = AuroraTheme.control
@@ -755,8 +837,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
           : detail
             + " This installation’s files have no startup software that can hold your own key.",
         size: 12, alignment: .left)
-      explanation.preferredMaxLayoutWidth = 410
-      explanation.widthAnchor.constraint(equalToConstant: 410).isActive = true
+      explanation.preferredMaxLayoutWidth = 440
+      explanation.widthAnchor.constraint(equalToConstant: 440).isActive = true
       row.addArrangedSubview(explanation)
       body.addArrangedSubview(row)
       startupKeyButtons[owner] = button
@@ -773,7 +855,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
         title: "Startup security keys",
         message:
           "Choose which keys this Mac’s startup software accepts. Signatures are checked and recorded; nothing is refused yet.",
-        width: 490, height: 400, body: body, bodyHeight: body.fittingSize.height,
+        width: CGFloat(AuroraDesign.Size.wideSheetWidth), height: 400, body: body,
+        bodyHeight: body.fittingSize.height,
         buttons: [cancel, done]))
   }
 
@@ -812,8 +895,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let panel = RecoverySheet(
       title: issue?.title ?? "Setup could not finish",
       message: issue?.message ?? model.failure ?? "",
-      width: 490, height: 270, body: NSView(), bodyHeight: 0,
-      buttons: [cancel, primary])
+      width: CGFloat(AuroraDesign.Size.wideSheetWidth), height: 270, body: NSView(),
+      bodyHeight: 0, buttons: [cancel, primary], issue: true)
     // A sheet that could not be shown must not block every later failure.
     issueShowing = present(panel)
   }

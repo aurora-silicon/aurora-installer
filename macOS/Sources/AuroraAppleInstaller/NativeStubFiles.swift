@@ -333,7 +333,9 @@
       var stores = [String: NativeStubFileStore]()
       for role in ["System", "Data", "Preboot", "Recovery"] {
         let volume = liveVolumes.first { $0.roles == [role] }!
-        let root = try mounts.mounted(volume.identifier, uuid: volume.uuid, writable: true)
+        let browsable = role == "System" || role == "Data"
+        let root = try mounts.mounted(
+          volume.identifier, uuid: volume.uuid, writable: true, browsable: browsable)
         let tree = try NativeHandoffFileTree(
           root, protected: true, owner: owner,
           volumeRoot: true, volumeDevice: volume.identifier,
@@ -401,7 +403,11 @@
 
       try stores["Data"]!.tree.createDirectory("private/var/db/dslocal")
       try stores["System"]!.tree.createDirectory("Finish Installation.app/Contents/Resources")
-      for operation in plan.copies {
+      let immutableStores = stores
+      let copyArchive = plan.archive
+      var copyCursor = 0
+      while copyCursor < plan.copies.count {
+        let operation = plan.copies[copyCursor]
         let topLevelRestore = plan.isTopLevelRestore(operation)
         if let target = plan.linkTargets[operation.member] {
           try await copy(operation.role, operation.path, linkTarget: target) { store, path in
@@ -410,15 +416,92 @@
             return NativeStubFileIdentity(
               bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
           }
+          copyCursor += 1
         } else if topLevelRestore {
           try await restore(
             members[operation.member]!, role: operation.role, path: operation.path,
             compressed: false, dataName: operation.installerDataName)
+          copyCursor += 1
         } else {
-          try await copy(operation.role, operation.path, dataName: operation.installerDataName) {
-            store, path in
-            try await store.member(members[operation.member]!, archive: plan.archive, at: path)
+          var runEnd = copyCursor + 1
+          while runEnd < plan.copies.count {
+            let nextOp = plan.copies[runEnd]
+            if plan.linkTargets[nextOp.member] != nil || plan.isTopLevelRestore(nextOp) { break }
+            runEnd += 1
           }
+          let run = Array(plan.copies[copyCursor..<runEnd])
+          if run.count == 1 {
+            try await copy(operation.role, operation.path, dataName: operation.installerDataName) {
+              store, path in
+              try await store.member(members[operation.member]!, archive: copyArchive, at: path)
+            }
+          } else {
+            let baseIndex = installed.count
+            let tasks:
+              [(
+                offset: Int, index: Int, operation: NativeStubFilePlan.Copy,
+                member: IPSWArchiveMember, relative: String, store: NativeStubFileStore
+              )] =
+                run.enumerated().map { offset, op in
+                  (
+                    offset: offset, index: baseIndex + offset, operation: op,
+                    member: members[op.member]!, relative: fullPath(op.role, op.path),
+                    store: immutableStores[op.role]!
+                  )
+                }
+            let maxConcurrency = 6
+            let batchResults = try await withThrowingTaskGroup(of: (Int, Installed).self) { group in
+              var next = 0
+              func submit(
+                _ item: (
+                  offset: Int, index: Int, operation: NativeStubFilePlan.Copy,
+                  member: IPSWArchiveMember, relative: String, store: NativeStubFileStore
+                )
+              ) {
+                group.addTask {
+                  try Task.checkCancellation()
+                  let identifier = "native-stub-file-" + String(item.index)
+                  let saved: Installed
+                  if try file.containsEvidence(identifier) {
+                    saved = try JSONDecoder().decode(
+                      Installed.self, from: file.readEvidence(identifier))
+                    guard saved.role == item.operation.role, saved.path == item.relative,
+                      saved.installerDataName == item.operation.installerDataName,
+                      try item.store.identity(item.relative) == saved.identity
+                    else { throw NativeStubFileError.changedFile }
+                  } else {
+                    let identity = try await item.store.member(
+                      item.member, archive: copyArchive, at: item.relative)
+                    saved = Installed(
+                      role: item.operation.role, path: item.relative,
+                      installerDataName: item.operation.installerDataName, identity: identity)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                    try file.publishEvidence(encoder.encode(saved), identifier: identifier)
+                  }
+                  return (item.offset, saved)
+                }
+              }
+              while next < min(maxConcurrency, tasks.count) {
+                submit(tasks[next])
+                next += 1
+              }
+              var ordered = [Installed?](repeating: nil, count: tasks.count)
+              while let (offset, saved) = try await group.next() {
+                ordered[offset] = saved
+                if next < tasks.count {
+                  submit(tasks[next])
+                  next += 1
+                }
+              }
+              return ordered
+            }
+            for item in batchResults {
+              guard let saved = item else { throw NativeStubFileError.writeFailed }
+              installed.append(saved)
+            }
+          }
+          copyCursor = runEnd
         }
       }
       try await copy(

@@ -832,6 +832,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     let developerInstallMode = preservingStage1 ? nil : DeveloperMode.shared.effectiveInstallMode
     let developerStubName = preservingStage1 ? nil : DeveloperMode.shared.effectiveStubName
+    let developerStage1URL = DeveloperMode.shared.effectiveStage1Path.map {
+      URL(fileURLWithPath: $0)
+    }
+    let developerStage2URL =
+      preservingStage1
+      ? nil : DeveloperMode.shared.effectiveStage2Path.map { URL(fileURLWithPath: $0) }
     let prepared = try await InstallerPlanPreparationCoordinator()
       .prepareExecution(
         InstallerPlanPreparationRequest(
@@ -845,7 +851,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           previouslyAcceptedCatalog: previouslyAcceptedCatalog,
           stubOverride: preservingStage1 ? nil : currentStubOverride,
           developerInstallMode: developerInstallMode,
-          developerStubName: developerStubName
+          developerStubName: developerStubName,
+          developerStage1URL: developerStage1URL,
+          developerStage2URL: developerStage2URL
         )
       )
     let stubWarning =

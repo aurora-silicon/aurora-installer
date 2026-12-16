@@ -3,20 +3,22 @@ import SwiftUI
 
 // Native macOS appearance, shared with the Aurora Recovery interface.
 enum InstallerTheme {
-  // Colour: system semantic colours plus the system accent. Colour is never
-  // the only signal; warnings and errors also carry an icon or a word.
-  static let window = Color(nsColor: .windowBackgroundColor)
-  static let card = Color(nsColor: .controlBackgroundColor)
-  static let text = Color.primary
-  static let secondaryText = Color.secondary
-  static let separator = Color(nsColor: .separatorColor)
-  static let track = Color.primary.opacity(0.08)
-  static let accent = Color.accentColor
-  static let accentText = Color.white
-  static let success = Color.green
-  static let danger = Color.red
+  // Colour: the flavour's palette (InstallerPalette), light and dark. Colour
+  // is never the only signal; warnings and errors also carry an icon or a
+  // word.
+  private static let palette = InstallerFlavour.current.palette
+  static let window = palette.background.color
+  static let card = palette.surface.color
+  static let text = palette.text.color
+  static let secondaryText = palette.secondaryText.color
+  static let separator = palette.border.color
+  static let track = palette.raised.color
+  static let accent = palette.accent.color
+  static let accentText = palette.onAccent.color
+  static let success = Color(nsColor: .systemGreen)
+  static let danger = palette.danger.color
   /// For icons and tinted backgrounds only, never for running text.
-  static let caution = Color.orange
+  static let caution = Color(nsColor: .systemOrange)
 
   // Shape and size.
   static let cardRadius: CGFloat = 12

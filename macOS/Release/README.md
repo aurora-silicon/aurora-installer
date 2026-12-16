@@ -22,6 +22,8 @@ Set `AURORA_ENABLE_OMARCHY=1` when preparing resources and when running `Packagi
 
 "Aurora, based on Debian testing" adds `debian-kde`, `debian-gnome` and `debian-minimal` automatically whenever the delivery directory provides their signed catalogs (all three are required together). Debian images use their own `debian-btrfs-v1` layout and are produced by [debian-aurora](https://github.com/aurora-silicon/debian-aurora).
 
+"Aurora, based on Ubuntu 26.04" adds `ubuntu-gnome` and `ubuntu-minimal` automatically whenever the delivery directory provides their signed catalogs (both are required together). Ubuntu images use their own `ubuntu-btrfs-v1` layout.
+
 Then pass that release directory to `Packaging/build-app.sh`. Developer packages use `AURORA_DEVELOPER_BUILD=1`, a sealed catalog and the dedicated local developer package builder; they do not imply Developer ID signing or notarization.
 
 Device firmware and per-machine calibration are collected on the target Mac and never included in public payloads or package feeds. Model admission is governed by the signed catalog and `scripts/supported-models.json`; models awaiting a first hardware boot carry an explicit caution.

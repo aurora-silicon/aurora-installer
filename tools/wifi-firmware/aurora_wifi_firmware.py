@@ -358,7 +358,8 @@ def wifi_in(manifest):
 def radio_in(manifest):
     """The entries of every radio firmware set this tool follows."""
     return {k: v for k, v in manifest.items()
-            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX) or mt7932.owned(k)}
+            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX)
+            or mt7932.owned(k) or centauri.owned(k)}
 
 
 def esp_wifi_digest(esp):
@@ -1892,7 +1893,7 @@ def status(esp, board, out=print):
     if board:
         out(f"Running Wi-Fi firmware: {up[1]} {up[3]} ({up[2]})" if up
             else "Running Wi-Fi firmware: not reported")
-    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie"):
+    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie", CentauriN1.NET):
         if radio_probe(x, text):
             out(f"Up: {x}")
     out(f"Source: the macOS {os_fw_version() or '(unknown)'} restore image for {mac_board() or '(unknown)'}")

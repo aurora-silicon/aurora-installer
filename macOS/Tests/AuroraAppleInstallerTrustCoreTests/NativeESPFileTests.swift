@@ -82,6 +82,62 @@
       return try XCTUnwrap(result)
     }
 
+    static let secureStage1Path = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+
+    /// The release's secure-flavour Stage 1 object, as a payload that ships one
+    /// has it: on the ESP and in the plan. A payload file the plan doesn't
+    /// otherwise install stands in for its bytes (the ESP stage keys its
+    /// evidence by member, so it can't be one already installed).
+    static func addSecureStage1StandIn(to plan: inout NativeESPPayloadPlan) throws {
+      let installed = Set(plan.entries.map(\.member.name))
+      let member = try XCTUnwrap(
+        plan.archive.members.first {
+          !$0.isDirectory && $0.sizeBytes > 0 && !installed.contains($0.name)
+        })
+      plan.entries.append(.init(member: member, path: secureStage1Path))
+      plan.secureStage1MachO = Data("secure stand-in".utf8)
+    }
+
+    func testACustomStage1GetsTheBundledChecksBeforeDiskWorkAndDropsTheSecureObject()
+      async throws
+    {
+      var plan = try await Self.plan()
+      try Self.addSecureStage1StandIn(to: &plan)
+      let bundled = plan.stage1
+      let bundledObject = plan.stage1MachO
+      // Refused in the preflight, which runs before the first disk change, and
+      // the plan is left as it was.
+      for (label, raw) in NativeMachOStage1Tests.malformedCustomRaws() {
+        var refused = plan
+        XCTAssertThrowsError(
+          try refused.useCustomStage1(NativeMachOStage1Tests.object(wrapping: raw)), label)
+        XCTAssertEqual(refused.stage1, bundled, label)
+        XCTAssertEqual(refused.stage1MachO, bundledObject, label)
+        XCTAssertTrue(refused.entries.contains { $0.path == Self.secureStage1Path }, label)
+      }
+      let raw = NativeMachOStage1Tests.customRaw()
+      let object = NativeMachOStage1Tests.object(wrapping: raw)
+      // On an execute-window Mac it is padded as the bundled one is, so the
+      // stub's room for it is checked in the preflight too. Padding needs
+      // aura's load header, which the loadable fixture image carries.
+      var padded = plan
+      padded.executeWindow = true
+      let rebuilt = NativeMachOStage1Tests.object(
+        wrapping: NativeMachOStage1Tests.loadable(bundled))
+      try padded.useCustomStage1(rebuilt)
+      XCTAssertEqual(
+        padded.expandedStage1Bytes, try MachOBootObject.expandExecuteWindow(rebuilt).size)
+      try plan.useCustomStage1(object)
+      XCTAssertEqual(plan.stage1, raw)
+      XCTAssertEqual(plan.stage1MachO, object)
+      XCTAssertNil(plan.expandedStage1Bytes)
+      // The release's secure object would start the bundled Stage 1, so it goes.
+      XCTAssertNil(plan.secureStage1MachO)
+      XCTAssertFalse(plan.entries.contains { $0.path == Self.secureStage1Path })
+      XCTAssertFalse(
+        plan.entries.contains { $0.member.name == NativeBootChain.secureStage1MachO })
+    }
+
     func testBoardMappingMatchesTheLockedBackendAndUnsafeFATNamesAreRefused() async throws {
       let result = try await Self.plan()
       let expected = try Self.inputs().2
@@ -375,6 +431,38 @@
       XCTAssertEqual(errno, EIO)
     }
 
+    func testCustomStage2ReplacesTheBundledStage2AndRecordsItsReceipt() async throws {
+      let custom = Data("custom-aura-stage2-binary".utf8)
+      let fixture = try await Fixture(customStage2: custom)
+      defer { try? FileManager.default.removeItem(at: fixture.images.base.directory) }
+      try await fixture.prepare()
+      let stage2URL = fixture.esp.appendingPathComponent(fixture.plan.stage2Path)
+      XCTAssertEqual(try Data(contentsOf: stage2URL), custom)
+      let receipt = try JSONDecoder().decode(
+        NativeESPFilesExecution.Receipt.self, from: Data(contentsOf: fixture.receipt))
+      let entry = try XCTUnwrap(receipt.files.first { $0.path == fixture.plan.stage2Path })
+      XCTAssertEqual(entry.member, MachOBootObject.customStage2FileName)
+      XCTAssertEqual(entry.identity.bytes, custom.count)
+      XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(custom))
+    }
+
+    func testCustomStage2RefusesConfinedImageLargerThanExecuteWindowSlot() async throws {
+      var confinedPlan = try await Self.plan(deviceIdentifier: "apple,j700")
+      confinedPlan.executeWindow = true
+      let oversized = Data(repeating: 0x55, count: Int(ExecuteWindow.auraSlot) + 1)
+      XCTAssertThrowsError(try confinedPlan.useCustomStage2(oversized)) { error in
+        XCTAssertEqual(error as? NativeBootChainError, .confinedStage2TooLarge)
+      }
+      let atLimit = Data(repeating: 0x55, count: Int(ExecuteWindow.auraSlot))
+      try confinedPlan.useCustomStage2(atLimit)
+      XCTAssertEqual(confinedPlan.customStage2Data?.count, Int(ExecuteWindow.auraSlot))
+
+      var unconfinedPlan = try await Self.plan(deviceIdentifier: "apple,j700")
+      unconfinedPlan.executeWindow = false
+      try unconfinedPlan.useCustomStage2(oversized)
+      XCTAssertEqual(unconfinedPlan.customStage2Data?.count, oversized.count)
+    }
+
     final class Fixture: @unchecked Sendable {
       let images: NativePayloadImageTests.Fixture
       let plan: NativeESPPayloadPlan
@@ -383,10 +471,13 @@
       var labelOnMount = false
       /// Every plan stages the payload's unpadded Mach-O Stage 1, as on M1 to M3.
       /// `machO` stages it padded for the execute window, as on M4 and later;
-      /// `machOSource` wraps another raw image instead.
+      /// `machOSource` wraps another raw image instead. `secureStage1StandIn`
+      /// adds the release's secure-flavour object, and `customStage1` is
+      /// Developer mode's own Stage 1 in place of the release's.
       init(
         deviceIdentifier: String = "apple,j700", machO: Bool = false,
-        machOSource: ((Data) -> Data)? = nil
+        machOSource: ((Data) -> Data)? = nil, secureStage1StandIn: Bool = false,
+        customStage1: Data? = nil, customStage2: Data? = nil
       ) async throws {
         let images = try await NativePayloadImageTests.Fixture(deviceIdentifier: deviceIdentifier)
         self.images = images
@@ -401,6 +492,11 @@
             plan.entries.append(.init(member: member, path: AuraStage1Format.confinedStage2Path))
           }
         }
+        if secureStage1StandIn {
+          try NativeESPFileTests.addSecureStage1StandIn(to: &plan)
+        }
+        if let customStage1 { try plan.useCustomStage1(customStage1) }
+        if let customStage2 { try plan.useCustomStage2(customStage2) }
         self.plan = plan
         esp = images.base.mounts.appendingPathComponent("disk0s5")
         try FileManager.default.createDirectory(

@@ -163,6 +163,43 @@ public struct StartupKeys {
   }
 }
 
+/// The startup security policy Linux's first boot reads from the startup
+/// partition. Measured boot and attestation never stop a Mac from starting;
+/// enforcing refuses to start software that fails verification.
+public struct StartupSecurityPolicy: Equatable {
+  public let measuredBoot: Bool
+  public let enforce: Bool
+
+  public init(measuredBoot: Bool, enforce: Bool) {
+    self.measuredBoot = measuredBoot
+    self.enforce = enforce
+  }
+
+  /// The policy an installation's configuration asks for, or nil when it sets
+  /// neither key, so setup writes no policy file and Linux keeps both off.
+  public static func configured(measuredBoot: Bool?, enforce: Bool?) -> StartupSecurityPolicy? {
+    guard measuredBoot != nil || enforce != nil else { return nil }
+    return StartupSecurityPolicy(measuredBoot: measuredBoot ?? false, enforce: enforce ?? false)
+  }
+
+  /// `MEASURED_BOOT=on|off` and `ENFORCE=on|off`, one per line.
+  public var recordBytes: Data {
+    Data("MEASURED_BOOT=\(Self.word(measuredBoot))\nENFORCE=\(Self.word(enforce))\n".utf8)
+  }
+
+  /// What a setup receipt records so later updates keep the same policy.
+  public var receiptFields: [String: String] {
+    ["measuredBoot": Self.word(measuredBoot), "secureBootEnforce": Self.word(enforce)]
+  }
+
+  /// One line for the installer log.
+  public var summary: String {
+    "Startup security policy: measured boot \(Self.word(measuredBoot)), enforcing \(Self.word(enforce))."
+  }
+
+  private static func word(_ on: Bool) -> String { on ? "on" : "off" }
+}
+
 /// The owner key hand-off on the startup partition. Linux's first boot moves
 /// the key into its encrypted root and wipes these copies.
 public enum StartupKeyFiles {
@@ -172,6 +209,8 @@ public enum StartupKeyFiles {
   public static let publicKey = "aurora/secboot/stage2.pub"
   /// `KEY_OWNER=aurora|owner|both`.
   public static let ownerRecord = "aurora/secboot/owner"
+  /// `MEASURED_BOOT=on|off` and `ENFORCE=on|off`. Absent means both off.
+  public static let policyRecord = "aurora/secboot/policy"
 
   public struct Changed: Error, LocalizedError {
     public var errorDescription: String? {
@@ -208,9 +247,35 @@ public enum StartupKeyFiles {
     for file in files { try save(file.bytes, esp.appendingPathComponent(file.path)) }
   }
 
+  /// Writes the startup security policy with `save`.
+  public static func write(
+    _ policy: StartupSecurityPolicy, esp: URL, save: (Data, URL) throws -> Void
+  ) throws {
+    try save(policy.recordBytes, esp.appendingPathComponent(policyRecord))
+  }
+
+  /// Checks the policy record on the partition against `policy`.
+  public static func verify(_ policy: StartupSecurityPolicy, esp: URL) throws {
+    guard (try? Data(contentsOf: esp.appendingPathComponent(policyRecord))) == policy.recordBytes
+    else { throw Changed() }
+  }
+
+  /// Checks that the partition holds no policy record, as after a setup that
+  /// configures none.
+  public static func verifyNoPolicy(esp: URL) throws {
+    guard !FileManager.default.fileExists(atPath: esp.appendingPathComponent(policyRecord).path)
+    else { throw Changed() }
+  }
+
+  /// Removes a policy record an earlier setup left, so a setup without one
+  /// leaves both measured boot and enforcing off.
+  public static func removePolicy(esp: URL) throws {
+    try removeIfPresent(esp.appendingPathComponent(policyRecord))
+  }
+
   /// Removes every hand-off file, as when setup is rolled back.
   public static func remove(esp: URL) throws {
-    for path in [privateKey, publicKey, ownerRecord] {
+    for path in [privateKey, publicKey, ownerRecord, policyRecord] {
       try removeIfPresent(esp.appendingPathComponent(path))
     }
   }

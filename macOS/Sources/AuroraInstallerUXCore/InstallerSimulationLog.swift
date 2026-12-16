@@ -1,4 +1,4 @@
-#if DEBUG && os(macOS)
+#if (DEBUG || AURORA_PLAYGROUND) && os(macOS)
   import AuroraAppleInstallerTrustCore
   import Foundation
 

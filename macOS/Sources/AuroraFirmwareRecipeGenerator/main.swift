@@ -10,7 +10,7 @@ import Foundation
 //     a restore image list (index pinned below) and every recipe it names,
 //     each checked against the index
 let arguments = CommandLine.arguments
-let digest = "40686fb3b064e35205cae8dc7061f0406c154326301f9e8dcb17d82df3e9c4b3"
+let digest = "8193e36665cecc69b8e0bab16bc9310586f861dfd034d0b5ffb643c5ddf44d01"
 /// SHA-256 of Resources/speaker-tuning/index.json: the pinned macOS release
 /// and restore images speaker tuning is read from.
 /// SHA-256 of Resources/radio-firmware/index.json: the stub restore images

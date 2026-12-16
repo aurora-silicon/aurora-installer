@@ -556,6 +556,14 @@ enum RecoveryActions {
     try check(
       AuraBootMode(recorded: config.bootMode) == selection.mode,
       "This installation uses \(config.bootMode) boot mode only.")
+    // Linux's first boot reads this policy; without either key setup writes
+    // none, as before. Enforcing needs Stage 1 key-block support that this
+    // build doesn't have yet, so it's refused before any startup change.
+    let policy = StartupSecurityPolicy.configured(
+      measuredBoot: config.measuredBoot, enforce: config.secureBootEnforce)
+    try check(
+      policy?.enforce != true,
+      "Enforcing startup security isn't available in this installer yet. Nothing was changed.")
     guard let chip = chipID() else {
       throw RecoveryFailure(message: "Could not read this Mac's chip, so nothing was changed.")
     }
@@ -744,12 +752,23 @@ enum RecoveryActions {
           if let keys {
             try StartupKeyFiles.write(keys, esp: espRoot) { try atomic($0, to: $1) }
           }
+          if let policy {
+            try StartupKeyFiles.write(policy, esp: espRoot) { try atomic($0, to: $1) }
+            InstallerLog.shared.append(policy.summary)
+          } else {
+            try StartupKeyFiles.removePolicy(esp: espRoot)
+          }
         },
         verifyBundle: {
           try check(
             try Data(contentsOf: target) == stage2,
             "The pending startup bundle changed; its recovery record was preserved.")
           if let keys { try StartupKeyFiles.verify(keys, esp: espRoot) }
+          if let policy {
+            try StartupKeyFiles.verify(policy, esp: espRoot)
+          } else {
+            try StartupKeyFiles.verifyNoPolicy(esp: espRoot)
+          }
         },
         enroll: {
           progress(
@@ -774,6 +793,7 @@ enum RecoveryActions {
           if let executeWindow { installation["executeWindowSize"] = executeWindow }
           // A later Stage 1 update fills the same keys; public keys only.
           for (key, value) in keys?.receiptFields ?? [:] { installation[key] = value }
+          for (key, value) in policy?.receiptFields ?? [:] { installation[key] = value }
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
               withJSONObject: installation, options: [.prettyPrinted, .sortedKeys]), to: receipt)

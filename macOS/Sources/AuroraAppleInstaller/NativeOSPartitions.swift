@@ -99,8 +99,18 @@
           process.arguments = arguments
           process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
           process.standardInput = lease
-          process.standardOutput = FileHandle.nullDevice
-          process.standardError = FileHandle.nullDevice
+          // Keep the tool's own words for the log and the person: diskutil
+          // and newfs_msdos explain a refusal on standard error.
+          let outputPipe = Pipe()
+          let errorPipe = Pipe()
+          process.standardOutput = outputPipe
+          process.standardError = errorPipe
+          let output = BoundedStandardErrorCollector(limit: 4_096)
+          let errors = BoundedStandardErrorCollector(limit: 16_384)
+          try output.start(reading: outputPipe.fileHandleForReading)
+          defer { output.cancel() }
+          try errors.start(reading: errorPipe.fileHandleForReading)
+          defer { errors.cancel() }
           let exited = DispatchSemaphore(value: 0)
           process.terminationHandler = { _ in exited.signal() }
           let log = InstallerProcessLog.begin(executable, arguments)
@@ -121,10 +131,17 @@
               throw NativeOSPartitionError.commandFailed
             }
           }
-          log?.end(process)
-          guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw NativeOSPartitionError.commandFailed
-          }
+          let failed = process.terminationReason != .exit || process.terminationStatus != 0
+          let captured = failed ? errors.finish() : (data: Data(), truncated: false)
+          log?.end(process, standardError: captured.data, truncated: captured.truncated)
+          guard failed else { return }
+          let formatting = executable.hasSuffix("/newfs_msdos")
+          throw NativeToolFailure(
+            action: formatting
+              ? "The new startup partition couldn't be formatted"
+              : "A new partition couldn't be created",
+            executable: executable, process: process, standardError: captured.data,
+            truncated: captured.truncated, standardOutput: output.finish().data)
         })
     }
   }

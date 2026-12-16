@@ -467,6 +467,7 @@
       XCTAssertThrowsError(try tree.read(["big"], limit: 1024))
       XCTAssertThrowsError(try tree.read(["asahi"], limit: 1024))
       XCTAssertThrowsError(try tree.read(["locked", "file"], limit: 1024))
+      XCTAssertNil(try tree.read(["locked", "file"], limit: 1024, allowPermissionDenied: true))
       XCTAssertTrue(try tree.exists("Library"))
       XCTAssertTrue(try tree.exists("asahi"))
       XCTAssertFalse(try tree.exists("System"))

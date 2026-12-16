@@ -24,14 +24,18 @@ mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM). Nothing about
 the key (its URL, name or bytes) is ever printed or logged.
 """
 import base64
+import collections
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import http.client
 import json
 import os
 import re
+import ssl
 import struct
 import sys
+import threading
 import urllib.parse
 import urllib.request
 
@@ -42,6 +46,89 @@ MAX_METADATA = 1 << 20
 UA = "aurora-firmware/1"
 KEY_HOSTS = ("wkms-public.apple.com", "fcs-keys-pub-prod.cdn-apple.com")
 KEY_PATH = re.compile(r"\A/fcs-keys/[A-Za-z0-9_-]{43}=\Z")
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+def _has_proxy(url):
+    u = urllib.parse.urlsplit(url)
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return False
+    if u.hostname and urllib.request.proxy_bypass(u.hostname):
+        return False
+    return bool(proxies.get(u.scheme) or proxies.get("all"))
+
+
+class _HTTPSPool:
+    """Thread-safe pool of keep-alive HTTPS connections to one Apple CDN URL."""
+
+    def __init__(self, url, timeout=60, max_conns=4):
+        u = urllib.parse.urlsplit(url)
+        self.host = u.hostname
+        self.port = u.port or 443
+        self.target = u.path or "/"
+        if u.query:
+            self.target += "?" + u.query
+        self.timeout = timeout
+        self.max_conns = max_conns
+        self._lock = threading.Lock()
+        self._idle = []
+        self._closed = False
+
+    def _new_conn(self):
+        return http.client.HTTPSConnection(
+            self.host, self.port, timeout=self.timeout, context=_SSL_CONTEXT
+        )
+
+    def acquire(self):
+        with self._lock:
+            if self._idle:
+                return self._idle.pop(), True
+        return self._new_conn(), False
+
+    def release(self, conn):
+        with self._lock:
+            if not self._closed and len(self._idle) < self.max_conns:
+                self._idle.append(conn)
+                return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            conns, self._idle = self._idle, []
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def send(self, method, headers):
+        conn, reused = self.acquire()
+        try:
+            conn.request(method, self.target, headers=headers)
+            return conn, conn.getresponse()
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not reused:
+                raise
+            conn = self._new_conn()
+            try:
+                conn.request(method, self.target, headers=headers)
+                return conn, conn.getresponse()
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
 
 
 class AeaError(Exception):
@@ -58,34 +145,102 @@ class AeaUnavailable(AeaError):
 class Ranges:
     """Exact byte ranges of one HTTPS object (the reference's fetchRange)."""
 
-    def __init__(self, url, timeout=60, opener=None):
+    MAX_WORKERS = 4
+
+    def __init__(self, url, timeout=60, opener=None, size=None):
         u = urllib.parse.urlsplit(url)
         if u.scheme != "https" or not (u.hostname or "").endswith(".cdn-apple.com"):
             raise AeaError("the restore image must come from Apple's CDN over HTTPS")
         self.url, self.timeout = url, timeout
         self.open = opener or urllib.request.urlopen
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
-        with self.open(req, timeout=timeout) as r:
-            self.size = int(r.headers["Content-Length"])
+        self._custom_opener = opener is not None
+        self._lock = threading.Lock()
+        self._pool = None
+        if not self._custom_opener and urllib.request.urlopen is _DEFAULT_URLOPEN and not _has_proxy(url):
+            self._pool = _HTTPSPool(url, timeout=timeout, max_conns=self.MAX_WORKERS)
+        if size is not None:
+            if not isinstance(size, int) or size < 0:
+                raise AeaError("invalid restore image size")
+            self.size = size
+        elif self._pool is not None:
+            conn, r = self._pool.send("HEAD", {"User-Agent": UA, "Connection": "keep-alive"})
+            try:
+                if r.status != 200 or "Content-Length" not in r.headers:
+                    conn.close()
+                    raise AeaUnavailable(f"HEAD failed with HTTP {r.status}")
+                self.size = int(r.headers["Content-Length"])
+                r.read()
+            except Exception:
+                conn.close()
+                raise
+            if r.will_close or not r.isclosed():
+                conn.close()
+            else:
+                self._pool.release(conn)
+        else:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
+            with self.open(req, timeout=timeout) as r:
+                self.size = int(r.headers["Content-Length"])
         self.fetched = 0
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.close()
 
     def get(self, off, n):
         if n <= 0 or off < 0 or off + n > self.size:
             raise AeaError("range outside the restore image")
         lo, hi = off, off + n - 1
         last = None
+        use_pool = self._pool is not None and not self._custom_opener and urllib.request.urlopen is _DEFAULT_URLOPEN
         for _ in range(3):
-            req = urllib.request.Request(self.url, headers={
-                "User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"})
             try:
-                with self.open(req, timeout=self.timeout) as r:
-                    if r.status != 206 or r.headers.get("Content-Range") != f"bytes {lo}-{hi}/{self.size}" \
-                            or r.headers.get("Content-Encoding", "identity") != "identity":
-                        raise AeaError("Apple did not return the exact requested range")
-                    data = r.read(n + 1)
-                if len(data) != n:
-                    raise AeaError("short range response")
-                self.fetched += n
+                if use_pool:
+                    conn, r = self._pool.send("GET", {
+                        "User-Agent": UA, "Range": f"bytes={lo}-{hi}",
+                        "Accept-Encoding": "identity", "Connection": "keep-alive"})
+                    try:
+                        if r.status == 429 or 500 <= r.status <= 599:
+                            conn.close()
+                            raise AeaUnavailable(f"HTTP {r.status}")
+                        if r.status != 206 or r.headers.get("Content-Range") != f"bytes {lo}-{hi}/{self.size}" \
+                                or r.headers.get("Content-Encoding", "identity") != "identity":
+                            conn.close()
+                            raise AeaError("Apple did not return the exact requested range")
+                        data = r.read(n + 1)
+                    except Exception:
+                        conn.close()
+                        raise
+                    if len(data) != n:
+                        conn.close()
+                        raise AeaError("short range response")
+                    if r.will_close or not r.isclosed():
+                        conn.close()
+                    else:
+                        self._pool.release(conn)
+                else:
+                    req = urllib.request.Request(self.url, headers={
+                        "User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"})
+                    with self.open(req, timeout=self.timeout) as r:
+                        if r.status != 206 or r.headers.get("Content-Range") != f"bytes {lo}-{hi}/{self.size}" \
+                                or r.headers.get("Content-Encoding", "identity") != "identity":
+                            raise AeaError("Apple did not return the exact requested range")
+                        data = r.read(n + 1)
+                    if len(data) != n:
+                        raise AeaError("short range response")
+                with self._lock:
+                    self.fetched += n
                 return data
             except (OSError, AeaError, http.client.HTTPException) as e:
                 # HTTPException: a body cut short (IncompleteRead) is not
@@ -304,16 +459,49 @@ def bounded_lzfse(data, maximum):
         off += header + payload
 
 
+_LZFSE_LOCK = threading.Lock()
+_LZFSE_CACHE = {}  # (platform, env_override) -> (lib, scratch_size)
+
+
+def _load_lzfse():
+    import ctypes
+    import ctypes.util
+    env = os.environ.get("AURORA_LZFSE_LIB") or ""
+    key = (sys.platform, env)
+    with _LZFSE_LOCK:
+        cached = _LZFSE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if sys.platform == "darwin":
+            lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
+            lib.compression_decode_buffer.restype = ctypes.c_size_t
+            lib.compression_decode_buffer.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int,
+            ]
+            entry = (lib, 0)
+        else:
+            # AURORA_LZFSE_LIB: distributions without a library search path (NixOS).
+            name = env or ctypes.util.find_library("lzfse") or "liblzfse.so.1"
+            lib = ctypes.CDLL(name)
+            lib.lzfse_decode_buffer.restype = ctypes.c_size_t
+            lib.lzfse_decode_buffer.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                ctypes.c_size_t, ctypes.c_void_p,
+            ]
+            lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
+            entry = (lib, int(lib.lzfse_decode_scratch_size()))
+        _LZFSE_CACHE[key] = entry
+        return entry
+
+
 def have_lzfse():
     """Whether an LZFSE decoder is available (liblzfse, or libcompression
     on macOS development hosts)."""
-    import ctypes
-    import ctypes.util
     if sys.platform == "darwin":
         return True
-    name = os.environ.get("AURORA_LZFSE_LIB") or ctypes.util.find_library("lzfse") or "liblzfse.so.1"
     try:
-        ctypes.CDLL(name)
+        _load_lzfse()
         return True
     except OSError:
         return False
@@ -321,27 +509,17 @@ def have_lzfse():
 
 def lzfse_decode(data, size):
     import ctypes
-    import ctypes.util
     out = ctypes.create_string_buffer(size + 1)
     if sys.platform == "darwin":
-        lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
-        lib.compression_decode_buffer.restype = ctypes.c_size_t
-        lib.compression_decode_buffer.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
-                                                  ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+        lib, _ = _load_lzfse()
         n = lib.compression_decode_buffer(out, size + 1, data, len(data), None, 0x801)
     else:
-        # AURORA_LZFSE_LIB: distributions without a library search path (NixOS).
-        name = os.environ.get("AURORA_LZFSE_LIB") or ctypes.util.find_library("lzfse") or "liblzfse.so.1"
         try:
-            lib = ctypes.CDLL(name)
+            lib, scratch_size = _load_lzfse()
         except OSError:
             raise AeaError("Apple's restore image is LZFSE-compressed and liblzfse is not installed "
                            "(install the lzfse package)") from None
-        lib.lzfse_decode_buffer.restype = ctypes.c_size_t
-        lib.lzfse_decode_buffer.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
-                                            ctypes.c_size_t, ctypes.c_void_p]
-        lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
-        scratch = ctypes.create_string_buffer(lib.lzfse_decode_scratch_size())
+        scratch = ctypes.create_string_buffer(scratch_size)
         n = lib.lzfse_decode_buffer(out, size + 1, data, len(data), scratch)
     return out.raw[:n]
 
@@ -354,14 +532,18 @@ class Archive:
 
     def __init__(self, src, key_fetch=fetch_key, cache=64, archive_key=None):
         self.src = src
-        head = src.get(0, 12)
+        probe_n = min(4096, src.size) if src.size >= 12 else 12
+        head = src.get(0, probe_n)
         if head[:4] != b"AEA1" or struct.unpack_from("<I", head, 4)[0] != 1:
             raise AeaError("unsupported AEA range profile")
         auth_len = struct.unpack_from("<I", head, 8)[0]
         if auth_len > MAX_METADATA:
             raise AeaError("invalid AEA prefix length")
         self.prefix_size = 12 + auth_len + 32 + 112
-        prefix = src.get(0, self.prefix_size)
+        if self.prefix_size <= len(head):
+            prefix = head[:self.prefix_size]
+        else:
+            prefix = head + src.get(len(head), self.prefix_size - len(head))
         md = metadata(prefix)
         if archive_key is not None:  # tests: the synthetic vectors' key
             key = archive_key
@@ -384,7 +566,7 @@ class Archive:
         self.clusters = []           # [(offset, [(seg_off, size, plain, sha, mac)])]
         self.next_mac = root[80:112]
         self.next_off = self.prefix_size
-        self.cache, self.cache_max = {}, cache
+        self.cache, self.cache_max = collections.OrderedDict(), cache
 
     def _cluster(self, c):
         while len(self.clusters) <= c:
@@ -412,14 +594,11 @@ class Archive:
             self.next_off = pos
         return self.clusters[c][1]
 
-    def segment(self, sid):
-        if sid in self.cache:
-            return self.cache[sid]
-        if not 0 <= sid < self.nsegments:
-            raise AeaError("segment outside the image")
+    def _decode_segment(self, sid, data=None):
         pos, size, psize, sha, mac, ck = self._cluster(sid // CLUSTER_WIDTH)[sid % CLUSTER_WIDTH]
         material = derive(ck, b"", indexed(b"AEA_SK", sid % CLUSTER_WIDTH), 80)
-        data = self.src.get(pos, size)
+        if data is None:
+            data = self.src.get(pos, size)
         check_mac(material, data, b"", mac)
         plain = ctr(material, data)
         if size != psize:
@@ -427,35 +606,77 @@ class Archive:
         if len(plain) != psize or hashlib.sha256(plain).digest() != sha:
             raise AeaError("AEA plaintext segment SHA-256 mismatch")
         if len(self.cache) >= self.cache_max:
-            self.cache.pop(next(iter(self.cache)))
+            self.cache.popitem(last=False)
         self.cache[sid] = plain
         return plain
+
+    def segment(self, sid):
+        if sid in self.cache:
+            self.cache.move_to_end(sid)
+            return self.cache[sid]
+        if not 0 <= sid < self.nsegments:
+            raise AeaError("segment outside the image")
+        return self._decode_segment(sid)
 
     def pread(self, n, off):
         """Decoded image bytes [off, off+n)."""
         if off < 0 or off + n > self.size:
             raise AeaError("read past the decoded image")
+        if n == 0:
+            return b""
+        # Chunk reads spanning more than cache_max segments so prefetched
+        # segments are consumed before later segments evict them from LRU
+        # (leave 1 segment of headroom for unaligned offsets).
+        batch_segs = max(1, self.cache_max - 1)
+        batch_bytes = batch_segs * SEGMENT
         out = bytearray()
         while n:
-            sid, o = divmod(off, SEGMENT)
-            b = self.segment(sid)[o:o + n]
-            out += b
-            off += len(b)
-            n -= len(b)
+            step = min(n, batch_bytes)
+            first = off // SEGMENT
+            last = (off + step - 1) // SEGMENT
+            missing = [sid for sid in range(first, last + 1) if sid not in self.cache]
+            if len(missing) > 1 and isinstance(self.src, Slice) and isinstance(self.src.src, Ranges) \
+                    and self.src.src._pool is not None:
+                # Authenticate cluster headers sequentially, then fetch segment
+                # ciphertexts concurrently over the keep-alive HTTPS pool.
+                self._cluster(last // CLUSTER_WIDTH)
+                specs = []
+                for sid in missing:
+                    pos, size, *_ = self.clusters[sid // CLUSTER_WIDTH][1][sid % CLUSTER_WIDTH]
+                    specs.append((sid, pos, size))
+                with ThreadPoolExecutor(max_workers=min(Ranges.MAX_WORKERS, len(specs))) as ex:
+                    fetched = {
+                        sid: fut.result()
+                        for sid, fut in [(sid, ex.submit(self.src.get, pos, size)) for sid, pos, size in specs]
+                    }
+                for sid in missing:
+                    self._decode_segment(sid, fetched[sid])
+            rem = step
+            while rem:
+                sid, o = divmod(off, SEGMENT)
+                b = self.segment(sid)[o:o + rem]
+                out += b
+                off += len(b)
+                rem -= len(b)
+                n -= len(b)
         return bytes(out)
 
 
-def open_member(ipsw_url, member, key_fetch=fetch_key):
+def open_member(ipsw_url, member, key_fetch=fetch_key, remote_zip=None):
     """(Archive, Ranges) for one stored .aea member of a remote IPSW."""
-    try:
-        from . import remotezip
-    except ImportError:
-        import remotezip
-    z = remotezip.RemoteZip(ipsw_url)
+    if remote_zip is None:
+        try:
+            from . import remotezip
+        except ImportError:
+            import remotezip
+        z = remotezip.RemoteZip(ipsw_url)
+    else:
+        z = remote_zip
     m = z.members.get(member)
     if m is None or m.method != 0:
         raise AeaError(f"{member}: no stored member of that name")
-    rng = Ranges(ipsw_url)
+    size = getattr(getattr(z, "f", None), "size", None)
+    rng = Ranges(ipsw_url, size=size)
     return Archive(Slice(rng, m.data_off, m.usize), key_fetch), rng, z
 
 

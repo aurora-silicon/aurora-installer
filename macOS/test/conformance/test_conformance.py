@@ -2,11 +2,13 @@
 Stage 2 parsing and the plan and verdict rules. No network, no Swift build."""
 import gzip
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import struct
 import unittest
+import zipfile
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -142,6 +144,29 @@ class FixtureTests(unittest.TestCase):
 
 
 class Stage2Tests(unittest.TestCase):
+    def test_uefi_archive_checks_distinct_boards(self):
+        uboot = bytearray(0x100)
+        uboot[0x38:0x3c] = b'ARM\x64'
+        uboot += b'U-Boot 2026.07'
+        aura = b'##aura_ver##1.0.0b21\0STACKBOT'
+        trees = fdt('apple,j514c') * 2 + fdt('apple,j516c')
+
+        def archive(data):
+            result = io.BytesIO()
+            with zipfile.ZipFile(result, 'w') as z:
+                z.writestr('esp/m1n1/boot.bin', data)
+            return result
+
+        blob = aura + trees + gzip.compress(bytes(uboot))
+        models = ['apple,j514c', 'apple,j516c']
+        conformance.check_uefi_archive(archive(blob), models)
+        with self.assertRaisesRegex(ValueError, 'apple,k114s'):
+            conformance.check_uefi_archive(archive(blob), models + ['apple,k114s'])
+        with self.assertRaisesRegex(ValueError, 'U-Boot'):
+            conformance.check_uefi_archive(archive(aura + trees), models)
+        with self.assertRaisesRegex(ValueError, 'Aura'):
+            conformance.check_uefi_archive(archive(blob.replace(b'aura_ver', b'no_label')), models)
+
     def test_reads_device_trees_uboot_and_version(self):
         uboot = bytearray(0x100)
         uboot[0x38:0x3c] = b'ARM\x64'
@@ -175,7 +200,7 @@ class RuleTests(unittest.TestCase):
                           conformance.check('published stage1', False, '', scope='published')]
         self.assertEqual(conformance.verdict(published_only, at_pin=True, strict_distro=True), 'PASS')
 
-    def test_evaluate_marks_branch_pins_and_distro_parity_with_distro_scope(self):
+    def boot_fixture(self):
         machine = MACHINES['neo']
         board = 'j700ap'
         pin_aura = '3ff77894567239362a116e7fcbb214c55dccf5a4'
@@ -216,6 +241,69 @@ class RuleTests(unittest.TestCase):
                                  'detail': 'kernel 9125b3147583 has %(board)s'}},
             'stage1_caution': {},
         }
+        return machine, dry, context
+
+    def test_independent_checkout_requires_an_immutable_aura_ref(self):
+        gitlink, commit = '1' * 40, '2' * 40
+        workflow = ('- uses: actions/checkout@v5\n  with:\n    repository: aurora-silicon/aura\n'
+                    '    persist-credentials: false\n    ref: %s\n    path: aura-stage2\n' % commit)
+        self.assertEqual(conformance.stage2_pin('', gitlink), gitlink)
+        self.assertEqual(conformance.stage2_pin(workflow, gitlink), commit)
+        for bad in (workflow.replace(commit, 'main'), workflow.replace('silicon/aura', 'silicon/other'),
+                    workflow.replace('path: aura-stage2', 'path: other'), workflow * 2):
+            with self.assertRaises(ValueError):
+                conformance.stage2_pin(bad, gitlink)
+
+    def test_distinct_stage_pins(self):
+        machine, dry, context = self.boot_fixture()
+        pins = context['pins']
+        stage2 = 'ab12cd34' * 5
+        pins.update(aura_stage2=stage2, aura_stage2_labels=['1.0.0b14-gab12cd34'])
+        sources = conformance.distro_sources_from({
+            'aura': {'commit': stage2, 'extra_sources': {'aura-stage1': {'commit': pins['aura']}}},
+            'uboot-aurora': {'commit': pins['u_boot']},
+        })
+        context['built']['arch'] = sources
+        context['branches']['arch'] = dict(sources)
+        payload = next(iter(context['profiles']['arch'].values()))['payload']
+        normal = payload['stage2']['j700ap']
+        normal['versions'] = ['##aura_ver##1.0.0b14-gab12cd34']
+        member = 'esp/m1n1/boot-ctxr-j700.bin'
+        payload['confined_stage2'][member] = dict(normal)
+        entry = next(iter(dry.values()))
+        entry['uses_execute_window'] = True
+        entry['boot_chain']['esp_layout'][member] = conformance.CONFINED_STAGE2
+        entry['boot_chain'].update(stage1_mode='macho', stage2_path=conformance.CONFINED_STAGE2)
+
+        def results():
+            return {c['check']: c['ok'] for c in conformance.evaluate(machine, 'fresh', 'arch', dry, context)}
+
+        checks = results()
+        for key in ('published stage1', 'published stage2', 'published confined stage2',
+                    'published image pins', 'branch pins'):
+            with self.subTest(check=key):
+                self.assertTrue(checks[key])
+        normal['versions'], payload['stage1_versions'] = payload['stage1_versions'], normal['versions']
+        context['built']['arch']['aura_stage1'] = stage2
+        context['branches']['arch']['aura'] = pins['aura']
+        checks = results()
+        self.assertFalse(checks['published stage1'])
+        self.assertFalse(checks['published stage2'])
+        self.assertTrue(checks['published confined stage2'])
+        self.assertFalse(checks['published image pins'])
+        self.assertFalse(checks['branch pins'])
+        payload['confined_stage2'][member]['versions'] = normal['versions']
+        self.assertFalse(results()['published confined stage2'])
+
+    def test_implicit_and_explicit_stage1_sources(self):
+        commit = 'ab12cd34' * 5
+        src = {'aura': {'commit': commit}}
+        self.assertEqual(conformance.distro_sources_from(src)['aura_stage1'], commit)
+        src['aura']['extra_sources'] = {'aura-stage1': {}}
+        self.assertIsNone(conformance.distro_sources_from(src)['aura_stage1'])
+
+    def test_evaluate_marks_branch_pins_and_distro_parity_with_distro_scope(self):
+        machine, dry, context = self.boot_fixture()
         checks = {c['check']: c for c in conformance.evaluate(machine, 'fresh', 'arch', dry, context)}
         self.assertFalse(checks['branch pins']['ok'])
         self.assertEqual(checks['branch pins']['scope'], 'distro')
@@ -350,6 +438,24 @@ class PinLabelTests(unittest.TestCase):
         self.assertTrue(conformance.is_pinned_aura('##aura_ver##1.0.0b1-g0ca7bf85', labels))
         self.assertTrue(conformance.is_pinned_aura('##aura_ver##1.0.0b1', labels))
         self.assertFalse(conformance.is_pinned_aura('##aura_ver##1.0.0b10', labels))
+
+    def test_post_tag_count_must_match_git_history(self):
+        compare = {'status': 'ahead', 'ahead_by': 4, 'behind_by': 0}
+
+        def response(url, cache, headers=None):
+            if '/compare/' in url:
+                self.assertTrue(url.endswith(self.TAG + '...' + self.MAIN))
+                return json.dumps(compare).encode()
+            return b'[]'
+
+        with mock.patch.object(conformance, 'fetch', response):
+            def labels():
+                return conformance.stage2_aura_labels('1.0.0b1', self.MAIN, '', self.TAG, ['1.0.0b1'])
+
+            self.assertEqual(labels(), ['1.0.0b1-g32dccf02', '1.0.0b1-4-g32dccf02'])
+            self.assertFalse(conformance.is_pinned_aura('##aura_ver##1.0.0b1-3-g32dccf02', labels()))
+            compare.update(status='diverged', behind_by=1)
+            self.assertEqual(labels(), ['1.0.0b1-g32dccf02'])
 
     def test_an_untagged_pin_matches_only_its_own_commit(self):
         labels = self.labels(self.MAIN)

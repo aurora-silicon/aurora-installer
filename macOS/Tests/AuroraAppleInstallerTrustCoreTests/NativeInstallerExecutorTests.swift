@@ -606,7 +606,23 @@
         ),
         (
           NativeOSPartitionError.commandFailed, .unclassified,
-          "Disk preparation stopped (NativeOSPartitionError.commandFailed)."
+          "Disk preparation stopped: macOS didn't finish changing the partitions within five "
+            + "minutes."
+        ),
+        (
+          NativeToolFailure(
+            action: "A new partition couldn't be created", tool: "diskutil", status: 1,
+            detail: "Error: -69825: Wrapper unable to create partition"),
+          .unclassified,
+          "A new partition couldn't be created: diskutil stopped with code 1: "
+            + "Error: -69825: Wrapper unable to create partition"
+        ),
+        (
+          RemovalFailure(
+            message: "macOS could not complete the disk operation (code 1): disk3s2 is busy"),
+          .unclassified,
+          "Disk preparation stopped: macOS could not complete the disk operation (code 1): "
+            + "[disk] is busy"
         ),
         (
           NativeAPFSError.changedLayout, .diskLayoutChanged,

@@ -7,12 +7,16 @@ struct MacHeaderDisplay {
   let chip: String?
   let symbol: String
   let powerButtonGuide: MacPowerButtonGuide
+  let deviceIdentifier: String?
+
+  static let simulationDeviceIdentifier = "apple,j700"
 
   static let unknown = MacHeaderDisplay(
-    name: "Mac", chip: nil, symbol: "desktopcomputer", powerButtonGuide: .generic)
+    name: "Mac", chip: nil, symbol: "desktopcomputer", powerButtonGuide: .generic,
+    deviceIdentifier: nil)
   static let simulation = MacHeaderDisplay(
     name: "MacBook Neo", chip: "Apple A18 Pro", symbol: "laptopcomputer",
-    powerButtonGuide: .notebook)
+    powerButtonGuide: .notebook, deviceIdentifier: simulationDeviceIdentifier)
 
   static func inspect(isSimulation: Bool) -> MacHeaderDisplay {
     if isSimulation { return .simulation }
@@ -28,30 +32,31 @@ struct MacHeaderDisplay {
     return MacHeaderDisplay(
       name: family ?? "Mac", chip: identity.chip, symbol: symbol,
       powerButtonGuide: MacPowerButtonGuide(
-        deviceIdentifier: identity.deviceIdentifier, modelIdentifier: identity.model))
+        deviceIdentifier: identity.deviceIdentifier, modelIdentifier: identity.model),
+      deviceIdentifier: identity.deviceIdentifier)
   }
 }
 
+/// Every page's header: the flavour's mark and name with the channel in a
+/// pill, and this Mac at the right (its glyph, name and chip).
 struct InstallerMasthead: View {
+  /// The selection on screen. The masthead names the installer, not the
+  /// distribution; VoiceOver hears the distribution from the page title.
   var distribution: AuroraDistribution? = nil
   let device: MacHeaderDisplay
   var channel: ReleaseChannel? = nil
   /// The plan on screen is a Reset or boot loader update, which names its
   /// channel whichever it is.
   var existingInstallation = false
-  private static let markSpacing: CGFloat = 10
-  /// A text style, so the title follows the system's type sizes: 17 points
-  /// at the default size.
-  private static let titleFont = Font.title2
-  private static let channelSpacing: CGFloat = 8
-  private static let deviceSymbolSpacing: CGFloat = 14
-  private static let markSize: CGFloat = 32
+  private static let markSpacing: CGFloat = 12
+  private static let markSize: CGFloat = 34
   /// AuroraLogo.png's artwork starts 164 of 1024 pixels in; pulling the mark
   /// left by that margin puts the visible logo on the page column's edge.
   private static let markInset = markSize * 164 / 1024
 
   /// Set while Developer mode is on; see `developerModeTurnOff`.
   @Environment(\.developerModeTurnOff) private var developerModeTurnOff
+  @Environment(\.installerFlavour) private var flavour
   /// The Developer mode badge's distance below the title row.
   static let badgeSpacing: CGFloat = Space.s
   /// The badge starts where the title's text does, under it.
@@ -70,51 +75,87 @@ struct InstallerMasthead: View {
     }
   }
 
+  private var channelLabel: String? {
+    guard flavour.showsChannels else { return nil }
+    return PlainLanguage.mastheadChannelLabel(channel, existingInstallation: existingInstallation)
+  }
+
   private var titleRow: some View {
     HStack(spacing: Space.l) {
       HStack(spacing: Self.markSpacing) {
-        // The title next to it already says "Aurora"; VoiceOver reads it once.
-        AuroraMark().frame(width: Self.markSize, height: Self.markSize)
-          .accessibilityHidden(true)
-        HStack(alignment: .firstTextBaseline, spacing: Self.channelSpacing) {
-          Text(distribution?.title ?? "Aurora")
-            .font(Self.titleFont.weight(.semibold))
+        // A flavour's own title carries its own mark; draw the logo once.
+        let custom = flavour.artwork.mastheadTitle(flavour.productName)
+        if custom == nil {
+          // The name next to it already says it; VoiceOver reads it once.
+          BrandImage(flavour.logo, in: flavour.logoSubdirectory)
+            .frame(width: Self.markSize, height: Self.markSize)
+            .accessibilityHidden(true)
+        }
+        Group {
+          if let custom {
+            custom
+          } else {
+            Text(flavour.productName)
+              .font(Font.title3.weight(.semibold))
+          }
+        }
+        .lineLimit(1)
+        .accessibilityAddTraits(.isHeader)
+        if let channelLabel {
+          // A long title truncates before the channel name does.
+          Text(channelLabel)
+            .font(Font.caption.weight(.medium))
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .padding(.horizontal, Space.s).padding(.vertical, 3)
+            .overlay(Capsule().strokeBorder(flavour.palette.strongBorder.color))
             .lineLimit(1)
-          if let label = PlainLanguage.mastheadChannelLabel(
-            channel, existingInstallation: existingInstallation)
-          {
-            // The title's size in the secondary colour, on its baseline. A long
-            // title truncates before the channel name does.
-            Text(label)
-              .font(Self.titleFont)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-              .fixedSize(horizontal: true, vertical: false)
-          }
+            .fixedSize()
+            .accessibilityLabel("Channel: \(channelLabel)")
         }
       }
-      .padding(.leading, -Self.markInset)
-      Spacer(minLength: 16)
-      HStack(spacing: Self.deviceSymbolSpacing) {
-        Image(systemName: device.symbol).font(Self.titleFont).imageScale(.large)
-          .frame(width: 30, height: 30)
-          .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: Space.xxs) {
-          Text(device.name).font(InstallerTheme.detail.weight(.medium))
-          if let chip = device.chip {
-            Text(chip).font(InstallerTheme.caption).foregroundStyle(.secondary)
-          }
-        }
-      }
-      .lineLimit(1)
-      .fixedSize(horizontal: true, vertical: false)
+      .padding(.leading, flavour.id == .aurora ? -Self.markInset : 0)
+      Spacer(minLength: Space.l)
+      MachineIdentity(device: device)
     }
-    .foregroundStyle(.primary)
+    .foregroundStyle(flavour.palette.text.color)
   }
+}
+
+/// This Mac at the masthead's right: its family's glyph, its name over its
+/// chip.
+struct MachineIdentity: View {
+  let device: MacHeaderDisplay
+  @Environment(\.installerFlavour) private var flavour
+
+  var body: some View {
+    HStack(spacing: Space.m) {
+      Image(systemName: device.symbol)
+        .font(.title2.weight(.light))
+        .frame(width: 30, height: 30)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(device.name).font(Font.callout.weight(.semibold))
+        if let chip = device.chip {
+          Text(chip).font(InstallerTheme.caption)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+        }
+      }
+    }
+    .lineLimit(1)
+    .fixedSize(horizontal: true, vertical: false)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+private struct DeveloperModeTurnOffKey: EnvironmentKey {
+  static var defaultValue: (() -> Void)? { nil }
 }
 
 extension EnvironmentValues {
   /// Turns Developer mode off. `nil` while Developer mode is off; while it is
   /// on, every masthead shows the Developer mode badge with this action.
-  @Entry var developerModeTurnOff: (() -> Void)? = nil
+  var developerModeTurnOff: (() -> Void)? {
+    get { self[DeveloperModeTurnOffKey.self] }
+    set { self[DeveloperModeTurnOffKey.self] = newValue }
+  }
 }

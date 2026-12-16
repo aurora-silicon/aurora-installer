@@ -13,123 +13,122 @@ struct RecoveryHandoffView: View {
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
-  @State private var showingShutdownConfirmation = false
+  /// The "Shut down this Mac now?" dialog, overlaid low over the page. It
+  /// is up when the page opens; Cancel puts it away and Shut Down… in the
+  /// footer brings it back.
+  @State private var showingShutdownConfirmation = true
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
-  @State private var shutdownConfirmed = false
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorSchemeContrast) private var contrast
+  @AccessibilityFocusState private var dialogFocused: Bool
+  @FocusState private var shutDownButtonFocused: Bool
+
   private var guide: MacPowerButtonGuide {
     let restoredGuide = session?.powerButtonGuide ?? .generic
     return restoredGuide == .generic ? device.powerButtonGuide : restoredGuide
   }
 
-  private var displayVolumeName: String {
-    if let resolved = session?.recoveryAccount?.target?.volumeName, !resolved.isEmpty {
-      return resolved
+  /// The Startup Options label for Recovery handoff.
+  ///
+  /// Uses the resolved target volume name whenever present (including an actual
+  /// `"Aurora"` volume), reserving the distribution-title fallback for an
+  /// unknown target.
+  static func resolvedPickName(
+    resolvedTargetVolumeName: String?,
+    fallbackVolumeName: String,
+    distributionName: String,
+    targetDetail: String?
+  ) -> String {
+    let name: String
+    if let resolved = resolvedTargetVolumeName, !resolved.isEmpty {
+      name = resolved
+    } else if !fallbackVolumeName.isEmpty, fallbackVolumeName != "Aurora" {
+      name = fallbackVolumeName
+    } else {
+      name = distributionName
     }
-    return volumeName
+    return PlainLanguage.recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
   }
 
-  private var displayTargetDetail: String? {
-    session?.recoveryTargetDetail
+  /// The name to pick in Startup Options: the volume's own name, or the
+  /// selected system's when the volume name isn't known yet, followed by the
+  /// target's size and short ID when known, so the right volume is clear.
+  private var pickName: String {
+    let distributionName =
+      selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+    return Self.resolvedPickName(
+      resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
+      fallbackVolumeName: volumeName,
+      distributionName: distributionName,
+      targetDetail: session?.recoveryTargetDetail)
   }
 
-  private let prepareTitle = "Prepare and Shut Down…"
-
-  private var handoffSteps: [RecoveryStep] {
-    let target = PlainLanguage.recoveryTargetLabel(
-      volumeName: "“\(displayVolumeName)”", targetDetail: displayTargetDetail)
-    return [
-      RecoveryStep(
-        number: 1, title: "Click Prepare and Shut Down", detail: "Save your work first."),
-      RecoveryStep(number: 2, title: "Hold the power button", detail: guide.holdInstruction),
-      RecoveryStep(
-        number: 3, title: "Finish installation",
-        detail: "Choose \(target), then Finish Installation."),
-      RecoveryStep(
-        number: 4, title: "Sign in to Recovery",
-        detail: "If Recovery asks for a disk, choose macOS, then enter the Mac owner’s password."),
-    ]
+  /// The mockups' words (Restart, OmarchyRestart).
+  enum Copy {
+    static let title = "One restart to finish"
+    static let dialogTitle = "Shut down this Mac now?"
+    static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
+    static func steps(pick name: String) -> [String] {
+      [
+        "Shut down with the button below.",
+        "Hold the power button until you see “Loading startup options”.",
+        "Pick \(name), then Finish Installation, and sign in.",
+      ]
+    }
+    static func dialogBody(pick name: String) -> String {
+      "Then hold the power button and pick \(name)."
+    }
   }
 
   var body: some View {
-    InstallerPageLayout {
-      InstallerMasthead(distribution: selection.distribution, device: device)
-    } content: {
-      VStack(alignment: .leading, spacing: Space.l) {
-        Text("Finish setup in Recovery").font(InstallerTheme.title)
-        HStack(spacing: Space.xl) {
-          if let name = guide.assetName,
-            let url = Bundle.main.url(forResource: name, withExtension: "png"),
-            let image = NSImage(contentsOf: url)
-          {
-            Image(nsImage: image)
-              .resizable().interpolation(.high).scaledToFit()
-              .frame(width: 242, height: 160)
-              .accessibilityLabel(guide.location)
-          } else {
-            VStack(spacing: Space.m) {
-              Image(systemName: "power").font(.system(size: 64, weight: .light))
-                .accessibilityHidden(true)
-              Text(guide.location).font(InstallerTheme.detail).multilineTextAlignment(.center)
-            }.frame(width: 242, height: 160)
-          }
-          VStack(alignment: .leading, spacing: Space.s) {
-            ForEach(handoffSteps) { step in
-              RecoveryStepRow(step: step)
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        CautionCallout(text: "Don’t restart normally yet. Unfinished setup can cause a boot loop.")
-        Text("You’ll create your recovery account in Recovery.")
-          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
-      }.font(InstallerTheme.body)
-    } actions: {
-      VStack(alignment: .trailing, spacing: Space.xs) {
-        HStack(spacing: Space.m) {
-          if let onReinstall {
-            Button("Reset or Erase…", action: onReinstall)
-              .auroraSecondaryButton()
-              .disabled(busy)
-          }
-          NativeSpinner().controlSize(.small)
-            .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
-            .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
-          // Return opens the confirmation; the sheet guards the shutdown.
-          Button(prepareTitle) { showingShutdownConfirmation = true }
-            .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
-        }
-        if let shutdownNote {
-          Text(shutdownNote)
-            .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
-            .multilineTextAlignment(.trailing)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-    }
-    .foregroundStyle(InstallerTheme.text)
-    // The Shut Down confirmation a boot loader update uses too, its action
-    // naming the preparation it also runs. The request starts once the sheet
-    // is gone, so a following alert can present.
-    .sheet(
-      isPresented: $showingShutdownConfirmation,
-      onDismiss: {
-        guard shutdownConfirmed else { return }
-        shutdownConfirmed = false
-        shutDown()
-      }
+    InstallerPage(
+      header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
-      ConfirmationSheet.shutDown(
-        volumeName: displayVolumeName,
-        targetDetail: displayTargetDetail,
-        action: PlainLanguage.prepareAndShutDownConfirmationAction,
-        onConfirm: {
-          shutdownConfirmed = true
-          showingShutdownConfirmation = false
-        },
-        onCancel: { showingShutdownConfirmation = false })
+      HStack(alignment: .center, spacing: Space.xxl) {
+        art
+        instructions
+      }
+      .frame(maxWidth: .infinity)
+    } note: {
+      Text(shutdownNote ?? Copy.notReady)
+    } actions: {
+      if let onReinstall {
+        Button("Reset or Erase…", action: onReinstall)
+          .auroraSecondaryButton()
+          .disabled(busy)
+      }
+      NativeSpinner().controlSize(.small)
+        .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
+        .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
+      if !showingShutdownConfirmation {
+        // Return brings the dialog back; the dialog guards the shutdown.
+        Button(PlainLanguage.recoveryShutDown) { presentDialog() }
+          .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
+          .focused($shutDownButtonFocused)
+      }
     }
+    .overlay(alignment: .bottom) {
+      if showingShutdownConfirmation {
+        shutdownDialog
+          // Low over the page, above the footer: it covers part of the art
+          // on purpose, as mocked.
+          .padding(.bottom, Space.xxl * 3)
+          .transition(
+            reduceMotion
+              ? AnyTransition.opacity
+              : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
+      }
+    }
+    .animation(
+      reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard),
+      value: showingShutdownConfirmation
+    )
+    .foregroundStyle(flavour.palette.text.color)
+    .onAppear { dialogFocused = showingShutdownConfirmation }
     .alert("Shutdown skipped", isPresented: $showingShutdownPreview) {
       Button("OK", role: .cancel) {}
     } message: {
@@ -144,6 +143,119 @@ struct RecoveryHandoffView: View {
     .sheet(isPresented: $showingDetails) {
       InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
     }
+  }
+
+  // MARK: Pieces
+
+  /// The Mac's power button, drawn, with a soft pulse around the key.
+  private var art: some View {
+    PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .aspectRatio(PowerButtonArt.notebook.aspectRatio, contentMode: .fit)
+      .background(flavour.palette.surface.color)
+      .clipShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+          .strokeBorder(
+            contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+            lineWidth: contrast == .increased ? 1.5 : 1)
+      )
+      .frame(maxWidth: 470)
+      .layoutPriority(1)
+  }
+
+  private var instructions: some View {
+    VStack(alignment: .leading, spacing: Space.m) {
+      Text(Copy.title)
+        .font(Font.largeTitle.weight(.bold))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+      ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
+        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+          Text("\(index + 1)")
+            .font(InstallerTheme.numeral)
+            .foregroundStyle(flavour.palette.accent.color)
+            .accessibilityHidden(true)
+          Text(step)
+            .font(InstallerTheme.body)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Step \(index + 1): \(step)")
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  /// The confirmation, drawn as the mockups' small dialog. Shutting down
+  /// isn't destructive, so Shut Down takes Return and Escape cancels.
+  private var shutdownDialog: some View {
+    HStack(alignment: .top, spacing: Space.l) {
+      BrandImage(flavour.logo, in: flavour.logoSubdirectory)
+        .frame(width: 32, height: 32)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: Space.xs) {
+        Text(Copy.dialogTitle)
+          .font(InstallerTheme.heading)
+          .accessibilityAddTraits(.isHeader)
+          .accessibilityFocused($dialogFocused)
+        Text(Copy.dialogBody(pick: pickName))
+          .font(InstallerTheme.detail)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: Space.s) {
+          Spacer(minLength: 0)
+          Button(PlainLanguage.cancel) {
+            showingShutdownConfirmation = false
+            shutDownButtonFocused = true
+          }
+          .auroraSecondaryButton(size: .regular)
+          .keyboardShortcut(.cancelAction)
+          // Not bound to Return: the dialog is open when the page appears,
+          // so a stray key press must never shut the Mac down.
+          Button(PlainLanguage.prepareAndShutDownConfirmationAction) { confirmShutdown() }
+            .auroraPrimaryButton(size: .regular)
+            .disabled(busy)
+        }
+        .padding(.top, Space.s)
+      }
+    }
+    .padding(Space.l + Space.xs)
+    .frame(width: 460)
+    .background {
+      let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+      if reduceTransparency {
+        shape
+          .fill(flavour.palette.surface.color)
+          .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+      } else {
+        shape
+          .fill(.regularMaterial)
+          .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+      }
+    }
+    .overlay(
+      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+        .strokeBorder(
+          flavour.palette.strongBorder.color, lineWidth: contrast == .increased ? 1.5 : 1)
+    )
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(Copy.dialogTitle)
+    .accessibilityAddTraits(.isModal)
+  }
+
+  private func presentDialog() {
+    showingShutdownConfirmation = true
+    dialogFocused = true
+  }
+
+  /// The same request as before: the dialog goes away, then the hand-off
+  /// is prepared and the Mac asked to shut down.
+  private func confirmShutdown() {
+    showingShutdownConfirmation = false
+    shutDown()
   }
 
   static let declinedShutdownNote =

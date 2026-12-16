@@ -186,8 +186,13 @@
 
   struct NativeInspectionPolicy: Decodable, Sendable {
     struct Device: Decodable, Sendable {
+      /// Hardware minimum: the oldest macOS that can boot this board.
       let minimum: String
+      /// Fresh-install default floor, when higher than the hardware minimum.
+      let defaultMinimum: String?
       let expert: Bool
+      /// A qualified default may have a higher floor than an explicit override.
+      let requiredDefaultBuild: String?
     }
     struct Firmware: Decodable, Sendable {
       let version: String
@@ -218,16 +223,26 @@
       return !device.expert
     }
 
+    func hardwareMinimum(chip: String, device: Device) throws -> String {
+      try Version.atLeast(chip, device.minimum) ? chip : device.minimum
+    }
+
+    func defaultMinimum(chip: String, device: Device) throws -> String {
+      let floor = try hardwareMinimum(chip: chip, device: device)
+      guard let required = device.defaultMinimum else { return floor }
+      return try Version.atLeast(floor, required) ? floor : required
+    }
+
     func stubBytes(
       _ identifier: String, hardware: NativeInspectionHardware,
       metadata: NativeInstallationMetadata, stubOverride: StubOverrideChoice? = nil
     ) throws -> UInt64 {
       let small: UInt64 = 2_499_805_184
       let large: UInt64 = 5_999_951_872
+      let model = String(identifier.dropFirst(6))
       guard let chip = chipMinimum[String(hardware.chipID)],
-        let device = devices[String(identifier.dropFirst(6))]
+        let device = devices[model]
       else { throw NativeInspectionError.invalidPolicy }
-      if try Version.atLeast(chip, "26.0") { return large }
       // An override sizes the stub it installs. One that can't be chosen is
       // refused when the plan is made; size it like the default until then.
       if let stubOverride,
@@ -238,17 +253,32 @@
       {
         return selection.stubBytes
       }
+      if try Version.atLeast(chip, "26.0") { return large }
+      let minimum = try hardwareMinimum(chip: chip, device: device)
+      let fallbackLarge = try {
+        guard try Version.atLeast(defaultMinimum(chip: chip, device: device), "26.0") else {
+          return false
+        }
+        return try !firmware.contains { entry in
+          guard !entry.expert, entry.models?.contains(model) ?? true else { return false }
+          return try Version.atLeast(entry.version, minimum)
+            && !Version.atLeast(entry.version, "26.0")
+        }
+      }()
       guard let boot = hardware.bootVersion, let macOS = hardware.macOSVersion,
         let recovery = hardware.recoveryVersion
-      else { return small }
+      else { return fallbackLarge ? large : small }
       let target = try metadata.target()
+      // Size what this Mac can boot today, as Reset and Update Boot Loader
+      // revalidate (chooseForPreservedInstall). A fresh install below a
+      // board's required default build is refused with the macOS update
+      // prompt before this size is used.
       do {
-        let minimum = try Version.atLeast(chip, device.minimum) ? chip : device.minimum
         var selected: Firmware?
         for entry in firmware {
           if try Version.atLeast(entry.version, minimum),
             target.supportedFirmware?.contains(entry.version) ?? true,
-            entry.models?.contains(String(identifier.dropFirst(6))) ?? true,
+            entry.models?.contains(model) ?? true,
             !entry.expert,
             try Version.bootAtLeast(boot, entry.minimumBoot),
             try Version.atLeast(macOS, entry.minimumMacOS),
@@ -257,13 +287,15 @@
             selected = entry
           }
         }
-        if let selected, try Version.atLeast(selected.version, "26.0") { return large }
+        if let selected {
+          return try Version.atLeast(selected.version, "26.0") ? large : small
+        }
+        return fallbackLarge ? large : small
       } catch NativeInspectionError.invalidFirmwareVersion {
         // Match the retained inspection contract for unreadable recovery
         // versions. Installation still independently admits usable firmware.
-        return small
+        return fallbackLarge ? large : small
       }
-      return small
     }
 
     struct Version {

@@ -24,6 +24,7 @@
     static let maximumRetainedBytes = 8 << 30
     static let reserveBytes: UInt64 = 4 << 30
     static let windowBytes = 1 << 20
+    static let maximumMemoryWindows = 32
 
     nonisolated let sizeBytes: Int
     private let source: any FirmwareRangeReading
@@ -33,7 +34,8 @@
     private var retained = 0
     private var reserved = 0
     private var pending = [String: Task<Data, Error>]()
-    private var recent: (name: String, bytes: Data)?
+    private var memory = [String: Data]()
+    private var memoryOrder = [String]()
 
     init(source: any FirmwareRangeReading, root: URL, owner: uid_t, identity: Data) throws {
       self.source = source
@@ -199,7 +201,14 @@
       guard offset >= 0, count > 0, count <= 8 << 20, offset <= sizeBytes - count else {
         throw NativeStubFileError.invalidPlan
       }
-      if count >= 65536 { return try await cached(offset: offset, count: count) }
+      if count >= 65536 {
+        if count <= 2 * Self.windowBytes,
+          let hit = try await sliceCachedWindows(offset: offset, count: count)
+        {
+          return hit
+        }
+        return try await cached(offset: offset, count: count)
+      }
       var bytes = Data()
       var cursor = offset
       while cursor < offset + count {
@@ -213,9 +222,60 @@
       return bytes
     }
 
+    private func sliceCachedWindows(offset: Int, count: Int) async throws -> Data? {
+      var spans = [(start: Int, windowCount: Int, name: String)]()
+      var cursor = offset
+      while cursor < offset + count {
+        let start = cursor / Self.windowBytes * Self.windowBytes
+        let windowCount = min(Self.windowBytes, sizeBytes - start)
+        let name = "\(start)-\(windowCount)"
+        if memory[name] == nil, pending[name] == nil,
+          (try? tree.isAbsent(name + ".json")) != false
+        {
+          return nil
+        }
+        spans.append((start, windowCount, name))
+        cursor = start + windowCount
+      }
+      var bytes = Data()
+      bytes.reserveCapacity(count)
+      cursor = offset
+      for span in spans {
+        let window = try await cached(offset: span.start, count: span.windowCount)
+        let end = min(span.start + window.count, offset + count)
+        bytes.append(window.subdata(in: (cursor - span.start)..<(end - span.start)))
+        cursor = end
+      }
+      return bytes
+    }
+
+    private func remembered(_ name: String) -> Data? {
+      guard let bytes = memory[name] else { return nil }
+      if memoryOrder.last != name, let index = memoryOrder.firstIndex(of: name) {
+        memoryOrder.remove(at: index)
+        memoryOrder.append(name)
+      }
+      return bytes
+    }
+
+    private func remember(_ name: String, bytes: Data) {
+      guard bytes.count <= Self.windowBytes else { return }
+      if memory[name] == nil {
+        while memoryOrder.count >= Self.maximumMemoryWindows {
+          let evicted = memoryOrder.removeFirst()
+          memory.removeValue(forKey: evicted)
+        }
+        memoryOrder.append(name)
+      } else if memoryOrder.last != name, let index = memoryOrder.firstIndex(of: name) {
+        memoryOrder.remove(at: index)
+        memoryOrder.append(name)
+      }
+      memory[name] = bytes
+    }
+
     private func cached(offset: Int, count: Int) async throws -> Data {
       let name = "\(offset)-\(count)"
-      if let recent, recent.name == name { return recent.bytes }
+      if let hit = remembered(name) { return hit }
       if let task = pending[name] { return try await task.value }
       let task = Task { try await self.fetch(offset: offset, count: count, name: name) }
       pending[name] = task
@@ -225,21 +285,14 @@
       } onCancel: {
         task.cancel()
       }
-      if count <= Self.windowBytes { recent = (name, bytes) }
+      remember(name, bytes: bytes)
       return bytes
     }
 
     private func fetch(offset: Int, count: Int, name: String) async throws -> Data {
-      if try !tree.isAbsent(name + ".json") {
-        let record = try? JSONDecoder().decode(
-          NativeStubFileIdentity.self,
-          from: tree.read(name + ".json", maximum: 4096))
-        let bytes = try? tree.read(name + ".bin", maximum: 8 << 20)
-        if let record, let bytes, record.bytes == count, bytes.count == count,
-          NativeStubFileStore.hash(bytes) == record.sha256
-        {
-          return bytes
-        }
+      let cached = try await Self.readVerified(tree: tree, name: name, count: count)
+      if let bytes = cached.hit { return bytes }
+      if cached.corrupt {
         // A kept range that fails its record is never used: it is dropped
         // and read again, since the cache outlives this attempt.
         for suffix in [".json", ".bin"] {
@@ -247,7 +300,7 @@
             throw NativeStubFileError.changedFile
           }
         }
-        retained -= min(retained, bytes?.count ?? 0)
+        retained -= min(retained, cached.droppedBytes)
       }
       guard retained + reserved <= Self.maximumRetainedBytes - count else {
         throw NativeStubFileError.cacheFull
@@ -263,11 +316,100 @@
       defer { reserved -= count }
       let bytes = try await source.read(offset: offset, count: count)
       guard bytes.count == count else { throw NativeStubFileError.changedFile }
-      let store = NativeStubFileStore(tree: tree, owner: owner)
-      let identity = try await store.data(bytes, at: name + ".bin", mode: 0o600)
-      _ = try await store.data(JSONEncoder().encode(identity), at: name + ".json", mode: 0o600)
+      try await Self.writeCached(tree: tree, owner: owner, name: name, bytes: bytes)
       retained += count
       return bytes
+    }
+
+    /// Reads and SHA-256-verifies a cached range off the actor executor so
+    /// concurrent `RangesAhead` hits do not serialize on the cache actor.
+    nonisolated private static func readVerified(
+      tree: NativeHandoffFileTree, name: String, count: Int
+    ) async throws -> (hit: Data?, corrupt: Bool, droppedBytes: Int) {
+      if try tree.isAbsent(name + ".json") {
+        // An interrupted write or power loss can leave an orphan `.bin` with
+        // no companion `.json`. Flag it as corrupt so the caller unlinks it
+        // cleanly before redownloading instead of hitting `EEXIST` on publish.
+        if try !tree.isAbsent(name + ".bin") {
+          let orphanSize = (try? tree.read(name + ".bin", maximum: 8 << 20).count) ?? 0
+          return (nil, true, orphanSize)
+        }
+        return (nil, false, 0)
+      }
+      let record = try? JSONDecoder().decode(
+        NativeStubFileIdentity.self,
+        from: tree.read(name + ".json", maximum: 4096))
+      let bytes = try? tree.read(name + ".bin", maximum: 8 << 20)
+      if let record, let bytes, record.bytes == count, bytes.count == count,
+        NativeStubFileStore.hash(bytes) == record.sha256
+      {
+        return (bytes, false, 0)
+      }
+      return (nil, true, bytes?.count ?? 0)
+    }
+
+    /// Atomically publishes `.bin` then `.json` for a regenerable cache entry
+    /// off the actor executor. Every subsequent cache hit re-verifies `.bin`
+    /// against `.json`'s SHA-256 and drops any partial/corrupt entry, so
+    /// per-chunk fsync and readback are unnecessary here.
+    nonisolated private static func writeCached(
+      tree: NativeHandoffFileTree, owner: uid_t, name: String, bytes: Data
+    ) async throws {
+      let identity = NativeStubFileIdentity(
+        bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
+      let metadata = try JSONEncoder().encode(identity)
+      try publishCacheFile(bytes, at: name + ".bin", expected: identity, tree: tree, owner: owner)
+      try publishCacheFile(
+        metadata, at: name + ".json",
+        expected: NativeStubFileIdentity(
+          bytes: metadata.count, sha256: NativeStubFileStore.hash(metadata)),
+        tree: tree, owner: owner)
+    }
+
+    nonisolated private static func publishCacheFile(
+      _ data: Data, at path: String, expected: NativeStubFileIdentity,
+      tree: NativeHandoffFileTree, owner: uid_t
+    ) throws {
+      let (parent, leaf) = try tree.writableParent(path)
+      defer { close(parent) }
+      let temporary = ".aurora-cache-" + NativeStubFileStore.hash(Data(path.utf8))
+      var stale = stat()
+      if fstatat(parent, temporary, &stale, AT_SYMLINK_NOFOLLOW) == 0 {
+        guard stale.st_mode & S_IFMT == S_IFREG, stale.st_uid == owner, stale.st_mode & 0o022 == 0,
+          stale.st_nlink == 1, unlinkat(parent, temporary, 0) == 0
+        else { throw NativeStubFileError.unsafeFile }
+      } else if errno != ENOENT {
+        throw NativeStubFileError.unsafeFile
+      }
+      let descriptor = openat(
+        parent, temporary, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard descriptor >= 0 else { throw NativeStubFileError.writeFailed }
+      defer {
+        close(descriptor)
+        unlinkat(parent, temporary, 0)
+      }
+      try data.withUnsafeBytes { buffer in
+        guard let base = buffer.baseAddress else { return }
+        var cursor = 0
+        while cursor < data.count {
+          let written = pwrite(
+            descriptor, base.advanced(by: cursor), data.count - cursor, off_t(cursor))
+          if written < 0 && errno == EINTR { continue }
+          guard written > 0 else { throw NativeStubFileError.writeFailed }
+          cursor += written
+        }
+      }
+      try Task.checkCancellation()
+      if renameatx_np(parent, temporary, parent, leaf, UInt32(RENAME_EXCL)) != 0 {
+        guard errno == EEXIST else { throw NativeStubFileError.writeFailed }
+        let existing = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard existing >= 0 else { throw NativeStubFileError.unsafeFile }
+        defer { close(existing) }
+        guard
+          try NativeStubFileStore.identity(existing, owner: owner, maximum: data.count)
+            == expected
+        else { throw NativeStubFileError.changedFile }
+      }
     }
 
     /// Bytes of the ranges kept on disk that overlap any of `spans`.
