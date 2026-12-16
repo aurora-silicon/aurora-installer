@@ -11,6 +11,8 @@ aurora_whole_disk_initramfs() {
         -e /proc/device-tree/chosen/asahi,efi-system-partition ]]; then
     modprobe nvme-apple 2>/dev/null || :
   fi
+  mkdir -p /run/aurora-whole-disk
+  : > /run/aurora-whole-disk/initramfs-attempted
   rc=0
   output=$(LC_ALL=C /usr/bin/aurora-whole-disk initramfs --yes 2>&1) || rc=$?
   while IFS= read -r line; do
@@ -19,13 +21,9 @@ aurora_whole_disk_initramfs() {
       printf '<6>aurora-whole-disk: %s\n' "$line" 2>/dev/null >/dev/kmsg || :
     fi
   done <<< "$output"
-  if (( rc == 3 )); then
-    reboot -f
-    return "$rc"
-  elif (( rc == 4 )); then
+  if (( rc == 3 || rc == 4 )); then
     return "$rc"
   elif (( rc == 0 )); then
-    mkdir -p /run/aurora-whole-disk
     : > /run/aurora-whole-disk/initramfs-ran
   fi
   return 0

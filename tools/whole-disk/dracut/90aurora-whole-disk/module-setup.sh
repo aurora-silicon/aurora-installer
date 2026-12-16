@@ -3,7 +3,26 @@
 
 check() {
   require_binaries @PYTHON@ sfdisk blockdev partx lsblk blkid mount umount \
-    udevadm modprobe reboot btrfs e2fsck resize2fs || return 1
+    udevadm modprobe btrfs e2fsck resize2fs || return 1
+  [[ ${AURORA_WHOLE_DISK_INCLUDE_INITRAMFS:-} == 1 ]] && return 0
+  if [[ ${hostonly:-} ]]; then
+    local esp
+    for esp in /boot/efi /boot /efi; do
+      [[ -f $esp/aurora/whole-disk/removed.json ]] || continue
+      if @PYTHON@ -I -c 'import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        record = json.load(f)
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(not (isinstance(record, dict) and record.get("boot_mode") == "single_boot"
+              and record.get("one_shot_initramfs") is True
+              and record.get("migrationBackend") != "userland"))' "$esp/aurora/whole-disk/removed.json"; then
+        return 0
+      fi
+    done
+  fi
+  return 255
 }
 
 depends() {
@@ -20,8 +39,7 @@ install() {
   stdlib=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))') || return 1
 
   inst_multiple "$python" /bin/bash sfdisk blockdev partx lsblk blkid mount umount \
-    udevadm modprobe reboot btrfs e2fsck resize2fs || return 1
-  inst_multiple -o systemctl
+    udevadm modprobe btrfs e2fsck resize2fs || return 1
   while IFS= read -r -d '' path; do
     inst_simple "$path" || return 1
     if [[ $path == *.so ]]; then
