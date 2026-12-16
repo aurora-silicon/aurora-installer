@@ -452,16 +452,22 @@ def _is_aurora_stub_container(
     apfuse: str,
     run,
 ) -> bool:
-    """Detect Aurora stub containers by sealed=False + absence of full macOS System markers."""
+    """Exclude unsealed sibling stubs before scanning macOS Preboot and Data."""
     sys_vols = [v for v in vols if v.role.startswith("system")]
-    if not sys_vols:
+    if not sys_vols or any(v.sealed is True for v in sys_vols):
         return False
-    # Full macOS System volumes are sealed (macOS 11+); Aurora stubs are unsealed
-    # and carry Finish Installation.app or .IAPhysicalMedia*.
-    if any(v.sealed is True for v in sys_vols):
-        return False
+    # The APFS helper moves .IAPhysicalMedia to IAPhysicalMedia-disabled.plist
+    # after enrollment. Keep the older spelling and app-only layouts too.
+    markers = (
+        "/.IAPhysicalMedia",
+        "/IAPhysicalMedia-disabled.plist",
+        "/.IAPhysicalMedia-disabled",
+        "/Finish Installation.app/Contents/Info.plist",
+        "/Aurora Installer.app/Contents/Info.plist",
+        "/Omarchy Installer.app/Contents/Info.plist",
+    )
     for v in sys_vols:
-        for marker in ("/.IAPhysicalMedia", "/.IAPhysicalMedia-disabled", "/Finish Installation.app/Contents/Info.plist"):
+        for marker in markers:
             if _apfuse_cat(dev, v.slot, marker, apfuse, run) is not None:
                 return True
     return False

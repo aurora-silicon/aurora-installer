@@ -151,15 +151,17 @@ def _add_stub_container(
     admin_plist: dict | None,
     crypto_plist: dict | None = None,
     all_plist: dict | None = None,
+    marker="/IAPhysicalMedia-disabled.plist",
+    encrypted_data=True,
     fmt=plistlib.FMT_XML,
 ):
     fake.add_container(dev, [
-        {"slot": 0, "name": "Aurora - Data", "role": "data(0x0040)", "group": vgid, "sealed": False, "encrypted": True},
+        {"slot": 0, "name": "Aurora - Data", "role": "data(0x0040)", "group": vgid, "sealed": False, "encrypted": encrypted_data},
         {"slot": 1, "name": "Aurora Fedora Remix", "role": "system(0x0001)", "group": vgid, "sealed": False, "encrypted": False},
         {"slot": 2, "name": "Preboot", "role": "preboot(0x0010)", "sealed": False, "encrypted": False},
         {"slot": 3, "name": "Recovery", "role": "recovery(0x0004)", "sealed": False, "encrypted": False},
     ])
-    fake.add_file(dev, 1, "/.IAPhysicalMedia-disabled", b"<plist/>")
+    fake.add_file(dev, 1, marker, b"<plist/>")
     if admin_plist is not None:
         fake.add_file(dev, 2, f"/{vgid}/var/db/AdminUserRecoveryInfo.plist", _plist_bytes(admin_plist, fmt))
     if crypto_plist is not None:
@@ -169,6 +171,38 @@ def _add_stub_container(
 
 
 class OwnerDiscoveryTests(unittest.TestCase):
+    def test_sibling_stub_is_excluded_before_preboot_or_data_scan(self):
+        for marker in (
+            "/IAPhysicalMedia-disabled.plist",
+            "/.IAPhysicalMedia-disabled",
+            "/.IAPhysicalMedia",
+            "/Finish Installation.app/Contents/Info.plist",
+            "/Aurora Installer.app/Contents/Info.plist",
+            "/Omarchy Installer.app/Contents/Info.plist",
+        ):
+            with self.subTest(marker=marker):
+                fake = FakeApfuse()
+                admin = {"alice": {"GeneratedUID": UID_ALICE}}
+                _add_stub_container(fake, "target", VGID_J413, admin_plist=admin)
+                _add_stub_container(
+                    fake, "sibling", VGID_J473, admin_plist=None, marker=marker, encrypted_data=False,
+                )
+                _add_macos_container(
+                    fake, "system", VGID_J413_MACOS, encrypted_data=True,
+                    admin_plist=admin, crypto_plist={UID_ALICE: {"ShortName": "alice"}},
+                )
+                # A sealed System must still be considered even with a matching path.
+                fake.add_file("system", 0, marker, b"<plist/>")
+                result = AO.discover_volume_group_owners(
+                    "target", VGID_J413, other_apfs_devices=["sibling", "system"], run=fake.run,
+                )
+                self.assertEqual(result.macos_devices, ("system",))
+                self.assertTrue(result.encrypted_data_volume)
+                calls = [c for c in fake.calls if c[-1] == "sibling" and c[1] != "info"]
+                self.assertTrue(calls)
+                for call in calls:
+                    self.assertIn("--volume=1", call)
+
     def test_j413_filevault_on_layout(self):
         """Real J413 layout (FileVault ON): encrypted Data, stub AdminUserRecoveryInfo only."""
         fake = FakeApfuse()
