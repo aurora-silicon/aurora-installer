@@ -1118,6 +1118,93 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.events or env.journal.exists())
                 self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
+    def test_linux_syncfs_failure_at_publication_stops_before_commit(self):
+        for target in ("images", "gpt", "record"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                grow = target != "record"
+                env = self.cramped_stub(tmp)[0] if grow else FakeEnv(tmp)
+                saved = env.backup_dir
+                seen = []
+
+                def flush(fd):
+                    self.assertTrue(os.path.samestat(os.fstat(fd), saved.stat()))
+                    self.assertEqual(len(list(saved.glob("*.img.zst"))), 2)
+                    if (saved / f"{CONTAINER}-state.json").exists():
+                        seen.append("record")
+                    elif (saved / f"{CONTAINER}-gpt-before-grow.sfdisk").exists():
+                        seen.append("gpt")
+                    else:
+                        seen.append("images")
+                    return -1 if seen[-1] == target else 0
+
+                with mock.patch.object(UG.sys, "platform", "linux"), mock.patch("ctypes.CDLL") as libc, \
+                        mock.patch("ctypes.get_errno", return_value=5):
+                    libc.return_value.syncfs.side_effect = flush
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"] if grow else [])
+                self.assertEqual(seen, ["images"] if target == "images" else ["images", target])
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+
+    def test_fresh_write_failure_with_readable_backups_stops_before_next_commit(self):
+        for phase, stop_at in (("copy", 1), ("gpt", 2), ("resize", 3),
+                               ("stage", 1), ("switch", 2), ("retire", 3)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                grow = phase in ("copy", "gpt", "resize")
+                env = self.cramped_stub(tmp)[0] if grow else FakeEnv(tmp)
+                sync = os.fsync
+                checks = []
+
+                def fail(fd):
+                    for path in env.backup_dir.glob(".aurora-check-*"):
+                        if os.path.samestat(os.fstat(fd), path.stat()):
+                            checks.append(path)
+                            if len(checks) == stop_at:
+                                raise OSError("disk disconnected")
+                    sync(fd)
+
+                with mock.patch.object(UG.os, "fsync", fail), self.assertRaisesRegex(UG.Stop, "Cannot write"):
+                    self._run(env, ["--grow-stub", "--grow-target-mb", "4096"] if grow else [])
+                self.assertEqual(len(checks), stop_at)
+                self.assertFalse(any(env.backup_dir.glob(".aurora-check-*")))
+                self.assertEqual(bool(env.sfdisk_writes), phase == "resize")
+                self.assertFalse(env.apfuse_calls)
+                if phase == "resize":
+                    self.assertEqual([event for event, _ in env.events], ["sfdisk", "partx"])
+                    continue
+                expected = []
+                if phase in ("switch", "retire"):
+                    expected.append(("stub", "update-firmware"))
+                if phase == "retire":
+                    expected.append(("bless-set", "Macintosh HD"))
+                self.assertEqual(env.events, expected)
+
+    def test_write_check_flushes_its_removal_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            sync = UG.sync_backup_directory
+            checked = []
+            opened = os.open
+
+            def track(path, *args, **kw):
+                fd = opened(path, *args, **kw)
+                if str(path).startswith(".aurora-check-"):
+                    checked.append(env.backup_dir / path)
+                return fd
+
+            def fail(fd):
+                if checked:
+                    self.assertFalse(checked[0].exists())
+                    self.assertTrue(os.path.samestat(os.fstat(fd), env.backup_dir.stat()))
+                    raise OSError("cannot flush cleanup")
+                sync(fd)
+
+            with mock.patch.object(UG.os, "open", track), mock.patch.object(UG, "sync_backup_directory", fail):
+                with self.assertRaisesRegex(UG.Stop, "Cannot write"):
+                    self._run(env, ["--stage-only"])
+            self.assertEqual(len(checked), 1)
+            self.assertFalse(env.events)
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
     def test_interruption_before_initial_state_reuses_both_backups_via_an_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)

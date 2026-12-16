@@ -57,6 +57,8 @@ Leave the default startup volume unchanged while the upgrade runs. The installer
 
 Keep the backup disk connected and the selected directory in place throughout the upgrade. If the installer reports that backup storage changed, preserve the original files, reconnect the same storage at the same path and check the recovery record before restarting or retrying. Do not start a second upgrade with an empty backup directory to bypass the warning.
 
+On Linux the installer flushes the backup filesystem after publishing the images or updating the recovery record. Other writes on the same filesystem may slow this down. Before committing a change, the installer also writes and removes a small test file in the backup directory. Cached reads can succeed even after a disk disconnects. If this check fails, stay in Linux and keep the original backups.
+
 Before disarming or staging, the installer records the original firmware and startup policy inventory in the selected backup directory. This includes `--stage-only`, which leaves the startup selection alone. A failed stage triggers a fresh inspection before the command reports that the original firmware is back. If the journal is missing, the command only inspects the result. If staging stopped before the helper returned and a journal remains unidentified, stay in Linux and keep the backup directory and journal for inspection.
 
 Before you enter Recovery, run `sudo aurora-upgrade --cancel` from the original Linux session to undo a staged upgrade. Use the same backup directory you selected for the upgrade. If cancellation itself stops during a policy rename, you can repeat the command in that session.
