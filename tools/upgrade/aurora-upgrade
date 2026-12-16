@@ -181,15 +181,37 @@ def out(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
-def chosen(*names, chosen_dir=CHOSEN):
-    for n in names:
-        for prefix in ("aurora,", "asahi,", ""):
-            try:
-                with open(f"{chosen_dir}{prefix}{n}", "rb") as f:
-                    return f.read().rstrip(b"\0").decode()
-            except OSError:
-                pass
-    raise Stop(f"this Linux was not started by Aurora (no {names[0]} in the device tree)")
+def boot_group(value):
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        raise Stop("invalid volume group UUID") from None
+    if not parsed.int or str(parsed) != value.lower():
+        raise Stop("invalid volume group UUID")
+    return str(parsed).upper()
+
+
+def chosen(name, *, chosen_dir=None):
+    """Accept legacy spellings only when all available boot facts agree."""
+    values = set()
+    for prefix in ("aurora,", "asahi,", ""):
+        try:
+            with open(os.path.join(chosen_dir or CHOSEN, prefix + name), "rb") as f:
+                value = f.read().removesuffix(b"\0").decode("ascii")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as exc:
+            raise Stop(f"cannot read {name} from the device tree") from exc
+        if name == "apfs-preboot-uuid":
+            value = boot_group(value)
+        elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+            raise Stop(f"invalid {name} in the device tree")
+        values.add(value)
+    if not values:
+        raise Stop(f"missing {name} in the device tree")
+    if len(values) != 1:
+        raise Stop(f"conflicting {name} values in the device tree")
+    return values.pop()
 
 
 def partitions():
@@ -202,35 +224,9 @@ def partitions():
 
 def check_boot_source(expected):
     """Read the running device tree only, even when the fallback booted."""
-    def group(value):
-        try:
-            parsed = uuid.UUID(value)
-        except ValueError:
-            raise Stop("invalid volume group UUID") from None
-        if not parsed.int or str(parsed) != value.lower():
-            raise Stop("invalid volume group UUID")
-        return parsed
-
-    def read_one(name, parse):
-        values = set()
-        for prefix in ("aurora,", "asahi,", ""):
-            try:
-                with open(os.path.join(CHOSEN, prefix + name), "rb") as f:
-                    value = f.read().removesuffix(b"\0").decode("ascii")
-            except FileNotFoundError:
-                continue
-            except (OSError, UnicodeError) as exc:
-                raise Stop(f"cannot read {name} from the device tree") from exc
-            values.add(parse(value))
-        if not values:
-            raise Stop(f"missing {name} in the device tree")
-        if len(values) != 1:
-            raise Stop(f"conflicting {name} values in the device tree")
-        return values.pop()
-
-    if group(expected) != read_one("apfs-preboot-uuid", group):
+    if boot_group(expected) != chosen("apfs-preboot-uuid"):
         raise Stop("Linux started from a different volume group. Keep the backups.")
-    if read_one("os-fw-version", str) != TARGET:
+    if chosen("os-fw-version") != TARGET:
         raise Stop(f"Linux did not start with macOS {TARGET} firmware. Keep the backups.")
     print(f"Boot source matches the requested volume group and macOS {TARGET} firmware.")
     print("Keep the backups until you verify Stage 1, Stage 2 and the startup disk.")
@@ -238,7 +234,10 @@ def check_boot_source(expected):
 
 
 def number(version):
-    return tuple(int(x) for x in version.split("."))
+    try:
+        return tuple(int(x) for x in version.split("."))
+    except ValueError:
+        raise Stop("invalid firmware version") from None
 
 
 def parse_bless_volumes(text):
@@ -741,7 +740,7 @@ class Upgrade:
         self.requested_owner = getattr(a, "owner", None)
         self.esp_dir = getattr(a, "esp_dir", "/boot/efi/aurora")
         self.grow_plan = None
-        self.group = chosen("apfs-preboot-uuid").upper()
+        self.group = chosen("apfs-preboot-uuid")
         self.old = chosen("os-fw-version")
         self.system = chosen("system-fw-version")
         devices = list(partitions())

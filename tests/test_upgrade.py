@@ -532,14 +532,12 @@ class BootCheckTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     def _run(self, env, argv, *, user_input="UPGRADE"):
         buf = io.StringIO()
-        orig_chosen = UG.chosen
         with (
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "WRITER_LOCK", env.tmp / "writer.lock"),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
-            mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
             mock.patch.object(UG, "kernel_extent", side_effect=lambda _: env.extent),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
@@ -997,6 +995,44 @@ class FlowTests(unittest.TestCase):
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, ["--check"])
             self.assertIn("needs at least 27.2", str(ctx.exception))
+
+    def test_ambiguous_boot_facts_stop_before_disk_discovery(self):
+        for name, value, reason in [
+            ("aurora,apfs-preboot-uuid", OTHER_GROUP.encode(), "conflicting apfs-preboot-uuid"),
+            ("asahi,system-fw-version", b"26.6.2", "conflicting system-fw-version"),
+            ("os-fw-version", b"27.2", "conflicting os-fw-version"),
+            ("asahi,system-fw-version", None, "cannot read system-fw-version"),
+            ("aurora,os-fw-version", b"13.5\xff", "cannot read os-fw-version"),
+            ("aurora,system-fw-version", b"27_0.1", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"27.2\0", "invalid system-fw-version"),
+            ("aurora,os-fw-version", b"unknown", "invalid os-fw-version"),
+            ("apfs-preboot-uuid", b"bad", "invalid volume group UUID"),
+        ]:
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                path = env.chosen / name
+                if value is None:
+                    path.mkdir()
+                else:
+                    path.write_bytes(value + b"\0")
+                with mock.patch.object(UG, "partitions", side_effect=AssertionError("disk discovery")):
+                    for argv in (["--check"], [], ["--grow-stub"], ["--cancel"]):
+                        with self.subTest(argv=argv), self.assertRaisesRegex(UG.Stop, reason):
+                            self._run(env, argv)
+
+    def test_matching_aliases_and_legacy_only_boot_facts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, os_fw="13.5")
+            for name, value in [
+                ("apfs-preboot-uuid", VGID.lower()), ("os-fw-version", "13.5"),
+                ("system-fw-version", "27.2"),
+            ]:
+                (env.chosen / ("asahi," + name)).write_text(value)
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+            for path in env.chosen.iterdir():
+                if not path.name.startswith("asahi,"):
+                    path.unlink()
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
 
     def test_check_refuses_already_upgraded(self):
         with tempfile.TemporaryDirectory() as tmp:

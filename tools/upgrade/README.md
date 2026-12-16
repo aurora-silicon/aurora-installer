@@ -77,6 +77,8 @@ If the policy inventory is ambiguous or the journal or default has changed, keep
 
 ### Upgrade steps
 
+Before inspecting disks, the command checks the running volume group, OS firmware and system firmware in the Linux device tree. Older installations can supply only the legacy names. If multiple names exist for one property, their values must agree. If these checks stop an upgrade or cancellation, keep the backups and journal and verify which startup volume booted Linux before trying again.
+
 1. Verifies the Mac's system firmware meets the `27.2` floor, the current stub
    is older than `27.2`, the bootloader is 16 KiB aligned, the stub container
    has enough free space (or plans an in-place grow / relocate-and-grow into an
