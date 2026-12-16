@@ -618,7 +618,7 @@ def grouped_volumes(info):
 def check_recovery_app(apfuse, dev, report):
     """Check the bundle files that older inspect tools omit from the app status."""
     slots = re.findall(r'^  System +slot (\d+) "', report, re.MULTILINE)
-    apps = re.findall(r"^  app: +(Finish Installation\.app|Aurora Installer\.app) \(present\)$",
+    apps = re.findall(r"^  app: +(Finish Installation\.app|Aurora Installer\.app|Omarchy Installer\.app) \(present\)$",
                       report, re.MULTILINE)
     if len(slots) != 1 or len(apps) != 1:
         raise Stop(f"cannot identify the Recovery app and System volume on {dev}. Nothing was changed.")
