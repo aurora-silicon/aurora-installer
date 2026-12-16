@@ -24,10 +24,12 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   static var maxColumnWidth: CGFloat { 880 }
   static var margin: CGFloat { 40 }
   /// The masthead starts under the title bar's close, minimise and zoom
-  /// buttons, never beside them: their row (26 points from the window's
-  /// top) plus the page's block gap, as the design canvas draws it. The
-  /// mark then keeps the column's leading edge on every step.
-  static var mastheadTop: CGFloat { 26 + Space.l }
+  /// buttons, never beside them, as the design canvas draws it: the page
+  /// top (32 points) clears their row, so the mark keeps the column's
+  /// leading edge on every step. Tighter gaps under the masthead, above the
+  /// title and at the top of a scrolling page give those 12 points back, so
+  /// no page has less room for its content than before.
+  static var mastheadTop: CGFloat { Space.xxl }
 
   let header: InstallerPageHeader
   /// The step bar's step, or nil to leave the bar out.
@@ -59,7 +61,7 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
       )
       .padding(.top, Self.mastheadTop)
       if let step {
-        StepBar(step: step).padding(.top, Space.l + Space.xs)
+        StepBar(step: step).padding(.top, Space.l)
       }
       if let title {
         Text(title)
@@ -67,7 +69,7 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
           .foregroundStyle(flavour.palette.text.color)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.isHeader)
-          .padding(.top, Space.xl - 2)
+          .padding(.top, Space.l)
       }
       contentArea
         .pageFrame("page-content", to: onLayoutFrame)
@@ -109,7 +111,8 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   private var scrolling: some View {
     ScrollView(.vertical) {
       content()
-        .padding(.vertical, Space.l)
+        .padding(.top, Space.m)
+        .padding(.bottom, Space.l)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     .scrollBounceBehavior(.basedOnSize)
