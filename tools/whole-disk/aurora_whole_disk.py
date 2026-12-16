@@ -20,6 +20,8 @@ security. This tool is the Linux half:
                                     space to the root file system (one root
                                     partition when `move` ran, else a second
                                     btrfs device)
+    aurora-whole-disk initramfs [--dry-run] [--yes]
+                                    move and grow a Single Boot root before mount
 
 It decides from the disk itself and the device tree the boot firmware hands
 over (chosen/aurora,efi-system-partition, chosen/apfs-preboot-uuid), never from
@@ -107,6 +109,10 @@ FIFREEZE, FITHAW = 0xC0045877, 0xC0045878
 
 
 class Refusal(Exception):
+    pass
+
+
+class StaleGeometry(Refusal):
     pass
 
 
@@ -1253,8 +1259,8 @@ def disk_locked(disk):
 
 def require_geometry(disk, part):
     if kernel_parts(disk).get(partnum(part["node"])) != (part["start"], part["size"]):
-        raise Refusal(f"The kernel doesn't show {part['node']} where the partition table has it; "
-                      "restart and the claim continues.")
+        raise StaleGeometry(f"The kernel doesn't show {part['node']} where the partition table has "
+                            "it; restart and the claim continues.")
 
 
 @contextlib.contextmanager
@@ -1794,8 +1800,15 @@ def move_one(disk, gpt, part, dst, key):
         return _move_one(disk, gpt, part, dst, key)
 
 
-def _move_one(disk, gpt, part, dst, key):
-    what = MOVE_NAMES[key]
+def _move_one(disk, gpt, part, dst, key, end=None):
+    what = MOVE_NAMES.get(key, "root partition")
+    copy_end = dst + part["size"]
+    final_end = copy_end if end is None else end
+    if (dst < gpt["first"] or not copy_end <= final_end <= gpt["last"]
+            or any(dst < p["start"] + p["size"]
+                   and p["start"] < (copy_end if p["uuid"] == part["uuid"] else final_end)
+                   for p in gpt["parts"])):
+        raise Refusal(f"The destination of the {what} isn't clear; nothing was copied.")
     with exclusive(part["node"], what):
         dev = Direct(disk, write=True)
         try:
@@ -1808,7 +1821,10 @@ def _move_one(disk, gpt, part, dst, key):
     if not src_sum == dst_sum == again:
         raise Refusal(f"The copy of the {what} doesn't match it (sha256 {src_sum} / {dst_sum} / "
                       f"{again}); nothing was switched.")
-    after = gpt_edit(disk, gpt, [("move", part["uuid"], dst)])
+    ops = [("move", part["uuid"], dst)]
+    if end is not None:
+        ops.append(("extend", part["uuid"], end))
+    after = gpt_edit(disk, gpt, ops)
     test_stop(f"table-{key}")
     if os.environ.get(TEST_STOP) != f"fail-sync-{key}":
         kernel_sync(disk, after, locked=True)
@@ -1817,7 +1833,7 @@ def _move_one(disk, gpt, part, dst, key):
     with exclusive(moved["node"], what):
         dev = Direct(moved["node"])
         try:
-            node_sum = dev.sha256(0, moved["size"])
+            node_sum = dev.sha256(0, part["size"])
         finally:
             dev.close()
     if node_sum != dst_sum:
@@ -1844,6 +1860,192 @@ def move_gate(gpt, chosen):
         return False
     ends = {p["start"] for p in parts[:i + 3]}
     return any(s + n in ends and n >= MIN_CLAIM for s, n in free_extents(gpt))
+
+
+def initramfs_requested(record):
+    return (isinstance(record, dict) and record.get("boot_mode") == "single_boot"
+            and record.get("one_shot_initramfs") is True)
+
+
+def initramfs_esp(uuid):
+    link = f"/dev/disk/by-partuuid/{uuid.lower()}"
+    if os.path.exists(link):
+        return os.path.realpath(link)
+    # Coldplug has not made /dev/disk links yet in dracut's pre-udev hook.
+    deadline = time.monotonic() + 15
+    probed = set()
+    while True:
+        for node, kind in map(str.split, run(["lsblk", "-nrpo", "PATH,TYPE"]).splitlines()):
+            if kind != "part" or node in probed:
+                continue
+            uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
+                      check=False).strip().upper()
+            if uid == uuid:
+                return node
+            if uid:
+                probed.add(node)
+        if time.monotonic() >= deadline:
+            raise Refusal("Couldn't locate this installation's EFI partition.")
+        time.sleep(0.25)
+
+
+def initramfs_filesystem(node):
+    kind = run(["blkid", "-p", "-s", "TYPE", "-o", "value", node]).strip()
+    if kind not in ("btrfs", "ext4", "crypto_LUKS"):
+        raise Refusal(f"Unsupported root format {kind!r} on {node}; nothing more was changed.")
+    if kind == "btrfs":
+        sb = run(["btrfs", "inspect-internal", "dump-super", node])
+        if not re.search(r"^num_devices\s+1\s*$", sb, re.MULTILINE):
+            raise Refusal("Single Boot requires a single-device btrfs root.")
+    return kind
+
+
+def initramfs_grow(node, kind, run_dir):
+    if kind == "crypto_LUKS":
+        print("The encrypted partition is extended; growing its inner file system is deferred.")
+        return
+    if kind == "ext4":
+        argv = ["e2fsck", "-fy", node]
+        result = subprocess.run(argv, capture_output=True, text=True)
+        if result.returncode not in (0, 1):
+            raise Refusal(f"{' '.join(argv)} failed: {(result.stderr or result.stdout).strip()[-300:]}")
+        run(["resize2fs", node])
+        return
+    where = os.path.join(run_dir, "root")
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    if os.path.ismount(where):
+        raise Refusal(f"{where} is already mounted.")
+    run(["mount", "-t", "btrfs", "-o", "subvolid=5,nodev,nosuid,noexec", node, where])
+    try:
+        run(["btrfs", "filesystem", "resize", "max", where])
+    finally:
+        run(["umount", where])
+
+
+def initramfs_plan(gpt, chosen, record, done, root_node):
+    st = v2_stage(gpt, chosen, record, done, [root_node])
+    plan = st["plan"]
+    if plan["root"]["end"] - plan["root"]["start"] > plan["newRoot"]["size"]:
+        raise Refusal("The whole root partition won't fit before its old start; no overlapping "
+                      "copy is allowed.")
+    lo = int(record["freeOffset"])
+    hi = lo + int(record["freeSize"])
+    if any(not lo <= m["to"] < m["to"] + m["size"] <= hi for m in plan["moves"].values()):
+        raise Refusal("The startup container, EFI partition and /boot don't fit in the recorded "
+                      "free extent.")
+    return st["stage"], plan
+
+
+def cmd_initramfs(a):
+    if not a.esp_part and a.chosen == "/proc/device-tree/chosen" and not any(
+            os.path.exists(os.path.join(a.chosen, name))
+            for name in ("aurora,efi-system-partition", "asahi,efi-system-partition")):
+        print("No Aurora EFI partition named by the firmware; skipping Single Boot migration.")
+        return 0
+    chosen = read_chosen(a.chosen)
+    esp_node = os.path.realpath(a.esp_part) if a.esp_part else initramfs_esp(chosen["esp"])
+    parents = [] if a.disk else run(["lsblk", "-no", "PKNAME", esp_node]).split()
+    if not a.disk and len(parents) != 1:
+        raise Refusal("Couldn't find the disk of this installation's EFI partition.")
+    disk = os.path.realpath(a.disk) if a.disk else "/dev/" + parents[0]
+    gpt = read_gpt(disk)
+    parts = gpt["parts"]
+    esp = next((p for p in parts if p["uuid"] == chosen["esp"] and p["type"] == EFI), None)
+    if not esp or os.path.realpath(esp["node"]) != esp_node:
+        raise Refusal("The EFI partition does not match the one named by the firmware.")
+    require_geometry(disk, esp)
+    with esp_mounted(esp_node, a.run_dir) as where:
+        path = os.path.join(where, RECORD)
+        if not os.path.exists(path):
+            print("No removal record; skipping Single Boot migration.")
+            return 0
+        record = read_record(path)
+        if not initramfs_requested(record):
+            print("No Single Boot migration requested; skipping.")
+            return 0
+        done_path = os.path.join(where, DONE)
+        done = read_record(done_path) if os.path.exists(done_path) else None
+    if done is not None and (not isinstance(done, dict) or done.get("layout") != "initramfs"
+                             or not initramfs_requested(done)
+                             or done.get("removedPartitionUUID") != record.get("removedPartitionUUID")
+                             or done.get("phase") not in ("moving", "claimed")):
+        raise Refusal("claimed.json belongs to a different migration; nothing was changed.")
+    if len(parts) != 6:
+        raise Refusal("Single Boot requires exactly one startup container, ESP, /boot and root.")
+    root = parts[-2]
+    if a.root_part and os.path.realpath(a.root_part) != os.path.realpath(root["node"]):
+        raise Refusal("The requested root is not the partition after /boot.")
+    for part in parts:
+        require_geometry(disk, part)
+    stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
+    finished = done is not None and done["phase"] == "claimed"
+    if finished and (stage != "root-resize" or done.get("claimedPartitionUUID") != root["uuid"]):
+        raise Refusal("The completed migration record does not match the root partition.")
+    print(f"Single Boot root: {root['node']} -> byte {plan['newRoot']['start']}, "
+          f"ending at byte {plan['root']['end']}.", flush=True)
+    if a.dry_run:
+        print("Dry run: nothing was changed.")
+        return 0
+    if not a.yes and input("Type 'move' to continue: ").strip() != "move":
+        print("Nothing was changed.")
+        return 1
+
+    with disk_locked(disk):
+        if read_gpt(disk) != gpt:
+            raise Refusal("The partition table changed during review; nothing was changed.")
+        with esp_mounted(esp_node, a.run_dir) as where:
+            current_path = os.path.join(where, RECORD)
+            if not os.path.exists(current_path):
+                print("No removal record; skipping Single Boot migration.")
+                return 0
+            done_path = os.path.join(where, DONE)
+            current_done = read_record(done_path) if os.path.exists(done_path) else None
+            if read_record(current_path) != record or current_done != done:
+                raise Refusal("The migration record changed during review; nothing was changed.")
+        for part in parts[1:-1]:
+            with exclusive(part["node"], part["name"] or "partition"):
+                pass
+        if not finished:
+            kind = initramfs_filesystem(root["node"])
+            state = dict(record, layout="initramfs", phase="moving", v2=plan, rootFormat=kind)
+            if done is None:
+                with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                    write_atomic(os.path.join(where, DONE), state)
+                test_stop("initramfs-plan")
+            elif done.get("rootFormat") != kind:
+                raise Refusal("The root format changed during migration; nothing more was changed.")
+            by_uuid = {p["uuid"]: p for p in parts}
+            try:
+                for key in MOVED:
+                    move = plan["moves"][key]
+                    part = by_uuid[move["uuid"]]
+                    if part["start"] != move["to"]:
+                        gpt, _ = _move_one(disk, gpt, part, move["to"], key)
+                if stage != "root-resize":
+                    gpt, _ = _move_one(
+                        disk, gpt, root, plan["newRoot"]["start"], "root", plan["root"]["end"])
+            except (Refusal, OSError):
+                for part in read_gpt(disk)["parts"]:
+                    require_geometry(disk, part)
+                raise
+            root = next(p for p in gpt["parts"] if p["uuid"] == root["uuid"])
+            initramfs_grow(root["node"], kind, a.run_dir)
+            test_stop("initramfs-grown")
+            with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                write_atomic(os.path.join(where, DONE), dict(
+                    state, phase="claimed", claimedPartitionUUID=root["uuid"],
+                    claimedNode=root["node"], claimedSize=root["size"]))
+            test_stop("initramfs-claimed")
+        with esp_mounted(esp_node, a.run_dir, write=True) as where:
+            path = os.path.join(where, RECORD)
+            os.unlink(path)
+            fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    print("Single Boot root migration complete; removal marker cleared.")
+    return 0
 
 
 def cmd_move(a):
@@ -1877,6 +2079,9 @@ def cmd_move(a):
             if os.path.exists(os.path.join(esp, DONE)) else None
     if record is None:
         print("macOS hasn't been removed by Recovery; nothing to move.")
+        return 0
+    if initramfs_requested(record):
+        print("Single Boot migration is reserved for initramfs; nothing moved.")
         return 0
     v2 = done if isinstance(done, dict) and isinstance(done.get("v2"), dict) \
         and done.get("removedPartitionUUID") == record.get("removedPartitionUUID") else None
@@ -2172,6 +2377,10 @@ def cmd_claim(a):
     chosen = read_chosen(a.chosen)
     esp = a.esp or esp_mount(chosen["esp"])
     path, done_path = os.path.join(esp, RECORD), os.path.join(esp, DONE)
+    record = read_record(path) if os.path.exists(path) else None
+    if initramfs_requested(record):
+        print("Single Boot migration is reserved for initramfs; nothing claimed.")
+        return 0
     disk = a.disk or disk_of(chosen["esp"])
     done = read_record(done_path) if os.path.exists(done_path) else None
     a.crypt = root_crypt(a.root)
@@ -2179,7 +2388,6 @@ def cmd_claim(a):
     if isinstance(done, dict) and done.get("phase", "claimed") != "claimed":
         unfinished, done = done, None  # a one-root claim under way: see below
     if done is not None and os.path.exists(path):
-        record = read_record(path)
         same = isinstance(done, dict) and isinstance(record, dict) \
             and done.get("removedPartitionUUID") == record.get("removedPartitionUUID")
         if not same:
@@ -2198,7 +2406,6 @@ def cmd_claim(a):
     if not os.path.exists(path):
         print("macOS hasn't been removed by Recovery; nothing to claim.")
         return 0
-    record = read_record(path)
     gpt = read_gpt(disk)
     devs = root_devices(a.root, disk, a.crypt)
     v2 = unfinished if isinstance(unfinished, dict) and isinstance(unfinished.get("v2"), dict) \
@@ -2342,13 +2549,24 @@ def main(argv=None):
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--yes", action="store_true", help="don't ask (the boot-time service)")
     c.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    i = sub.add_parser("initramfs", help="move and grow a Single Boot root before mounting it")
+    i.add_argument("--yes", action="store_true", help="don't ask (the initramfs hook)")
+    i.add_argument("--dry-run", action="store_true")
+    i.add_argument("--disk", default=argparse.SUPPRESS, help="override the whole disk device")
+    i.add_argument("--esp-part", help="override the EFI partition device")
+    i.add_argument("--root-part", help="verify the expected root partition device")
     t = sub.add_parser("thaw", help=argparse.SUPPRESS)  # the move unit's ExecStopPost
     t.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "initramfs":
+            return cmd_initramfs(a)
         require_enabled()
         return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
-    except Refusal as e:
+    except StaleGeometry as e:
+        print(f"aurora-whole-disk: {e}", file=sys.stderr)
+        return 3 if a.cmd == "initramfs" else 2
+    except (Refusal, OSError) as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 2
 

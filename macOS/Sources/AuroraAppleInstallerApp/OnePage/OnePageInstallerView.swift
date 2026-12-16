@@ -522,6 +522,19 @@ struct OnePageInstallerView: View {
           onEditingChange: { session.setSizeEditing($0) }
         )
         .onAppear(perform: applyEncryptionDefault)
+        Picker(
+          "Boot mode",
+          selection: Binding(get: { session.bootMode }, set: { session.setBootMode($0) })
+        ) {
+          Text("Dual Boot").tag(BootMode.dualBoot)
+          Text("Single Boot").tag(BootMode.singleBoot)
+        }
+        .pickerStyle(.segmented)
+        .disabled(session.isBusy)
+        if session.bootMode == .singleBoot {
+          Text("macOS stays in place until you finish Recovery setup and choose Remove macOS.")
+            .foregroundStyle(InstallerTheme.secondaryText)
+        }
         if let notice = session.allocationNotice {
           CautionCallout(text: notice)
         }

@@ -475,9 +475,14 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
-    let linux = MacOSRemoval.linuxRecord(roundTrip)
+    let linux = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
+    precondition(linux["boot_mode"] as? String == "dual_boot" && linux["one_shot_initramfs"] == nil)
+    let single = MacOSRemoval.linuxRecord(roundTrip, bootMode: .singleBoot)
+    precondition(
+      single["boot_mode"] as? String == "single_boot"
+        && single["one_shot_initramfs"] as? Bool == true)
     for (change, why) in [
       (["phase": "deletin"], "unreadable"), (["espUUID": boot], "another installation"),
       (["installationStoreUUID": root], "another startup container"),

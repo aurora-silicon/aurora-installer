@@ -416,7 +416,8 @@
           try await InstallerPerformance.measuring("finishing") {
             try await preparedFinishing.prepare(
               journal: journal, authorization: authorization,
-              sourceBootstrap: sourceBootstrap, recovery: recovery)
+              sourceBootstrap: sourceBootstrap, recovery: recovery,
+              bootMode: installConf?.bootMode ?? .dualBoot)
           }
         } catch {
           let space = error as? MacOSFreeSpaceShortfall

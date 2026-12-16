@@ -353,6 +353,10 @@
     let ticket: InstallerJobTicket
     let operation: String
     let installConf: Data
+
+    func configuration() throws -> InstallConf {
+      try InstallConf.parse(installConf)
+    }
   }
 
   struct InstallerJobStatusRequest: Codable, Sendable {
@@ -514,7 +518,7 @@
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
         request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
-      _ = try InstallConf.parse(request.installConf)
+      _ = try request.configuration()
       return try lock.withLock {
         try load()
         if let old = records[request.ticket.identifier] {

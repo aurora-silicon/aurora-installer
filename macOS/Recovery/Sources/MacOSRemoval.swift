@@ -112,6 +112,7 @@ struct WholeDiskInstallation: Equatable {
   let systemUUID: String
   let groupUUID: String
   let espUUID: String
+  var bootMode: BootMode = .dualBoot
 }
 
 struct MacOSRemovalPlan: Equatable {
@@ -495,11 +496,13 @@ enum MacOSRemoval {
   }
 
   /// Linux's record (`removed.json`) from the journal, once the deletion verified.
-  static func linuxRecord(_ journal: [String: Any]) -> [String: Any] {
+  static func linuxRecord(_ journal: [String: Any], bootMode: BootMode) -> [String: Any] {
     var record = journal
     record["phase"] = "removed"
     record.removeValue(forKey: "kept")
     record.removeValue(forKey: "disk")
+    record["boot_mode"] = bootMode == .singleBoot ? "single_boot" : "dual_boot"
+    record["one_shot_initramfs"] = bootMode == .singleBoot ? true : nil
     return record
   }
 
