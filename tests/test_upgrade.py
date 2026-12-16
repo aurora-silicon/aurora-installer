@@ -1022,6 +1022,180 @@ class FlowTests(unittest.TestCase):
             self.assertIn("failed verification", str(ctx.exception))
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
 
+    def test_replaced_storage_never_receives_state_or_reaches_a_commit(self):
+        for phase in ("confirm", "backup", "save_state"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                target = env.backup_dir
+                target.mkdir()
+                disconnected = env.tmp / "disconnected"
+                original = getattr(UG.Upgrade, phase)
+
+                def replace(u, *args, **kwargs):
+                    result = original(u, *args, **kwargs)
+                    target.rename(disconnected)
+                    target.mkdir()
+                    return result
+
+                with mock.patch.object(UG.Upgrade, phase, replace):
+                    with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                        self._run(env, [])
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertFalse(env.events or env.journal.exists())
+                if phase == "save_state":
+                    target.rmdir()
+                    disconnected.rename(target)
+                    rc, _ = self._run(env, ["--cancel"])
+                    self.assertEqual(rc, 0)
+                    self.assertFalse((target / f"{CONTAINER}-state.json").exists())
+
+    def test_retargeted_output_alias_between_copies_stops_the_second_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            source = env.tmp / "first"
+            other = env.tmp / "other"
+            source.mkdir()
+            other.mkdir()
+            env.backup_dir.symlink_to(source)
+            original = UG.Upgrade._backup_device
+
+            def switch(u, *args):
+                result = original(u, *args)
+                env.backup_dir.unlink()
+                env.backup_dir.symlink_to(other)
+                return result
+
+            with mock.patch.object(UG.Upgrade, "_backup_device", switch):
+                with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertEqual(list(other.iterdir()), [])
+            self.assertEqual([p.name for p in source.iterdir()], [f"{CONTAINER}-26.6.2.img.zst"])
+
+    def test_missing_or_replaced_raw_image_stops_before_growth(self):
+        for kind in ("remove", "replace", "append"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                backup = UG.Upgrade.backup
+
+                def change(u):
+                    backup(u)
+                    path = env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst"
+                    if kind == "remove":
+                        path.unlink()
+                    elif kind == "replace":
+                        path.rename(path.with_suffix(".old"))
+                        path.write_bytes(b"different backup")
+                    else:
+                        with path.open("ab") as f:
+                            f.write(b"changed")
+
+                with mock.patch.object(UG.Upgrade, "backup", change):
+                    with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+
+    def test_raw_image_and_directory_sync_failure_stop_before_recovery_record(self):
+        for kind in ("file", "directory"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                sync = os.fsync
+                seen = []
+
+                def fail(fd):
+                    expected = env.backup_dir
+                    if kind == "file":
+                        expected = expected / f"{CONTAINER}-26.6.2.img.zst.part"
+                    if expected.exists() and os.path.samestat(os.fstat(fd), expected.stat()):
+                        seen.append(kind)
+                        raise OSError("simulated storage failure")
+                    sync(fd)
+
+                with mock.patch.object(UG.os, "fsync", fail), self.assertRaises(UG.Stop):
+                    self._run(env, [])
+                self.assertEqual(seen, [kind])
+                self.assertFalse(env.events or env.journal.exists())
+                self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_interruption_before_initial_state_reuses_both_backups_via_an_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            with mock.patch.object(UG.Upgrade, "save_state", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            saved = {p.name: p.read_bytes() for p in env.backup_dir.iterdir()}
+            self.assertEqual(len(saved), 2)
+            alias = env.tmp / "same disk"
+            alias.symlink_to(env.backup_dir)
+            self.assertEqual(self._run(env, ["--backup-dir", str(alias)])[0], 0)
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual({p.name: p.read_bytes() for p in env.backup_dir.iterdir()}, saved)
+
+    def test_changed_storage_for_new_backup_subdirectory_stops_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir.mkdir()
+            target = env.backup_dir / "new" / "backups"
+            saved = env.tmp / "saved"
+            confirm = UG.Upgrade.confirm
+
+            def disconnect(u):
+                confirm(u)
+                env.backup_dir.rename(saved)
+                env.backup_dir.mkdir()
+
+            with mock.patch.object(UG.Upgrade, "confirm", disconnect):
+                with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                    self._run(env, ["--backup-dir", str(target)])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertFalse(list(env.backup_dir.iterdir()) or list(saved.iterdir()))
+
+    def test_recovery_record_must_match_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            save = UG.Upgrade.save_state
+
+            def changed(u, state):
+                save(u, dict(state, original_default="Changed"))
+
+            with mock.patch.object(UG.Upgrade, "save_state", changed):
+                with self.assertRaisesRegex(UG.Stop, "Recovery record changed"):
+                    self._run(env, [])
+            self.assertFalse(env.events or env.journal.exists())
+            self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_storage_change_after_disarm_stops_firmware_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed"))
+            run = env.fake_run
+            saved = env.tmp / "saved"
+
+            def disconnect(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[:2] == ["aurora-stub", "disarm"]:
+                    env.backup_dir.rename(saved)
+                    env.backup_dir.mkdir()
+                return result
+
+            env.fake_run = disconnect
+            with self.assertRaisesRegex(UG.Stop, "Backup storage changed"):
+                self._run(env, [])
+            self.assertEqual(env.events, [("stub", "disarm")])
+            self.assertFalse(list(env.backup_dir.iterdir()))
+            self.assertTrue((saved / f"{CONTAINER}-state.json").exists())
+
+    def test_new_backup_subdirectories_are_created_only_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            args = ["--backup-dir", str(env.backup_dir / "external" / "copies")]
+            with self.assertRaisesRegex(UG.Stop, "stopped"):
+                self._run(env, args, user_input="no")
+            self.assertFalse(env.backup_dir.exists())
+            self.assertEqual(self._run(env, args)[0], 0)
+            self.assertEqual(self._run(env, [*args, "--cancel"])[0], 0)
+
     def test_upgrade_accepts_verified_reused_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -2211,7 +2385,9 @@ class FlowTests(unittest.TestCase):
                     expected = expected / f"{CONTAINER}-gpt-before-grow.sfdisk"
 
                 def fail(fd):
-                    if expected.exists() and os.path.samestat(os.fstat(fd), expected.stat()):
+                    # Skip the earlier sync of the two raw backup images.
+                    if ((env.backup_dir / f"{CONTAINER}-gpt-before-grow.sfdisk").exists()
+                            and expected.exists() and os.path.samestat(os.fstat(fd), expected.stat())):
                         seen.append(target)
                         raise OSError("sync failed")
                     return sync(fd)
@@ -2224,7 +2400,7 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
 
     def test_changes_during_copy_stop_before_partition_update(self):
-        for event in ("unplug", "charge", "default", "journal", "record", "state", "dump", "backup"):
+        for event in ("unplug", "charge", "default", "journal", "record", "state", "dump", "backup", "raw"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
                 env, _, _ = self.cramped_stub(tmp)
                 env.chassis.write_bytes(b"laptop\0")
@@ -2253,6 +2429,8 @@ class FlowTests(unittest.TestCase):
                         state.write_text("pending")
                     elif event == "dump":
                         env.sfdisk_dump += "# changed\n"
+                    elif event == "raw":
+                        (env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst").unlink()
                     else:
                         backup.write_text("changed")
 
