@@ -239,23 +239,25 @@ import Foundation
     precondition(file("aurora/secboot/owner") == Data("KEY_OWNER=owner\n".utf8))
     try StartupKeyFiles.remove(esp: esp)
     try StartupKeyFiles.remove(esp: esp)
-    // The startup security policy: absent unless configured, both words always written.
-    precondition(StartupSecurityPolicy.configured(measuredBoot: nil, enforce: nil) == nil)
-    let measured = StartupSecurityPolicy.configured(measuredBoot: true, enforce: nil)!
-    precondition(measured == StartupSecurityPolicy(measuredBoot: true, enforce: false))
-    let enforcing = StartupSecurityPolicy.configured(measuredBoot: nil, enforce: true)
-    precondition(enforcing == StartupSecurityPolicy(measuredBoot: false, enforce: true))
-    precondition(measured.receiptFields == ["measuredBoot": "on", "secureBootEnforce": "off"])
+    // The startup security policy: absent unless enforcing is configured, and
+    // only the enforce word. Measured boot is always on and never written.
+    precondition(StartupSecurityPolicy.configured(enforce: nil) == nil)
+    let measured = StartupSecurityPolicy.configured(enforce: false)!
+    precondition(measured == StartupSecurityPolicy(enforce: false))
+    let enforcing = StartupSecurityPolicy.configured(enforce: true)
+    precondition(enforcing == StartupSecurityPolicy(enforce: true))
+    precondition(measured.receiptFields == ["secureBootEnforce": "off"])
+    precondition(!measured.summary.contains("measured boot off"))
     try StartupKeyFiles.write(measured, esp: esp, save: save)
-    let record = Data("MEASURED_BOOT=on\nENFORCE=off\n".utf8)
+    let record = Data("ENFORCE=off\n".utf8)
     precondition(file(StartupKeyFiles.policyRecord) == record)
     try StartupKeyFiles.verify(measured, esp: esp)
+    precondition(!String(decoding: record, as: UTF8.self).contains("MEASURED_BOOT"))
     fails("a policy record where none is configured") {
       try StartupKeyFiles.verifyNoPolicy(esp: esp)
     }
     fails("a policy record for another policy") {
-      try StartupKeyFiles.verify(
-        StartupSecurityPolicy(measuredBoot: false, enforce: false), esp: esp)
+      try StartupKeyFiles.verify(StartupSecurityPolicy(enforce: true), esp: esp)
     }
     try StartupKeyFiles.removePolicy(esp: esp)
     try StartupKeyFiles.removePolicy(esp: esp)

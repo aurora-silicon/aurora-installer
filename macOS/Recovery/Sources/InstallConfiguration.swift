@@ -22,9 +22,9 @@ struct InstallConfiguration: Decodable {
   let secureBootKeys: StartupKeyOwner?
   /// A lab install also trusts Aurora's lab key. Set only by lab tooling.
   let secureBootLabKey: Bool?
-  /// Measured boot and attestation; absent writes no policy, which is off.
-  let measuredBoot: Bool?
-  /// Enforcing startup security; only ever an explicit opt-in.
+  /// Enforcing startup security; only ever an explicit opt-in. Measured boot
+  /// and attestation are always on; a `measuredBoot` key from an earlier
+  /// build is accepted and ignored, whatever its value.
   let secureBootEnforce: Bool?
   // Presentation only, from Stage 1. Each is optional and must be a string; a
   // value Recovery doesn't know is ignored, so a cosmetic hint never stops
@@ -56,7 +56,6 @@ struct InstallConfiguration: Decodable {
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
         && (object["secureBootLabKey"] == nil || object["secureBootLabKey"] is Bool)
-        && (object["measuredBoot"] == nil || object["measuredBoot"] is Bool)
         && (object["secureBootEnforce"] == nil || object["secureBootEnforce"] is Bool)
         && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
