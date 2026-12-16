@@ -828,12 +828,12 @@ def _publish_stage1_job(directory: Path, data: bytes) -> Path:
                 if not replaced:
                     os.unlink(tmp, dir_fd=dfd)
 
-            os.fsync(dfd)
-            # On Linux FAT, directory fsync alone can leave the allocation
-            # table out of sync with the new directory entry after reset.
+            # Flush the whole filesystem first. On Linux FAT, a reset after
+            # directory fsync alone can leave a readable job on a free cluster.
             if sys.platform == "linux" and syncfs(dfd) != 0:
                 code = ctypes.get_errno()
                 raise OSError(code, os.strerror(code))
+            os.fsync(dfd)
             if not os.path.samestat(os.fstat(dfd), directory.stat()):
                 raise OSError("the destination directory changed")
             with dest.open("rb") as fh:

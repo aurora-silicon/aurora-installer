@@ -498,6 +498,26 @@ class JobPersistenceTests(unittest.TestCase):
     def publish(self):
         return AO._publish_stage1_job(self.directory, b"new job")
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_filesystem_flush_precedes_directory_flush(self):
+        events = []
+        real_fsync = os.fsync
+
+        def sync(fd):
+            real_fsync(fd)
+            events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+
+        def syncfs(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
+            self.assertEqual(self.path.read_bytes(), b"new job")
+            events.append("volume")
+            return 0
+
+        with patch("ctypes.CDLL") as libc, patch.object(os, "fsync", side_effect=sync):
+            libc.return_value.syncfs.side_effect = syncfs
+            self.assertEqual(self.publish(), self.path)
+        self.assertEqual(events, ["file", "volume", "directory"])
+
     def test_file_sync_failure_keeps_original(self):
         with patch.object(os, "fsync", side_effect=OSError("storage full")):
             with self.assertRaisesRegex(AO.OwnerError, "Cannot save"):
