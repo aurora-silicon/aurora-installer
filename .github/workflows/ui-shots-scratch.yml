@@ -8,7 +8,7 @@ permissions:
 jobs:
   shots:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
@@ -16,9 +16,30 @@ jobs:
       - name: Render installer screens
         working-directory: macOS
         run: |
-          mkdir -p "$RUNNER_TEMP/ui-shots"
-          AURORA_UI_SHOTS_DIR="$RUNNER_TEMP/ui-shots" swift test --filter UIScreenshotTests 2>&1 | tail -40
+          mkdir -p "$RUNNER_TEMP/ui-shots/default"
+          AURORA_UI_SHOTS_DIR="$RUNNER_TEMP/ui-shots/default" swift test --filter UIScreenshotTests 2>&1 | tail -40
+      - name: Render the partitions flow
+        working-directory: macOS
+        continue-on-error: true
+        run: |
+          swift build --product AuroraAppleInstallerApp 2>&1 | tail -5
+          app="$(swift build --show-bin-path)/AuroraAppleInstallerApp"
+          mkdir -p "$RUNNER_TEMP/ui-shots/flow"
+          "$app" "--render-flow=$RUNNER_TEMP/ui-shots/flow" &
+          pid=$!
+          for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          kill "$pid" 2>/dev/null || true
+          ls "$RUNNER_TEMP/ui-shots/flow"
+      - name: Render installer screens with Omarchy offered
+        working-directory: macOS
+        continue-on-error: true
+        env:
+          AURORA_ENABLE_OMARCHY: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-shots/omarchy-offered"
+          AURORA_UI_SHOTS_DIR="$RUNNER_TEMP/ui-shots/omarchy-offered" swift test --filter UIScreenshotTests 2>&1 | tail -40
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
         with:
           name: ui-shots
           path: ${{ runner.temp }}/ui-shots
