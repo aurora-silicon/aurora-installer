@@ -139,6 +139,9 @@ sed -i 's/^REMOVE_MACOS_ENABLED = False$/REMOVE_MACOS_ENABLED = True/' \
   "$prefix/lib/aurora-whole-disk/aurora_whole_disk.py"
 sed -i 's# "\$@"$# --chosen /etc/aurora-vm-test/chosen "\$@"#' "$prefix/bin/aurora-whole-disk"
 cat > "$work/hook-probe.sh" <<'SH'
+if [[ ${1:-} != initramfs ]]; then
+  exec /etc/aurora-vm-test/migrate "$@"
+fi
 if grep -q " /sysroot " /proc/mounts || [[ -e /dev/mapper/aurora-vm-root ]]; then
   exit 2
 fi
@@ -161,7 +164,6 @@ cp -a "$prefix/lib/dracut/modules.d/90aurora-whole-disk" "$work/dracut/modules.d
 
 cat > "$work/guest/verify.py" <<'PY'
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -202,10 +204,14 @@ if case == "luks":
     room -= offset
     assert int(wd.run(["blockdev", "--getsize64", rootdev])) == room
     wd.run(["mount", "-o", "remount,rw", "/sysroot"])
-    wd.run(["btrfs", "filesystem", "resize", "max", "/sysroot"])
-    os.sync()
+    with wd.esp_mounted(gpt["parts"][2]["node"], "/run/aurora-vm-test", write=True) as esp:
+        pending = Path(esp) / wd.LUKS_GROW
+        assert pending.exists()
+        print(wd.run(["/usr/bin/aurora-whole-disk", "--disk", "/dev/sda", "--esp", esp,
+                      "claim", "--grow-luks", "--yes", "--root", "/sysroot"]).strip())
+        assert not pending.exists()
     assert Path("/sysroot/sentinel").read_text() == "aurora-root-sentinel\n"
-    print("VM: unlocked migrated LUKS2 root; deferred btrfs growth verified")
+    print("VM: unlocked migrated LUKS2 root; automatic btrfs growth verified")
 size = btrfs_size()
 assert size == room, (size, room)
 for p in (gpt["parts"][0], gpt["parts"][3], gpt["parts"][5]):
@@ -254,9 +260,9 @@ for driver in virtio_pci virtio_scsi sd_mod dm_crypt; do
     drivers+=("$driver")
   fi
 done
-env dracutbasedir="$work/dracut" dracut --force --nostrip --no-hostonly \
+env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --force --nostrip --no-hostonly \
   --modules "base rootfs-block kernel-modules dm aurora-whole-disk" \
-  --add-drivers "${drivers[*]}" --install "poweroff sync grep cryptsetup" \
+  --add-drivers "${drivers[*]}" --install "poweroff sync grep cryptsetup findmnt" \
   --include "$work/guest" /etc/aurora-vm-test \
   --include "$work/guest/chosen" /etc/aurora-vm-test/chosen \
   --include "$work/90-aurora-vm-unlock.sh" /lib/dracut/hooks/pre-mount/90-aurora-vm-unlock.sh \
@@ -290,6 +296,7 @@ boot_vm() {
       grep -Fq 'Single Boot root migration complete; removal marker cleared.' "$log" || return 1
       if [[ $case == luks ]]; then
         grep -Fq 'growing its inner file system is deferred' "$log" || return 1
+        grep -Fq 'Grew the encrypted root file system after unlock.' "$log" || return 1
       fi
       ;;
     single-second) grep -Fq 'No removal record; skipping Single Boot migration.' "$log" || return 1 ;;

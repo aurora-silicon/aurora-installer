@@ -82,6 +82,7 @@ MIB = 1 << 20
 MIN_CLAIM = 1 << 30
 RECORD = "aurora/whole-disk/removed.json"
 DONE = "aurora/whole-disk/claimed.json"
+LUKS_GROW = "aurora/whole-disk/grow-luks.json"
 ROLE_RECOVERY, ROLE_VM, ROLE_PREBOOT, ROLE_UPDATE = 4, 8, 0x10, 0xC0
 MACOS_ROLES = {apfs_ro.ROLE_SYSTEM: "System", apfs_ro.ROLE_DATA: "Data", ROLE_PREBOOT: "Preboot",
                ROLE_RECOVERY: "Recovery", ROLE_VM: "VM", ROLE_UPDATE: "Update"}
@@ -90,6 +91,8 @@ MOVED = ("stub", "esp", "boot")
 MOVE_NAMES = {"stub": "startup container", "esp": "EFI partition", "boot": "/boot partition"}
 CHUNK = 4 * MIB
 RUN_DIR = "/run/aurora-whole-disk"
+INITRAMFS_ATTEMPTED = "initramfs-attempted"
+FALLBACK_BOOTS = 2
 # Optional: a command `move` and `claim` start as `<command> PERCENT TEXT` to
 # show how far they are (a boot splash, say). PERCENT is 0-100, or empty when
 # the step has no measure. Unset, nothing is started.
@@ -1878,6 +1881,29 @@ def initramfs_fault(done):
     return None
 
 
+def single_boot_userland(record, done, path, run_dir, dry_run):
+    if not initramfs_requested(record):
+        return True
+    if isinstance(done, dict) and done.get("layout") == "initramfs":
+        return False
+    if record.get("migrationBackend") == "userland":
+        return True
+    if dry_run or os.path.exists(os.path.join(run_dir, INITRAMFS_ATTEMPTED)):
+        return False
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        boot = f.read().strip()
+    boots = record.get("missedInitramfsBoots", 0)
+    if type(boots) is not int or not 0 <= boots < FALLBACK_BOOTS:
+        raise Refusal("Invalid Single Boot fallback count.")
+    if record.get("lastMissedInitramfsBoot") != boot:
+        updated = dict(record, lastMissedInitramfsBoot=boot, missedInitramfsBoots=boots + 1)
+        if boots + 1 == FALLBACK_BOOTS:
+            updated["migrationBackend"] = "userland"
+        write_atomic(path, updated)
+        record.update(updated)
+    return record.get("migrationBackend") == "userland"
+
+
 def initramfs_esp(uuid):
     link = f"/dev/disk/by-partuuid/{uuid.lower()}"
     if os.path.exists(link):
@@ -1967,7 +1993,6 @@ def cmd_initramfs(a):
     esp = next((p for p in parts if p["uuid"] == chosen["esp"] and p["type"] == EFI), None)
     if not esp or os.path.realpath(esp["node"]) != esp_node:
         raise Refusal("The EFI partition does not match the one named by the firmware.")
-    require_geometry(disk, esp)
     with esp_mounted(esp_node, a.run_dir) as where:
         path = os.path.join(where, RECORD)
         if not os.path.exists(path):
@@ -1977,6 +2002,10 @@ def cmd_initramfs(a):
         if not initramfs_requested(record):
             print("No Single Boot migration requested; skipping.")
             return 0
+        if record.get("migrationBackend") == "userland":
+            print("Single Boot migration handed off to userland; skipping.")
+            return 0
+        require_geometry(disk, esp)
         done_path = os.path.join(where, DONE)
         done = read_record(done_path) if os.path.exists(done_path) else None
     if done is not None and (not isinstance(done, dict) or done.get("layout") != "initramfs"
@@ -2093,11 +2122,14 @@ def cmd_initramfs(a):
             initramfs_grow(root["node"], kind, a.run_dir)
             test_stop("initramfs-grown")
             with esp_mounted(esp_node, a.run_dir, write=True) as where:
-                write_atomic(os.path.join(where, DONE), dict(
+                done = dict(
                     state, phase="claimed", claimedPartitionUUID=root["uuid"],
-                    claimedNode=root["node"], claimedSize=root["size"]))
+                    claimedNode=root["node"], claimedSize=root["size"])
+                write_atomic(os.path.join(where, DONE), done)
             test_stop("initramfs-claimed")
         with esp_mounted(esp_node, a.run_dir, write=True) as where:
+            if done.get("rootFormat") == "crypto_LUKS":
+                write_atomic(os.path.join(where, LUKS_GROW), {"rootUUID": root["uuid"]})
             path = os.path.join(where, RECORD)
             os.unlink(path)
             fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
@@ -2142,8 +2174,16 @@ def cmd_move(a):
         print("macOS hasn't been removed by Recovery; nothing to move.")
         return 0
     if initramfs_requested(record):
-        print("Single Boot migration is reserved for initramfs; nothing moved.")
-        return 0
+        with disk_locked(disk):
+            with esp_mounted(esp_node, a.run_dir, write=not a.dry_run) as esp:
+                path = os.path.join(esp, RECORD)
+                if not os.path.exists(path) or read_record(path) != record:
+                    raise Refusal("The removal record changed during review.")
+                done_path = os.path.join(esp, DONE)
+                done = read_record(done_path) if os.path.exists(done_path) else None
+                if not single_boot_userland(record, done, path, a.run_dir, a.dry_run):
+                    print("Single Boot migration is reserved for initramfs; nothing moved.")
+                    return 0
     v2 = done if isinstance(done, dict) and isinstance(done.get("v2"), dict) \
         and done.get("removedPartitionUUID") == record.get("removedPartitionUUID") else None
     if v2 is not None and v2.get("phase") == "claimed":
@@ -2434,16 +2474,82 @@ def claim_done(rec, part, size, layout, done_path, path):
     return 0
 
 
+def grow_luks_root(a, chosen, esp):
+    pending_path = os.path.join(esp, LUKS_GROW)
+    if not os.path.exists(pending_path):
+        print("No encrypted root growth pending.")
+        return 0
+    disk = a.disk or disk_of(chosen["esp"])
+    with disk_locked(disk):
+        if not os.path.exists(pending_path):
+            return 0
+        if os.path.exists(os.path.join(esp, RECORD)):
+            raise Refusal("Single Boot migration must finish before growing the encrypted root.")
+        pending = read_record(pending_path)
+        done = read_record(os.path.join(esp, DONE))
+        uid = done.get("claimedPartitionUUID") if isinstance(done, dict) else None
+        if not (uid and pending == {"rootUUID": uid} and initramfs_requested(done)
+                and done.get("layout") == "initramfs" and done.get("phase") == "claimed"
+                and done.get("rootFormat") == "crypto_LUKS"):
+            raise Refusal("The encrypted root growth marker doesn't match a completed migration.")
+        gpt = read_gpt(disk)
+        part = next((p for p in gpt["parts"] if p["uuid"] == uid), None)
+        if not part or part["size"] != done.get("claimedSize"):
+            raise Refusal("The encrypted root partition doesn't match the completed migration.")
+        require_geometry(disk, part)
+        fstype = run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", a.root]).strip()
+        if fstype == "btrfs":
+            crypt = root_crypt(a.root)
+        elif fstype == "ext4":
+            source = run(["findmnt", "-n", "-o", "SOURCE", "--mountpoint", a.root]).strip()
+            crypt = crypt_mapping(source)
+        else:
+            raise Refusal(f"Unsupported encrypted root file system {fstype!r}.")
+        if not crypt or os.path.realpath(crypt["part"]) != os.path.realpath(part["node"]):
+            raise Refusal("The mounted encrypted root is not on the migrated partition.")
+        room = part["size"] - crypt["offset"]
+        if not 0 < crypt["length"] <= room:
+            raise Refusal("The encrypted root mapping has unexpected geometry.")
+        if a.dry_run:
+            print("Dry run: nothing was changed.")
+            return 0
+        if not a.yes and input("Type 'grow' to continue: ").strip() != "grow":
+            print("Nothing was changed.")
+            return 1
+        if crypt["length"] < room:
+            run(["cryptsetup", "resize", crypt["name"]])
+            if crypt_mapping(crypt["node"])["length"] != room:
+                raise Refusal("The encrypted root mapping didn't grow to fill its partition.")
+        if fstype == "btrfs":
+            run(["btrfs", "filesystem", "resize", "max", a.root])
+            devs = btrfs_devs(a.root)
+            if len(devs) != 1 or devs[0]["size"] < room - MIB:
+                raise Refusal("The encrypted btrfs root didn't grow to fill its mapping.")
+        else:
+            run(["resize2fs", crypt["node"]])
+        os.sync()
+        os.unlink(pending_path)
+    print("Grew the encrypted root file system after unlock.")
+    return 0
+
+
 def cmd_claim(a):
     chosen = read_chosen(a.chosen)
     esp = a.esp or esp_mount(chosen["esp"])
+    if a.grow_luks:
+        return grow_luks_root(a, chosen, esp)
     path, done_path = os.path.join(esp, RECORD), os.path.join(esp, DONE)
     record = read_record(path) if os.path.exists(path) else None
-    if initramfs_requested(record):
-        print("Single Boot migration is reserved for initramfs; nothing claimed.")
-        return 0
-    disk = a.disk or disk_of(chosen["esp"])
     done = read_record(done_path) if os.path.exists(done_path) else None
+    if initramfs_requested(record):
+        with disk_locked(a.disk or disk_of(chosen["esp"])):
+            if not os.path.exists(path) or read_record(path) != record:
+                raise Refusal("The removal record changed during review.")
+            done = read_record(done_path) if os.path.exists(done_path) else None
+            if not single_boot_userland(record, done, path, a.run_dir, a.dry_run):
+                print("Single Boot migration is reserved for initramfs; nothing claimed.")
+                return 0
+    disk = a.disk or disk_of(chosen["esp"])
     a.crypt = root_crypt(a.root)
     unfinished = None
     if isinstance(done, dict) and done.get("phase", "claimed") != "claimed":
@@ -2609,6 +2715,8 @@ def main(argv=None):
     c = sub.add_parser("claim", help="add the space Recovery freed to the root file system")
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--yes", action="store_true", help="don't ask (the boot-time service)")
+    c.add_argument("--grow-luks", action="store_true",
+                   help="only finish growing a Single Boot root after LUKS unlock")
     c.add_argument("--root", default="/", help=argparse.SUPPRESS)
     i = sub.add_parser("initramfs", help="move and grow a Single Boot root before mounting it")
     i.add_argument("--yes", action="store_true", help="don't ask (the initramfs hook)")
@@ -2623,6 +2731,8 @@ def main(argv=None):
         require_enabled()
         if a.cmd == "initramfs":
             return cmd_initramfs(a)
+        if a.cmd == "claim" and a.grow_luks:
+            return cmd_claim(a)
         return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
     except StaleGeometry as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)

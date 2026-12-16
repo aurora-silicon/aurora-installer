@@ -14,7 +14,7 @@ install:
 	printf '#!/bin/sh\nexec %s -I %s/aurora_whole_disk.py "$$@"\n' '$(PYTHON)' '$(LIBDIR)' \
 		> $(DESTDIR)$(PREFIX)/bin/aurora-whole-disk
 	chmod 0755 $(DESTDIR)$(PREFIX)/bin/aurora-whole-disk
-	for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service; do \
+	for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-whole-disk-grow-luks.service; do \
 		install -Dm0644 $$u $(DESTDIR)$(UNITDIR)/$$u && \
 		sed -i 's#/usr/bin/aurora-whole-disk#$(PREFIX)/bin/aurora-whole-disk#' $(DESTDIR)$(UNITDIR)/$$u; \
 	done
