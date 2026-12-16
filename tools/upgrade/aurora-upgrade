@@ -1945,6 +1945,8 @@ class Upgrade:
             )
             dest = aurora_owner.write_stage1_job(
                 self.esp_dir,
+                stub_device=self.stub,
+                apfuse=self.apfuse,
                 volume_group=result.volume_group,
                 volume_name=self.name,
                 owner=owner,

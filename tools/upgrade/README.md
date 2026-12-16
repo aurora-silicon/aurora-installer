@@ -27,9 +27,7 @@ Linux never collects, stores, or transmits any macOS password:
    `generateduid` records when present) read-only via `apfuse`. It works
    identically whether FileVault is on or off and ignores authentication
    secrets.
-2. When staging a Stage 1 job on the ESP (`stage1-job.json`), only the verified
-   owner short name, owner UUID, volume group UUID, and Stage 1 digest are
-   written — never any password or credential.
+2. Before replacing the ESP job, both Linux staging helpers verify the configured file on the selected stub's System volume. Give `--stage1-object` a path relative to the installer app's `Contents/Resources` directory and pass the SHA-256 of the final configured file. The Python writer also requires the stub device. A missing, ambiguous, unreadable or mismatched file leaves any existing `stage1-job.json` untouched. The job contains owner and target identifiers, the object path, digest and enrollment options. It contains no password.
 3. In One True recoveryOS (1TR), `aurora-stage1-enrol.sh` verifies the target
    volume group and displays one plain no-echo prompt:
    `Password for <owner> to authorise the Aurora update: `.
