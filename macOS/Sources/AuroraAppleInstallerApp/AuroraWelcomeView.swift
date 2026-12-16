@@ -25,7 +25,7 @@ enum DistributionChooserLayout {
   /// gives the first screen, up to this, and the card with its chip row is
   /// centred in any room left, so its text half never shows an empty band.
   static let heroMinHeight: CGFloat = 180
-  static let heroMaxHeight: CGFloat = 320
+  static let heroMaxHeight: CGFloat = 260
 }
 
 struct AuroraWelcomeView: View {
@@ -235,17 +235,19 @@ struct AuroraWelcomeView: View {
       if !others.isEmpty {
         // One row on one centre line: label, chips and button share the
         // button's height.
+        // Every other distribution keeps its chip as long as it can: the
+        // label goes first, then the last chips.
         HStack(alignment: .center, spacing: Space.s) {
-          Text("Also available:")
-            .font(InstallerTheme.detail)
-            .foregroundStyle(flavour.palette.secondaryText.color)
-            .fixedSize()
           ViewThatFits(in: .horizontal) {
-            alsoAvailable(others)
-            alsoAvailable(Array(others.prefix(3)))
-            alsoAvailable(Array(others.prefix(2)))
+            alsoAvailable(others, labelled: true)
+            alsoAvailable(others, labelled: false)
+            alsoAvailable(Array(others.prefix(3)), labelled: true)
+            alsoAvailable(Array(others.prefix(3)), labelled: false)
+            alsoAvailable(Array(others.prefix(2)), labelled: false)
             EmptyView()
           }
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("Also available")
           Spacer(minLength: Space.m)
           Button("Other distributions") {
             if let firstOther = listedDistributions.first,
@@ -261,14 +263,20 @@ struct AuroraWelcomeView: View {
     }
   }
 
-  private func alsoAvailable(_ entries: [DistributionDescriptor]) -> some View {
+  private func alsoAvailable(_ entries: [DistributionDescriptor], labelled: Bool) -> some View {
     HStack(spacing: Space.s) {
+      if labelled {
+        Text("Also available:")
+          .font(InstallerTheme.detail)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .fixedSize()
+      }
       ForEach(entries) { entry in
         Button {
           select(entry)
           showsAll = true
         } label: {
-          HStack(spacing: Space.s) {
+          HStack(spacing: Space.xs + Space.xxs) {
             TargetLogo(target: entry, size: 18)
             Text(entry.shortTitle).lineLimit(1).fixedSize()
           }
