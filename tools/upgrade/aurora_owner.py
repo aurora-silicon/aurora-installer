@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import subprocess
 import sys
 
@@ -788,24 +789,58 @@ def write_stage1_job(
         payload["bputil_flags"] = bputil_flags
     validated = validate_stage1_job(payload)
 
-    dest_dir = Path(esp_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "stage1-job.json"
-    tmp = dest_dir / f".stage1-job.json.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(validated, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
+    data = (json.dumps(validated, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return _publish_stage1_job(Path(esp_dir), data)
+
+
+def _publish_stage1_job(directory: Path, data: bytes) -> Path:
+    """Return only after the renamed job has been flushed and read back."""
+    if sys.platform == "linux":
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            import ctypes
+            syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        except (ImportError, AttributeError, OSError) as exc:
+            raise OwnerError("Cannot flush the EFI partition on this system. No job was written.") from exc
+
+    dest = directory / "stage1-job.json"
+    tmp = f".{dest.name}.tmp.{secrets.token_hex(8)}"
+    replaced = False
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, dest.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                replaced = True
+            finally:
+                if not replaced:
+                    os.unlink(tmp, dir_fd=dfd)
+
+            os.fsync(dfd)
+            # On Linux FAT, directory fsync alone can leave the allocation
+            # table out of sync with the new directory entry after reset.
+            if sys.platform == "linux" and syncfs(dfd) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+            if not os.path.samestat(os.fstat(dfd), directory.stat()):
+                raise OSError("the destination directory changed")
+            with dest.open("rb") as fh:
+                if fh.read(len(data) + 1) != data:
+                    raise OSError("the saved job differs from the staged bytes")
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        if replaced:
+            raise OwnerError(
+                f"Cannot verify the saved job at {dest}. It may have changed. "
+                f"Stay in Linux and check the EFI partition before retrying. {exc}"
+            ) from exc
+        raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
     return dest
 
 

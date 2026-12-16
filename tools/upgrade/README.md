@@ -134,3 +134,11 @@ The optional package includes the MIT-licensed `aurora_stage1.py` and two GPL-2.
 For an ordinary, unpadded Mach-O launcher, pass the archive bytes, an `aurora_stage1.Release`, the confirmed EFI partition UUID and the existing Stage 2 path to `aurora_stage1.prepare`. Use trusted distribution metadata for the exact build version, commit, archive SHA-256, and sizes and SHA-256 digests of both `aura.bin` and `aura-boot.macho`. Keep the build version separate from the release tag. The caller must verify the target against the enrolled Stage 1 and the Recovery application.
 
 The module checks both members, fills the factory configuration in the raw image and rebuilds the matching wrapper with Aura's own tools. This also updates the identifiers derived from the raw bytes. Hash the returned bytes separately for the upgrade helper and retain the original release digests. The command must still check the installed version, destination and launcher before writing. Keep padded and secure installations on their existing paths.
+
+### Testing a reset after saving the Recovery job
+
+On Linux, the writer flushes the job file before renaming it, then flushes the directory and its filesystem and checks the saved bytes. A flush or readback failure after rename leaves the result uncertain. Stay in Linux and check the EFI system partition before retrying.
+
+From the repository root, run `bash tests/esp-job-reset.sh` for an optional synthetic FAT32 test. It uses an unprivileged x86_64 KVM guest with a disposable 128 MiB image and no network. The test expects an Arch Linux style host with merged /usr, a readable kernel at `/usr/lib/modules/$(uname -r)/vmlinuz`, matching VFAT modules, Python 3, Bash, make, GNU cpio, dosfstools, kmod, zstd and qemu-system-x86_64. Set TMPDIR to a directory with space for the test files.
+
+Three trials each replace a job or create one in a new directory. The guest resets immediately after publication without unmounting. A second guest reads the image read-only and compares paths and whole-file hashes. A dirty FAT flag is expected after the reset. The fixture simulates owner discovery and APFS inputs. It does not test a physical power cut or an actual Recovery enrollment.
