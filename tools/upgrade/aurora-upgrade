@@ -42,11 +42,12 @@ if _TOOLS_UPGRADE_DIR not in sys.path:
 import aurora_owner
 
 TARGET = "27.2"
+TARGET_BUILD = "26B123"
 MIN_FREE_MB = 2048
 GROW_TARGET_MB = 8192
 APFS_BLOCK_SIZE = 4096
 IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
-        "UniversalMac_27.2_26B123_Restore.ipsw")
+        f"UniversalMac_{TARGET}_{TARGET_BUILD}_Restore.ipsw")
 POWER_SUPPLIES = Path("/sys/class/power_supply")
 CHOSEN = "/proc/device-tree/chosen/"
 WRITER_LOCK = "/run/aurora-upgrade.lock"
@@ -981,11 +982,20 @@ class Upgrade:
         if actual != name:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
 
-    def firmware(self, *more):
-        cmd = ["--personalize", "--ipsw", self.ipsw]
+    def restore_args(self):
+        args = ["--firmware", TARGET, "--build", TARGET_BUILD, "--ipsw", self.ipsw]
         if self.basesystem:
-            cmd += ["--basesystem", self.basesystem]
-        return self.run("update-firmware", *more, *cmd)
+            args += ["--basesystem", self.basesystem]
+        return args
+
+    def check_media(self):
+        print(f"Checking the restore image for macOS {TARGET} ({TARGET_BUILD}) ...")
+        if self.run("check-firmware", *self.restore_args()):
+            raise Stop("Could not verify the restore image. Check the error above. "
+                       "If check-firmware is unknown, update aurora-stub. Nothing was changed.")
+
+    def firmware(self, *more):
+        return self.run("update-firmware", *more, "--personalize", *self.restore_args())
 
     def check(self):
         self.check_upgrade_record()
@@ -1398,7 +1408,7 @@ class Upgrade:
                 f"\n  * Before staging, it will {self.grow_plan['mode']} {self.stub} "
                 f"to {self.grow_target_mb} MB (keeping the same partition, PARTUUID, "
                 "container UUID, and volume group)."
-                "\n  * The installer checks the restore image after growth. If staging fails,"
+                "\n  * The installer checks the restore image again after growth. If staging fails,"
                 "\n    the larger container and new partition layout stay in place."
             )
         recovery_note = (
@@ -1573,6 +1583,7 @@ class Upgrade:
 
     def upgrade(self):
         self.check()
+        self.check_media()
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
@@ -1755,15 +1766,14 @@ class Upgrade:
 
     def dry_run(self):
         self.check()
-        if self.grow_plan:
-            print("Partial check    skipped the restore image and its paired Recovery image. "
-                  "The installer checks them after growing the stub. "
-                  "If staging fails, the larger container and new partition layout stay in place.")
-            return 0
-        if "state: armed" in self.state:
-            print("Partial check    skipped the restore image and its paired Recovery image. "
-                  "The startup volume is armed for Finish Installation and will be "
-                  "disarmed automatically before staging.")
+        if self.grow_plan or "state: armed" in self.state:
+            self.check_media()
+            print("Partial check    verified the restore plan without personalizing or staging.")
+            if self.grow_plan:
+                print("If staging fails after growth, the larger container and new partition layout stay in place.")
+            if "state: armed" in self.state:
+                print("The startup volume is armed for Finish Installation and will be "
+                      "disarmed automatically before staging.")
             return 0
         return self.firmware("--dry-run")
 

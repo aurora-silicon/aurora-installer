@@ -241,6 +241,8 @@ class FakeEnv:
         if cmd[0] == "aurora-stub":
             sub = cmd[1]
             self.stub_calls.append(list(cmd))
+            if sub == "check-firmware":
+                return subprocess_result(self.stub_rcs.get(sub, 0), "")
             if sub != "inspect":
                 self.events.append(("stub", sub))
             if sub == "inspect":
@@ -988,8 +990,45 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check"])
             self.assertEqual(rc, 0)
             self.assertIn("disarmed automatically", text)
-            self.assertIn("skipped the restore image and its paired Recovery image", text)
+            self.assertIn("verified the restore plan without personalizing or staging", text)
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
+
+    def test_media_failure_stops_before_confirmation_backup_growth_or_disarm(self):
+        for flags in ([], ["--check"], ["--stage-only"], ["--grow-stub"], ["--check", "--grow-stub"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                if "--grow-stub" in flags:
+                    env, _, _ = self.cramped_stub(tmp)
+                    flags = [*flags, "--grow-target-mb", "4096"]
+                else:
+                    env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed: awaiting 1TR"))
+                env.stub_rcs["check-firmware"] = 2
+                with mock.patch.object(UG.Upgrade, "confirm") as confirm, self.assertRaisesRegex(
+                    UG.Stop, "update aurora-stub"
+                ):
+                    self._run(env, flags)
+                confirm.assert_not_called()
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.journal.exists())
+                self.assertEqual(env.stub_calls[-1][1], "check-firmware")
+
+    def test_selected_release_and_inputs_follow_the_plan_through_staging(self):
+        for flags in (["--check"], ["--stage-only"], []):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                opts = ["--ipsw", "local restore.ipsw", "--basesystem", "local image.dmg"]
+                self.assertEqual(self._run(env, [*flags, *opts])[0], 0)
+                calls = [c for c in env.stub_calls if c[1] in ("check-firmware", "update-firmware")]
+                expected = ["update-firmware"] if "--check" in flags else ["check-firmware", "update-firmware"]
+                self.assertEqual([c[1] for c in calls], expected)
+                for cmd in calls:
+                    self.assertEqual(cmd[-8:], ["--firmware", "27.2", "--build", "26B123", *opts])
+                    self.assertEqual("--personalize" in cmd, cmd[1] == "update-firmware")
+                    self.assertEqual("--commit" in cmd, cmd[1] == "update-firmware" and "--check" not in flags)
+                if "--check" not in flags:
+                    env.stub_calls.clear()
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(any(c[1] == "check-firmware" for c in env.stub_calls))
 
     def test_check_refuses_below_system_fw_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1015,7 +1054,7 @@ class FlowTests(unittest.TestCase):
             self.assertTrue((env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst").exists())
             # Disarm, stage, default switch to Macintosh HD, policy-retire --from-this-stub
             subs = [c[1] for c in env.stub_calls if c[1] != "inspect"]
-            self.assertEqual(subs, ["disarm", "update-firmware", "policy-retire"])
+            self.assertEqual(subs, ["check-firmware", "disarm", "update-firmware", "policy-retire"])
             retire_cmd = [c for c in env.stub_calls if c[1] == "policy-retire"][0]
             self.assertIn("--from-this-stub", retire_cmd)
             self.assertIn("--commit", retire_cmd)
@@ -2432,7 +2471,7 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])
             self.assertEqual(rc, 0)
             self.assertIn("Grow plan        relocate-and-grow", text)
-            self.assertIn("skipped the restore image and its paired Recovery image", text)
+            self.assertIn("verified the restore plan without personalizing or staging", text)
             self.assertIn("larger container and new partition layout stay in place", text)
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
             self.assertEqual(env.sfdisk_writes, [])
@@ -2459,7 +2498,7 @@ class FlowTests(unittest.TestCase):
             )
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
-            self.assertIn("checks the restore image after growth", text)
+            self.assertIn("checks the restore image again after growth", text)
 
 
 if __name__ == "__main__":
