@@ -157,6 +157,51 @@
       }
     }
 
+    func testOnlyALimineUnifiedKernelImageMayPassSixtyFourMiB() throws {
+      let uki = NativeESPPayloadPlan.maximumUnifiedKernelBytes
+      let other = NativeESPPayloadPlan.maximumFileBytes
+      XCTAssertEqual(other, 64 << 20)
+      XCTAssertEqual(uki, 128 << 20)
+      for path in ["Aurora/limine/linux-aurora/linux.efi", "Aurora/limine/linux-edge/linux.efi"] {
+        XCTAssertEqual(NativeESPPayloadPlan.maximumBytes(forESPPath: path), uki, path)
+      }
+      for path in [
+        "EFI/BOOT/BOOTAA64.EFI", "m1n1/boot.bin", "aurora/stage1.macho",
+        "Aurora/limine/linux-aurora/initramfs.img", "Aurora/limine/linux.efi",
+        "Aurora/limine/a/b/linux.efi", "aurora/limine/linux-aurora/linux.efi",
+        "Aurora/Limine/linux-aurora/linux.efi", "Aurora/limine/linux-aurora/LINUX.EFI",
+        "Aurora/limine//linux.efi", "Aurora/limine/../linux.efi", "Aurora/limine/a:b/linux.efi",
+        "EFI/Linux/linux.efi",
+      ] {
+        XCTAssertEqual(NativeESPPayloadPlan.maximumBytes(forESPPath: path), other, path)
+      }
+
+      // A Reset records each ESP file in its journal; the same limit applies.
+      let digest = String(repeating: "a", count: 64)
+      let large = NativeStubFileIdentity(bytes: 100 << 20, sha256: digest)
+      let small = NativeStubFileIdentity(bytes: 1, sha256: digest)
+      XCTAssertNoThrow(
+        try NativePreservedESPBaseline(
+          member: "esp/Aurora/limine/linux-aurora/linux.efi",
+          path: "Aurora/limine/linux-aurora/linux.efi", previous: large, installed: large
+        ).validate())
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/EFI/BOOT/BOOTAA64.EFI", path: "EFI/BOOT/BOOTAA64.EFI",
+          previous: nil, installed: large
+        ).validate())
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/m1n1/boot.bin", path: "m1n1/boot.bin", previous: large, installed: small
+        ).validate())
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/Aurora/limine/linux-aurora/linux.efi",
+          path: "Aurora/limine/linux-aurora/linux.efi", previous: nil,
+          installed: NativeStubFileIdentity(bytes: uki + 1, sha256: digest)
+        ).validate())
+    }
+
     func testLegacyBootDoesNotWidenModernQualificationOrReplaceItsSelection() async throws {
       let modern = try await Self.plan()
       XCTAssertFalse(modern.usesLegacyStage1)

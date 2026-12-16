@@ -139,7 +139,8 @@
       for entry in receipt.files.sorted(by: {
         $0.member.utf8.lexicographicallyPrecedes($1.member.utf8)
       }) {
-        guard try esp.identity(entry.path) == entry.identity,
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: entry.path)
+        guard try esp.identity(entry.path, maximum: limit) == entry.identity,
           let hash = SHA256Digest(hexadecimal: entry.identity.sha256)
         else { throw NativeHandoffValidationError.changedContent }
         let name = Data(entry.member.utf8)
