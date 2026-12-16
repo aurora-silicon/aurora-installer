@@ -77,22 +77,59 @@ boot_guest() {
   grep -o 'INVENTORY .*' "$log" >"$log.files"
 }
 
-truncate -s 128M seed.img
-mkfs.fat -F 32 seed.img
-boot_guest seed seed.img seed.log
-fsck.fat -n seed.img
+# fsck.fat -n reports a dirty bit after an unclean reset. Reject allocation
+# and free-space errors even if the bytes still match the expected job.
+check_fat() {
+  local rc=0
+  fsck.fat -n trial.img >fsck.log 2>&1 || rc=$?
+  if (( rc == 0 )); then return 0; fi
+  if (( rc != 1 )) || ! grep -q '^Dirty bit is set' fsck.log ||
+    grep -Ev '^(fsck\.fat |There are differences between boot sector and its backup\.|This is mostly harmless\.| +65:01/00$| +Not automatically fixing this\.|Dirty bit is set| +Automatically removing dirty bit\.|Leaving filesystem unchanged\.|trial\.img: |$)' fsck.log; then
+    cat fsck.log
+    return 1
+  fi
+}
+
+sectors=(1)
+styles=(replace create)
+cuts=(return)
+if [[ $# == 1 && $1 == --matrix ]]; then
+  sectors+=(2)
+  styles+=(reserved)
+  cuts=(file rename first second return)
+elif (( $# )); then
+  echo "usage: $0 [--matrix]" >&2
+  exit 2
+fi
+
 failures=0
-for trial in 1 2 3; do
-  for mode in replace create; do
-    cp --sparse=always seed.img trial.img
-    boot_guest "$mode" trial.img write.log
-    boot_guest cold trial.img cold.log
-    if diff -u write.log.files cold.log.files; then
-      echo "PASS $mode $trial"
-    else
-      echo "FAIL $mode $trial"
-      failures=$((failures + 1))
-    fi
+for size in "${sectors[@]}"; do
+  truncate -s 0 seed.img
+  truncate -s 128M seed.img
+  mkfs.fat -F 32 -s "$size" seed.img
+  boot_guest seed seed.img seed.log
+  fsck.fat -n seed.img
+  for trial in 1 2 3; do
+    for style in "${styles[@]}"; do
+      for cut in "${cuts[@]}"; do
+        mode=$style-$cut
+        cp --sparse=always seed.img trial.img
+        boot_guest "$mode" trial.img write.log
+        boot_guest cold trial.img cold.log
+        if [[ $cut == file || $cut == rename ]]; then
+          # The job is still pending. Check the control in the cold guest,
+          # record the state and allow temporary files and orphan clusters.
+          echo "OBSERVE $mode $trial sectors=$size"
+          cat cold.log.files
+          fsck.fat -n trial.img || [[ $? == 1 ]]
+        elif check_fat && diff -u write.log.files cold.log.files; then
+          echo "PASS $mode $trial sectors=$size"
+        else
+          echo "FAIL $mode $trial sectors=$size"
+          failures=$((failures + 1))
+        fi
+      done
+    done
   done
 done
 (( failures == 0 ))
