@@ -235,7 +235,8 @@
     }
 
     func testLeafNeedsItsOwnIntermediate() throws {
-      XCTAssertFalse(Chain.isChain(Data(SyntheticHostChain.chain(SyntheticHostChain.factoryLeaf()))))
+      XCTAssertFalse(
+        Chain.isChain(Data(SyntheticHostChain.chain(SyntheticHostChain.factoryLeaf()))))
       XCTAssertFalse(
         Chain.isChain(
           Data(
