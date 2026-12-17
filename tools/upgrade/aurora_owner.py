@@ -802,7 +802,7 @@ def check_staged_object(
     listing = inspect("walk", "--no-xattrs", f"--volume={system.slot}",
                       f"--volume_uuid={system.uuid}")
     names = {f"/{app}.app/Contents/Resources/{stage1_object}".encode()
-             for app in ("Finish Installation", "Aurora Installer")}
+             for app in ("Finish Installation", "Aurora Installer", "Omarchy Installer")}
     matches = []
     for row in listing.split(b"\n"):
         fields = row.split(b"\t")

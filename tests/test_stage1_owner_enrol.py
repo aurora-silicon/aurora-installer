@@ -1296,7 +1296,7 @@ class StagedObjectTests(unittest.TestCase):
                                obj, self.digest if digest is None else digest)
 
     def test_readback_pins_system_and_hashes_contents(self):
-        for app in ("Finish Installation", "Aurora Installer"):
+        for app in ("Finish Installation", "Aurora Installer", "Omarchy Installer"):
             with self.subTest(app=app):
                 self.fake.walks[(self.dev, 1)] = [self.row.replace("Finish Installation", app)]
                 self.check(digest=self.digest.upper())
@@ -1309,6 +1309,7 @@ class StagedObjectTests(unittest.TestCase):
         row = self.row
         for entries in ([], [row, row], [row, row.replace("Finish Installation", "Aurora Installer")],
                         [row.replace("Finish Installation", "Unrelated")],
+                        [row.replace("Finish Installation", "Omarchy Installer Copy")],
                         [row.replace("\tf\t", "\tl\t")], [row.replace("\t123\t", "\t0\t")],
                         [row.replace("\t123\t", "\t?\t")], [row + "\textra"],
                         [row.rsplit("\t", 1)[0]], [row.replace(self.digest, "-")],
@@ -1381,7 +1382,9 @@ class StagedObjectTests(unittest.TestCase):
         previous = pin(b"previous")
         old = self.row.replace(self.digest, previous)
         legacy = old.replace(name, "boot.bin")
+        omarchy = self.row.replace("Finish Installation", "Omarchy Installer")
         cases = [
+            ("wrong Omarchy digest", name, previous, [omarchy]),
             ("previous digest", name, previous, [self.row]),
             ("release zip", name, pin(b"zip"), [self.row]),
             ("factory raw", name, pin(b"raw"), [self.row]),
@@ -1391,6 +1394,7 @@ class StagedObjectTests(unittest.TestCase):
             ("previous file", name, self.digest, [old]),
             ("absent companion", name, self.digest, [legacy]),
             ("legacy resource", "boot.bin", self.digest, [self.row, legacy]),
+            ("ambiguous Omarchy resource", name, self.digest, [self.row, omarchy]),
         ]
         for publish, refusal in ((standalone, AO.OwnerError), (installed, upgrade.Stop)):
             self.fake.walks[(self.dev, 1)] = [old]
@@ -1406,9 +1410,11 @@ class StagedObjectTests(unittest.TestCase):
                     self.assertEqual(job.read_bytes(), saved)
                     self.assertEqual(job.stat().st_ino, original)
                     self.assertEqual(list(esp.iterdir()), [job])
-            self.fake.walks[(self.dev, 1)] = [self.row]
-            publish(name, self.digest.upper())
-            self.assertEqual(AO.read_stage1_job(job)["stage1_sha256"], self.digest)
+            for row in (omarchy, self.row):
+                with self.subTest(writer=publish.__name__, resource=row.split("\t")[0]):
+                    self.fake.walks[(self.dev, 1)] = [row]
+                    publish(name, self.digest.upper())
+                    self.assertEqual(AO.read_stage1_job(job)["stage1_sha256"], self.digest)
 
 
 class Stage1JobCompressionTests(unittest.TestCase):
