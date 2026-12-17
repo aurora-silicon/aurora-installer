@@ -446,17 +446,19 @@ public enum RecoveryAccountInstaller {
         }
       default: account = "account listed more than once"
       }
-      let otherOwner = users.contains {
-        guard let value = $0["APFSCryptoUserUUID"] as? String,
-          let id = UUID(uuidString: value), id.uuidString != generatedUID
-        else { return false }
-        return $0["VolumeOwner"] as? Bool == true
-      }
-      apfs = "\(account), other owner \(otherOwner ? "listed" : "not listed")"
+      let otherOwners = Set(
+        users.compactMap { user -> UUID? in
+          guard user["VolumeOwner"] as? Bool == true,
+            let value = user["APFSCryptoUserUUID"] as? String,
+            let id = UUID(uuidString: value), id.uuidString != generatedUID
+          else { return nil }
+          return id
+        })
+      apfs = "\(account), other owners \(otherOwners.count)"
     } else {
       apfs = "unavailable"
     }
-    return "Target readback after -passwd: local record: \(local); APFS: \(apfs)."
+    return "Target readback: local record: \(local); APFS: \(apfs)."
   }
 
   static func authenticate(_ ctx: Context, _ username: String, _ password: Data) throws -> Bool {

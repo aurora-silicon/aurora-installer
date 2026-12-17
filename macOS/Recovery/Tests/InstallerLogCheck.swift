@@ -15,6 +15,14 @@ import Foundation
     log.onChange = { publications += 1 }
     defer { log.onChange = nil }
 
+    let readback =
+      "Target readback: local record: password hash absent, token tag absent; APFS: account not listed, other owners 0."
+    let failure =
+      "Recovery account setup failed: The target account database could not complete -passwd "
+      + "(exit 147, Directory Services: eDSOperationFailed, new password requested). "
+      + "Keep macOS installed; the recovery account is not ready. " + readback
+    try require(
+      InstallerLogRedactor.lines(failure) == [failure], "target readback survives redaction")
     // A command: redacted heading, output as detail lines (PTY snapshots
     // are cumulative and may end mid-line), and a failure with its tail.
     let command = CommandLog(

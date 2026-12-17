@@ -441,10 +441,10 @@
       ]
       let owned: [String: Any] = ["APFSCryptoUserUUID": uid, "VolumeOwner": true]
       for (users, expected) in [
-        ([], "account not listed, other owner not listed"),
-        ([unowned, other], "account listed without ownership, other owner listed"),
-        ([owned], "account listed as owner, other owner not listed"),
-        ([owned, unowned], "account listed more than once, other owner not listed"),
+        ([], "account not listed, other owners 0"),
+        ([unowned, other, other], "account listed without ownership, other owners 1"),
+        ([owned], "account listed as owner, other owners 0"),
+        ([owned, unowned], "account listed more than once, other owners 0"),
       ] {
         let detail = RecoveryAccountInstaller.passwordSetReadback(
           generatedUID: uid, readUser: { local }, readAPFSUsers: { users })
