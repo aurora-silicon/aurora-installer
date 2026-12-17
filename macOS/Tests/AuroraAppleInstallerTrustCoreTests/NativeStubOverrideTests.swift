@@ -436,7 +436,7 @@
           "14.6", deviceClass: "j616sap", images: images,
           catalog: { request, board in
             asked.append(request + " " + board)
-            throw RestoreFailure("Apple's software catalog has no full macOS installer 14.6.")
+            throw AppleFullInstallerCatalog.NoMatch("14.6")
           })
         XCTFail("A stub nobody serves for this Mac was accepted")
       } catch let failure as RestoreFailure {
@@ -446,16 +446,26 @@
           "Apple has no macOS 14.6 for this Mac, as a restore image or a full installer."
             + " Versions this Mac can use include 15.1 (24B2083), 15.2 (24C101).")
       }
-      // A catalog that couldn't be read completely is reported as such.
+      for message in [
+        "Apple's software catalog could not be checked completely.",
+        "Apple's software catalog did not answer within 120 seconds. Try again.",
+      ] {
+        do {
+          _ = try await NativeStubOverride.customChoice(
+            "14.6", deviceClass: "j616sap", images: images,
+            catalog: { _, _ in throw RestoreFailure(message) })
+          XCTFail("An unreadable catalog was taken as a no")
+        } catch let failure as RestoreFailure {
+          XCTAssertEqual(failure.message, message)
+        }
+      }
       do {
         _ = try await NativeStubOverride.customChoice(
           "14.6", deviceClass: "j616sap", images: images,
-          catalog: { _, _ in
-            throw RestoreFailure("Apple's software catalog could not be checked completely.")
-          })
-        XCTFail("An unreadable catalog was taken as a no")
-      } catch let failure as RestoreFailure {
-        XCTAssertTrue(failure.message.contains("could not be checked"), failure.message)
+          catalog: { _, _ in throw URLError(.notConnectedToInternet) })
+        XCTFail("An offline lookup returned a choice")
+      } catch let failure as URLError {
+        XCTAssertEqual(failure.code, .notConnectedToInternet)
       }
       // A version the list doesn't have still reaches the full-installer catalog.
       let fromCatalog = try await NativeStubOverride.customChoice(

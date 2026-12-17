@@ -280,6 +280,7 @@
       // Only a padded configuration names the confined Stage 2 (checked above).
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
+        overrideVersion: package.freshStubVersion,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
       var treeHash = SHA256()
       var installedBytes: UInt64 = 0

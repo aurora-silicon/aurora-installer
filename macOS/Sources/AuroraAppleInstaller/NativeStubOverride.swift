@@ -371,12 +371,7 @@
         let found = try await catalog(requested, deviceClass)
         return StubOverrideChoice(
           version: found.version, build: found.build, sourceURL: found.packageURL.absoluteString)
-      } catch let failure as RestoreFailure where failure.message.contains("could not be checked") {
-        // A catalog that couldn't be read completely isn't a "no".
-        throw failure
-      } catch is CancellationError {
-        throw CancellationError()
-      } catch {
+      } catch is AppleFullInstallerCatalog.NoMatch {
         let wanted = requested.trimmingCharacters(in: .whitespaces)
         let nearest = AppleRestoreImageIndex.nearest(
           wanted, deviceClass: deviceClass, images: images)
