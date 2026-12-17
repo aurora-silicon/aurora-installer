@@ -1464,6 +1464,39 @@ class FlowTests(unittest.TestCase):
                 env.volumes = "1) Macintosh HD\n2) *Aurora\n"
                 self.assertEqual(self._run(env, ["--check"])[0], 0)
 
+    def test_cleanup_failure_only_offers_retry_with_the_original_record(self):
+        for stage_only in (False, True):
+            for fault in ("unlink", "sync", "missing"):
+                with self.subTest(stage_only=stage_only, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, ["--stage-only"] if stage_only else [])
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    remove = UG.Upgrade.remove_state
+
+                    def fail_cleanup(upgrade, *args):
+                        if fault == "missing":
+                            record.unlink()
+                        method = "fsync" if fault == "sync" else "unlink"
+                        with mock.patch.object(UG.os, method, side_effect=OSError("storage error")):
+                            remove(upgrade, *args)
+
+                    with mock.patch.object(UG.Upgrade, "remove_state", fail_cleanup), self.assertRaises(UG.Stop) as ctx:
+                        self._run(env, ["--cancel"])
+                    message = str(ctx.exception)
+                    self.assertIn(str(record), message)
+                    self.assertIn("verified", message)
+                    self.assertIn("Keep the backups", message)
+                    self.assertEqual(record.exists(), fault == "unlink")
+                    self.assertEqual("--cancel" in message, fault == "unlink")
+                    self.assertFalse(env.journal.exists())
+                    env.events.clear()
+                    if fault == "unlink":
+                        self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    else:
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+
     def test_cancel_stops_on_a_different_backup_mount_and_retries_on_the_original(self):
         for stage_only in (False, True):
             phases = ["load_state", "rollback_needed", "rollback"]
