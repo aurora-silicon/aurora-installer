@@ -1565,12 +1565,12 @@ class Upgrade:
         self.remove_state()
 
     def recovery_guidance(self):
-        return (f"Do not restart. Keep the recovery record at {self.state_path()} and the upgrade journal. "
+        return (f"Do not restart. Keep the recovery record at {self.state_path()} and the upgrade journal if it still exists. "
                 "Check the original backup storage before retrying.")
 
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
-            raise Stop(f"The old firmware could not be put back. {self.recovery_guidance()}")
+            raise Stop(f"Cannot confirm firmware restoration. {self.recovery_guidance()}")
 
     def upgrade(self):
         self.check()
@@ -1688,7 +1688,7 @@ class Upgrade:
         self.restore_policy(state)
         if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
-                "Could not restore the old firmware. The installer is keeping the current default startup volume "
+                "Cannot confirm firmware restoration. The installer is keeping the current default startup volume "
                 f"selected. {self.recovery_guidance()}"
             )
         self.finish_rollback(state)

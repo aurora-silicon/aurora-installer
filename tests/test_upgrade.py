@@ -1498,7 +1498,7 @@ class FlowTests(unittest.TestCase):
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1, "rollback": 1})
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, [])
-            self.assertIn("old firmware could not be put back", str(ctx.exception))
+            self.assertIn("Cannot confirm firmware restoration", str(ctx.exception))
             self.assertEqual(env.default_vol, "Macintosh HD")
             self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
@@ -1967,6 +1967,36 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(list(env.backup_dir.iterdir()), [record])
             self.assertEqual((original / record.name).read_bytes(), saved)
             self.assertEqual(len(list(original.glob("*.img.zst"))), 2)
+
+    def test_cancel_lost_rollback_reply_retries_by_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            run = env.fake_run
+
+            def lose_reply(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[:2] == ["aurora-stub", "rollback"]:
+                    return subprocess_result(1, "")
+                return result
+
+            env.fake_run = lose_reply
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            self.assertTrue(env.rolled_back)
+            self.assertFalse(env.journal.exists())
+            self.assertIn("Cannot confirm firmware restoration", str(ctx.exception))
+            self.assertIn("if it still exists", str(ctx.exception))
+            self.assertIn("Do not restart", str(ctx.exception))
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            self.assertTrue(record.exists())
+
+            env.fake_run = run
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events.count(("stub", "rollback")), 1)
+            self.assertFalse(record.exists())
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
