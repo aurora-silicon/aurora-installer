@@ -538,7 +538,7 @@ final class IPSWArchiveTests: XCTestCase, @unchecked Sendable {
     }
 
     let body = Data((0..<(5 << 20)).map { UInt8(($0 &* 37) & 0xff) })
-    let zip = SingleMemberZIP.build(name: "Firmware/payload.bin", body: body, method: 0)
+    let zip = try SingleMemberZIP.archive(name: "Firmware/payload.bin", raw: body, deflate: false)
     let source = CachingRangeSource(ZIPSource(data: zip))
     let archive = try await IPSWArchive.open(source)
     let member = try XCTUnwrap(archive.members.first { $0.name == "Firmware/payload.bin" })
