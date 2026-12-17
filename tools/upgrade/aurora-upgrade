@@ -998,6 +998,19 @@ class Upgrade:
             raise Stop(message)
         return state
 
+    def cleanup_guidance(self, state):
+        if not state.get("rollback_verified"):
+            return "Keep the original storage for inspection. Do not restart."
+        # A failed unlink may still have taken effect. Only suggest retry
+        # when the original storage and recovery record can be confirmed.
+        try:
+            same = self.load_state() == state
+        except Stop:
+            same = False
+        if same:
+            return f"Retry cleanup on the original storage with `{self.cancel_command()}`."
+        return "Check the original backup storage before retrying."
+
     def remove_state(self, state):
         path = self.state_path()
         status = "Rollback verified. " if state.get("rollback_verified") else ""
@@ -1005,15 +1018,9 @@ class Upgrade:
             self.storage.check()
             os.unlink(os.path.basename(path), dir_fd=self.storage.fd)
         except (OSError, BackupChanged) as e:
-            # A failed unlink may still have taken effect. Only suggest retry
-            # when the original storage and recovery record can be confirmed.
-            try:
-                same = self.load_state() == state
-            except Stop:
-                same = False
-            action = (f"Retry cleanup on the original storage with `{self.cancel_command()}`."
-                      if same else "Check the original backup storage before retrying.")
-            raise BackupChanged(f"{status}Cannot confirm removal of {path}. Keep the backups. {action}") from e
+            raise BackupChanged(
+                f"{status}Cannot confirm removal of {path}. Keep the backups. {self.cleanup_guidance(state)}"
+            ) from e
         try:
             sync_backup_directory(self.storage.fd)
         except OSError as e:
@@ -1255,7 +1262,7 @@ class Upgrade:
             raise Stop(f"Cannot check for a previous upgrade at {marker}. Keep the backups.") from e
         if resume and target == self.restore_target():
             return True
-        raise Stop(f"A previous upgrade still needs startup restoration. Check its recovery record "
+        raise Stop(f"A previous upgrade left a startup marker. Check its recovery record "
                    f"at {target!r}. Use the original --backup-dir for cancellation. Do not restart.")
 
     def reserve_startup_restore(self, state):
@@ -1707,7 +1714,10 @@ class Upgrade:
                     os.unlink(self.restore_marker())
                     self.sync_directory(JOURNAL_DIR)
                 except OSError as e:
-                    raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
+                    raise Stop(
+                        f"Could not confirm cleanup of the startup marker. Keep the backups and the "
+                        f"recovery record at {self.state_path()}. {self.cleanup_guidance(state)}"
+                    ) from e
         self.remove_state(state)
 
     def _rollback_staging(self):
