@@ -901,12 +901,17 @@ class Upgrade:
         return ["--device", self.stub, "--container-uuid", self.container, "--isc", self.isc]
 
     def cancel_command(self):
+        def absolute(path):
+            return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
         command = ["sudo", "aurora-upgrade", "--cancel"]
-        if self.backups != BACKUP_DIR:
-            command.extend(["--backup-dir", os.path.join(os.getcwd(), self.backups)])
+        # A user may run this later, after a directory alias has moved.
+        target = str(self.storage.target) if self.storage else self.backups
+        if self.backups != BACKUP_DIR or target != BACKUP_DIR:
+            command.extend(["--backup-dir", absolute(target)])
         for name, path in (("aurora-stub", self.tool), ("aurora-bless", self.bless), ("apfuse", self.apfuse)):
             if path != name:
-                command.extend(["--" + name, os.path.join(os.getcwd(), path) if os.sep in path else path])
+                command.extend(["--" + name, absolute(path) if os.sep in path else path])
         return shlex.join(command)
 
     def state_path(self):
@@ -1004,11 +1009,10 @@ class Upgrade:
         # A failed unlink may still have taken effect. Only suggest retry
         # when the original storage and recovery record can be confirmed.
         try:
-            same = self.load_state() == state
-        except Stop:
-            same = False
-        if same:
-            return f"Retry cleanup on the original storage with `{self.cancel_command()}`."
+            if self.load_state() == state:
+                return f"Retry cleanup on the original storage with `{self.cancel_command()}`."
+        except (Stop, OSError):
+            pass
         return "Check the original backup storage before retrying."
 
     def remove_state(self, state):
