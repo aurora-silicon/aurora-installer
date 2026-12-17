@@ -1180,6 +1180,56 @@ class FlowTests(unittest.TestCase):
             self.assertIn("failed verification", str(ctx.exception))
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
 
+    def test_backup_space_before_confirmation_and_preview(self):
+        for argv in ([], ["--check"], ["--stage-only"]):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.backup_dir = Path(tmp) / "new" / "nested"
+                space = mock.Mock(f_bavail=(2 << 30) + 4095, f_frsize=1)
+
+                def measure(path):
+                    if not Path(path).exists():
+                        raise FileNotFoundError()
+                    return space
+
+                with mock.patch.object(UG.os, "statvfs", side_effect=measure), \
+                        mock.patch.object(UG.Upgrade, "confirm") as confirm:
+                    with self.assertRaisesRegex(UG.Stop, "Not enough free disk space"):
+                        self._run(env, argv)
+                    confirm.assert_not_called()
+                self.assertFalse(env.backup_dir.parent.exists())
+                self.assertFalse(env.events)
+
+    def test_backup_space_rechecked_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            space = mock.Mock(f_bavail=(2 << 30) + 4096, f_frsize=1)
+
+            def consume():
+                space.f_bavail -= 1
+
+            with mock.patch.object(UG.os, "statvfs", return_value=space), \
+                    mock.patch.object(UG.Upgrade, "confirm", side_effect=consume) as confirm:
+                with self.assertRaisesRegex(UG.Stop, "Not enough free disk space"):
+                    self._run(env, [])
+                confirm.assert_called_once()
+            self.assertFalse(list(env.backup_dir.iterdir()))
+            self.assertFalse(env.events)
+
+    def test_backup_space_checks_second_image_and_unavailable_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.isc_img.write_bytes(bytes(8192))
+            space = mock.Mock(f_bavail=(2 << 30) + 4096, f_frsize=1)
+            with mock.patch.object(UG.os, "statvfs", return_value=space):
+                with self.assertRaisesRegex(UG.Stop, "p1.img"):
+                    self._run(env, ["--check"])
+            with mock.patch.object(UG.os, "statvfs", side_effect=PermissionError):
+                with self.assertRaisesRegex(UG.Stop, "Cannot check backup space"):
+                    self._run(env, ["--check"])
+            self.assertFalse(env.backup_dir.exists())
+            self.assertFalse(env.events)
+
     def test_upgrade_accepts_verified_reused_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -1190,7 +1240,8 @@ class FlowTests(unittest.TestCase):
             ]:
                 with open(dev, "rb") as src, open(env.backup_dir / name, "wb") as dst:
                     real_subprocess_run(["zstd", "-q", "-c"], stdin=src, stdout=dst, check=True)
-            rc, text = self._run(env, [])
+            with mock.patch.object(UG.os, "statvfs", side_effect=AssertionError("no new image")):
+                rc, text = self._run(env, [])
             self.assertEqual(rc, 0)
             self.assertIn("verified, kept from before", text)
 
