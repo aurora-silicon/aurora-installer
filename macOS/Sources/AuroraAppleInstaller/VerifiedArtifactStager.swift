@@ -264,7 +264,7 @@ public struct VerifiedArtifactStager: Sendable {
     return total > alreadyOnDisk ? total - alreadyOnDisk : 0
   }
 
-  private static let chunkBytes = 4 << 20
+  fileprivate static let chunkBytes = 4 << 20
 
   private let downloader: any ArtifactDownloading
   private let promoter: AtomicArtifactFilePromoter
