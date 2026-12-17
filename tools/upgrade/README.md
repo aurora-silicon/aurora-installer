@@ -4,6 +4,8 @@ Upgrade the installed Aurora startup firmware stub from Linux using `aurora-stub
 
 Use an `aurora-stub` build whose `inspect` output advertises `update-firmware capability: preserve-recovery-image`. Each existing Recovery generation must still open its original disk image during a firmware change. The helper preserves those links in the image swap transaction. The installer checks for this support before changing disk layout or disarming Finish Installation. Cancellation remains available.
 
+The installer checks free space on the backup filesystem during `--check`, before confirmation and before writing each new image. Each image needs its source size plus 2 GiB free at the time of writing. Compression determines how much space the first backup leaves for the second. The check does not reserve space. Existing backups must pass verification before reuse.
+
 Keep the power adapter connected during the upgrade. On a Mac with a system battery, the installer checks for external power during preflight, after confirmation, after backup and after any container growth. A peripheral battery or charger does not count. If power is disconnected between steps, reconnect it and keep the backups. You can still run `--cancel` to undo a staged upgrade before Recovery.
 
 ## Usage

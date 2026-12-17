@@ -1355,10 +1355,7 @@ class Upgrade:
                 )
             print(f"Backup           {path} (verified, kept from before)")
             return
-        size = int(out("blockdev", "--getsize64", dev))
-        st = os.statvfs(self.backups)
-        if st.f_bavail * st.f_frsize < size + (2 << 30):
-            raise Stop(f"not enough free disk space for a backup in {self.backups}. Nothing was changed.")
+        self.require_backup_space(dev)
         print(f"Backing up {dev} to {path} ...")
         tmp = path + ".part"
         try:
@@ -1379,10 +1376,46 @@ class Upgrade:
             raise Stop("the backup does not read back. Nothing was changed.")
         os.rename(tmp, path)
 
+    def backup_images(self):
+        yield self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst"
+        yield self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst"
+
+    def require_backup_space(self, dev, *, planning=False):
+        directory = Path(self.backups)
+        try:
+            size = int(out("blockdev", "--getsize64", dev))
+            if size <= 0:
+                raise ValueError("invalid device size")
+            # Preview must leave a missing backup directory absent.
+            while True:
+                try:
+                    if not stat.S_ISDIR(directory.stat().st_mode):
+                        raise NotADirectoryError(directory)
+                    st = os.statvfs(directory)
+                    break
+                except FileNotFoundError:
+                    if not planning or directory == directory.parent:
+                        raise
+                    directory = directory.parent
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            raise Stop(f"Cannot check backup space for {dev} in {self.backups}. No upgrade started.") from e
+        available = st.f_bavail * st.f_frsize
+        needed = size + (2 << 30)
+        if available < needed:
+            raise Stop(f"Not enough free disk space for a backup in {self.backups}. "
+                       f"Need at least {(needed + (1 << 20) - 1) >> 20} MiB for {dev}, "
+                       f"have {available >> 20} MiB. No upgrade started. "
+                       "Keep existing backups. Free space and retry with the same backup directory.")
+
+    def check_backup_space(self):
+        for dev, path in self.backup_images():
+            if not os.path.exists(path):
+                self.require_backup_space(dev, planning=True)
+
     def backup(self):
         os.makedirs(self.backups, mode=0o700, exist_ok=True)
-        self._backup_device(self.stub, f"{self.backups}/{self.container}-{self.old}.img.zst")
-        self._backup_device(self.isc, f"{self.backups}/{self.container}-isc-{self.old}.img.zst")
+        for dev, path in self.backup_images():
+            self._backup_device(dev, path)
 
     def confirm(self):
         if self.stage_only:
@@ -1572,6 +1605,7 @@ class Upgrade:
 
     def upgrade(self):
         self.check()
+        self.check_backup_space()
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
@@ -1754,6 +1788,7 @@ class Upgrade:
 
     def dry_run(self):
         self.check()
+        self.check_backup_space()
         if self.grow_plan:
             print("Partial check    skipped the restore image and its paired Recovery image. "
                   "The installer checks them after growing the stub. "
