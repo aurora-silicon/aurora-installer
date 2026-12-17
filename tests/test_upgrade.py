@@ -1349,6 +1349,32 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(self._run(env, argv[2:])[0], 0)
                 self.assertEqual(env.default_vol, "Aurora")
 
+    def test_cancellation_confirms_only_the_record_cleaned_on_this_filesystem(self):
+        for mode in ("full", "stage-only", "retry"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                actual = Path(tmp) / "original backups"
+                actual.mkdir()
+                env.backup_dir = Path(tmp) / "current"
+                env.backup_dir.symlink_to(actual)
+                self._run(env, ["--stage-only"] if mode == "stage-only" else [])
+                if mode == "retry":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop), mock.patch("builtins.print") as output:
+                        self._run(env, ["--cancel"])
+                    self.assertNotIn("Cancellation complete", str(output.call_args_list))
+                    env.set_boot_fail_on.clear()
+                record = actual / f"{CONTAINER}-state.json"
+                device = actual.stat().st_dev
+                rc, output = self._run(env, ["--cancel"])
+                self.assertEqual(rc, 0)
+                self.assertFalse(record.exists())
+                self.assertEqual(output.count("Cancellation complete"), 1)
+                self.assertIn(str(record.resolve()), output)
+                self.assertIn(f"{os.major(device)}:{os.minor(device)}", output)
+                self.assertIn("Keep your backups", output)
+                self.assertIn("original disk", output)
+
     def test_cleanup_retry_keeps_original_target_when_backup_alias_moves(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
