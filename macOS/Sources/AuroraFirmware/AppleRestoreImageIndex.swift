@@ -54,7 +54,8 @@ public enum AppleRestoreImageIndex {
       document.schema == 1
     else { return [] }
     return document.images.filter {
-      restoreImageURL($0.url) != nil && !$0.build.isEmpty && !$0.version.isEmpty
+      // nearest() compares versions numerically, so every kept one parses.
+      restoreImageURL($0.url) != nil && !$0.build.isEmpty && magnitude($0.version) != nil
         && !$0.boards.isEmpty
     }
   }
