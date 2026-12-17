@@ -105,7 +105,7 @@ def aura_label(version, commit, cache):
     return aura_labels(version, commit, cache)[0]
 
 
-def aura_labels(version, commit, cache):
+def aura_labels(version, commit, cache, *, stage2=False):
     """Every version marker an aura build of `commit` may carry, preferred name
     first. A tagged commit built with AURA_VERSION_TAG says VERSION; the distro
     packages build the release tarball without it and say VERSION-g<8 hex>, so
@@ -113,17 +113,20 @@ def aura_labels(version, commit, cache):
     tags = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/tags?per_page=100', cache,
                             github_headers()))
     described = '%s-g%s' % (version, commit[:8])
-    if any(t['name'] == 'v' + version and t['commit']['sha'] == commit for t in tags):
-        return [version, described]
-    return [described]
+    names = [tag['name'] for tag in tags if tag['commit']['sha'] == commit]
+    labels = [version, described] if 'v' + version in names else [described]
+    if stage2:
+        # Stage 2 patch releases keep the base VERSION in the source tree.
+        # Accept only a numeric patch tag on the exact pinned commit.
+        patch = re.compile('v' + re.escape(version) + r'\.[0-9]+')
+        labels.extend(name[1:] for name in names if patch.fullmatch(name))
+    return labels
 
 
 def stage2_aura_labels(version, commit, cache, base, base_labels):
     """A full checkout, as used by ALARM, also records the distance from the release."""
-    if base == commit:
-        return base_labels
-    labels = aura_labels(version, commit, cache)
-    if version in base_labels:
+    labels = aura_labels(version, commit, cache, stage2=True)
+    if base != commit and version in base_labels:
         comparison = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/compare/%s...%s' %
                                       (base, commit), cache, github_headers()))
         count = comparison.get('ahead_by', 0)
