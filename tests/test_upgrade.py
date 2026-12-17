@@ -103,6 +103,8 @@ class FakeEnv:
         self.supplies.mkdir(exist_ok=True)
         self.chosen = self.tmp / "chosen"
         self.chosen.mkdir()
+        self.compatible = self.tmp / "compatible"
+        self.compatible.write_bytes(b"apple,j516s\0apple,t6030\0")
         self.chassis = self.tmp / "chassis-type"
         self.chassis.write_bytes(b"desktop\0")
         (self.chosen / "apfs-preboot-uuid").write_bytes(VGID.encode() + b"\0")
@@ -472,7 +474,7 @@ class BootCheckTests(unittest.TestCase):
     def test_boot_check_rejects_explicit_defaults_and_duplicate_targets(self):
         for args in [
             ["--grow-target-mb", str(UG.GROW_TARGET_MB)],
-            ["--ipsw", UG.IPSW],
+            ["--ipsw", UG.RESTORE_IMAGES["26B123"][0]],
             ["--backup-dir=/var/lib/aurora-upgrade"],
             ["--esp-dir=/boot/efi/aurora"],
             ["--basesystem", "disk.dmg"],
@@ -539,6 +541,7 @@ class FlowTests(unittest.TestCase):
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "WRITER_LOCK", env.tmp / "writer.lock"),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
+            mock.patch.object(UG, "COMPATIBLE", env.compatible),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
             mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
@@ -1011,6 +1014,55 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.backup_dir.exists())
                 self.assertFalse(env.journal.exists())
                 self.assertEqual(env.stub_calls[-1][1], "check-firmware")
+
+    def test_board_restore_manifest_coverage(self):
+        data = REPO / "macOS/scripts"
+        models = json.loads((data / "supported-models.json").read_text())["supported"]
+        images = json.loads((data / "restore-image-firmware.json").read_text())["images"]
+        expected = {}
+        for image in images:
+            if f"UniversalMac_{UG.TARGET}_" not in image["url"]:
+                continue
+            for board in image["identities"]:
+                self.assertNotIn("apple," + board, expected)
+                expected["apple," + board] = (image["build"], image["url"])
+        self.assertCountEqual(models, expected.keys())
+        self.assertCountEqual(models, ["apple," + b for _, boards in UG.RESTORE_IMAGES.values() for b in boards])
+        for model in models:
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.compatible.write_bytes(model.encode() + b"\0apple,arm-platform\0")
+                self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+                calls = [c for c in env.stub_calls if c[1] in ("check-firmware", "update-firmware")]
+                self.assertEqual([c[1] for c in calls], ["check-firmware", "update-firmware"])
+                build, url = expected[model]
+                for cmd in calls:
+                    self.assertEqual(cmd[-6:], ["--firmware", UG.TARGET, "--build", build, "--ipsw", url])
+
+    def test_board_build_applies_to_local_media_and_cancel_needs_no_board(self):
+        for board, build in (("k114s", "26B8125"), ("j804", "26B7124")):
+            with self.subTest(board=board), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.compatible.write_bytes(f"apple,{board}\0".encode())
+                self.assertEqual(self._run(env, ["--ipsw", "local.ipsw"])[0], 0)
+                for cmd in env.stub_calls:
+                    if cmd[1] in ("check-firmware", "update-firmware"):
+                        self.assertEqual(cmd[-4:], ["--build", build, "--ipsw", "local.ipsw"])
+                env.compatible.unlink()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+
+    def test_missing_or_unknown_board_stops_before_confirmation(self):
+        for raw in (None, b"", b"apple,unknown\0apple,j516s\0", b"\xff"):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                if raw is None:
+                    env.compatible.unlink()
+                else:
+                    env.compatible.write_bytes(raw)
+                with self.assertRaisesRegex(UG.Stop, "restore image"):
+                    self._run(env, [])
+                self.assertFalse(env.events)
+                self.assertFalse(env.backup_dir.exists())
 
     def test_selected_release_and_inputs_follow_the_plan_through_staging(self):
         for flags in (["--check"], ["--stage-only"], []):

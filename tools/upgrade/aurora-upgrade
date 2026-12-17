@@ -42,12 +42,34 @@ if _TOOLS_UPGRADE_DIR not in sys.path:
 import aurora_owner
 
 TARGET = "27.2"
-TARGET_BUILD = "26B123"
 MIN_FREE_MB = 2048
 GROW_TARGET_MB = 8192
 APFS_BLOCK_SIZE = 4096
-IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
-        f"UniversalMac_{TARGET}_{TARGET_BUILD}_Restore.ipsw")
+# Keep the installed launcher self-contained. Tests compare every entry
+# against macOS/scripts/restore-image-firmware.json and the supported models.
+COMPATIBLE = Path("/proc/device-tree/compatible")
+RESTORE_IMAGES = {
+    "26B123": (
+        "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+        "UniversalMac_27.2_26B123_Restore.ipsw",
+        (
+            "j180d j274 j293 j313 j314c j314s j316c j316s j375c j375d j413 j414c j414s j415 j416c "
+            "j416s j433 j434 j456 j457 j473 j474s j475c j475d j493 j504 j514c j514m j514s j516c "
+            "j516m j516s j575c j575d j604 j613 j614c j614s j615 j616c j616s j623 j624 j700 j704 "
+            "j713 j714c j714s j715 j716c j716s j773g j773s j775c j775d j813 j815 j873g j873s"
+        ).split(),
+    ),
+    "26B7124": (
+        "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/"
+        "UniversalMac_27.2_26B7124_Restore.ipsw",
+        ("j804", "j833ct"),
+    ),
+    "26B8125": (
+        "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/"
+        "UniversalMac_27.2_26B8125_Restore.ipsw",
+        ("k114c", "k114s", "k116c", "k116s"),
+    ),
+}
 POWER_SUPPLIES = Path("/sys/class/power_supply")
 CHOSEN = "/proc/device-tree/chosen/"
 WRITER_LOCK = "/run/aurora-upgrade.lock"
@@ -110,6 +132,18 @@ class Stop(Exception):
 
 class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
+
+
+def restore_release():
+    """The first DT compatible is the board. Later entries can name shared SoCs."""
+    try:
+        board = COMPATIBLE.read_bytes().split(b"\0", 1)[0].decode("ascii")
+    except (OSError, UnicodeError) as exc:
+        raise Stop("Cannot read this Mac's board for restore image selection.") from exc
+    for build, (url, boards) in RESTORE_IMAGES.items():
+        if board.startswith("apple,") and board[6:] in boards:
+            return build, url
+    raise Stop(f"No macOS {TARGET} restore image is listed for this Mac.")
 
 
 def check_external_power(*, growing=False):
@@ -734,6 +768,7 @@ class Upgrade:
         self.apfuse = a.apfuse
         self.basesystem = a.basesystem
         self.ipsw = a.ipsw
+        self.release = None
         self.backups = a.backup_dir
         self.requested_fallback = a.fallback
         self.stage_only = a.stage_only
@@ -983,14 +1018,19 @@ class Upgrade:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
 
     def restore_args(self):
-        args = ["--firmware", TARGET, "--build", TARGET_BUILD, "--ipsw", self.ipsw]
+        # Resolve once before confirmation. Cancellation needs no restore media.
+        if self.release is None:
+            self.release = restore_release()
+        build, url = self.release
+        args = ["--firmware", TARGET, "--build", build, "--ipsw", url if self.ipsw is None else self.ipsw]
         if self.basesystem:
             args += ["--basesystem", self.basesystem]
         return args
 
     def check_media(self):
-        print(f"Checking the restore image for macOS {TARGET} ({TARGET_BUILD}) ...")
-        if self.run("check-firmware", *self.restore_args()):
+        args = self.restore_args()
+        print(f"Checking the restore image for macOS {TARGET} ({self.release[0]}) ...")
+        if self.run("check-firmware", *args):
             raise Stop("Could not verify the restore image. Check the error above. "
                        "If check-firmware is unknown, update aurora-stub. Nothing was changed.")
 
@@ -1783,7 +1823,7 @@ def main(argv=None):
     p.add_argument("--aurora-stub", default="aurora-stub")
     p.add_argument("--aurora-bless", default="aurora-bless")
     p.add_argument("--apfuse", default="apfuse")
-    p.add_argument("--ipsw", default=IPSW)
+    p.add_argument("--ipsw", help="restore image for this Mac (default: select by board)")
     p.add_argument("--basesystem", help="a decrypted BaseSystem image")
     p.add_argument("--backup-dir", default=BACKUP_DIR)
     p.add_argument("--fallback", help="temporary default startup volume during Recovery (single-stub Macs)")

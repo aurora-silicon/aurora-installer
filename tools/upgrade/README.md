@@ -105,7 +105,7 @@ Closing the app returns status 75 to the caller. Enrollment is pending. Do not m
 
 ## Reading the preflight
 
-Install an `aurora-stub` with `check-firmware` support before starting an upgrade. The installer checks the restore plan against macOS 27.2 (26B123) before confirmation and checks the selected release again during staging. A local `--ipsw` must contain that release. Cancellation does not require the restore image.
+Install an `aurora-stub` with `check-firmware` support before starting an upgrade. The installer checks the restore plan against the macOS 27.2 build for the running Mac’s board (26B123, 26B7124 or 26B8125) before confirmation and checks the selected release again during staging. A local `--ipsw` must contain that release. Cancellation does not require the restore image.
 
 If the stub needs growth or is armed for Finish Installation, `--check` validates the restore plan but skips personalization and staging. If you proceed with growth and staging fails, restoring the old firmware leaves the larger container and any partition move in place. Keep the backups.
 
