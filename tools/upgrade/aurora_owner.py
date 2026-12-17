@@ -453,16 +453,22 @@ def _is_aurora_stub_container(
     apfuse: str,
     run,
 ) -> bool:
-    """Detect Aurora stub containers by sealed=False + absence of full macOS System markers."""
+    """Exclude unsealed sibling stubs before scanning macOS Preboot and Data."""
     sys_vols = [v for v in vols if v.role.startswith("system")]
-    if not sys_vols:
+    if not sys_vols or any(v.sealed is True for v in sys_vols):
         return False
-    # Full macOS System volumes are sealed (macOS 11+); Aurora stubs are unsealed
-    # and carry Finish Installation.app or .IAPhysicalMedia*.
-    if any(v.sealed is True for v in sys_vols):
-        return False
+    # The APFS helper moves .IAPhysicalMedia to IAPhysicalMedia-disabled.plist
+    # after enrollment. Keep the older spelling and app-only layouts too.
+    markers = (
+        "/.IAPhysicalMedia",
+        "/IAPhysicalMedia-disabled.plist",
+        "/.IAPhysicalMedia-disabled",
+        "/Finish Installation.app/Contents/Info.plist",
+        "/Aurora Installer.app/Contents/Info.plist",
+        "/Omarchy Installer.app/Contents/Info.plist",
+    )
     for v in sys_vols:
-        for marker in ("/.IAPhysicalMedia", "/.IAPhysicalMedia-disabled", "/Finish Installation.app/Contents/Info.plist"):
+        for marker in markers:
             if _apfuse_cat(dev, v.slot, marker, apfuse, run) is not None:
                 return True
     return False
@@ -789,6 +795,7 @@ def write_stage1_job(
         payload["bputil_flags"] = bputil_flags
     validated = validate_stage1_job(payload)
 
+    refuse_dropped_compression(Path(esp_dir) / "stage1-job.json", validated)
     data = (json.dumps(validated, indent=2, sort_keys=True) + "\n").encode("utf-8")
     return _publish_stage1_job(Path(esp_dir), data)
 
@@ -842,6 +849,36 @@ def _publish_stage1_job(directory: Path, data: bytes) -> Path:
             ) from exc
         raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
     return dest
+
+
+def refuse_dropped_compression(dest: Path, job: dict) -> None:
+    """Refuse to replace a compressed job for the same object with an uncompressed one.
+
+    The previous publication chose compression for this exact object, group and
+    volume. Omitting it on a later publication would leave Recovery planning an
+    uncompressed enrollment, so stop and keep the previous job unchanged.
+    """
+    if job.get("compress") is True:
+        return
+    try:
+        previous = read_stage1_job(dest)
+    except (FileNotFoundError, OwnerError):
+        # Missing and known-invalid jobs retain the existing behavior.
+        return
+    except OSError as exc:
+        raise OwnerError(
+            f"Cannot read the existing Stage 1 job {dest}: {exc}. "
+            "No job was written. Check the EFI partition before retrying."
+        ) from exc
+    same_object = all(
+        previous.get(key) == job.get(key)
+        for key in ("volume_group_uuid", "volume_name", "stage1_object")
+    ) and str(previous.get("stage1_sha256")).lower() == str(job.get("stage1_sha256")).lower()
+    if same_object and previous.get("compress") is True:
+        raise OwnerError(
+            f"the existing Stage 1 job {dest} enrolls this object with compression; "
+            "stage it again with --compress (the existing job was not changed)"
+        )
 
 
 def read_stage1_job(path: str | Path) -> dict:

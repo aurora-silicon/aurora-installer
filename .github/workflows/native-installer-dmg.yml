@@ -51,13 +51,14 @@ jobs:
     environment: apple-signing
     runs-on: macos-26
     timeout-minutes: 90
+    outputs:
+      omarchy: ${{ steps.catalogs.outputs.omarchy }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
       AURORA_DEVELOPER_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
-      # The release scripts need a published catalog for every enabled profile;
-      # Omarchy has none yet. The Aurora flavour offers Omarchy from its own config.
-      AURORA_ENABLE_OMARCHY: '0'
+      # AURORA_ENABLE_OMARCHY is set by the catalog step: 1 exactly when the
+      # profiles revision publishes omarchy-hyprland and this build bundles it.
       AURORA_FLAVOUR: ${{ inputs.flavour }}
       AURORA_PLAYGROUND: ${{ inputs.playground && '1' || '0' }}
       AURORA_LOCAL_PAYLOAD_TEST_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
@@ -106,6 +107,7 @@ jobs:
             site/installer/Profiles
           persist-credentials: false
       - name: Load the current signed distribution catalogs
+        id: catalogs
         env:
           STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
         run: |
@@ -127,7 +129,12 @@ jobs:
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
           opt_in={'omarchy-hyprland'} | {f'ubuntu-{s}' for s in ('gnome','minimal')}
           assert expected <= {p.name for p in source.iterdir()} <= expected | opt_in
-          for profile in expected:
+          # Omarchy ships whenever this revision publishes its profile, with the
+          # same checks as every other profile. The app enables Omarchy exactly
+          # then: an Omarchy it can't install must never be offered.
+          omarchy=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
+          assert omarchy or os.environ['AURORA_FLAVOUR']!='omarchy','the Omarchy flavour needs omarchy-hyprland at this profiles revision'
+          for profile in sorted(expected|({'omarchy-hyprland'} if omarchy else set())):
               destination=root/'Profiles'/profile
               destination.mkdir(parents=True)
               for name in ('release.json','trust-root.ed25519.pub','catalog.json','catalog.json.sig'):
@@ -155,6 +162,11 @@ jobs:
                   assert original.is_file() and original.stat().st_size<=1572864
                   (destination/'channels'/channel).mkdir(parents=True)
                   shutil.copyfile(original,destination/'channels'/channel/'catalog.signed.json')
+          with open(os.environ['GITHUB_ENV'],'a') as environment:
+              environment.write(f'AURORA_ENABLE_OMARCHY={int(omarchy)}\n')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              output.write(f'omarchy={str(omarchy).lower()}\n')
+          print('Omarchy', 'bundled' if omarchy else 'not published at this revision')
           PYCATALOGS
       - name: Require catalogs paired with this execution contract
         env:
@@ -169,6 +181,8 @@ jobs:
           profiles=Path(sys.argv[1])
           delivery=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/site/installer/Profiles'
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
+          if os.environ['AURORA_ENABLE_OMARCHY']=='1':
+              expected.add('omarchy-hyprland')
           assert {p.name for p in profiles.iterdir()} == expected
           schemas=set()
           models_by_profile={}
@@ -242,8 +256,13 @@ jobs:
           xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests Recovery/Package.swift Recovery/Sources Recovery/Tests
           configuration=release
           if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then configuration=debug; fi
+          profile_tests=InstallationSelectionTests
+          # A release that bundles Omarchy also proves its payload contract.
+          if [[ $AURORA_ENABLE_OMARCHY == 1 ]]; then
+            profile_tests+='|NativePayloadPreflightTests.testOmarchy'
+          fi
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration release \
-            --filter InstallationSelectionTests 2>&1 | tee "$RUNNER_TEMP/evidence/release-profile-tests.log"
+            --filter "$profile_tests" 2>&1 | tee "$RUNNER_TEMP/evidence/release-profile-tests.log"
           # Release builds must ignore the local payload opt-in.
           AURORA_LOCAL_PAYLOAD_TEST_BUILD=1 xcodebuildmcp swift-package test \
             --package-path "$PWD" --configuration release --filter 'VerifiedArtifactStagerTests.testLocal' \
@@ -294,6 +313,8 @@ jobs:
           from pathlib import Path
           profiles=Path(sys.argv[1]);manifest=json.loads(Path(sys.argv[2]).read_text())
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
+          if os.environ['AURORA_ENABLE_OMARCHY']=='1':
+              expected.add('omarchy-hyprland')
           sealed=bool(os.environ['STABLE_RELEASE_TAG']) or os.environ['AURORA_LOCAL_PAYLOAD_TEST_BUILD']=='1'
           assert manifest['sealed']==sealed and set(manifest['profiles'])==expected
           assert {p.name for p in profiles.iterdir()}==expected
@@ -394,11 +415,14 @@ jobs:
           PROFILES_REVISION: ${{ inputs.profiles-revision }}
           APP_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.release-tag }}
+          OMARCHY: ${{ needs.build.outputs.omarchy }}
         shell: bash
         run: |
           set -euo pipefail
-          printf 'Native installer %s.\n\nSource: `%s`\nProfiles: `%s`\nBuild evidence: %s/%s/actions/runs/%s\n\nSigned and notarized DMG for twelve distribution profiles. Nightly and Edge read their signed catalogs at install time. A NixOS KDE Reset and encrypted first boot passed on MacBook Neo; the other profiles still require physical installation qualification.\n' \
-            "$APP_VERSION" "$GITHUB_SHA" "$PROFILES_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
+          profiles='twelve distribution profiles'
+          if [[ ${OMARCHY:-false} == true ]]; then profiles='twelve distribution profiles and Omarchy'; fi
+          printf 'Native installer %s.\n\nSource: `%s`\nProfiles: `%s`\nBuild evidence: %s/%s/actions/runs/%s\n\nSigned and notarized DMG for %s. Nightly and Edge read their signed catalogs at install time. A NixOS KDE Reset and encrypted first boot passed on MacBook Neo; the other profiles still require physical installation qualification.\n' \
+            "$APP_VERSION" "$GITHUB_SHA" "$PROFILES_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$profiles" > notes.md
           if [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([1-9][0-9]*)$ ]]; then
             [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
             title="Aurora Installer $APP_VERSION Alpha ${BASH_REMATCH[2]}"

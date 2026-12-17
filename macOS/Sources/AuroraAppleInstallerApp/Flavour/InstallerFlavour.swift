@@ -156,8 +156,8 @@ struct InstallerFlavour: Sendable, Identifiable {
   /// distribution picker everywhere (Welcome, Developer mode, menus, saved
   /// state).
   let alternates: [String]?
-  /// The hero card's target, preselected. Nil: no hero; the list is the
-  /// first screen.
+  /// The hero card's target, preselected. Nil, or a target this build
+  /// can't install: no hero; the list is the first screen.
   let featuredTarget: String?
   /// The hero card's last line.
   let featuredNote: String?
@@ -253,21 +253,23 @@ struct InstallerFlavour: Sendable, Identifiable {
   }
 
   /// The offered targets from what the build can install, in this flavour's
-  /// order. The featured target comes first and is offered from the
-  /// flavour's own say-so, whatever `AURORA_ENABLE_OMARCHY` hides in the
-  /// registry; installing it still needs a verified catalog for it, as every
-  /// target does.
+  /// order, the featured target first. A flavour with a distribution picker
+  /// offers only what `installable` lists: a featured target this build
+  /// can't install is left out, so it is never the hero card and never an
+  /// install that is bound to fail. A single-target flavour offers its own
+  /// target from its own say-so; the Omarchy flavour always builds with
+  /// Omarchy enabled (Package.swift).
   func offered(
     from installable: [DistributionDescriptor],
     registry: [DistributionDescriptor] = DistributionRegistry.all
   ) -> [DistributionDescriptor] {
     var pool = installable
-    if let featuredTarget, !pool.contains(where: { $0.targetID == featuredTarget }),
-      let entry = registry.first(where: { $0.targetID == featuredTarget })
-    {
-      pool.insert(entry, at: 0)
-    }
     guard allowsDistributionPicker else {
+      if let featuredTarget, !pool.contains(where: { $0.targetID == featuredTarget }),
+        let entry = registry.first(where: { $0.targetID == featuredTarget })
+      {
+        pool.insert(entry, at: 0)
+      }
       let soleID = featuredTarget ?? targetOrder?.first
       if let soleID, let sole = pool.first(where: { $0.targetID == soleID }) {
         return [sole]
@@ -298,7 +300,8 @@ struct InstallerFlavour: Sendable, Identifiable {
 extension InstallerFlavour {
   private static func url(_ string: String) -> URL { URL(string: string)! }
 
-  /// Aurora Installer: every distribution, Omarchy featured first.
+  /// Aurora Installer: every distribution, Omarchy featured first when this
+  /// build can install it.
   static let aurora = InstallerFlavour(
     id: .aurora,
     productName: "Aurora Installer",

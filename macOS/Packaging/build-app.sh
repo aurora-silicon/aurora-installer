@@ -170,7 +170,16 @@ if [[ ${AURORA_OFFLINE_BUILD:-0} == "1" && $sealed_catalog_available != "true" ]
 fi
 
 # Catalogs are signed, so refuse mismatched staged resources before building.
-if [[ $AURORA_ENABLE_OMARCHY == "0" ]]; then
+# The app offers Omarchy exactly when it carries Omarchy's verified profile:
+# the Omarchy flavour always enables it (Package.swift), and an enabled
+# Omarchy without its profile could only fail at Install.
+omarchy_profile="$release_directory/Profiles/omarchy-hyprland"
+if [[ $AURORA_ENABLE_OMARCHY == "1" ]]; then
+  [[ -d $omarchy_profile && ! -L $omarchy_profile && -f $omarchy_profile/release.json ]] \
+    || fail "AURORA_ENABLE_OMARCHY=1 requires the omarchy-hyprland profile"
+else
+  [[ $AURORA_FLAVOUR != "omarchy" ]] \
+    || fail "the Omarchy flavour requires AURORA_ENABLE_OMARCHY=1"
   python3 - "$release_directory" <<'PYPROFILES'
 import json
 from pathlib import Path

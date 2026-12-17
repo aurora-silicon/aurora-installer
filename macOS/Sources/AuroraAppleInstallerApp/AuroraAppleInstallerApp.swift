@@ -325,7 +325,7 @@ struct AuroraAppleInstallerApp: App {
 
   init() {
     let flavour = InstallerFlavour.current
-    let offered = flavour.offered(from: DistributionRegistry.installable)
+    let offered = flavour.offered(from: Self.installable(DistributionRegistry.installable))
     do {
       let launch = try InstallerLaunchSelection(
         arguments: Array(CommandLine.arguments.dropFirst()),
@@ -342,6 +342,15 @@ struct AuroraAppleInstallerApp: App {
       FileHandle.standardError.write(Data("Aurora Installer: \(error)\n".utf8))
       exit(EX_USAGE)
     }
+  }
+
+  /// What this launch can install, before the flavour picks its offer. A
+  /// live launch leaves out every target whose verified release the app
+  /// doesn't carry: preparing it could only fail. The simulation reads no
+  /// release.
+  private static func installable(_ list: [DistributionDescriptor]) -> [DistributionDescriptor] {
+    guard !launchIsSimulated else { return list }
+    return list.filter { LiveInstallerEnvironment.releasedTargetIDs.contains($0.targetID) }
   }
 
   @State private var choosingSystem = true
@@ -374,7 +383,9 @@ struct AuroraAppleInstallerApp: App {
   #endif
   @State private var generation = UUID()
 
-  private var isSimulation: Bool {
+  private var isSimulation: Bool { Self.launchIsSimulated }
+
+  private static var launchIsSimulated: Bool {
     #if AURORA_PLAYGROUND
       return Playground.isSimulating
     #elseif DEBUG
@@ -463,7 +474,7 @@ struct AuroraAppleInstallerApp: App {
         selection: $selection, device: .inspect(isSimulation: isSimulation),
         channel: selectedChannel,
         distributions: InstallerFlavour.current.offered(
-          from: DeveloperMode.distributions(isOn: developerMode))
+          from: Self.installable(DeveloperMode.distributions(isOn: developerMode)))
       ) {
         choosingSystem = false
         generation = UUID()
