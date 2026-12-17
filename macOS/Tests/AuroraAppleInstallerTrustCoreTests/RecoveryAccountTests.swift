@@ -397,6 +397,36 @@
           read: { ["generateduid": [id], "ShadowHashData": hashes] }, pause: {}))
     }
 
+    func testPasswordSetFailureReportsOnlyKnownDirectoryServicesMarkers() throws {
+      XCTAssertNil(
+        RecoveryAccountInstaller.passwordSetFailure(status: 0, output: "New Password:"))
+      let denied = try XCTUnwrap(
+        RecoveryAccountInstaller.passwordSetFailure(
+          status: 1,
+          output: """
+            New Password: fixture-secret
+            Permission denied. Please enter user's old password:
+            <dscl_cmd> DS Error: -14090 (eDSAuthFailed)
+            """))
+      XCTAssertTrue(denied.message.contains("exit 1, Directory Services: eDSAuthFailed"))
+      XCTAssertTrue(denied.message.contains("old password requested"))
+      XCTAssertFalse(denied.message.contains("fixture-secret"))
+
+      let rejected = try XCTUnwrap(
+        RecoveryAccountInstaller.passwordSetFailure(
+          status: 0, output: "New Password: fixture-secret\npasswd: DS error: eDSOperationFailed"))
+      XCTAssertTrue(rejected.message.contains("exit 0, Directory Services: eDSOperationFailed"))
+      XCTAssertTrue(rejected.message.contains("new password requested"))
+      XCTAssertFalse(rejected.message.contains("fixture-secret"))
+
+      let unknown = try XCTUnwrap(
+        RecoveryAccountInstaller.passwordSetFailure(
+          status: 1, output: "DS Error: -12345 (fixture-secret)"))
+      XCTAssertTrue(unknown.message.contains("unclassified, no recognized password prompt"))
+      XCTAssertFalse(unknown.message.contains("fixture-secret"))
+      XCTAssertFalse(unknown.message.contains("-12345"))
+    }
+
     func testRecoveryOwnerMustMatchTheRecordedAPFSUserExactlyOnce() {
       let account = RecoveryAccountRecord(
         target: target, username: "fixture_owner", generatedUID: UUID().uuidString,

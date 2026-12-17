@@ -123,6 +123,8 @@ Step 2 enrolls startup software using the explicitly bound existing macOS owner.
 
 Restart rechecks any started account’s finalized state and live APFS ownership. If another volume is the default, Startup Disk is available for selection after that check. If an older receipt has no record of APFS password verification, reopen the account form and enter its password to verify it. Both first-token issuance for an offline Data volume and login to paired Recovery with the resulting account require Apple silicon hardware qualification.
 
+If setting the password fails in paired Recovery, leave macOS installed and save the `-passwd` line from Window → Installer Log. It reports the command’s exit status, a recognized Directory Services error, and whether the command requested an old or new password. It does not include the password or the command’s raw output.
+
 The first-stage engine reads back the selected APFS volume group after `bless`. The macOS shutdown handoff also verifies that the target group remains selected. A successful process exit without the expected selection cannot complete the handoff.
 
 The welcome screen retains a small text attribution without an Aurora logo. The Aurora banner and Kanagawa volume artwork are independent. AppKit owns the outer rounding with hidden title bar and standard window controls; Command-Q quits.

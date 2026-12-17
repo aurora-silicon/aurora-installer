@@ -364,17 +364,52 @@ public enum RecoveryAccountInstaller {
         Thread.sleep(forTimeInterval: 0.2)
         continue
       }
+      if args.first == "-passwd" {
+        if let failure = passwordSetFailure(status: result.status, output: output) {
+          throw failure
+        }
+        return output
+      }
       guard result.status == 0, !output.contains("DS Error:"), !output.contains("failed."),
         !output.contains("Invalid Path")
       else {
-        let detail = args.first == "-passwd" ? "" : " " + String(output.prefix(250))
         throw AccountSetupFailure(
-          "The target account database could not complete \(args.first ?? "authentication").\(detail)"
+          "The target account database could not complete \(args.first ?? "authentication"). "
+            + String(output.prefix(250))
         )
       }
       return output
     }
     throw AccountSetupFailure("The native account database did not become ready.")
+  }
+
+  static func passwordSetFailure(status: Int32, output: String) -> AccountSetupFailure? {
+    guard
+      status != 0 || output.localizedCaseInsensitiveContains("DS Error:")
+        || output.contains("failed.") || output.contains("Invalid Path")
+    else { return nil }
+    // Report only fixed markers: native password commands can echo their input.
+    let errors = [
+      "eDSUnknownNodeName", "eDSAuthFailed", "eDSAuthMethodNotSupported", "eDSPermissionError",
+      "eDSInvalidRecordType", "eDSRecordNotFound", "eDSAuthPasswordQualityCheckFailed",
+      "eDSOperationFailed",
+    ]
+    let directoryError =
+      errors.first { output.contains("(\($0))") || output.contains("DS error: \($0)") }
+      ?? "unclassified"
+    let prompt: String
+    if output.localizedCaseInsensitiveContains("enter user's old password:") {
+      prompt = "old password requested"
+    } else if output.localizedCaseInsensitiveContains("new password:") {
+      prompt = "new password requested"
+    } else {
+      prompt = "no recognized password prompt"
+    }
+    return AccountSetupFailure(
+      "The target account database could not complete -passwd "
+        + "(exit \(status), Directory Services: \(directoryError), \(prompt)). "
+        + "Keep macOS installed; the recovery account is not ready."
+    )
   }
 
   static func authenticate(_ ctx: Context, _ username: String, _ password: Data) throws -> Bool {
