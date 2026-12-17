@@ -133,6 +133,10 @@ delete_loop
 # the installed hooks still choose the disk, ESP and root themselves.
 prefix=$work/runtime
 make -s -C "$here" install PREFIX="$prefix" PYTHON="$(command -v python3)"
+# The disposable integration fixture exercises the feature as it behaves once
+# the production Remove macOS gate is enabled.
+sed -i 's/^REMOVE_MACOS_ENABLED = False$/REMOVE_MACOS_ENABLED = True/' \
+  "$prefix/lib/aurora-whole-disk/aurora_whole_disk.py"
 sed -i 's# "\$@"$# --chosen /etc/aurora-vm-test/chosen "\$@"#' "$prefix/bin/aurora-whole-disk"
 cat > "$work/hook-probe.sh" <<'SH'
 if grep -q " /sysroot " /proc/mounts || [[ -e /dev/mapper/aurora-vm-root ]]; then

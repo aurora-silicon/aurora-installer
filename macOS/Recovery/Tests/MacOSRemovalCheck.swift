@@ -479,10 +479,24 @@ import Foundation
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
     precondition(linux["boot_mode"] as? String == "dual_boot" && linux["one_shot_initramfs"] == nil)
+    precondition(MacOSRemoval.initramfsRootFits(journal))
     let single = MacOSRemoval.linuxRecord(roundTrip, bootMode: .singleBoot)
     precondition(
       single["boot_mode"] as? String == "single_boot"
         && single["one_shot_initramfs"] as? Bool == true)
+    var largeRoot = roundTrip
+    largeRoot["kept"] = (roundTrip["kept"] as! [[String: Any]]).map { part in
+      var part = part
+      if part["uuid"] as? String == root {
+        part["size"] = UInt64(43_972_388 * 4096)
+      }
+      return part
+    }
+    let largeSingle = MacOSRemoval.linuxRecord(largeRoot, bootMode: .singleBoot)
+    precondition(
+      largeSingle["boot_mode"] as? String == "single_boot"
+        && largeSingle["one_shot_initramfs"] == nil
+        && largeSingle["initramfsFallback"] as? String == "root-too-large")
     for (change, why) in [
       (["phase": "deletin"], "unreadable"), (["espUUID": boot], "another installation"),
       (["installationStoreUUID": root], "another startup container"),

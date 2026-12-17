@@ -720,7 +720,7 @@ class Initramfs(unittest.TestCase):
             kernel_parts=lambda disk: {wd.partnum(p["node"]): (p["start"], p["size"])
                                        for p in self.gpt["parts"]},
             kernel_sync=mock.DEFAULT, initramfs_filesystem=lambda node: "ext4",
-            initramfs_grow=mock.DEFAULT)
+            initramfs_grow=mock.DEFAULT, require_enabled=lambda: None)
         self.mocks = patches.start()
         self.addCleanup(patches.stop)
 
@@ -783,7 +783,15 @@ class Initramfs(unittest.TestCase):
         self.assertIn(f"{self.root['node']} doesn't read as the copy after the switch", message)
         self.assertEqual(len(self.edits), 4)
         self.assertEqual(wd.read_record(self.path), self.record)
-        self.assertEqual(wd.read_record(self.done)["phase"], "moving")
+        faulted = wd.read_record(self.done)
+        self.assertEqual(faulted["phase"], "moving")
+        self.assertEqual(faulted["fault"], "post-switch-mismatch")
+        self.mocks["initramfs_grow"].assert_not_called()
+        edits = len(self.edits)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), edits)
         self.mocks["initramfs_grow"].assert_not_called()
 
     def test_resumes_after_copy_switch_or_growth_failure(self):
@@ -816,14 +824,19 @@ class Initramfs(unittest.TestCase):
         if point == fail:
             raise wd.Refusal(f"Interrupted at {point}")
 
-    def test_refuses_copy_that_overlaps_old_root(self):
+    def test_large_root_falls_back_to_userland_claim(self):
         self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
         self.gpt["parts"][-1]["start"] = 16385 * MIB
         rc, message = self.run_initramfs()
-        self.assertEqual(rc, 2, message)
-        self.assertIn("no overlapping copy", message)
+        self.assertEqual(rc, 0, message)
+        self.assertIn("falls back to the userland move and claim", message)
         self.assertEqual(self.copies, [])
+        self.assertEqual(self.edits, [])
         self.assertFalse(os.path.exists(self.done))
+        record = wd.read_record(self.path)
+        self.assertEqual(record["boot_mode"], "single_boot")
+        self.assertFalse(record["one_shot_initramfs"])
+        self.assertEqual(record["initramfsFallback"], "root-too-large")
 
 
 class RawGpt(unittest.TestCase):
@@ -1266,7 +1279,8 @@ class SmallChecks(unittest.TestCase):
         self.assertFalse(wd.REMOVE_MACOS_ENABLED)
         with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
             wd.require_enabled()
-        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"]):
+        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"], ["initramfs"],
+                     ["thaw"]):
             err = io.StringIO()
             with self.subTest(argv=argv), contextlib.redirect_stderr(err):
                 rc = wd.main(argv)
