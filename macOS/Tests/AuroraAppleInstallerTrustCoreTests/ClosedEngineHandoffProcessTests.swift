@@ -376,7 +376,12 @@
         attributes: [.posixPermissions: 0o700]
       )
 
-      let metadata = Data("metadata".utf8)
+      // The builder reads the release's one full-OS template (a Linux one here).
+      let metadata = Data(
+        """
+        {"os_list":[{"\(PublishedContractNames.osTargetKey)":\
+        "\(PublishedContractNames.fullOSTarget)","layout_kind":"fedora-btrfs-v1"}]}
+        """.utf8)
       let payload = Data("payload".utf8)
       let restoreImageBytes = Data("signed decoder".utf8)
       let restoreImage = root.appendingPathComponent("Helpers/\(RestoreImageHelper.fileName)")
