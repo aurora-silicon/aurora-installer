@@ -109,6 +109,22 @@ class FixtureTests(unittest.TestCase):
         for machine in MACHINES.values():
             self.assertIn(machine['soc'], CONSTRAINTS['chip_ids'])
 
+    def test_expected_cells_cover_the_default_matrix(self):
+        expected = json.loads((HERE / 'fixtures/expected.json').read_text())['cells']
+        keys = [f"{machine['name']}/{mode}/{distro}" for machine in MACHINES.values()
+                for mode in conformance.MODES for distro in conformance.DISTROS]
+        self.assertCountEqual(keys, expected.keys())
+
+    def test_m3_max_dry_run_inputs(self):
+        for board in ('j514c', 'j516c'):
+            machine = MACHINES[board + '-synthetic']
+            for mode in ('fresh', 'side-by-side'):
+                with self.subTest(board=board, mode=mode):
+                    request = conformance.swift_machine(machine, mode, CONSTRAINTS)
+                    self.assertEqual(request['deviceIdentifier'], 'apple,' + board)
+                    self.assertEqual(request['hardware']['chipID'], 0x6031)
+                    self.assertEqual(request['hardware']['macOSVersion'], '27.2')
+
     def test_fresh_mode_keeps_only_macos(self):
         for name, machine in MACHINES.items():
             if not machine['disk']:

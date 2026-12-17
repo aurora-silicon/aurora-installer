@@ -1,5 +1,53 @@
 {
  "cells": {
+  "j514c-synthetic/fresh/arch": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j514c-synthetic/fresh/fedora": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j514c-synthetic/fresh/nixos": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j514c-synthetic/side-by-side/arch": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j514c-synthetic/side-by-side/fedora": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j514c-synthetic/side-by-side/nixos": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/fresh/arch": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/fresh/fedora": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/fresh/nixos": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/side-by-side/arch": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/side-by-side/fedora": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
+  "j516c-synthetic/side-by-side/nixos": {
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
+  },
   "j575d-synthetic/fresh/arch": {
    "failing": [],
    "verdict": "UNTESTED-ON-HW"
