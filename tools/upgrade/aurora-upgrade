@@ -1451,8 +1451,8 @@ class Upgrade:
     def journal_digest(self):
         return hashlib.sha256(self.read_journal()).hexdigest()
 
-    def legacy_selection(self, state):
-        """Older full upgrades saved names but no policy digest or fallback group."""
+    def bind_legacy_recovery(self, state):
+        """Pin the first observation for retries. Older records cannot prove prior identity."""
         try:
             current = self.get_default_volume()
         except (Stop, UnicodeError) as e:
@@ -1462,13 +1462,18 @@ class Upgrade:
         elif (current != state["original_default"] or not state["switched_default"]
               or state["retired_policy"]):
             raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
-        return current
+        retired, digest = self.read_policy()
+        journal = self.read_journal(allow_missing=True)
+        if retired != state["retired_policy"] or (retired and journal is None):
+            raise Stop("Cannot confirm the legacy policy and journal. Keep the backups and do not restart.")
+        state.update(group=self.group, source_firmware=self.old, policy_digest=digest)
+        if journal is not None:
+            state["journal_digest"] = hashlib.sha256(journal).hexdigest()
+        if retired:
+            state["policy_action"] = "retired"
+        self.save_state(state)
 
     def rollback_needed(self, state):
-        if "policy_digest" not in state:
-            self.legacy_selection(state)
-            self.reserve_startup_restore(state)
-            return True
         journal = self.read_journal(allow_missing=True)
         if journal is None:
             # A lost final reply is possible. Only perform read-only verification.
@@ -1511,18 +1516,8 @@ class Upgrade:
             state.pop("policy_action")
             state["retired_policy"] = False
             self.save_state(state)
-        elif state.get("retired_policy"):
-            # Compatibility with state written before durable rename intents.
-            self.legacy_selection(state)
-            if self.run("policy-restore", "--commit"):
-                raise Stop("could not restore the old startup policy; do not restart; "
-                           f"the backups are in {self.backups}")
-            state["retired_policy"] = False
-            self.save_state(state)
 
     def check_restored_policy(self, state):
-        if "policy_digest" not in state:
-            return
         current = None if state.get("stage_only") else self.get_default_volume()
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
@@ -1534,8 +1529,6 @@ class Upgrade:
             self.check_fallback(state)
 
     def verify_rollback(self, state):
-        if "policy_digest" not in state:
-            return
         # rollback also returns success when its journal is missing. Read the
         # resulting firmware and both policy bindings before changing the default.
         self.check_restored_policy(state)
@@ -1591,20 +1584,18 @@ class Upgrade:
         # The last startup selection write can fail or lose its reply.
         # Record verified completion first so retry cannot undo a later update.
         self.verify_rollback(state)
-        if "policy_digest" in state and not state.get("rollback_verified"):
+        if not state.get("rollback_verified"):
             state["rollback_verified"] = True
             self.save_state(state)
-        current = None if "policy_digest" in state else self.legacy_selection(state)
         original = state.get("original_default")
         if state.get("switched_default") and original:
             # Also cover recovery records written before the marker existed.
             self.reserve_startup_restore(state)
-            if state.get("rollback_verified"):
-                current = self.get_default_volume()
-                if current not in (state.get("fallback"), original):
-                    raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
-                if current == state.get("fallback"):
-                    self.check_fallback(state)
+            current = self.get_default_volume()
+            if current not in (state.get("fallback"), original):
+                raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
+            if current == state.get("fallback"):
+                self.check_fallback(state)
             self.check_startup_target(original, self.group, original=True)
             if current != original:
                 try:
@@ -1744,6 +1735,8 @@ class Upgrade:
                 raise Stop("Inconsistent recovery record. Keep the backups and do not restart.")
             self.finish_rollback(state)
             return 0
+        if "policy_digest" not in state:
+            self.bind_legacy_recovery(state)
         if "policy_action" not in state and not state.get("retired_policy"):
             self.check_restored_policy(state)
         self.restore_policy(state)

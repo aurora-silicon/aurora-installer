@@ -1904,6 +1904,54 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(env.events, expected)
                     self.assertEqual(env.default_vol, "Macintosh HD" if change in ("alias", "unreadable") else "Third")
 
+    def test_legacy_retry_checks_the_first_observed_journal_and_policy(self):
+        for case in ("replaced", "lost reply", "policy changed", "bad readback", "missing"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                path = env.backup_dir / f"{CONTAINER}-state.json"
+                state = json.loads(path.read_text())
+                for key in ("policy_action", "policy_digest", "journal_digest", "group",
+                            "source_firmware", "fallback_group"):
+                    del state[key]
+                path.write_text(json.dumps(state))
+                env.events.clear()
+                if case == "missing":
+                    env.journal.unlink()
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+                    self.assertTrue(path.exists())
+                    continue
+                run = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    result = run(cmd, **kw)
+                    if cmd[1] == "rollback":
+                        raise KeyboardInterrupt
+                    return result
+
+                with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(KeyboardInterrupt):
+                    self._run(env, ["--cancel"])
+                env.events.clear()
+                if case == "replaced":
+                    env.journal.write_bytes(b"another transaction")
+                elif case == "policy changed":
+                    env.policy_tree = policy_tree(content="b")
+                elif case == "bad readback":
+                    env.rollback_report = ""
+                if case == "lost reply":
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.events, [("bless-set", "Aurora")])
+                    self.assertFalse(path.exists())
+                else:
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+                    self.assertTrue(path.exists())
+                    if case == "replaced":
+                        self.assertEqual(env.journal.read_bytes(), b"another transaction")
+
     def test_legacy_state_still_cancels_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
