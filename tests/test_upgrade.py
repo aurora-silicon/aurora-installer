@@ -1423,6 +1423,56 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(state.read_bytes(), before)
                 self.assertEqual(env.default_vol, "Macintosh HD")
 
+    def test_cancel_rechecks_fallback_group_and_aliases(self):
+        for phase in ("retired", "verified"):
+            for change in ("renamed", "replaced", "alias", "listed"):
+                with self.subTest(phase=phase, change=change), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, [])
+                    if phase == "verified":
+                        env.set_boot_fail_on.add("Aurora")
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                        env.set_boot_fail_on.clear()
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    saved = record.read_bytes()
+                    info, volumes = env.info.copy(), env.volumes
+                    if change == "renamed":
+                        env.info["macos"] = volume_info("New name", MAC_GROUP, sealed=True)
+                    elif change == "replaced":
+                        env.info["macos"] = volume_info("Macintosh HD", OTHER_GROUP, sealed=True)
+                    elif change == "alias":
+                        env.info[str(env.stub_img)] += volume_info("macintosh hd", VGID, role="data")
+                    else:
+                        env.volumes += "3) MACINTOSH HD\n"
+                    env.events.clear()
+                    with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(record.read_bytes(), saved)
+                    self.assertEqual(env.journal.exists(), phase == "retired")
+                    env.info, env.volumes = info, volumes
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertFalse(record.exists())
+
+    def test_fallback_alias_appearing_during_staging_prevents_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            run = env.fake_run
+
+            def add_alias(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[1] == "update-firmware":
+                    env.info[str(env.stub_img)] += volume_info("MACINTOSH HD", VGID, role="data")
+                return result
+
+            with mock.patch.object(env, "fake_run", add_alias), self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                self._run(env, [])
+            self.assertEqual(env.events, [("stub", "update-firmware")])
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events[-1], ("stub", "rollback"))
+
     def test_cancel_rechecks_startup_name_before_selection_and_cleanup(self):
         for change in ("listed", "alias", "replaced", "already selected", "after write"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:

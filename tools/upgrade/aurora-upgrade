@@ -969,7 +969,7 @@ class Upgrade:
         if systems.get(self.name) != [self.group] or aliases[self.name.casefold()] != {self.group}:
             raise Stop("cannot identify the booted stub uniquely by name and group. Nothing was changed.")
         allowed = (policy_groups(listing) & candidates) - {self.group}
-        return {name for name, groups in systems.items()
+        return {name: groups[0] for name, groups in systems.items()
                 if len(groups) == 1 and groups[0] in allowed and aliases[name.casefold()] == set(groups)}
 
     def set_default_volume(self, name):
@@ -1028,9 +1028,11 @@ class Upgrade:
         if not self.stage_only:
             self.default = self.get_default_volume()
             volumes = self.list_volumes()
+            eligible = self.eligible_fallbacks()
             self.fallback, self.switch_default = select_fallback(
-                self.name, self.default, volumes, self.requested_fallback, eligible=self.eligible_fallbacks()
+                self.name, self.default, volumes, self.requested_fallback, eligible=eligible
             )
+            self.fallback_group = eligible[self.fallback]
             mode = "temporary default during Recovery" if self.switch_default else "already default"
             print(f'Fallback volume  "{self.fallback}" ({mode})')
 
@@ -1478,6 +1480,7 @@ class Upgrade:
                 or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
                 or self.get_default_volume() != state.get("fallback")):
             raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
+        self.check_fallback(state)
         if retired and state["policy_action"] == "check":
             raise Stop("Another operation set aside the startup policy. Keep the fallback selected.")
         return retired
@@ -1505,12 +1508,15 @@ class Upgrade:
     def check_restored_policy(self, state):
         if "policy_digest" not in state:
             return
+        current = None if state.get("stage_only") else self.get_default_volume()
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
-                or (not state.get("stage_only")
-                    and self.get_default_volume() not in (state.get("fallback"), state.get("original_default")))
+                or (not state.get("stage_only") and current not in (state.get("fallback"), state.get("original_default")))
                 or self.read_policy() != (False, state["policy_digest"])):
             raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
+
+        if current is not None and current == state.get("fallback"):
+            self.check_fallback(state)
 
     def verify_rollback(self, state):
         if "policy_digest" not in state:
@@ -1533,26 +1539,38 @@ class Upgrade:
                 or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
             raise Stop("Cannot verify the original firmware after rollback. Keep the backups and do not restart.")
 
-    def check_restore_target(self, original):
+    def check_fallback(self, state):
+        # Older records have a name but no saved group. Still require a unique match.
+        self.check_startup_target(state["fallback"], state.get("fallback_group"))
+
+    def check_startup_target(self, target, expected_group, *, original=False):
         """Bless accepts Data aliases and returns the first matching group."""
-        message = ("Cannot confirm that the original startup name still identifies this volume group. "
+        label = "original startup" if original else "fallback"
+        message = (f"Cannot confirm that the {label} name still identifies its volume group. "
                    f"Do not restart. Keep the recovery record at {self.state_path()}. "
                    f"Check the startup volume names before retrying `{self.cancel_command()}`.")
         try:
-            names = [name for name, _ in self.list_volumes() if name.casefold() == original.casefold()]
+            names = [name for name, _ in self.list_volumes() if name.casefold() == target.casefold()]
+            aliases = set()
             systems = []
             for dev, kind in partitions():
                 if kind != APFS_TYPE:
                     continue
                 for name, group, system, _ in grouped_volumes(out(self.apfuse, "info", dev)):
-                    if name.casefold() == original.casefold() and (dev != self.stub or group != self.group):
-                        raise ValueError("name matches another group")
-                    if system and group == self.group:
-                        systems.append((dev, name))
+                    if name.casefold() == target.casefold():
+                        aliases.add((dev, group))
+                    if system and (group == expected_group or name == target):
+                        systems.append((dev, group, name))
         except (Stop, OSError, ValueError, subprocess.CalledProcessError) as e:
-            raise Stop(message) from e
-        if original != self.name or names != [original] or systems != [(self.stub, original)]:
-            raise Stop(message)
+            raise StartupChanged(message) from e
+        if names != [target] or len(systems) != 1:
+            raise StartupChanged(message)
+        dev, group, name = systems[0]
+        if (name != target or aliases != {(dev, group)}
+                or (expected_group is not None and group != expected_group)
+                or (original and (target != self.name or dev != self.stub))
+                or (not original and group == self.group)):
+            raise StartupChanged(message)
 
     def finish_rollback(self, state):
         # The last startup selection write can fail or lose its reply.
@@ -1568,7 +1586,9 @@ class Upgrade:
             current = self.get_default_volume() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
-            self.check_restore_target(original)
+            if current == state.get("fallback"):
+                self.check_fallback(state)
+            self.check_startup_target(original, self.group, original=True)
             if current != original:
                 try:
                     self.set_default_volume(original)
@@ -1578,7 +1598,7 @@ class Upgrade:
                         f'to "{original}" ({restore_err}). See the recovery state kept '
                         f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
-                self.check_restore_target(original)
+                self.check_startup_target(original, self.group, original=True)
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
                 try:
@@ -1625,6 +1645,8 @@ class Upgrade:
             "switched_default": False,
             "retired_policy": False,
         }
+        if not self.stage_only:
+            state["fallback_group"] = self.fallback_group
         self.save_state(state)
         self.require_default(self.default, staged=True)
         if "state: armed" in self.state and self.run("disarm", "--commit"):
@@ -1657,6 +1679,7 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.require_default(self.default, staged=True)
+                self.check_fallback(state)
                 self.set_default_volume(self.fallback)
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
