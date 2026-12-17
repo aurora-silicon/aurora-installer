@@ -40,10 +40,10 @@ install (macOS app or Recovery)        first boot (OOBE)              later
 
 ### The temporary secret T
 
-- 32 random bytes from the installer's system random source, encoded as 52 base32 characters (a valid APFS passphrase, 256 bits). It is generated once per installation and stored in the install journal's private section only until the hand-over copy is written and verified.
+- 32 random bytes from the installer's system random source, encoded as 52 base32 characters (a valid APFS passphrase, 256 bits). It is generated once per installation and never written to the install journal: APFS local snapshots on the macOS side could keep a journal copy after it was removed. A resumed install that finds the owner already created but no verified hand-over copy rotates the owner's password to a fresh T (authorized by the macOS owner, flow A) instead of reading an old one back.
 - It authorizes exactly one account (the new machine owner), on exactly one Mac. A copy of T is useless on another Mac, because the owner record it unwraps exists only in this stub's keybag. That makes it machine-bound without extra work.
 - Single use: first-boot setup uses T once, as the old password in the password change. After that T opens nothing.
-- It is wiped right after the hand-over (see "Storage options").
+- Its copies are deleted right after the hand-over (see "Storage options"). Deletion is not erasure on an SSD or on copy-on-write Btrfs, and old blocks may survive. The guarantee is that T is dead: after the hand-over it no longer unwraps any owner record, so a surviving copy opens nothing.
 
 ## Flows
 
@@ -65,7 +65,7 @@ install (macOS app or Recovery)        first boot (OOBE)              later
 3. The stub's first LocalPolicy and the Stage 1 enrolment are authorized as `aurora-owner`, with the installer supplying T to `bless`/`bputil` itself. The person never sees T. **Unproven** (depends on step 2).
 4. T goes into hand-over storage; first boot continues as in flow A.
 
-If step 2 fails on hardware (no first token without Setup Assistant), flow B cannot create an owner, and Aurora-only installs from Recovery stay at "No machine owner" until Apple's model gives us a way. Flow A does not depend on flow B.
+If step 2 fails on hardware (no first token without Setup Assistant), flow B cannot create an owner, and Aurora-only installs from Recovery stay at "No machine owner" until Apple's model gives us a way. Flow A does not depend on flow B. Until the first-token row passes, the Recovery installer's completion screen says plainly that this installation has no machine owner and won't be able to take stub or firmware upgrades, so nobody finds out on upgrade day.
 
 ### C. A Mac that is already installed (migration)
 
@@ -75,12 +75,13 @@ The upgrade tool (`aurora-stub upgrade-stub`, owned by UPGRADE-FLOW) already use
 
 This reuses the disk-password hand-over the first-boot setup already has. That setup already captures the password the person sets in Plasma Setup, GNOME Initial Setup or the text wizard, through `pam_exec ... expose_authtok aurora-password-hook` on the greeter's first sign-in, and uses it to rekey the disk. The machine owner is one more consumer of that same moment:
 
-1. The initrd (same place as the install-ids hand-over) moves T from the ESP into `/var/lib/aurora/firstboot/owner-secret` on the encrypted root (0600, root, SELinux label of the first-boot state), syncs, then overwrites and deletes the ESP copy. From then on T exists only inside the encrypted root.
+1. If the root is encrypted, the initrd (same place as the install-ids hand-over) moves T from the ESP into `/var/lib/aurora/firstboot/owner-secret` on the encrypted root (0600, root, SELinux label of the first-boot state), syncs, then deletes the ESP copy. If the person declined encryption (the existing `declined` state), T stays on the ESP until the hand-over, because a plaintext Btrfs root is no better than the ESP and moving it would only add a copy. Either way the window ends at the hand-over.
 2. When the hook receives the owner's password (first graphical sign-in, or the text wizard), `aurora-firstboot` runs the owner hand-over before it retires the temporary disk key:
    - change the owner's password from T to the new password (old T, new password: enclave-mediated rewrap of the KEK record, written from Linux). **Unproven**: Linux has done the owner proof and keybag writes, but not a password change. The step is resumable: before and after the change, it checks which of T or the new password passes the owner proof.
    - rename the owner: rewrite the username in the stub's Preboot records and in the stub Data's directory record, keeping the GeneratedUID. Recovery and `bputil -u` then offer the Linux username. **Unproven** on writes to the stub's Data directory from Linux; Preboot record writes from Linux are **proven** (apfs#81).
-   - prove the result: the owner proof passes with the new password and fails with T; the Preboot records name the new username; `listUsers` equivalent shows exactly one owner with that GeneratedUID.
-   - write the UID map, then destroy T (overwrite, unlink, sync).
+   - check the owner set before changing anything: the stub keybag must hold exactly the expected KEK records (the macOS owner in flow A, plus `aurora-owner`, and nothing else) and the Preboot records must list exactly those accounts. Anyone who held T before the hand-over could have authorized an extra owner (Startup Disk "Authorize Users…" in the stub's 1TR, or the enclave call), and that owner would outlive T. Any extra record or name is treated as tampering: the hand-over stops with one line ("This Mac's owner list was changed before setup finished; Aurora did not link your account. See <doc link>."), T is kept so nothing is lost, and nothing is linked silently.
+   - prove the result: the owner proof passes with the new password and fails with T; the Preboot records name the new username; the keybag still holds exactly the expected records, now with the renamed owner.
+   - write the UID map, then delete T and sync (T is already dead at this point, see above).
 3. If the enclave refuses or a write fails, T is kept and the setup reports one line ("Aurora could not link your account to the Mac's owner; it will try again at the next sign-in") and retries at the next sign-in. The disk rekey is independent and is not blocked by this.
 4. Fallback if the Linux password change is not possible at all (A.3(b)-style enclave call refused): the next Recovery visit (the next upgrade trip) does it with Apple's own `diskutil apfs changePassphrase <stub Data> -user <GeneratedUID>`, old T (read from hand-over storage the initrd left for Recovery, see options) and the new password typed once in the enrol runner's prompt. T then stays stored until that visit, which is a longer exposure; this fallback needs Ryan's explicit OK.
 
@@ -88,25 +89,25 @@ This reuses the disk-password hand-over the first-boot setup already has. That s
 
 | distribution | account created by | where the password is captured | hook mechanism | notes |
 |---|---|---|---|---|
-| Fedora (GNOME / KDE) | GNOME Initial Setup / Plasma Setup | first `gdm-password` / `plasmalogin` / `sddm` sign-in | existing `pam_exec expose_authtok` line in the greeter's PAM file; plus `password optional pam_aurora_owner.so` in `system-auth`/`password-auth` (authselect: a custom profile feature, not a hand edit) | SELinux: the hook runs in the existing `aurora_firstboot` unconfined service domain; the owner tool gets a type with access to `/dev/sep-*` only |
-| Arch / Omarchy | text wizard, or Omarchy's own setup | text wizard directly; else first greeter sign-in | `/etc/pam.d/system-auth` password stack | Omarchy's installer writes its own account; it must leave the PAM line in place (coordinate with omarchy-aurora; no changes to sunset omarchy-mac) |
-| Debian / Ubuntu | gnome-initial-setup / oem-config | first `gdm-password` sign-in | `pam-auth-update` profile `/usr/share/pam-configs/aurora-owner` | oem-config sets the password through `chpasswd` (no old password needed): at that point the old password is T and is known, so this is fine |
+| Fedora (GNOME / KDE) | GNOME Initial Setup / Plasma Setup | first `gdm-password` / `plasmalogin` / `sddm` sign-in | existing `pam_exec expose_authtok` line in the greeter's PAM file; for later changes `password optional pam_aurora_owner.so use_authtok` in the service files (`passwd`, `gdm-password`, `kde`/`plasmalogin`) after `password substack system-auth`, where Fedora puts `pam_gnome_keyring.so`; never inside `system-auth`, where `password sufficient pam_unix.so` returns before it | SELinux: the hook runs in the existing `aurora_firstboot` unconfined service domain; the owner tool gets a type with access to `/dev/sep-*` only |
+| Arch / Omarchy | text wizard, or Omarchy's own setup | text wizard directly; else first greeter sign-in | service files after `password include system-auth`, with `pam_unix` in `system-auth` changed from `required` to `[success=ok default=die]` so a failed change never reaches the owner module (a `required` failure still runs later modules) | Omarchy's installer writes its own account; it must leave the PAM line in place (coordinate with omarchy-aurora; no changes to sunset omarchy-mac) |
+| Debian / Ubuntu | gnome-initial-setup / oem-config | first `gdm-password` sign-in | `pam-auth-update` profile `/usr/share/pam-configs/aurora-owner` placed after `pam_unix` in `common-password`, which already jumps over the following modules to `pam_deny` when `pam_unix` fails (`[success=1 default=ignore]`); the profile's position is set with its `Priority` | oem-config sets the password through `chpasswd` (no old password needed): at that point the old password is T and is known, so this is fine |
 | NixOS | declared in the configuration, or the text wizard | text wizard; with `mutableUsers = false` a declared `hashedPassword` never passes through PAM | NixOS module option `aurora.machineOwner.enable` adds the PAM lines to `security.pam.services.passwd`/`chpasswd` and the greeters | a declared password change arrives with no plaintext: the module refuses `mutableUsers = false` together with the machine owner, or the owner is linked once by `aurora-stub owner link` interactively |
 
 ## After setup: following the account
 
 ### Password changes
 
-A small PAM module, `pam_aurora_owner.so`, sits in the `password` stack after `pam_unix` (type `password optional`). In the `PAM_UPDATE_AUTHTOK` phase, and only if `pam_unix` succeeded, it reads `PAM_OLDAUTHTOK` and `PAM_AUTHTOK` and passes both, over a root-only socket with `SO_PEERCRED` checks, to `aurora-ownerd`. The daemon is socket-activated, root-only, and has no network access. It changes the owner's password with the same resumable steps as first boot. It never logs, stores or passes on either password: they stay in locked memory and are cleared after use. `passwd`, GNOME Settings and KDE's user module all go through PAM `chauthtok` for a user changing their own password, so all of them are covered.
+A small PAM module, `pam_aurora_owner.so` (type `password optional`), runs only after the Linux password has actually changed. A module can't observe whether `pam_unix` succeeded, so this comes from where it sits and the control flags around it (per-distribution table above), never from module logic. Each distribution's integration gets a row proving the module runs on success and does not run when the change fails (a password rejected by pwquality, a wrong old password). In the `PAM_UPDATE_AUTHTOK` phase it reads `PAM_OLDAUTHTOK` and `PAM_AUTHTOK` and passes both, over a root-only socket with `SO_PEERCRED` checks, to `aurora-ownerd`. The daemon is socket-activated, root-only, and has no network access. It changes the owner's password with the same resumable steps as first boot. It never logs, stores or passes on either password: they stay in locked memory and are cleared after use. `passwd`, GNOME Settings and KDE's user module all go through PAM `chauthtok` for a user changing their own password, so all of them are covered.
 
 Gaps, each with a defined result:
-- **Admin reset without the old password** (`passwd user` as root, `chpasswd`, AccountsService "set password" by an admin, `usermod -p`): no old password, so the KEK record cannot be rewrapped. The owner keeps its previous password. The module marks the owner "out of sync" in the UID map, and the person sees one line at their next sign-in and in `aurora-stub owner list`: "Your Mac owner password is still your previous password. Run `aurora-stub owner sync` to update it." `sync` asks for the previous password once.
+- **Admin reset without the old password** (`passwd user` as root, `chpasswd`, AccountsService "set password" by an admin, `usermod -p`): no old password, so the KEK record cannot be rewrapped. The owner keeps its previous password. The module marks the owner "out of sync" in the UID map, and the person sees one line at their next sign-in and in `aurora-stub owner list`: "Your Mac owner password is still your previous password. Run `aurora-stub owner sync` to update it." `sync` asks for the previous password once. An admin reset often happens because that password was forgotten, so the message also says the way out: "If you don't remember it, another owner can run `aurora-stub owner link` for you; with no other owner, stub and firmware upgrades will not be possible." With another owner, `unlink` and `link` replace the stale owner. With none it is the same dead end as no owner, and the person learns that now, not on upgrade day.
 - **Lost both passwords:** that owner is unusable. Another owner, if one exists, still works. Otherwise the result is the one-line refusal; there is no recovery.
 - **systemd-homed / LDAP / SSSD accounts:** not supported as machine owners in the first version; `link` refuses them by name.
 
 ### Username changes
 
-`usermod -l` and AccountsService renames do not pass through PAM. A systemd path unit on `/etc/passwd` runs `aurora-stub owner sync --names`, which compares each UID in the UID map with its current name and rewrites the owner's username in the stub's Preboot and directory records (no password needed; the KEK record is keyed by GeneratedUID). A deleted Linux account leaves its owner in place and marks it "orphaned" in `owner list`; only `unlink` removes owners.
+`usermod -l` and AccountsService renames do not pass through PAM. A systemd path unit on `/etc/passwd` runs `aurora-stub owner sync --names`. The unit also fires for every `useradd` and package-created system user, so `sync --names` touches only UIDs in the UID map, does nothing when their names are unchanged, and is idempotent. If the new name collides with another account on the stub (Recovery lists owners by name), it changes nothing, marks the owner "name conflict" in `owner list` and says so in one line; the old name keeps working. Otherwise it compares each mapped UID with its current name and rewrites the owner's username in the stub's Preboot and directory records (no password needed; the KEK record is keyed by GeneratedUID). A deleted Linux account leaves its owner in place and marks it "orphaned" in `owner list`; only `unlink` removes owners.
 
 ### `aurora-stub owner` commands
 
@@ -128,6 +129,8 @@ Gaps, each with a defined result:
 
 Mitigations that apply to the recommended option: T is 256-bit random and single use; it unwraps only this stub's `aurora-owner` record; the file is written last in the install and verified by read-back with a receipt (as `aurora/install-ids`); the initrd treats a T whose owner proof fails as absent (log + ignore, as it does for a stale `install-ids`); and the first boot destroys it. If the Mac is never booted into Linux, T stays on the ESP; `aurora-stub owner list` from any later Linux boot and the installer's completion screen both say so.
 
+The pre-hand-over window is also why first boot checks the owner set, not just the one owner: whoever holds T can add an owner that outlives T, and the check in "First boot" refuses to link in that case.
+
 Measured boot: T is not measured. Binding it to a Stage 1/2 measurement would need a sealing key at install time, and the macOS app has none. Not proposed for the first version.
 
 ## Threat model
@@ -136,7 +139,7 @@ Measured boot: T is not measured. Binding it to a Stage 1/2 measurement would ne
 |---|---|---|
 | Remote attacker on Linux, no root | cannot read the ESP file where the ESP is mounted root-only (`umask=0077`, the default on our images), cannot reach `/dev/sep-*` | cannot change the owner without the person's current password |
 | Local root on Linux | can read T and act as owner until the hand-over; root can already capture the person's password at their next `sudo`, so this adds little | cannot authorize policy changes without the password; can capture it at the next password change, as root can already capture any password |
-| Physical access, Mac off | reads T from the ESP, boots the stub's 1TR, authorizes a policy change as `aurora-owner` (for example lowering security) | needs the person's password |
+| Physical access, Mac off | reads T from the ESP, boots the stub's 1TR, authorizes a policy change as `aurora-owner` (for example lowering security), or authorizes an extra owner that would outlive T | needs the person's password; an extra owner added before the hand-over is caught by the owner-set check and blocks the link |
 | Other macOS user on the same Mac | reads T from the ESP (FAT is world-readable on macOS) | needs the password |
 | Another Mac | nothing: T unwraps nothing there | nothing |
 
