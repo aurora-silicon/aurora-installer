@@ -1464,6 +1464,39 @@ class FlowTests(unittest.TestCase):
                 env.volumes = "1) Macintosh HD\n2) *Aurora\n"
                 self.assertEqual(self._run(env, ["--check"])[0], 0)
 
+    def test_cleanup_failure_only_offers_retry_with_the_original_record(self):
+        for stage_only in (False, True):
+            for fault in ("unlink", "sync", "missing"):
+                with self.subTest(stage_only=stage_only, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, ["--stage-only"] if stage_only else [])
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    remove = UG.Upgrade.remove_state
+
+                    def fail_cleanup(upgrade, *args):
+                        if fault == "missing":
+                            record.unlink()
+                        method = "fsync" if fault == "sync" else "unlink"
+                        with mock.patch.object(UG.os, method, side_effect=OSError("storage error")):
+                            remove(upgrade, *args)
+
+                    with mock.patch.object(UG.Upgrade, "remove_state", fail_cleanup), self.assertRaises(UG.Stop) as ctx:
+                        self._run(env, ["--cancel"])
+                    message = str(ctx.exception)
+                    self.assertIn(str(record), message)
+                    self.assertIn("verified", message)
+                    self.assertIn("Keep the backups", message)
+                    self.assertEqual(record.exists(), fault == "unlink")
+                    self.assertEqual("--cancel" in message, fault == "unlink")
+                    self.assertFalse(env.journal.exists())
+                    env.events.clear()
+                    if fault == "unlink":
+                        self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    else:
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+
     def test_cancel_stops_on_a_different_backup_mount_and_retries_on_the_original(self):
         for stage_only in (False, True):
             phases = ["load_state", "rollback_needed", "rollback"]
@@ -1555,6 +1588,59 @@ class FlowTests(unittest.TestCase):
             env.backup_dir.symlink_to(original)
             self.assertEqual(self._run(env, ["--cancel"])[0], 0)
             self.assertEqual(env.default_vol, "Aurora")
+
+    def test_cleanup_does_not_offer_a_retry_without_verified_rollback(self):
+        state = {"retired_policy": False}
+        upgrade = mock.Mock()
+        upgrade.load_state.return_value = state.copy()
+        upgrade.cancel_command.return_value = "aurora-upgrade --cancel"
+        message = UG.Upgrade.cleanup_guidance(upgrade, state)
+        self.assertNotIn("--cancel", message)
+        self.assertIn("inspection", message)
+
+    def test_marker_cleanup_failure_after_return_to_original_default(self):
+        for fault in ("unlink", "lost reply", "sync", "missing record"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.backup_dir = Path(tmp) / "original storage"
+                self._run(env, [])
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                unlink = UG.os.unlink
+                sync = UG.Upgrade.sync_directory
+
+                def remove(path, *args, **kw):
+                    if path != str(marker) or fault == "sync":
+                        return unlink(path, *args, **kw)
+                    if fault == "lost reply":
+                        unlink(path)
+                    if fault == "missing record":
+                        unlink(record)
+                    raise OSError("marker unlink failed")
+
+                def flush(directory):
+                    if fault == "sync" and Path(directory) == Path(tmp) and not marker.is_symlink():
+                        raise OSError("marker sync failed")
+                    sync(directory)
+
+                with mock.patch.object(UG.os, "unlink", remove), \
+                        mock.patch.object(UG.Upgrade, "sync_directory", staticmethod(flush)), \
+                        self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--cancel"])
+                self.assertIn("startup marker", str(ctx.exception))
+                self.assertIn(str(record), str(ctx.exception))
+                self.assertEqual("--cancel" in str(ctx.exception), fault != "missing record")
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(env.journal.exists())
+                env.events.clear()
+                with self.assertRaises(UG.Stop) as check:
+                    self._run(env, ["--check"])
+                self.assertNotIn("still needs startup restoration", str(check.exception))
+                if fault != "missing record":
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(marker.is_symlink())
+                    self.assertFalse(record.exists())
+                self.assertEqual(env.events, [])
 
     def test_restore_marker_survives_missing_backup_and_sync_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
