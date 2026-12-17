@@ -13,6 +13,14 @@ public struct AppleFullInstaller: Equatable, Sendable {
   public let packageURL: URL
   public let packageBytes: Int
   public let postDate: Date
+
+  public init(version: String, build: String, packageURL: URL, packageBytes: Int, postDate: Date) {
+    self.version = version
+    self.build = build
+    self.packageURL = packageURL
+    self.packageBytes = packageBytes
+    self.postDate = postDate
+  }
 }
 
 /// Finds a full macOS installer by version or build in Apple's Software
