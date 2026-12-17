@@ -1194,6 +1194,46 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("verified, kept from before", text)
 
+    def test_fallback_io_error_keeps_staged_upgrade_for_cancel(self):
+        for fault in ("launch", "invalid readback"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                run = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    if "--set-boot" not in cmd:
+                        return run(cmd, **kw)
+                    if fault == "launch":
+                        raise FileNotFoundError("aurora-bless")
+                    result = run(cmd, **kw)
+                    env.get_boot_queue.append(UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"))
+                    return result
+
+                with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, [])
+                message = str(ctx.exception)
+                self.assertIn("Do not restart", message)
+                self.assertIn("--cancel", message)
+                self.assertIn(str(env.backup_dir), message)
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                state = json.loads(record.read_text())
+                self.assertTrue(state["switched_default"])
+                self.assertNotIn("policy_action", state)
+                self.assertTrue(env.journal.exists())
+                expected = [("stub", "update-firmware")]
+                if fault == "invalid readback":
+                    expected.append(("bless-set", "Macintosh HD"))
+                self.assertEqual(env.events, expected)
+
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected.append(("stub", "rollback"))
+                if fault == "invalid readback":
+                    expected.append(("bless-set", "Aurora"))
+                self.assertEqual(env.events, expected)
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(record.exists())
+                self.assertFalse(env.journal.exists())
+
     def test_upgrade_default_readback_failure_restores_default_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)

@@ -1657,6 +1657,13 @@ class Upgrade:
                 state["switched_default"] = False
                 self.save_state(state)
             raise
+        except (OSError, UnicodeError) as e:
+            # A startup write may have landed before the helper or readback failed.
+            # Leave the saved intent intact for cancellation to reconcile.
+            raise Stop(
+                f"Startup preparation was interrupted ({e}). {self.recovery_guidance()} "
+                f"Check the startup selection before cancelling with `{self.cancel_command()}`."
+            ) from e
         except Stop as e:
             print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")
             if state.get("policy_action"):
