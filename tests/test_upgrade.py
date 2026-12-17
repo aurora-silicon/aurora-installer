@@ -1423,6 +1423,55 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(state.read_bytes(), before)
                 self.assertEqual(env.default_vol, "Macintosh HD")
 
+    def test_cancel_rechecks_startup_name_before_selection_and_cleanup(self):
+        for change in ("listed", "alias", "replaced", "already selected", "after write"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                if change == "already selected":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    env.set_boot_fail_on.clear()
+                info, volumes = env.info.copy(), env.volumes
+                run = env.fake_run
+
+                def collision():
+                    env.info["macos"] += volume_info("aURORA", MAC_GROUP, role="data")
+
+                def change_after_write(cmd, **kw):
+                    result = run(cmd, **kw)
+                    if "--set-boot" in cmd:
+                        collision()
+                    return result
+
+                if change == "listed":
+                    env.volumes += "3) aurora\n"
+                elif change == "replaced":
+                    env.info[str(env.stub_img)] = volume_info("Aurora", OTHER_GROUP)
+                elif change == "after write":
+                    env.fake_run = change_after_write
+                else:
+                    collision()
+                    if change == "already selected":
+                        env.default_vol = "Aurora"
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                    self._run(env, ["--cancel"])
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+                self.assertEqual(marker.readlink(), record.resolve())
+                self.assertEqual(env.events.count(("bless-set", "Aurora")), int(change == "after write"))
+
+                env.info, env.volumes, env.fake_run = info, volumes, run
+                env.events.clear()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected = [] if change in ("already selected", "after write") else [("bless-set", "Aurora")]
+                self.assertEqual(env.events, expected)
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.is_symlink())
+
     def test_retry_after_verified_rollback_never_repeats_an_undo(self):
         for case in ("reply lost", "write failed", "another journal", "policy changed", "default changed"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:

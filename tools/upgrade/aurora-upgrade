@@ -1533,6 +1533,27 @@ class Upgrade:
                 or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
             raise Stop("Cannot verify the original firmware after rollback. Keep the backups and do not restart.")
 
+    def check_restore_target(self, original):
+        """Bless accepts Data aliases and returns the first matching group."""
+        message = ("Cannot confirm that the original startup name still identifies this volume group. "
+                   f"Do not restart. Keep the recovery record at {self.state_path()}. "
+                   f"Check the startup volume names before retrying `{self.cancel_command()}`.")
+        try:
+            names = [name for name, _ in self.list_volumes() if name.casefold() == original.casefold()]
+            systems = []
+            for dev, kind in partitions():
+                if kind != APFS_TYPE:
+                    continue
+                for name, group, system, _ in grouped_volumes(out(self.apfuse, "info", dev)):
+                    if name.casefold() == original.casefold() and (dev != self.stub or group != self.group):
+                        raise ValueError("name matches another group")
+                    if system and group == self.group:
+                        systems.append((dev, name))
+        except (Stop, OSError, ValueError, subprocess.CalledProcessError) as e:
+            raise Stop(message) from e
+        if original != self.name or names != [original] or systems != [(self.stub, original)]:
+            raise Stop(message)
+
     def finish_rollback(self, state):
         # The last startup selection write can fail or lose its reply.
         # Record verified completion first so retry cannot undo a later update.
@@ -1547,6 +1568,7 @@ class Upgrade:
             current = self.get_default_volume() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
+            self.check_restore_target(original)
             if current != original:
                 try:
                     self.set_default_volume(original)
@@ -1556,6 +1578,7 @@ class Upgrade:
                         f'to "{original}" ({restore_err}). See the recovery state kept '
                         f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
+                self.check_restore_target(original)
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
                 try:
