@@ -1953,7 +1953,7 @@ class FlowTests(unittest.TestCase):
                         self.assertEqual(env.journal.read_bytes(), b"another transaction")
 
     def test_interrupted_legacy_save_needs_matching_evidence(self):
-        for case in ("same", "partial", "changed journal", "changed policy", "symlink"):
+        for case in ("same", "fsync", "replace", "partial", "changed journal", "changed policy", "symlink"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 env = FakeEnv(tmp)
                 self._run(env, [])
@@ -1967,7 +1967,16 @@ class FlowTests(unittest.TestCase):
                 with mock.patch.object(UG.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                     self._run(env, ["--cancel"])
                 pending = Path(str(record) + ".tmp")
-                if case == "same":
+                if case in ("fsync", "replace"):
+                    saved = record.read_bytes(), pending.read_bytes(), env.journal.read_bytes()
+                    with mock.patch.object(UG.json, "dump", side_effect=KeyboardInterrupt), \
+                            mock.patch.object(UG.os, case, side_effect=KeyboardInterrupt) as interrupt, \
+                            self.assertRaises(KeyboardInterrupt):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(saved, (record.read_bytes(), pending.read_bytes(), env.journal.read_bytes()))
+                    interrupt.assert_called_once()
+                    self.assertEqual(env.events, [])
+                if case in ("same", "fsync", "replace"):
                     self.assertEqual(self._run(env, ["--cancel"])[0], 0)
                     self.assertFalse(pending.exists())
                     self.assertFalse(record.exists())
