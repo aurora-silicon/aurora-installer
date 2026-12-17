@@ -1868,7 +1868,19 @@ class Upgrade:
 
     def cancel(self):
         with self.backup_storage():
-            return self.cancel_saved()
+            # Identify the open directory, even if its path is remounted later.
+            record = self.restore_target()
+            try:
+                dev = os.fstat(self.storage.fd).st_dev
+            except OSError as e:
+                raise BackupChanged("Cannot identify the backup storage. Keep the backups and do not restart.") from e
+            result = self.cancel_saved()
+        if result == 0:
+            print(f"Cancellation complete. Removed the recovery record on filesystem "
+                  f"{os.major(dev)}:{os.minor(dev)} at {record}.")
+            print("Keep your backups. If you switched disks, check the original disk for a remaining "
+                  "recovery record before starting another upgrade.")
+        return result
 
     def cancel_saved(self):
         self.check_upgrade_record()
