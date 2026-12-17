@@ -1946,6 +1946,28 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(env.events, [("bless-set", "Aurora")])
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
+    def test_cancel_failure_does_not_claim_backups_followed_a_copied_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+            original = Path(tmp) / "original"
+            env.backup_dir.rename(original)
+            env.backup_dir.mkdir()
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            saved = (original / record.name).read_bytes()
+            record.write_bytes(saved)
+            env.stub_rcs["rollback"] = 1
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            message = str(ctx.exception)
+            self.assertNotIn("backups are in", message)
+            self.assertIn("Do not restart", message)
+            self.assertIn("original backup", message)
+            self.assertIn(str(record), message)
+            self.assertEqual(list(env.backup_dir.iterdir()), [record])
+            self.assertEqual((original / record.name).read_bytes(), saved)
+            self.assertEqual(len(list(original.glob("*.img.zst"))), 2)
+
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)

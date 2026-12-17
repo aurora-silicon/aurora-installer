@@ -1497,8 +1497,7 @@ class Upgrade:
         elif state.get("retired_policy"):
             # Compatibility with state written before durable rename intents.
             if self.run("policy-restore", "--commit"):
-                raise Stop("could not restore the old startup policy; do not restart; "
-                           f"the backups are in {self.backups}")
+                raise Stop(f"Could not restore the old startup policy. {self.recovery_guidance()}")
             state["retired_policy"] = False
             self.save_state(state)
 
@@ -1565,10 +1564,13 @@ class Upgrade:
                     raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
         self.remove_state()
 
+    def recovery_guidance(self):
+        return (f"Do not restart. Keep the recovery record at {self.state_path()} and the upgrade journal. "
+                "Check the original backup storage before retrying.")
+
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
-            raise Stop("the old firmware could not be put back: do not restart; "
-                       f"the backups are in {self.backups}")
+            raise Stop(f"The old firmware could not be put back. {self.recovery_guidance()}")
 
     def upgrade(self):
         self.check()
@@ -1686,8 +1688,8 @@ class Upgrade:
         self.restore_policy(state)
         if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
-                "could not put the old firmware back; keeping the current default startup volume "
-                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+                "Could not restore the old firmware. The installer is keeping the current default startup volume "
+                f"selected. {self.recovery_guidance()}"
             )
         self.finish_rollback(state)
         return 0
