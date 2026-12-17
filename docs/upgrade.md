@@ -27,7 +27,7 @@ Make sure the `apfs` kernel module is available (`modprobe apfs`) and your distr
 3. **Stage the 27.2 stub (or Stage 1) upgrade:**
    - To upgrade the stub to 27.2 (and Stage 1 together): run `sudo aurora-stub upgrade-stub` (or `sudo aurora-upgrade`).
    - To update Stage 1 only on an existing 27.2 stub: run `sudo aurora-stub upgrade-aura`.
-   - Published Aura Stage 1 release archives (`aura-<version>-stage1.zip`) work directly; on Macs whose boot object requires execute-window padding (M4, M5, and M6 families), `aurora-stub` wraps and pads the image automatically.
+   - Published Aura Stage 1 release archives (`aura-<version>-stage1.zip`) work directly; on Macs whose boot object requires execute-window padding (M4, M5, and M6 families), `aurora-stub` wraps and pads the image and stages the direct execute-window enrollment launcher automatically.
    - Use `--grow-stub` only when the plan reports a suitable adjacent free extent. On a laptop, keep AC power connected and charge the battery above 50% before growing the stub (a mouse or keyboard battery does not count). Growth preserves the partition number, partition UUID, APFS container, and volume group; it never shrinks Linux partitions.
 4. **Replacing a staged Stage 1 before entering Recovery (optional):**
    If a newer Stage 1 release becomes available after staging reaches `ReadyForRecovery` and before you reboot into Recovery, run:
@@ -36,9 +36,11 @@ Make sure the `apfs` kernel module is available (`modprobe apfs`) and your distr
    ```
    (or `sudo aurora-stub upgrade-aura --restage --version <tag>`). Add `--dry-run` first to preview the plan. This updates only the staged Stage 1 without changing the target firmware or rolling back a committed policy.
 
-### Canceling before Recovery
+### Checking status and canceling before Recovery
 
-Before you boot into Recovery, `sudo aurora-upgrade --cancel` (or `aurora-stub` rollback) restores the staged state cleanly. Once Recovery has modified a policy, **keep the journal and backups** and never overwrite `iSCPreboot` manually with an older backup.
+Run `sudo aurora-stub upgrade-stub --status` (or `upgrade-aura --status`) at any time to inspect the current upgrade state (including whether a `--restage` was interrupted and needs to be rerun before entering Recovery).
+
+Before you boot into Recovery, `sudo aurora-stub upgrade-stub --rollback` (or `sudo aurora-upgrade --cancel`) restores the staged state cleanly. Once Recovery has modified a policy, **keep the journal and backups** and never overwrite `iSCPreboot` manually with an older backup.
 
 ## Step 3: Authorize and enroll in macOS Recovery
 
@@ -64,7 +66,7 @@ Before finalizing the upgrade:
 1. Run `sudo aurora-stub upgrade-stub --verify` and confirm the running OS firmware (`27.2`), Stage 1 version, Stage 2 version, selected default startup volume, and enrolled policy manifest all agree.
 2. Test normal reboot, display, graphics acceleration, audio, Wi-Fi/Bluetooth, Touch ID (if present), and sleep/wake.
 3. Keep the journal and backups if any check fails. Never finalize while the staged bootloader and enrolled object disagree.
-4. Once everything checks out, finalize and clean up staging artifacts (`sudo aurora-stub upgrade-stub --finalize --commit`).
+4. Once everything checks out, finalize and clean up staging artifacts (`sudo aurora-stub upgrade-stub --finalize`, or `sudo aurora-stub upgrade-aura --finalize` for a Stage 1-only update).
 
 ## Check Wi-Fi and Bluetooth after the upgrade
 
