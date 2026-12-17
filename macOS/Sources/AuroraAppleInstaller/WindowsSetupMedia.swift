@@ -49,10 +49,7 @@
     /// Opens the disc image read-only, for nobody else to see, and closes it
     /// when `body` is done.
     static func withContents<T>(_ image: URL, _ body: (URL) throws -> T) throws -> T {
-      let folder = image.deletingLastPathComponent()
-        .appendingPathComponent(".windows-disc-" + UUID().uuidString, isDirectory: true)
-      try FileManager.default.createDirectory(
-        at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let folder = try mountFolder()
       defer { rmdir(folder.path) }
       let tool = "/usr/bin/hdiutil"
       do {
@@ -74,6 +71,20 @@
         }
       }
       return try body(folder)
+    }
+
+    /// A new private folder to mount the disc on, in the temporary folder.
+    /// Never beside the image: in the helper that is the install package,
+    /// which must hold only its own files when an install resumes, and a
+    /// crash or a failed detach would leave the folder behind.
+    static func mountFolder(
+      in parent: URL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    ) throws -> URL {
+      var template = Array(
+        parent.appendingPathComponent("aurora-windows-disc.XXXXXX").path.utf8CString)
+      guard let made = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress!) })
+      else { throw WindowsSetupError.unreadableImage }
+      return URL(fileURLWithPath: String(cString: made), isDirectory: true)
     }
   }
 

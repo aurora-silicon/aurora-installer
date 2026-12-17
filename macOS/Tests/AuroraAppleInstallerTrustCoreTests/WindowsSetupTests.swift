@@ -78,6 +78,37 @@
       }
     }
 
+    /// The helper's image sits in the install package, which a resumed
+    /// install refuses if it holds anything else; a crash must leave no
+    /// mount folder there.
+    func testTheDiscIsNeverMountedBesideTheImage() throws {
+      let package = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: package) }
+      let image = package.appendingPathComponent(WindowsSetupContract.imageFileName)
+      try Data("not a disc".utf8).write(to: image)
+
+      let first = try WindowsDiscImage.mountFolder()
+      let second = try WindowsDiscImage.mountFolder()
+      defer { for folder in [first, second] { rmdir(folder.path) } }
+      XCTAssertNotEqual(first, second)
+      for folder in [first, second] {
+        XCTAssertNotEqual(
+          folder.deletingLastPathComponent().standardizedFileURL, package.standardizedFileURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: folder.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+      }
+
+      XCTAssertThrowsError(try WindowsDiscImage.withContents(image) { _ in }) {
+        XCTAssertEqual($0 as? WindowsSetupError, .unreadableImage)
+      }
+      XCTAssertEqual(
+        try FileManager.default.contentsOfDirectory(atPath: package.path),
+        [WindowsSetupContract.imageFileName])
+    }
+
     func testThePartitionsAreWindowsOwnTypes() throws {
       let layout = try NativeOSPartitionPlan(metadata: Self.metadata(), available: 80 << 20)
       XCTAssertEqual(layout.parts.map(\.type), ["EFI", "EFI", "Windows"])
