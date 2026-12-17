@@ -1471,7 +1471,30 @@ class Upgrade:
             state["journal_digest"] = hashlib.sha256(journal).hexdigest()
         if retired:
             state["policy_action"] = "retired"
+        self.check_interrupted_migration(state)
         self.save_state(state)
+
+    def check_interrupted_migration(self, state):
+        # A failed first save leaves the legacy record without digests. Only
+        # retry automatically if the temporary file matches the entire new record.
+        path = self.state_path() + ".tmp"
+        message = (f"Cannot confirm the interrupted recovery record at {path}. "
+                   "Keep both records, the backups and the journal for inspection. Do not restart.")
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise Stop(message) from e
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Stop(message)
+        expected = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
+        try:
+            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                if not os.path.samestat(info, os.fstat(f.fileno())) or f.read(len(expected) + 1) != expected:
+                    raise Stop(message)
+        except OSError as e:
+            raise Stop(message) from e
 
     def rollback_needed(self, state):
         journal = self.read_journal(allow_missing=True)

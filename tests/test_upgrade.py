@@ -1952,6 +1952,41 @@ class FlowTests(unittest.TestCase):
                     if case == "replaced":
                         self.assertEqual(env.journal.read_bytes(), b"another transaction")
 
+    def test_interrupted_legacy_save_needs_matching_evidence(self):
+        for case in ("same", "partial", "changed journal", "changed policy", "symlink"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                state = json.loads(record.read_text())
+                for key in ("policy_action", "policy_digest", "journal_digest", "group",
+                            "source_firmware", "fallback_group"):
+                    del state[key]
+                record.write_text(json.dumps(state))
+                env.events.clear()
+                with mock.patch.object(UG.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self._run(env, ["--cancel"])
+                pending = Path(str(record) + ".tmp")
+                if case == "same":
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(record.exists())
+                    continue
+                if case == "partial":
+                    pending.write_bytes(pending.read_bytes()[:37])
+                elif case == "changed journal":
+                    env.journal.write_bytes(b"another transaction")
+                elif case == "changed policy":
+                    env.policy_tree = policy_tree(content="b", retired=True)
+                elif case == "symlink":
+                    target = pending.rename(pending.with_suffix(".other"))
+                    pending.symlink_to(target)
+                before = record.read_bytes(), pending.read_bytes(), env.journal.read_bytes()
+                with self.assertRaisesRegex(UG.Stop, "interrupted.*[Dd]o not restart"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(env.events, [])
+                self.assertEqual(before, (record.read_bytes(), pending.read_bytes(), env.journal.read_bytes()))
+
     def test_legacy_state_still_cancels_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
