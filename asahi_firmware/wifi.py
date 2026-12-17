@@ -46,12 +46,14 @@ class WiFiFWCollection(object):
         # a 33 MB tree).
         read = {}
         for dirpath, dirnames, filenames in os.walk(source_path):
-            if "perf" in dirnames:
-                dirnames.remove("perf")
-            if "assert" in dirnames:
-                dirnames.remove("assert")
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in ("perf", "assert", ".DS_Store") and not d.startswith("._")
+            ]
             subpath = os.path.relpath(dirpath, source_path)
             for name in sorted(filenames):
+                if name.startswith("._") or name == ".DS_Store":
+                    continue
                 if not any(name.endswith("." + i) for i in self.EXTMAP):
                     continue
                 # macOS 14.6/14.8 contains {java,sumatra}_gen* files, possible

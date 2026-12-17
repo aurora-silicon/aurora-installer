@@ -25,7 +25,7 @@
 
     func testTheFlavourOffersItsFeaturedTargetFirst() {
       let aurora = InstallerFlavour.aurora
-      let offered = aurora.offered(from: [.fedora, .arch])
+      let offered = aurora.offered(from: [.fedora, .arch, .omarchy])
       XCTAssertEqual(offered.first?.targetID, "omarchy")
       XCTAssertEqual(aurora.featured(in: offered)?.targetID, "omarchy")
       XCTAssertEqual(InstallerFlavour.omarchy.offered(from: [.fedora]).map(\.targetID), ["omarchy"])
