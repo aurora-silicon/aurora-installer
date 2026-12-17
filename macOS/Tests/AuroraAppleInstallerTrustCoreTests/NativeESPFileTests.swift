@@ -157,6 +157,34 @@
       }
     }
 
+    func testHandoffReadsLargeUKIsOnlyFromTheMountedESP() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-readback-" + UUID().uuidString)
+      let path = "Aurora/limine/linux-aurora/linux.efi"
+      let file = root.appendingPathComponent(path)
+      try FileManager.default.createDirectory(
+        at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let tree = try NativeHandoffFileTree(
+        root, protected: false, volumeRoot: true, volumeDevice: "fixture",
+        verifyMount: { _, _, _ in })
+      let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
+      try Data([1]).write(to: file)
+      XCTAssertEqual(try tree.read(path, maximum: limit), Data([1]))
+      let handle = try FileHandle(forWritingTo: file)
+      defer { try? handle.close() }
+      let size = (64 << 20) + 1
+      try handle.truncate(atOffset: UInt64(size))
+      XCTAssertEqual(try tree.read(path, maximum: limit).count, size)
+      XCTAssertThrowsError(try tree.read(path, maximum: limit + 1))
+      let ordinary = try NativeHandoffFileTree(root, protected: false)
+      XCTAssertThrowsError(try ordinary.read(path, maximum: limit))
+      try Data([2]).write(to: root.appendingPathComponent("other.efi"))
+      XCTAssertThrowsError(try tree.read("other.efi", maximum: limit))
+      try handle.truncate(atOffset: UInt64(limit + 1))
+      XCTAssertThrowsError(try tree.read(path, maximum: limit))
+    }
+
     func testOnlyALimineUnifiedKernelImageMayPassSixtyFourMiB() throws {
       let uki = NativeESPPayloadPlan.maximumUnifiedKernelBytes
       let other = NativeESPPayloadPlan.maximumFileBytes
