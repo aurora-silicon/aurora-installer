@@ -512,4 +512,48 @@ final class IPSWArchiveTests: XCTestCase, @unchecked Sendable {
       } catch is RestoreFailure {}
     }
   }
+
+  func testPrefetchPopulatesExactRangesConsumedByStream() async throws {
+    actor CachingRangeSource: FirmwareRangeReading {
+      nonisolated let sizeBytes: Int
+      let inner: ZIPSource
+      var cache: [String: Data] = [:]
+      var misses = 0
+
+      init(_ inner: ZIPSource) {
+        self.inner = inner
+        sizeBytes = inner.sizeBytes
+      }
+
+      func read(offset: Int, count: Int) async throws -> Data {
+        let key = "\(offset)-\(count)"
+        if let hit = cache[key] { return hit }
+        misses += 1
+        let data = try await inner.read(offset: offset, count: count)
+        cache[key] = data
+        return data
+      }
+
+      func missCount() -> Int { misses }
+    }
+
+    let body = Data((0..<(5 << 20)).map { UInt8(($0 &* 37) & 0xff) })
+    let zip = try SingleMemberZIP.archive(name: "Firmware/payload.bin", raw: body, deflate: false)
+    let source = CachingRangeSource(ZIPSource(data: zip))
+    let archive = try await IPSWArchive.open(source)
+    let member = try XCTUnwrap(archive.members.first { $0.name == "Firmware/payload.bin" })
+    try await archive.prefetch(member)
+    let missesAfterPrefetch = await source.missCount()
+    XCTAssertGreaterThan(missesAfterPrefetch, 1)
+
+    var streamed = Data()
+    _ = try await archive.stream(
+      member, maximumBytes: body.count, maximumCompressedBytes: body.count
+    ) { chunk in
+      streamed.append(chunk)
+    }
+    XCTAssertEqual(streamed, body)
+    let missesAfterStream = await source.missCount()
+    XCTAssertEqual(missesAfterStream, missesAfterPrefetch)
+  }
 }

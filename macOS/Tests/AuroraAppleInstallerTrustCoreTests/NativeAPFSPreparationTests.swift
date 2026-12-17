@@ -376,6 +376,22 @@
       XCTAssertEqual(fixture.commands.count, 7)
     }
 
+    func testOnResizeCompleteFiresOnlyAfterResizeContainerFinishes() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let recorded = APFSProgressRecorder()
+      try fixture.execution.prepareTarget(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.sourceBootstrap, onProgress: nil,
+        onResizeComplete: {
+          recorded.append(
+            fixture.commands.map { $0.prefix(2).joined(separator: " ") }.joined(separator: ","))
+        })
+      XCTAssertEqual(recorded.values, ["apfs resizeContainer"])
+      XCTAssertEqual(fixture.commands.count, 7)
+      XCTAssertEqual(fixture.commands[1].first, "addPartition")
+    }
+
     func testAMinimumThatNoLongerFitsTheApprovedSizeIsReportedWithTheSizes() throws {
       let fixture = try InputFixture(kind: "resize")
       defer { fixture.remove() }
