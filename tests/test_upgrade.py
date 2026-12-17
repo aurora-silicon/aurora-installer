@@ -1349,6 +1349,63 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(self._run(env, argv[2:])[0], 0)
                 self.assertEqual(env.default_vol, "Aurora")
 
+    def test_cleanup_retry_keeps_original_target_when_backup_alias_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            original = Path(tmp) / "Owner's backup"
+            alias = Path(tmp) / "current"
+            original.mkdir()
+            alias.symlink_to(original)
+            env.backup_dir = alias
+            self._run(env, [])
+            marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+            record = original / f"{CONTAINER}-state.json"
+            unlink = UG.os.unlink
+
+            def lost_reply(path, *args, **kwargs):
+                unlink(path, *args, **kwargs)
+                if path == str(marker):
+                    raise OSError("marker reply lost")
+
+            with mock.patch.object(UG.os, "unlink", lost_reply), self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            argv = shlex.split(str(ctx.exception).split("`")[1])
+            alternate = Path(tmp) / "other"
+            alternate.mkdir()
+            copy = alternate / record.name
+            saved = record.read_bytes()
+            copy.write_bytes(saved)
+            alias.unlink()
+            alias.symlink_to(alternate)
+            env.events.clear()
+            self.assertEqual(self._run(env, argv[2:])[0], 0)
+            self.assertFalse(record.exists())
+            self.assertEqual(copy.read_bytes(), saved)
+            self.assertEqual(env.events, [])
+
+    def test_absolute_retry_paths_do_not_require_a_working_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            tool = str(Path(tmp) / "custom bless")
+
+            def retry(upgrade):
+                with mock.patch.object(UG.os, "getcwd", side_effect=FileNotFoundError):
+                    return upgrade.cancel_command()
+
+            with mock.patch.object(UG.Upgrade, "cancel", retry):
+                command, _ = self._run(env, ["--cancel", "--aurora-bless", tool])
+            self.assertEqual(shlex.split(command)[3:], ["--backup-dir", str(env.backup_dir),
+                                                       "--aurora-bless", tool])
+
+    def test_cleanup_omits_unresolvable_relative_helper(self):
+        state = {"rollback_verified": True}
+        upgrade = mock.Mock()
+        upgrade.load_state.return_value = state.copy()
+        upgrade.cancel_command.side_effect = FileNotFoundError("working directory gone")
+        message = UG.Upgrade.cleanup_guidance(upgrade, state)
+        self.assertNotIn("--cancel", message)
+        self.assertIn("original backup storage", message)
+
     def test_cancel_command_keeps_custom_helpers_and_resolves_relative_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
