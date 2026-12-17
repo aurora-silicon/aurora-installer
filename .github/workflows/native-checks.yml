@@ -227,7 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy' \
+            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy|FeaturedTargetOfferTests' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-omarchy.log"
       - name: Build the native preview
         run: bash Packaging/build-aurora-preview.sh "$RUNNER_TEMP/aurora-preview"

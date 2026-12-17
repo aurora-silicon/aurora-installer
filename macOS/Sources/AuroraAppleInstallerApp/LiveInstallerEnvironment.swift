@@ -144,9 +144,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// Every profile has its own descriptor, so its own signed catalog on each
   /// channel: `Release/Profiles/<profile>/`.
   static func releaseConfiguration(
-    for selection: AuroraInstallationSelection
+    for selection: AuroraInstallationSelection,
+    resources: URL? = Bundle.main.resourceURL
   ) throws -> InstallerReleaseConfiguration {
-    guard let resources = Bundle.main.resourceURL else {
+    guard let resources else {
       throw AuroraProfileError.unavailable(selection.summary)
     }
     let directory = resources.appendingPathComponent("Release/Profiles")
@@ -156,6 +157,24 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     return try InstallerReleaseConfigurationLocator().load(from: directory)
   }
+
+  /// Whether this app carries a verified release for every profile of
+  /// `target`. Without one, preparing its installation fails before anything
+  /// starts, so a live launch never offers it.
+  static func carriesRelease(
+    for target: DistributionDescriptor, resources: URL? = Bundle.main.resourceURL
+  ) -> Bool {
+    guard !target.desktops.isEmpty else { return false }
+    return target.desktops.allSatisfy { desktop in
+      let selection = AuroraInstallationSelection(target, desktop: desktop.desktop)
+      return (try? releaseConfiguration(for: selection, resources: resources)) != nil
+    }
+  }
+
+  /// The registry entries this app carries a verified release for, read
+  /// once: the bundle doesn't change while the app runs.
+  static let releasedTargetIDs = Set(
+    DistributionRegistry.all.filter { carriesRelease(for: $0) }.map(\.targetID))
 
   /// The channel the window shows for this selection; `nil` when the bundle
   /// has no release descriptor for it. Every preparation resolves through the

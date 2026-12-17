@@ -1,6 +1,6 @@
 # Making a flavour
 
-A flavour is one front end of the installer: the same app, engine, flow and components, with its own name, colours, type, artwork and a little configuration. **Aurora Installer** (the main product: Omarchy featured first alongside Fedora Remix, Arch Linux ARM, NixOS, and Debian) is the default build; **Omarchy Mac Installer** is an Omarchy-only flavour built from the same codebase.
+A flavour is one front end of the installer: the same app, engine, flow and components, with its own name, colours, type, artwork and a little configuration. **Aurora Installer** (the main product: Omarchy featured first, when the build carries it, alongside Fedora Remix, Arch Linux ARM, NixOS, and Debian) is the default build; **Omarchy Mac Installer** is an Omarchy-only flavour built from the same codebase.
 
 A flavour never forks a screen or the engine. If a flavour seems to need a different screen, change the shared screen so both can use it, or add a seam to `FlavourArtwork`.
 
@@ -12,7 +12,7 @@ A flavour never forks a screen or the engine. If a flavour seems to need a diffe
 - `palette`: an `InstallerPalette` (`DesignSystem/InstallerPalette.swift`), every colour as a light and a dark value. Nothing else in the app names a hex value.
 - `tagline`, `website`, `sourceCode`, `credit`, `aboutLinks`: About and legal. `palette.developer` and `onDeveloper` colour Developer mode (`inDeveloperMode`).
 - `targetOrder`: the targets on offer, by id, in order (nil: every installable registry entry).
-- `featuredTarget`, `featuredNote`: the chooser's hero card, preselected. The featured target is offered from the flavour's own config, even when the registry hides it in this build (`AURORA_ENABLE_OMARCHY` unset); installing it still needs a verified catalog for its profile, as every target does, and the live installer says so if it has none.
+- `featuredTarget`, `featuredNote`: the chooser's hero card, preselected. A flavour with a distribution picker offers and features a target only when this build can install it: the registry lists it as installable (Omarchy needs `AURORA_ENABLE_OMARCHY=1`) and, in a live launch, the app carries a verified release for each of its profiles under `Release/Profiles/`. Otherwise there is no hero and the list is the first screen. A single-target flavour (no picker) offers its own target from its config; the Omarchy flavour always builds with Omarchy enabled.
 - `steps` and `stepBar`: which screens exist (`InstallerFlowStep`) and how the step bar groups them; `stepBarStyle` for its type.
 - `showsChannels`, `allowsDeveloperMode`.
 - `hiddenOptions`: options kept off screen and toggled with a Command-key shortcut plus a toast (Omarchy: Command-E for encryption).
