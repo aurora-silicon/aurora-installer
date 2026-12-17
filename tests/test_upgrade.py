@@ -1216,6 +1216,39 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(list(env.backup_dir.iterdir()))
             self.assertFalse(env.events)
 
+    def test_space_loss_between_backups_preserves_the_first_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            first = env.backup_dir / f"{CONTAINER}-26.6.2.img.zst"
+            second = env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst"
+            margin = 2 << 30
+
+            def capacity(path):
+                free = env.isc_img.stat().st_size - 1 if first.exists() else env.stub_img.stat().st_size
+                return mock.Mock(f_bavail=margin + free, f_frsize=1)
+
+            with mock.patch.object(UG.os, "statvfs", side_effect=capacity):
+                with self.assertRaisesRegex(UG.Stop, "retry with the same backup directory"):
+                    self._run(env, [])
+                saved = first.stat(), first.read_bytes()
+                self.assertEqual(list(env.backup_dir.iterdir()), [first])
+                with mock.patch.object(UG.Upgrade, "confirm") as confirm:
+                    with self.assertRaisesRegex(UG.Stop, "Not enough free disk space"):
+                        self._run(env, [])
+                    confirm.assert_not_called()
+            self.assertFalse(env.events)
+            self.assertFalse(env.journal.exists())
+
+            # Only the missing image fits. The first must be verified and reused.
+            space = mock.Mock(f_bavail=margin + env.isc_img.stat().st_size, f_frsize=1)
+            with mock.patch.object(UG.os, "statvfs", return_value=space):
+                rc, text = self._run(env, [])
+            self.assertEqual(rc, 0)
+            self.assertIn("verified, kept from before", text)
+            self.assertTrue(os.path.samestat(first.stat(), saved[0]))
+            self.assertEqual(first.read_bytes(), saved[1])
+            self.assertTrue(second.is_file())
+
     def test_backup_space_checks_second_image_and_unavailable_capacity(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)

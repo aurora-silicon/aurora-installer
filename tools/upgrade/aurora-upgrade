@@ -1404,7 +1404,8 @@ class Upgrade:
         if available < needed:
             raise Stop(f"Not enough free disk space for a backup in {self.backups}. "
                        f"Need at least {(needed + (1 << 20) - 1) >> 20} MiB for {dev}, "
-                       f"have {available >> 20} MiB. No upgrade started.")
+                       f"have {available >> 20} MiB. No upgrade started. "
+                       "Keep existing backups. Free space and retry with the same backup directory.")
 
     def check_backup_space(self):
         for dev, path in self.backup_images():
