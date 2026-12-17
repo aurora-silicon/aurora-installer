@@ -998,13 +998,29 @@ class Upgrade:
             raise Stop(message)
         return state
 
-    def remove_state(self):
+    def remove_state(self, state):
+        path = self.state_path()
+        status = "Rollback verified. " if state.get("rollback_verified") else ""
         try:
             self.storage.check()
-            os.unlink(os.path.basename(self.state_path()), dir_fd=self.storage.fd)
+            os.unlink(os.path.basename(path), dir_fd=self.storage.fd)
+        except (OSError, BackupChanged) as e:
+            # A failed unlink may still have taken effect. Only suggest retry
+            # when the original storage and recovery record can be confirmed.
+            try:
+                same = self.load_state() == state
+            except Stop:
+                same = False
+            action = (f"Retry cleanup on the original storage with `{self.cancel_command()}`."
+                      if same else "Check the original backup storage before retrying.")
+            raise BackupChanged(f"{status}Cannot confirm removal of {path}. Keep the backups. {action}") from e
+        try:
             sync_backup_directory(self.storage.fd)
         except OSError as e:
-            raise BackupChanged("Cannot confirm removal of the recovery record. Keep the backups.") from e
+            raise BackupChanged(
+                f"{status}Removed {path}, but could not sync its directory. Keep the backups. "
+                "Check the original storage for the record before starting another upgrade."
+            ) from e
 
     def run_helper(self, cmd, **kw):
         return subprocess.run(cmd, pass_fds=self.writer_fds, **kw)
@@ -1692,7 +1708,7 @@ class Upgrade:
                     self.sync_directory(JOURNAL_DIR)
                 except OSError as e:
                     raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
-        self.remove_state()
+        self.remove_state(state)
 
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
