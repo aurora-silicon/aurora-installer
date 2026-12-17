@@ -1872,6 +1872,12 @@ def initramfs_requested(record):
             and record.get("one_shot_initramfs") is True)
 
 
+def initramfs_fault(done):
+    if isinstance(done, dict) and done.get("fault") == "post-switch-mismatch":
+        return done.get("faultMessage") or "A moved partition failed post-switch verification."
+    return None
+
+
 def initramfs_esp(uuid):
     link = f"/dev/disk/by-partuuid/{uuid.lower()}"
     if os.path.exists(link):
@@ -1930,15 +1936,18 @@ def initramfs_grow(node, kind, run_dir):
 def initramfs_plan(gpt, chosen, record, done, root_node):
     st = v2_stage(gpt, chosen, record, done, [root_node])
     plan = st["plan"]
-    if plan["root"]["end"] - plan["root"]["start"] > plan["newRoot"]["size"]:
-        raise Refusal("The whole root partition won't fit before its old start; no overlapping "
-                      "copy is allowed.")
     lo = int(record["freeOffset"])
     hi = lo + int(record["freeSize"])
     if any(not lo <= m["to"] < m["to"] + m["size"] <= hi for m in plan["moves"].values()):
         raise Refusal("The startup container, EFI partition and /boot don't fit in the recorded "
                       "free extent.")
     return st["stage"], plan
+
+
+def initramfs_needs_userland_fallback(stage, plan):
+    root = plan["root"]
+    return (stage != "root-resize"
+            and root["end"] - root["start"] > plan["newRoot"]["size"])
 
 
 def cmd_initramfs(a):
@@ -1975,6 +1984,9 @@ def cmd_initramfs(a):
                              or done.get("removedPartitionUUID") != record.get("removedPartitionUUID")
                              or done.get("phase") not in ("moving", "claimed")):
         raise Refusal("claimed.json belongs to a different migration; nothing was changed.")
+    fault = initramfs_fault(done)
+    if fault:
+        raise PostSwitchMismatch(fault)
     if len(parts) != 6:
         raise Refusal("Single Boot requires exactly one startup container, ESP, /boot and root.")
     root = parts[-2]
@@ -1986,8 +1998,13 @@ def cmd_initramfs(a):
     finished = done is not None and done["phase"] == "claimed"
     if finished and (stage != "root-resize" or done.get("claimedPartitionUUID") != root["uuid"]):
         raise Refusal("The completed migration record does not match the root partition.")
-    print(f"Single Boot root: {root['node']} -> byte {plan['newRoot']['start']}, "
-          f"ending at byte {plan['root']['end']}.", flush=True)
+    userland_fallback = initramfs_needs_userland_fallback(stage, plan)
+    if userland_fallback:
+        print("The root partition is larger than the space before its old start; Single Boot "
+              "falls back to the userland move and claim.", flush=True)
+    else:
+        print(f"Single Boot root: {root['node']} -> byte {plan['newRoot']['start']}, "
+              f"ending at byte {plan['root']['end']}.", flush=True)
     if a.dry_run:
         print("Dry run: nothing was changed.")
         return 0
@@ -2007,6 +2024,13 @@ def cmd_initramfs(a):
             current_done = read_record(done_path) if os.path.exists(done_path) else None
             if read_record(current_path) != record or current_done != done:
                 raise Refusal("The migration record changed during review; nothing was changed.")
+        if userland_fallback:
+            with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                write_atomic(os.path.join(where, RECORD), dict(
+                    record, one_shot_initramfs=False, initramfsFallback="root-too-large"))
+            print("The removal record now uses the userland move and claim; continuing boot.",
+                  flush=True)
+            return 0
         for part in parts[1:-1]:
             with exclusive(part["node"], part["name"] or "partition"):
                 pass
@@ -2029,6 +2053,17 @@ def cmd_initramfs(a):
                 if stage != "root-resize":
                     gpt, _ = _move_one(
                         disk, gpt, root, plan["newRoot"]["start"], "root", plan["root"]["end"])
+            except PostSwitchMismatch as e:
+                try:
+                    with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                        write_atomic(os.path.join(where, DONE), dict(
+                            state, fault="post-switch-mismatch", faultMessage=str(e)))
+                except (Refusal, OSError) as fault_error:
+                    print(f"aurora-whole-disk: couldn't record the verification fault "
+                          f"({fault_error})", file=sys.stderr)
+                for part in read_gpt(disk)["parts"]:
+                    require_geometry(disk, part)
+                raise
             except (Refusal, OSError):
                 for part in read_gpt(disk)["parts"]:
                     require_geometry(disk, part)
@@ -2564,9 +2599,9 @@ def main(argv=None):
     t.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
+        require_enabled()
         if a.cmd == "initramfs":
             return cmd_initramfs(a)
-        require_enabled()
         return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
     except StaleGeometry as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
