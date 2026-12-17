@@ -377,6 +377,20 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertFalse(action.button.isEnabled)
   }
 
+  func testRecoveryAccountCanOnlyBeSkippedBeforeItStarts() throws {
+    let model = InstallerModel()
+    let (_, controller) = show(model)
+    model.accountOptional = true
+    model.stage = .account
+    let skip = try XCTUnwrap(button("Skip, Restart Now", in: controller.view))
+    XCTAssertFalse(skip.isHidden)
+    model.accountAlreadyStarted = true
+    model.accountOptional = false
+    XCTAssertTrue(skip.isHidden)
+    model.skipRecoveryAccountAndRestart()
+    XCTAssertNil(model.previewNotice)
+  }
+
   func testLaunchPreparesToolsOnlyAfterAPassingCheck() {
     PreviewSimulation.tools = .pass
     let passing = InstallerModel()

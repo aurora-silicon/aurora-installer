@@ -272,12 +272,16 @@ class WholeDiskImage(unittest.TestCase):
     def test_owner_needs_finalized_account_of_this_group(self):
         group = wd.norm(fx.STUB_GROUP)
 
-        def pointer(phase, grp=fx.STUB_GROUP):
+        def pointer(phase, grp=fx.STUB_GROUP, verified=True):
             return json.dumps({"username": "owner", "phase": phase,
+                               "ownerPasswordVerified": verified,
                                "target": {"groupUUID": grp}}).encode()
         self.assertIsNone(wd.owner_problem(True, pointer("finalized"), group)["problem"])
+        self.assertIn("password was not verified",
+                      wd.owner_problem(True, pointer("finalized", verified=False), group)["problem"])
         for phase, text in [("allocating", "wasn't finished"), ("creating", "wasn't finished"),
-                            ("prepared", "Startup Disk"), ("awaiting-ownership", "Startup Disk"),
+                            ("prepared", "Finish account setup"),
+                            ("awaiting-ownership", "Finish account setup"),
                             ("odd", "unknown state")]:
             with self.subTest(phase=phase):
                 self.assertIn(text, wd.owner_problem(True, pointer(phase), group)["problem"])
@@ -335,6 +339,7 @@ class WholeDiskImage(unittest.TestCase):
             "username": "aurora-owner",
             "generatedUID": uid,
             "phase": "finalized",
+            "ownerPasswordVerified": True,
             "target": {"groupUUID": group},
         }).encode()
         sys_files = {

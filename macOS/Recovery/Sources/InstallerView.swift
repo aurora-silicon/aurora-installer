@@ -164,6 +164,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     debugButton?.isEnabled = !model.preparingTools
     proxyButton?.isEnabled = !model.preparingTools
     skipButton?.title = model.restartingWithoutAccount ? "Restarting…" : "Skip, Restart Now"
+    skipButton?.isHidden = !model.accountOptional
     skipButton?.isEnabled = !model.creatingAccount && !model.restartingWithoutAccount
     if let field = accountUsernameField {
       field.isEnabled =
@@ -350,7 +351,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let message =
       model.accountAlreadyStarted
       ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
-      : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
+      : "Create a separate recovery account to manage this volume’s startup settings independently of your macOS account. Your Linux login is separate."
     stack.addArrangedSubview(lede(message))
     stack.setCustomSpacing(CGFloat(AuroraDesign.Space.l), after: stack.arrangedSubviews[0])
 
@@ -393,7 +394,6 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   private var doneTitle: String {
-    if model.accountNeedsAuthorization { return "Authorize recovery account" }
     if updating { return "Update complete" }
     return model.recoveryInterface ? "Recovery complete" : "You’re all set"
   }
@@ -430,11 +430,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     stack.setCustomSpacing(CGFloat(AuroraDesign.Space.m), after: heading)
 
     let message: String
-    if model.accountNeedsAuthorization {
-      message =
-        systemName + " is ready for authorization. Select “" + DestinationVolume.name
-        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created."
-    } else if updating || model.recoveryInterface {
+    if updating || model.recoveryInterface {
       message =
         "The startup software for “" + DestinationVolume.name
         + "” is ready. Restart to begin using it."

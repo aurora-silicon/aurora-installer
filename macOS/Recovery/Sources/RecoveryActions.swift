@@ -547,7 +547,7 @@ enum RecoveryActions {
           ["prepared", "awaiting-ownership"].contains(selected.phase),
           "The recovery account is not ready for initial enrollment.")
         InstallerLog.shared.append(
-          "Initial enrollment uses the recorded macOS owner. Authorize the new recovery account in Startup Disk after setup."
+          "Initial enrollment uses the recorded macOS owner. Finish the recovery account in Aurora Installer after setup."
         )
       }
     }
@@ -937,9 +937,9 @@ enum RecoveryActions {
     return true
   }
 
-  static func prepareStartupDiskHandoff() throws -> URL {
+  static func prepareStartupDiskHandoff(allowMissingAccount: Bool) throws -> URL {
     try recoveryOnly()
-    _ = try installed()
+    try requireRestartOwnership(receipt: installed(), allowMissing: allowMissingAccount)
     try RecoveryVersionMetadata.showForStartupDisk(system: volume)
     let application = URL(fileURLWithPath: "/System/Applications/Utilities/Startup Disk.app")
     try check(
@@ -996,15 +996,40 @@ enum RecoveryActions {
   }
 
   static func recoveryAccount() throws -> RecoveryAccountRecord? {
-    let record = try RecoveryAccountInstaller.inspect(accountTarget())
-    if let record, record.phase == "finalized" {
-      try RecoveryAccountInstaller.requireOwnership(record)
+    try RecoveryAccountInstaller.inspect(accountTarget())
+  }
+
+  static func recoveryAccountForSetup() throws -> RecoveryAccountRecord? {
+    guard var record = try recoveryAccount() else { return nil }
+    if record.phase == "finalized" {
+      do {
+        try RecoveryAccountInstaller.requireOwnership(record)
+      } catch {
+        record.ownerPasswordVerified = nil
+      }
     }
     return record
   }
 
   static func accountCreationRequired() throws -> Bool {
     try installed()["recoveryAccountRequired"] as? Bool == true
+  }
+
+  private static func requireRestartOwnership(
+    receipt: [String: Any], allowMissing: Bool
+  ) throws {
+    guard receipt["recoveryAccountRequired"] as? Bool == true else { return }
+    let account: RecoveryAccountRecord?
+    do { account = try recoveryAccount() } catch {
+      throw RecoveryAccountRestart.ownershipIncomplete
+    }
+    try RecoveryAccountRestart.requireOwnership(
+      account: account.map { ($0.phase, $0.ownerPasswordVerified == true) },
+      allowMissing: allowMissing,
+      verify: {
+        guard let account else { throw RecoveryAccountRestart.ownershipIncomplete }
+        try RecoveryAccountInstaller.requireOwnership(account)
+      })
   }
 
   static func restartCompletedSetup() throws {
@@ -1022,6 +1047,7 @@ enum RecoveryActions {
           "The installed startup bundle changed. Restore it before restarting.")
       },
       isTargetDefault: targetIsDefaultBoot,
+      verifyOwnership: { try requireRestartOwnership(receipt: record, allowMissing: false) },
       restart: {
         InstallerLog.shared.append("Setup complete. Restarting now.")
         _ = try run("/sbin/shutdown", ["-r", "now"])
@@ -1041,6 +1067,11 @@ enum RecoveryActions {
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
       isTargetDefault: targetIsDefaultBoot,
+      verifyNoAccount: {
+        guard try recoveryAccount() == nil else {
+          throw RecoveryAccountRestart.ownershipIncomplete
+        }
+      },
       persist: {
         try run("/sbin/mount", ["-u", "-w", volume.path])
         try RecoveryFileTransaction.write(
@@ -1059,11 +1090,13 @@ enum RecoveryActions {
     try requireEnrollmentEnvironment()
     let target = try accountTarget()
     try RecoveryAccountInstaller.refreshMountedGroup(target)
-    _ = try RecoveryAccountInstaller.prepare(target, username: username, password: password)
-    // Startup Disk can leave a matching APFS credential before ownership is
-    // granted. Reconcile that proven credential before sending the user back.
-    // With no credential yet, finalize leaves the prepared account unchanged.
-    return try RecoveryAccountInstaller.finalize(target, password: password)
+    _ = try RecoveryAccountInstaller.prepare(
+      target, username: username, password: password, allowFirstToken: true)
+    let account = try RecoveryAccountInstaller.finalize(target, password: password)
+    try RecoveryAccountRestart.requireOwnership(
+      account: (account.phase, account.ownerPasswordVerified == true), allowMissing: false,
+      verify: { try RecoveryAccountInstaller.requireOwnership(account) })
+    return account
   }
 }
 
@@ -1337,10 +1370,11 @@ extension RecoveryActions {
   /// unlike setup it doesn't compare Stage 2 with the recovery copy.
   static func restartAfterStage1Update() throws {
     try recoveryOnly()
-    _ = try installed()
+    let record = try installed()
     try check(
       pendingStage1Update() == nil,
       "The startup software update didn't finish. Open Aurora Installer again to finish it.")
+    try requireRestartOwnership(receipt: record, allowMissing: true)
     InstallerLog.shared.append("Startup software updated. Restarting now.")
     _ = try run("/sbin/shutdown", ["-r", "now"])
   }

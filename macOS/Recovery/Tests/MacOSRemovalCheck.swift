@@ -525,7 +525,7 @@ import Foundation
       precondition(!MacOSRemoval.confirms(wrong), wrong)
     }
     // Owner step: only a finalized account lets removal go ahead; none at all
-    // offers account creation, a started one waits for Startup Disk.
+    // offers account creation, a started one must finish in Aurora Installer.
     precondition(MacOSRemoval.ownerGate(phase: "finalized") == nil)
     precondition(MacOSRemoval.ownerGate(phase: nil)?.canCreate == true)
     for phase in ["creating", "allocating"] {
@@ -534,7 +534,7 @@ import Foundation
     }
     for phase in ["prepared", "awaiting-ownership", "unknown"] {
       let gate = MacOSRemoval.ownerGate(phase: phase)
-      precondition(gate?.canCreate == false && gate?.message.contains("Startup Disk") == true)
+      precondition(gate?.canCreate == false && gate?.message.contains("before restarting") == true)
     }
     precondition(
       MacOSRemoval.ownerGate(phase: nil)?.message.contains("macOS was not removed") == true)

@@ -211,7 +211,15 @@ extension RecoveryActions {
   /// on: the recovery account, finalized and an APFS volume owner.
   static func wholeDiskOwner() throws -> RecoveryAccountRecord {
     let record: RecoveryAccountRecord?
-    do { record = try recoveryAccount() } catch {
+    do {
+      record = try recoveryAccount()
+      if let record, record.phase == "finalized" {
+        guard record.ownerPasswordVerified == true else {
+          throw RecoveryAccountRestart.ownershipIncomplete
+        }
+        try RecoveryAccountInstaller.requireOwnership(record)
+      }
+    } catch {
       throw RecoveryFailure(
         message:
           "This installation’s recovery account isn’t a working owner yet: \(error.localizedDescription) macOS was not removed."
@@ -308,6 +316,10 @@ extension RecoveryActions {
     guard MacOSRemoval.confirms(phrase) else {
       throw RecoveryFailure(message: "The confirmation didn’t match. macOS was not removed.")
     }
+    try check(
+      try wholeDiskOwner() == review.owner,
+      "This installation’s recovery account changed. Review the removal again. macOS was not removed."
+    )
     try verifyOwnerPassword(review.owner, password)
     let plan = review.plan
     let installation = review.installation

@@ -397,6 +397,62 @@
           read: { ["generateduid": [id], "ShadowHashData": hashes] }, pause: {}))
     }
 
+    func testRecoveryOwnerMustMatchTheRecordedAPFSUserExactlyOnce() {
+      let account = RecoveryAccountRecord(
+        target: target, username: "fixture_owner", generatedUID: UUID().uuidString,
+        phase: "finalized")
+      let owner: [String: Any] = [
+        "APFSCryptoUserUUID": account.generatedUID.lowercased(), "VolumeOwner": true,
+      ]
+      XCTAssertTrue(RecoveryAccountInstaller.hasVolumeOwner(account, users: [owner]))
+      XCTAssertFalse(RecoveryAccountInstaller.hasVolumeOwner(account, users: [owner, owner]))
+      XCTAssertFalse(RecoveryAccountInstaller.hasVolumeOwner(account, users: []))
+      XCTAssertFalse(
+        RecoveryAccountInstaller.hasVolumeOwner(
+          account, users: [["APFSCryptoUserUUID": account.generatedUID, "VolumeOwner": false]]))
+      XCTAssertFalse(
+        RecoveryAccountInstaller.hasVolumeOwner(
+          account, users: [["APFSCryptoUserUUID": UUID().uuidString, "VolumeOwner": true]]))
+    }
+
+    func testRecoveryPasswordMustAuthenticateAsTheExactAPFSCredential() throws {
+      let account = RecoveryAccountRecord(
+        target: target, username: "fixture_owner", generatedUID: UUID().uuidString,
+        phase: "prepared")
+      let password = Data("fixture-password".utf8)
+      let valid = AccountCommandResult(status: 0, output: Data("Passphrase valid".utf8))
+      let invalid = AccountCommandResult(status: 1, output: Data())
+      var calls = 0
+      try RecoveryAccountInstaller.verifyAPFSCredential(account, password: password) {
+        executable, args, input in
+        XCTAssertEqual(executable, "/usr/sbin/diskutil")
+        XCTAssertEqual(
+          args,
+          [
+            "apfs", "unlockVolume", self.target.dataUUID, "-user", account.generatedUID,
+            "-verify", "-stdinpassphrase",
+          ])
+        calls += 1
+        if calls == 1 {
+          XCTAssertEqual(input, Data("fixture-password\n".utf8))
+          return valid
+        }
+        XCTAssertNotEqual(input, Data("fixture-password\n".utf8))
+        return invalid
+      }
+      XCTAssertEqual(calls, 2)
+      for results in [
+        [invalid, invalid], [valid, valid],
+        [AccountCommandResult(status: 0, output: Data()), invalid],
+      ] {
+        var replies = results.makeIterator()
+        XCTAssertThrowsError(
+          try RecoveryAccountInstaller.verifyAPFSCredential(account, password: password) {
+            _, _, _ in try XCTUnwrap(replies.next())
+          })
+      }
+    }
+
     func testShutdownRequiresSelectedTargetVolumeGroup() throws {
       try RecoveryAccountHandoff.requireStartupSelection(
         target, info: ["APFSVolumeGroupID": target.groupUUID])

@@ -205,19 +205,19 @@ enum MacOSRemoval {
       return MacOSRemovalNeedsOwner(
         canCreate: true,
         message:
-          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), authorize it in Startup Disk, and come back. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
+          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), then come back. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
       )
     case "allocating", "creating":
       return MacOSRemovalNeedsOwner(
         canCreate: false,
         message:
-          "This installation’s recovery account wasn’t finished. Quit and open Aurora Installer again in this Recovery to finish it, authorize it in Startup Disk, then come back. macOS was not removed."
+          "This installation’s recovery account wasn’t finished. Quit and open Aurora Installer again in this Recovery to finish it, then come back. macOS was not removed."
       )
     default:
       return MacOSRemovalNeedsOwner(
         canCreate: false,
         message:
-          "This installation’s recovery account isn’t authorized yet. Restart, choose this installation in Startup Disk and authorize the account there, then open Recovery again. macOS was not removed."
+          "This installation’s recovery account isn’t authorized yet. Finish recovery account setup in Aurora Installer before restarting or removing macOS. macOS was not removed."
       )
     }
   }
@@ -287,7 +287,7 @@ enum MacOSRemoval {
     guard hasVolumeOwner(generatedUID: generatedUID, usersPlist: usersPlist) else {
       throw MacOSRemovalRefusal(
         message:
-          "\(owner) is not listed as an APFS volume owner of this installation’s Data volume. Authorize \(owner) in Startup Disk first. macOS was not removed."
+          "\(owner) is not listed as an APFS volume owner of this installation’s Data volume. Finish recovery account setup in Aurora Installer. macOS was not removed."
       )
     }
     guard hasRecoveryKey(usersPlist: usersPlist) else {

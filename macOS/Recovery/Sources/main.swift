@@ -63,14 +63,12 @@ final class InstallerModel {
   var creatingAccount = false { didSet { changed() } }
   var restartingWithoutAccount = false { didSet { changed() } }
   var restartingCompletedSetup = false { didSet { changed() } }
-  var accountNeedsAuthorization = false { didSet { changed() } }
   /// A separate recovery account can be created but nothing of it exists
   /// yet. It stays out of the way: Restart defers it, and holding Shift on
   /// Restart or Utilities → Create Recovery Account… opens its setup.
   var accountOptional = false { didSet { changed() } }
   var previewNotice: (title: String, message: String)? { didSet { changed() } }
   private(set) var checkingAccount = false
-  private var awaitingStartupDiskReturn = false
   private var previewChecks = 0
 
   /// Why Create Account is unavailable, once the person has typed something.
@@ -96,8 +94,11 @@ final class InstallerModel {
     // Not started yet: finish without it unless the person asks for it. An
     // account that was started resumes directly.
     accountOptional = required && record == nil
-    accountNeedsAuthorization = required && record != nil && record?.phase != "finalized"
-    stage = accountNeedsAuthorization ? .account : .complete
+    let needsAuthorization =
+      record.map {
+        $0.phase != "finalized" || $0.ownerPasswordVerified != true
+      } ?? false
+    stage = required && needsAuthorization ? .account : .complete
   }
 
   /// Opens the optional recovery account setup from the completion screen.
@@ -117,7 +118,7 @@ final class InstallerModel {
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         let required = try RecoveryActions.accountCreationRequired()
-        let record = required ? try RecoveryActions.recoveryAccount() : nil
+        let record = required ? try RecoveryActions.recoveryAccountForSetup() : nil
         DispatchQueue.main.async {
           self.checkingAccount = false
           if required { self.showAccountStep(record) }
@@ -131,12 +132,6 @@ final class InstallerModel {
     }
   }
 
-  func returnedFromStartupDisk() {
-    guard awaitingStartupDiskReturn else { return }
-    awaitingStartupDiskReturn = false
-    resumeAccountSetup()
-  }
-
   func createRecoveryAccount() {
     guard canCreateAccount else { return }
     let name = accountUsername
@@ -148,29 +143,28 @@ final class InstallerModel {
       creatingAccount = false
       accountAlreadyStarted = true
       accountOptional = false
-      accountNeedsAuthorization = true
       stage = .complete
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         let record = try RecoveryActions.createRecoveryAccount(username: name, password: secret)
-        InstallerLog.shared.append(
-          record.phase == "finalized"
-            ? "Recovery account ownership and metadata verified."
-            : "Recovery account prepared. Startup Disk authorization is still required.")
+        InstallerLog.shared.append("Recovery account ownership and metadata verified.")
         DispatchQueue.main.async {
           self.creatingAccount = false
-          self.accountAlreadyStarted = true
-          self.accountOptional = false
-          self.accountNeedsAuthorization = record.phase != "finalized"
-          self.stage = .complete
+          self.showAccountStep(record)
         }
       } catch {
+        let saved = try? RecoveryActions.recoveryAccount()
         InstallerLog.shared.append(
           "Recovery account setup failed: " + error.localizedDescription, level: .error)
         DispatchQueue.main.async {
           self.creatingAccount = false
+          if let saved {
+            self.accountUsername = saved.username
+            self.accountAlreadyStarted = true
+            self.accountOptional = false
+          }
           self.failure = error.localizedDescription
         }
       }
@@ -178,7 +172,7 @@ final class InstallerModel {
   }
 
   func skipRecoveryAccountAndRestart() {
-    guard stage == .account || (stage == .complete && accountOptional), !creatingAccount,
+    guard accountOptional, stage == .account || stage == .complete, !creatingAccount,
       !restartingWithoutAccount, !checkingAccount
     else {
       return
@@ -392,7 +386,7 @@ final class InstallerModel {
       do {
         try RecoveryActions.cli(["recover"])
         let required = try RecoveryActions.accountCreationRequired()
-        let account = required ? try RecoveryActions.recoveryAccount() : nil
+        let account = required ? try RecoveryActions.recoveryAccountForSetup() : nil
         DispatchQueue.main.async {
           self.progress = 1
           self.operations = ["Startup software restored and verified"]
@@ -441,7 +435,7 @@ final class InstallerModel {
               self.operations.append(operation)
             }
           }
-          let account = try RecoveryActions.recoveryAccount()
+          let account = try RecoveryActions.recoveryAccountForSetup()
           DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription, level: .error)
@@ -509,7 +503,6 @@ final class InstallerModel {
         }
         DispatchQueue.main.async {
           self.accountOptional = false
-          self.accountNeedsAuthorization = false
           self.stage1Updated = true
           self.stage = .complete
         }
@@ -529,74 +522,49 @@ final class InstallerModel {
   }
 
   func finishSetup() {
+    guard stage == .complete, !checkingAccount else { return }
     // Restart without the optional account defers it, as "Skip, Restart Now" does.
     if accountOptional {
       skipRecoveryAccountAndRestart()
       return
     }
-    if !accountNeedsAuthorization {
-      if RecoveryActions.isPreview {
-        previewNotice = ("Restart simulated", "This preview does not restart your Mac.")
-        return
-      }
-      guard !restartingCompletedSetup else { return }
-      restartingCompletedSetup = true
-      let updated = stage1Updated
-      DispatchQueue.global(qos: .userInitiated).async {
-        do {
-          // Another default volume is not an error: let the person choose
-          // this installation in Startup Disk, which restarts from there.
-          guard try RecoveryActions.targetIsDefaultBoot() else {
-            InstallerLog.shared.append(
-              "This installation is not the startup disk. Opening Startup Disk.")
-            DispatchQueue.main.async {
-              self.restartingCompletedSetup = false
-              self.openStartupDisk()
-            }
-            return
-          }
-          if updated {
-            try RecoveryActions.restartAfterStage1Update()
-          } else {
-            try RecoveryActions.restartCompletedSetup()
-          }
-        } catch {
-          InstallerLog.shared.append("Restart failed: " + error.localizedDescription, level: .error)
+    if RecoveryActions.isPreview {
+      previewNotice = ("Restart simulated", "This preview does not restart your Mac.")
+      return
+    }
+    guard !restartingCompletedSetup else { return }
+    restartingCompletedSetup = true
+    let updated = stage1Updated
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        // Allow changing the startup disk only after verifying any account.
+        guard try RecoveryActions.targetIsDefaultBoot() else {
+          let application = try RecoveryActions.prepareStartupDiskHandoff(
+            allowMissingAccount: updated)
           DispatchQueue.main.async {
             self.restartingCompletedSetup = false
-            self.failure = error.localizedDescription
+            NSWorkspace.shared.openApplication(at: application, configuration: .init()) {
+              _, error in
+              if let error {
+                DispatchQueue.main.async { self.failure = error.localizedDescription }
+              }
+            }
           }
+          return
+        }
+        if updated {
+          try RecoveryActions.restartAfterStage1Update()
+        } else {
+          try RecoveryActions.restartCompletedSetup()
+        }
+      } catch {
+        InstallerLog.shared.append("Restart failed: " + error.localizedDescription, level: .error)
+        DispatchQueue.main.async {
+          self.restartingCompletedSetup = false
+          self.failure = error.localizedDescription
         }
       }
-      return
     }
-    if RecoveryActions.isPreview {
-      previewNotice = (
-        "Choose your startup disk",
-        "In Recovery, this opens Startup Disk. Select \(DestinationVolume.name), click Restart, and authorize your recovery account when asked."
-      )
-      return
-    }
-    openStartupDisk()
-  }
-
-  private func openStartupDisk() {
-    guard RecoveryActions.inRecovery else {
-      environmentIssue = .notRecovery
-      return
-    }
-    do {
-      let application = try RecoveryActions.prepareStartupDiskHandoff()
-      awaitingStartupDiskReturn = true
-      NSWorkspace.shared.openApplication(at: application, configuration: .init()) { _, error in
-        if let error {
-          DispatchQueue.main.async {
-            self.awaitingStartupDiskReturn = false
-            self.failure = error.localizedDescription
-          }
-        }
-      }
-    } catch { failure = error.localizedDescription }
   }
 
   func reset() {
@@ -707,10 +675,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     flow.openAccountSetup = { [weak self] in self?.model.showRecoveryAccountSetup() }
     return flow
   }()
-
-  func applicationDidBecomeActive(_ notification: Notification) {
-    model.returnedFromStartupDisk()
-  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     LaunchTrace.mark("delegate.didFinishLaunching")

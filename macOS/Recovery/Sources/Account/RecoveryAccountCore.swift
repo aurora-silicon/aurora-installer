@@ -38,6 +38,7 @@ public struct RecoveryAccountRecord: Codable, Equatable, Sendable {
   public var generatedUID: String
   public var phase: String
   public var tokenReconciled: Bool = false
+  public var ownerPasswordVerified: Bool? = nil
 
   public init(target: RecoveryAccountTarget, username: String, generatedUID: String, phase: String)
   {
@@ -479,9 +480,9 @@ public enum RecoveryAccountInstaller {
     return users
   }
 
-  public static func prepare(_ target: RecoveryAccountTarget, username: String, password: Data)
-    throws -> RecoveryAccountRecord
-  {
+  public static func prepare(
+    _ target: RecoveryAccountTarget, username: String, password: Data, allowFirstToken: Bool = false
+  ) throws -> RecoveryAccountRecord {
     guard validName(username) else {
       throw AccountSetupFailure("Choose a lowercase recovery username.")
     }
@@ -581,7 +582,14 @@ public enum RecoveryAccountInstaller {
         _ = try ds(ctx, ["-merge", groupPath, "GroupMembers", record.generatedUID])
       }
       if (existing?["ShadowHashData"] as? [Data] ?? []).isEmpty {
-        _ = try ds(ctx, ["-create", name, "AuthenticationAuthority", ";DisabledTags;SecureToken"])
+        if allowFirstToken {
+          guard try users(target).isEmpty else {
+            throw AccountSetupFailure("The target’s APFS users changed. No password was set.")
+          }
+        } else {
+          _ = try ds(
+            ctx, ["-create", name, "AuthenticationAuthority", ";DisabledTags;SecureToken"])
+        }
         var input = password
         input.append(10)
         _ = try ds(ctx, ["-passwd", name], input: input)
@@ -745,12 +753,14 @@ public enum RecoveryAccountInstaller {
       (try user(ctx, record.username))["generateduid"] as? [String] == [record.generatedUID]
     else { throw AccountSetupFailure("Enter the recovery account’s password to resume.") }
     try prepareLookup(ctx)
-    let candidates = try users(target)
-    guard
-      let crypto = candidates.first(where: {
-        ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
-      })
-    else { return record }
+    let candidates = try users(target).filter {
+      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
+    }
+    guard !candidates.isEmpty else { return record }
+    guard candidates.count == 1 else {
+      throw AccountSetupFailure("The recovery account’s APFS identity is ambiguous.")
+    }
+    try verifyAPFSCredential(record, password: password)
     let backup = ctx.state.deletingLastPathComponent().appendingPathComponent(
       "finalize-" + UUID().uuidString)
     let transaction = try RecoveryFileTransaction(
@@ -771,22 +781,6 @@ public enum RecoveryAccountInstaller {
         guard let hashes = account["ShadowHashData"] as? [Data], !hashes.isEmpty else {
           throw AccountSetupFailure("The native account password record is unavailable.")
         }
-        var secret = password
-        secret.append(10)
-        let args = [
-          "apfs", "unlockVolume", target.dataUUID, "-user", record.generatedUID, "-verify",
-          "-stdinpassphrase",
-        ]
-        let verified = try AccountNativeCommand.run("/usr/sbin/diskutil", args, input: secret)
-        let rejected = try AccountNativeCommand.run(
-          "/usr/sbin/diskutil", args, input: Data((UUID().uuidString + "\n").utf8))
-        guard verified.status == 0,
-          String(decoding: verified.output, as: UTF8.self).contains("Passphrase valid"),
-          rejected.status != 0
-        else {
-          throw AccountSetupFailure(
-            "The matching APFS credential could not be verified. Account metadata was preserved.")
-        }
         let source = ctx.database.appendingPathComponent("users/\(record.username).plist")
         let backup = ctx.data.appendingPathComponent(
           "\(RecoveryAccountInstaller.stateDirectory)/backups/\(UUID().uuidString)")
@@ -805,8 +799,9 @@ public enum RecoveryAccountInstaller {
         record.tokenReconciled = true
         try save(record, ctx)
       }
-      guard crypto["VolumeOwner"] as? Bool == true else {
+      guard candidates[0]["VolumeOwner"] as? Bool == true else {
         record.phase = "awaiting-ownership"
+        record.ownerPasswordVerified = nil
         try save(record, ctx)
         try transaction.commit()
         committed = true
@@ -867,15 +862,12 @@ public enum RecoveryAccountInstaller {
       guard chown(destination.path, 0, 0) == 0,
         try protectedRead(destination, limit: 1 << 20) == token
       else { throw AccountSetupFailure("Recovery’s native disk token did not verify.") }
-      guard
-        try users(target).contains(where: {
-          ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
-            && $0["VolumeOwner"] as? Bool == true
-        })
+      guard try hasVolumeOwner(record, users: users(target))
       else { throw AccountSetupFailure("Recovery ownership changed during finalization.") }
       let relocated = try RecoveryVersionMetadata.finishAccountSetup(
         system: ctx.system, installationPending: installationPending)
       record.phase = "finalized"
+      record.ownerPasswordVerified = true
       try save(record, ctx)
       try transaction.commit(relocated: relocated)
       committed = true
@@ -915,15 +907,46 @@ public enum RecoveryAccountInstaller {
       "The native account metadata has not finished saving. Continue again to resume.")
   }
 
-  public static func requireOwnership(_ record: RecoveryAccountRecord) throws {
-    guard record.phase == "finalized",
-      try users(record.target).contains(where: {
-        ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
-          && $0["VolumeOwner"] as? Bool == true
-      })
+  static func verifyAPFSCredential(
+    _ record: RecoveryAccountRecord, password: Data,
+    run: (String, [String], Data) throws -> AccountCommandResult = {
+      try AccountNativeCommand.run($0, $1, input: $2)
+    }
+  ) throws {
+    var secret = password
+    secret.append(10)
+    defer { secret.resetBytes(in: 0..<secret.count) }
+    let args = [
+      "apfs", "unlockVolume", record.target.dataUUID, "-user", record.generatedUID, "-verify",
+      "-stdinpassphrase",
+    ]
+    let verified = try run("/usr/sbin/diskutil", args, secret)
+    let rejected = try run("/usr/sbin/diskutil", args, Data((UUID().uuidString + "\n").utf8))
+    guard verified.status == 0,
+      String(decoding: verified.output, as: UTF8.self).contains("Passphrase valid"),
+      rejected.status != 0
     else {
       throw AccountSetupFailure(
-        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users."
+        "The matching APFS credential could not be verified. Account metadata was preserved.")
+    }
+  }
+
+  static func hasVolumeOwner(_ record: RecoveryAccountRecord, users: [[String: Any]]) -> Bool {
+    let matches = users.filter {
+      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
+    }
+    return matches.count == 1 && matches[0]["VolumeOwner"] as? Bool == true
+  }
+
+  public static func requireOwnership(_ record: RecoveryAccountRecord) throws {
+    let ctx = try context(record.target, writable: false)
+    let pending = ctx.state.deletingLastPathComponent().appendingPathComponent(
+      "finalize.pending.json")
+    guard record.phase == "finalized", !FileManager.default.fileExists(atPath: pending.path),
+      try hasVolumeOwner(record, users: users(record.target))
+    else {
+      throw AccountSetupFailure(
+        "Couldn’t verify \(record.username) as a volume owner of \(record.target.volumeName). Keep macOS installed and continue recovery account setup in Aurora Installer."
       )
     }
   }

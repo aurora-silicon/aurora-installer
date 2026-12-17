@@ -323,13 +323,13 @@ def classify(gpt, chosen, inspect=None):
 
 OWNER_PHASES = {
     "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                  "in its Recovery again to finish it, then authorize it in Startup Disk",
+                  "in its Recovery again to finish it",
     "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "prepared": "this installation's recovery account isn't authorized yet. Choose this "
-                "installation in Startup Disk and authorize the account there",
-    "awaiting-ownership": "this installation's recovery account isn't authorized yet. Choose "
-                          "this installation in Startup Disk and authorize the account there",
+                "in its Recovery again to finish it",
+    "prepared": "this installation's recovery account isn't authorized yet. Finish account setup "
+                f"in {PRODUCT} Installer in its Recovery",
+    "awaiting-ownership": "this installation's recovery account isn't authorized yet. Finish "
+                          f"account setup in {PRODUCT} Installer in its Recovery",
 }
 
 
@@ -427,13 +427,15 @@ def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missi
     elif not state["account"]:
         state["problem"] = ("this installation has no recovery account of its own yet. Create it "
                             f"in its Recovery ({PRODUCT} Installer → Utilities → Create Recovery "
-                            "Account…) "
-                            "and authorize it in Startup Disk")
+                            "Account…)")
     elif group and not _same_group(rec, group):
         state["problem"] = "the recovery account record names another installation"
     elif state["phase"] != "finalized":
         state["problem"] = OWNER_PHASES.get(
             state["phase"], f"the recovery account is in an unknown state ({state['phase']!r})")
+    elif rec.get("ownerPasswordVerified") is not True:
+        state["problem"] = ("this installation's recovery account password was not verified "
+                            f"against APFS; finish account setup in {PRODUCT} Installer in its Recovery")
     elif promoted is False:
         state["problem"] = ("this installation's startup container is still marked as installing "
                             "(.IAPhysicalMedia present or SystemVersion.plist hidden); finish "
