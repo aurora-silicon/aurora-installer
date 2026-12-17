@@ -31,9 +31,48 @@
     private let root: URL
     private let tree: NativeHandoffFileTree
     private let owner: uid_t
+    private final class SharedFetch: @unchecked Sendable {
+      private final class WaiterToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var released = false
+
+        func claim() -> Bool {
+          lock.withLock {
+            guard !released else { return false }
+            released = true
+            return true
+          }
+        }
+      }
+
+      let task: Task<Data, Error>
+      private let lock = NSLock()
+      private var waiters = 0
+
+      init(task: Task<Data, Error>) {
+        self.task = task
+      }
+
+      func acquire() -> @Sendable (Bool) -> Void {
+        lock.withLock { waiters += 1 }
+        let token = WaiterToken()
+        return { cancelIfLast in
+          guard token.claim() else { return }
+          let shouldCancel = self.lock.withLock { () -> Bool in
+            guard self.waiters > 0 else { return false }
+            self.waiters -= 1
+            return cancelIfLast && self.waiters == 0
+          }
+          if shouldCancel {
+            self.task.cancel()
+          }
+        }
+      }
+    }
+
     private var retained = 0
     private var reserved = 0
-    private var pending = [String: Task<Data, Error>]()
+    private var pending = [String: SharedFetch]()
     private var memory = [String: Data]()
     private var memoryOrder = [String]()
 
@@ -276,14 +315,25 @@
     private func cached(offset: Int, count: Int) async throws -> Data {
       let name = "\(offset)-\(count)"
       if let hit = remembered(name) { return hit }
-      if let task = pending[name] { return try await task.value }
-      let task = Task { try await self.fetch(offset: offset, count: count, name: name) }
-      pending[name] = task
-      defer { pending.removeValue(forKey: name) }
+      let shared: SharedFetch
+      if let existing = pending[name] {
+        shared = existing
+      } else {
+        let task = Task { try await self.fetch(offset: offset, count: count, name: name) }
+        shared = SharedFetch(task: task)
+        pending[name] = shared
+      }
+      let release = shared.acquire()
+      defer {
+        release(false)
+        if pending[name] === shared {
+          pending.removeValue(forKey: name)
+        }
+      }
       let bytes = try await withTaskCancellationHandler {
-        try await task.value
+        try await shared.task.value
       } onCancel: {
-        task.cancel()
+        release(true)
       }
       remember(name, bytes: bytes)
       return bytes
