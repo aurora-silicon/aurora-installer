@@ -419,6 +419,11 @@
         XCTAssertEqual(try Chain.readVolume(volume), current)
       }
 
+      let alias = root.appendingPathComponent("volume-link")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: volume)
+      XCTAssertNil(Chain.readDCRT(root: alias))
+      XCTAssertNil(try Chain.readVolume(alias))
+
       // A dcrt.der that is not exactly a device chain falls back to the search.
       try FileManager.default.removeItem(at: logs.appendingPathComponent("old.der"))
       let plist = try PropertyListSerialization.data(

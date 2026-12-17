@@ -327,7 +327,7 @@ def read_dcrt(root):
     Symlinks and other mounts are not followed."""
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(root, flags | os.O_DIRECTORY)
+        fd = os.open(root, flags | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return None
     try:

@@ -321,6 +321,10 @@ class CollectionTest(unittest.TestCase):
                     thc.scan_tree(vol)
                 self.assertEqual(thc.read_dcrt(vol), current)
                 self.assertEqual(self.load(vol), [current])
+            alias = pathlib.Path(d, "volume-link")
+            alias.symlink_to(vol)
+            self.assertIsNone(thc.read_dcrt(alias))
+            self.assertEqual(self.load(alias), [])
             # A dcrt.der that is not exactly a device chain falls back to the search.
             (logs / "old.der").unlink()
             (logs / "record.plist").write_bytes(plistlib.dumps({"c": chain()}))

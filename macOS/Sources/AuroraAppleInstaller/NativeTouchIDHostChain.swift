@@ -204,7 +204,7 @@
     /// The chain at `dcrtPath` under `root` when it is a valid chain, else nil.
     /// Symlinks and other mounts are not followed.
     static func readDCRT(root: URL) -> Data? {
-      var directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      var directory = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard directory >= 0 else { return nil }
       defer { if directory >= 0 { close(directory) } }
       var rootInfo = stat()
