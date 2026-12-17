@@ -1509,6 +1509,44 @@ class FlowTests(unittest.TestCase):
                     self.assertFalse(state.exists())
                 self.assertEqual(env.events, [("bless-set", "Aurora")] if case == "write failed" else [])
 
+    def test_cancel_waits_for_readable_startup_selection_across_retries(self):
+        for phase in ("retired", "verified", "before selection"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                if phase != "retired":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    env.set_boot_fail_on.clear()
+                    self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+                saved = record.read_bytes()
+                journal = env.journal.read_bytes() if env.journal.exists() else None
+                env.events.clear()
+                for failure in (FileNotFoundError("aurora-bless"),
+                                UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"]),
+                                UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid")):
+                    with self.subTest(error=type(failure).__name__):
+                        if phase == "before selection":
+                            env.get_boot_queue.append(env.default_vol)
+                        env.get_boot_queue.append(failure)
+                        with self.assertRaises(UG.Stop) as ctx:
+                            self._run(env, ["--cancel"])
+                        self.assertIn("Do not restart", str(ctx.exception))
+                        self.assertIn("--cancel", str(ctx.exception))
+                        self.assertIn(str(record), str(ctx.exception))
+                        self.assertEqual(env.events, [])
+                        self.assertEqual(record.read_bytes(), saved)
+                        self.assertEqual(env.journal.read_bytes() if env.journal.exists() else None, journal)
+                        self.assertEqual(marker.is_symlink(), phase != "retired")
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected = [("stub", "policy-restore"), ("stub", "rollback")] if phase == "retired" else []
+                self.assertEqual(env.events, expected + [("bless-set", "Aurora")])
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.is_symlink())
+
     def test_cancel_uncertain_startup_restore_preserves_retry(self):
         for fault in ("launch", "lost reply", "invalid readback"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
