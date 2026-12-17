@@ -1859,6 +1859,51 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(before, (path.read_bytes(), env.journal.read_bytes(),
                                           env.default_vol, env.policy_tree))
 
+    def test_legacy_cancel_preserves_a_changed_startup_selection(self):
+        for switched in (False, True):
+            for change in ("alias", "third", "after policy", "after rollback", "unreadable"):
+                with self.subTest(switched=switched, change=change), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    if not switched:
+                        env.default_vol = "Macintosh HD"
+                        env.volumes = "*1) Macintosh HD\n2) Aurora\n"
+                    self._run(env, [])
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    state = json.loads(record.read_text())
+                    for key in ("policy_action", "policy_digest", "journal_digest", "group",
+                                "source_firmware", "fallback_group"):
+                        del state[key]
+                    record.write_text(json.dumps(state))
+                    saved = record.read_bytes()
+                    env.events.clear()
+                    run = env.fake_run
+
+                    def interrupt(cmd, **kw):
+                        result = run(cmd, **kw)
+                        if (change, cmd[1]) in (("after policy", "policy-restore"), ("after rollback", "rollback")):
+                            env.default_vol = "Third"
+                        return result
+
+                    if change == "alias":
+                        env.info[str(env.stub_img)] += volume_info("macintosh hd", VGID, role="data")
+                    elif change == "third":
+                        env.default_vol = "Third"
+                    elif change == "unreadable":
+                        env.get_boot_queue.append(UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"))
+                    with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(UG.Stop) as ctx:
+                        self._run(env, ["--cancel"])
+                    self.assertIn("do not restart", str(ctx.exception).lower())
+                    self.assertTrue(record.exists())
+                    expected = []
+                    if change.startswith("after"):
+                        expected.append(("stub", "policy-restore"))
+                        if change == "after rollback":
+                            expected.append(("stub", "rollback"))
+                    else:
+                        self.assertEqual(record.read_bytes(), saved)
+                    self.assertEqual(env.events, expected)
+                    self.assertEqual(env.default_vol, "Macintosh HD" if change in ("alias", "unreadable") else "Third")
+
     def test_legacy_state_still_cancels_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
