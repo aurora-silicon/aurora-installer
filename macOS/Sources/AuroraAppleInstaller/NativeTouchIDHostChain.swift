@@ -3,21 +3,32 @@
   import Foundation
 
   /// The host certificate chain a Magic Keyboard with Touch ID needs before
-  /// it pairs: this Mac's attestation leaf and its intermediate, as two
-  /// concatenated DER certificates. The leaf is bound to this Mac's Secure
-  /// Enclave, so it is per-machine data like the ambient light calibration.
+  /// it pairs: the certificate of this Mac's device attestation key and its
+  /// intermediate, as two concatenated DER certificates. Chains issued online
+  /// use "Basic Attestation User Sub CA2"; chains provisioned at the factory
+  /// use "Basic Attestation Factory Sub CA3". Both intermediates are issued by
+  /// "Basic Attestation User Root CA". The leaf is recognised by Apple's key
+  /// usage properties extension (1.2.840.113635.100.8.5), whose attestation
+  /// purpose ([10] INTEGER) is 4 for the device attestation key. Certificates
+  /// for other enclave keys with other purposes are ignored. The leaf is bound
+  /// to this Mac's Secure Enclave, so it is per-machine data like the ambient
+  /// light calibration.
   ///
-  /// macOS keeps a copy on the Hardware volume. Neither the file nor its
-  /// container format is fixed (raw DER, PEM, or bytes or base64 inside a
-  /// property list), so the scan goes by content. The kernel checks the leaf
+  /// macOS keeps the chain on the Hardware volume at
+  /// `MobileActivation/dcrt/dcrt.der`, which is used whenever it holds a valid
+  /// chain. Without one, the volume is searched by content (raw DER, PEM, or
+  /// bytes or base64 inside a property list). The kernel checks the leaf
   /// against the enclave before it uses the chain, so only the structure is
   /// checked here, and never the validity dates.
   enum NativeTouchIDHostChain {
     static let firmwareName = "apple/stac-host-chain.der"
-    static let leafIssuer = "Basic Attestation User Sub CA2"
-    static let intermediateIssuer = "Basic Attestation User Root CA"
-    static let leafUnit = "BAA Certification"
-    static let organization = "Apple Inc."
+    /// The chain's own path on the Hardware volume.
+    static let dcrtPath = ["MobileActivation", "dcrt", "dcrt.der"]
+    static let rootIssuer = "Basic Attestation User Root CA"
+    static let intermediates: Set<String> = [
+      "Basic Attestation User Sub CA2",
+      "Basic Attestation Factory Sub CA3",
+    ]
     // CHAIN_MAX in Linux drivers/soc/apple/stac_ta_wire.rs covers both certificates.
     static let maximumChainBytes = 4096
     static let maximumCertificateBytes = 16 << 10
@@ -51,31 +62,54 @@
 
     enum Kind: Equatable { case leaf, intermediate }
 
+    /// `issuer` and `subject` are the encoded Names, which must match exactly
+    /// for a leaf to chain to an intermediate.
+    struct Certificate: Equatable {
+      let kind: Kind
+      let der: [UInt8]
+      let end: Int
+      let issuer: [UInt8]
+      let subject: [UInt8]
+    }
+
+    static func issuedBy(_ leaf: Certificate, _ intermediate: Certificate) -> Bool {
+      leaf.issuer == intermediate.subject
+    }
+
     /// Accumulates the certificates found in each file. One file can hold
     /// both certificates, back to back or in separate records; the same
     /// bytes may appear in several files.
     struct Scanner {
-      private(set) var leaves = Set<[UInt8]>()
-      private(set) var intermediates = Set<[UInt8]>()
+      private(set) var leaves = [[UInt8]: Certificate]()
+      private(set) var intermediates = [[UInt8]: Certificate]()
       private var paired = [[UInt8]: Set<[UInt8]>]()
 
       mutating func add(_ data: Data) {
         let found = NativeTouchIDHostChain.certificates(in: [UInt8](data))
-        leaves.formUnion(found.leaves)
-        intermediates.formUnion(found.intermediates)
+        for (der, cert) in found.leaves { leaves[der] = cert }
+        for (der, cert) in found.intermediates { intermediates[der] = cert }
         for (leaf, intermediate) in found.adjacent {
           paired[leaf, default: []].insert(intermediate)
         }
-        if found.adjacent.isEmpty, found.leaves.count == 1, found.intermediates.count == 1 {
-          paired[found.leaves.first!, default: []].insert(found.intermediates.first!)
+        if found.adjacent.isEmpty, found.leaves.count == 1, found.intermediates.count == 1,
+          let (leaf, cert) = found.leaves.first,
+          let (intermediate, issuer) = found.intermediates.first,
+          NativeTouchIDHostChain.issuedBy(cert, issuer)
+        {
+          paired[leaf, default: []].insert(intermediate)
         }
       }
 
       /// Exactly one leaf, and exactly one intermediate for it, or nothing.
       func result() throws -> Data? {
-        guard let leaf = leaves.first else { return nil }
+        guard let (leaf, cert) = leaves.first else { return nil }
         guard leaves.count == 1 else { throw Failure.ambiguous(leaves.count) }
-        let candidates = paired[leaf] ?? intermediates
+        let candidates =
+          paired[leaf]
+          ?? Set(
+            intermediates.values
+              .filter { NativeTouchIDHostChain.issuedBy(cert, $0) }
+              .map(\.der))
         guard let intermediate = candidates.first else { throw Failure.incomplete }
         guard candidates.count == 1 else { throw Failure.ambiguous(candidates.count) }
         guard leaf.count + intermediate.count <= maximumChainBytes else { throw Failure.malformed }
@@ -84,8 +118,8 @@
     }
 
     struct Found {
-      var leaves = Set<[UInt8]>()
-      var intermediates = Set<[UInt8]>()
+      var leaves = [[UInt8]: Certificate]()
+      var intermediates = [[UInt8]: Certificate]()
       var adjacent = [([UInt8], [UInt8])]()
     }
 
@@ -105,7 +139,8 @@
       let bytes = [UInt8](data)
       guard let leaf = certificate(bytes, at: 0, end: bytes.count), leaf.kind == .leaf,
         let intermediate = certificate(bytes, at: leaf.end, end: bytes.count),
-        intermediate.kind == .intermediate, intermediate.end == bytes.count
+        intermediate.kind == .intermediate, issuedBy(leaf, intermediate),
+        intermediate.end == bytes.count
       else { return false }
       return true
     }
@@ -166,7 +201,34 @@
       return chain
     }
 
-    private static func readVolume(_ root: URL) throws -> Data? {
+    /// The chain at `dcrtPath` under `root` when it is a valid chain, else nil.
+    /// Symlinks and other mounts are not followed.
+    static func readDCRT(root: URL) -> Data? {
+      var directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      guard directory >= 0 else { return nil }
+      defer { if directory >= 0 { close(directory) } }
+      var rootInfo = stat()
+      guard fstat(directory, &rootInfo) == 0 else { return nil }
+      let device = rootInfo.st_dev
+      for part in dcrtPath.dropLast() {
+        let next = openat(directory, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard next >= 0 else { return nil }
+        close(directory)
+        directory = next
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_dev == device else { return nil }
+      }
+      let descriptor = openat(
+        directory, dcrtPath.last!, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard descriptor >= 0 else { return nil }
+      guard let data = read(descriptor: descriptor, device: device, maximum: maximumChainBytes),
+        isChain(data)
+      else { return nil }
+      return data
+    }
+
+    static func readVolume(_ root: URL) throws -> Data? {
+      if let chain = readDCRT(root: root) { return chain }
       let scan = try scan(root: root, limits: Limits())
       if scan.unreadable > 0 {
         InstallerLog.record(
@@ -249,6 +311,10 @@
     private static func read(_ path: String, device: dev_t, maximum: Int) -> Data? {
       let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
       guard descriptor >= 0 else { return nil }
+      return read(descriptor: descriptor, device: device, maximum: maximum)
+    }
+
+    private static func read(descriptor: Int32, device: dev_t, maximum: Int) -> Data? {
       defer { close(descriptor) }
       var info = stat()
       guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
@@ -269,18 +335,32 @@
     // MARK: DER
 
     struct Element {
-      let tag: UInt8
+      let tag: UInt32
       let start: Int
       let end: Int
     }
 
-    /// One definite, minimally encoded TLV inside `end`.
-    static func element(_ b: [UInt8], at offset: Int, end: Int) -> Element? {
+    /// One definite, minimally encoded TLV inside `end`. High tag numbers (at
+    /// most four tag bytes, packed big-endian into `tag`) are only read with
+    /// `longTags`.
+    static func element(
+      _ b: [UInt8], at offset: Int, end: Int, longTags: Bool = false
+    ) -> Element? {
       guard offset >= 0, offset + 2 <= end else { return nil }
-      let tag = b[offset]
-      guard tag & 0x1f != 0x1f else { return nil }
-      let first = Int(b[offset + 1])
-      var start = offset + 2
+      var tag = UInt32(b[offset])
+      var pos = offset + 1
+      if tag & 0x1f == 0x1f {
+        guard longTags, b[pos] != 0x80 else { return nil }
+        while true {
+          guard pos < end, pos - offset <= 3 else { return nil }
+          tag = tag << 8 | UInt32(b[pos])
+          pos += 1
+          if tag & 0x80 == 0 { break }
+        }
+        guard pos < end else { return nil }
+      }
+      let first = Int(b[pos])
+      var start = pos + 1
       var length = first
       if first >= 0x80 {
         let count = first & 0x7f
@@ -295,13 +375,15 @@
     }
 
     /// The children of a constructed element; they must fill it exactly.
-    static func children(_ b: [UInt8], of parent: Element, maximum: Int = 64) -> [Element]? {
+    static func children(
+      _ b: [UInt8], of parent: Element, maximum: Int = 64, longTags: Bool = false
+    ) -> [Element]? {
       var result = [Element]()
       var offset = parent.start
       while offset < parent.end {
-        guard result.count < maximum, let child = element(b, at: offset, end: parent.end) else {
-          return nil
-        }
+        guard result.count < maximum,
+          let child = element(b, at: offset, end: parent.end, longTags: longTags)
+        else { return nil }
         result.append(child)
         offset = child.end
       }
@@ -309,8 +391,13 @@
     }
 
     static let commonName: [UInt8] = [0x55, 0x04, 0x03]
-    static let organizationName: [UInt8] = [0x55, 0x04, 0x0a]
-    static let unitName: [UInt8] = [0x55, 0x04, 0x0b]
+    /// 1.2.840.113635.100.8.5 (Apple key usage properties)
+    static let keyUsagePropertiesOID: [UInt8] = [
+      0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x05,
+    ]
+    /// `[10]`, constructed, holding an INTEGER.
+    static let purposeTag: UInt32 = 0xaa
+    static let purposeDeviceAttestation = 4
 
     /// The attributes of an X.501 Name, in order. A value that is not a
     /// UTF8, printable, IA5 or teletex string is kept as nil.
@@ -341,13 +428,42 @@
       return values[0].1
     }
 
-    static func isLeafName(_ value: String) -> Bool {
-      value.utf8.count == 64
-        && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+    /// The attestation purpose in the key usage properties of a certificate's
+    /// `[3]` extensions element, or nil when it is missing or malformed.
+    static func attestationPurpose(_ b: [UInt8], extensions: Element) -> Int? {
+      guard let outer = children(b, of: extensions, maximum: 1), outer.count == 1,
+        outer[0].tag == 0x30, let entries = children(b, of: outer[0])
+      else { return nil }
+      var values = [Element]()
+      for entry in entries {
+        guard entry.tag == 0x30, let parts = children(b, of: entry, maximum: 3),
+          parts.count >= 2, parts[0].tag == 0x06, let value = parts.last, value.tag == 0x04
+        else { return nil }
+        if b[parts[0].start..<parts[0].end].elementsEqual(keyUsagePropertiesOID) {
+          values.append(value)
+        }
+      }
+      guard values.count == 1,
+        let properties = element(b, at: values[0].start, end: values[0].end),
+        properties.tag == 0x30, properties.end == values[0].end,
+        let items = children(b, of: properties, longTags: true)
+      else { return nil }
+      let purposes = items.filter { $0.tag == purposeTag }
+      guard purposes.count == 1,
+        let number = children(b, of: purposes[0], maximum: 1), number.count == 1,
+        number[0].tag == 0x02
+      else { return nil }
+      let length = number[0].end - number[0].start
+      guard length >= 1, length <= 4 else { return nil }
+      var value = b[number[0].start] & 0x80 != 0 ? -1 : 0
+      for index in number[0].start..<number[0].end {
+        value = (value << 8) | Int(b[index])
+      }
+      return value
     }
 
     /// A certificate at `offset` that is a host leaf or its intermediate.
-    static func certificate(_ b: [UInt8], at offset: Int, end: Int) -> (kind: Kind, end: Int)? {
+    static func certificate(_ b: [UInt8], at offset: Int, end: Int) -> Certificate? {
       guard let outer = element(b, at: offset, end: end), outer.tag == 0x30,
         outer.end - offset <= maximumCertificateBytes,
         let parts = children(b, of: outer, maximum: 3), parts.count == 3,
@@ -358,7 +474,7 @@
       guard fields.count >= 6,
         fields[0...5].map(\.tag) == [0x02, 0x30, 0x30, 0x30, 0x30, 0x30]
       else { return nil }
-      var previous: UInt8 = 0xa0
+      var previous: UInt32 = 0xa0
       for field in fields.dropFirst(6) {
         guard field.tag > previous, field.tag <= 0xa3 else { return nil }
         previous = field.tag
@@ -367,22 +483,28 @@
         let issuerName = single(issuer, commonName),
         let subjectName = single(subject, commonName)
       else { return nil }
-      if subjectName == leafIssuer, issuerName == intermediateIssuer {
-        return (.intermediate, outer.end)
+      let der = Array(b[offset..<outer.end])
+      let issuerBytes = Array(b[fields[2].start..<fields[2].end])
+      let subjectBytes = Array(b[fields[4].start..<fields[4].end])
+      if intermediates.contains(subjectName), issuerName == rootIssuer {
+        return Certificate(
+          kind: .intermediate, der: der, end: outer.end, issuer: issuerBytes, subject: subjectBytes)
       }
-      if issuerName == leafIssuer, isLeafName(subjectName),
-        single(subject, unitName) == leafUnit, single(subject, organizationName) == organization
+      let extensions = fields.dropFirst(6).filter { $0.tag == 0xa3 }
+      if intermediates.contains(issuerName), let ext = extensions.first,
+        attestationPurpose(b, extensions: ext) == purposeDeviceAttestation
       {
-        return (.leaf, outer.end)
+        return Certificate(
+          kind: .leaf, der: der, end: outer.end, issuer: issuerBytes, subject: subjectBytes)
       }
       return nil
     }
 
     /// Every `30 82` that starts a matching certificate. A leaf followed
-    /// directly by an intermediate is recorded as a pair.
+    /// directly by its intermediate is recorded as a pair.
     static func scanDER(_ b: [UInt8], into found: inout Found) {
       var offset = 0
-      var lastLeaf: (der: [UInt8], end: Int)?
+      var lastLeaf: Certificate?
       b.withUnsafeBufferPointer { buffer in
         guard let base = buffer.baseAddress else { return }
         while offset + 4 <= buffer.count {
@@ -391,14 +513,15 @@
           offset = start + 1
           guard buffer[start + 1] == 0x82, let match = certificate(b, at: start, end: b.count)
           else { continue }
-          let der = Array(b[start..<match.end])
           switch match.kind {
           case .leaf:
-            found.leaves.insert(der)
-            lastLeaf = (der, match.end)
+            found.leaves[match.der] = match
+            lastLeaf = match
           case .intermediate:
-            found.intermediates.insert(der)
-            if let leaf = lastLeaf, leaf.end == start { found.adjacent.append((leaf.der, der)) }
+            found.intermediates[match.der] = match
+            if let leaf = lastLeaf, leaf.end == start, issuedBy(leaf, match) {
+              found.adjacent.append((leaf.der, match.der))
+            }
           }
           offset = match.end
         }
