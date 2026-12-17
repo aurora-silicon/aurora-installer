@@ -125,6 +125,8 @@ Restart rechecks any started account’s finalized state and live APFS ownership
 
 If setting the password fails in paired Recovery, leave macOS installed and save the `-passwd` line from Window → Installer Log. It reports the command’s exit status, a recognized Directory Services error, and whether the command requested an old or new password. It does not include the password or the command’s raw output.
 
+The failure line also reports a read-only check of the Aurora target: whether the saved account has a local password hash or Secure Token tag, whether its UUID is listed as a current APFS owner, and whether APFS lists another owner of that same volume. A local hash or tag alone does not prove APFS ownership or that the password works. Authorization for startup enrollment from an existing macOS owner does not by itself establish an owner on the Aurora Data volume.
+
 The first-stage engine reads back the selected APFS volume group after `bless`. The macOS shutdown handoff also verifies that the target group remains selected. A successful process exit without the expected selection cannot complete the handoff.
 
 The welcome screen retains a small text attribution without an Aurora logo. The Aurora banner and Kanagawa volume artwork are independent. AppKit owns the outer rounding with hidden title bar and standard window controls; Command-Q quits.

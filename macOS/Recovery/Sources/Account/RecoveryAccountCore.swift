@@ -412,6 +412,53 @@ public enum RecoveryAccountInstaller {
     )
   }
 
+  static func passwordSetReadback(
+    generatedUID: String,
+    readUser: () throws -> [String: Any],
+    readAPFSUsers: () throws -> [[String: Any]]
+  ) -> String {
+    let local: String
+    if let user = try? readUser() {
+      if user["generateduid"] as? [String] == [generatedUID] {
+        let hash = (user["ShadowHashData"] as? [Data] ?? []).contains { !$0.isEmpty }
+        let token = (user["authentication_authority"] as? [String] ?? []).contains(";SecureToken;")
+        local =
+          "password hash \(hash ? "present" : "absent"), token tag \(token ? "present" : "absent")"
+      } else {
+        local = "account UUID mismatch"
+      }
+    } else {
+      local = "unavailable"
+    }
+    let apfs: String
+    if let users = try? readAPFSUsers() {
+      let matches = users.filter {
+        ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == generatedUID
+      }
+      let account: String
+      switch matches.count {
+      case 0: account = "account not listed"
+      case 1:
+        switch matches[0]["VolumeOwner"] as? Bool {
+        case true?: account = "account listed as owner"
+        case false?: account = "account listed without ownership"
+        case nil: account = "account listed with unknown ownership"
+        }
+      default: account = "account listed more than once"
+      }
+      let otherOwner = users.contains {
+        guard let value = $0["APFSCryptoUserUUID"] as? String,
+          let id = UUID(uuidString: value), id.uuidString != generatedUID
+        else { return false }
+        return $0["VolumeOwner"] as? Bool == true
+      }
+      apfs = "\(account), other owner \(otherOwner ? "listed" : "not listed")"
+    } else {
+      apfs = "unavailable"
+    }
+    return "Target readback after -passwd: local record: \(local); APFS: \(apfs)."
+  }
+
   static func authenticate(_ ctx: Context, _ username: String, _ password: Data) throws -> Bool {
     var input = Data("cd /Local/Target\nauthonly \(username)\n".utf8)
     input.append(password)
@@ -627,7 +674,16 @@ public enum RecoveryAccountInstaller {
         }
         var input = password
         input.append(10)
-        _ = try ds(ctx, ["-passwd", name], input: input)
+        defer { input.resetBytes(in: 0..<input.count) }
+        do {
+          _ = try ds(ctx, ["-passwd", name], input: input)
+        } catch let failure as AccountSetupFailure where allowFirstToken {
+          let readback = passwordSetReadback(
+            generatedUID: record.generatedUID,
+            readUser: { try user(ctx, username) },
+            readAPFSUsers: { try users(target) })
+          throw AccountSetupFailure(failure.message + " " + readback)
+        }
       }
       guard try authenticate(ctx, username, password),
         try !authenticate(ctx, username, Data(UUID().uuidString.utf8))

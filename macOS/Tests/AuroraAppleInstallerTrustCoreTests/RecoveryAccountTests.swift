@@ -427,6 +427,56 @@
       XCTAssertFalse(unknown.message.contains("-12345"))
     }
 
+    func testPasswordSetReadbackSeparatesLocalPasswordFromAPFSOwnership() {
+      let uid = "4B9E36D4-795A-4E2F-8215-B97E037443E1"
+      let otherUID = "A56B86E2-8454-4F5E-8B1D-CACB226503B0"
+      let local: [String: Any] = [
+        "generateduid": [uid],
+        "ShadowHashData": [Data("fixture-hash".utf8)],
+        "authentication_authority": [";SecureToken;"],
+      ]
+      let other: [String: Any] = ["APFSCryptoUserUUID": otherUID, "VolumeOwner": true]
+      let unowned: [String: Any] = [
+        "APFSCryptoUserUUID": uid.lowercased(), "VolumeOwner": false,
+      ]
+      let owned: [String: Any] = ["APFSCryptoUserUUID": uid, "VolumeOwner": true]
+      for (users, expected) in [
+        ([], "account not listed, other owner not listed"),
+        ([unowned, other], "account listed without ownership, other owner listed"),
+        ([owned], "account listed as owner, other owner not listed"),
+        ([owned, unowned], "account listed more than once, other owner not listed"),
+      ] {
+        let detail = RecoveryAccountInstaller.passwordSetReadback(
+          generatedUID: uid, readUser: { local }, readAPFSUsers: { users })
+        XCTAssertTrue(detail.contains("password hash present, token tag present"))
+        XCTAssertTrue(detail.contains(expected))
+        XCTAssertFalse(detail.contains("fixture-hash"))
+        XCTAssertFalse(detail.localizedCaseInsensitiveContains(uid))
+        XCTAssertFalse(detail.contains(otherUID))
+      }
+    }
+
+    func testPasswordSetReadbackDistinguishesAbsentUnavailableAndMismatchedState() {
+      let uid = UUID().uuidString
+      let detail = RecoveryAccountInstaller.passwordSetReadback(
+        generatedUID: uid, readUser: { ["generateduid": [uid]] },
+        readAPFSUsers: { [["APFSCryptoUserUUID": uid]] })
+      XCTAssertTrue(detail.contains("password hash absent, token tag absent"))
+      XCTAssertTrue(detail.contains("account listed with unknown ownership"))
+
+      let unavailable = RecoveryAccountInstaller.passwordSetReadback(
+        generatedUID: uid,
+        readUser: { throw AccountSetupFailure("fixture-secret") },
+        readAPFSUsers: { throw AccountSetupFailure("fixture-secret") })
+      XCTAssertTrue(unavailable.contains("local record: unavailable; APFS: unavailable"))
+      XCTAssertFalse(unavailable.contains("fixture-secret"))
+
+      let mismatch = RecoveryAccountInstaller.passwordSetReadback(
+        generatedUID: uid, readUser: { ["generateduid": [UUID().uuidString]] },
+        readAPFSUsers: { [] })
+      XCTAssertTrue(mismatch.contains("account UUID mismatch"))
+    }
+
     func testRecoveryOwnerMustMatchTheRecordedAPFSUserExactlyOnce() {
       let account = RecoveryAccountRecord(
         target: target, username: "fixture_owner", generatedUID: UUID().uuidString,
