@@ -1510,6 +1510,8 @@ class Upgrade:
         self.storage.check()
 
     def confirm(self):
+        # Media checks can take long enough for the backup disk to change.
+        self.storage.check()
         if self.stage_only:
             fallback_note = ""
         elif self.switch_default:
