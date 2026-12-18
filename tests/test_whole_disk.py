@@ -1064,6 +1064,93 @@ class Initramfs(unittest.TestCase):
                     self.assertEqual(wd.read_record(self.done), before_done)
                     self.assertEqual(len(self.edits), 2)
 
+    def test_failed_fault_write_keeps_boot_pending_verify(self):
+        base_direct = wd.Direct
+
+        def mismatching_boot(node, write=False):
+            dev = base_direct(node, write)
+            if node == "/dev/d5":
+                dev.sha256 = lambda off, size: "mismatch"
+            return dev
+
+        original_mount = wd.esp_mounted
+
+        @contextlib.contextmanager
+        def fail_fault_write(node, run_dir, write=False):
+            if write and len(self.edits) >= 3:
+                raise OSError("simulated fault-write failure")
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_boot), \
+                mock.patch.object(wd, "esp_mounted", fail_fault_write):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertIn("couldn't record the verification fault", message)
+        self.assertEqual(len(self.edits), 3)
+        self.assertEqual(len(self.copies), 3)
+        self.mocks["initramfs_grow"].assert_not_called()
+        pending = wd.read_record(self.done)
+        self.assertNotIn("fault", pending)
+        self.assertEqual(pending["pendingVerify"]["key"], "boot")
+        expected = pending["pendingVerify"]
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_boot):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), 3)
+        self.assertEqual(len(self.copies), 3)
+        self.mocks["initramfs_grow"].assert_not_called()
+        self.assertEqual(wd.read_record(self.done)["pendingVerify"], expected)
+
+    def test_power_cut_during_root_verify_keeps_pending_and_dry_run_is_read_only(self):
+        base_direct = wd.Direct
+
+        def cut_root_read(node, write=False):
+            if node == self.root["node"]:
+                raise OSError("simulated power cut during post-switch read")
+            return base_direct(node, write)
+
+        with mock.patch.object(wd, "Direct", side_effect=cut_root_read):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("simulated power cut", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(len(self.copies), 4)
+        self.mocks["initramfs_grow"].assert_not_called()
+        pending = wd.read_record(self.done)
+        self.assertEqual(pending["pendingVerify"]["key"], "root")
+        self.assertEqual(pending["pendingVerify"]["sha256"], "verified")
+
+        with open(self.done, "rb") as f:
+            done_before = f.read()
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "esp_mounted", observed_mount):
+            rc, message = self.run_initramfs("--dry-run")
+            self.assertEqual(rc, 0, message)
+            self.assertIn("Dry run: nothing was changed.", message)
+        self.assertEqual(rw_mounts, [])
+        with open(self.done, "rb") as f:
+            self.assertEqual(f.read(), done_before)
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(len(self.copies), 4)
+        self.mocks["initramfs_grow"].assert_called_once()
+        self.assertFalse(os.path.exists(self.path))
+
     def test_unsupported_root_falls_back_before_writing_claimed(self):
         with mock.patch.object(
                 wd, "initramfs_filesystem",
@@ -1441,6 +1528,17 @@ class InitramfsHelpers(unittest.TestCase):
                 ["cryptsetup", "resize", "root"],
                 ["resize2fs", "/dev/dm-0"],
             ])
+
+    def test_pending_verify_readback_error_halts_as_mismatch(self):
+        uid = wd.norm(U["root"])
+        done = {"pendingVerify": {
+            "key": "root", "uuid": uid, "from": 9217 * MIB, "to": 3073 * MIB,
+            "size": 4096 * MIB, "sha256": "verified",
+        }}
+        parts = [{"uuid": uid, "node": "/dev/d6", "start": 3073 * MIB, "size": 7168 * MIB}]
+        with mock.patch.object(wd, "exclusive", side_effect=wd.Refusal("device is in use")):
+            with self.assertRaisesRegex(wd.PostSwitchMismatch, "couldn't be read back"):
+                wd.initramfs_pending_verify(done, parts)
 
     def test_move_one_refuses_self_and_neighbor_overlap_before_copying(self):
         part = {"node": "/dev/d6", "uuid": "U", "start": 100 * MIB, "size": 50 * MIB}

@@ -1817,7 +1817,7 @@ def move_one(disk, gpt, part, dst, key):
         return _move_one(disk, gpt, part, dst, key)
 
 
-def _move_one(disk, gpt, part, dst, key, end=None, progress=False):
+def _move_one(disk, gpt, part, dst, key, end=None, progress=False, before_switch=None):
     what = MOVE_NAMES.get(key, "root partition")
     copy_end = dst + part["size"]
     final_end = copy_end if end is None else end
@@ -1838,6 +1838,8 @@ def _move_one(disk, gpt, part, dst, key, end=None, progress=False):
     if not src_sum == dst_sum == again:
         raise Refusal(f"The copy of the {what} doesn't match it (sha256 {src_sum} / {dst_sum} / "
                       f"{again}); nothing was switched.")
+    if before_switch is not None:
+        before_switch(dst_sum)
     ops = [("move", part["uuid"], dst)]
     if end is not None:
         ops.append(("extend", part["uuid"], end))
@@ -2028,6 +2030,88 @@ def initramfs_pending_esp(done, disk, gpt, esp, esp_node):
     return done
 
 
+def initramfs_pending_verify(done, parts):
+    """Re-check a partition whose post-switch readback was interrupted. This
+    only validates claimed.json and the moved node; it never writes."""
+    pending = done.get("pendingVerify") if isinstance(done, dict) else None
+    if pending is None:
+        return
+    if done.get("pendingESP") is not None:
+        raise Refusal("claimed.json has conflicting pending checks; nothing was changed.")
+    if (not isinstance(pending, dict)
+            or pending.get("key") not in ("stub", "boot", "root")
+            or not isinstance(pending.get("uuid"), str)
+            or not isinstance(pending.get("sha256"), str)
+            or not pending["sha256"]
+            or type(pending.get("from")) is not int
+            or type(pending.get("to")) is not int
+            or type(pending.get("size")) is not int
+            or pending["from"] < 0 or pending["to"] < 0 or pending["size"] <= 0):
+        raise Refusal("claimed.json has an invalid pending partition verification; "
+                      "nothing was changed.")
+    part = next((p for p in parts if p["uuid"] == pending["uuid"]), None)
+    if part is None or part["size"] < pending["size"]:
+        raise Refusal("The pending partition verification doesn't match this disk; "
+                      "nothing was changed.")
+    if part["start"] == pending["from"]:
+        return  # the table switch never committed; the next move re-copies and verifies
+    if part["start"] != pending["to"]:
+        raise Refusal("The pending partition isn't where its verification says; "
+                      "nothing was changed.")
+    what = MOVE_NAMES.get(pending["key"], "root partition")
+    try:
+        with exclusive(part["node"], what):
+            dev = Direct(part["node"])
+            try:
+                node_sum = dev.sha256(0, pending["size"])
+            finally:
+                dev.close()
+    except (Refusal, OSError) as e:
+        raise PostSwitchMismatch(
+            f"The moved {what} ({part['node']}) couldn't be read back after the switch ({e}); "
+            "stop and check.", key=pending["key"])
+    if node_sum != pending["sha256"]:
+        raise PostSwitchMismatch(
+            f"{part['node']} doesn't read as the copy after the switch; stop and check.",
+            key=pending["key"])
+
+
+def initramfs_pending_matches_plan(done, plan):
+    if not isinstance(done, dict):
+        return
+    pending_esp = done.get("pendingESP")
+    pending_verify = done.get("pendingVerify")
+    if pending_esp is not None and pending_verify is not None:
+        raise Refusal("claimed.json has conflicting pending checks; nothing was changed.")
+    if pending_esp is not None:
+        move = plan["moves"]["esp"]
+        if (not isinstance(pending_esp, dict)
+                or (pending_esp.get("from"), pending_esp.get("to"), pending_esp.get("size"))
+                != (move["from"], move["to"], move["size"])):
+            raise Refusal(
+                "claimed.json's pending EFI partition switch doesn't match this plan; "
+                "nothing was changed.")
+    if pending_verify is not None:
+        if not isinstance(pending_verify, dict):
+            raise Refusal("claimed.json has invalid pending verification; nothing was changed.")
+        key = pending_verify.get("key")
+        if key == "root":
+            expected = {
+                "uuid": plan["root"]["uuid"], "from": plan["root"]["start"],
+                "to": plan["newRoot"]["start"],
+                "size": plan["root"]["end"] - plan["root"]["start"],
+            }
+        elif key in ("stub", "boot"):
+            expected = dict(plan["moves"][key])
+            expected = {k: expected[k] for k in ("uuid", "from", "to", "size")}
+        else:
+            raise Refusal("claimed.json has invalid pending verification; nothing was changed.")
+        if any(pending_verify.get(k) != v for k, v in expected.items()):
+            raise Refusal(
+                "claimed.json's pending partition verification doesn't match this plan; "
+                "nothing was changed.")
+
+
 def cmd_initramfs(a):
     if not a.esp_part and a.chosen == "/proc/device-tree/chosen" and not any(
             os.path.exists(os.path.join(a.chosen, name))
@@ -2087,6 +2171,7 @@ def cmd_initramfs(a):
             require_geometry(disk, part)
         if done is not None:
             initramfs_pending_esp(done, disk, gpt, esp, esp_node)
+            initramfs_pending_verify(done, parts)
         if done is None:
             try:
                 stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
@@ -2094,15 +2179,7 @@ def cmd_initramfs(a):
                 layout_error = str(e)
         else:
             stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
-            pending = done.get("pendingESP") if isinstance(done, dict) else None
-            if pending is not None:
-                move = plan["moves"]["esp"]
-                if (not isinstance(pending, dict)
-                        or (pending.get("from"), pending.get("to"), pending.get("size"))
-                        != (move["from"], move["to"], move["size"])):
-                    raise Refusal(
-                        "claimed.json's pending EFI partition switch doesn't match this plan; "
-                        "nothing was changed.")
+            initramfs_pending_matches_plan(done, plan)
     fallback_reason = None
     if layout_error is not None:
         fallback_reason = "layout-not-supported"
@@ -2151,6 +2228,14 @@ def cmd_initramfs(a):
             with esp_mounted(esp_node, a.run_dir, write=True) as where:
                 done = {k: v for k, v in done.items() if k != "pendingESP"}
                 write_atomic(os.path.join(where, DONE), done)
+        pending = done.get("pendingVerify") if isinstance(done, dict) else None
+        if isinstance(pending, dict):
+            checked = next((p for p in parts if p["uuid"] == pending.get("uuid")), None)
+            if checked is not None and checked["start"] == pending.get("to"):
+                initramfs_pending_verify(done, parts)
+                with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                    done = {k: v for k, v in done.items() if k != "pendingVerify"}
+                    write_atomic(os.path.join(where, DONE), done)
         if not finished:
             try:
                 kind = initramfs_filesystem(root["node"])
@@ -2179,23 +2264,48 @@ def cmd_initramfs(a):
                     move = plan["moves"][key]
                     part = by_uuid[move["uuid"]]
                     if part["start"] != move["to"]:
-                        if key == "esp" and not isinstance(done.get("pendingESP"), dict):
-                            with esp_mounted(esp_node, a.run_dir, write=True) as where:
-                                done = dict(done, pendingESP={
-                                    "uuid": part["uuid"], "from": part["start"],
-                                    "to": move["to"], "size": part["size"]})
-                                write_atomic(os.path.join(where, DONE), done)
-                        print(f"Copying the {MOVE_NAMES[key]} ({gb(part['size'])})...", flush=True)
-                        gpt, _ = _move_one(disk, gpt, part, move["to"], key, progress=True)
+                        before_switch = None
                         if key == "esp":
-                            with esp_mounted(esp_node, a.run_dir, write=True) as where:
-                                done = {k: v for k, v in done.items() if k != "pendingESP"}
-                                write_atomic(os.path.join(where, DONE), done)
+                            if not isinstance(done.get("pendingESP"), dict):
+                                with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                                    done = dict(done, pendingESP={
+                                        "uuid": part["uuid"], "from": part["start"],
+                                        "to": move["to"], "size": part["size"]})
+                                    write_atomic(os.path.join(where, DONE), done)
+                        else:
+                            def before_switch(digest, key=key, part=part, move=move):
+                                nonlocal done
+                                done = dict(done, pendingVerify={
+                                    "key": key, "uuid": part["uuid"], "from": part["start"],
+                                    "to": move["to"], "size": part["size"], "sha256": digest})
+                                with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                                    write_atomic(os.path.join(where, DONE), done)
+                        print(f"Copying the {MOVE_NAMES[key]} ({gb(part['size'])})...", flush=True)
+                        gpt, _ = _move_one(
+                            disk, gpt, part, move["to"], key, progress=True,
+                            before_switch=before_switch)
+                        clear = "pendingESP" if key == "esp" else "pendingVerify"
+                        with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                            done = {k: v for k, v in done.items() if k != clear}
+                            write_atomic(os.path.join(where, DONE), done)
                 if stage != "root-resize":
                     print(f"Copying the root partition ({gb(root['size'])})...", flush=True)
+
+                    def before_root_switch(digest):
+                        nonlocal done
+                        done = dict(done, pendingVerify={
+                            "key": "root", "uuid": root["uuid"], "from": root["start"],
+                            "to": plan["newRoot"]["start"], "size": root["size"],
+                            "sha256": digest})
+                        with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                            write_atomic(os.path.join(where, DONE), done)
+
                     gpt, _ = _move_one(
                         disk, gpt, root, plan["newRoot"]["start"], "root", plan["root"]["end"],
-                        progress=True)
+                        progress=True, before_switch=before_root_switch)
+                    with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                        done = {k: v for k, v in done.items() if k != "pendingVerify"}
+                        write_atomic(os.path.join(where, DONE), done)
             except PostSwitchMismatch as e:
                 if e.key != "esp":
                     try:
