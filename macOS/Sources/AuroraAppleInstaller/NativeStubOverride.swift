@@ -195,7 +195,7 @@
       }
       let eligible = candidates.filter { entry in
         if let hw = liveHardware {
-          guard let boot = hw.bootVersion, let macOS = hw.macOSVersion,
+          guard let boot = hw.bootVersion, let macOS = hw.effectiveFirmwareMacOSVersion(),
             let recovery = hw.recoveryVersion,
             (try? NativeInspectionPolicy.Version.bootAtLeast(boot, entry.minimumBoot)) == true,
             (try? NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)) == true,
