@@ -148,8 +148,12 @@ fi
 printf 'VM: migration hook entered before root mount\n'
 if grep -qw 'aurora.vm.case=interrupt-cut' /proc/cmdline; then
   export AURORA_WHOLE_DISK_TEST_STOP=table-esp
+  result=0
   /etc/aurora-vm-test/migrate "$@" >/dev/console 2>&1 || result=$?
-  if (( ${result:-0} != 137 )); then
+  if (( result == 5 )); then
+    exit 5
+  fi
+  if (( result != 137 )); then
     exit 2
   fi
   echo 'VM: hard reset after ESP GPT switch, before root mount' >/dev/console

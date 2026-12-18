@@ -1989,9 +1989,9 @@ def initramfs_needs_userland_fallback(stage, plan):
             and root["end"] - root["start"] > plan["newRoot"]["size"])
 
 
-def initramfs_pending_esp(done, disk, gpt, esp, esp_node, run_dir):
-    """Verify a moved ESP whose pre-copy marker survived a reset against the
-    untouched old bytes on disk, then clear the marker."""
+def initramfs_pending_esp(done, disk, gpt, esp, esp_node):
+    """Check a moved ESP whose pre-copy marker survived a reset against both
+    the untouched old bytes on disk and the moved kernel device. Read-only."""
     pending = done.get("pendingESP") if isinstance(done, dict) else None
     if pending is None:
         return done
@@ -2016,12 +2016,15 @@ def initramfs_pending_esp(done, disk, gpt, esp, esp_node, run_dir):
         new_sum = dev.sha256(pending["to"], pending["size"])
     finally:
         dev.close()
-    if old_sum != new_sum:
+    with exclusive(esp_node, "EFI partition"):
+        dev = Direct(esp_node)
+        try:
+            node_sum = dev.sha256(0, pending["size"])
+        finally:
+            dev.close()
+    if not old_sum == new_sum == node_sum:
         raise PostSwitchMismatch(
             f"{esp['node']} doesn't read as the copy after the switch; stop and check.", key="esp")
-    done = {k: v for k, v in done.items() if k != "pendingESP"}
-    with esp_mounted(esp_node, run_dir, write=True) as where:
-        write_atomic(os.path.join(where, DONE), done)
     return done
 
 
@@ -2083,7 +2086,7 @@ def cmd_initramfs(a):
         for part in parts:
             require_geometry(disk, part)
         if done is not None:
-            done = initramfs_pending_esp(done, disk, gpt, esp, esp_node, a.run_dir)
+            initramfs_pending_esp(done, disk, gpt, esp, esp_node)
         if done is None:
             try:
                 stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
@@ -2142,6 +2145,12 @@ def cmd_initramfs(a):
             print("The removal record now uses the userland move and claim; continuing boot.",
                   flush=True)
             return 0
+        pending = done.get("pendingESP") if isinstance(done, dict) else None
+        if isinstance(pending, dict) and esp["start"] == pending.get("to"):
+            initramfs_pending_esp(done, disk, gpt, esp, esp_node)
+            with esp_mounted(esp_node, a.run_dir, write=True) as where:
+                done = {k: v for k, v in done.items() if k != "pendingESP"}
+                write_atomic(os.path.join(where, DONE), done)
         if not finished:
             try:
                 kind = initramfs_filesystem(root["node"])

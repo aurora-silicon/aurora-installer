@@ -985,6 +985,85 @@ class Initramfs(unittest.TestCase):
             self.assertEqual(len(self.copies), 2)
             self.assertEqual(len(rw_mounts), rw_count)
 
+    def test_pending_esp_dry_run_and_decline_are_read_only(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertEqual(len(self.edits), 2)
+        self.assertTrue(wd.read_record(self.done).get("pendingESP"))
+        with open(self.path, "rb") as f:
+            record_before = f.read()
+        with open(self.done, "rb") as f:
+            done_before = f.read()
+
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "esp_mounted", observed_mount):
+            rc, message = self.run_initramfs("--dry-run")
+            self.assertEqual(rc, 0, message)
+            self.assertIn("Dry run: nothing was changed.", message)
+            self.assertEqual(rw_mounts, [])
+            with open(self.path, "rb") as f:
+                self.assertEqual(f.read(), record_before)
+            with open(self.done, "rb") as f:
+                self.assertEqual(f.read(), done_before)
+            argv = [arg for arg in self.argv if arg != "--yes"]
+            out = io.StringIO()
+            with mock.patch("builtins.input", return_value="no"), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = wd.main(argv)
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("Nothing was changed.", out.getvalue())
+            self.assertEqual(rw_mounts, [])
+            with open(self.path, "rb") as f:
+                self.assertEqual(f.read(), record_before)
+            with open(self.done, "rb") as f:
+                self.assertEqual(f.read(), done_before)
+
+    def test_pending_esp_node_readback_mismatch_stays_faulted(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        base_direct = wd.Direct
+
+        def mismatching_node(node, write=False):
+            dev = base_direct(node, write)
+            if node == "/dev/d4":
+                dev.sha256 = lambda off, size: "node-mismatch"
+            return dev
+
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_node), \
+                mock.patch.object(wd, "esp_mounted", observed_mount):
+            for flags in ((), ("--dry-run",)):
+                with self.subTest(flags=flags):
+                    before_done = wd.read_record(self.done)
+                    rc, message = self.run_initramfs(*flags)
+                    self.assertEqual(rc, 4, message)
+                    self.assertIn("doesn't read as the copy after the switch", message)
+                    self.assertEqual(rw_mounts, [])
+                    self.assertEqual(wd.read_record(self.done), before_done)
+                    self.assertEqual(len(self.edits), 2)
+
     def test_unsupported_root_falls_back_before_writing_claimed(self):
         with mock.patch.object(
                 wd, "initramfs_filesystem",
@@ -1180,6 +1259,35 @@ exit "${FAKE_RC:-0}"
         with open(counter) as f:
             self.assertEqual(f.read().strip(), "1")
         self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
+    def test_vm_hook_probe_passes_not_ready_through(self):
+        vmtest = os.path.join(HERE, "..", "tools", "whole-disk", "vm-test.sh")
+        with open(vmtest) as f:
+            text = f.read()
+        block = text.split("cat > \"$work/hook-probe.sh\" <<'SH'\n", 1)[1].split(
+            "\nSH\n", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            migrate = os.path.join(d, "migrate")
+            with open(migrate, "w") as f:
+                f.write("#!/bin/bash\nexit 5\n")
+            os.chmod(migrate, 0o755)
+            cmdline = os.path.join(d, "cmdline")
+            with open(cmdline, "w") as f:
+                f.write("console=ttyS0 aurora.vm.case=interrupt-cut\n")
+            mounts = os.path.join(d, "mounts")
+            with open(mounts, "w"):
+                pass
+            fragment = block.replace("/etc/aurora-vm-test/migrate", migrate)
+            fragment = fragment.replace("/proc/cmdline", cmdline)
+            fragment = fragment.replace("/proc/mounts", mounts)
+            fragment = fragment.replace("/dev/mapper/aurora-vm-root", os.path.join(d, "root"))
+            fragment = fragment.replace("/dev/console", "/dev/null")
+            probe = os.path.join(d, "probe.sh")
+            with open(probe, "w") as f:
+                f.write("#!/bin/bash\n" + fragment + "\n")
+            result = subprocess.run(
+                ["bash", probe, "initramfs", "--yes"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
 
     def test_hook_does_not_repeat_a_real_failed_attempt_in_the_same_boot(self):
         hook, run_dir, counter, env, _ = self.hook_fixture()
