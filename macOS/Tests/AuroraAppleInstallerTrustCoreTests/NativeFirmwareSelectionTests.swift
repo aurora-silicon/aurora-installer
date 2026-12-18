@@ -672,7 +672,10 @@
         chipID: 0x6040, bootVersion: "mBoot-20457.61.4", macOSVersion: "15.7",
         recoveryVersion: "24.5.0.0.0,0", mainFirmwareVersion: "27.3")
       InstallerLog.$taskBuffer.withValue(logBuffer) {
-        XCTAssertThrowsError(try choose("apple,j616s", shortRecovery)) { error in
+        do {
+          _ = try choose("apple,j616s", shortRecovery)
+          XCTFail("Short Recovery was admitted")
+        } catch {
           XCTAssertEqual(
             error as? NativeFirmwareSelectionError,
             .firmwareBelowRelease(
