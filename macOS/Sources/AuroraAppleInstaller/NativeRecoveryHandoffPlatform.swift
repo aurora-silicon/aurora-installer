@@ -293,8 +293,10 @@
           }
           continue
         }
-        let expected = try await archive.read(member, maximumBytes: 64 << 20)
-        guard try espTree.read(relative, maximum: 64 << 20) == expected else {
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: relative)
+        let expected = try await NativeESPPayloadPlan.read(
+          member, from: archive, forESPPath: relative)
+        guard try espTree.read(relative, maximum: limit) == expected else {
           throw NativeHandoffValidationError.changedContent
         }
         let name = Data(member.name.utf8)

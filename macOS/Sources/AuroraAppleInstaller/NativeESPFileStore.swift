@@ -114,15 +114,16 @@
     func member(_ member: IPSWArchiveMember, archive: IPSWArchive, at path: String) async throws
       -> NativeStubFileIdentity
     {
-      try await publish(path, bytes: member.sizeBytes) { consume in
+      let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
+      return try await publish(path, bytes: member.sizeBytes, maximum: limit) { consume in
         if member.sizeBytes >= (1 << 20) {
           return try await archive.streamPipelined(
-            member, maximumBytes: 64 << 20,
-            maximumCompressedBytes: 64 << 20, consume: consume)
+            member, maximumBytes: limit,
+            maximumCompressedBytes: limit, consume: consume)
         }
         return try await archive.stream(
-          member, maximumBytes: 64 << 20,
-          maximumCompressedBytes: 64 << 20, consume: consume)
+          member, maximumBytes: limit,
+          maximumCompressedBytes: limit, consume: consume)
       }
     }
 
@@ -131,13 +132,14 @@
     func replaceData(
       _ bytes: Data, replacing previous: NativeStubFileIdentity, at path: String
     ) async throws -> ReplacementReceipt {
+      let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
       guard NativeESPPayloadPlan.safeFATPath(path),
         !path.split(separator: "/").contains(where: {
           $0.hasPrefix(".aurora-next-") || $0.hasPrefix(".aurora-old-")
         }),
-        previous.bytes > 0, previous.bytes <= 64 << 20,
+        previous.bytes > 0, previous.bytes <= limit,
         SHA256Digest(hexadecimal: previous.sha256) != nil,
-        bytes.count > 0, bytes.count <= 64 << 20
+        bytes.count > 0, bytes.count <= limit
       else { throw NativeHandoffValidationError.unsafePath }
       let installed = NativeStubFileIdentity(
         bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
