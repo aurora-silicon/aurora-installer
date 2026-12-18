@@ -1987,24 +1987,45 @@ def cmd_initramfs(a):
     fault = initramfs_fault(done)
     if fault:
         raise PostSwitchMismatch(fault)
+    if done is None:
+        # Validate Recovery's record before treating any later refusal as a
+        # layout that should fall back. A corrupt record must keep halting.
+        check_record(gpt, chosen, record)
+    root = stage = plan = None
+    layout_error = None
     if len(parts) != 6:
-        raise Refusal("Single Boot requires exactly one startup container, ESP, /boot and root.")
-    root = parts[-2]
-    if a.root_part and os.path.realpath(a.root_part) != os.path.realpath(root["node"]):
-        raise Refusal("The requested root is not the partition after /boot.")
-    for part in parts:
-        require_geometry(disk, part)
-    stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
-    finished = done is not None and done["phase"] == "claimed"
-    if finished and (stage != "root-resize" or done.get("claimedPartitionUUID") != root["uuid"]):
-        raise Refusal("The completed migration record does not match the root partition.")
-    userland_fallback = initramfs_needs_userland_fallback(stage, plan)
-    if userland_fallback:
-        print("The root partition is larger than the space before its old start; Single Boot "
-              "falls back to the userland move and claim.", flush=True)
+        layout_error = "Single Boot requires exactly one startup container, ESP, /boot and root."
+        if done is not None:
+            raise Refusal(layout_error)
     else:
-        print(f"Single Boot root: {root['node']} -> byte {plan['newRoot']['start']}, "
-              f"ending at byte {plan['root']['end']}.", flush=True)
+        root = parts[-2]
+        if a.root_part and os.path.realpath(a.root_part) != os.path.realpath(root["node"]):
+            raise Refusal("The requested root is not the partition after /boot.")
+        for part in parts:
+            require_geometry(disk, part)
+        if done is None:
+            try:
+                stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
+            except Refusal as e:
+                layout_error = str(e)
+        else:
+            stage, plan = initramfs_plan(gpt, chosen, record, done, root["node"])
+    fallback_reason = None
+    if layout_error is not None:
+        fallback_reason = "layout-not-supported"
+        print(f"{layout_error} Single Boot falls back to the userland move and claim.",
+              flush=True)
+    else:
+        finished = done is not None and done["phase"] == "claimed"
+        if finished and (stage != "root-resize" or done.get("claimedPartitionUUID") != root["uuid"]):
+            raise Refusal("The completed migration record does not match the root partition.")
+        if done is None and initramfs_needs_userland_fallback(stage, plan):
+            fallback_reason = "root-too-large"
+            print("The root partition is larger than the space before its old start; Single Boot "
+                  "falls back to the userland move and claim.", flush=True)
+        else:
+            print(f"Single Boot root: {root['node']} -> byte {plan['newRoot']['start']}, "
+                  f"ending at byte {plan['root']['end']}.", flush=True)
     if a.dry_run:
         print("Dry run: nothing was changed.")
         return 0
@@ -2024,10 +2045,10 @@ def cmd_initramfs(a):
             current_done = read_record(done_path) if os.path.exists(done_path) else None
             if read_record(current_path) != record or current_done != done:
                 raise Refusal("The migration record changed during review; nothing was changed.")
-        if userland_fallback:
+        if fallback_reason:
             with esp_mounted(esp_node, a.run_dir, write=True) as where:
                 write_atomic(os.path.join(where, RECORD), dict(
-                    record, one_shot_initramfs=False, initramfsFallback="root-too-large"))
+                    record, one_shot_initramfs=False, initramfsFallback=fallback_reason))
             print("The removal record now uses the userland move and claim; continuing boot.",
                   flush=True)
             return 0

@@ -673,6 +673,7 @@ class Initramfs(unittest.TestCase):
     def setUp(self):
         fixture = V2Planner()
         fixture.setUp()
+        self.fixture = fixture
         self.gpt = fixture.gpt()
         self.root = dict(self.gpt["parts"][-2])
         self.temp = tempfile.TemporaryDirectory()
@@ -837,6 +838,69 @@ class Initramfs(unittest.TestCase):
         self.assertEqual(record["boot_mode"], "single_boot")
         self.assertFalse(record["one_shot_initramfs"])
         self.assertEqual(record["initramfsFallback"], "root-too-large")
+
+    def test_premove_layout_refusals_fall_back_to_userland(self):
+        original = json.loads(json.dumps(self.gpt))
+
+        extra = json.loads(json.dumps(original))
+        recovery = extra["parts"].pop()
+        added = {"node": "/dev/d8", "start": recovery["start"], "size": 512 * MIB,
+                 "type": wd.LINUX, "uuid": wd.norm(U["swap"]), "name": "swap", "attrs": ""}
+        recovery["start"] += added["size"]
+        extra["parts"] += [added, recovery]
+        extra["parts"].sort(key=lambda p: p["start"])
+
+        gapped = json.loads(json.dumps(original))
+        gapped["parts"][-3]["size"] -= 2 * MIB  # /boot, immediately before root
+
+        rows = {"isc": (1, 16), "stub": (80, 16), "esp": (96, 8),
+                "boot": (104, 16), "root": (120, 16), "recovery": (144, 16)}
+        small = self.fixture.gpt(rows)
+        small_record = dict(self.record, freeOffset=17 * MIB, freeSize=63 * MIB)
+
+        for name, gpt, record in (("extra partition", extra, self.record),
+                                  ("gap before root", gapped, self.record),
+                                  ("less than 1 GiB growth", small, small_record)):
+            with self.subTest(layout=name):
+                self.gpt = gpt
+                self.copies.clear()
+                self.edits.clear()
+                self.mocks["initramfs_grow"].reset_mock()
+                wd.write_atomic(self.path, record)
+                if os.path.exists(self.done):
+                    os.unlink(self.done)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+                self.assertIn("falls back to the userland move and claim", message)
+                self.assertEqual(self.copies, [])
+                self.assertEqual(self.edits, [])
+                self.mocks["initramfs_grow"].assert_not_called()
+                self.assertFalse(os.path.exists(self.done))
+                written = wd.read_record(self.path)
+                self.assertEqual(written["boot_mode"], "single_boot")
+                self.assertFalse(written["one_shot_initramfs"])
+                self.assertEqual(written["initramfsFallback"], "layout-not-supported")
+
+    def test_corrupt_record_still_refuses_without_fallback(self):
+        bad = dict(self.record, espUUID=wd.norm(U["boot"]))
+        wd.write_atomic(self.path, bad)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("another installation", message)
+        self.assertEqual(wd.read_record(self.path), bad)
+        self.assertFalse(os.path.exists(self.done))
+
+    def test_started_migration_is_never_handed_back_to_userland(self):
+        self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
+        self.gpt["parts"][-1]["start"] = 16385 * MIB
+        plan = wd.v2_stage(self.gpt, self.fixture.chosen, self.record, None,
+                           [self.root["node"]], self.fixture.inspect)["plan"]
+        done = dict(self.record, layout="initramfs", phase="moving", v2=plan, rootFormat="ext4")
+        wd.write_atomic(self.done, done)
+        rc, message = self.run_initramfs("--dry-run")
+        self.assertEqual(rc, 0, message)
+        self.assertNotIn("falls back", message)
+        self.assertEqual(wd.read_record(self.path), self.record)
 
 
 class RawGpt(unittest.TestCase):

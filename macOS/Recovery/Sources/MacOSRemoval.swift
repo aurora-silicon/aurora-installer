@@ -495,52 +495,79 @@ enum MacOSRemoval {
     return journal
   }
 
-  /// Whether the exact one-boot/root layout in a removal journal lets the
-  /// initramfs copy the whole root into the space before it without overlap.
-  /// Anything unexpected fails closed to the userland move-and-claim path.
-  static func initramfsRootFits(_ journal: [String: Any]) -> Bool {
+  /// Why the exact one-boot/root layout in a removal journal cannot use the
+  /// initramfs path, or nil when it can. This mirrors the Linux
+  /// `v2_stage()`/`cmd_initramfs()` preconditions so Recovery never selects a
+  /// one-shot marker that the initramfs would have to refuse.
+  static func initramfsFallbackReason(_ journal: [String: Any]) -> String? {
+    let unsupported = "layout-not-supported"
+    let mib = UInt64(1024 * 1024)
+    let minClaim = UInt64(1 << 30)
     func number(_ value: Any?) -> UInt64? {
       if let n = value as? UInt64 { return n }
       if let n = value as? Int, n >= 0 { return UInt64(n) }
       if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
       return nil
     }
-    func alignUp(_ x: UInt64) -> UInt64 {
-      let mib = UInt64(1024 * 1024)
-      return (x + mib - 1) / mib * mib
+    func alignUp(_ value: UInt64) -> UInt64? {
+      let (sum, overflow) = value.addingReportingOverflow(mib - 1)
+      guard !overflow else { return nil }
+      return sum / mib * mib
     }
-    guard let kept = journal["kept"] as? [[String: Any]] else { return false }
-    var parts = [[String: Any]]()
+    guard let kept = journal["kept"] as? [[String: Any]], kept.count == 6,
+      let freeOffset = number(journal["freeOffset"]),
+      let freeSize = number(journal["freeSize"]), freeSize > 0,
+      let installationStore = journal["installationStoreUUID"] as? String,
+      let espUUID = journal["espUUID"] as? String
+    else { return unsupported }
+    let (freeEnd, freeOverflow) = freeOffset.addingReportingOverflow(freeSize)
+    guard !freeOverflow else { return unsupported }
+    var parts = [WholeDiskPartition]()
     for part in kept {
       guard let type = part["type"] as? String, let uuid = part["uuid"] as? String,
-        let offset = number(part["offset"]), let size = number(part["size"])
-      else { return false }
-      parts.append(["type": type, "uuid": uuid, "offset": offset, "size": size])
+        let offset = number(part["offset"]), let size = number(part["size"]), size > 0,
+        !offset.addingReportingOverflow(size).overflow
+      else { return unsupported }
+      parts.append(
+        WholeDiskPartition(
+          identifier: "", uuid: uuid, type: type, offset: offset, size: size))
     }
-    guard let isc = parts.first(where: { $0["type"] as? String == "Apple_APFS_ISC" }),
-      let installationStore = journal["installationStoreUUID"] as? String,
-      let stub = parts.first(where: { $0["uuid"] as? String == installationStore }),
-      let espUUID = journal["espUUID"] as? String,
-      let esp = parts.first(where: { $0["uuid"] as? String == espUUID })
-    else { return false }
-    let linux = parts.filter { $0["type"] as? String == "Linux Filesystem" }
-      .sorted { ($0["offset"] as? UInt64 ?? 0) < ($1["offset"] as? UInt64 ?? 0) }
-    guard linux.count == 2, let boot = linux.first, let root = linux.last,
-      let iscOffset = isc["offset"] as? UInt64, let iscSize = isc["size"] as? UInt64,
-      let rootOffset = root["offset"] as? UInt64, let rootSize = root["size"] as? UInt64,
-      let freeOffset = number(journal["freeOffset"]), let freeSize = number(journal["freeSize"])
-    else { return false }
-    let freeEnd = freeOffset + freeSize
-    var at = iscOffset + iscSize
+    parts.sort { $0.offset < $1.offset }
+    let types = [
+      "Apple_APFS_ISC", "Apple_APFS", "EFI", "Linux Filesystem", "Linux Filesystem",
+      "Apple_APFS_Recovery",
+    ]
+    guard parts.map(\.type) == types, parts[1].uuid == installationStore,
+      parts[2].uuid == espUUID
+    else { return unsupported }
+    let isc = parts[0]
+    let stub = parts[1]
+    let esp = parts[2]
+    let boot = parts[3]
+    let root = parts[4]
+    guard isc.end <= freeOffset, freeEnd <= stub.offset else { return unsupported }
+    let chain = [stub, esp, boot, root]
+    for (a, b) in zip(chain, chain.dropFirst()) {
+      guard b.offset >= a.end, b.offset - a.end < mib else { return unsupported }
+    }
+    var at = isc.end
     for part in [stub, esp, boot] {
-      guard let size = part["size"] as? UInt64 else { return false }
-      at = alignUp(at)
-      guard at >= freeOffset, at + size <= freeEnd else { return false }
-      at += size
+      guard let target = alignUp(at), target >= freeOffset else { return unsupported }
+      let (end, overflow) = target.addingReportingOverflow(part.size)
+      guard !overflow, end <= freeEnd, end <= part.offset else { return unsupported }
+      at = end
     }
-    let newRootStart = alignUp(at)
-    guard rootOffset > newRootStart else { return false }
-    return rootSize <= rootOffset - newRootStart
+    guard let rootStart = alignUp(at), rootStart >= freeOffset, rootStart < root.offset else {
+      return unsupported
+    }
+    let capacity = root.offset - rootStart
+    guard capacity >= minClaim else { return unsupported }
+    return root.size <= capacity ? nil : "root-too-large"
+  }
+
+  /// Whether the journal's layout can use the one-shot initramfs migration.
+  static func initramfsRootFits(_ journal: [String: Any]) -> Bool {
+    initramfsFallbackReason(journal) == nil
   }
 
   /// Linux's record (`removed.json`) from the journal, once the deletion verified.
@@ -550,10 +577,13 @@ enum MacOSRemoval {
     record.removeValue(forKey: "kept")
     record.removeValue(forKey: "disk")
     record["boot_mode"] = bootMode == .singleBoot ? "single_boot" : "dual_boot"
-    let initramfs = bootMode == .singleBoot && initramfsRootFits(journal)
-    record["one_shot_initramfs"] = initramfs ? true : nil
-    if bootMode == .singleBoot && !initramfs {
-      record["initramfsFallback"] = "root-too-large"
+    if bootMode == .singleBoot {
+      if let fallback = initramfsFallbackReason(journal) {
+        record["one_shot_initramfs"] = nil
+        record["initramfsFallback"] = fallback
+      } else {
+        record["one_shot_initramfs"] = true
+      }
     }
     return record
   }
