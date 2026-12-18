@@ -12,7 +12,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var contentTopConstraints: (NSLayoutConstraint, NSLayoutConstraint)?
   private let content = NSView()
   private let footer = NSView()
-  private var renderedStage: Stage?
+  /// What the current screen was built from. The completion screen's text
+  /// depends on the account too, so a change there rebuilds it.
+  private var rendered: RenderedScreen?
+  private struct RenderedScreen: Equatable {
+    let stage: Stage
+    let accountOptional: Bool
+    let accountNeedsAuthorization: Bool
+    let accountAlreadyStarted: Bool
+  }
   /// Continue or Restore, Create Account, or Restart, with its spinner slot.
   private var primaryAction: RecoveryBusyAction?
   private var shiftHeld = false
@@ -149,8 +157,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       return
     }
     guard isViewLoaded else { return }
-    if renderedStage != model.stage {
-      renderedStage = model.stage
+    let screen = RenderedScreen(
+      stage: model.stage, accountOptional: model.accountOptional,
+      accountNeedsAuthorization: model.accountNeedsAuthorization,
+      accountAlreadyStarted: model.accountAlreadyStarted)
+    if rendered != screen {
+      rendered = screen
       buildStage()
     }
     titleLabel.attributedStringValue = AuroraStyle.text(
@@ -349,8 +361,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let stack = column(spacing: CGFloat(AuroraDesign.Space.m))
     let message =
       model.accountAlreadyStarted
-      ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
-      : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
+      ? "Verify your recovery account’s password to finish creating it. Setup doesn’t need it: \(systemName) starts without it. Your Linux login is separate."
+      : "Create a separate recovery account for your Linux volume, to manage Linux boot settings independently of your macOS account. Setup doesn’t need it: \(systemName) starts without it. Your Linux login is separate."
     stack.addArrangedSubview(lede(message))
     stack.setCustomSpacing(CGFloat(AuroraDesign.Space.l), after: stack.arrangedSubviews[0])
 
@@ -393,7 +405,6 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   private var doneTitle: String {
-    if model.accountNeedsAuthorization { return "Authorize recovery account" }
     if updating { return "Update complete" }
     return model.recoveryInterface ? "Recovery complete" : "You’re all set"
   }
@@ -432,8 +443,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let message: String
     if model.accountNeedsAuthorization {
       message =
-        systemName + " is ready for authorization. Select “" + DestinationVolume.name
-        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created."
+        systemName + " is ready. Restart to begin using it. Your recovery account is saved. "
+        + systemName + " starts without it; it isn’t a startup owner yet."
     } else if updating || model.recoveryInterface {
       message =
         "The startup software for “" + DestinationVolume.name
