@@ -1220,6 +1220,26 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(self._run(env, ["--cancel"])[0], 0)
             self.assertEqual({p.name: p.read_bytes() for p in env.backup_dir.iterdir()}, saved)
 
+    def test_storage_change_during_preflight_stops_before_prompt(self):
+        for nested in (False, True):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.backup_dir.mkdir()
+                target = env.backup_dir / "new" if nested else env.backup_dir
+                saved = env.tmp / "saved"
+                check = UG.Upgrade.check
+
+                def disconnect(upgrade):
+                    check(upgrade)
+                    env.backup_dir.rename(saved)
+                    env.backup_dir.mkdir()
+
+                with mock.patch.object(UG.Upgrade, "check", disconnect):
+                    with self.assertRaisesRegex(UG.BackupChanged, "Backup storage changed"):
+                        self._run(env, ["--backup-dir", str(target)], user_input="NO")
+                self.assertFalse(env.events or env.journal.exists())
+                self.assertFalse(list(env.backup_dir.iterdir()) or list(saved.iterdir()))
+
     def test_changed_storage_for_new_backup_subdirectory_stops_after_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
