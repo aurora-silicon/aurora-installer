@@ -12,4 +12,7 @@ extension DesktopDescriptor {
     .minimal, title: "Minimal (shell)", blurb: "Lightweight shell", illustration: .shell)
   public static let hyprland = DesktopDescriptor(
     .hyprland, title: "Hyprland", blurb: "Omarchy’s tiling desktop", illustration: .tiling)
+  /// Windows has one desktop; the chooser doesn't show it.
+  public static let windows = DesktopDescriptor(
+    .windows, title: "Windows", blurb: "Windows 11 on Arm", illustration: .panel)
 }

@@ -57,7 +57,7 @@
       func refuse(_ finding: String) -> RemovalFailure {
         RemovalFailure(message: RemovalText.refusal(finding, stranded: stranded, snapshot))
       }
-      let kinds = middle.map { classify($0, snapshot) }
+      let kinds = systemKinds(middle, snapshot)
       let others = zip(middle, kinds).filter { $0.1 == .otherSystem }.map(\.0)
       if !others.isEmpty { throw refuse(RemovalText.otherSystem(others, snapshot)) }
       let foreign = zip(middle, kinds).filter { $0.1 == .foreign }.map(\.0)
@@ -102,6 +102,22 @@
     }
 
     enum Kind: Equatable { case stub, esp, linux, otherSystem, foreign }
+
+    /// Windows' own EFI partition and its volume are one installation's system
+    /// partitions, as Linux's two are, when they directly follow Aurora's
+    /// startup container and EFI partition. Anywhere else a Microsoft
+    /// partition is somebody else's.
+    static func systemKinds(_ parts: [RemovalPartition], _ snapshot: RemovalSnapshot) -> [Kind] {
+      var kinds = parts.map { classify($0, snapshot) }
+      for index in parts.indices.dropFirst(3)
+      where parts[index].type == NativePartitionType.windows.reportedName
+        && Array(kinds[(index - 3)..<index]) == [.stub, .esp, .esp]
+      {
+        kinds[index - 1] = .linux
+        kinds[index] = .linux
+      }
+      return kinds
+    }
 
     static func classify(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Kind {
       switch part.type {

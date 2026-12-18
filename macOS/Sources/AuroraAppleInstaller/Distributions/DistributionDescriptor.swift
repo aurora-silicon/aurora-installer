@@ -25,6 +25,9 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     /// Installation moves Boot to another GPT slot, so payload preflight
     /// requires a GRUB that finds Boot by filesystem UUID.
     public static let requiresPortableGRUB = Self(rawValue: 1 << 1)
+    /// The person supplies Microsoft's disc image, which the plan asks for.
+    /// Nothing on the new disk is Linux, so the plan offers no encryption.
+    public static let microsoftImage = Self(rawValue: 1 << 2)
   }
 
   /// A signed payload layout this distribution's metadata may name, and
@@ -103,6 +106,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
 
   public var id: String { distribution.rawValue }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
+  public var needsMicrosoftImage: Bool { capabilities.contains(.microsoftImage) }
   /// The tile's lettermark, drawn when `logo` is nil.
   public var monogram: String { String(shortTitle.prefix(1)) }
   /// One signed profile per desktop: `<distribution>-<desktop>`.

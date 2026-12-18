@@ -49,6 +49,8 @@
     let qualifiedCommonFirmware: [String]
     let stage2Member: String?
     let stage2Variants: Set<String>
+    /// What the disk reports for each partition of the signed layout.
+    let partitionTypes: [String: String]
 
     init(snapshot: NativeRecoveryJournalSnapshot, metadata: Data) throws {
       plan = snapshot.plan
@@ -106,7 +108,8 @@
       for (index, part) in installed.populatedPartitions.enumerated() {
         let expected = partitions[index]
         guard part.name == ["EFI", "Boot", "Root"][index], expected["name"] as? String == part.name,
-          expected["type"] as? String == (index == 0 ? "EFI" : "Linux"),
+          expected["type"] as? String
+            == NativePartitionType.expected(index, template: template),
           (expected["image"] as? String ?? expected["source"] as? String) == part.population,
           part.population == ["esp", "boot.img", "root.img"][index],
           part.verification == (index == 0 ? "copied-tree-sha256" : "raw-prefix-sha256")
@@ -139,6 +142,11 @@
       }
       let selection = try NativeBootChain.stage2Selection(
         template: template, board: Self.board(plan.deviceIdentifier))
+      partitionTypes = Dictionary(
+        uniqueKeysWithValues: ["EFI", "Boot", "Root"].enumerated().map { index, name in
+          let type = NativePartitionType.expected(index, template: template)
+          return (name, NativePartitionType.reported(forLayout: type)!)
+        })
       stage2Member = selection.member
       stage2Variants = selection.variants
     }
@@ -162,7 +170,7 @@
         guard part.identifier == recorded.partitionIdentifier,
           part.uuid.lowercased() == recorded.partitionUuid.lowercased(),
           part.size == recorded.partitionSizeBytes, part.end <= end,
-          part.type == (recorded.name == "EFI" ? "EFI" : "Linux Filesystem")
+          part.type == partitionTypes[recorded.name]
         else {
           throw NativeHandoffValidationError.changedLayout
         }

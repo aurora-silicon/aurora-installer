@@ -99,7 +99,8 @@
             let available = NativeInspectionMath.alignDown(plan.lengthBytes - firmware.stubBytes)
             planRow["stub_bytes"] = firmware.stubBytes
             planRow["os_partitions"] = try NativeOSPartitionPlan(
-              metadata: metadata, available: available
+              metadata: metadata, available: available,
+              start: NativeInspectionMath.add(plan.offsetBytes, firmware.stubBytes)
             ).parts.map {
               ["name": $0.name, "type": $0.type, "bytes": $0.bytes] as [String: Any]
             }

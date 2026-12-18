@@ -758,6 +758,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let existing = Self.existingInstalls(
       in: signedInspection.validated,
       knownInstallations: signedInspection.knownInstallations)
+    let windowsContract =
+      preservingStage1
+      ? nil
+      : try WindowsSetupContract(metadata: Data(contentsOf: release.assets.metadata.fileURL))
     var recommendation: InstallerAllocationRecommendation
     if preservingStage1 {
       let sources = Set(existing.map(\.sourceIdentifier))
@@ -818,8 +822,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       // A fresh installation caches and decodes restore files on macOS and
       // finishes its download there. Refuse now, with the numbers, a plan
       // macOS can't hold, instead of after the person approves it.
-      let staging = try await stagingRequirement(
+      var staging = try await stagingRequirement(
         deviceIdentifier: host.identity.deviceIdentifier, metadata: release.assets.metadata)
+      // The helper installs from its own verified copy of Microsoft's file.
+      staging += windowsContract?.imageBytes ?? 0
       try requirePreparation(generation)
       InstallerLog.debug("Staging on macOS needs \(InstallerLog.bytes(staging))")
       // Sampled just before the free space, so download progress between the
@@ -832,6 +838,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         outstandingDownloadBytes: payloadBytes - min(payloadBytes, downloaded),
         stagingBytes: staging)
     }
+    await MainActor.run { WindowsImageChoice.shared.use(windowsContract) }
     let candidate = recommendation.candidate
     let requestedLengthBytes = recommendation.requestedLengthBytes
     InstallerLog.progress(
@@ -1340,6 +1347,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let jobContext = InstallerJobExecutionContext(
       bindingDigest: prepared.review.identity.bindingDigest, selection: selection,
       store: pendingStore, installConf: conf, preparation: preparation)
+    let windowsSetup = await MainActor.run { WindowsImageChoice.shared.selection }
     let coordinator = InstallerExecutionCoordinator()
     let progress: InstallerExecutionProgress
     InstallerLog.progress(
@@ -1363,7 +1371,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               handoffDirectory: workspace.handoff,
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
-              jobContext: jobContext
+              jobContext: jobContext,
+              windowsSetup: windowsSetup
             )
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
@@ -1375,7 +1384,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               handoffDirectory: workspace.handoff,
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
-              jobContext: jobContext
+              jobContext: jobContext,
+              windowsSetup: windowsSetup
             )
           }
         }

@@ -17,7 +17,18 @@
     }
     let parts: [Part]
 
-    init(metadata: Data, available: UInt64) throws {
+    /// Whether partitions ending at `last` use all the space up to `end`.
+    /// macOS starts and ends a Microsoft partition on whole megabytes, so a
+    /// Windows layout may leave less than one unused at the end.
+    func fills(to end: UInt64, last: UInt64?) -> Bool {
+      guard let last, last <= end else { return false }
+      return parts.last?.type == NativePartitionType.windows.rawValue
+        ? end - last < NativeInspectionMath.unit : last == end
+    }
+
+    /// `start` is where the first partition goes on the disk; only a Windows
+    /// layout depends on it.
+    init(metadata: Data, available: UInt64, start: UInt64 = 0) throws {
       guard let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
         let templates = document["os_list"] as? [[String: Any]]
       else { throw NativeOSPartitionError.invalidMetadata }
@@ -40,7 +51,7 @@
       var result = [Part]()
       for (index, row) in rows.enumerated() {
         let name = ["EFI", "Boot", "Root"][index]
-        let type = index == 0 ? "EFI" : "Linux"
+        let type = NativePartitionType.expected(index, template: template)
         guard row["name"] as? String == name, row["type"] as? String == type,
           (row["expand"] as? Bool ?? false) == (index == 2),
           row["expand"] == nil || row["expand"] is Bool,
@@ -72,6 +83,23 @@
           Part(
             name: name, type: type, bytes: bytes,
             fatLabel: index == 0 ? fatLabel : nil, volumeID: volumeID))
+      }
+      if result[2].type == NativePartitionType.windows.rawValue {
+        // diskutil moves a Microsoft partition's ends to whole megabytes, and
+        // a Mac's other partitions don't end on them. Boot takes up the
+        // difference, so Root is made exactly as asked.
+        let end = NativeInspectionMath.alignDown(try NativeInspectionMath.add(start, available))
+        let boot = try NativeInspectionMath.add(
+          start, NativeInspectionMath.add(result[0].bytes, result[1].bytes))
+        let root = try NativeInspectionMath.alignUp(boot)
+        guard end > root else { throw NativeOSPartitionError.invalidMetadata }
+        func sized(_ part: Part, _ bytes: UInt64) -> Part {
+          Part(
+            name: part.name, type: part.type, bytes: bytes, fatLabel: part.fatLabel,
+            volumeID: part.volumeID)
+        }
+        result[1] = sized(result[1], result[1].bytes + (root - boot))
+        result[2] = sized(result[2], end - root)
       }
       parts = result
     }
@@ -171,7 +199,8 @@
         throw NativeOSPartitionError.invalidMetadata
       }
       let layout = try NativeOSPartitionPlan(
-        metadata: bytes, available: approved.lengthBytes - firmware.stubBytes)
+        metadata: bytes, available: approved.lengthBytes - firmware.stubBytes,
+        start: NativeInspectionMath.add(approved.offsetBytes, firmware.stubBytes))
       return NativeOSPartitionsExecution(
         package: package, approved: approved, layout: layout,
         stubBytes: firmware.stubBytes, owner: owner, platform: platform)
@@ -257,7 +286,7 @@
             RemovalPartition.self, from: file.readEvidence(receiptName))
           let offset = created.last?.end ?? stub.end
           guard saved.offset == offset, saved.size == part.bytes,
-            saved.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem"),
+            saved.type == NativePartitionType.reported(forLayout: part.type),
             saved.end <= end, let live = current.partitions.first(where: { $0.uuid == saved.uuid }),
             NativeESPLabelAdmission.matches(live, saved: saved, label: part.fatLabel)
           else { throw NativeOSPartitionError.changedLayout }
@@ -269,6 +298,9 @@
         guard
           NativeUpdateVolumeAdmission.matches(current, recorded: expected, stubStoreUUID: stub.uuid)
         else { throw NativeOSPartitionError.changedLayout }
+        guard let creationName = NativePartitionType(rawValue: part.type)?.creationName else {
+          throw NativeOSPartitionError.invalidMetadata
+        }
         let intent = receiptName + "-intent"
         guard try !file.containsEvidence(intent) else {
           throw NativeOSPartitionError.ambiguousMutation
@@ -289,14 +321,14 @@
           "/usr/sbin/diskutil",
           [
             "addPartition", predecessor.identifier,
-            "%" + part.type + "%", "%noformat%", String(part.bytes),
+            "%" + creationName + "%", "%noformat%", String(part.bytes),
           ], lease)
         var after = try platform.disks.snapshot()
         let known = Set(current.partitions.map(\.uuid))
         let added = after.partitions.filter { !known.contains($0.uuid) }
         guard added.count == 1, let new = added.first,
           new.offset == predecessor.end, new.size == part.bytes, new.end <= end,
-          new.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem")
+          new.type == NativePartitionType.reported(forLayout: part.type)
         else { throw NativeOSPartitionError.changedLayout }
         var remainder = after
         remainder.partitions.removeAll { $0.uuid == new.uuid }
@@ -332,7 +364,7 @@
       guard
         NativeUpdateVolumeAdmission.matches(current, recorded: expected, stubStoreUUID: stub.uuid),
         created.count == layout.parts.count,
-        created.last?.end == end,
+        layout.fills(to: end, last: created.last?.end),
         NativeUpdateVolumeAdmission.matches(
           try platform.disks.snapshot(), recorded: current, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }

@@ -43,6 +43,7 @@
     private let stubOverride: StubOverrideChoice?
     private let developerInstallMode: DeveloperInstallMode?
     private let developerStubName: String?
+    private let windowsSetup: WindowsSetupSelection?
     private let developerStage1URL: URL?
     private let developerStage2URL: URL?
 
@@ -62,9 +63,11 @@
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
+      windowsSetup: WindowsSetupSelection? = nil,
       developerStage1URL: URL? = nil,
       developerStage2URL: URL? = nil
     ) {
+      self.windowsSetup = windowsSetup
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
@@ -91,6 +94,7 @@
             stubOverride: stubOverride,
             developerInstallMode: developerInstallMode,
             developerStubName: developerStubName,
+            windowsSetup: windowsSetup,
             developerStage1URL: developerStage1URL,
             developerStage2URL: developerStage2URL,
             in: handoffDirectory
@@ -115,6 +119,7 @@
       "identity.json",
       RestoreImageHelper.fileName,
       NativeRecoveryTemplate.archiveFileName,
+      WindowsSetupContract.imageFileName,
       MachOBootObject.customStage1FileName,
       MachOBootObject.customStage2FileName,
     ]
@@ -127,6 +132,7 @@
       stubOverride: StubOverrideChoice?,
       developerInstallMode: DeveloperInstallMode?,
       developerStubName: String?,
+      windowsSetup: WindowsSetupSelection?,
       developerStage1URL: URL?,
       developerStage2URL: URL?,
       in handoffDirectory: URL
@@ -213,6 +219,25 @@
       }
       try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
       try copyVerified(assets.payload, role: "payload", to: payloadURL)
+      let contract = try WindowsSetupContract(metadata: Data(contentsOf: metadataURL))
+      guard (contract == nil) == (windowsSetup == nil) else {
+        throw ClosedEngineHandoffError.unsafeArtifact("windows-image")
+      }
+      var windowsArtifact: EngineHandoffArtifact?
+      if let contract, let windowsSetup {
+        guard contract.editions.contains(where: { $0.index == windowsSetup.edition }) else {
+          throw ClosedEngineHandoffError.unsafeArtifact("windows-image")
+        }
+        // A clone where the disk allows one: the file is several gigabytes.
+        // The helper copies and hashes it again against the signed release.
+        let image = pending.appendingPathComponent(WindowsSetupContract.imageFileName)
+        try WindowsDiscImage.verify(windowsSetup.image, contract: contract)
+        try FileManager.default.copyItem(at: windowsSetup.image, to: image)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: image.path)
+        windowsArtifact = EngineHandoffArtifact(
+          fileName: WindowsSetupContract.imageFileName, digest: contract.imageDigest.rawValue,
+          sizeBytes: contract.imageBytes)
+      }
 
       let requestURL = pending.appendingPathComponent("request.json")
       let identityURL = pending.appendingPathComponent("identity.json")
@@ -220,7 +245,8 @@
       try writePrivateJSON(
         EngineExecutionRequest(
           invocation: invocation, stubOverride: stubOverride,
-          developerInstallMode: developerInstallMode, developerStubName: developerStubName),
+          developerInstallMode: developerInstallMode, developerStubName: developerStubName,
+          windowsEdition: windowsSetup?.edition),
         to: requestURL
       )
       try writePrivateJSON(
@@ -233,6 +259,7 @@
           assets: assets,
           restoreImage: restoreImageArtifact,
           recoveryTemplate: recoveryArtifact,
+          windowsImage: windowsArtifact,
           customStage1: customStage1Artifact,
           customStage2: customStage2Artifact
         ),
@@ -475,11 +502,14 @@
     let stubOverride: StubOverrideChoice?
     let developerInstallMode: DeveloperInstallMode?
     let developerStubName: String?
+    let windowsEdition: Int?
 
     init(
       invocation: ClosedEngineInvocation, stubOverride: StubOverrideChoice?,
-      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil
+      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil,
+      windowsEdition: Int? = nil
     ) {
+      self.windowsEdition = windowsEdition
       let plan = invocation.plan
       operation =
         plan.candidateKind == "reinstall"
@@ -515,6 +545,7 @@
       case stubOverride = "stub_override"
       case developerInstallMode = "developer_install_mode"
       case developerStubName = "developer_stub_name"
+      case windowsEdition = "windows_edition"
     }
   }
 
@@ -567,6 +598,7 @@
     let payload: EngineHandoffArtifact
     let restoreImage: EngineHandoffArtifact
     let recoveryTemplate: EngineHandoffArtifact?
+    let windowsImage: EngineHandoffArtifact?
     let customStage1: EngineHandoffArtifact?
     let customStage2: EngineHandoffArtifact?
 
@@ -575,9 +607,11 @@
       assets: PreparedInstallerAssets,
       restoreImage: EngineHandoffArtifact,
       recoveryTemplate: EngineHandoffArtifact?,
+      windowsImage: EngineHandoffArtifact? = nil,
       customStage1: EngineHandoffArtifact? = nil,
       customStage2: EngineHandoffArtifact? = nil
     ) {
+      self.windowsImage = windowsImage
       bindingDigest = invocation.candidateIdentity.bindingDigest
       metadata = EngineHandoffArtifact(staged: assets.metadata)
       payload = EngineHandoffArtifact(staged: assets.payload)
@@ -596,6 +630,7 @@
       case payload
       case restoreImage = "restore_image"
       case recoveryTemplate = "recovery_template"
+      case windowsImage = "windows_image"
       case customStage1 = "custom_stage1"
       case customStage2 = "custom_stage2"
     }

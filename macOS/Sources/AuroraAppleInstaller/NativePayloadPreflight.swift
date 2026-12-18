@@ -86,7 +86,8 @@
         let source = partition["source"]
         let image = partition["image"]
         guard partition["name"] as? String == ["EFI", "Boot", "Root"][index],
-          partition["type"] as? String == (index == 0 ? "EFI" : "Linux"),
+          partition["type"] as? String
+            == NativePartitionType.expected(index, template: template),
           index == 0 ? source as? String == "esp" : absent(source),
           index == 0 ? absent(image) : image as? String == ["", "boot.img", "root.img"][index],
           try flag(partition["expand"], default: false) == (index == 2)
@@ -98,19 +99,30 @@
       else { throw NativePayloadPreflightError.invalidPartitions }
       try await archive.validateEntries()
       let members = Dictionary(uniqueKeysWithValues: archive.members.map { ($0.name, $0) })
-      for name in ["boot.img", "root.img", "esp/m1n1/boot.bin", "esp/EFI/BOOT/BOOTAA64.EFI", icon] {
+      let windows = try WindowsSetupContract(metadata: metadata)
+      // Windows' own EFI partition has its boot manager; a second one on
+      // Aurora's could be started instead.
+      if windows != nil, members.keys.contains(where: { $0.lowercased().hasPrefix("esp/efi/") }) {
+        throw NativePayloadPreflightError.invalidPayload
+      }
+      let required =
+        windows == nil
+        ? ["boot.img", "root.img", "esp/m1n1/boot.bin", "esp/EFI/BOOT/BOOTAA64.EFI", icon]
+        : ["root.img", "esp/m1n1/boot.bin", "esp/" + WindowsSetupContract.firmwarePath, icon]
+      for name in required {
         guard let member = members[name], !member.isDirectory, member.sizeBytes > 0 else {
           throw NativePayloadPreflightError.invalidPayload
         }
       }
       var bootHeader: Data?
-      for (index, name) in ["boot.img", "root.img"].enumerated() {
+      for (index, name) in ["boot.img", "root.img"].enumerated()
+      where windows == nil || index == 1 {
         guard let size = partitions[index + 1]["size"] as? String,
           let capacity = try? NativeInstallationMetadata.bytes(size),
           let member = members[name], UInt64(member.sizeBytes) <= capacity,
           member.sizeBytes % 4096 == 0
         else { throw NativePayloadPreflightError.invalidPartitions }
-        if let filesystem {
+        if let filesystem, windows == nil {
           let header = try await archive.readPrefix(member, maximumBytes: 0x11000)
           let offset = index == 0 || filesystem == "ext4" ? 0x438 : 0x10040
           let magic = offset == 0x438 ? Data([0x53, 0xef]) : Data("_BHRfS_M".utf8)

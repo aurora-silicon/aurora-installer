@@ -118,6 +118,18 @@
       ReleaseChannelPreference.launchDefault(descriptorDefault: .testing, edge: defaultEdge)
     }
 
+    /// The Windows release the simulation plans with. The file is checked for
+    /// real: only Microsoft's own disc image of this size and digest passes.
+    public static let windowsContract = try? WindowsSetupContract(
+      metadata: Data(
+        """
+        {"os_list":[{"omarchy_target":"apple-silicon-full-os","layout_kind":"windows-setup-v1",
+        "windows_setup":{"kind":"windows-setup-v1","image_bytes":8528523264,"setup_image_index":2,
+        "image_sha256":"8992f2d2cfd2fa647e579e9eb31fc21f34da8333c29b6170fde17d2ed6623e9c",
+        "image_title":"Windows 11 (multi-edition ISO for Arm64), English",
+        "editions":[{"index":1,"name":"Windows 11 Home"},{"index":3,"name":"Windows 11 Pro"}]}}]}
+        """.utf8))
+
     public init(
       scenario: InstallerSimulationScenario, channel: ReleaseChannel = .testing,
       edge: EdgeCatalogCheck = InstallerSimulationEnvironment.defaultEdge,

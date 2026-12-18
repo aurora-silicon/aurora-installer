@@ -281,6 +281,7 @@
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
+      let windows = try WindowsSetupContract(metadata: metadata)
       var treeHash = SHA256()
       var installedBytes: UInt64 = 0
       for member in espMembers.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) })
@@ -293,7 +294,9 @@
           }
           continue
         }
-        let expected = try await archive.read(member, maximumBytes: 64 << 20)
+        let expected = try WindowsSetupContract.startupContent(
+          try await archive.read(member, maximumBytes: 64 << 20), at: relative,
+          espUUID: esp.partitionUuid, contract: windows)
         guard try espTree.read(relative, maximum: 64 << 20) == expected else {
           throw NativeHandoffValidationError.changedContent
         }
@@ -310,8 +313,13 @@
         throw NativeHandoffValidationError.changedContent
       }
       for part in evidence.installed.populatedPartitions.dropFirst() {
-        guard let member = archive.members.first(where: { $0.name == part.population }),
-          UInt64(member.sizeBytes) == part.installedBytes
+        // Windows' setup partition was made here; the payload has no image of it.
+        let made = windows != nil && part.name == "Boot"
+        guard
+          made
+            || archive.members.first(where: { $0.name == part.population }).map({
+              UInt64($0.sizeBytes) == part.installedBytes
+            }) == true
         else {
           throw NativeHandoffValidationError.changedContent
         }

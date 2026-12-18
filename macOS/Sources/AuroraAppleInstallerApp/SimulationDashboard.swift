@@ -93,6 +93,11 @@
             onEraseInstallation: onEraseInstallation
           )
           .id(controls.generation)
+          .onAppear {
+            WindowsImageChoice.shared.use(
+              selection.distribution.needsMicrosoftImage
+                ? InstallerSimulationEnvironment.windowsContract : nil)
+          }
           .task { await continueAtLaunch() }
         }
       }

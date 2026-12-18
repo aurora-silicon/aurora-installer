@@ -28,7 +28,23 @@
       let approved = try EngineHandoffPackageImporter().executionPlan(package, owner: owner)
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
-      let names = ["boot.img", "root.img"]
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65536)
+      guard SHA256Digest(hashing: metadata).rawValue == approved.metadataDigest else {
+        throw NativeOSPartitionError.invalidMetadata
+      }
+      let windows = try await NativeWindowsSetup.prepare(
+        package: package, metadata: metadata, archive: archive, owner: owner)
+      if let windows {
+        // The smallest the partition can be; the disk is still untouched.
+        let template = try NativePayloadPreflight.target(metadata)
+        guard let rows = template["partitions"] as? [[String: Any]], rows.count == 3,
+          let size = rows[1]["size"] as? String
+        else { throw NativeOSPartitionError.invalidMetadata }
+        try windows.check(
+          partitionBytes: NativeInspectionMath.alignUp(NativeInstallationMetadata.bytes(size)))
+      }
+      let names = windows == nil ? ["boot.img", "root.img"] : ["root.img"]
       let members = try names.map { name in
         let found = archive.members.filter { $0.name == name && !$0.isDirectory }
         guard found.count == 1, found[0].sizeBytes > 0, found[0].sizeBytes % 4096 == 0 else {
@@ -38,7 +54,7 @@
       }
       return NativePayloadImagesExecution(
         package: package, approved: approved,
-        archive: archive, members: members, owner: owner, platform: platform)
+        archive: archive, members: members, windows: windows, owner: owner, platform: platform)
     }
   }
 
@@ -47,6 +63,7 @@
     let approved: ValidatedEnginePlan
     let archive: IPSWArchive
     let members: [IPSWArchiveMember]
+    var windows: NativeWindowsSetup? = nil
     let owner: uid_t
     let platform: NativePayloadImagePlatform
 
@@ -62,7 +79,7 @@
       }
       guard transcript.checkpoints.map(\.identifier) == ["apfs-target-prepared"],
         try file.diskPreparationCanResume(),
-        members.map(\.name) == ["boot.img", "root.img"]
+        members.map(\.name) == (windows == nil ? ["boot.img", "root.img"] : ["root.img"])
       else { throw NativeOSPartitionError.changedLayout }
       let receipt = try JSONDecoder().decode(
         NativeOSPartitionsExecution.Receipt.self,
@@ -93,12 +110,16 @@
           NativeESPLabelAdmission.matches(
             live, saved: saved, label: receipt.layout.parts[index].fatLabel),
           live.offset == offset, live.size == receipt.layout.parts[index].bytes,
-          live.type == (index == 0 ? "EFI" : "Linux Filesystem"), live.end <= end
+          live.type
+            == NativePartitionType.reported(forLayout: receipt.layout.parts[index].type),
+          live.end <= end
         else { throw NativeOSPartitionError.changedLayout }
         liveParts.append(live)
         offset = live.end
       }
-      guard offset == end else { throw NativeOSPartitionError.changedLayout }
+      guard receipt.layout.fills(to: end, last: offset) else {
+        throw NativeOSPartitionError.changedLayout
+      }
       // The owner is resolved from the baseline, which `verify` reads again
       // before each image is checked or written.
       try platform.disks.verifySourceOwner(package, authorization, sourceBootstrap, baseline)
@@ -111,7 +132,31 @@
         }
         try self.platform.disks.verifyPartition(partition, baseline.disk)
       }
-      for (member, partition) in zip(members, liveParts.dropFirst()) {
+      if let windows {
+        // Setup's partition is made here, from Microsoft's file and the
+        // signed payload, because it names the two partitions just created.
+        let name = "native-image-boot"
+        if try file.containsEvidence(name) {
+          let saved = try JSONDecoder().decode(
+            NativeRawImageReceipt.self, from: file.readEvidence(name))
+          guard saved.partitionUUID == liveParts[1].uuid.lowercased(),
+            saved.partitionSizeBytes == liveParts[1].size
+          else { throw NativeRawImageError.invalidTarget }
+          try verify(liveParts[1])
+          guard
+            try platform.digest(liveParts[1].identifier, saved.installedBytes)
+              == saved.contentSHA256
+          else { throw NativeHandoffValidationError.changedContent }
+          try verify(liveParts[1])
+        } else {
+          let receipt = try InstallerPerformance.measure("windows_setup_write") {
+            try windows.write(
+              to: liveParts[1], windows: liveParts[2], platform: platform, verify: verify)
+          }
+          try file.publishEvidence(encode(receipt), identifier: name)
+        }
+      }
+      for (member, partition) in zip(members, liveParts.suffix(members.count)) {
         let name = "native-image-" + String(member.name.dropLast(4))
         let identity: NativeRawImageReceipt
         if try file.containsEvidence(name) {

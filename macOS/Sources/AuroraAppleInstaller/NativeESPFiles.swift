@@ -28,6 +28,8 @@
     let windowMilliseconds: UInt32
     let firmware: String
     let usesLegacyStage1: Bool
+    /// Set when this release installs Windows.
+    var windows: WindowsSetupContract? = nil
 
     /// The ESP file the Stage 1 this plan installs chainloads.
     var stage2Path: String { AuraStage1Format.stage2Path(executeWindow: executeWindow) }
@@ -112,7 +114,8 @@
         archive: archive, entries: entries, icon: icon, stage1: bytes, stage1MachO: machO,
         executeWindow: boot.executeWindow, expandedStage1Bytes: boot.expandedStage1Bytes,
         secureStage1MachO: secureMachO, windowMilliseconds: boot.windowMilliseconds,
-        firmware: firmware, usesLegacyStage1: legacy)
+        firmware: firmware, usesLegacyStage1: legacy,
+        windows: try WindowsSetupContract(metadata: metadata))
     }
 
     /// Developer mode's custom Mach-O Stage 1 in place of the release's. It
@@ -148,6 +151,9 @@
       }
       if executeWindow, UInt64(data.count) > ExecuteWindow.auraSlot {
         throw NativeBootChainError.confinedStage2TooLarge
+      }
+      if windows != nil, data.suffix(8) != Data("STACKBOT".utf8) {
+        throw NativeBootChainError.missingStage2
       }
       let targetPath = stage2Path
       entries.removeAll { $0.path == targetPath }
@@ -425,12 +431,11 @@
           if try file.containsEvidence(receiptName) {
             identity = try JSONDecoder().decode(
               NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
-            guard identity.bytes == entry.member.sizeBytes,
-              try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
-            else { throw NativeHandoffValidationError.changedContent }
+            try Self.checkMember(identity, entry, store: espStore)
           } else {
-            identity = try await espStore.member(
-              entry.member, archive: plan.archive, at: entry.path)
+            identity = try await Self.writeMember(
+              entry, archive: plan.archive, windows: plan.windows, espUUID: esp.uuid,
+              store: espStore)
             try file.publishEvidence(Self.encode(identity), identifier: receiptName)
           }
           single.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
@@ -439,6 +444,8 @@
       } else {
         let plannedEntries = plan.entries
         let archive = plan.archive
+        let windows = plan.windows
+        let espUUID = esp.uuid
         let maxConcurrency = 4
         let ordered = try await withThrowingTaskGroup(of: (Int, Entry).self) { group in
           var next = 0
@@ -452,11 +459,10 @@
               if try file.containsEvidence(receiptName) {
                 identity = try JSONDecoder().decode(
                   NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
-                guard identity.bytes == entry.member.sizeBytes,
-                  try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
-                else { throw NativeHandoffValidationError.changedContent }
+                try Self.checkMember(identity, entry, store: espStore)
               } else {
-                identity = try await espStore.member(entry.member, archive: archive, at: entry.path)
+                identity = try await Self.writeMember(
+                  entry, archive: archive, windows: windows, espUUID: espUUID, store: espStore)
                 try file.publishEvidence(Self.encode(identity), identifier: receiptName)
               }
               return (index, Entry(member: entry.member.name, path: entry.path, identity: identity))
@@ -481,7 +487,9 @@
           return entry
         }
       }
-      if let customStage2 = plan.customStage2Data {
+      if let custom = plan.customStage2Data {
+        let customStage2 = try WindowsSetupContract.startupContent(
+          custom, at: plan.stage2Path, espUUID: esp.uuid, contract: plan.windows)
         let receiptName = "native-esp-custom-stage2"
         let identity: NativeStubFileIdentity
         if try file.containsEvidence(receiptName) {
@@ -544,6 +552,32 @@
             auraProxyMarker: proxyMarkerIdentity)
         ),
         identifier: "native-esp-files")
+    }
+
+    /// A Windows release adds its start line to Stage 2, so that file may be
+    /// up to 256 bytes longer than its member.
+    private static func checkMember(
+      _ identity: NativeStubFileIdentity, _ entry: NativeESPPayloadPlan.Entry,
+      store: NativeESPFileStore
+    ) throws {
+      guard identity.bytes >= entry.member.sizeBytes,
+        identity.bytes <= entry.member.sizeBytes + 256,
+        try store.identity(entry.path, maximum: identity.bytes) == identity
+      else { throw NativeHandoffValidationError.changedContent }
+    }
+
+    private static func writeMember(
+      _ entry: NativeESPPayloadPlan.Entry, archive: IPSWArchive,
+      windows: WindowsSetupContract?, espUUID: String, store: NativeESPFileStore
+    ) async throws -> NativeStubFileIdentity {
+      guard windows != nil,
+        [AuraStage1Format.standardStage2Path, AuraStage1Format.confinedStage2Path].contains(
+          entry.path)
+      else { return try await store.member(entry.member, archive: archive, at: entry.path) }
+      let bytes = try await archive.read(entry.member, maximumBytes: 64 << 20)
+      return try await store.data(
+        WindowsSetupContract.startupContent(
+          bytes, at: entry.path, espUUID: espUUID, contract: windows), at: entry.path)
     }
 
     private static func encode<T: Encodable>(_ value: T) throws -> Data {

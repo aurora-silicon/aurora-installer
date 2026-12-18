@@ -171,7 +171,10 @@
       guard
         partition.identifier.range(of: #"\Adisk[0-9]+s[0-9]+\z"#, options: .regularExpression)
           != nil,
-        UUID(uuidString: partition.uuid) != nil, partition.type == "Linux Filesystem",
+        UUID(uuidString: partition.uuid) != nil,
+        [
+          NativePartitionType.linux.reportedName, NativePartitionType.windows.reportedName,
+        ].contains(partition.type),
         ["boot.img", "root.img"].contains(member.name), !member.isDirectory,
         member.sizeBytes > 0, member.sizeBytes % 4096 == 0,
         UInt64(member.sizeBytes) <= partition.size
