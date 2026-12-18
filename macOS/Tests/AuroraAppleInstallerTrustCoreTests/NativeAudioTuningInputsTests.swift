@@ -1,6 +1,7 @@
 // Based on aurora-audio-dsp by saku (MIT). Synthetic data only: no Apple
 // tuning file is used or stored by these tests.
 #if os(macOS)
+  import AuroraFirmware
   import Foundation
   import XCTest
   @testable import AuroraAppleInstallerTrustCore
@@ -375,6 +376,91 @@
       let collected = try NativeAudioTuningInputs.collect({ _ in good }, owner: 0)
       XCTAssertEqual(collected.package.count, 7)
       XCTAssertEqual(collected.fallback.count, 7)
+      XCTAssertNil(collected.skippedReason)
+    }
+
+    func testEverySkipPathLogsErrorAndReturnsReason() throws {
+      struct SkipCase {
+        let name: String
+        let expectedFragment: String
+        let run: @Sendable (uid_t) throws -> NativeAudioTuningInputs.Snapshot?
+      }
+      var missingSelection = snapshot()
+      missingSelection.selection["DeviceDSPDatabase.plist"] = nil
+      let incomplete = missingSelection
+
+      let cases: [SkipCase] = [
+        SkipCase(
+          name: "nil snapshot",
+          expectedFragment: "no speaker tuning found",
+          run: { _ in nil }),
+        SkipCase(
+          name: "no audio node",
+          expectedFragment: "no audio acoustic-id",
+          run: { _ in throw NativeAudioTuningInputs.SkipFailure.noAudioNode }),
+        SkipCase(
+          name: "missing AID folder",
+          expectedFragment: "did not contain AID35",
+          run: { _ in throw NativeAudioTuningInputs.SkipFailure.missingTuningFolder("AID35") }),
+        SkipCase(
+          name: "unmapped board",
+          expectedFragment: "No pinned macOS",
+          run: { _ in
+            _ = try SpeakerTuningRestoreImages.source(board: "z999", acousticID: 35)
+            return nil
+          }),
+        SkipCase(
+          name: "permission error",
+          expectedFragment: "errno \(POSIXError.Code.EACCES.rawValue)",
+          run: { _ in throw POSIXError(.EACCES) }),
+        SkipCase(
+          name: "incomplete selection",
+          expectedFragment: "localInput",
+          run: { _ in incomplete }),
+        SkipCase(
+          name: "lattice failure",
+          expectedFragment: "lsm2 masker lattice",
+          run: { _ in throw NativeLSM2Lattice.Failure.candidates(slice: 0, found: 0) }),
+      ]
+
+      for item in cases {
+        let buffer = InstallerLogBuffer(capacity: 16)
+        let result = try InstallerLog.$taskBuffer.withValue(buffer) {
+          try NativeAudioTuningInputs.collect(item.run, owner: 0)
+        }
+        XCTAssertTrue(result.package.isEmpty && result.fallback.isEmpty, item.name)
+        let reason = try XCTUnwrap(result.skippedReason, item.name)
+        XCTAssertTrue(reason.contains(item.expectedFragment), "\(item.name): \(reason)")
+        let errors = buffer.snapshot().filter { $0.level == .error }
+        XCTAssertFalse(errors.isEmpty, "\(item.name) must log at error level")
+        XCTAssertTrue(
+          errors.contains {
+            $0.message.contains("Speaker tuning not collected:")
+              && $0.message.contains(item.expectedFragment)
+          }, "\(item.name): \(errors.map(\.message))")
+        let warning = NativeAudioTuningInputs.summaryWarning(reason: reason)
+        XCTAssertTrue(warning.contains(reason), item.name)
+        XCTAssertTrue(warning.contains("aurora-speaker-upgrade"), item.name)
+        XCTAssertTrue(warning.contains("/lib/firmware/vendor/apple/audio-tuning/"), item.name)
+      }
+
+      // snapshot() throws missingTuningFolder rather than silently returning nil.
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tuning-missing-\(UUID().uuidString)").resolvingSymlinksInPath()
+      defer { try? FileManager.default.removeItem(at: root) }
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      let owner = geteuid()
+      let tree = try NativeHandoffFileTree(root, protected: true, owner: owner)
+      let device = NativeAudioTuningInputs.Device(
+        acousticID: 35, thieleSmall: nil, build: "26B123", speakerID: nil, board: "j616s",
+        unitID: nil)
+      XCTAssertThrowsError(
+        try NativeAudioTuningInputs.snapshot(root: root, tree: tree, owner: owner, device: device)
+      ) { error in
+        XCTAssertEqual(
+          error as? NativeAudioTuningInputs.SkipFailure,
+          .missingTuningFolder("AID35"))
+      }
     }
   }
 #endif

@@ -613,5 +613,43 @@
         })
       XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
     }
+
+    func testSkippedSpeakerTuningRecordsWarningInReceiptAndInstallerLog() async throws {
+      let okFixture = try await Fixture()
+      let okLog = InstallerLogBuffer(capacity: 64)
+      let okReceipt = try await InstallerLog.logging(into: okLog) {
+        try await okFixture.prepareVendor()
+      }
+      XCTAssertNil(okReceipt.audioTuningWarning)
+      XCTAssertTrue(
+        okLog.snapshot().contains {
+          $0.level == .progress && $0.message.contains("Speaker tuning collected:")
+        })
+
+      let skippedFixture = try await Fixture()
+      var skippedVendor = skippedFixture.vendor
+      skippedVendor.audioTuning = { _, _ in
+        throw NativeAudioTuningInputs.SkipFailure.noAudioNode
+      }
+      let skipLog = InstallerLogBuffer(capacity: 64)
+      let skippedReceipt = try await InstallerLog.logging(into: skipLog) {
+        try await skippedVendor.prepare(
+          journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+          bootstrap: skippedFixture.base.bootstrap)
+      }
+      let warning = try XCTUnwrap(skippedReceipt.audioTuningWarning)
+      XCTAssertTrue(warning.contains("no audio acoustic-id"))
+      XCTAssertTrue(warning.contains("aurora-speaker-upgrade"))
+      XCTAssertTrue(warning.contains("/lib/firmware/vendor/apple/audio-tuning/"))
+      XCTAssertTrue(
+        skipLog.snapshot().contains {
+          $0.level == .error && $0.message.contains("Speaker tuning not collected:")
+        })
+      // Resuming reads the persisted receipt with the same warning intact.
+      let resumed = try await skippedVendor.prepare(
+        journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+        bootstrap: skippedFixture.base.bootstrap)
+      XCTAssertEqual(resumed, skippedReceipt)
+    }
   }
 #endif

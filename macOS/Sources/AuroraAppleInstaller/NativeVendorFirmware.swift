@@ -12,6 +12,27 @@
       let sourceBinding: String
       let files: [String: NativeStubFileIdentity]
       let installerData: [String: NativeStubFileIdentity]
+      /// User-visible warning when speaker tuning was not packaged. Optional
+      /// so existing receipts without it decode cleanly.
+      let audioTuningWarning: String?
+
+      init(
+        plan: String,
+        groupUUID: String,
+        espUUID: String,
+        sourceBinding: String,
+        files: [String: NativeStubFileIdentity],
+        installerData: [String: NativeStubFileIdentity],
+        audioTuningWarning: String? = nil
+      ) {
+        self.plan = plan
+        self.groupUUID = groupUUID
+        self.espUUID = espUUID
+        self.sourceBinding = sourceBinding
+        self.files = files
+        self.installerData = installerData
+        self.audioTuningWarning = audioTuningWarning
+      }
     }
     let package: ImportedEngineHandoffPackage
     let approved: ValidatedEnginePlan
@@ -175,7 +196,7 @@
           }
         }
         async let audioTuningTask:
-          (tuning: (package: [String: Data], fallback: [String: Data]), build: String?) =
+          (tuning: NativeAudioTuningInputs.CollectionResult, build: String?) =
             InstallerPerformance.measuring("vendor_audio_tuning") {
               let snapshot: Result<NativeAudioTuningInputs.Snapshot?, any Error>
               do {
@@ -452,6 +473,19 @@
         // the other per-machine firmware and never shipped.
         let (tuning, audioBuild) = try await audioTuningTask
         let audioSource = audioBuild.map { "ipsw:" + $0 } ?? "ipsw:speaker-tuning"
+        let audioTuningWarning: String?
+        if let reason = tuning.skippedReason {
+          audioTuningWarning = NativeAudioTuningInputs.summaryWarning(reason: reason)
+        } else if tuning.package.isEmpty {
+          let reason = "no speaker tuning files were packaged"
+          InstallerLog.record(.error, "Speaker tuning not collected: \(reason).")
+          audioTuningWarning = NativeAudioTuningInputs.summaryWarning(reason: reason)
+        } else {
+          InstallerLog.record(
+            .progress,
+            "Speaker tuning collected: \(tuning.package.count) files from \(audioSource).")
+          audioTuningWarning = nil
+        }
         for (name, data) in tuning.package {
           let provenance =
             name == NativeAudioTuningInputs.packagePrefix + NativeAudioTuningInputs.thieleSmallName
@@ -521,7 +555,7 @@
         let receipt = Receipt(
           plan: approved.planDigest, groupUUID: target.group, espUUID: target.esp.uuid,
           sourceBinding: NativeStubFileStore.hash(binding), files: files,
-          installerData: installerData)
+          installerData: installerData, audioTuningWarning: audioTuningWarning)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         try file.publishEvidence(encoder.encode(receipt), identifier: "native-vendor-firmware")

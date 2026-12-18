@@ -590,9 +590,24 @@
       }
     }
 
+    public static func completionWarning(
+      installConf: InstallConfHandoff,
+      warnings: [String] = []
+    ) -> String? {
+      var lines = [String]()
+      if let confWarning = installConfWarning(installConf), !confWarning.isEmpty {
+        lines.append(confWarning)
+      }
+      for warning in warnings where !warning.isEmpty && !lines.contains(warning) {
+        lines.append(warning)
+      }
+      return lines.isEmpty ? nil : lines.joined(separator: "\n\n")
+    }
+
     public static func nextActionMessage(
       _ action: InstallerNextAction,
-      installConf: InstallConfHandoff = .recorded
+      installConf: InstallConfHandoff = .recorded,
+      warnings: [String] = []
     ) -> String {
       let base: String
       switch action {
@@ -608,7 +623,7 @@
       case .manualRecovery:
         base = "The installation needs manual recovery before it can continue."
       }
-      if let warning = installConfWarning(installConf) {
+      if let warning = completionWarning(installConf: installConf, warnings: warnings) {
         return base + " " + warning
       }
       return base

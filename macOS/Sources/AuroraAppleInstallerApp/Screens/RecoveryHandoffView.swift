@@ -54,6 +54,13 @@ struct RecoveryHandoffView: View {
     return PlainLanguage.recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
   }
 
+  private var handoffWarning: String? {
+    if case .awaitingRecovery(let handoff) = session?.phase {
+      return handoff.warning
+    }
+    return nil
+  }
+
   /// The name to pick in Startup Options: the volume's own name, or the
   /// selected system's when the volume name isn't known yet, followed by the
   /// target's size and short ID when known, so the right volume is clear.
@@ -171,6 +178,9 @@ struct RecoveryHandoffView: View {
         .font(Font.largeTitle.weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
+      if let warning = handoffWarning {
+        CautionCallout(text: warning)
+      }
       ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
           Text("\(index + 1)")

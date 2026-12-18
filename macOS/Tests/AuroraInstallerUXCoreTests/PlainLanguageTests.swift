@@ -1168,6 +1168,23 @@
           .contains(PlainLanguage.encryptionOptOutRecorded))
     }
 
+    func testCompletionWarningSurfacesSpeakerTuningWarnings() throws {
+      let tuningWarning =
+        "Speaker tuning was not collected (no audio acoustic-id). Linux will keep the built-in speakers muted."
+      XCTAssertNil(PlainLanguage.completionWarning(installConf: .recorded, warnings: []))
+      XCTAssertEqual(
+        PlainLanguage.completionWarning(installConf: .recorded, warnings: [tuningWarning]),
+        tuningWarning)
+      let combined = try XCTUnwrap(
+        PlainLanguage.completionWarning(installConf: .notRecorded, warnings: [tuningWarning]))
+      XCTAssertTrue(combined.contains(PlainLanguage.encryptionChoiceNotRecorded))
+      XCTAssertTrue(combined.contains(tuningWarning))
+      XCTAssertTrue(
+        PlainLanguage.nextActionMessage(
+          .enterRecovery, installConf: .recorded, warnings: [tuningWarning]
+        ).contains(tuningWarning))
+    }
+
     func testCopyAuditOmitsAsahiExceptTheInstallerEngine() throws {
       let tests = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
