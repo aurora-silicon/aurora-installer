@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -12,7 +13,7 @@ import re
 import shlex
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -20,15 +21,16 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "upgrade" / "aurora-upgrade"
 
 
-def load_upgrade_module():
-    loader = importlib.machinery.SourceFileLoader("aurora_upgrade", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("aurora_upgrade", loader)
+def load_upgrade_module(path=SCRIPT):
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
 UG = load_upgrade_module()
+progress = load_upgrade_module(REPO / "tests" / "fixtures" / "upgrade_progress.py")
 
 VGID = "49CCA624-02AB-43EA-97CA-88353FCAAE43"
 CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
@@ -160,6 +162,7 @@ class FakeEnv:
             str(self.stub_img): volume_info("Aurora", VGID),
             "macos": volume_info("Macintosh HD", MAC_GROUP, sealed=True),
         }
+        self.app_name = "Finish Installation.app"
         self.app_info = plistlib.dumps({"CFBundleExecutable": "launcher"}, fmt=plistlib.FMT_BINARY)
         self.app_files = {
             "Info.plist": ("0644", len(self.app_info)),
@@ -211,7 +214,7 @@ class FakeEnv:
         if cmd[0] == "apfuse":
             if cmd[1:5] == ("walk", "--no-content", "--no-xattrs", "--volume=1"):
                 files = self.other_files if cmd[-1] == "other" else self.app_files
-                return "".join(f"/Finish Installation.app/Contents/{name}\tf\t{mode}\t0\t0\t1\t{size}\n"
+                return "".join(f"/{self.app_name}/Contents/{name}\tf\t{mode}\t0\t0\t1\t{size}\n"
                                for name, (mode, size) in files.items())
             if cmd[1] == "info":
                 if cmd[-1] == str(self.isc_img):
@@ -296,7 +299,7 @@ class FakeEnv:
         if cmd[0] == "blockdev":
             return subprocess_result(0, "")
         if cmd[0] == "apfuse":
-            if cmd[1:4] == ["cat", "--volume=1", "/Finish Installation.app/Contents/Info.plist"]:
+            if cmd[1:4] == ["cat", "--volume=1", f"/{self.app_name}/Contents/Info.plist"]:
                 return subprocess_result(0, self.app_info)
             self.apfuse_calls.append(list(cmd))
             self.events.append(("apfuse", cmd[1]))
@@ -536,7 +539,6 @@ class BootCheckTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     def _run(self, env, argv, *, user_input="UPGRADE"):
         buf = io.StringIO()
-        orig_chosen = UG.chosen
         with (
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "WRITER_LOCK", env.tmp / "writer.lock"),
@@ -544,7 +546,6 @@ class FlowTests(unittest.TestCase):
             mock.patch.object(UG, "COMPATIBLE", env.compatible),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
-            mock.patch.object(UG, "chosen", side_effect=lambda *n: orig_chosen(*n, chosen_dir=str(env.chosen) + "/")),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
             mock.patch.object(UG, "kernel_extent", side_effect=lambda _: env.extent),
             mock.patch.object(UG.subprocess, "run", side_effect=env.fake_run),
@@ -979,6 +980,31 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(env.events, [("stub", "rollback")])
 
+    def test_check_uses_only_the_named_recovery_app(self):
+        for app in ("Omarchy Installer.app", "Aurora Installer.app"):
+            with self.subTest(app=app), tempfile.TemporaryDirectory() as tmp:
+                report = sample_inspect().replace("Finish Installation.app", app)
+                env = FakeEnv(tmp, inspect_text=report)
+                with self.assertRaisesRegex(UG.Stop, "incomplete Recovery app"):
+                    self._run(env, ["--check"])
+                env.app_name = app
+                self.assertEqual(self._run(env, ["--check"])[0], 0)
+                self.assertIn("--dry-run", env.stub_calls[-1])
+                env.events.clear()
+                del env.app_files["Resources/boot.bin"]
+                with self.assertRaisesRegex(UG.Stop, "Resources/boot.bin"):
+                    self._run(env, ["--check"])
+                self.assertEqual(env.events, [])
+
+    def test_check_refuses_unrecognized_recovery_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = sample_inspect().replace("Finish Installation.app", "Other.app")
+            env = FakeEnv(tmp, inspect_text=report)
+            env.app_name = "Other.app"
+            with self.assertRaisesRegex(UG.Stop, "cannot identify the Recovery app"):
+                self._run(env, ["--check"])
+            self.assertEqual(env.events, [])
+
     def test_check_installed_stub_runs_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -1088,6 +1114,44 @@ class FlowTests(unittest.TestCase):
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, ["--check"])
             self.assertIn("needs at least 27.2", str(ctx.exception))
+
+    def test_ambiguous_boot_facts_stop_before_disk_discovery(self):
+        for name, value, reason in [
+            ("aurora,apfs-preboot-uuid", OTHER_GROUP.encode(), "conflicting apfs-preboot-uuid"),
+            ("asahi,system-fw-version", b"26.6.2", "conflicting system-fw-version"),
+            ("os-fw-version", b"27.2", "conflicting os-fw-version"),
+            ("asahi,system-fw-version", None, "cannot read system-fw-version"),
+            ("aurora,os-fw-version", b"13.5\xff", "cannot read os-fw-version"),
+            ("aurora,system-fw-version", b"27_0.1", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"27.2\0", "invalid system-fw-version"),
+            ("aurora,os-fw-version", b"unknown", "invalid os-fw-version"),
+            ("apfs-preboot-uuid", b"bad", "invalid volume group UUID"),
+        ]:
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                path = env.chosen / name
+                if value is None:
+                    path.mkdir()
+                else:
+                    path.write_bytes(value + b"\0")
+                with mock.patch.object(UG, "partitions", side_effect=AssertionError("disk discovery")):
+                    for argv in (["--check"], [], ["--grow-stub"], ["--cancel"]):
+                        with self.subTest(argv=argv), self.assertRaisesRegex(UG.Stop, reason):
+                            self._run(env, argv)
+
+    def test_matching_aliases_and_legacy_only_boot_facts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, os_fw="13.5")
+            for name, value in [
+                ("apfs-preboot-uuid", VGID.lower()), ("os-fw-version", "13.5"),
+                ("system-fw-version", "27.2"),
+            ]:
+                (env.chosen / ("asahi," + name)).write_text(value)
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+            for path in env.chosen.iterdir():
+                if not path.name.startswith("asahi,"):
+                    path.unlink()
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
 
     def test_check_refuses_already_upgraded(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2551,6 +2615,115 @@ class FlowTests(unittest.TestCase):
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
             self.assertIn("checks the restore image again after growth", text)
+
+
+class ProgressRetryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.upgrade = object.__new__(UG.Upgrade)
+        self.upgrade.backups = tmp.name
+        self.attempt = ExitStack()
+        self.addCleanup(self.attempt.close)
+        self.start_attempt()
+        self.upgrade.container = CONTAINER
+        self.record = Path(self.upgrade.state_path())
+        self.progress = Path(tmp.name) / f"{CONTAINER}.installer-trial"
+        self.upgrade.name = "Aurora"
+        self.upgrade.group = VGID
+        self.upgrade.old = "13.5"
+        self.first = dict(image_attempt="1" * 64, container=CONTAINER, name="Aurora",
+                          switched_default=False, retired_policy=False, group=VGID,
+                          policy_digest="a" * 64, original_default="Rescue", fallback="Rescue")
+        self.second = dict(self.first, image_attempt="2" * 64)
+
+    def start_attempt(self):
+        # A new invocation must not inherit checks on a removed record.
+        self.attempt.close()
+        storage = getattr(self.upgrade, "backup_storage", nullcontext)
+        self.attempt.enter_context(storage())
+
+    def test_failed_progress_sync_can_resume_saved_attempt(self):
+        self.upgrade.save_state(self.first)
+        saved = self.record.read_bytes()
+        with mock.patch.object(progress.os, "fsync", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                progress.begin(self.upgrade, self.progress, self.first)
+        self.assertFalse(self.progress.exists())
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.read_bytes(), saved)
+        binding = hashlib.sha256(saved).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+
+    def test_retry_saved_before_progress(self):
+        self.upgrade.save_state(self.first)
+        original = self.record.stat().st_ino
+        for _ in range(2):
+            progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.stat().st_ino, original)
+        binding = hashlib.sha256(self.record.read_bytes()).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+        with self.assertRaisesRegex(ValueError, "different saved"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertEqual(json.loads(self.record.read_bytes()), self.first)
+
+    def test_stale_progress_cannot_strand_new_state(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        self.upgrade.remove_state()  # Previous fixture left progress behind.
+        with self.assertRaisesRegex(ValueError, "previous progress"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.progress.read_bytes(), original)
+
+    def test_archive_needs_verified_rollback_and_unchanged_progress(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        digest = hashlib.sha256(self.progress.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            progress.archive(self.upgrade, self.progress)
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        self.progress.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            progress.archive(self.upgrade, self.progress)
+        self.assertEqual(self.progress.read_bytes(), b"changed")
+
+    def test_crash_during_archival_then_new_attempt(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        verified = dict(self.first, rollback_verified=True, image_progress=digest)
+        self.upgrade.save_state(verified)
+        for active in (True, False):
+            with self.subTest(active=active):
+                # Lose the reply after linking, then again after unlinking.
+                effects = [KeyboardInterrupt] if active else [None, KeyboardInterrupt]
+                with mock.patch.object(self.upgrade, "sync_directory", side_effect=effects):
+                    with self.assertRaises(KeyboardInterrupt):
+                        progress.archive(self.upgrade, self.progress)
+                self.assertEqual(self.progress.exists(), active)
+                self.assertEqual(self.upgrade.load_state(), verified)
+        archived = progress.archive(self.upgrade, self.progress)
+        self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
+        self.upgrade.remove_state()
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.second)
+        self.assertNotEqual(self.progress.read_bytes(), original)
+        self.assertEqual(archived.read_bytes(), original)
+        self.assertEqual(list(archived.parent.glob("*.done")), [archived])
+
+    def test_archive_collision_keeps_both_files(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        other = self.progress.with_name(f"{self.progress.name}.{digest}.done")
+        for content in (b"unexpected", original):
+            other.write_bytes(content)
+            with self.assertRaises(ValueError):
+                progress.archive(self.upgrade, self.progress)
+            self.assertEqual(other.read_bytes(), content)
+            self.assertEqual(self.progress.read_bytes(), original)
 
 
 if __name__ == "__main__":

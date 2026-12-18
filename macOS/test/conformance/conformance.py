@@ -105,7 +105,7 @@ def aura_label(version, commit, cache):
     return aura_labels(version, commit, cache)[0]
 
 
-def aura_labels(version, commit, cache):
+def aura_labels(version, commit, cache, *, stage2=False):
     """Every version marker an aura build of `commit` may carry, preferred name
     first. A tagged commit built with AURA_VERSION_TAG says VERSION; the distro
     packages build the release tarball without it and say VERSION-g<8 hex>, so
@@ -113,17 +113,23 @@ def aura_labels(version, commit, cache):
     tags = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/tags?per_page=100', cache,
                             github_headers()))
     described = '%s-g%s' % (version, commit[:8])
-    if any(t['name'] == 'v' + version and t['commit']['sha'] == commit for t in tags):
-        return [version, described]
-    return [described]
+    names = [tag['name'] for tag in tags if tag['commit']['sha'] == commit]
+    labels = [version, described] if 'v' + version in names else [described]
+    if stage2:
+        # Stage 2 patch releases keep the base VERSION in the source tree.
+        # Accept only a numeric patch tag on the exact pinned commit.
+        patch = re.compile('v' + re.escape(version) + r'\.[0-9]+')
+        for name in names:
+            if patch.fullmatch(name):
+                # Debian appends the pinned short commit to the upstream package version.
+                labels.extend((name[1:], '%s-g%s' % (name[1:], commit[:8])))
+    return labels
 
 
 def stage2_aura_labels(version, commit, cache, base, base_labels):
     """A full checkout, as used by ALARM, also records the distance from the release."""
-    if base == commit:
-        return base_labels
-    labels = aura_labels(version, commit, cache)
-    if version in base_labels:
+    labels = aura_labels(version, commit, cache, stage2=True)
+    if base != commit and version in base_labels:
         comparison = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/compare/%s...%s' %
                                       (base, commit), cache, github_headers()))
         count = comparison.get('ahead_by', 0)
@@ -357,22 +363,30 @@ def synthetic_disk():
 
 def stage2_contents(data):
     """The aura version marker, device trees and U-Boot carried by a Stage 2 file."""
-    end = data.rfind(b'STACKBOT') + 8
+    marker = data.rfind(b'STACKBOT')
+    if marker < 0:
+        raise ValueError('missing Stage 2 STACKBOT marker')
+    end = marker + 8
     version = set(m.decode() for m in re.findall(rb'##(?:aura|m1n1)_ver##[ -~]*', data[:end]))
     trees, uboot, position = [], None, end
     while 0 < position < len(data):
         if data[position:position + 2] == b'\x1f\x8b':
             stream = zlib.decompressobj(16 + 15)
-            blob = stream.decompress(data[position:])
+            try:
+                blob = stream.decompress(data[position:])
+            except zlib.error as error:
+                raise ValueError('invalid Stage 2 gzip member') from error
+            if not stream.eof:
+                raise ValueError('truncated Stage 2 gzip member')
             used = len(data) - position - len(stream.unused_data)
             if blob[:4] == b'\xd0\x0d\xfe\xed':
-                trees.append(fdt_root(blob))
+                trees.append(fdt_root(blob[:fdt_size(blob, 0)]))
             elif blob[0x38:0x3c] == b'ARM\x64':
                 found = re.search(rb'U-Boot (20[0-9.]+[-+a-z0-9]*)', blob)
                 uboot = found.group(1).decode() if found else 'unlabelled'
             position += used
         elif data[position:position + 4] == b'\xd0\x0d\xfe\xed':
-            size = int.from_bytes(data[position + 4:position + 8], 'big')
+            size = fdt_size(data, position)
             trees.append(fdt_root(data[position:position + size]))
             position += size
         elif data[position:position + 1] == b'\0':
@@ -395,29 +409,54 @@ def check_uefi_archive(path, supported):
         raise ValueError('UEFI archive lacks device trees for ' + ', '.join(sorted(missing)))
 
 
+def fdt_size(data, offset):
+    size = int.from_bytes(data[offset + 4:offset + 8], 'big')
+    # The root parser needs at least the first four header fields.
+    if size < 16 or size > len(data) - offset:
+        raise ValueError('invalid Stage 2 device tree length')
+    return size
+
+
 def fdt_root(blob):
     structure, strings = int.from_bytes(blob[8:12], 'big'), int.from_bytes(blob[12:16], 'big')
+    # FDT v17 added size_dt_struct. Older trees end the block before strings.
+    end = strings
+    version = int.from_bytes(blob[20:24], 'big')
+    if version >= 17:
+        end = structure + int.from_bytes(blob[36:40], 'big')
+    if not structure < end <= strings <= len(blob):
+        raise ValueError('invalid device tree structure length')
+    strings_end = strings + int.from_bytes(blob[32:36], 'big') if version >= 3 else len(blob)
+    if strings_end > len(blob):
+        raise ValueError('invalid device tree strings length')
     position, depth, props = structure, 0, {}
-    while position < len(blob):
+    while position + 4 <= end:
         token = int.from_bytes(blob[position:position + 4], 'big')
         position += 4
         if token == 1:
-            position = (blob.index(b'\0', position) + 4) & ~3
+            position = (blob.index(b'\0', position, end) + 4) & ~3
             depth += 1
         elif token == 2:
             depth -= 1
             if depth == 0:
-                break
+                return props
         elif token == 3:
+            if position + 8 > end:
+                raise ValueError('truncated device tree property header')
             length, name = struct.unpack('>II', blob[position:position + 8])
+            if position + 8 + length > end:
+                raise ValueError('invalid device tree property length')
             position += 8
-            key = blob[strings + name:blob.index(b'\0', strings + name)].decode()
+            terminator = blob.find(b'\0', strings + name, strings_end)
+            if terminator < 0:
+                raise ValueError('invalid device tree property name')
+            key = blob[strings + name:terminator].decode()
             if depth == 1 and key in ('compatible', 'model'):
                 props[key] = blob[position:position + length].split(b'\0')[0].decode()
             position = (position + length + 3) & ~3
         elif token == 9:
             break
-    return props
+    raise ValueError('unterminated device tree root')
 
 
 def stage1_version(data):
@@ -468,12 +507,14 @@ def evaluate(machine, mode, distro, dry, context):
         return checks
 
     # 2. stub firmware selection
-    fw = sample.get('firmware')
-    checks.append(check('stub firmware', fw is not None,
-                        'selects macOS %s stub (%d B container) from %s' % (fw['version'], fw['stub_bytes'], fw['source_url'])
-                        if fw else 'no stub firmware: %s' % sample.get('firmware_error')))
-    if not fw:
+    missing = ['%s: no stub firmware: %s' % (d, result.get('firmware_error'))
+               for d, result in dry.items() if not result.get('firmware')]
+    if missing:
+        checks.append(check('stub firmware', False, '; '.join(missing)))
         return checks
+    fw = sample['firmware']
+    checks.append(check('stub firmware', True, 'selects macOS %s stub (%d B container) from %s' % (
+        fw['version'], fw['stub_bytes'], fw['source_url'])))
 
     # 3. Stage 1: filled by the installer, the pinned aura, and within iBoot's known limits
     problems, notes, published = [], [], []
@@ -595,7 +636,12 @@ def evaluate(machine, mode, distro, dry, context):
         checks.append(check('plan', None, 'no disk capture for this machine (down); run collect-machine-profile.py when it is up',
                             'capture the disk read-only, then re-run'))
     else:
-        checks.append(plan_check(machine, mode, sample, fw))
+        # Desktop image sizes differ. A valid plan for one cannot cover the others.
+        plans = {d: plan_check(machine, mode, result, result['firmware']) for d, result in dry.items()}
+        failures = {d: p.get('reason', 'invalid extent') for d, p in plans.items() if not p['ok']}
+        plan = check('plan', not failures, '; '.join('%s: %s' % (d, p['detail']) for d, p in plans.items()))
+        plan['failed_desktops'] = failures
+        checks.append(plan)
 
     # 9. One True Recovery step
     expected = ['-nca'] if machine['device_identifier'] == 'apple,j700' else ['-nc']
@@ -734,22 +780,35 @@ def plan_check(machine, mode, result, firmware):
         a = macos['apfs']
         floor = min((c['minimum_install_bytes'] for c in candidates), default=0)
         short = (a['capacity'] - a['free']) + 38_000_000_000 + floor - a['capacity']
-        return check('plan', False, 'no space for a new install: ' + (refused or 'no free or shrinkable space') +
-                     container_summary(macos) + ('; free about %.1f GB more in macOS to fit the smallest install' % (
-                         short / 1e9) if short > 0 else ''))
-    best = max(planned, key=lambda c: (c['kind'] == 'free', c['plan']['length_bytes']))
-    plan = best['plan']
-    start, end = plan['offset_bytes'], plan['offset_bytes'] + plan['length_bytes']
+        refusal = check('plan', False, 'no space for a new install: ' + (refused or 'no free or shrinkable space') +
+                        container_summary(macos) + ('; free about %.1f GB more in macOS to fit the smallest install' % (
+                            short / 1e9) if short > 0 else ''))
+        refusal['reason'] = 'no plan'
+        return refusal
+    # Every offered plan must preserve the fixture partitions, including
+    # alternatives that lose the recommendation tie-break.
     kept = [p for p in parts if mode == 'side-by-side' or TYPE_NAMES[p['type']] in (
         'Apple_APFS_ISC', 'Apple_APFS_Recovery') or p is macos]
-    for part in kept:
-        lo, hi = part['offset'], part['offset'] + part['size']
-        if part is macos and best['kind'] == 'resize':
-            if start < lo + best['minimum_container_bytes'] or end != hi:
-                return check('plan', False, 'resize plan reaches into the kept macOS data')
-            continue
-        if start < hi and lo < end:
-            return check('plan', False, 'plan overlaps kept partition %d' % part['index'])
+    for candidate in planned:
+        plan = candidate['plan']
+        start = plan['offset_bytes']
+        end = start + plan['length_bytes']
+        source = candidate['source']
+        if not 0 <= start < end <= machine['disk']['size']:
+            return check('plan', False, '%s: invalid extent for this disk' % source)
+        if candidate['kind'] == 'resize':
+            minimum = macos['offset'] + candidate['minimum_container_bytes']
+            if start < minimum or end != macos['offset'] + macos['size']:
+                return check('plan', False, '%s: resize must use the removable end of macOS' % source)
+        for part in kept:
+            if part is macos and candidate['kind'] == 'resize':
+                continue
+            if start < part['offset'] + part['size'] and part['offset'] < end:
+                return check('plan', False, '%s: plan overlaps kept partition %d' % (source, part['index']))
+
+    best = max(planned, key=lambda c: (c['kind'] == 'free', c['plan']['length_bytes']))
+    plan = best['plan']
+    start = plan['offset_bytes']
     sizes = ', '.join('%s %.1f GB' % (p['name'], p['bytes'] / 1e9) for p in plan.get('os_partitions', []))
     room = best['length_bytes'] - (best['minimum_container_bytes'] if best['kind'] == 'resize' else 0)
     return check('plan', True, '%s %s: recommended %.1f GB of %.1f GB available, at %.1f GB (stub %.1f GB, %s); '
@@ -765,10 +824,14 @@ def container_summary(macos):
     return ' (macOS container %.1f GB, %.1f GB used; a resize keeps used + 38 GB)' % (a['capacity'] / 1e9, used / 1e9)
 
 
+def at_pin_checks(checks, strict_distro):
+    ignored = {'published'} if strict_distro else {'published', 'distro'}
+    return [c for c in checks if c.get('scope') not in ignored]
+
+
 def verdict(checks, at_pin=False, strict_distro=False):
     if at_pin:
-        ignored = {'published'} if strict_distro else {'published', 'distro'}
-        checks = [c for c in checks if c.get('scope') not in ignored]
+        checks = at_pin_checks(checks, strict_distro)
     if any(c['ok'] is False for c in checks):
         return 'FAIL'
     if any(c['ok'] is None for c in checks) or any(c['hardware'] for c in checks):
@@ -995,20 +1058,35 @@ def main():
     print(text)
     if not args.expect:
         return 1 if any(c['verdict'] == 'FAIL' for c in cells) else 0
-    return compare_expected(cells, json.loads(Path(args.expect).read_text()))
+    return compare_expected(cells, json.loads(Path(args.expect).read_text()), strict_distro=args.strict_distro_pins)
 
 
 RANK = {'PASS': 0, 'UNTESTED-ON-HW': 1, 'FAIL': 2}
 
 
-def compare_expected(cells, expected):
+def compare_expected(cells, expected, strict_distro=False):
     """Fail only on regressions against the recorded at-pin verdicts."""
     worse = []
     for cell in cells:
         key = '%s/%s/%s' % (cell['machine'], cell['mode'], cell['distro'])
-        want = expected['cells'].get(key, {}).get('verdict', 'PASS')
+        baseline = expected['cells'].get(key, {})
+        want = baseline.get('verdict', 'PASS')
         if RANK[cell['at_pin']] > RANK[want]:
             worse.append('%s: %s, expected %s' % (key, cell['at_pin'], want))
+        elif cell['at_pin'] == want == 'FAIL' and 'failing' in baseline:
+            # A known plan failure must not hide a new failure in another check.
+            failures = {c['check'] for c in at_pin_checks(cell['checks'], strict_distro) if c['ok'] is False}
+            unexpected = failures.difference(baseline['failing'])
+            if unexpected:
+                worse.append('%s: new failing checks: %s' % (key, ', '.join(sorted(unexpected))))
+            if 'plan' in failures and 'no_plan' in baseline:
+                plan = next(c for c in cell['checks'] if c['check'] == 'plan')
+                desktops = plan.get('failed_desktops')
+                if not desktops:
+                    worse.append('%s: missing desktop plan failures' % key)
+                for desktop, reason in (desktops or {}).items():
+                    if reason != 'no plan' or desktop not in baseline['no_plan']:
+                        worse.append('%s: %s: %s' % (key, desktop, reason))
         elif RANK[cell['at_pin']] < RANK[want]:
             print('improved: %s: %s, was %s; update fixtures/expected.json' % (key, cell['at_pin'], want))
     for line in worse:

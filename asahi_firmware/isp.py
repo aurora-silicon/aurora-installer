@@ -172,6 +172,8 @@ class ISPFWCollection(object):
             return
 
         for board in sorted(os.listdir(afpp_dir)):
+            if board.startswith("._") or board == ".DS_Store":
+                continue
             if not ISP_ANE_BOARD_RE.match(board):
                 log.warning("isp-ane: Skipping an invalid board directory.")
                 continue

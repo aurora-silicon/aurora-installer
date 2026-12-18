@@ -32,6 +32,16 @@ Save the `aurora-upgrade --booted-from UUID` command printed after staging compl
 
 If the check fails, keep the journal and backups and verify the startup selection before proceeding. A match still leaves Stage 1, Stage 2, policy and default startup checks to complete.
 
+## Verify the EFI system partition after package updates
+
+Package updates that upgrade `aura` or `uboot-aurora` can return exit code `0` even when `update-aura` did not replace the composed Stage 2 image on the EFI system partition (for example, Debian's `update-aura` dpkg trigger logs a warning and keeps the previous Stage 2). After updating boot packages, verify the actual ESP files before rebooting:
+
+```sh
+aurora-esp-check esp --esp /boot/efi
+```
+
+The check is read-only. It inspects `m1n1/boot.bin`, `m1n1/boot-ctxr.bin`, and any active Stage 2 path reported in the device tree, verifies the board device tree is present, and compares the embedded Aura Stage 2 and decompressed U-Boot payload against `/usr/lib/aurora-boot/aura.bin` and `/usr/lib/aurora-boot/u-boot-nodtb.bin`. If it reports a mismatch or a stale U-Boot commit, run `sudo update-aura` and run `aurora-esp-check esp` again before restarting. To inspect a fresh install payload archive before deploying it, run `aurora-esp-check zip --board <board> <payload.zip>`.
+
 ## Evidence boundary
 
 A 13.5 to 27.2 conversion on an M1 Pro preserved the original group and booted Linux after policy renewal and two owner-led Recovery visits. It used a test build, manual preparation of free space, owner records and a local launcher. The trial temporarily selected a fallback and restored the target default before the first Recovery visit. That exception required an owner present to recover the machine. It is unsafe for unattended use. This run does not establish compatibility for another firmware generation or qualify the shipping installer.

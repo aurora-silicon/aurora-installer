@@ -77,6 +77,8 @@ If the policy inventory is ambiguous or the journal or default has changed, keep
 
 ### Upgrade steps
 
+Before inspecting disks, the command checks the running volume group, OS firmware and system firmware in the Linux device tree. Older installations can supply only the legacy names. If multiple names exist for one property, their values must agree. If these checks stop an upgrade or cancellation, keep the backups and journal and verify which startup volume booted Linux before trying again.
+
 1. Verifies the Mac's system firmware meets the `27.2` floor, the current stub
    is older than `27.2`, the bootloader is 16 KiB aligned, the stub container
    has enough free space (or plans an in-place grow / relocate-and-grow into an
@@ -136,3 +138,13 @@ The optional package includes the MIT-licensed `aurora_stage1.py` and two GPL-2.
 For an ordinary, unpadded Mach-O launcher, pass the archive bytes, an `aurora_stage1.Release`, the confirmed EFI partition UUID and the existing Stage 2 path to `aurora_stage1.prepare`. Use trusted distribution metadata for the exact build version, commit, archive SHA-256, and sizes and SHA-256 digests of both `aura.bin` and `aura-boot.macho`. Keep the build version separate from the release tag. The caller must verify the target against the enrolled Stage 1 and the Recovery application.
 
 The module checks both members, fills the factory configuration in the raw image and rebuilds the matching wrapper with Aura's own tools. This also updates the identifiers derived from the raw bytes. Hash the returned bytes separately for the upgrade helper and retain the original release digests. The command must still check the installed version, destination and launcher before writing. Keep padded and secure installations on their existing paths.
+
+### Testing a reset after saving the Recovery job
+
+On Linux, the writer flushes the job file before renaming it, then flushes the filesystem before the directory and checks the saved bytes. On FAT32, flushing the directory first can leave a readable job on a free cluster if the machine resets between those calls. A flush or readback failure after rename leaves the result uncertain. Stay in Linux and check the EFI system partition before retrying.
+
+From the repository root, run `bash tests/esp-job-reset.sh` for an optional synthetic FAT32 test. It uses an unprivileged x86_64 KVM guest with a disposable 128 MiB image and no network. The test expects an Arch Linux style host with merged /usr, a readable kernel at `/usr/lib/modules/$(uname -r)/vmlinuz`, matching VFAT modules, Python 3, Bash, make, GNU cpio, dosfstools, kmod, zstd and qemu-system-x86_64. Set TMPDIR to a directory with space for the test files.
+
+Three trials each replace a job or create one in a new directory. The guest resets immediately after publication without unmounting. A second guest reads the image read-only and compares paths and whole-file hashes. A dirty FAT flag is expected after the reset. The fixture simulates owner discovery and APFS inputs. It does not test a physical power cut or an actual Recovery enrollment.
+
+Run `bash tests/esp-job-reset.sh --matrix` for 90 resets. The test crosses three destinations (replacement, new directory and existing empty directory), five reset points, two FAT32 cluster sizes (512 and 1024 bytes) and three repetitions. After file fsync or rename, the job is still pending. These 36 observations check that the control file survives and report the cold inventory and read-only filesystem check. They may show temporary files or unused clusters. After the first post-rename flush, the second flush and successful return, the remaining 54 cases also require matching file inventories and reject allocation errors. A digest match alone can miss a broken FAT chain.
