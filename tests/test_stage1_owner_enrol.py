@@ -2,6 +2,7 @@
 """Unit and adversarial security tests for Stage 1 owner discovery and 1TR enrol runner."""
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -169,6 +170,20 @@ def _add_stub_container(
         fake.add_file(dev, 2, f"/{vgid}/var/db/CryptoUserInfo.plist", _plist_bytes(crypto_plist, fmt))
     if all_plist is not None:
         fake.add_file(dev, 2, f"/{vgid}/var/db/AllUsersInfo.plist", _plist_bytes(all_plist, fmt))
+
+
+def _fixture_job(esp_dir, **job):
+    """Supply a matching staged file for tests of the serialized job and its reader."""
+    fake = FakeApfuse()
+    dev = "/fixture/stub"
+    fake.add_container(dev, [dict(slot=1, name=job["volume_name"], group=job["volume_group"],
+                                  role="system(0x0001)")])
+    fake.walks[(dev, 1)] = [
+        f"/Finish Installation.app/Contents/Resources/{job['stage1_object']}"
+        f"\tf\t0644\t0\t80\t1\t123\t0\t0\t0\t8\t{job['stage1_sha256']}"
+    ]
+    with patch.object(AO, "_default_run", side_effect=fake.run):
+        return AO.write_stage1_job(esp_dir, stub_device=dev, **job)
 
 
 class OwnerDiscoveryTests(unittest.TestCase):
@@ -462,7 +477,7 @@ class OwnerDiscoveryTests(unittest.TestCase):
     def test_esp_job_staging_allows_only_username_and_refuses_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             owner = AO.OwnerAccount(username="alice", uuid=UID_ALICE)
-            job_path = AO.write_stage1_job(
+            job_path = _fixture_job(
                 tmp,
                 volume_group=VGID_J413,
                 volume_name="Aurora Fedora Remix",
@@ -580,7 +595,6 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
         vol_dir.mkdir(parents=True)
         stage1 = tmp / "stage1.macho"
         stage1.write_bytes(b"STAGE1_TEST_PAYLOAD")
-        import hashlib
         stage1_sha = hashlib.sha256(stage1.read_bytes()).hexdigest()
 
         # Portable Python PTY runner mimicking BSD script -q -t 0 <ts> <cmd...>
@@ -730,7 +744,7 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
         bless.chmod(0o755)
 
         esp_dir = tmp / "esp"
-        job_path = AO.write_stage1_job(
+        job_path = _fixture_job(
             esp_dir,
             volume_group=VGID_J413,
             volume_name="Aurora Fedora Remix",
@@ -1308,8 +1322,13 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
             u.esp_dir = str(esp)
 
             orig_parts = ug.partitions
+            fake.walks[(u.stub, 1)].append(
+                "/Finish Installation.app/Contents/Resources/stage1.macho"
+                "\tf\t0644\t0\t80\t1\t123\t0\t0\t0\t8\t" + "b" * 64
+            )
             orig_run = AO._default_run
             try:
+                AO._default_run = fake.run
                 ug.partitions = lambda: [
                     ("/dev/nvme0n1p1", ug.ISC_TYPE),
                     ("/dev/nvme0n1p2", ug.APFS_TYPE),
@@ -1320,6 +1339,9 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
                     *args, run=fake.run, **kwargs
                 )
                 try:
+                    with self.assertRaisesRegex(ug.Stop, "SHA-256"):
+                        u.stage_owner_job(stage1_object="stage1.macho", stage1_sha256="a" * 64)
+                    self.assertFalse(esp.exists())
                     dest = u.stage_owner_job(
                         stage1_object="stage1.macho",
                         stage1_sha256="b" * 64,
@@ -1349,6 +1371,138 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
             self.assertEqual(job["stage1_sha256"], "b" * 64)
             self.assertNotIn("password", json.dumps(job).lower())
 
+
+class StagedObjectTests(unittest.TestCase):
+    def setUp(self):
+        self.dev = "/fixture/stub"
+        self.group = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        self.fake = FakeApfuse()
+        self.system = dict(slot=1, name="Aurora", group=self.group, role="system(0x0001)")
+        self.fake.add_container(self.dev, [self.system])
+        self.digest = hashlib.sha256(b"esp-A/path-A").hexdigest()
+        self.row = ("/Finish Installation.app/Contents/Resources/stage1.macho"
+                    "\tf\t0644\t0\t80\t1\t123\t0\t0\t0\t8\t" + self.digest)
+        self.fake.walks[(self.dev, 1)] = [self.row]
+        self.enterContext(patch.object(AO, "_default_run", side_effect=self.fake.run))
+
+    def check(self, obj="stage1.macho", digest=None):
+        AO.check_staged_object(self.dev, "apfuse", self.group, "Aurora",
+                               obj, self.digest if digest is None else digest)
+
+    def test_readback_pins_system_and_hashes_contents(self):
+        for app in ("Finish Installation", "Aurora Installer"):
+            with self.subTest(app=app):
+                self.fake.walks[(self.dev, 1)] = [self.row.replace("Finish Installation", app)]
+                self.check(digest=self.digest.upper())
+                self.assertEqual(self.fake.calls[-1], [
+                    "apfuse", "walk", "--no-xattrs", "--volume=1",
+                    "--volume_uuid=11111111-1111-1111-1111-111111111111", self.dev,
+                ])
+
+    def test_unusable_or_ambiguous_resource(self):
+        row = self.row
+        for entries in ([], [row, row], [row, row.replace("Finish Installation", "Aurora Installer")],
+                        [row.replace("Finish Installation", "Unrelated")],
+                        [row.replace("\tf\t", "\tl\t")], [row.replace("\t123\t", "\t0\t")],
+                        [row.replace("\t123\t", "\t?\t")], [row + "\textra"],
+                        [row.rsplit("\t", 1)[0]], [row.replace(self.digest, "-")],
+                        [row.replace(self.digest, "cd" * 32)]):
+            with self.subTest(entries=entries), self.assertRaises(AO.OwnerError):
+                self.fake.walks[(self.dev, 1)] = entries
+                self.check()
+
+    def test_invalid_inputs_rejected_before_inspection(self):
+        for name in ("", "/stage1.macho", "a/../b", "a/./b", "a//b", "a/", "a\tb"):
+            with self.subTest(name=name), self.assertRaises(AO.OwnerError):
+                self.check(obj=name)
+        with self.assertRaises(AO.OwnerError):
+            self.check(digest="z" * 64)
+        self.assertFalse(self.fake.calls)
+
+    def test_wrong_or_ambiguous_volume_rejected_before_walk(self):
+        for override in (dict(group="BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"), dict(name="Different"), dict(sealed=True),
+                         dict(encrypted=True), dict(uuid="invalid"), dict(role="data(0x0040)"), {}):
+            volumes = [dict(self.system, **override)]
+            if not override:
+                volumes.append(dict(self.system, slot=2))
+            self.fake.add_container(self.dev, volumes)
+            with self.subTest(override=override), self.assertRaises(AO.OwnerError):
+                self.check()
+        self.assertTrue(all(cmd[1] == "info" for cmd in self.fake.calls))
+
+    def test_read_errors_do_not_accept_partial_results(self):
+        info = self.fake.run(["apfuse", "info", self.dev])
+        for failure in (OSError("read failed"), (1, self.row.encode(), b"error")):
+            with patch.object(AO, "_default_run", side_effect=[info, failure]):
+                with self.assertRaisesRegex(AO.OwnerError, "cannot read"):
+                    self.check()
+
+    def test_both_writers_preserve_existing_job(self):
+        loader = importlib.machinery.SourceFileLoader("upgrade_for_readback", str(UPGRADE_SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        upgrade = importlib.util.module_from_spec(spec)
+        loader.exec_module(upgrade)
+        owner = AO.OwnerAccount("alice", UID_ALICE)
+        result = AO.OwnerDiscoveryResult(self.group, self.dev, None, True, False, (), True, (owner,))
+        self.enterContext(patch.object(AO, "discover_live_partitions", return_value=(None, [])))
+        self.enterContext(patch.object(AO, "discover_volume_group_owners", return_value=result))
+        esp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        job = esp / "stage1-job.json"
+
+        def standalone(name, digest):
+            rc = AO.main(["--stub", self.dev, "--volume-group", self.group, "stage-job",
+                          "--esp-dir", str(esp), "--volume-name", "Aurora", "--owner", "alice",
+                          "--stage1-object", name, "--stage1-sha256", digest])
+            self.assertEqual(rc, 0)
+
+        launcher = object.__new__(upgrade.Upgrade)
+        launcher.stub = self.dev
+        launcher.apfuse = "apfuse"
+        launcher.name = "Aurora"
+        launcher.requested_owner = "alice"
+        launcher.esp_dir = str(esp)
+        launcher.discover_owners = lambda: result
+
+        def installed(name, digest):
+            dest = launcher.stage_owner_job(stage1_object=name, stage1_sha256=digest)
+            self.assertEqual(dest, job)
+
+        # Distinct synthetic inputs at each stage of release configuration.
+        def pin(data):
+            return hashlib.sha256(data).hexdigest()
+
+        name = "stage1.macho"
+        previous = pin(b"previous")
+        old = self.row.replace(self.digest, previous)
+        legacy = old.replace(name, "boot.bin")
+        cases = [
+            ("previous digest", name, previous, [self.row]),
+            ("release zip", name, pin(b"zip"), [self.row]),
+            ("factory raw", name, pin(b"raw"), [self.row]),
+            ("factory Mach-O", name, pin(b"factory"), [self.row]),
+            ("other ESP", name, pin(b"esp-B/path-A"), [self.row]),
+            ("other chainload path", name, pin(b"esp-A/path-B"), [self.row]),
+            ("previous file", name, self.digest, [old]),
+            ("absent companion", name, self.digest, [legacy]),
+            ("legacy resource", "boot.bin", self.digest, [self.row, legacy]),
+        ]
+        for publish, refusal in ((standalone, AO.OwnerError), (installed, upgrade.Stop)):
+            self.fake.walks[(self.dev, 1)] = [old]
+            publish(name, previous)
+            self.assertEqual(AO.read_stage1_job(job)["stage1_sha256"], previous)
+            saved = job.read_bytes()
+            original = job.stat().st_ino
+            for label, obj, digest, entries in cases:
+                with self.subTest(writer=publish.__name__, case=label):
+                    self.fake.walks[(self.dev, 1)] = entries
+                    with self.assertRaisesRegex(refusal, "Stage 1"):
+                        publish(obj, digest)
+                    self.assertEqual(job.read_bytes(), saved)
+                    self.assertEqual(job.stat().st_ino, original)
+                    self.assertEqual(list(esp.iterdir()), [job])
+            self.fake.walks[(self.dev, 1)] = [self.row]
+            publish(name, self.digest.upper())
+            self.assertEqual(AO.read_stage1_job(job)["stage1_sha256"], self.digest)
 
 
 class Stage1JobCompressionTests(unittest.TestCase):
