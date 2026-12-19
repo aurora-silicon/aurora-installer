@@ -211,6 +211,7 @@
       _ candidate: NativeStage1UpdateCandidate, records: NativeStage1UpdateRecords
     ) -> NativeStage1UpdateDecision {
       let receipt = records.receipt
+      if receipt["stage1CleanupPending"] as? Bool == true { return .update }
       let enrolled =
         receipt["stage1SHA256"] as? String == candidate.enrolledSHA256
         && receipt["stage2Path"] as? String == candidate.stage2Path

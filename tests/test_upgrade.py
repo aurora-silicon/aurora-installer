@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -12,7 +13,7 @@ import re
 import shlex
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -20,15 +21,16 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "upgrade" / "aurora-upgrade"
 
 
-def load_upgrade_module():
-    loader = importlib.machinery.SourceFileLoader("aurora_upgrade", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("aurora_upgrade", loader)
+def load_upgrade_module(path=SCRIPT):
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
 UG = load_upgrade_module()
+progress = load_upgrade_module(REPO / "tests" / "fixtures" / "upgrade_progress.py")
 
 VGID = "49CCA624-02AB-43EA-97CA-88353FCAAE43"
 CONTAINER = "6A1FCE95-1875-4466-9400-8186A8D0075E"
@@ -103,6 +105,8 @@ class FakeEnv:
         self.supplies.mkdir(exist_ok=True)
         self.chosen = self.tmp / "chosen"
         self.chosen.mkdir()
+        self.compatible = self.tmp / "compatible"
+        self.compatible.write_bytes(b"apple,j516s\0apple,t6030\0")
         self.chassis = self.tmp / "chassis-type"
         self.chassis.write_bytes(b"desktop\0")
         (self.chosen / "apfs-preboot-uuid").write_bytes(VGID.encode() + b"\0")
@@ -242,6 +246,8 @@ class FakeEnv:
         if cmd[0] == "aurora-stub":
             sub = cmd[1]
             self.stub_calls.append(list(cmd))
+            if sub == "check-firmware":
+                return subprocess_result(self.stub_rcs.get(sub, 0), "")
             if sub != "inspect":
                 self.events.append(("stub", sub))
             if sub == "inspect":
@@ -471,7 +477,7 @@ class BootCheckTests(unittest.TestCase):
     def test_boot_check_rejects_explicit_defaults_and_duplicate_targets(self):
         for args in [
             ["--grow-target-mb", str(UG.GROW_TARGET_MB)],
-            ["--ipsw", UG.IPSW],
+            ["--ipsw", UG.RESTORE_IMAGES["26B123"][0]],
             ["--backup-dir=/var/lib/aurora-upgrade"],
             ["--esp-dir=/boot/efi/aurora"],
             ["--basesystem", "disk.dmg"],
@@ -537,6 +543,7 @@ class FlowTests(unittest.TestCase):
             mock.patch.object(UG.os, "geteuid", return_value=0),
             mock.patch.object(UG, "WRITER_LOCK", env.tmp / "writer.lock"),
             mock.patch.object(UG, "JOURNAL_DIR", str(env.tmp)),
+            mock.patch.object(UG, "COMPATIBLE", env.compatible),
             mock.patch.object(UG, "POWER_SUPPLIES", env.supplies),
             mock.patch.object(UG, "CHOSEN", str(env.chosen)),
             mock.patch.object(UG, "out", side_effect=env.fake_out),
@@ -1012,8 +1019,94 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check"])
             self.assertEqual(rc, 0)
             self.assertIn("disarmed automatically", text)
-            self.assertIn("skipped the restore image and its paired Recovery image", text)
+            self.assertIn("verified the restore plan without personalizing or staging", text)
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
+
+    def test_media_failure_stops_before_confirmation_backup_growth_or_disarm(self):
+        for flags in ([], ["--check"], ["--stage-only"], ["--grow-stub"], ["--check", "--grow-stub"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                if "--grow-stub" in flags:
+                    env, _, _ = self.cramped_stub(tmp)
+                    flags = [*flags, "--grow-target-mb", "4096"]
+                else:
+                    env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed: awaiting 1TR"))
+                env.stub_rcs["check-firmware"] = 2
+                with mock.patch.object(UG.Upgrade, "confirm") as confirm, self.assertRaisesRegex(
+                    UG.Stop, "update aurora-stub"
+                ):
+                    self._run(env, flags)
+                confirm.assert_not_called()
+                self.assertFalse(env.events or env.sfdisk_writes or env.apfuse_calls)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertFalse(env.journal.exists())
+                self.assertEqual(env.stub_calls[-1][1], "check-firmware")
+
+    def test_board_restore_manifest_coverage(self):
+        data = REPO / "macOS/scripts"
+        models = json.loads((data / "supported-models.json").read_text())["supported"]
+        images = json.loads((data / "restore-image-firmware.json").read_text())["images"]
+        expected = {}
+        for image in images:
+            if f"UniversalMac_{UG.TARGET}_" not in image["url"]:
+                continue
+            for board in image["identities"]:
+                self.assertNotIn("apple," + board, expected)
+                expected["apple," + board] = (image["build"], image["url"])
+        self.assertCountEqual(models, expected.keys())
+        self.assertCountEqual(models, ["apple," + b for _, boards in UG.RESTORE_IMAGES.values() for b in boards])
+        for model in models:
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.compatible.write_bytes(model.encode() + b"\0apple,arm-platform\0")
+                self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+                calls = [c for c in env.stub_calls if c[1] in ("check-firmware", "update-firmware")]
+                self.assertEqual([c[1] for c in calls], ["check-firmware", "update-firmware"])
+                build, url = expected[model]
+                for cmd in calls:
+                    self.assertEqual(cmd[-6:], ["--firmware", UG.TARGET, "--build", build, "--ipsw", url])
+
+    def test_board_build_applies_to_local_media_and_cancel_needs_no_board(self):
+        for board, build in (("k114s", "26B8125"), ("j804", "26B7124")):
+            with self.subTest(board=board), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.compatible.write_bytes(f"apple,{board}\0".encode())
+                self.assertEqual(self._run(env, ["--ipsw", "local.ipsw"])[0], 0)
+                for cmd in env.stub_calls:
+                    if cmd[1] in ("check-firmware", "update-firmware"):
+                        self.assertEqual(cmd[-4:], ["--build", build, "--ipsw", "local.ipsw"])
+                env.compatible.unlink()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+
+    def test_missing_or_unknown_board_stops_before_confirmation(self):
+        for raw in (None, b"", b"apple,unknown\0apple,j516s\0", b"\xff"):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                if raw is None:
+                    env.compatible.unlink()
+                else:
+                    env.compatible.write_bytes(raw)
+                with self.assertRaisesRegex(UG.Stop, "restore image"):
+                    self._run(env, [])
+                self.assertFalse(env.events)
+                self.assertFalse(env.backup_dir.exists())
+
+    def test_selected_release_and_inputs_follow_the_plan_through_staging(self):
+        for flags in (["--check"], ["--stage-only"], []):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                opts = ["--ipsw", "local restore.ipsw", "--basesystem", "local image.dmg"]
+                self.assertEqual(self._run(env, [*flags, *opts])[0], 0)
+                calls = [c for c in env.stub_calls if c[1] in ("check-firmware", "update-firmware")]
+                expected = ["update-firmware"] if "--check" in flags else ["check-firmware", "update-firmware"]
+                self.assertEqual([c[1] for c in calls], expected)
+                for cmd in calls:
+                    self.assertEqual(cmd[-8:], ["--firmware", "27.2", "--build", "26B123", *opts])
+                    self.assertEqual("--personalize" in cmd, cmd[1] == "update-firmware")
+                    self.assertEqual("--commit" in cmd, cmd[1] == "update-firmware" and "--check" not in flags)
+                if "--check" not in flags:
+                    env.stub_calls.clear()
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertFalse(any(c[1] == "check-firmware" for c in env.stub_calls))
 
     def test_check_refuses_below_system_fw_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1077,7 +1170,7 @@ class FlowTests(unittest.TestCase):
             self.assertTrue((env.backup_dir / f"{CONTAINER}-isc-26.6.2.img.zst").exists())
             # Disarm, stage, default switch to Macintosh HD, policy-retire --from-this-stub
             subs = [c[1] for c in env.stub_calls if c[1] != "inspect"]
-            self.assertEqual(subs, ["disarm", "update-firmware", "policy-retire"])
+            self.assertEqual(subs, ["check-firmware", "disarm", "update-firmware", "policy-retire"])
             retire_cmd = [c for c in env.stub_calls if c[1] == "policy-retire"][0]
             self.assertIn("--from-this-stub", retire_cmd)
             self.assertIn("--commit", retire_cmd)
@@ -2494,7 +2587,7 @@ class FlowTests(unittest.TestCase):
             rc, text = self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])
             self.assertEqual(rc, 0)
             self.assertIn("Grow plan        relocate-and-grow", text)
-            self.assertIn("skipped the restore image and its paired Recovery image", text)
+            self.assertIn("verified the restore plan without personalizing or staging", text)
             self.assertIn("larger container and new partition layout stay in place", text)
             self.assertFalse(any(c[1] == "update-firmware" for c in env.stub_calls))
             self.assertEqual(env.sfdisk_writes, [])
@@ -2521,7 +2614,187 @@ class FlowTests(unittest.TestCase):
             )
             self.assertIn("Create the new macOS 27.2 LocalPolicy", text)
             self.assertIn("System Fallback Recovery", text)
-            self.assertIn("checks the restore image after growth", text)
+            self.assertIn("checks the restore image again after growth", text)
+
+    def test_cancel_unreadable_startup_preserves_recovery_guidance_and_retries_cleanly(self):
+        faults = (
+            ("missing", FileNotFoundError(2, "No such file or directory", "aurora-bless")),
+            ("nonzero", UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"])),
+            ("utf8", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
+        )
+        for stage in ("retired_policy", "verified_rollback", "pre_restore_check"):
+            for fault_name, exc in faults:
+                with self.subTest(stage=stage, fault=fault_name), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    env.backup_dir = Path(tmp) / "Owner's backups"
+                    state_path = env.backup_dir / f"{CONTAINER}-state.json"
+                    marker_path = env.journal.with_name(f"{CONTAINER}.startup-restore")
+
+                    self.assertEqual(self._run(env, [])[0], 0)
+                    if stage != "retired_policy":
+                        # Complete policy restoration and verified firmware rollback,
+                        # stopping before the final startup default restore.
+                        env.set_boot_fail_on.add("Aurora")
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                        env.set_boot_fail_on.clear()
+                        self.assertTrue(os.path.lexists(marker_path))
+                        self.assertFalse(env.journal.exists())
+                    else:
+                        self.assertTrue(env.journal.exists())
+
+                    before_state = state_path.read_bytes()
+                    before_journal = env.journal.read_bytes() if env.journal.exists() else None
+                    before_marker = os.readlink(marker_path) if os.path.lexists(marker_path) else None
+                    env.events.clear()
+
+                    if stage == "pre_restore_check":
+                        # First --get-boot inside verify_rollback succeeds; second
+                        # --get-boot right before restoring default fails.
+                        env.get_boot_queue.extend(["Macintosh HD", exc])
+                    else:
+                        env.get_boot_queue.append(exc)
+
+                    with self.assertRaises(UG.Stop) as ctx:
+                        self._run(env, ["--cancel"])
+                    msg = str(ctx.exception)
+                    self.assertIn("Do not restart", msg)
+                    self.assertIn(str(state_path), msg)
+                    command = msg.split("run `", 1)[1].split("`", 1)[0]
+                    self.assertEqual(
+                        shlex.split(command),
+                        ["sudo", "aurora-upgrade", "--cancel", "--backup-dir", str(env.backup_dir)],
+                    )
+
+                    # No writes occurred; record, journal, and marker are untouched.
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(state_path.read_bytes(), before_state)
+                    if before_journal is not None:
+                        self.assertEqual(env.journal.read_bytes(), before_journal)
+                    if before_marker is not None:
+                        self.assertEqual(os.readlink(marker_path), before_marker)
+
+                    # Clean retry completes without repeating already-completed work.
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertFalse(state_path.exists())
+                    self.assertFalse(os.path.lexists(marker_path))
+                    if stage == "retired_policy":
+                        self.assertEqual(
+                            env.events,
+                            [("stub", "policy-restore"), ("stub", "rollback"), ("bless-set", "Aurora")],
+                        )
+                    else:
+                        self.assertEqual(env.events, [("bless-set", "Aurora")])
+
+
+class ProgressRetryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.upgrade = object.__new__(UG.Upgrade)
+        self.upgrade.backups = tmp.name
+        self.attempt = ExitStack()
+        self.addCleanup(self.attempt.close)
+        self.start_attempt()
+        self.upgrade.container = CONTAINER
+        self.record = Path(self.upgrade.state_path())
+        self.progress = Path(tmp.name) / f"{CONTAINER}.installer-trial"
+        self.upgrade.name = "Aurora"
+        self.upgrade.group = VGID
+        self.upgrade.old = "13.5"
+        self.first = dict(image_attempt="1" * 64, container=CONTAINER, name="Aurora",
+                          switched_default=False, retired_policy=False, group=VGID,
+                          policy_digest="a" * 64, original_default="Rescue", fallback="Rescue")
+        self.second = dict(self.first, image_attempt="2" * 64)
+
+    def start_attempt(self):
+        # A new invocation must not inherit checks on a removed record.
+        self.attempt.close()
+        storage = getattr(self.upgrade, "backup_storage", nullcontext)
+        self.attempt.enter_context(storage())
+
+    def test_failed_progress_sync_can_resume_saved_attempt(self):
+        self.upgrade.save_state(self.first)
+        saved = self.record.read_bytes()
+        with mock.patch.object(progress.os, "fsync", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                progress.begin(self.upgrade, self.progress, self.first)
+        self.assertFalse(self.progress.exists())
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.read_bytes(), saved)
+        binding = hashlib.sha256(saved).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+
+    def test_retry_saved_before_progress(self):
+        self.upgrade.save_state(self.first)
+        original = self.record.stat().st_ino
+        for _ in range(2):
+            progress.begin(self.upgrade, self.progress, self.first)
+        self.assertEqual(self.record.stat().st_ino, original)
+        binding = hashlib.sha256(self.record.read_bytes()).hexdigest()
+        self.assertEqual(self.progress.read_bytes(), f"test-v1 {binding} - -\n".encode())
+        with self.assertRaisesRegex(ValueError, "different saved"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertEqual(json.loads(self.record.read_bytes()), self.first)
+
+    def test_stale_progress_cannot_strand_new_state(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        self.upgrade.remove_state()  # Previous fixture left progress behind.
+        with self.assertRaisesRegex(ValueError, "previous progress"):
+            progress.begin(self.upgrade, self.progress, self.second)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.progress.read_bytes(), original)
+
+    def test_archive_needs_verified_rollback_and_unchanged_progress(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        digest = hashlib.sha256(self.progress.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            progress.archive(self.upgrade, self.progress)
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        self.progress.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            progress.archive(self.upgrade, self.progress)
+        self.assertEqual(self.progress.read_bytes(), b"changed")
+
+    def test_crash_during_archival_then_new_attempt(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        verified = dict(self.first, rollback_verified=True, image_progress=digest)
+        self.upgrade.save_state(verified)
+        for active in (True, False):
+            with self.subTest(active=active):
+                # Lose the reply after linking, then again after unlinking.
+                effects = [KeyboardInterrupt] if active else [None, KeyboardInterrupt]
+                with mock.patch.object(self.upgrade, "sync_directory", side_effect=effects):
+                    with self.assertRaises(KeyboardInterrupt):
+                        progress.archive(self.upgrade, self.progress)
+                self.assertEqual(self.progress.exists(), active)
+                self.assertEqual(self.upgrade.load_state(), verified)
+        archived = progress.archive(self.upgrade, self.progress)
+        self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
+        self.upgrade.remove_state()
+        self.start_attempt()
+        progress.begin(self.upgrade, self.progress, self.second)
+        self.assertNotEqual(self.progress.read_bytes(), original)
+        self.assertEqual(archived.read_bytes(), original)
+        self.assertEqual(list(archived.parent.glob("*.done")), [archived])
+
+    def test_archive_collision_keeps_both_files(self):
+        progress.begin(self.upgrade, self.progress, self.first)
+        original = self.progress.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        self.upgrade.save_state(dict(self.first, rollback_verified=True, image_progress=digest))
+        other = self.progress.with_name(f"{self.progress.name}.{digest}.done")
+        for content in (b"unexpected", original):
+            other.write_bytes(content)
+            with self.assertRaises(ValueError):
+                progress.archive(self.upgrade, self.progress)
+            self.assertEqual(other.read_bytes(), content)
+            self.assertEqual(self.progress.read_bytes(), original)
 
 
 if __name__ == "__main__":

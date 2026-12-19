@@ -270,6 +270,20 @@ import Foundation
     ] {
       precondition(file(path) == nil)
     }
+    for path in [
+      StartupKeyFiles.privateKey, StartupKeyFiles.publicKey, StartupKeyFiles.ownerRecord,
+      StartupKeyFiles.policyRecord,
+    ] {
+      let directory = esp.appendingPathComponent(path)
+      let sentinel = directory.appendingPathComponent("unrelated")
+      try save(record, sentinel)
+      if path == StartupKeyFiles.policyRecord {
+        fails("a directory at the policy path") { try StartupKeyFiles.removePolicy(esp: esp) }
+      }
+      fails("a directory at " + path) { try StartupKeyFiles.remove(esp: esp) }
+      precondition(file(path + "/unrelated") == record)
+      try FileManager.default.removeItem(at: directory)
+    }
     // An owner-key setup copies the standard object's configuration into the
     // secure-flavour object, whose block aura leaves unfilled (version 1, CRC 0).
     func configBlock(uuid: String, path: String) -> Data {

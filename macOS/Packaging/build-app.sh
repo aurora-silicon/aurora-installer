@@ -327,8 +327,10 @@ helper_path="$assembled_app/$helper_relative_path"
 mkdir -p \
   "$contents/MacOS" \
   "$resources/Release" \
-  "$contents/Library/LaunchDaemons" \
   "$contents/Library/LaunchServices"
+if [[ $signing_identity == "-" ]]; then
+  mkdir -p "$contents/Library/LaunchDaemons"
+fi
 
 mkdir -p "$contents/Helpers"
 restore_image_path="$contents/Helpers/omarchy-restore-image"
@@ -378,12 +380,13 @@ if [[ $sealed_catalog_available == "true" ]]; then
 fi
 install -m 0444 "$app_icon" "$resources/$app_icon_name.icns"
 install -m 0444 "$script_directory/Info.plist" "$contents/Info.plist"
-install -m 0444 \
-  "$script_directory/helper-daemon.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-
 chmod 0644 "$contents/Info.plist"
-chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+if [[ $signing_identity == "-" ]]; then
+  install -m 0444 \
+    "$script_directory/helper-daemon.plist" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+fi
 plutil -replace CFBundleShortVersionString \
   -string "$marketing_version" "$contents/Info.plist"
 plutil -replace CFBundleIconFile -string "$app_icon_name" "$contents/Info.plist"
@@ -423,15 +426,6 @@ plutil -replace CFBundleName \
   -string "$INSTALLER_APP_NAME" "$contents/Info.plist"
 plutil -replace CFBundleDisplayName \
   -string "$INSTALLER_APP_NAME" "$contents/Info.plist"
-plutil -replace Label \
-  -string "$helper_identifier" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace MachServices \
-  -json "{\"$helper_identifier\":true}" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace BundleProgram \
-  -string "$helper_relative_path" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if [[ $signing_identity != "-" ]]; then
   plutil -replace SMPrivilegedExecutables \
     -json "{\"$helper_identifier\":$(printf '%s' "$helper_requirement" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')}" \
@@ -446,28 +440,44 @@ else
   restore_image_requirement="anchor apple generic and identifier \"$restore_image_identifier\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$team_identifier\""
 fi
 codesign --verify --strict -R="$restore_image_requirement" "$restore_image_path"
-# Launchd jobs that earlier packages installed carry these OMARCHY_ names and
-# the helper reads them, so they stay as they are.
-plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
-  -string "$restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
 recovery_hash=$(codesign --display --verbose=4 "$resources/RecoveryTemplate/$INSTALLER_APP_NAME.app" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $recovery_hash =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || fail "cannot identify the signed Recovery template"
-plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
-  -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace \
-  EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
-  -string "$client_requirement" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -lint \
-  "$contents/Info.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
-chmod 0644 \
-  "$contents/Info.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-if grep -q REPLACED_DURING_PACKAGING \
-  "$contents/Info.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"; then
-  fail "a packaging placeholder was left in the app"
+plutil -lint "$contents/Info.plist" >/dev/null
+chmod 0644 "$contents/Info.plist"
+if grep -q REPLACED_DURING_PACKAGING "$contents/Info.plist"; then
+  fail "a packaging placeholder was left in Info.plist"
+fi
+if [[ $signing_identity == "-" ]]; then
+  plutil -replace Label \
+    -string "$helper_identifier" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace MachServices \
+    -json "{\"$helper_identifier\":true}" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace BundleProgram \
+    -string "$helper_relative_path" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  # Ad-hoc developer packages derive a system daemon plist from this copy;
+  # signed builds start their helper in memory via SMJobSubmit and omit
+  # Contents/Library/LaunchDaemons so macOS never shows a Background Items
+  # notification.
+  plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
+    -string "$restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
+    -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace \
+    EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+    -string "$client_requirement" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -lint "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
+  chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  if grep -q REPLACED_DURING_PACKAGING \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"; then
+    fail "a packaging placeholder was left in the daemon plist"
+  fi
+else
+  [[ ! -e "$contents/Library/LaunchDaemons" ]] \
+    || fail "signed app must not contain Contents/Library/LaunchDaemons"
 fi
 
 codesign --force --sign "$signing_identity" \

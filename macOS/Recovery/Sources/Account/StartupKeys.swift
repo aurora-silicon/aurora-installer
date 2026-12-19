@@ -290,11 +290,11 @@ public enum StartupKeyFiles {
   }
 
   private static func removeIfPresent(_ url: URL) throws {
-    do {
-      try FileManager.default.removeItem(at: url)
-    } catch CocoaError.fileNoSuchFile {
-    } catch let error as NSError
-      where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT)
-    {}
+    // A hand-off file may be absent. Never recursively remove a directory
+    // that happens to have the same name on the startup partition.
+    if unlink(url.path) != 0 {
+      let code = errno
+      if code != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+    }
   }
 }

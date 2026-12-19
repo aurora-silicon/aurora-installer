@@ -60,23 +60,32 @@
         var named = stat()
         var blockSize: UInt32 = 0
         var blockCount: UInt64 = 0
+        var base: UInt64 = 0
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFCHR,
           lstat("/dev/r" + partition.identifier, &named) == 0,
           named.st_mode & S_IFMT == S_IFCHR, named.st_ino == info.st_ino,
           named.st_dev == info.st_dev, named.st_rdev == info.st_rdev,
           ioctl(descriptor, 0x4004_6418, &blockSize) == 0,
           ioctl(descriptor, 0x4008_6419, &blockCount) == 0,
-          blockSize > 0, blockCount > 0
+          // DKIOCGETBASE in XNU sys/disk.h reports the media base in bytes.
+          ioctl(descriptor, 0x4008_6449, &base) == 0
         else { throw NativeRawImageError.invalidTarget }
-        let size = blockCount.multipliedReportingOverflow(by: UInt64(blockSize))
-        guard !size.overflow, size.partialValue == partition.size else {
-          throw NativeRawImageError.invalidTarget
-        }
+        try validateExtent(partition, base: base, blockSize: blockSize, blockCount: blockCount)
         return (descriptor, Int(blockSize))
       } catch {
         close(descriptor)
         throw error
       }
+    }
+
+    static func validateExtent(
+      _ partition: RemovalPartition, base: UInt64, blockSize: UInt32, blockCount: UInt64
+    ) throws {
+      let size = blockCount.multipliedReportingOverflow(by: UInt64(blockSize))
+      guard base == partition.offset, base > 0, blockSize > 0, blockCount > 0,
+        !size.overflow, size.partialValue == partition.size,
+        !base.addingReportingOverflow(size.partialValue).overflow
+      else { throw NativeRawImageError.invalidTarget }
     }
 
     static func write(_ descriptor: Int32, _ bytes: Data, _ offset: UInt64) throws {
@@ -181,6 +190,7 @@
       let descriptor = try platform.openTarget(partition)
       defer { close(descriptor) }
       try verify(partition)
+      try Task.checkCancellation()
       let writes = WriteStage(
         AlignedSink(expected: UInt64(member.sizeBytes)) { bytes, offset in
           try platform.writeChunk(descriptor, bytes, offset)

@@ -10,6 +10,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/AuroraLogo.png "$APP/Contents/Resources/AuroraLogo.png"
 # The Omarchy flavour's masthead mark (install-config "flavour": "omarchy").
 cp ../Resources/DistributionLogos/omarchy.png "$APP/Contents/Resources/OmarchyLogo.png"
+mkdir -p "$APP/Contents/Resources/DistributionLogos"
+cp ../Resources/DistributionLogos/*.png "$APP/Contents/Resources/DistributionLogos/"
 cp ../Packaging/AuroraInstaller.icns "$APP/Contents/Resources/AuroraInstaller.icns"
 if [[ $MODE == "preview" ]]; then
   cp ../Packaging/DistributionIcons/aurora.icns "$APP/Contents/Resources/"

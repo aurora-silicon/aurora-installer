@@ -610,5 +610,219 @@
         // The preserved path passed firmware selection and still checked the payload.
       }
     }
+
+    func testNewer273FirmwarePassesDirectlyAndWhenBootedIntoOlderMacOS() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let metadata = try NativeInstallationMetadata(
+        data: JSONSerialization.data(withJSONObject: [
+          "os_list": [
+            [
+              "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+              "partitions": [["size": "1GiB"]],
+            ]
+          ]
+        ]))
+      func choose(_ device: String, _ hardware: NativeInspectionHardware) throws
+        -> NativeFirmwareSelection
+      {
+        try NativeFirmwareSelection.choose(
+          deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: hardware),
+          metadata: metadata, policy: policy)
+      }
+
+      // Direct macOS 27.3 (26C60) and 27.3 beta hosts satisfy every 27.2 floor.
+      let hosts273: [(String, UInt64, String, String, String, String)] = [
+        ("apple,j413", 0x8112, "mBoot-20457.61.4", "27.3", "26.3.60.0.0,0", "26B123"),
+        ("apple,j616s", 0x6040, "mBoot-20457.61.4", "27.3", "26.3.60.0.0,0", "26B123"),
+        ("apple,j813", 0x8142, "mBoot-20457.60.65.0.1", "27.3 beta 1", "26.3.50.0.0,0", "26B123"),
+        ("apple,j813", 0x8142, "mBoot-20457.60.65.0.1", "27.3 beta", "26.3.50.0.0,0", "26B123"),
+        ("apple,j804", 0x8152, "mBoot-20457.61.4", "27.3", "26.3.60.0.0,0", "26B7124"),
+        ("apple,k114s", 0x6050, "mBoot-20457.61.4", "27.3", "26.3.60.0.0,0", "26B8125"),
+      ]
+      for (device, chip, boot, macOS, recovery, expectedBuild) in hosts273 {
+        let hardware = NativeInspectionHardware(
+          chipID: chip, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery,
+          mainFirmwareVersion: macOS)
+        let selected = try choose(device, hardware)
+        XCTAssertEqual(selected.version, "27.2", "\(device) \(macOS)")
+        XCTAssertTrue(
+          selected.sourceURL.lastPathComponent.hasSuffix("_\(expectedBuild)_Restore.ipsw"),
+          "\(device) \(macOS)")
+      }
+
+      // Dual-boot Mac booted into macOS 15.x (OS restore version 24.x) whose
+      // Main firmware version (SFR/current/SystemVersion.plist) and system
+      // firmware are already 27.3 (26C60): newer firmware must never be refused
+      // with "Update macOS to install Aurora".
+      let dualBoot273 = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.61.4", macOSVersion: "15.7",
+        recoveryVersion: "26.3.60.0.0,0", mainFirmwareVersion: "27.3")
+      let dualSelected = try choose("apple,j616s", dualBoot273)
+      XCTAssertEqual(dualSelected.version, "27.2")
+      XCTAssertEqual(dualSelected.pin?.build, "26B123")
+      XCTAssertEqual(
+        try policy.stubBytes("apple,j616s", hardware: dualBoot273, metadata: metadata),
+        5_999_951_872)
+
+      // When Main firmware is already 27.3 but SFR Recovery is genuinely short
+      // (for example stuck at 24.x), report firmwareBelowRelease naming
+      // Recovery, never macOSUpdateRequired.
+      let logBuffer = InstallerLogBuffer(capacity: 32)
+      let shortRecovery = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.61.4", macOSVersion: "15.7",
+        recoveryVersion: "24.5.0.0.0,0", mainFirmwareVersion: "27.3")
+      InstallerLog.$taskBuffer.withValue(logBuffer) {
+        do {
+          _ = try choose("apple,j616s", shortRecovery)
+          XCTFail("Short Recovery was admitted")
+        } catch {
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError,
+            .firmwareBelowRelease(
+              NativeFirmwareShortfall(
+                version: "27.2", check: .recovery, detected: "24.5.0.0.0,0",
+                required: "26.2.123.0.0,0")))
+        }
+      }
+      let verdictLog = logBuffer.entries(after: 0, ring: nil, maximumBytes: 65_536).entries
+        .map(\.message)
+        .first { $0.contains("No boot firmware fits this Mac.") }
+      XCTAssertTrue(verdictLog?.contains("macOS 27.3 (running macOS 15.7)") == true)
+
+      // An unreadable or older mainFirmwareVersion safely falls back to macOSVersion.
+      let unreadableMain = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.61.4", macOSVersion: "27.3",
+        recoveryVersion: "26.3.60.0.0,0", mainFirmwareVersion: "unreadable")
+      XCTAssertEqual(try choose("apple,j616s", unreadableMain).pin?.build, "26B123")
+
+      let olderMain = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.61.4", macOSVersion: "27.3",
+        recoveryVersion: "24.5.0.0.0,0", mainFirmwareVersion: "15.7")
+      XCTAssertThrowsError(try choose("apple,j616s", olderMain)) { error in
+        XCTAssertEqual(
+          error as? NativeFirmwareSelectionError,
+          .firmwareBelowRelease(
+            NativeFirmwareShortfall(
+              version: "27.2", check: .recovery, detected: "24.5.0.0.0,0",
+              required: "26.2.123.0.0,0")))
+      }
+
+      // Existing JSON hardware records without mainFirmwareVersion decode with nil.
+      let decoded = try JSONDecoder().decode(
+        NativeInspectionHardware.self,
+        from: Data(
+          #"{"chipID":24640,"bootVersion":"mBoot-20457.41.3","macOSVersion":"27.2","recoveryVersion":"26.2.123.0.0,0"}"#
+            .utf8))
+      XCTAssertNil(decoded.mainFirmwareVersion)
+      XCTAssertEqual(decoded.effectiveFirmwareMacOSVersion(), "27.2")
+    }
+
+    func testEverySupportedMacSelectsOnlyIts272BuildForANewStubUnlessDevOverride() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let chipByBoard: [String: UInt64] = [
+        "j314s": 0x6000, "j316s": 0x6000,
+        "j314c": 0x6001, "j316c": 0x6001, "j375c": 0x6001,
+        "j375d": 0x6002,
+        "j414s": 0x6020, "j416s": 0x6020, "j474s": 0x6020,
+        "j414c": 0x6021, "j416c": 0x6021, "j475c": 0x6021,
+        "j180d": 0x6022, "j475d": 0x6022,
+        "j514s": 0x6030, "j516s": 0x6030,
+        "j514c": 0x6031, "j516c": 0x6031,
+        "j575d": 0x6032,
+        "j514m": 0x6034, "j516m": 0x6034,
+        "j614s": 0x6040, "j616s": 0x6040, "j773s": 0x6040,
+        "j575c": 0x6041, "j614c": 0x6041, "j616c": 0x6041,
+        "j714c": 0x6050, "j714s": 0x6050, "j716c": 0x6050, "j716s": 0x6050,
+        "j775c": 0x6050, "j775d": 0x6050, "j873s": 0x6050,
+        "k114c": 0x6050, "k114s": 0x6050, "k116c": 0x6050, "k116s": 0x6050,
+        "j274": 0x8103, "j293": 0x8103, "j313": 0x8103, "j456": 0x8103, "j457": 0x8103,
+        "j413": 0x8112, "j415": 0x8112, "j473": 0x8112, "j493": 0x8112,
+        "j433": 0x8122, "j434": 0x8122, "j504": 0x8122, "j613": 0x8122, "j615": 0x8122,
+        "j604": 0x8132, "j623": 0x8132, "j624": 0x8132, "j713": 0x8132, "j715": 0x8132,
+        "j773g": 0x8132,
+        "j700": 0x8140,
+        "j704": 0x8142, "j813": 0x8142, "j815": 0x8142,
+        "j804": 0x8152, "j833ct": 0x8152, "j873g": 0x8152,
+      ]
+      XCTAssertEqual(Set(chipByBoard.keys), Set(policy.devices.keys))
+
+      func expectedBuild(for board: String) -> String {
+        switch board {
+        case "j804", "j833ct": return "26B7124"
+        case "k114c", "k114s", "k116c", "k116s": return "26B8125"
+        default: return "26B123"
+        }
+      }
+
+      let supportedSets: [[String]?] = [nil, ["13.5", "14.8.3", "26.6.2", "27.2", "27.2.1"]]
+      let metadatas = try supportedSets.map { supported -> NativeInstallationMetadata in
+        var template: [String: Any] = [
+          "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
+          "partitions": [["size": "1GiB"]],
+        ]
+        if let supported { template["supported_fw"] = supported }
+        return try NativeInstallationMetadata(
+          data: JSONSerialization.data(withJSONObject: ["os_list": [template]]))
+      }
+
+      // Even if a future policy appends a 27.2.1 (26B131) entry after 27.2,
+      // default fresh selection must stay strictly on each board's 27.2 build.
+      var mutatedObject =
+        try JSONSerialization.jsonObject(with: Data(NativeInspectionPolicySource.json.utf8))
+        as! [String: Any]
+      var mutatedEntries = mutatedObject["firmware"] as! [[String: Any]]
+      mutatedEntries.append([
+        "expert": false,
+        "minimumBoot": "mBoot-20457.41.3",
+        "minimumMacOS": "27.2.1",
+        "minimumRecovery": "26.2.131.0.0,0",
+        "models": NSNull(),
+        "sourceURL":
+          "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+          + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+        "version": "27.2.1",
+      ])
+      mutatedObject["firmware"] = mutatedEntries
+      let policyWith2721 = try JSONDecoder().decode(
+        NativeInspectionPolicy.self, from: JSONSerialization.data(withJSONObject: mutatedObject))
+
+      for board in policy.devices.keys.sorted() {
+        let device = "apple," + board
+        let chip = try XCTUnwrap(chipByBoard[board])
+        let hardware = NativeInspectionHardware(
+          chipID: chip, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+          recoveryVersion: "26.2.131.0.0,0")
+        let facts = NativeFirmwareSelection.Facts(deviceIdentifier: device, hardware: hardware)
+        let build = expectedBuild(for: board)
+        for activePolicy in [policy, policyWith2721] {
+          for metadata in metadatas {
+            let selection = try NativeFirmwareSelection.choose(
+              deviceIdentifier: device, facts: facts, metadata: metadata, policy: activePolicy)
+            XCTAssertEqual(selection.version, "27.2", board)
+            XCTAssertTrue(
+              selection.sourceURL.lastPathComponent.hasSuffix("_27.2_\(build)_Restore.ipsw"),
+              "\(board): got \(selection.version) \(selection.sourceURL.lastPathComponent)")
+          }
+        }
+      }
+
+      // Explicit developer override still selects 27.2.1 (26B131) when requested,
+      // clearly marked with an unqualified caution.
+      let customURL =
+        "https://swcdn.apple.com/content/downloads/00/00/000-00000/abc/InstallAssistant.pkg"
+      let overrideChoice = StubOverrideChoice(
+        version: "27.2.1", build: "26B131", sourceURL: customURL)
+      let j413Facts = NativeFirmwareSelection.Facts(
+        deviceIdentifier: "apple,j413",
+        hardware: NativeInspectionHardware(
+          chipID: 0x8112, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+          recoveryVersion: "26.2.131.0.0,0"))
+      let overridden = try NativeFirmwareSelection.choose(
+        deviceIdentifier: "apple,j413", facts: j413Facts, metadata: metadatas[0], policy: policy,
+        stubOverride: overrideChoice)
+      XCTAssertEqual(overridden.version, "27.2.1")
+      XCTAssertEqual(overridden.expectedBuild, "26B131")
+      XCTAssertFalse(overridden.cautions.isEmpty)
+    }
   }
 #endif

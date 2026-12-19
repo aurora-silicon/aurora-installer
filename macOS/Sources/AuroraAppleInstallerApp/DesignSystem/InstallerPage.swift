@@ -1,4 +1,5 @@
 import AuroraAppleInstallerTrustCore
+import AuroraDesignTokens
 import SwiftUI
 
 /// What every page's masthead shows.
@@ -23,13 +24,10 @@ struct InstallerPageHeader {
 struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   static var maxColumnWidth: CGFloat { 880 }
   static var margin: CGFloat { 40 }
-  /// The masthead starts under the title bar's close, minimise and zoom
-  /// buttons, never beside them, as the design canvas draws it: the page
-  /// top (32 points) clears their row, so the mark keeps the column's
-  /// leading edge on every step. Tighter gaps under the masthead, above the
-  /// title and at the top of a scrolling page give those 12 points back, so
-  /// no page has less room for its content than before.
-  static var mastheadTop: CGFloat { Space.xxl }
+  /// The masthead starts comfortably below the window's close, minimise and
+  /// zoom traffic lights so they never feel crowded against the top edge.
+  /// Reads directly from the shared `AuroraDesign.Space.mastheadTop` token.
+  static var mastheadTop: CGFloat { CGFloat(AuroraDesign.Space.mastheadTop) }
 
   let header: InstallerPageHeader
   /// The step bar's step, or nil to leave the bar out.
@@ -81,7 +79,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
     .padding(.horizontal, Self.margin)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .coordinateSpace(.named(InstallerPageLayoutSpace.name))
-    .background(alignment: .top) { InstallerBackdrop() }
+    .background(alignment: .top) {
+      InstallerBackdrop(transitionID: "\(step?.rawValue ?? "none")|\(title ?? "")")
+    }
     .background(flavour.palette.background.color)
   }
 
@@ -92,7 +92,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
       ViewThatFits(in: .vertical) {
         content()
           .padding(.vertical, Space.l)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
         scrolling
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
