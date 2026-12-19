@@ -36,6 +36,8 @@ class BluetoothFWCollection(object):
 
     def load(self, source_path):
         for fname in os.listdir(source_path):
+            if fname.startswith("._") or fname == ".DS_Store":
+                continue
             root, ext = os.path.splitext(fname)
 
             # index for bin and ptb inside self.fwfiles

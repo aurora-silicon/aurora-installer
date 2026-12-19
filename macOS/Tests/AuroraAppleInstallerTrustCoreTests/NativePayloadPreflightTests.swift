@@ -63,7 +63,7 @@
       document["os_list"] = templates
       let archive = try await IPSWArchive.open(
         PayloadFixtureSource(bytes: try XCTUnwrap(fixture.archives[vector.archive])))
-      let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1"
+      let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0"
       do {
         try await NativePayloadPreflight.validate(
           metadata: JSONSerialization.data(withJSONObject: document), payloadName: "payload.zip",
@@ -180,6 +180,30 @@
       let grub = Data("MZ grub_search_fs_uuid partmap/gpt.c GPT entry %d".utf8)
       XCTAssertTrue(
         NativePayloadPreflight.portableGRUB(bootHeader: header, efi: grub, config: config(uuid)))
+      let marker = """
+        if test -f "($aurora_disk,gpt$aurora_number)/grub/aurora-boot-\(uuid)"; then
+          set aurora_boot="$aurora_disk,gpt$aurora_number"
+        fi
+        if [ -n "$aurora_boot" ]; then
+          set root="$aurora_boot"
+          export aurora_boot
+          set prefix=($root)/grub
+          configfile ($root)/grub/grub.cfg
+        fi
+        """
+      XCTAssertTrue(
+        NativePayloadPreflight.portableGRUB(
+          bootHeader: header, efi: grub, config: Data(marker.utf8)))
+      for invalid in [
+        marker.replacingOccurrences(of: uuid, with: "00000000-0000-0000-0000-000000000001"),
+        marker.replacingOccurrences(of: "$aurora_number", with: "2"),
+        marker.replacingOccurrences(of: "set root=", with: "# set root="),
+        marker.replacingOccurrences(of: "export aurora_boot", with: ""),
+      ] {
+        XCTAssertFalse(
+          NativePayloadPreflight.portableGRUB(
+            bootHeader: header, efi: grub, config: Data(invalid.utf8)))
+      }
       // No config, another filesystem's UUID, or no prefix from the search.
       XCTAssertFalse(NativePayloadPreflight.portableGRUB(bootHeader: header, efi: grub))
       XCTAssertFalse(

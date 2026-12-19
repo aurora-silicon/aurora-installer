@@ -108,6 +108,27 @@ class DistributionPayloadTests(unittest.TestCase):
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
 
+    def test_install_ids_are_offered_only_when_the_image_applies_them(self):
+        output = self.root / 'output'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertNotIn('aurora_install_ids', metadata)
+        self.image.update(install_ids=1, boot_uuid='B0000000-0000-4000-8000-00000000000B',
+                          root_uuid='a0000000-0000-4000-8000-00000000000a', efi_volume_id='B2C3D4')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'output-ids'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['aurora_install_ids'], {
+            'kind': 'install-ids-v1', 'esp_serial': '00B2-C3D4',
+            'boot_uuid': 'b0000000-0000-4000-8000-00000000000b',
+            'root_uuid': 'a0000000-0000-4000-8000-00000000000a'})
+        self.assertEqual(metadata['partitions'][0]['volume_id'], '0xB2C3D4')
+        self.image['install_ids'] = 2
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        with self.assertRaisesRegex(ValueError, 'unknown install_ids'):
+            payload.assemble(self.bundle, self.app, self.root / 'output-bad', release_id="fixture")
+
     def uefi_boot_files(self):
         # Exercise both lookup paths. The Neo takes the fallback, while the
         # remaining execute-window Macs have a board-specific confined file.
