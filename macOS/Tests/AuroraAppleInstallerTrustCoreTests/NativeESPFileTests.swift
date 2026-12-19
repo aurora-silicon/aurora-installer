@@ -446,6 +446,39 @@
       XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(custom))
     }
 
+    func testAnInstallationWithItsOwnIDsHandsThemToTheFirstBoot() async throws {
+      let fixture = try await Fixture(installIDs: true)
+      try await fixture.prepare()
+      let parts = try JSONDecoder().decode(
+        NativeOSPartitionsExecution.Receipt.self,
+        from: Data(
+          contentsOf: URL(
+            fileURLWithPath: fixture.images.base.journal.path + ".native-os-partitions.evidence")))
+      let image = try XCTUnwrap(parts.layout.installIDs)
+      let own = NativeInstallIDs(
+        stubUUID: parts.stubUUID, planDigest: fixture.images.base.approved.planDigest)
+      let expected = try own.document(
+        image: image, bootPartitionUUID: parts.partitions[1].uuid,
+        rootPartitionUUID: parts.partitions[2].uuid)
+      XCTAssertEqual(
+        try Data(contentsOf: fixture.esp.appendingPathComponent(NativeInstallIDs.path)), expected)
+      let before = try Data(contentsOf: fixture.receipt)
+      let receipt = try JSONDecoder().decode(NativeESPFilesExecution.Receipt.self, from: before)
+      let entry = try XCTUnwrap(receipt.files.first { $0.path == NativeInstallIDs.path })
+      XCTAssertEqual(entry.member, NativeInstallIDs.member)
+      XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(expected))
+      XCTAssertEqual(receipt.files.count, fixture.plan.entries.count + 1)
+      // A resumed run finds the same file and changes nothing.
+      try await fixture.prepare()
+      XCTAssertEqual(try Data(contentsOf: fixture.receipt), before)
+
+      let plain = try await Fixture()
+      try await plain.prepare()
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: plain.esp.appendingPathComponent(NativeInstallIDs.path).path))
+    }
+
     func testCustomStage2RefusesConfinedImageLargerThanExecuteWindowSlot() async throws {
       var confinedPlan = try await Self.plan(deviceIdentifier: "apple,j700")
       confinedPlan.executeWindow = true
@@ -477,9 +510,10 @@
       init(
         deviceIdentifier: String = "apple,j700", machO: Bool = false,
         machOSource: ((Data) -> Data)? = nil, secureStage1StandIn: Bool = false,
-        customStage1: Data? = nil, customStage2: Data? = nil
+        customStage1: Data? = nil, customStage2: Data? = nil, installIDs: Bool = false
       ) async throws {
-        let images = try await NativePayloadImageTests.Fixture(deviceIdentifier: deviceIdentifier)
+        let images = try await NativePayloadImageTests.Fixture(
+          deviceIdentifier: deviceIdentifier, installIDs: installIDs)
         self.images = images
         try await images.prepare()
         var plan = try await NativeESPFileTests.plan(deviceIdentifier: deviceIdentifier)

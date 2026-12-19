@@ -19,6 +19,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 TOOLS_UPGRADE = REPO / "tools" / "upgrade"
@@ -151,15 +152,17 @@ def _add_stub_container(
     admin_plist: dict | None,
     crypto_plist: dict | None = None,
     all_plist: dict | None = None,
+    marker="/IAPhysicalMedia-disabled.plist",
+    encrypted_data=True,
     fmt=plistlib.FMT_XML,
 ):
     fake.add_container(dev, [
-        {"slot": 0, "name": "Aurora - Data", "role": "data(0x0040)", "group": vgid, "sealed": False, "encrypted": True},
+        {"slot": 0, "name": "Aurora - Data", "role": "data(0x0040)", "group": vgid, "sealed": False, "encrypted": encrypted_data},
         {"slot": 1, "name": "Aurora Fedora Remix", "role": "system(0x0001)", "group": vgid, "sealed": False, "encrypted": False},
         {"slot": 2, "name": "Preboot", "role": "preboot(0x0010)", "sealed": False, "encrypted": False},
         {"slot": 3, "name": "Recovery", "role": "recovery(0x0004)", "sealed": False, "encrypted": False},
     ])
-    fake.add_file(dev, 1, "/.IAPhysicalMedia-disabled", b"<plist/>")
+    fake.add_file(dev, 1, marker, b"<plist/>")
     if admin_plist is not None:
         fake.add_file(dev, 2, f"/{vgid}/var/db/AdminUserRecoveryInfo.plist", _plist_bytes(admin_plist, fmt))
     if crypto_plist is not None:
@@ -169,6 +172,38 @@ def _add_stub_container(
 
 
 class OwnerDiscoveryTests(unittest.TestCase):
+    def test_sibling_stub_is_excluded_before_preboot_or_data_scan(self):
+        for marker in (
+            "/IAPhysicalMedia-disabled.plist",
+            "/.IAPhysicalMedia-disabled",
+            "/.IAPhysicalMedia",
+            "/Finish Installation.app/Contents/Info.plist",
+            "/Aurora Installer.app/Contents/Info.plist",
+            "/Omarchy Installer.app/Contents/Info.plist",
+        ):
+            with self.subTest(marker=marker):
+                fake = FakeApfuse()
+                admin = {"alice": {"GeneratedUID": UID_ALICE}}
+                _add_stub_container(fake, "target", VGID_J413, admin_plist=admin)
+                _add_stub_container(
+                    fake, "sibling", VGID_J473, admin_plist=None, marker=marker, encrypted_data=False,
+                )
+                _add_macos_container(
+                    fake, "system", VGID_J413_MACOS, encrypted_data=True,
+                    admin_plist=admin, crypto_plist={UID_ALICE: {"ShortName": "alice"}},
+                )
+                # A sealed System must still be considered even with a matching path.
+                fake.add_file("system", 0, marker, b"<plist/>")
+                result = AO.discover_volume_group_owners(
+                    "target", VGID_J413, other_apfs_devices=["sibling", "system"], run=fake.run,
+                )
+                self.assertEqual(result.macos_devices, ("system",))
+                self.assertTrue(result.encrypted_data_volume)
+                calls = [c for c in fake.calls if c[-1] == "sibling" and c[1] != "info"]
+                self.assertTrue(calls)
+                for call in calls:
+                    self.assertIn("--volume=1", call)
+
     def test_j413_filevault_on_layout(self):
         """Real J413 layout (FileVault ON): encrypted Data, stub AdminUserRecoveryInfo only."""
         fake = FakeApfuse()
@@ -452,6 +487,89 @@ class OwnerDiscoveryTests(unittest.TestCase):
                 AO.read_stage1_job(job_path)
 
 
+class JobPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.path = self.directory / "stage1-job.json"
+        self.path.write_bytes(b"prior job")
+
+    def publish(self):
+        with AO.stage1_job_writer_lock(self.directory) as dfd:
+            return AO._publish_stage1_job(self.directory, b"new job", dfd)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_filesystem_flush_precedes_directory_flush(self):
+        events = []
+        real_fsync = os.fsync
+
+        def sync(fd):
+            real_fsync(fd)
+            events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+
+        def syncfs(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
+            self.assertEqual(self.path.read_bytes(), b"new job")
+            events.append("volume")
+            return 0
+
+        with patch("ctypes.CDLL") as libc, patch.object(os, "fsync", side_effect=sync):
+            libc.return_value.syncfs.side_effect = syncfs
+            self.assertEqual(self.publish(), self.path)
+        self.assertEqual(events, ["file", "volume", "directory"])
+
+    def test_file_sync_failure_keeps_original(self):
+        with patch.object(os, "fsync", side_effect=OSError("storage full")):
+            with self.assertRaisesRegex(AO.OwnerError, "Cannot save"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"prior job")
+        self.assertEqual(list(self.directory.iterdir()), [self.path])
+
+    def test_directory_sync_failure_stops_after_rename(self):
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertEqual(self.path.read_bytes(), b"new job")
+                raise OSError("directory flush failed")
+            self.assertEqual(self.path.read_bytes(), b"prior job")
+
+        with patch.object(os, "fsync", side_effect=sync) as flush:
+            with self.assertRaisesRegex(AO.OwnerError, "Stay in Linux"):
+                self.publish()
+            self.assertEqual(flush.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), b"new job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_syncfs_required_before_publication(self):
+        with patch("ctypes.CDLL", side_effect=OSError("unavailable")):
+            with self.assertRaisesRegex(AO.OwnerError, "No job was written"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"prior job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_volume_flush_failure_stops_handoff(self):
+        with patch("ctypes.CDLL") as libc:
+            libc.return_value.syncfs.return_value = -1
+            with self.assertRaisesRegex(AO.OwnerError, "Stay in Linux"):
+                self.publish()
+            libc.return_value.syncfs.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), b"new job")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_compare_all_bytes_after_volume_flush(self):
+        def changed(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
+            self.assertEqual(self.path.read_bytes(), b"new job")
+            self.path.write_bytes(b"new job ")
+            return 0
+
+        with patch("ctypes.CDLL") as libc:
+            libc.return_value.syncfs.side_effect = changed
+            with self.assertRaisesRegex(AO.OwnerError, "saved job differs"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"new job ")
+
+
 class RecoveryEnrolSecurityTests(unittest.TestCase):
     """End-to-end tests of aurora-stage1-enrol.sh + aurora-auth-pty.sh over real Linux PTYs."""
 
@@ -733,16 +851,19 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
         self.assertIn("Mach-O", help_result.stdout)
         with tempfile.TemporaryDirectory() as td:
             h = self._make_harness(Path(td), expected_pass="unused")
-            # The job requests compression. Raw objects must still use raw
-            # entry arguments without passing compression to kmutil.
+            # The job requests compression, so it plans a compressed Mach-O.
+            # A raw object comes without that job and gets raw entry arguments
+            # without passing compression to kmutil.
             for raw in (False, True):
                 with self.subTest(raw=raw):
                     command = [
-                        "sh", str(ENROL_SCRIPT), "--dry-run", "--esp-job", str(h["job"]),
+                        "sh", str(ENROL_SCRIPT), "--dry-run",
                         "--volume", str(h["vol"]), "--object", str(h["stage1"]),
                     ]
                     if raw:
-                        command.append("--raw")
+                        command += ["--owner", "alice", "--compress", "--raw"]
+                    else:
+                        command += ["--esp-job", str(h["job"])]
                     result = subprocess.run(
                         command, env=h["env"], check=True, capture_output=True, text=True,
                         stdin=subprocess.DEVNULL, timeout=10,
@@ -752,6 +873,42 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
                     compression = "" if raw else " --compress"
                     expected = f'configure-boot -c {h["stage1"]}{mode} -v {h["vol"]}{compression}'
                     self.assertEqual(line[line.index("configure-boot"):], expected)
+
+    def test_compressed_job_refuses_a_raw_plan(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            h = self._make_harness(tmp, expected_pass="unused")
+            fixtures = [("first object", h["stage1"], h["job"])]
+            second = tmp / "stage1-second.macho"
+            second.write_bytes(b"SECOND_STAGE1_TEST_PAYLOAD")
+            second_job = tmp / "esp-second" / "stage1-job.json"
+            second_job.parent.mkdir()
+            second_job.write_text(json.dumps(AO.validate_stage1_job({
+                "schema_version": AO.JOB_SCHEMA_VERSION,
+                "volume_group_uuid": VGID_J413,
+                "volume_name": "Aurora Fedora Remix",
+                "owner_username": "alice",
+                "owner_uuid": UID_ALICE,
+                "stage1_object": second.name,
+                "stage1_sha256": hashlib.sha256(second.read_bytes()).hexdigest(),
+                "compress": True,
+            }), indent=2, sort_keys=True) + "\n")
+            fixtures.append(("second object", second, second_job))
+            for name, stage1, job in fixtures:
+                for flags in (["--raw"], ["--raw", "--compress"]):
+                    with self.subTest(fixture=name, flags=flags):
+                        before = job.read_bytes()
+                        result = subprocess.run(
+                            ["sh", str(ENROL_SCRIPT), "--dry-run", "--esp-job", str(job),
+                             "--volume", str(h["vol"]), "--object", str(stage1), *flags],
+                            env=h["env"], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, timeout=10,
+                        )
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("--raw conflicts", result.stdout + result.stderr)
+                        self.assertNotIn("configure-boot", result.stdout + result.stderr)
+                        self.assertEqual(job.read_bytes(), before)
 
     def test_unpaired_recovery_opens_startup_disk_without_an_enrolment_prompt(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1169,6 +1326,17 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
                         bputil_flags="-nc",
                         compress=True,
                     )
+                    if sys.platform == "linux":
+                        with patch("ctypes.CDLL") as libc, patch("builtins.print") as output:
+                            libc.return_value.syncfs.return_value = -1
+                            with self.assertRaisesRegex(ug.Stop, "Stay in Linux"):
+                                u.stage_owner_job(
+                                    stage1_object="stage1.macho",
+                                    stage1_sha256="b" * 64,
+                                    bputil_flags="-nc",
+                                    compress=True,
+                                )
+                            output.assert_not_called()
                 finally:
                     AO.discover_volume_group_owners = orig_discover
             finally:
@@ -1180,6 +1348,398 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
             self.assertEqual(job["volume_group_uuid"], VGID_J413)
             self.assertEqual(job["stage1_sha256"], "b" * 64)
             self.assertNotIn("password", json.dumps(job).lower())
+
+
+
+class Stage1JobCompressionTests(unittest.TestCase):
+    """A later publication must not silently drop compression from the same object's job."""
+
+    FIXTURES = (
+        ("padded object A", "stage1-a.macho", "c" * 64),
+        ("padded object B", "stage1-b.macho", "d" * 64),
+    )
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("aurora_upgrade_mod", str(UPGRADE_SCRIPT))
+        spec = importlib.util.spec_from_loader("aurora_upgrade_mod", loader)
+        self.ug = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.ug)
+        fake = FakeApfuse()
+        _add_isc(fake, "/dev/nvme0n1p1", VGID_J413, active=True)
+        _add_macos_container(
+            fake,
+            "/dev/nvme0n1p2",
+            VGID_J413_MACOS,
+            encrypted_data=True,
+            admin_plist={"alice": {"GeneratedUID": UID_ALICE, "RealName": "Alice"}},
+            crypto_plist={UID_ALICE: {"ShortName": "alice", "FullName": "Alice"}},
+        )
+        _add_stub_container(
+            fake,
+            "/dev/nvme0n1p3",
+            VGID_J413,
+            admin_plist={"alice": {"GeneratedUID": UID_ALICE}},
+        )
+        self.fake = fake
+        orig_discover = AO.discover_volume_group_owners
+        patches = {
+            "_default_run": fake.run,
+            "discover_volume_group_owners": lambda *a, **kw: orig_discover(*a, run=fake.run, **kw),
+            "discover_live_partitions": lambda *a, **kw: ("/dev/nvme0n1p1", ["/dev/nvme0n1p2", "/dev/nvme0n1p3"]),
+            "find_stub_device": lambda *a, **kw: "/dev/nvme0n1p3",
+        }
+        for name, value in patches.items():
+            original = getattr(AO, name)
+            setattr(AO, name, value)
+            self.addCleanup(setattr, AO, name, original)
+        orig_parts = self.ug.partitions
+        self.ug.partitions = lambda: [
+            ("/dev/nvme0n1p1", self.ug.ISC_TYPE),
+            ("/dev/nvme0n1p2", self.ug.APFS_TYPE),
+            ("/dev/nvme0n1p3", self.ug.APFS_TYPE),
+        ]
+        self.addCleanup(setattr, self.ug, "partitions", orig_parts)
+
+    def _stage(self, obj: str, sha: str) -> None:
+        """Present the object in the stub System volume for writers that read it back."""
+        self.fake.walks[("/dev/nvme0n1p3", 1)] = [
+            f"/Finish Installation.app/Contents/Resources/{obj}"
+            f"\tf\t0644\t0\t80\t1\t123\t0\t0\t0\t8\t{sha.lower()}"
+        ]
+
+    def _owner_cli(self, esp: Path, obj: str, sha: str, compress: bool) -> Path:
+        self._stage(obj, sha)
+        argv = [
+            "--volume-group", VGID_J413, "stage-job", "--esp-dir", str(esp),
+            "--volume-name", "Aurora Fedora Remix", "--owner", "alice",
+            "--stage1-object", obj, "--stage1-sha256", sha,
+        ]
+        if compress:
+            argv.append("--compress")
+        with open(os.devnull, "w") as quiet:
+            old = sys.stdout
+            sys.stdout = quiet
+            try:
+                self.assertEqual(AO.main(argv), 0)
+            finally:
+                sys.stdout = old
+        return esp / "stage1-job.json"
+
+    def _upgrade(self, esp: Path, obj: str, sha: str, compress: bool) -> Path:
+        self._stage(obj, sha)
+        u = object.__new__(self.ug.Upgrade)
+        u.stub = "/dev/nvme0n1p3"
+        u.isc = "/dev/nvme0n1p1"
+        u.group = VGID_J413
+        u.name = "Aurora Fedora Remix"
+        u.apfuse = "apfuse"
+        u.requested_owner = "alice"
+        u.esp_dir = str(esp)
+        with open(os.devnull, "w") as quiet:
+            old = sys.stdout
+            sys.stdout = quiet
+            try:
+                return Path(u.stage_owner_job(stage1_object=obj, stage1_sha256=sha, compress=compress))
+            finally:
+                sys.stdout = old
+
+    def _writers(self):
+        return (
+            ("aurora-owner stage-job", self._owner_cli, AO.OwnerError),
+            ("aurora-upgrade stage_owner_job", self._upgrade, self.ug.Stop),
+        )
+
+    def test_uncompressed_republication_keeps_the_compressed_job(self):
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, sha in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    job = publish(esp, obj, sha, True)
+                    before = job.read_bytes()
+                    with self.assertRaises(refusal) as ctx:
+                        publish(esp, obj, sha, False)
+                    self.assertIn("--compress", str(ctx.exception))
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(sorted(p.name for p in esp.iterdir()), ["stage1-job.json"])
+                    self.assertIs(AO.read_stage1_job(job)["compress"], True)
+
+                    # Publishing the same object with compression again still works.
+                    publish(esp, obj, sha.upper(), True)
+                    self.assertIs(AO.read_stage1_job(job)["compress"], True)
+
+    def test_temporary_empty_directory_during_prior_read_cannot_drop_compression(self):
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, digest in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    saved = Path(td) / "saved"
+                    job = publish(esp, obj, digest, True)
+                    before = job.read_bytes()
+                    inode = job.stat().st_ino
+                    read = AO.read_stage1_job
+
+                    def during_swap(path, **kwargs):
+                        esp.rename(saved)
+                        esp.mkdir()
+                        try:
+                            return read(path, **kwargs)
+                        finally:
+                            esp.rmdir()
+                            saved.rename(esp)
+
+                    with patch.object(AO, "read_stage1_job", during_swap):
+                        with self.assertRaisesRegex(refusal, "--compress"):
+                            publish(esp, obj, digest, False)
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(job.stat().st_ino, inode)
+                    publish(esp, obj, digest, True)
+
+    def test_prior_read_refuses_a_symlink_or_pipe(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                esp.mkdir()
+                job = esp / "stage1-job.json"
+                _, obj, digest = self.FIXTURES[0]
+                job.symlink_to("missing")
+                with self.assertRaisesRegex(refusal, "Cannot read the existing"):
+                    publish(esp, obj, digest, False)
+                self.assertTrue(job.is_symlink())
+                job.unlink()
+                os.mkfifo(job)
+                with self.assertRaisesRegex(refusal, "Cannot read the existing"):
+                    publish(esp, obj, digest, False)
+                self.assertTrue(job.is_fifo())
+
+    def test_transient_read_error_keeps_previous_job(self):
+        import errno
+        from unittest.mock import patch
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, digest in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    job = publish(esp, obj, digest, True)
+                    before = job.read_bytes()
+                    inode = job.stat().st_ino
+                    original = os.open
+                    failed = []
+
+                    def one_error(path, flags, *args, **kwargs):
+                        if path == job.name and not failed:
+                            self.assertTrue(os.path.samestat(os.fstat(kwargs["dir_fd"]), esp.stat()))
+                            failed.append(path)
+                            raise OSError(errno.EIO, "simulated read failure")
+                        return original(path, flags, *args, **kwargs)
+
+                    with patch.object(os, "open", one_error):
+                        with self.assertRaisesRegex(refusal, "simulated read failure"):
+                            publish(esp, obj, digest, False)
+                    self.assertEqual(failed, [job.name])
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(job.stat().st_ino, inode)
+                    self.assertEqual(list(esp.iterdir()), [job])
+                    with self.assertRaisesRegex(refusal, "--compress"):
+                        publish(esp, obj, digest, False)
+                    publish(esp, obj, digest, True)
+                    self.assertTrue(AO.read_stage1_job(job)["compress"])
+
+    def test_other_objects_and_added_compression_still_publish(self):
+        for writer, publish, _ in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                (obj, sha), (other, other_sha) = ((f[1], f[2]) for f in self.FIXTURES)
+                job = publish(esp, obj, sha, False)
+                self.assertIs(AO.read_stage1_job(job)["compress"], False)
+                # A legacy uncompressed job can gain compression.
+                publish(esp, obj, sha, True)
+                self.assertIs(AO.read_stage1_job(job)["compress"], True)
+                # A different object (or digest) keeps its own mode.
+                publish(esp, other, other_sha, False)
+                self.assertEqual(AO.read_stage1_job(job)["stage1_object"], other)
+                publish(esp, other, sha, True)
+                publish(esp, other, other_sha, False)
+                self.assertIs(AO.read_stage1_job(job)["compress"], False)
+                # An unreadable previous job has no mode to keep.
+                job.write_text("not json")
+                publish(esp, obj, sha, False)
+                self.assertIs(AO.read_stage1_job(job)["compress"], False)
+
+
+    def test_directory_creation_failure_is_a_writer_error(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                esp.write_bytes(b"occupied")
+                _, obj, sha = self.FIXTURES[0]
+                with self.assertRaisesRegex(refusal, "Cannot save the job at"):
+                    publish(esp, obj, sha, True)
+                self.assertEqual(esp.read_bytes(), b"occupied")
+                self.assertEqual(list(Path(td).iterdir()), [esp])
+
+    def test_identical_bytes_on_replacement_volume_do_not_verify(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                saved = Path(td) / "saved"
+                _, obj, sha = self.FIXTURES[0]
+                original_open = Path.open
+
+                def swap(path, *args, **kwargs):
+                    if path == esp / "stage1-job.json" and not saved.exists():
+                        esp.rename(saved)
+                        esp.mkdir()
+                        shutil.copyfile(saved / path.name, path)
+                    return original_open(path, *args, **kwargs)
+
+                with patch.object(Path, "open", swap):
+                    with self.assertRaisesRegex(refusal, "Stay in Linux"):
+                        publish(esp, obj, sha, True)
+                self.assertEqual((esp / "stage1-job.json").read_bytes(),
+                                 (saved / "stage1-job.json").read_bytes())
+
+    def test_directory_replaced_after_check_never_receives_the_job(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                saved = Path(td) / "saved"
+                _, obj, sha = self.FIXTURES[0]
+                check = AO.refuse_dropped_compression
+
+                def swap(dest, payload, dfd):
+                    check(dest, payload, dfd)
+                    esp.rename(saved)
+                    esp.mkdir()
+                    dest.write_bytes(b"other volume")
+
+                with patch.object(AO, "refuse_dropped_compression", swap):
+                    with self.assertRaisesRegex(refusal, "Cannot save the job at"):
+                        publish(esp, obj, sha, True)
+                self.assertEqual((esp / "stage1-job.json").read_bytes(), b"other volume")
+                self.assertEqual(list(saved.iterdir()), [])
+
+    def test_overlapping_writer_is_busy_and_retries_cleanly(self):
+        # Issue #565: a writer paused after its previous-job check must not let
+        # another writer publish underneath it. Cover both writer orders.
+        from unittest.mock import patch
+        writers = self._writers()
+        for first_name, first, first_refusal in writers:
+            for second_name, second, second_refusal in writers:
+                for fixture, obj, sha in self.FIXTURES:
+                    with self.subTest(first=first_name, second=second_name, fixture=fixture), \
+                            tempfile.TemporaryDirectory() as td:
+                        esp = Path(td) / "esp"
+                        job = first(esp, obj, sha, False)
+                        original = AO.refuse_dropped_compression
+                        overlapped = []
+
+                        def check_then_overlap(dest, payload, dfd):
+                            original(dest, payload, dfd)
+                            if overlapped:
+                                return
+                            with self.assertRaises(second_refusal) as ctx:
+                                second(esp, obj, sha, True)
+                            overlapped.append(str(ctx.exception))
+
+                        with patch.object(AO, "refuse_dropped_compression", check_then_overlap):
+                            first(esp, obj, sha, False)
+                        self.assertEqual(len(overlapped), 1)
+                        self.assertIn("Another Stage 1 job writer", overlapped[0])
+                        self.assertIn("not changed", overlapped[0])
+                        # The busy writer reported no success; the job is the first writer's.
+                        self.assertIs(AO.read_stage1_job(job)["compress"], False)
+                        self.assertEqual(sorted(p.name for p in esp.iterdir()), ["stage1-job.json"])
+
+                        # A fresh retry succeeds, and later omission is refused.
+                        second(esp, obj, sha, True)
+                        self.assertIs(AO.read_stage1_job(job)["compress"], True)
+                        before = job.read_bytes()
+                        with self.assertRaisesRegex(first_refusal, "--compress"):
+                            first(esp, obj, sha, False)
+                        self.assertEqual(job.read_bytes(), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_writer_lock_covers_volume_flush_and_readback(self):
+        for writer, publish, _ in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                _, obj, sha = self.FIXTURES[0]
+                events = []
+                original_open = Path.open
+
+                def check_busy(phase):
+                    with self.assertRaisesRegex(AO.OwnerError, "Another Stage 1 job writer"):
+                        with AO.stage1_job_writer_lock(esp):
+                            self.fail("writer lock released before " + phase)
+                    events.append(phase)
+
+                def flush(fd):
+                    check_busy("flush")
+                    return 0
+
+                def observe(path, *args, **kwargs):
+                    if events and path == esp / "stage1-job.json":
+                        check_busy("readback")
+                    return original_open(path, *args, **kwargs)
+
+                with patch("ctypes.CDLL") as libc, patch.object(Path, "open", observe):
+                    libc.return_value.syncfs.side_effect = flush
+                    job = publish(esp, obj, sha, True)
+                self.assertEqual(events, ["flush", "readback"])
+                with AO.stage1_job_writer_lock(esp):
+                    self.assertTrue(AO.read_stage1_job(job)["compress"])
+
+    def test_lock_is_released_after_a_failed_publication(self):
+        import errno
+        from unittest.mock import patch
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, sha in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    job = publish(esp, obj, sha, False)
+                    before = job.read_bytes()
+
+                    def failing_replace(*args, **kwargs):
+                        raise OSError(errno.EIO, "simulated replace failure")
+
+                    with patch.object(AO.os, "replace", failing_replace):
+                        with self.assertRaises(Exception) as ctx:
+                            publish(esp, obj, sha, True)
+                    self.assertIn("simulated replace failure", str(ctx.exception))
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(sorted(p.name for p in esp.iterdir()), ["stage1-job.json"])
+                    # The failed writer released the lock: the next one is not busy.
+                    publish(esp, obj, sha, True)
+                    self.assertIs(AO.read_stage1_job(job)["compress"], True)
+
+    def test_writer_in_another_process_holds_the_lock(self):
+        holder = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                obj, sha = self.FIXTURES[0][1], self.FIXTURES[0][2]
+                job = publish(esp, obj, sha, False)
+                before = job.read_bytes()
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", holder, str(esp)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "held")
+                    with self.assertRaisesRegex(refusal, "Another Stage 1 job writer"):
+                        publish(esp, obj, sha, True)
+                    self.assertEqual(job.read_bytes(), before)
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=30)
+                    proc.stdout.close()
+                publish(esp, obj, sha, True)
+                self.assertIs(AO.read_stage1_job(job)["compress"], True)
 
 
 if __name__ == "__main__":

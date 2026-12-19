@@ -97,6 +97,7 @@
         else { throw NativeAPFSError.changedLayout }
         try platform.verifyPartition(target, current.disk)
         let arguments = try buildArguments(before)
+        try Task.checkCancellation()
         var commandError: (any Error)?
         do { try platform.command(arguments) } catch { commandError = error }
         let after = try platform.snapshot()

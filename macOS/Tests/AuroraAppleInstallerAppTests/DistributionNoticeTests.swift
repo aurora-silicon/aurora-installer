@@ -39,9 +39,16 @@
       let resources = Self.packageRoot.appendingPathComponent("Resources")
       let images = try FileManager.default.contentsOfDirectory(atPath: resources.path)
         .filter { $0.hasSuffix(".png") || $0.hasSuffix(".svg") }
-      XCTAssertEqual(Set(images), ["AuroraLogo.png", "KDE-Desktop.png", "GNOME-Desktop.png"])
+      XCTAssertEqual(
+        Set(images),
+        [
+          "AuroraLogo.png", "KDE-Desktop.png", "GNOME-Desktop.png",
+          "Omarchy-Desktop.png", "Omarchy-Desktop-dark.png",
+        ])
       let manifest = try Self.brandManifest()
-      for screenshot in ["KDE-Desktop.png", "GNOME-Desktop.png"] {
+      for screenshot in [
+        "KDE-Desktop.png", "GNOME-Desktop.png", "Omarchy-Desktop.png", "Omarchy-Desktop-dark.png",
+      ] {
         XCTAssertNotNil(manifest[screenshot]?["license"], screenshot)
         XCTAssertNotNil(manifest[screenshot]?["attribution"], screenshot)
       }

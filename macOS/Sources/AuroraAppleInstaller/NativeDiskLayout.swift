@@ -35,6 +35,10 @@
       public let recognized: Bool
       /// Only the startup container an unfinished installation left.
       public let partial: Bool
+      /// A Linux data partition can belong to a system in another region.
+      public let hasStartupVolume: Bool
+      /// Derived from the first partition's type, independent of its name.
+      public let startsWithEFI: Bool
       /// The macOS that is running now.
       public let isRunningMacOS: Bool
       /// The partitions in this region, in disk order. Erase deletes exactly
@@ -52,7 +56,9 @@
         kind: Kind, identifier: String? = nil, uuid: String? = nil, offsetBytes: UInt64,
         lengthBytes: UInt64, name: String, freeBytes: UInt64? = nil,
         systemVolumeUUID: String? = nil, recognized: Bool = false, partial: Bool = false,
-        isRunningMacOS: Bool = false, memberUUIDs: [String] = [], eraseRefusal: String? = nil
+        hasStartupVolume: Bool = true, startsWithEFI: Bool = false, isRunningMacOS: Bool = false,
+        memberUUIDs: [String] = [],
+        eraseRefusal: String? = nil
       ) {
         self.memberUUIDs = memberUUIDs
         self.eraseRefusal = eraseRefusal
@@ -66,6 +72,8 @@
         self.systemVolumeUUID = systemVolumeUUID
         self.recognized = recognized
         self.partial = partial
+        self.hasStartupVolume = hasStartupVolume
+        self.startsWithEFI = startsWithEFI
         self.isRunningMacOS = isRunningMacOS
       }
 
@@ -163,7 +171,8 @@
                 freeBytes: facts?.free))
           }
         case "EFI", "Linux Filesystem":
-          // Linux partitions with no startup container of their own.
+          // Linux partitions with no startup container of their own: not an
+          // installation, whatever the EFI partition is called.
           var end = part.end
           while index < rows.count, let next = rows[index].partition,
             ["EFI", "Linux Filesystem"].contains(next.type)
@@ -175,7 +184,8 @@
             Region(
               kind: .linux, identifier: part.identifier, uuid: part.uuid,
               offsetBytes: part.offset, lengthBytes: end - part.offset,
-              name: part.name.isEmpty ? "Linux" : part.name))
+              name: part.name.isEmpty ? "Linux" : part.name, hasStartupVolume: false,
+              startsWithEFI: part.type == "EFI"))
         default:
           regions.append(
             Region(

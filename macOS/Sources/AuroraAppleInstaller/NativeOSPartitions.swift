@@ -15,7 +15,16 @@
       let fatLabel: String?
       let volumeID: String?
     }
+    /// The filesystem IDs every copy of the payload's images carries, when
+    /// the payload's first boot can give an installation its own instead
+    /// (`aurora_install_ids`, see NativeInstallIDs).
+    struct ImageIDs: Codable, Equatable, Sendable {
+      let espSerial: String
+      let bootUUID: String
+      let rootUUID: String
+    }
     let parts: [Part]
+    let installIDs: ImageIDs?
 
     init(metadata: Data, available: UInt64) throws {
       guard let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
@@ -74,6 +83,22 @@
             fatLabel: index == 0 ? fatLabel : nil, volumeID: volumeID))
       }
       parts = result
+      installIDs = try Self.imageIDs(template["aurora_install_ids"], volumeID: result[0].volumeID)
+    }
+
+    static func imageIDs(_ value: Any?, volumeID: String?) throws -> ImageIDs? {
+      guard let value else { return nil }
+      let uuid = #"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z"#
+      guard let fields = value as? [String: Any], fields.count == 4,
+        fields["kind"] as? String == NativeInstallIDs.kind,
+        let serial = fields["esp_serial"] as? String,
+        serial.range(of: #"\A[0-9A-F]{4}-[0-9A-F]{4}\z"#, options: .regularExpression) != nil,
+        let boot = fields["boot_uuid"] as? String, let root = fields["root_uuid"] as? String,
+        boot.range(of: uuid, options: .regularExpression) != nil,
+        root.range(of: uuid, options: .regularExpression) != nil, boot != root,
+        let volumeID, NativeInstallIDs.serial(volumeID: volumeID) == serial
+      else { throw NativeOSPartitionError.invalidMetadata }
+      return ImageIDs(espSerial: serial, bootUUID: boot, rootUUID: root)
     }
   }
 
@@ -113,6 +138,7 @@
           defer { errors.cancel() }
           let exited = DispatchSemaphore(value: 0)
           process.terminationHandler = { _ in exited.signal() }
+          try Task.checkCancellation()
           let log = InstallerProcessLog.begin(executable, arguments)
           do { try process.run() } catch {
             log?.failed("Couldn't start")
@@ -261,6 +287,7 @@
             saved.end <= end, let live = current.partitions.first(where: { $0.uuid == saved.uuid }),
             NativeESPLabelAdmission.matches(live, saved: saved, label: part.fatLabel)
           else { throw NativeOSPartitionError.changedLayout }
+          try platform.disks.verifyPartition(live, current.disk)
           created.append(live)
           expected.partitions.append(live)
           expected.partitions.sort { $0.offset < $1.offset }
@@ -285,6 +312,9 @@
         try file.publishEvidence(encode(expected), identifier: intent)
         let lease = try file.leaseForChild()
         defer { try? lease.close() }
+        // Resolve again after the snapshot and journal work, just before diskutil.
+        try platform.disks.verifyPartition(predecessor, current.disk)
+        try Task.checkCancellation()
         try platform.command(
           "/usr/sbin/diskutil",
           [
@@ -308,7 +338,14 @@
         if let label = part.fatLabel {
           try Task.checkCancellation()
           var arguments = ["-F", "32", "-v", label]
-          if let volumeID = part.volumeID { arguments += ["-I", volumeID] }
+          if layout.installIDs != nil {
+            // This installation's own serial; its first boot rewrites the
+            // image's serial to it (NativeInstallIDs).
+            let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
+            arguments += ["-I", own.newfsVolumeID]
+          } else if let volumeID = part.volumeID {
+            arguments += ["-I", volumeID]
+          }
           arguments.append("/dev/r" + new.identifier)
           try platform.command("/sbin/newfs_msdos", arguments, lease)
           after = try platform.disks.snapshot()
@@ -316,6 +353,7 @@
             formatted.identifier == new.identifier, formatted.type == new.type,
             formatted.offset == new.offset, formatted.size == new.size
           else { throw NativeOSPartitionError.changedLayout }
+          try platform.disks.verifyPartition(formatted, after.disk)
           remainder = after
           remainder.partitions.removeAll { $0.uuid == new.uuid }
           guard

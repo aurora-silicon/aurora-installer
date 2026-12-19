@@ -1226,7 +1226,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let identity = try requireMatchingJobDevice(snapshot)
     let transcript = try AppleInstallerTrustCore().validateEngineTranscript(bytes)
     let progress = try InstallerExecutionProgress(observing: identity, transcript: transcript)
-    return Self.completionDisplay(progress, installConf: handoff)
+    return Self.completionDisplay(
+      progress, installConf: handoff, warnings: snapshot.warnings ?? [])
   }
 
   private func retryPendingRecovery(
@@ -1424,7 +1425,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     try pendingStore.clear()
     discardDownloadsIfFinished(progress.nextAction)
-    return Self.completionDisplay(progress, installConf: installConf)
+    return Self.completionDisplay(
+      progress, installConf: installConf, warnings: jobContext.warnings)
   }
 
   /// Stages the approved Reset plan's Stage 1 for its installation. The helper
@@ -1733,10 +1735,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   static func completionDisplay(
     _ progress: InstallerExecutionProgress,
-    installConf: InstallConfHandoff = .recorded
+    installConf: InstallConfHandoff = .recorded,
+    warnings: [String] = []
   ) -> CompletionDisplay {
     let handoff: HandoffDisplay?
-    let warning = PlainLanguage.installConfWarning(installConf)
+    let warning = PlainLanguage.completionWarning(installConf: installConf, warnings: warnings)
     switch progress.nextAction {
     case .enterRecovery:
       handoff = HandoffDisplay(
@@ -1759,7 +1762,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       headline: progress.nextAction == .verifyInstalledSystem
         ? PlainLanguage.doneHeadline : PlainLanguage.recoveryHeadline,
       subheadline: PlainLanguage.nextActionMessage(
-        progress.nextAction, installConf: installConf),
+        progress.nextAction, installConf: installConf, warnings: warnings),
       verified: PlainLanguage.doneVerifiedRows,
       handoff: handoff
     )

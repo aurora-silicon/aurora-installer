@@ -499,6 +499,26 @@
             member: MachOBootObject.customStage2FileName, path: plan.stage2Path,
             identity: identity))
       }
+      if let image = parts.layout.installIDs {
+        let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
+        let document = try own.document(
+          image: image, bootPartitionUUID: parts.partitions[1].uuid,
+          rootPartitionUUID: parts.partitions[2].uuid)
+        let identity: NativeStubFileIdentity
+        if try file.containsEvidence(NativeInstallIDs.receiptName) {
+          identity = try JSONDecoder().decode(
+            NativeStubFileIdentity.self, from: file.readEvidence(NativeInstallIDs.receiptName))
+          guard identity.bytes == document.count,
+            identity.sha256 == NativeStubFileStore.hash(document),
+            try espStore.identity(NativeInstallIDs.path, maximum: document.count) == identity
+          else { throw NativeHandoffValidationError.changedContent }
+        } else {
+          identity = try await espStore.data(document, at: NativeInstallIDs.path)
+          try file.publishEvidence(Self.encode(identity), identifier: NativeInstallIDs.receiptName)
+        }
+        entries.append(
+          Entry(member: NativeInstallIDs.member, path: NativeInstallIDs.path, identity: identity))
+      }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {
         proxyMarkerIdentity = try await espStore.data(Data(), at: AuraProxyMarker.fileName)

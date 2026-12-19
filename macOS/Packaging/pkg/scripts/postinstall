@@ -3,7 +3,7 @@
 # as a system LaunchDaemon so the app can reach it immediately — no Login Items,
 # no reboot, no per-user approval.
 set -u
-# build-pkg.sh ships Packaging/identity.conf beside this script.
+# build-developer-pkg.sh ships Packaging/identity.conf beside this script.
 source "$(dirname "$0")/identity.conf" || exit 1
 PLIST="/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 LABEL="$INSTALLER_HELPER_IDENTIFIER"
@@ -66,8 +66,22 @@ secure_helper() {
 }
 
 if [[ -f "$PLIST" ]]; then
-  /usr/sbin/chown root:wheel "$PLIST"
-  /bin/chmod 0644 "$PLIST"
+  # Keep the existing registration until the installed job names the
+  # expected helper and both files are ready for launchd.
+  if [[ -L "$PLIST" ]]; then
+    echo "postinstall: daemon plist is a symbolic link: $PLIST" >&2
+    exit 1
+  fi
+  "$CHOWN" -h root:wheel "$PLIST" && "$CHMOD" 0644 "$PLIST" || {
+    echo "postinstall: could not set root:wheel 0644 on $PLIST" >&2
+    exit 1
+  }
+  if ! installed_label=$("$PLIST_BUDDY" -c 'Print :Label' "$PLIST") ||
+    ! installed_program=$("$PLIST_BUDDY" -c 'Print :Program' "$PLIST") ||
+    [[ $installed_label != "$LABEL" || $installed_program != "$HELPER" ]]; then
+    echo "postinstall: $PLIST must register $LABEL with Program $HELPER" >&2
+    exit 1
+  fi
   secure_helper "$HELPER" || exit 1
   # Replace any stale registration, then load fresh. A daemon that fails to
   # load leaves the app unable to reach its privileged helper, so surface the

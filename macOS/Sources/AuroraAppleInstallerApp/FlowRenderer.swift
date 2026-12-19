@@ -368,7 +368,7 @@
         }
       }
       .padding(5)
-      .frame(width: 200)
+      .frame(width: 240)
       .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
       .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(InstallerTheme.text.opacity(0.12)))
       .shadow(color: .black.opacity(0.18), radius: 12, y: 6)

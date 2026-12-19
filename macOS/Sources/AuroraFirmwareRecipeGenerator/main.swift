@@ -6,7 +6,7 @@ import Foundation
 //
 //   AuroraFirmwareRecipeGenerator RECIPE OUTPUT
 //     the Neo's sealed recipe (pinned below)
-//   AuroraFirmwareRecipeGenerator speaker-tuning|radio-firmware|isp-ane INDEX OUTPUT RECIPE...
+//   AuroraFirmwareRecipeGenerator speaker-tuning|radio-firmware|isp-ane|display-calibration INDEX OUTPUT RECIPE...
 //     a restore image list (index pinned below) and every recipe it names,
 //     each checked against the index
 let arguments = CommandLine.arguments
@@ -17,9 +17,13 @@ let digest = "8193e36665cecc69b8e0bab16bc9310586f861dfd034d0b5ffb643c5ddf44d01"
 /// Wi-Fi firmware is read from.
 /// SHA-256 of Resources/isp-ane/index.json: the stub restore images camera ANE
 /// networks (ispane.afpp) are read from.
+/// SHA-256 of Resources/display-calibration/index.json: the stub restore
+/// images per-model display calibration tables are read from.
 let radioFirmwareIndexDigest = "eb1d2d606a11c3f02494ead0b67d262323ea9c468b97e71ed8b2efcabc4d49a5"
 let speakerTuningIndexDigest = "647877c624aaf72ed650b57d389bd6b71c26a81b9e696531c97e6c9d01c5ccff"
 let ispANEIndexDigest = "6fa792ad7cb72358ae1457def74a65a28d0cfbf38e9ed07bfa102f5c890087ce"
+let displayCalibrationIndexDigest =
+  "1b5900ef4f48eb3d07f34fe38837d0b2196999086db6fd7ab2fbd84c36df1273"
 
 func sha256(_ bytes: Data) -> String {
   SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -36,6 +40,9 @@ do {
     "speaker-tuning": (speakerTuningIndexDigest, "EmbeddedSpeakerTuningRecipes", "AID"),
     "radio-firmware": (radioFirmwareIndexDigest, "EmbeddedRadioFirmwareRecipes", ""),
     "isp-ane": (ispANEIndexDigest, "EmbeddedISPANERecipes", ""),
+    "display-calibration": (
+      displayCalibrationIndexDigest, "EmbeddedDisplayCalibrationRecipes", ""
+    ),
   ]
   if arguments.count >= 4, let kind = indexes[arguments[1]] {
     let index = try read(arguments[2], maximum: 1_048_576)
