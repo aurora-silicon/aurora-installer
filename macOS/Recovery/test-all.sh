@@ -38,3 +38,9 @@ compile_run stage2-check Sources/RecoveryStage2Check.swift Tests/RecoveryStage2C
 compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Sources/RecoveryDirectorySwap.swift Tests/RecoveryDirectorySwapCheck.swift
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
 compile_run macos-removal Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
+compile_run restore-image-key -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCheck.swift
+compile_run restore-image-key-cryptokit -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCryptoKitCheck.swift
+# Built for the app's oldest recoveryOS (Package.swift: macOS 13) so the same
+# binary can be run there by hand; CI keeps it with the Recovery evidence.
+xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tools/RestoreImageKeyTool.swift -o "$out/aurora-restore-key"
+Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
