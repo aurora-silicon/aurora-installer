@@ -1288,6 +1288,77 @@ class DracutInitramfs(unittest.TestCase):
                 self.assertEqual(check(hostonly="yes"), 255)
 
 
+    def test_install_walks_stdlib_and_distinct_platstdlib(self):
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "module-setup.sh")
+        with tempfile.TemporaryDirectory() as d:
+            python = os.path.join(d, "python")
+            with open(python, "w") as f:
+                f.write("""#!/bin/bash
+if [[ $* == *platstdlib* ]]; then
+  printf '%s\n' "$PLATSTDLIB"
+else
+  printf '%s\n' "$STDLIB"
+fi
+""")
+            os.chmod(python, 0o755)
+            stdlib = os.path.join(d, "stdlib")
+            platstdlib = os.path.join(d, "platstdlib")
+            libdir = os.path.join(d, "lib")
+            prefix = os.path.join(d, "prefix")
+            for path in (stdlib, platstdlib, libdir, prefix):
+                os.makedirs(path)
+            for name in ("site.py", "os.py"):
+                with open(os.path.join(stdlib, name), "w") as f:
+                    f.write("# stdlib\n")
+            with open(os.path.join(platstdlib, "archive.so"), "w") as f:
+                f.write("native\n")
+            for name in ("aurora_whole_disk.py", "apfs_ro.py"):
+                with open(os.path.join(libdir, name), "w") as f:
+                    f.write("# tool\n")
+            with open(module) as f:
+                script = f.read()
+            script = script.replace("@PYTHON@", python)
+            script = script.replace("@LIBDIR@", libdir).replace("@PREFIX@", prefix)
+            script_path = os.path.join(d, "module-setup.sh")
+            with open(script_path, "w") as f:
+                f.write(script)
+            installed = os.path.join(d, "installed.txt")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            with open(os.path.join(bin_dir, "ldd"), "w") as f:
+                f.write("#!/bin/bash\nexit 0\n")
+            os.chmod(os.path.join(bin_dir, "ldd"), 0o755)
+
+            def install(stdlib_path, platstdlib_path):
+                with open(installed, "w"):
+                    pass
+                wrapper = """set -eu
+inst_multiple() { return 0; }
+inst_simple() { printf '%s\n' "$1" >> "$INSTALLED"; }
+inst_hook() { return 0; }
+source "$MODULE"
+install
+"""
+                env = dict(
+                    os.environ, STDLIB=stdlib_path, PLATSTDLIB=platstdlib_path,
+                    INSTALLED=installed, MODULE=script_path, moddir=os.path.join(d, "modules"),
+                    initdir=os.path.join(d, "initrd"),
+                    PATH=bin_dir + os.pathsep + os.environ["PATH"])
+                result = subprocess.run(
+                    ["bash", "-c", wrapper], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with open(installed) as f:
+                    return f.read().splitlines()
+
+            separate = install(stdlib, platstdlib)
+            self.assertIn(os.path.join(stdlib, "site.py"), separate)
+            self.assertIn(os.path.join(stdlib, "os.py"), separate)
+            self.assertIn(os.path.join(platstdlib, "archive.so"), separate)
+            same = install(stdlib, stdlib)
+            self.assertEqual(same.count(os.path.join(stdlib, "site.py")), 1)
+            self.assertEqual(same.count(os.path.join(stdlib, "os.py")), 1)
+
     def hook_fixture(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -1419,22 +1490,26 @@ exit "${FAKE_RC:-0}"
 
 class InitramfsHelpers(unittest.TestCase):
     def test_esp_lookup_uses_one_sysfs_pass_without_sleeping(self):
-        esp_uuid = wd.norm(U["esp"])
+        esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
         present = {"/sys/class/block/vda4/partition", "/dev/vda4"}
-        commands = []
+        for queried, reported in ((esp_uuid, esp_uuid.lower()),
+                                  (esp_uuid.lower(), esp_uuid.upper())):
+            with self.subTest(queried=queried, reported=reported):
+                commands = []
 
-        def fake_run(argv, input=None, check=True):
-            commands.append(argv)
-            return esp_uuid + "\n"
+                def fake_run(argv, input=None, check=True):
+                    commands.append(argv)
+                    return reported + "\n"
 
-        with mock.patch.object(wd.os.path, "exists", side_effect=present.__contains__), \
-                mock.patch.object(wd.os, "listdir", return_value=["vda", "vda4"]), \
-                mock.patch.object(wd, "run", side_effect=fake_run), \
-                mock.patch.object(wd.time, "sleep") as sleep:
-            self.assertEqual(wd.initramfs_esp(esp_uuid.lower()), "/dev/vda4")
-            sleep.assert_not_called()
-        self.assertEqual(commands, [[
-            "blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", "/dev/vda4"]])
+                with mock.patch.object(wd.os.path, "exists",
+                                       side_effect=present.__contains__), \
+                        mock.patch.object(wd.os, "listdir", return_value=["vda", "vda4"]), \
+                        mock.patch.object(wd, "run", side_effect=fake_run), \
+                        mock.patch.object(wd.time, "sleep") as sleep:
+                    self.assertEqual(wd.initramfs_esp(queried), "/dev/vda4")
+                    sleep.assert_not_called()
+                self.assertEqual(commands, [[
+                    "blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", "/dev/vda4"]])
 
     def test_esp_lookup_not_ready_returns_five_for_initramfs(self):
         with mock.patch.object(wd.os.path, "exists", return_value=False), \

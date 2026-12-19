@@ -34,21 +34,27 @@ installkernel() {
 }
 
 install() {
-  local python=@PYTHON@ libdir=@LIBDIR@ stdlib path dep
-  local -a extensions=()
+  local python=@PYTHON@ libdir=@LIBDIR@ stdlib platstdlib path dep tree
+  local -a trees=() extensions=()
   stdlib=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))') || return 1
+  platstdlib=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))') || return 1
+  trees=("$stdlib")
+  [[ $platstdlib == "$stdlib" ]] || trees+=("$platstdlib")
 
   inst_multiple "$python" /bin/bash sfdisk blockdev partx lsblk blkid mount umount \
     udevadm modprobe btrfs e2fsck resize2fs || return 1
-  while IFS= read -r -d '' path; do
-    inst_simple "$path" || return 1
-    if [[ $path == *.so ]]; then
-      extensions+=("$path")
-    elif [[ $path == *.py && -f $path && ! -L $path && -x $path ]]; then
-      chmod a-x "$initdir$path" || return 1
-    fi
-  done < <(find "$stdlib" \( -name __pycache__ -o -name site-packages -o -name dist-packages \
-    -o -name test -o -name tests \) -prune -o \( -type f -o -type l \) -print0)
+  for tree in "${trees[@]}"; do
+    [[ -d $tree ]] || continue
+    while IFS= read -r -d '' path; do
+      inst_simple "$path" || return 1
+      if [[ $path == *.so ]]; then
+        extensions+=("$path")
+      elif [[ $path == *.py && -f $path && ! -L $path && -x $path ]]; then
+        chmod a-x "$initdir$path" || return 1
+      fi
+    done < <(find "$tree" \( -name __pycache__ -o -name site-packages -o -name dist-packages \
+      -o -name test -o -name tests \) -prune -o \( -type f -o -type l \) -print0)
+  done
   if (( ${#extensions[@]} )); then
     while IFS= read -r dep; do
       inst_simple "$dep" || return 1
