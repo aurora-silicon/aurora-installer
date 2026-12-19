@@ -1011,7 +1011,7 @@ class Upgrade:
     def set_default_volume(self, name):
         r = self.run_helper([self.bless, "--set-boot", name, "-y"])
         if r.returncode != 0:
-            raise Stop(f'could not set default startup volume to "{name}"')
+            raise Stop(f'{self.bless} returned an error setting the default to "{name}"')
         actual = self.get_default_volume()
         if actual != name:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
@@ -1520,13 +1520,23 @@ class Upgrade:
         self.reserve_startup_restore(state)
         return True
 
-    def reconcile_policy(self, state):
+    def recovery_default(self):
+        try:
+            return self.get_default_volume()
+        except (Stop, UnicodeError) as e:
+            raise Stop(
+                f"Cannot read the default startup volume via {self.bless}. {self.recovery_guidance()} "
+                f"Once the startup selection can be read, retry with `{self.cancel_command()}`."
+            ) from e
+
+    def reconcile_policy(self, state, *, restoring=False):
         """Recover a lost helper reply without replaying an already completed rename."""
         retired, digest = self.read_policy()
+        read_default = self.recovery_default if restoring else self.get_default_volume
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
-                or self.get_default_volume() != state.get("fallback")):
+                or read_default() != state.get("fallback")):
             raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
         if retired and state["policy_action"] == "check":
             raise Stop("Another operation set aside the startup policy. Keep the fallback selected.")
@@ -1536,10 +1546,10 @@ class Upgrade:
         if "policy_action" in state:
             if state["policy_action"] not in ("check", "retire", "retired", "restore"):
                 raise Stop("Unknown startup policy operation. Keep the fallback selected.")
-            if self.reconcile_policy(state):
+            if self.reconcile_policy(state, restoring=True):
                 state["policy_action"] = "restore"
                 self.save_state(state)
-                if self.run("policy-restore", "--commit") or self.reconcile_policy(state):
+                if self.run("policy-restore", "--commit") or self.reconcile_policy(state, restoring=True):
                     raise Stop("Could not verify startup policy restoration. Do not restart.")
             state.pop("policy_action")
             state["retired_policy"] = False
@@ -1547,8 +1557,7 @@ class Upgrade:
         elif state.get("retired_policy"):
             # Compatibility with state written before durable rename intents.
             if self.run("policy-restore", "--commit"):
-                raise Stop("could not restore the old startup policy; do not restart; "
-                           f"the backups are in {self.backups}")
+                raise Stop(f"Could not restore the old startup policy. {self.recovery_guidance()}")
             state["retired_policy"] = False
             self.save_state(state)
 
@@ -1558,7 +1567,7 @@ class Upgrade:
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or (not state.get("stage_only")
-                    and self.get_default_volume() not in (state.get("fallback"), state.get("original_default")))
+                    and self.recovery_default() not in (state.get("fallback"), state.get("original_default")))
                 or self.read_policy() != (False, state["policy_digest"])):
             raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
 
@@ -1594,17 +1603,17 @@ class Upgrade:
         if state.get("switched_default") and original:
             # Also cover recovery records written before the marker existed.
             self.reserve_startup_restore(state)
-            current = self.get_default_volume() if state.get("rollback_verified") else None
+            current = self.recovery_default() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
             if current != original:
                 try:
                     self.set_default_volume(original)
-                except Stop as restore_err:
+                except (Stop, OSError, UnicodeError) as restore_err:
                     raise Stop(
-                        f'The old firmware is back. The installer could not restore default startup volume '
-                        f'to "{original}" ({restore_err}). See the recovery state kept '
-                        f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
+                        f'The old firmware is back. The installer cannot confirm that '
+                        f'"{original}" is the default startup volume ({restore_err}). Do not restart. '
+                        f'Keep the recovery record at {self.state_path()}. Run `{self.cancel_command()}` to retry.'
                     ) from restore_err
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
@@ -1615,10 +1624,13 @@ class Upgrade:
                     raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
         self.remove_state()
 
+    def recovery_guidance(self):
+        return (f"Do not restart. Keep the recovery record at {self.state_path()} and the upgrade journal if it still exists. "
+                "Check the original backup storage before retrying.")
+
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
-            raise Stop("the old firmware could not be put back: do not restart; "
-                       f"the backups are in {self.backups}")
+            raise Stop(f"Cannot confirm firmware restoration. {self.recovery_guidance()}")
 
     def upgrade(self):
         self.check()
@@ -1706,6 +1718,13 @@ class Upgrade:
                 state["switched_default"] = False
                 self.save_state(state)
             raise
+        except (OSError, UnicodeError) as e:
+            # A startup write may have landed before the helper or readback failed.
+            # Leave the saved intent intact for cancellation to reconcile.
+            raise Stop(
+                f"Startup preparation was interrupted ({e}). {self.recovery_guidance()} "
+                f"Check the startup selection before cancelling with `{self.cancel_command()}`."
+            ) from e
         except Stop as e:
             print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")
             if state.get("policy_action"):
@@ -1737,8 +1756,8 @@ class Upgrade:
         self.restore_policy(state)
         if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
-                "could not put the old firmware back; keeping the current default startup volume "
-                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+                "Cannot confirm firmware restoration. The installer is keeping the current default startup volume "
+                f"selected. {self.recovery_guidance()}"
             )
         self.finish_rollback(state)
         return 0

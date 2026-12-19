@@ -1287,6 +1287,46 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("verified, kept from before", text)
 
+    def test_fallback_io_error_keeps_staged_upgrade_for_cancel(self):
+        for fault in ("launch", "invalid readback"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                run = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    if "--set-boot" not in cmd:
+                        return run(cmd, **kw)
+                    if fault == "launch":
+                        raise FileNotFoundError("aurora-bless")
+                    result = run(cmd, **kw)
+                    env.get_boot_queue.append(UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"))
+                    return result
+
+                with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, [])
+                message = str(ctx.exception)
+                self.assertIn("Do not restart", message)
+                self.assertIn("--cancel", message)
+                self.assertIn(str(env.backup_dir), message)
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                state = json.loads(record.read_text())
+                self.assertTrue(state["switched_default"])
+                self.assertNotIn("policy_action", state)
+                self.assertTrue(env.journal.exists())
+                expected = [("stub", "update-firmware")]
+                if fault == "invalid readback":
+                    expected.append(("bless-set", "Macintosh HD"))
+                self.assertEqual(env.events, expected)
+
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected.append(("stub", "rollback"))
+                if fault == "invalid readback":
+                    expected.append(("bless-set", "Aurora"))
+                self.assertEqual(env.events, expected)
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(record.exists())
+                self.assertFalse(env.journal.exists())
+
     def test_upgrade_default_readback_failure_restores_default_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
@@ -1503,7 +1543,7 @@ class FlowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})
             env.set_boot_fail_on.add("Aurora")
-            with self.assertRaisesRegex(UG.Stop, "recovery state kept"):
+            with self.assertRaisesRegex(UG.Stop, "Keep the recovery record"):
                 self._run(env, [])
             state = env.backup_dir / f"{CONTAINER}-state.json"
             before = state.read_bytes()
@@ -1562,6 +1602,80 @@ class FlowTests(unittest.TestCase):
                     self.assertFalse(state.exists())
                 self.assertEqual(env.events, [("bless-set", "Aurora")] if case == "write failed" else [])
 
+    def test_cancel_waits_for_readable_startup_selection_across_retries(self):
+        for phase in ("retired", "verified", "before selection"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                if phase != "retired":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    env.set_boot_fail_on.clear()
+                    self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+                saved = record.read_bytes()
+                journal = env.journal.read_bytes() if env.journal.exists() else None
+                env.events.clear()
+                for failure in (FileNotFoundError("aurora-bless"),
+                                UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"]),
+                                UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid")):
+                    with self.subTest(error=type(failure).__name__):
+                        if phase == "before selection":
+                            env.get_boot_queue.append(env.default_vol)
+                        env.get_boot_queue.append(failure)
+                        with self.assertRaises(UG.Stop) as ctx:
+                            self._run(env, ["--cancel"])
+                        self.assertIn("Do not restart", str(ctx.exception))
+                        self.assertIn("--cancel", str(ctx.exception))
+                        self.assertIn(str(record), str(ctx.exception))
+                        self.assertEqual(env.events, [])
+                        self.assertEqual(record.read_bytes(), saved)
+                        self.assertEqual(env.journal.read_bytes() if env.journal.exists() else None, journal)
+                        self.assertEqual(marker.is_symlink(), phase != "retired")
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected = [("stub", "policy-restore"), ("stub", "rollback")] if phase == "retired" else []
+                self.assertEqual(env.events, expected + [("bless-set", "Aurora")])
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.is_symlink())
+
+    def test_cancel_uncertain_startup_restore_preserves_retry(self):
+        for fault in ("launch", "lost reply", "invalid readback"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                run = env.fake_run
+
+                def interrupt(cmd, **kw):
+                    if "--set-boot" not in cmd:
+                        return run(cmd, **kw)
+                    if fault == "launch":
+                        raise FileNotFoundError("aurora-bless")
+                    result = run(cmd, **kw)
+                    if fault == "lost reply":
+                        return subprocess_result(1, "")
+                    env.get_boot_queue.append(UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"))
+                    return result
+
+                with mock.patch.object(env, "fake_run", interrupt), self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--cancel"])
+                message = str(ctx.exception)
+                self.assertIn("cannot confirm", message)
+                self.assertIn("Do not restart", message)
+                self.assertIn("--cancel", message)
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                self.assertEqual(marker.readlink(), record.resolve())
+                self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+                self.assertFalse(env.journal.exists())
+                env.events.clear()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.events, [("bless-set", "Aurora")] if fault == "launch" else [])
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(marker.is_symlink())
+                self.assertFalse(record.exists())
+
     def test_upgrade_failed_default_restore_keeps_state_and_reports_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1})
@@ -1569,8 +1683,8 @@ class FlowTests(unittest.TestCase):
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, [])
             msg = str(ctx.exception)
-            self.assertIn("could not restore default startup volume", msg)
-            self.assertIn("recovery state kept", msg)
+            self.assertIn('cannot confirm that "Aurora" is the default startup volume', msg)
+            self.assertIn("Keep the recovery record", msg)
             self.assertNotIn("startup volume are back", msg)
             self.assertEqual(env.default_vol, "Macintosh HD")
             state = json.loads((env.backup_dir / f"{CONTAINER}-state.json").read_text())
@@ -1591,7 +1705,7 @@ class FlowTests(unittest.TestCase):
             env = FakeEnv(tmp, stub_rcs={"policy-retire": 1, "rollback": 1})
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, [])
-            self.assertIn("old firmware could not be put back", str(ctx.exception))
+            self.assertIn("Cannot confirm firmware restoration", str(ctx.exception))
             self.assertEqual(env.default_vol, "Macintosh HD")
             self.assertTrue((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
@@ -2038,6 +2152,58 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(self._run(env, ["--cancel"])[0], 0)
             self.assertEqual(env.events, [("bless-set", "Aurora")])
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
+
+    def test_cancel_failure_does_not_claim_backups_followed_a_copied_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+            original = Path(tmp) / "original"
+            env.backup_dir.rename(original)
+            env.backup_dir.mkdir()
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            saved = (original / record.name).read_bytes()
+            record.write_bytes(saved)
+            env.stub_rcs["rollback"] = 1
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            message = str(ctx.exception)
+            self.assertNotIn("backups are in", message)
+            self.assertIn("Do not restart", message)
+            self.assertIn("original backup", message)
+            self.assertIn(str(record), message)
+            self.assertEqual(list(env.backup_dir.iterdir()), [record])
+            self.assertEqual((original / record.name).read_bytes(), saved)
+            self.assertEqual(len(list(original.glob("*.img.zst"))), 2)
+
+    def test_cancel_lost_rollback_reply_retries_by_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            run = env.fake_run
+
+            def lose_reply(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[:2] == ["aurora-stub", "rollback"]:
+                    return subprocess_result(1, "")
+                return result
+
+            env.fake_run = lose_reply
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            self.assertTrue(env.rolled_back)
+            self.assertFalse(env.journal.exists())
+            self.assertIn("Cannot confirm firmware restoration", str(ctx.exception))
+            self.assertIn("if it still exists", str(ctx.exception))
+            self.assertIn("Do not restart", str(ctx.exception))
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            self.assertTrue(record.exists())
+
+            env.fake_run = run
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events.count(("stub", "rollback")), 1)
+            self.assertFalse(record.exists())
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
