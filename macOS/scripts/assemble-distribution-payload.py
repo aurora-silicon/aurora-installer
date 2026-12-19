@@ -532,6 +532,17 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
             {'name': 'Root', 'type': 'Linux', 'size': str(image['images']['root.img']['bytes']) + 'B', 'image': 'root.img', 'expand': True},
         ],
     }
+    # The image's first boot gives each installation its own filesystem IDs
+    # (aurora-platform aurora-initrd-root, image.json install_ids). The
+    # installer then formats the EFI partition with its own serial and hands
+    # these image IDs, with new ones, to that first boot.
+    if image.get('install_ids', 0) == 1:
+        serial = image['efi_volume_id'].upper().rjust(8, '0')
+        template['aurora_install_ids'] = {
+            'kind': 'install-ids-v1', 'esp_serial': serial[:4] + '-' + serial[4:],
+            'boot_uuid': image['boot_uuid'].lower(), 'root_uuid': image['root_uuid'].lower()}
+    elif image.get('install_ids', 0) != 0:
+        raise ValueError('unknown install_ids')
     # The manifest uses apple,jXXX identifiers; Stage 1 qualification uses jXXXap classes.
     import supported_models
     identifiers, _ = supported_models.load()

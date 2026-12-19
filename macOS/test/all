@@ -43,6 +43,7 @@ python3 -m unittest discover -s ../tests -p 'test_audio_tuning_parity.py'
 python3 -m unittest discover -s ../tests -p 'test_centauri.py'
 python3 -m unittest discover -s ../tests -p 'test_kiwi.py'
 python3 -m unittest discover -s ../tests -p 'test_isp.py'
+python3 -m unittest discover -s ../tests -p 'test_display_cal.py'
 python3 -m unittest discover -s ../tests -p 'test_upgrade.py'
 sh -n ../tools/upgrade/aurora-stage1-enrol.sh
 sh -n ../tools/upgrade/aurora-auth-pty.sh

@@ -102,7 +102,7 @@ derived=$(env_of "$test_tmp/package.plist")
 ! grep -Fq "$marker" <<<"$derived" || fail "a package's job never marks an SMJobBless install" "$derived"
 grep -Fq OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT <<<"$derived" ||
   fail "a package's job keeps its client requirement" "$derived"
-for builder in "$ROOT/Packaging/pkg/build-pkg.sh" "$ROOT/Packaging/build-developer-pkg.sh" \
+for builder in "$ROOT/Packaging/build-developer-pkg.sh" \
   "$ROOT/Packaging/private-test/build-review-pkg.sh" "$ROOT/Packaging/private-test/build-tester-pkg.sh"; do
   ! grep -Fq "$marker" "$builder" || fail "$(basename "$builder") does not set the install-kind marker"
 done

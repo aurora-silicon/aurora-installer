@@ -958,6 +958,17 @@ class Upgrade:
         except (OSError, subprocess.CalledProcessError) as e:
             raise Stop(f"cannot read the default startup volume via {self.bless}: {e}")
 
+    def read_recovery_default_volume(self):
+        try:
+            return self.get_default_volume()
+        except (Stop, UnicodeError) as e:
+            raise Stop(
+                f"Cannot read the default startup volume ({e}). Do not restart. "
+                f"Keep the recovery record in {self.state_path()}, backups in {self.backups}, "
+                f"and any firmware journal or startup restoration marker. "
+                f"Once the startup selection is readable, run `{self.cancel_command()}`."
+            ) from e
+
     def require_default(self, expected, *, staged=False):
         if self.stage_only:
             return
@@ -977,7 +988,7 @@ class Upgrade:
     def list_volumes(self):
         try:
             return parse_bless_volumes(out(self.bless, "--list-volumes"))
-        except (OSError, subprocess.CalledProcessError) as e:
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
             raise Stop(f"cannot list startup volumes via {self.bless}: {e}")
 
     def eligible_fallbacks(self):
@@ -1526,7 +1537,7 @@ class Upgrade:
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
-                or self.get_default_volume() != state.get("fallback")):
+                or self.read_recovery_default_volume() != state.get("fallback")):
             raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
         if retired and state["policy_action"] == "check":
             raise Stop("Another operation set aside the startup policy. Keep the fallback selected.")
@@ -1558,7 +1569,7 @@ class Upgrade:
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or (not state.get("stage_only")
-                    and self.get_default_volume() not in (state.get("fallback"), state.get("original_default")))
+                    and self.read_recovery_default_volume() not in (state.get("fallback"), state.get("original_default")))
                 or self.read_policy() != (False, state["policy_digest"])):
             raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
 
@@ -1594,7 +1605,7 @@ class Upgrade:
         if state.get("switched_default") and original:
             # Also cover recovery records written before the marker existed.
             self.reserve_startup_restore(state)
-            current = self.get_default_volume() if state.get("rollback_verified") else None
+            current = self.read_recovery_default_volume() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
             if current != original:

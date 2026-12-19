@@ -798,6 +798,32 @@
       XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: retired.path).count, 1)
     }
 
+    func testAnEarlierCopyOfThisReleaseStopsBeforeTheDownloadAndAnyDiskChange() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let firmware = fixture.root.appendingPathComponent("fw")
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let refusal = NativeSharedImageIDRefusal(matches: [
+        .init(identifier: "disk0s4", bytes: 524_288_000, role: .efi, id: "F4E4-C475")
+      ])
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, firmwarePreparer: FirmwareMarker(url: firmware),
+        apfsPreparer: NativeAPFSFixture(marker: apfs),
+        refuseLeftovers: { _ in throw refusal })
+      await assertThrowsErrorAsync(
+        try await executor.execute(fixture.package, authorization: machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected the earlier installation to be refused")
+        }
+        XCTAssertEqual(report.notice.reason, .earlierInstallationPresent)
+        XCTAssertEqual(report.notice.summary, refusal.summary)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: firmware.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: apfs.path))
+    }
+
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
       enum Probe: Error {
         case plain
@@ -1353,6 +1379,10 @@
       rejectFirmwareSelection: NativeFirmwareSelectionError? = nil,
       rejectSourceOwner: Bool = false,
       sourceOwnerError: (any Error & Sendable)? = nil,
+      refuseLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void =
+        {
+          _ in
+        },
       retireAbandonedAPFSStartJournal:
         (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) -> NativeInstallerExecutor {
@@ -1373,6 +1403,7 @@
           if let rejectFirmwareSelection { throw rejectFirmwareSelection }
           if rejectPayload { throw NativePayloadPreflightError.invalidFilesystem }
         },
+        refuseLeftovers: refuseLeftovers,
         validateSourceOwner: { _, _ in
           if rejectSourceOwner { throw NativeHandoffValidationError.invalidOwner }
           if let sourceOwnerError { throw sourceOwnerError }

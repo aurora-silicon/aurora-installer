@@ -178,8 +178,8 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True, stable_release_tag="v0.1.0-alpha.22")
         self.assertFalse(output.exists())
 
-    def test_stable_default_accepts_final_rc_and_alpha_release_tags(self):
-        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.1.0-alpha.28"):
+    def test_stable_default_accepts_final_rc_beta_and_alpha_release_tags(self):
+        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.2.0-beta.1", "v0.1.0-alpha.28"):
             with self.subTest(tag=tag):
                 self.create_stable_catalogs(tag=tag)
                 output = self.root / f"output-{tag}"
@@ -192,7 +192,7 @@ class DistributionReleaseTests(unittest.TestCase):
                 )
 
     def test_stable_default_refuses_invalid_release_tags(self):
-        for tag in ("v0.1.0-alpha.0", "v0.1.0-rc.0", "v0.1.0-beta.1", "0.1.0", "v0.1.0-", "v0.1"):
+        for tag in ("v0.1.0-alpha.0", "v0.1.0-beta.0", "v0.1.0-rc.0", "v0.1.0-preview.1", "0.1.0", "v0.1.0-", "v0.1"):
             with self.subTest(tag=tag):
                 output = self.root / f"output-invalid-{tag}"
                 with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
@@ -676,13 +676,22 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
             text=True,
         )
 
-    def test_validate_immutable_inputs_accepts_final_rc_and_alpha_tags(self):
+    def write_notes(self, workspace, relpath="docs/releases/0.2.0-beta.md", content="# Aurora Installer 0.2.0 Beta 2\n\n## Known issues\n- Sample item.\n"):
+        path = workspace / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return relpath
+
+    def test_validate_immutable_inputs_accepts_final_rc_beta_and_alpha_tags(self):
+        notes_path = self.write_notes(self.root)
         for release_tag, stable_tag in (
             ("v0.1.0", ""),
             ("v0.1.0-rc.1", ""),
+            ("v0.1.0-beta.1", ""),
             ("v0.1.0-alpha.28", ""),
             ("v0.1.0", "v0.1.0"),
             ("v0.1.0", "v0.1.0-rc.1"),
+            ("v0.1.0", "v0.1.0-beta.1"),
             ("v0.1.0-rc.2", "v0.1.0-alpha.28"),
         ):
             with self.subTest(release_tag=release_tag, stable_tag=stable_tag):
@@ -693,19 +702,24 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                     "STABLE_RELEASE_TAG": stable_tag,
                     "LOCAL_PAYLOAD_TEST": "false",
                     "PUBLISH_RELEASE": "true",
+                    "GITHUB_WORKSPACE": str(self.root),
+                    "NOTES_PATH": notes_path,
                 })
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_validate_immutable_inputs_rejects_bad_or_mismatched_tags(self):
+        notes_path = self.write_notes(self.root)
         cases = (
             ("0.1.0", "v0.1.0-alpha.0", ""),
+            ("0.1.0", "v0.1.0-beta.0", ""),
             ("0.1.0", "v0.1.0-rc.0", ""),
-            ("0.1.0", "v0.1.0-beta.1", ""),
+            ("0.1.0", "v0.1.0-preview.1", ""),
             ("0.1.0", "0.1.0", ""),
             ("0.2.0", "v0.1.0", ""),
             ("0.1.0", "v0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-beta.0"),
             ("0.1.0", "v0.1.0", "v0.1.0-rc.0"),
-            ("0.1.0", "v0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0", "v0.1.0-preview.1"),
             ("0.1.0", "v0.1.0", "0.1.0"),
         )
         for app_version, release_tag, stable_tag in cases:
@@ -717,21 +731,77 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                     "STABLE_RELEASE_TAG": stable_tag,
                     "LOCAL_PAYLOAD_TEST": "false",
                     "PUBLISH_RELEASE": "true",
+                    "GITHUB_WORKSPACE": str(self.root),
+                    "NOTES_PATH": notes_path,
                 })
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_validate_immutable_inputs_enforces_notes_path(self):
+        workspace = self.root / "repo"
+        workspace.mkdir()
+        outside = self.root / "outside.md"
+        outside.write_text("# Outside\n", encoding="utf-8")
+        valid_rel = self.write_notes(workspace)
+        empty_rel = self.write_notes(workspace, "docs/releases/empty.md", "   \n\t\n")
+        (workspace / "docs/releases/subdir").mkdir(parents=True, exist_ok=True)
+        (workspace / "docs/releases/link.md").symlink_to(outside)
+
+        # Artifact-only runs (publish-release=false) may omit notes_path.
+        result = self.run_step("Validate immutable inputs", {
+            "PROFILES_REVISION": "a" * 40,
+            "APP_VERSION": "0.2.0",
+            "RELEASE_TAG": "v0.2.0-beta.2",
+            "STABLE_RELEASE_TAG": "",
+            "LOCAL_PAYLOAD_TEST": "false",
+            "PUBLISH_RELEASE": "false",
+            "GITHUB_WORKSPACE": str(workspace),
+            "NOTES_PATH": "",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Publishing requires a clean, non-empty, in-repo regular file.
+        for bad_path in (
+            "",
+            "   ",
+            "docs/releases/missing.md",
+            empty_rel,
+            "docs/releases/subdir",
+            "docs/releases/link.md",
+            "../outside.md",
+            "docs/../../outside.md",
+            "./docs/releases/0.2.0-beta.md",
+            "/etc/hosts",
+            "docs\\releases\\0.2.0-beta.md",
+            f" {valid_rel}",
+        ):
+            with self.subTest(bad_path=bad_path):
+                result = self.run_step("Validate immutable inputs", {
+                    "PROFILES_REVISION": "a" * 40,
+                    "APP_VERSION": "0.2.0",
+                    "RELEASE_TAG": "v0.2.0-beta.2",
+                    "STABLE_RELEASE_TAG": "",
+                    "LOCAL_PAYLOAD_TEST": "false",
+                    "PUBLISH_RELEASE": "true",
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "NOTES_PATH": bad_path,
+                })
+                self.assertNotEqual(result.returncode, 0, f"expected failure for {bad_path!r}")
 
     def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
         cases = (
             ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
+            ("0.1.0", "v0.1.0-beta.1", True, "Aurora Installer 0.1.0 Beta 1"),
             ("0.1.0", "v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
             ("0.1.0", "v0.1.0", False, "Aurora Installer 0.1.0"),
             ("0.2.0", "v0.2.0-alpha.1", True, "Aurora Installer 0.2.0 Alpha 1"),
+            ("0.2.0", "v0.2.0-beta.1", True, "Aurora Installer 0.2.0 Beta 1"),
         )
         for app_version, release_tag, expect_prerelease, expected_title in cases:
             with self.subTest(release_tag=release_tag):
                 workdir = self.root / f"pub-{release_tag}"
                 (workdir / "download").mkdir(parents=True)
                 (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                notes_rel = self.write_notes(workdir)
                 if self.gh_log.exists():
                     self.gh_log.unlink()
                 result = self.run_step("Publish the notarized installer release", {
@@ -743,6 +813,8 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                     "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
                     "GITHUB_RUN_ID": "12345",
+                    "GITHUB_WORKSPACE": str(workdir),
+                    "NOTES_PATH": notes_rel,
                 }, cwd=workdir)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv = json.loads(self.gh_log.read_text())
@@ -754,8 +826,9 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
     def test_publish_step_rejects_invalid_or_mismatched_tags(self):
         for app_version, release_tag in (
             ("0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0-beta.0"),
             ("0.1.0", "v0.1.0-rc.0"),
-            ("0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0-preview.1"),
             ("0.1.0", "0.1.0"),
             ("0.2.0", "v0.1.0"),
         ):
@@ -763,6 +836,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 workdir = self.root / f"bad-{app_version}-{release_tag}"
                 (workdir / "download").mkdir(parents=True)
                 (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                notes_rel = self.write_notes(workdir)
                 if self.gh_log.exists():
                     self.gh_log.unlink()
                 result = self.run_step("Publish the notarized installer release", {
@@ -774,31 +848,80 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                     "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
                     "GITHUB_RUN_ID": "12345",
+                    "GITHUB_WORKSPACE": str(workdir),
+                    "NOTES_PATH": notes_rel,
                 }, cwd=workdir)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.gh_log.exists())
 
-    def test_publish_step_names_omarchy_only_when_the_build_bundled_it(self):
+    def test_publish_step_composes_authored_notes_and_verification_footer(self):
+        import hashlib
+        dmg_bytes = b"notarized-dmg-payload"
+        expected_sha = hashlib.sha256(dmg_bytes).hexdigest()
+        authored = "# Aurora Installer 0.2.0 Beta 2\n\n## Known issues\n- Sample known issue.\n"
         for omarchy, mentioned in (("true", True), ("false", False), ("", False)):
             with self.subTest(omarchy=omarchy):
                 workdir = self.root / f"notes-{omarchy or 'unset'}"
                 (workdir / "download").mkdir(parents=True)
-                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                (workdir / "download/Aurora-Installer-0.2.0.dmg").write_bytes(dmg_bytes)
+                notes_rel = self.write_notes(workdir, content=authored)
                 result = self.run_step("Publish the notarized installer release", {
                     "GH_TOKEN": "stub",
                     "PROFILES_REVISION": "b" * 40,
                     "APP_VERSION": "0.2.0",
-                    "RELEASE_TAG": "v0.2.0-alpha.3",
+                    "RELEASE_TAG": "v0.2.0-beta.2",
                     "GITHUB_SHA": "c" * 40,
                     "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
                     "GITHUB_RUN_ID": "12345",
+                    "GITHUB_WORKSPACE": str(workdir),
+                    "NOTES_PATH": notes_rel,
                     "OMARCHY": omarchy,
                 }, cwd=workdir)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                notes = (workdir / "notes.md").read_text()
+                notes = (workdir / "notes.md").read_text(encoding="utf-8")
+                self.assertTrue(notes.startswith("# Aurora Installer 0.2.0 Beta 2\n\n## Known issues\n- Sample known issue.\n\n---"))
+                self.assertIn(f"- **Source:** `{'c' * 40}`", notes)
+                self.assertIn(f"- **Profiles:** `{'b' * 40}`", notes)
+                self.assertIn("https://github.com/aurora-silicon/aurora-installer/actions/runs/12345", notes)
+                self.assertIn(f"- **DMG SHA-256 (`Aurora-Installer-0.2.0.dmg`):** `{expected_sha}`", notes)
                 self.assertIn("for twelve distribution profiles", notes)
                 self.assertEqual("and Omarchy" in notes, mentioned)
+
+    def test_publish_step_rejects_missing_empty_or_escaping_notes_path(self):
+        outside = self.root / "outside-pub.md"
+        outside.write_text("# Escaped\n", encoding="utf-8")
+        for label, bad_path in (
+            ("empty", ""),
+            ("missing", "docs/releases/none.md"),
+            ("traversal", "../outside-pub.md"),
+            ("absolute", "/etc/hosts"),
+            ("symlink", "docs/releases/link.md"),
+            ("blank-file", "docs/releases/blank.md"),
+        ):
+            with self.subTest(label=label):
+                workdir = self.root / f"bad-pub-{label}"
+                (workdir / "download").mkdir(parents=True)
+                (workdir / "download/Aurora-Installer-0.2.0.dmg").write_bytes(b"dmg")
+                (workdir / "docs/releases").mkdir(parents=True)
+                (workdir / "docs/releases/blank.md").write_text("  \n", encoding="utf-8")
+                (workdir / "docs/releases/link.md").symlink_to(outside)
+                if self.gh_log.exists():
+                    self.gh_log.unlink()
+                result = self.run_step("Publish the notarized installer release", {
+                    "GH_TOKEN": "stub",
+                    "PROFILES_REVISION": "b" * 40,
+                    "APP_VERSION": "0.2.0",
+                    "RELEASE_TAG": "v0.2.0-beta.2",
+                    "GITHUB_SHA": "c" * 40,
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_REPOSITORY": "aurora-silicon/aurora-installer",
+                    "GITHUB_RUN_ID": "12345",
+                    "GITHUB_WORKSPACE": str(workdir),
+                    "NOTES_PATH": bad_path,
+                }, cwd=workdir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.gh_log.exists())
 
 
 CORE_PROFILES = sorted(f"{distribution}-{desktop}" for distribution in ("fedora", "arch", "nixos", "debian")

@@ -90,6 +90,12 @@
       else { throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: pin.build) }
     }
 
+    /// Maximum macOS stub version admitted for a default fresh installation.
+    /// Newer point releases (such as 27.2.1 / 26B131) carry different DCP and
+    /// SEP firmware and must only be selected through an explicit developer
+    /// override.
+    static let defaultTargetFirmwareVersion = "27.2"
+
     /// Execution requires usable versions. Inspection's conservative size
     /// fallback is intentionally not an installation admission rule.
     ///
@@ -110,7 +116,8 @@
         let chip = policy.chipMinimum[String(facts.hardware.chipID)],
         let device = policy.devices[String(deviceIdentifier.dropFirst(6))]
       else { throw NativeFirmwareSelectionError.unsupportedDevice }
-      guard let boot = facts.hardware.bootVersion, let macOS = facts.hardware.macOSVersion,
+      guard let boot = facts.hardware.bootVersion,
+        let macOS = facts.hardware.effectiveFirmwareMacOSVersion(),
         let recovery = facts.hardware.recoveryVersion,
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
@@ -185,7 +192,15 @@
           else { continue }
           overrideKnown = true
         }
+        let withinDefaultCap: Bool
+        if stubOverride != nil || !enforceDeviceMinimum {
+          withinDefaultCap = true
+        } else {
+          withinDefaultCap = try NativeInspectionPolicy.Version.atLeast(
+            Self.defaultTargetFirmwareVersion, entry.version)
+        }
         guard try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
+          withinDefaultCap,
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
             || (entry.models?.contains(model) ?? true),
@@ -199,10 +214,16 @@
         let macOSOK = try NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)
         let recoveryOK = try NativeInspectionPolicy.Version.atLeast(
           recovery, entry.minimumRecovery)
+        let macOSLabel: String
+        if let running = facts.hardware.macOSVersion, !running.isEmpty, running != macOS {
+          macOSLabel = "\(macOS) (running macOS \(running))"
+        } else {
+          macOSLabel = macOS
+        }
         verdicts.append(
           "Firmware \(entry.version)\(entry.pin.map { " (\($0.build))" } ?? ""): boot \(boot) >= "
-            + "\(entry.minimumBoot) \(bootOK), macOS \(macOS) >= \(entry.minimumMacOS) \(macOSOK), "
-            + "Recovery \(recovery) >= \(entry.minimumRecovery) \(recoveryOK)")
+            + "\(entry.minimumBoot) \(bootOK), macOS \(macOSLabel) >= \(entry.minimumMacOS) "
+            + "\(macOSOK), Recovery \(recovery) >= \(entry.minimumRecovery) \(recoveryOK)")
         if bootOK, macOSOK, recoveryOK {
           selected = entry
         } else if stubOverride != nil {
@@ -212,7 +233,7 @@
           cautions.append(
             "\(entry.stubChoice.title) wants boot firmware \(entry.minimumBoot), macOS "
               + "\(entry.minimumMacOS) and Recovery \(entry.minimumRecovery); this Mac has "
-              + "\(boot), \(macOS) and \(recovery), so it may not start")
+              + "\(boot), \(macOSLabel) and \(recovery), so it may not start")
         } else if macOSOK, try NativeInspectionPolicy.Version.atLeast(macOS, entry.version) {
           // This Mac already runs this entry's macOS, so updating to it can't
           // help: say which of its other minimums is short. Below the entry's

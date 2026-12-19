@@ -42,6 +42,9 @@
     private let stage1Update: any NativeStage1UpdateExecuting
     private let nativeHandoff: any NativeRecoveryHandoffExecuting
     private let validatePayload: @Sendable (ImportedEngineHandoffPackage) async throws -> Void
+    /// Refuses, before the first disk change, a disk that already holds
+    /// partitions with this payload's filesystem IDs.
+    private let refuseLeftovers: @Sendable (ImportedEngineHandoffPackage) async throws -> Void
     private let validateSourceOwner:
       @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap
@@ -70,6 +73,7 @@
       stage1Update = NativeStage1UpdateCoordinator()
       nativeHandoff = NativeRecoveryHandoffExecutor()
       validatePayload = { try await NativePayloadPreflight.check($0) }
+      refuseLeftovers = { try await NativeSharedImageIDs.check($0) }
       validateSourceOwner = {
         try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
       }
@@ -102,6 +106,9 @@
       validatePayload: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
         try await NativePayloadPreflight.check($0)
       },
+      refuseLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
+        try await NativeSharedImageIDs.check($0)
+      },
       validateSourceOwner:
         @escaping @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap =
@@ -130,6 +137,7 @@
       self.stage1Update = stage1Update
       self.nativeHandoff = nativeHandoff
       self.validatePayload = validatePayload
+      self.refuseLeftovers = refuseLeftovers
       self.validateSourceOwner = validateSourceOwner
       self.prepareRecoveryTemplate = prepareRecoveryTemplate
       self.retireAbandonedAPFSStartJournal =
@@ -256,6 +264,7 @@
       do {
         try await InstallerPerformance.measuring("payload_preflight") {
           try await validatePayload(package)
+          try await refuseLeftovers(package)
         }
       } catch {
         let (reason, summary) = Self.payloadFailure(error)
@@ -458,6 +467,9 @@
     /// too old for every OS firmware the release allows is told which macOS
     /// version to install instead of getting a generic firmware failure.
     static func payloadFailure(_ error: any Error) -> (EngineFailureReason, String) {
+      if let copies = error as? NativeSharedImageIDRefusal {
+        return (.earlierInstallationPresent, copies.summary)
+      }
       if let update = macOSUpdateSummary(for: error) {
         return (.macOSUpdateRequired, update)
       }

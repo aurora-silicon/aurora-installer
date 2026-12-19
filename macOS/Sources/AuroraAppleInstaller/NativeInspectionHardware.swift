@@ -31,7 +31,9 @@
         chipID: chipID, bootVersion: boot,
         macOSVersion: version("/System/Library/CoreServices/SystemVersion.plist", "ProductVersion"),
         recoveryVersion: version(
-          "/System/Volumes/iSCPreboot/SFR/current/RestoreVersion.plist", "RestoreLongVersion"))
+          "/System/Volumes/iSCPreboot/SFR/current/RestoreVersion.plist", "RestoreLongVersion"),
+        mainFirmwareVersion: version(
+          "/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist", "ProductVersion"))
     }
   }
 #endif

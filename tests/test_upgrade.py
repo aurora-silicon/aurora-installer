@@ -2616,6 +2616,77 @@ class FlowTests(unittest.TestCase):
             self.assertIn("System Fallback Recovery", text)
             self.assertIn("checks the restore image again after growth", text)
 
+    def test_cancel_unreadable_startup_preserves_recovery_guidance_and_retries_cleanly(self):
+        faults = (
+            ("missing", FileNotFoundError(2, "No such file or directory", "aurora-bless")),
+            ("nonzero", UG.subprocess.CalledProcessError(1, ["aurora-bless", "--get-boot"])),
+            ("utf8", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
+        )
+        for stage in ("retired_policy", "verified_rollback", "pre_restore_check"):
+            for fault_name, exc in faults:
+                with self.subTest(stage=stage, fault=fault_name), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    env.backup_dir = Path(tmp) / "Owner's backups"
+                    state_path = env.backup_dir / f"{CONTAINER}-state.json"
+                    marker_path = env.journal.with_name(f"{CONTAINER}.startup-restore")
+
+                    self.assertEqual(self._run(env, [])[0], 0)
+                    if stage != "retired_policy":
+                        # Complete policy restoration and verified firmware rollback,
+                        # stopping before the final startup default restore.
+                        env.set_boot_fail_on.add("Aurora")
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                        env.set_boot_fail_on.clear()
+                        self.assertTrue(os.path.lexists(marker_path))
+                        self.assertFalse(env.journal.exists())
+                    else:
+                        self.assertTrue(env.journal.exists())
+
+                    before_state = state_path.read_bytes()
+                    before_journal = env.journal.read_bytes() if env.journal.exists() else None
+                    before_marker = os.readlink(marker_path) if os.path.lexists(marker_path) else None
+                    env.events.clear()
+
+                    if stage == "pre_restore_check":
+                        # First --get-boot inside verify_rollback succeeds; second
+                        # --get-boot right before restoring default fails.
+                        env.get_boot_queue.extend(["Macintosh HD", exc])
+                    else:
+                        env.get_boot_queue.append(exc)
+
+                    with self.assertRaises(UG.Stop) as ctx:
+                        self._run(env, ["--cancel"])
+                    msg = str(ctx.exception)
+                    self.assertIn("Do not restart", msg)
+                    self.assertIn(str(state_path), msg)
+                    command = msg.split("run `", 1)[1].split("`", 1)[0]
+                    self.assertEqual(
+                        shlex.split(command),
+                        ["sudo", "aurora-upgrade", "--cancel", "--backup-dir", str(env.backup_dir)],
+                    )
+
+                    # No writes occurred; record, journal, and marker are untouched.
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(state_path.read_bytes(), before_state)
+                    if before_journal is not None:
+                        self.assertEqual(env.journal.read_bytes(), before_journal)
+                    if before_marker is not None:
+                        self.assertEqual(os.readlink(marker_path), before_marker)
+
+                    # Clean retry completes without repeating already-completed work.
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertFalse(state_path.exists())
+                    self.assertFalse(os.path.lexists(marker_path))
+                    if stage == "retired_policy":
+                        self.assertEqual(
+                            env.events,
+                            [("stub", "policy-restore"), ("stub", "rollback"), ("bless-set", "Aurora")],
+                        )
+                    else:
+                        self.assertEqual(env.events, [("bless-set", "Aurora")])
+
 
 class ProgressRetryTests(unittest.TestCase):
     def setUp(self):

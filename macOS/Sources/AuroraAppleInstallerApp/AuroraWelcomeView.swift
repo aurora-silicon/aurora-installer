@@ -3,29 +3,45 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
-/// The chooser's fixed geometry. The page column is 640 points wide at every
-/// supported window size (800 points and up), so four tiles fill a row and a
-/// fifth to eighth distribution wraps to a second row of the same tiles.
+/// The chooser's layout geometry. Tiles and desktop cards stretch dynamically
+/// across the full page column width (at least 720 points at the 800-point
+/// minimum window, 760 points at the 840-point default, up to
+/// `InstallerPage.maxColumnWidth`) so rows never leave a dead gap on the right.
 enum DistributionChooserLayout {
-  static let columnWidth: CGFloat = 640
-  static let tilesPerRow = 4
-  static let tileSpacing = Space.m
+  static let columnWidth: CGFloat = 720
+  static let tilesPerRow = 5
+  static let tileSpacing: CGFloat = 10
   static let tileWidth =
     (columnWidth - tileSpacing * CGFloat(tilesPerRow - 1)) / CGFloat(tilesPerRow)
-  static let tileHeight: CGFloat = 76
+  static let tileHeight: CGFloat = 80
   static let monogramSize: CGFloat = 28
-  /// The tile name's room: the tile less its inner padding on both sides.
+  /// The tile name's minimum room at the narrowest supported window.
   static let tileTextWidth = tileWidth - 2 * Space.s
   static let desktopColumns = 3
   static let desktopCardSpacing = Space.l
-  static let desktopCardWidth =
-    (columnWidth - desktopCardSpacing * CGFloat(desktopColumns - 1)) / CGFloat(desktopColumns)
   static let coordinateSpace = "distribution-chooser"
   /// The hero card's height range: it grows into the room the window
   /// gives the first screen, up to this, and the card with its chip row is
   /// centred in any room left, so its text half never shows an empty band.
   static let heroMinHeight: CGFloat = 180
   static let heroMaxHeight: CGFloat = 260
+
+  /// Splits `count` items into balanced rows of at most `maxPerRow` so every
+  /// row fills the full column width evenly without orphan trailing items.
+  static func rows(count: Int, maxPerRow: Int) -> [[Int]] {
+    guard count > 0 else { return [] }
+    let rowCount = (count + maxPerRow - 1) / maxPerRow
+    let base = count / rowCount
+    let remainder = count % rowCount
+    var result: [[Int]] = []
+    var start = 0
+    for row in 0..<rowCount {
+      let length = base + (row < remainder ? 1 : 0)
+      result.append(Array(start..<(start + length)))
+      start += length
+    }
+    return result
+  }
 }
 
 struct AuroraWelcomeView: View {
@@ -157,6 +173,10 @@ struct AuroraWelcomeView: View {
             .transition(.opacity)
         } else {
           VStack(alignment: .leading, spacing: Space.m) {
+            choices
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .chooserFrame("choices", to: onLayoutFrame)
             if let featured {
               Button {
                 select(featured)
@@ -164,14 +184,10 @@ struct AuroraWelcomeView: View {
               } label: {
                 Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
               }
-              .buttonStyle(InstallerLinkButtonStyle())
+              .buttonStyle(SubtleBackLinkStyle())
               .keyboardShortcut(.cancelAction)
+              .padding(.top, Space.xs)
             }
-            choices
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(width: Layout.columnWidth, alignment: .center)
-              .frame(maxWidth: .infinity, alignment: .center)
-              .chooserFrame("choices", to: onLayoutFrame)
           }
           .transition(.opacity)
         }
@@ -249,15 +265,23 @@ struct AuroraWelcomeView: View {
           .accessibilityElement(children: .contain)
           .accessibilityLabel("Also available")
           Spacer(minLength: Space.m)
-          Button("Other distributions") {
+          Button {
             if let firstOther = listedDistributions.first,
               selection.distribution == featured.distribution
             {
               select(firstOther)
             }
             showsAll = true
+          } label: {
+            HStack(spacing: Space.xs) {
+              Text("Other distributions")
+              Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .accessibilityHidden(true)
+            }
           }
-          .auroraSecondaryButton(size: .large)
+          .buttonStyle(InstallerLinkButtonStyle())
+          .fixedSize()
         }
       }
     }
@@ -288,30 +312,30 @@ struct AuroraWelcomeView: View {
   }
 
   private var choices: some View {
-    VStack(alignment: .center, spacing: Space.s) {
+    VStack(alignment: .leading, spacing: Space.s) {
       SectionLabel(text: "Distribution")
       distributionGrid
       if selectedDistribution?.supportsDesktop == true {
-        SectionLabel(text: "Desktop").padding(.top, Space.s)
+        SectionLabel(text: "Desktop").padding(.top, Space.m)
         desktopChoice
       }
     }
   }
 
-  /// Fixed-size tiles, up to four per row, horizontally centered.
+  /// Balanced rows of up to five distributions, each dynamically stretching
+  /// evenly across the full column width so there is never trailing empty gap.
   private var distributionGrid: some View {
     let distributions = listedDistributions
-    let rows = stride(from: 0, to: distributions.count, by: Layout.tilesPerRow).map {
-      Array(distributions.indices[$0..<min($0 + Layout.tilesPerRow, distributions.count)])
-    }
-    return VStack(alignment: .center, spacing: Layout.tileSpacing) {
+    let rows = Layout.rows(count: distributions.count, maxPerRow: Layout.tilesPerRow)
+    let columnsPerRow = rows.first?.count ?? 1
+    return VStack(alignment: .leading, spacing: Layout.tileSpacing) {
       ForEach(rows, id: \.first) { row in
         HStack(spacing: Layout.tileSpacing) {
           ForEach(row, id: \.self) { index in
             distributionTile(distributions[index], index: index)
           }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     // Arrow keys move the choice like a radio group, a row at a time for
@@ -321,8 +345,8 @@ struct AuroraWelcomeView: View {
         switch direction {
         case .left: -1
         case .right: 1
-        case .up: -Layout.tilesPerRow
-        case .down: Layout.tilesPerRow
+        case .up: -columnsPerRow
+        case .down: columnsPerRow
         @unknown default: 0
         }
       let current =
@@ -337,7 +361,9 @@ struct AuroraWelcomeView: View {
     .accessibilityLabel("Distribution")
   }
 
-  private func distributionTile(_ distribution: DistributionDescriptor, index: Int) -> some View {
+  private func distributionTile(
+    _ distribution: DistributionDescriptor, index: Int
+  ) -> some View {
     SelectionCard(
       selected: selection.distribution == distribution.distribution,
       label: Self.tileAccessibilityLabel(for: distribution)
@@ -355,7 +381,8 @@ struct AuroraWelcomeView: View {
           .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
       }
       .padding(.horizontal, Space.s)
-      .frame(width: Layout.tileWidth, height: Layout.tileHeight)
+      .frame(maxWidth: .infinity)
+      .frame(height: Layout.tileHeight)
     }
     .accessibilityValue(Self.tileAccessibilityValue(for: distribution))
     .focused($focusedTile, equals: index)
@@ -389,18 +416,18 @@ struct AuroraWelcomeView: View {
           .foregroundStyle(.secondary)
       }
       .lineLimit(1)
-      .frame(maxWidth: .infinity, alignment: .center)
+      .frame(maxWidth: .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       .chooserFrame("desktop-only", to: onLayoutFrame)
     } else {
-      // Fixed three-column card width, centered horizontally whatever the count.
-      let rows = stride(from: 0, to: desktops.count, by: Layout.desktopColumns).map {
-        Array(desktops[$0..<min($0 + Layout.desktopColumns, desktops.count)])
-      }
-      VStack(alignment: .center, spacing: Space.m) {
-        ForEach(rows.indices, id: \.self) { rowIndex in
+      // Desktop cards stretch evenly across the full column width regardless
+      // of whether a distribution offers 2, 3, or more desktops.
+      let rows = Layout.rows(count: desktops.count, maxPerRow: Layout.desktopColumns)
+      VStack(alignment: .leading, spacing: Space.m) {
+        ForEach(rows, id: \.first) { row in
           HStack(alignment: .top, spacing: Layout.desktopCardSpacing) {
-            ForEach(rows[rowIndex]) { desktop in
+            ForEach(row, id: \.self) { index in
+              let desktop = desktops[index]
               SelectionCard(
                 selected: selection.desktop == desktop.desktop,
                 label: desktop.title + ", " + desktop.blurb
@@ -414,13 +441,13 @@ struct AuroraWelcomeView: View {
                     .foregroundStyle(.secondary).lineLimit(1)
                 }
                 .padding(Space.s)
-                .frame(width: Layout.desktopCardWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
               }
               .focused($focusedDesktop, equals: desktop.desktop)
               .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
             }
           }
-          .frame(maxWidth: .infinity, alignment: .center)
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
       .onMoveCommand { direction in
@@ -504,16 +531,6 @@ private struct SelectionCardChrome<Content: View>: View {
             .accessibilityHidden(true)
         }
       }
-      .overlay(alignment: .topTrailing) {
-        if selected {
-          Image(systemName: "checkmark.circle.fill")
-            .imageScale(.large)
-            .symbolRenderingMode(.palette)
-            .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
-            .padding(Space.s)
-            .accessibilityHidden(true)
-        }
-      }
       .contentShape(shape)
       .onHover { hovered = $0 }
       .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
@@ -550,4 +567,32 @@ struct BrandImage: View {
 
 struct AuroraMark: View {
   var body: some View { BrandImage("AuroraLogo").accessibilityLabel("Aurora") }
+}
+
+/// Quiet muted-gray return link placed beneath the chooser's desktop cards.
+private struct SubtleBackLinkStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    SubtleBackLinkBody(configuration: configuration)
+  }
+}
+
+private struct SubtleBackLinkBody: View {
+  let configuration: ButtonStyleConfiguration
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.isEnabled) private var isEnabled
+  @State private var hovered = false
+
+  var body: some View {
+    configuration.label
+      .font(Font.callout.weight(.medium))
+      .foregroundStyle(
+        hovered && isEnabled
+          ? flavour.palette.text.color : flavour.palette.secondaryText.color
+      )
+      .opacity(configuration.isPressed ? 0.7 : 1)
+      .contentShape(Rectangle())
+      .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 4, style: .continuous))
+      .pointerStyle(isEnabled ? .link : .default)
+      .onHover { hovered = $0 }
+  }
 }
