@@ -43,15 +43,20 @@
     /// Erase to free space only: the unallocated extent left afterwards,
     /// including the free space it joins on either side.
     public let freedBytes: UInt64?
+    /// Only a complete installation has a count. Older helpers omit it.
+    public let linuxPartitionCount: Int?
+    public var isUEFIOnly: Bool { kind == .installation && linuxPartitionCount == 0 }
     public init(
       id: UUID, kind: AuroraRemovalKind = .installation, reclaimBytes: UInt64,
       macOSBytesAfter: UInt64, deletions: [AuroraRemovalItem] = [],
       kept: [AuroraRemovalItem] = [], notes: [String] = [],
       startupDisk: AuroraRemovalItem? = nil, startupContainerUUID: String? = nil,
-      erasedPartitionUUIDs: [String]? = nil, freedBytes: UInt64? = nil
+      erasedPartitionUUIDs: [String]? = nil, freedBytes: UInt64? = nil,
+      linuxPartitionCount: Int? = nil
     ) {
       self.startupContainerUUID = startupContainerUUID
       self.erasedPartitionUUIDs = erasedPartitionUUIDs
+      self.linuxPartitionCount = linuxPartitionCount
       self.freedBytes = freedBytes
       self.id = id
       self.kind = kind
@@ -77,13 +82,14 @@
         String.self, forKey: .startupContainerUUID)
       erasedPartitionUUIDs = try values.decodeIfPresent(
         [String].self, forKey: .erasedPartitionUUIDs)
+      linuxPartitionCount = try values.decodeIfPresent(Int.self, forKey: .linuxPartitionCount)
       freedBytes = try values.decodeIfPresent(UInt64.self, forKey: .freedBytes)
     }
     public var confirmation: String {
       switch kind {
       case .freeSpace: Self.freeSpaceConfirmation
       case .eraseToFreeSpace: Self.eraseConfirmation
-      case .installation: Self.confirmation
+      case .installation: isUEFIOnly ? "erase the uefi environment" : Self.confirmation
       }
     }
     public static let confirmation = "erase linux and its data"
@@ -505,7 +511,8 @@
             title: "Set macOS “\(macOSName)” as the startup disk",
             detail: RemovalText.startupNow($0), bytes: 0)
         }, startupContainerUUID: installation?.stub.uuid ?? partial?.stub.uuid,
-        erasedPartitionUUIDs: erased?.memberUUIDs, freedBytes: erased?.freedBytes)
+        erasedPartitionUUIDs: erased?.memberUUIDs, freedBytes: erased?.freedBytes,
+        linuxPartitionCount: installation?.linux.count)
     }
 
     var macOSName: String {

@@ -413,6 +413,8 @@
           if let erased = approved.plan.erased {
             message =
               "“\(erased.name)” was erased. Its space is now \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
+          } else if approved.ticket.isUEFIOnly {
+            message = "The UEFI environment has been removed. The freed space is now part of macOS."
           } else {
             message =
               name.map {
