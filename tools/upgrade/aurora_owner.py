@@ -772,9 +772,61 @@ def validate_stage1_job(job: dict) -> dict:
     return out
 
 
+def check_staged_object(
+    stub_device: str, apfuse: str, volume_group: str, volume_name: str,
+    stage1_object: str, expected: str,
+) -> None:
+    """Check the Recovery resource before publishing its ESP job."""
+    group = normalize_uuid(volume_group)
+    if (not group or not isinstance(stage1_object, str) or not SAFE_OBJECT_NAME_RE.fullmatch(stage1_object)
+            or any(part in ("", ".", "..") for part in stage1_object.split("/"))):
+        raise OwnerError("invalid Stage 1 volume group or Recovery resource name")
+    if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected.lower()):
+        raise OwnerError("invalid Stage 1 SHA-256")
+
+    def inspect(*args: str) -> bytes:
+        try:
+            rc, output, _ = _default_run([apfuse, *args, stub_device])
+        except (OSError, subprocess.SubprocessError) as e:
+            raise OwnerError(f"cannot read Stage 1 from {stub_device}: {e}") from e
+        if rc:
+            raise OwnerError(f"cannot read Stage 1 from {stub_device}")
+        return output
+
+    volumes = parse_apfuse_info(inspect("info").decode(errors="replace"))
+    systems = [v for v in volumes if v.group == group and v.role.startswith("system(")]
+    if len(systems) != 1:
+        raise OwnerError("cannot identify a unique Stage 1 System volume")
+    system = systems[0]
+    if (not system.uuid or system.name != volume_name
+            or system.sealed is not False or system.encrypted is not False):
+        raise OwnerError("unexpected Stage 1 System volume")
+
+    # With --no-xattrs field 12 is the SHA-256 of the file's logical contents.
+    # Keep the volume UUID pinned even if the slot assignment changes.
+    listing = inspect("walk", "--no-xattrs", f"--volume={system.slot}",
+                      f"--volume_uuid={system.uuid}")
+    names = {f"/{app}.app/Contents/Resources/{stage1_object}".encode()
+             for app in ("Finish Installation", "Aurora Installer")}
+    matches = []
+    for row in listing.split(b"\n"):
+        fields = row.split(b"\t")
+        if fields[0] in names:
+            matches.append(fields)
+    if len(matches) != 1:
+        raise OwnerError("missing or ambiguous staged Stage 1 object")
+    entry = matches[0]
+    if len(entry) != 12 or entry[1] != b"f" or not re.fullmatch(rb"[1-9][0-9]*", entry[6]):
+        raise OwnerError("staged Stage 1 must be a nonempty regular file")
+    if entry[11] != expected.lower().encode("ascii"):
+        raise OwnerError("staged Stage 1 does not match the configured object SHA-256")
+
+
 def write_stage1_job(
     esp_dir: str | Path,
     *,
+    stub_device: str,
+    apfuse: str = "apfuse",
     volume_group: str,
     volume_name: str,
     owner: OwnerAccount,
@@ -783,7 +835,7 @@ def write_stage1_job(
     bputil_flags: str | None = None,
     compress: bool = False,
 ) -> Path:
-    """Atomically stage a username-only Stage 1 job JSON on the ESP."""
+    """Verify the staged resource before creating or replacing the ESP job."""
     payload = {
         "schema_version": JOB_SCHEMA_VERSION,
         "volume_group_uuid": volume_group,
@@ -798,6 +850,10 @@ def write_stage1_job(
     if bputil_flags:
         payload["bputil_flags"] = bputil_flags
     validated = validate_stage1_job(payload)
+    check_staged_object(
+        stub_device, apfuse, validated["volume_group_uuid"], validated["volume_name"],
+        validated["stage1_object"], validated["stage1_sha256"],
+    )
 
     dest_dir = Path(esp_dir)
     dest = dest_dir / "stage1-job.json"
@@ -1021,7 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
     p_stage.add_argument("--esp-dir", default="/boot/efi/aurora")
     p_stage.add_argument("--volume-name", required=True)
     p_stage.add_argument("--owner", help="Chosen owner username (verified against discovered owners)")
-    p_stage.add_argument("--stage1-object", required=True)
+    p_stage.add_argument("--stage1-object", required=True,
+                         help="Staged file relative to the Recovery app's Contents/Resources")
     p_stage.add_argument("--stage1-sha256", required=True)
     p_stage.add_argument("--bputil-flags")
     p_stage.add_argument("--compress", action="store_true")
@@ -1073,6 +1130,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         path = write_stage1_job(
             args.esp_dir,
+            stub_device=stub_dev,
+            apfuse=args.apfuse,
             volume_group=result.volume_group,
             volume_name=args.volume_name,
             owner=owner,

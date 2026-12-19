@@ -27,9 +27,7 @@ Linux never collects, stores, or transmits any macOS password:
    `generateduid` records when present) read-only via `apfuse`. It works
    identically whether FileVault is on or off and ignores authentication
    secrets.
-2. When staging a Stage 1 job on the ESP (`stage1-job.json`), only the verified
-   owner short name, owner UUID, volume group UUID, and Stage 1 digest are
-   written — never any password or credential.
+2. Before replacing the ESP job, both Linux staging helpers verify the configured file on the selected stub's System volume. Give `--stage1-object` a path relative to the installer app's `Contents/Resources` directory and pass the SHA-256 of the final configured file. The Python writer also requires the stub device. A missing, ambiguous, unreadable or mismatched file leaves any existing `stage1-job.json` untouched. The job contains owner and target identifiers, the object path, digest and enrollment options. It contains no password.
 3. In One True recoveryOS (1TR), `aurora-stage1-enrol.sh` verifies the target
    volume group and displays one plain no-echo prompt:
    `Password for <owner> to authorise the Aurora update: `.
@@ -55,13 +53,17 @@ The preflight uses `apfuse info` and `apfuse walk` to check the iSCPreboot polic
 
 Leave the default startup volume unchanged while the upgrade runs. The installer checks its name again after confirmation and backup, before switching defaults or setting aside a policy, and before showing Recovery instructions. If that name changes or cannot be read after staging starts, stay in Linux. Keep the backups and recovery record. Verify which volume is selected before using the printed cancellation command. The checks cannot prevent another process from changing the default between a check and a write.
 
+Keep the backup disk connected and the selected directory in place throughout the upgrade. If the installer reports that backup storage changed, preserve the original files, reconnect the same storage at the same path and check the recovery record before restarting or retrying. Do not start a second upgrade with an empty backup directory to bypass the warning.
+
+On Linux the installer flushes the backup filesystem after publishing the images or updating the recovery record. Other writes on the same filesystem may slow this down. Before committing a change, the installer also writes and removes a small test file in the backup directory. Cached reads can succeed even after a disk disconnects. If this check fails, stay in Linux and keep the original backups.
+
 Before disarming or staging, the installer records the original firmware and startup policy inventory in the selected backup directory. This includes `--stage-only`, which leaves the startup selection alone. A failed stage triggers a fresh inspection before the command reports that the original firmware is back. If the journal is missing, the command only inspects the result. If staging stopped before the helper returned and a journal remains unidentified, stay in Linux and keep the backup directory and journal for inspection.
 
 Before you enter Recovery, run `sudo aurora-upgrade --cancel` from the original Linux session to undo a staged upgrade. Use the same backup directory you selected for the upgrade. If cancellation itself stops during a policy rename, you can repeat the command in that session.
 
 If you chose a custom backup directory or helper, use the cancellation command the installer printed. It includes those options and quotes paths with spaces. If growth required a fresh backup directory, select the directory used for staging. Keep the earlier backup of the smaller container as well.
 
-Cancellation stops before rollback if it cannot find or read the recovery record. Check the path and whether the backup disk is mounted. Older full upgrades with a saved record can still be cancelled. Some older stage-only upgrades wrote a journal without a recovery record. In that case, stay in Linux and keep the journal and backups for manual review. The journal alone cannot tell the installer whether another directory holds a pending startup policy change.
+Keep the backup disk connected during cancellation, including while the installer restores the original startup volume. If the backup location changes, stay in Linux, reconnect the original disk at the same path and retry cancellation before entering Recovery. Cancellation stops before rollback if it cannot find or read the recovery record. Check the path and whether the backup disk is mounted. Older full upgrades with a saved record can still be cancelled. Some older stage-only upgrades wrote a journal without a recovery record. In that case, stay in Linux and keep the journal and backups for manual review. The journal alone cannot tell the installer whether another directory holds a pending startup policy change.
 
 If the firmware is back but the startup selection could not be restored, keep the backup directory and retry cancellation. The installer checks the firmware and policies again and skips a startup selection that already succeeded. A later journal or an unexpected startup selection stops the retry. Finish this recovery before starting another upgrade, even if you choose a different backup directory.
 
