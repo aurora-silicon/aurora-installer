@@ -197,11 +197,17 @@
         {
           throw NativePreservedInstallError.earlierStage1
         }
-        guard allowDifferentStage1Code, !usesLegacyStage1 else {
+        guard !usesLegacyStage1 else {
           throw NativeBootChainError.invalidStage1
         }
         try NativeBootChain.validateInstalledStage1(
           installed, uuid: espUUID.lowercased(), path: stage2Path)
+        guard allowDifferentStage1Code else {
+          // Intact Aurora Stage 1 for this ESP and mode, but from a different
+          // revision than the selected release: direct the user to Update Boot
+          // Loader instead of surfacing an unclassified invalidStage1 error.
+          throw NativePreservedInstallError.earlierStage1
+        }
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
