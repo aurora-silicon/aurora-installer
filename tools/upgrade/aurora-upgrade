@@ -1022,7 +1022,7 @@ class Upgrade:
     def set_default_volume(self, name):
         r = self.run_helper([self.bless, "--set-boot", name, "-y"])
         if r.returncode != 0:
-            raise Stop(f'could not set default startup volume to "{name}"')
+            raise Stop(f'cannot confirm whether default startup volume was set to "{name}"')
         actual = self.get_default_volume()
         if actual != name:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
@@ -1611,11 +1611,12 @@ class Upgrade:
             if current != original:
                 try:
                     self.set_default_volume(original)
-                except Stop as restore_err:
+                except (Stop, OSError, UnicodeError) as restore_err:
                     raise Stop(
-                        f'The old firmware is back. The installer could not restore default startup volume '
-                        f'to "{original}" ({restore_err}). See the recovery state kept '
-                        f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
+                        f'The old firmware is back, but the installer cannot confirm that default '
+                        f'startup volume "{original}" is selected ({restore_err}). Do not restart. '
+                        f'See the recovery state kept in {self.state_path()} and keep the startup '
+                        f'restoration marker. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
