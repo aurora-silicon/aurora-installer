@@ -1224,7 +1224,9 @@
         workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
         credentialValidator: RemovalCredentials(reject: false), removalDisks: FakeRemovalDisk(),
         removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
-      let endpoint = ClosedEngineXPCServiceEndpoint(server: service, version: "28")
+      let delivery = HelperReplyDelivery()
+      let endpoint = ClosedEngineXPCServiceEndpoint(
+        server: service, version: "28", delivery: delivery)
       let inspection = try await service.removal(
         ticketID: nil, confirmation: "", authorization: nil)
       let ticket = try XCTUnwrap(inspection.ticket)
@@ -1247,8 +1249,52 @@
         try await Task.sleep(for: .milliseconds(10))
       }
       XCTAssertEqual(uninstaller.calls, 1)
+      // Retirement waits on this connection's close, the app's receipt.
+      XCTAssertTrue(try XCTUnwrap(uninstaller.deliveries.first) === delivery)
       let record = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
       XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
+    }
+
+    func testPaginatedTerminalStatusKeepsHelperAliveUntilFinalPage() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let uninstaller = RecordingSelfUninstaller()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(reject: false), removalDisks: FakeRemovalDisk(),
+        removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
+      let endpoint = ClosedEngineXPCServiceEndpoint(server: service, version: "28")
+
+      await service.deferRetirementForLogPagination(timeout: .seconds(5))
+      XCTAssertFalse(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 0)
+      let ping = await withCheckedContinuation { c in endpoint.ping { c.resume(returning: $0) } }
+      XCTAssertTrue(ping)
+
+      let finalDelivery = HelperReplyDelivery()
+      await service.retireAfterCompletion(delivered: finalDelivery)
+      XCTAssertTrue(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 1)
+      XCTAssertTrue(try XCTUnwrap(uninstaller.deliveries.first) === finalDelivery)
+    }
+
+    func testPaginatedTerminalStatusRetiresOnBoundedTimeoutIfClientAbandons() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let uninstaller = RecordingSelfUninstaller()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: UnusedRemovalHandoffExecutor(),
+        credentialValidator: RemovalCredentials(reject: false), removalDisks: FakeRemovalDisk(),
+        removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
+
+      await service.deferRetirementForLogPagination(timeout: .milliseconds(50))
+      XCTAssertFalse(service.isRetiring)
+      for _ in 0..<100 where uninstaller.calls == 0 {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(service.isRetiring)
+      XCTAssertEqual(uninstaller.calls, 1)
+      XCTAssertEqual(uninstaller.deliveries.first?.hasFired, true)
     }
 
     func testCompletedRemovalPreservesJournalAndAcceptsAnotherRequest() async throws {
@@ -1648,8 +1694,11 @@
   private final class RecordingSelfUninstaller: HelperSelfUninstalling, @unchecked Sendable {
     let shouldRetire = true
     private let lock = NSLock()
-    private var count = 0
-    var calls: Int { lock.withLock { count } }
-    func uninstallAfterRemoval() { lock.withLock { count += 1 } }
+    private var recorded: [HelperReplyDelivery] = []
+    var calls: Int { lock.withLock { recorded.count } }
+    var deliveries: [HelperReplyDelivery] { lock.withLock { recorded } }
+    func uninstallAfterRemoval(delivered: HelperReplyDelivery) {
+      lock.withLock { recorded.append(delivered) }
+    }
   }
 #endif
