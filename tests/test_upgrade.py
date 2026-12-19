@@ -1516,6 +1516,105 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(state.read_bytes(), before)
                 self.assertEqual(env.default_vol, "Macintosh HD")
 
+    def test_cancel_rechecks_fallback_group_and_aliases(self):
+        for phase in ("retired", "verified"):
+            for change in ("renamed", "replaced", "alias", "listed"):
+                with self.subTest(phase=phase, change=change), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    self._run(env, [])
+                    if phase == "verified":
+                        env.set_boot_fail_on.add("Aurora")
+                        with self.assertRaises(UG.Stop):
+                            self._run(env, ["--cancel"])
+                        env.set_boot_fail_on.clear()
+                    record = env.backup_dir / f"{CONTAINER}-state.json"
+                    saved = record.read_bytes()
+                    info, volumes = env.info.copy(), env.volumes
+                    if change == "renamed":
+                        env.info["macos"] = volume_info("New name", MAC_GROUP, sealed=True)
+                    elif change == "replaced":
+                        env.info["macos"] = volume_info("Macintosh HD", OTHER_GROUP, sealed=True)
+                    elif change == "alias":
+                        env.info[str(env.stub_img)] += volume_info("macintosh hd", VGID, role="data")
+                    else:
+                        env.volumes += "3) MACINTOSH HD\n"
+                    env.events.clear()
+                    with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                        self._run(env, ["--cancel"])
+                    self.assertEqual(env.events, [])
+                    self.assertEqual(record.read_bytes(), saved)
+                    self.assertEqual(env.journal.exists(), phase == "retired")
+                    env.info, env.volumes = info, volumes
+                    self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                    self.assertEqual(env.default_vol, "Aurora")
+                    self.assertFalse(record.exists())
+
+    def test_fallback_alias_appearing_during_staging_prevents_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            run = env.fake_run
+
+            def add_alias(cmd, **kw):
+                result = run(cmd, **kw)
+                if cmd[1] == "update-firmware":
+                    env.info[str(env.stub_img)] += volume_info("MACINTOSH HD", VGID, role="data")
+                return result
+
+            with mock.patch.object(env, "fake_run", add_alias), self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                self._run(env, [])
+            self.assertEqual(env.events, [("stub", "update-firmware")])
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events[-1], ("stub", "rollback"))
+
+    def test_cancel_rechecks_startup_name_before_selection_and_cleanup(self):
+        for change in ("listed", "alias", "replaced", "already selected", "after write"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, [])
+                if change == "already selected":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop):
+                        self._run(env, ["--cancel"])
+                    env.set_boot_fail_on.clear()
+                info, volumes = env.info.copy(), env.volumes
+                run = env.fake_run
+
+                def collision():
+                    env.info["macos"] += volume_info("aURORA", MAC_GROUP, role="data")
+
+                def change_after_write(cmd, **kw):
+                    result = run(cmd, **kw)
+                    if "--set-boot" in cmd:
+                        collision()
+                    return result
+
+                if change == "listed":
+                    env.volumes += "3) aurora\n"
+                elif change == "replaced":
+                    env.info[str(env.stub_img)] = volume_info("Aurora", OTHER_GROUP)
+                elif change == "after write":
+                    env.fake_run = change_after_write
+                else:
+                    collision()
+                    if change == "already selected":
+                        env.default_vol = "Aurora"
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "Do not restart"):
+                    self._run(env, ["--cancel"])
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = Path(tmp) / f"{CONTAINER}.startup-restore"
+                self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+                self.assertEqual(marker.readlink(), record.resolve())
+                self.assertEqual(env.events.count(("bless-set", "Aurora")), int(change == "after write"))
+
+                env.info, env.volumes, env.fake_run = info, volumes, run
+                env.events.clear()
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                expected = [] if change in ("already selected", "after write") else [("bless-set", "Aurora")]
+                self.assertEqual(env.events, expected)
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.is_symlink())
+
     def test_retry_after_verified_rollback_never_repeats_an_undo(self):
         for case in ("reply lost", "write failed", "another journal", "policy changed", "default changed"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
