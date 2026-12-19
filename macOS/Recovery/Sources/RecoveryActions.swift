@@ -1319,10 +1319,13 @@ extension RecoveryActions {
             JSONSerialization.data(
               withJSONObject: pending, options: [.prettyPrinted, .sortedKeys]), to: receipt)
         }
-        // A later Reset compares these with the payload's Stage 1.
-        try RecoveryFileTransaction.write(raw, to: volume.appendingPathComponent(stubStage1Path))
+        // A later Reset compares these with the payload's Stage 1, and the
+        // unprivileged app reads boot.bin to check which EFI partition stays.
         try RecoveryFileTransaction.write(
-          stage1, to: volume.appendingPathComponent(stubStage1MachOPath))
+          raw, to: volume.appendingPathComponent(stubStage1Path), protect: false, mode: 0o644)
+        try RecoveryFileTransaction.write(
+          stage1, to: volume.appendingPathComponent(stubStage1MachOPath), protect: false,
+          mode: 0o644)
       },
       finish: {
         // The volume starts its new Stage 1 again instead of this app.
