@@ -29,13 +29,14 @@
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
       init(
         machine: String = "j700", machO: Bool = false, secureStage1StandIn: Bool = false,
-        customStage1: Data? = nil,
+        customStage1: Data? = nil, installIDs: Bool = false,
         preparedSource: URL = URL(string: "https://example.test/restore.ipsw")!
       ) async throws {
         self.machine = machine
         let esp = try await NativeESPFileTests.Fixture(
           deviceIdentifier: "apple," + machine, machO: machO,
-          secureStage1StandIn: secureStage1StandIn, customStage1: customStage1)
+          secureStage1StandIn: secureStage1StandIn, customStage1: customStage1,
+          installIDs: installIDs)
         self.esp = esp
         try await esp.prepare()
         let inputs = try NativeNeoPeripheralInputTests.InputFixture()
@@ -191,6 +192,24 @@
               "trustobject-current": Data("synthetic trust record".utf8),
             ]
             records["iCCl-synthetic"] = self.cameraCalibration
+            if self.machine == "j314s" {
+              func der(_ tag: UInt8, _ body: Data) -> Data {
+                Data([tag, UInt8(body.count)]) + body
+              }
+              func img4(_ kind: String, _ payload: Data) -> Data {
+                let im4p = der(
+                  0x30,
+                  der(0x16, Data("IM4P".utf8)) + der(0x16, Data(kind.utf8))
+                    + der(0x16, Data("1.0".utf8)) + der(0x04, payload))
+                return der(0x30, der(0x16, Data("IMG4".utf8)) + im4p)
+              }
+              let adcl =
+                Data("LCDA".utf8) + Data([0, 0, 3, 0, 4, 0, 0, 0])
+                + Data("synthetic-adcl".utf8)
+              let dcfg = der(0x30, der(0x04, Data("synthetic-dcfg".utf8)))
+              records["ADCL-synthetic"] = img4("ADCL", adcl)
+              records["dCfg-synthetic"] = img4("dCfg", dcfg)
+            }
             return records
           },
           admitESPFilesystem: { _ in },
@@ -207,6 +226,15 @@
             guard machine == "j314s" else { return nil }
             return NativeISPANEInputs.Extracted(
               build: "26B123", board: machine, data: Data("synthetic ispane".utf8))
+          },
+          stubDisplayCalibration: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeDisplayCalibrationInputs.Extracted(
+              build: "26B123", machine: machine,
+              files: [
+                "238-od.bin": Data("LCDA".utf8) + Data([0, 0, 3, 0, 4, 0, 0, 0])
+                  + Data("synthetic display od".utf8)
+              ])
           },
           audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
@@ -301,6 +329,10 @@
         XCTAssertTrue(manifest.contains("apple/isp_2224_01XX.dat"))
         XCTAssertEqual(manifest.contains("apple/ispane-j314s.afpp"), machine == "j314s")
         XCTAssertFalse(manifest.contains("apple/ispane-j274.afpp"))
+        XCTAssertEqual(manifest.contains("apple/display/j314s/238-od.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/display/adcl.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/display/dcfg.bin"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/display/j274/"))
         XCTAssertTrue(manifest.contains("asmedia/asm2214a-apple.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
@@ -321,6 +353,9 @@
         XCTAssertEqual(
           outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
         XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
+        XCTAssertEqual(
+          outputs.fallback.contains("display/j314s/238-od.bin"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("display/j274/"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
         XCTAssertTrue(
           outputs.fallback.contains(
@@ -480,7 +515,10 @@
         if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
         _ = try await fixture.prepareVendor()
         let outputs = try vendorOutputs(fixture)
-        var expected = ["BWC2-synthetic", "HmCA-synthetic", "trustobject-current"]
+        var expected = [
+          "ADCL-synthetic", "BWC2-synthetic", "HmCA-synthetic", "dCfg-synthetic",
+          "trustobject-current",
+        ]
         if hasRecord { expected.append("iCCl-synthetic") }
         XCTAssertEqual(
           outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
@@ -539,6 +577,49 @@
       let object = try XCTUnwrap(
         JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
       XCTAssertEqual(object["installBootMode"] as? String, "single-boot")
+    }
+
+    func testRecoveryReadsBackTheGeneratedInstallIDsInTheCompletedTree() async throws {
+      let fixture = try await Fixture(installIDs: true)
+      _ = try await fixture.prepareVendor()
+      try await fixture.prepareRecovery()
+      try await fixture.completion.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap)
+      let file = try NativeInstallJournalFile(
+        url: fixture.base.journal, package: fixture.base.package, owner: geteuid())
+      let snapshot = try NativeRecoveryJournalSnapshot.decode(
+        file.readJournal(), package: fixture.base.package, evidence: file.readEvidence)
+      let evidence = try NativeHandoffEvidence(
+        snapshot: snapshot, metadata: Data(contentsOf: fixture.base.package.metadataURL))
+      // The finishing vector pins its original metadata digest. Supply the
+      // same opt-in partition metadata the ESP fixture used.
+      let image = try XCTUnwrap(
+        NativeOSPartitionPlan.imageIDs(NativeOSPartitionTests.imageIDs, volumeID: "1234ABCD"))
+      let document = try evidence.installIDsDocument(for: image)
+      let plan = fixture.esp.plan
+      let tree = try NativeHandoffFileTree(fixture.esp.esp, protected: false, owner: geteuid())
+      func verify(_ ids: Data?) async throws {
+        try await NativeRecoveryHandoffPlatform.verifyESP(
+          archive: plan.archive,
+          espMembers: plan.archive.members.filter { $0.name.hasPrefix("esp/") && !$0.isDirectory },
+          layout: Dictionary(uniqueKeysWithValues: plan.entries.map { ($0.member.name, $0.path) }),
+          espTree: tree, esp: evidence.installed.populatedPartitions[0], installIDs: ids)
+      }
+      try await verify(document)
+      try await verify(document)
+      do {
+        try await verify(nil)
+        XCTFail("An incomplete tree matched the completion receipt")
+      } catch NativeHandoffValidationError.changedContent {}
+      var changed = document
+      changed[0] ^= 1
+      try changed.write(
+        to: fixture.esp.esp.appendingPathComponent(NativeInstallIDs.path), options: .atomic)
+      do {
+        try await verify(document)
+        XCTFail("Changed install IDs passed Recovery readback")
+      } catch NativeHandoffValidationError.changedContent {}
     }
 
     func testFATLabelReportedAfterPartitioningStillFinishes() async throws {
@@ -625,6 +706,44 @@
           $0.hasPrefix("vendor-firmware-")
         })
       XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
+    }
+
+    func testSkippedSpeakerTuningRecordsWarningInReceiptAndInstallerLog() async throws {
+      let okFixture = try await Fixture()
+      let okLog = InstallerLogBuffer(capacity: 64)
+      let okReceipt = try await InstallerLog.logging(into: okLog) {
+        try await okFixture.prepareVendor()
+      }
+      XCTAssertNil(okReceipt.audioTuningWarning)
+      XCTAssertTrue(
+        okLog.snapshot().contains {
+          $0.level == .progress && $0.message.contains("Speaker tuning collected:")
+        })
+
+      let skippedFixture = try await Fixture()
+      var skippedVendor = skippedFixture.vendor
+      skippedVendor.audioTuning = { _, _ in
+        throw NativeAudioTuningInputs.SkipFailure.noAudioNode
+      }
+      let skipLog = InstallerLogBuffer(capacity: 64)
+      let skippedReceipt = try await InstallerLog.logging(into: skipLog) {
+        try await skippedVendor.prepare(
+          journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+          bootstrap: skippedFixture.base.bootstrap)
+      }
+      let warning = try XCTUnwrap(skippedReceipt.audioTuningWarning)
+      XCTAssertTrue(warning.contains("no audio acoustic-id"))
+      XCTAssertTrue(warning.contains("aurora-speaker-upgrade"))
+      XCTAssertTrue(warning.contains("/lib/firmware/vendor/apple/audio-tuning/"))
+      XCTAssertTrue(
+        skipLog.snapshot().contains {
+          $0.level == .error && $0.message.contains("Speaker tuning not collected:")
+        })
+      // Resuming reads the persisted receipt with the same warning intact.
+      let resumed = try await skippedVendor.prepare(
+        journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+        bootstrap: skippedFixture.base.bootstrap)
+      XCTAssertEqual(resumed, skippedReceipt)
     }
   }
 #endif

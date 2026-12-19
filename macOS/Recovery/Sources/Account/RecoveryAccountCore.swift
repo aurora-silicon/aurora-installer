@@ -257,6 +257,32 @@ public enum RecoveryAccountInstaller {
     return record
   }
 
+  /// Startup Disk can grant ownership before paired Recovery publishes the account.
+  /// This permits another handoff only. Recovery still verifies the local password.
+  public static func canResumeAccount(system: URL, target: RecoveryAccountTarget) -> Bool {
+    guard let pointer = try? pointer(system: system), pointer.target == target,
+      let saved = try? inspect(target)
+    else { return false }
+    return matchesPendingOwner(pointer: pointer, saved: saved) { try users(target) }
+  }
+
+  static func matchesPendingOwner(
+    pointer: RecoveryAccountRecord, saved: RecoveryAccountRecord,
+    liveUsers: () throws -> [[String: Any]]
+  ) -> Bool {
+    let pending = ["prepared", "awaiting-ownership"]
+    guard pending.contains(pointer.phase), pending.contains(saved.phase),
+      pointer.target == saved.target, pointer.username == saved.username,
+      pointer.generatedUID == saved.generatedUID,
+      saved.generatedUID != "00000000-0000-0000-0000-000000000000",
+      let users = try? liveUsers()
+    else { return false }
+    let matches = users.filter {
+      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == saved.generatedUID
+    }
+    return matches.count == 1 && matches[0]["VolumeOwner"] as? Bool == true
+  }
+
   public static func selectedOwner(system: URL) throws -> RecoveryAccountRecord? {
     guard let pointer = try pointer(system: system) else { return nil }
     let actual = try AccountNativeCommand.disk(system.path)

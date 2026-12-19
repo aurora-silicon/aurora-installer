@@ -100,6 +100,10 @@ def _extract_member(tar, m, dest, skip, links, verified_dirs=None):
         return
     if not parts:
         return
+    # Skip macOS AppleDouble (._*) and Finder (.DS_Store) metadata entries
+    # created when an archive is packed on macOS without COPYFILE_DISABLE=1.
+    if any(p.startswith("._") or p == ".DS_Store" for p in parts):
+        return
     if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
         skip(m, "not a file, directory or link")
         return

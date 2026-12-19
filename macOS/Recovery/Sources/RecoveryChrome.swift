@@ -4,10 +4,12 @@ import AppKit
 // mockups: backdrop glow, masthead, step bar, progress bar, checklist rows,
 // fields and info cards. Colours resolve per appearance in `paint(_:)`.
 
-/// The window background with the soft flavour glow at its top.
+/// The window background with a silky top-centered ambient glow matching
+/// Stage 1's `InstallerBackdrop`. Fades seamlessly into pure black/white with
+/// no visible edge, and breathes gently once on stage transitions.
 final class RecoveryBackdrop: AuroraLayerView {
   private let glow = CAGradientLayer()
-  /// The done page's larger, brighter glow.
+  /// The done page's slightly warmer ambient lift.
   var celebrating = false { didSet { needsDisplay = true } }
 
   override init(frame frameRect: NSRect) {
@@ -21,24 +23,42 @@ final class RecoveryBackdrop: AuroraLayerView {
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 
+  /// One-shot subtle breathing pulse triggered only when switching screens.
+  func pulseTransition() {
+    guard !AuroraStyle.reduceMotion else { return }
+    let pulse = CAKeyframeAnimation(keyPath: "opacity")
+    pulse.values = [
+      NSNumber(value: 1.0), NSNumber(value: 1.38), NSNumber(value: 1.0),
+    ]
+    pulse.keyTimes = [
+      NSNumber(value: 0.0), NSNumber(value: 0.45), NSNumber(value: 1.0),
+    ]
+    pulse.duration = 1.2
+    pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    glow.add(pulse, forKey: "transitionBreath")
+  }
+
   override func paint(_ layer: CALayer) {
     layer.backgroundColor = cg(\.background)
-    let strength = AuroraStyle.palette.glowStrength.colour(
-      dark: AuroraStyle.isDark(effectiveAppearance)
-    ).alpha
-    // Mockup: an ellipse 640 x 320 whose centre sits 20 pt above the window
-    // (Stage 1), or 800 x 380 and brighter on the done page.
-    let size = celebrating ? CGSize(width: 800, height: 380) : CGSize(width: 640, height: 320)
-    let overhang: CGFloat = celebrating ? 120 : 180
+    let isDark = AuroraStyle.isDark(effectiveAppearance)
+    let strength = AuroraStyle.palette.glowStrength.colour(dark: isDark).alpha
+    let peak = (celebrating ? 0.28 : 0.22) * (isDark ? 1.0 : 0.72) * strength
+    let width = max(bounds.width * 1.15, 760)
+    let height: CGFloat = celebrating ? 440 : 360
     glow.frame = CGRect(
-      x: (bounds.width - size.width) / 2, y: bounds.height + overhang - size.height,
-      width: size.width, height: size.height)
-    let (first, second) = celebrating ? (0.22, 0.12) : (0.12, 0.08)
+      x: (bounds.width - width) / 2, y: bounds.height - height * 0.52,
+      width: width, height: height)
     glow.colors = [
-      cg(\.flowStart, alpha: first * strength), cg(\.flowEnd, alpha: second * strength),
+      cg(\.flowStart, alpha: peak),
+      cg(\.flowStart, alpha: peak * 0.52),
+      cg(\.flowStart, alpha: peak * 0.18),
+      cg(\.flowStart, alpha: peak * 0.04),
       cg(\.background, alpha: 0),
     ]
-    glow.locations = [0, 0.5, 1]
+    glow.locations = [
+      NSNumber(value: 0.0), NSNumber(value: 0.24), NSNumber(value: 0.52),
+      NSNumber(value: 0.76), NSNumber(value: 1.0),
+    ]
   }
 }
 
@@ -110,10 +130,10 @@ final class RecoveryChannelPill: AuroraLayerView {
     label.setContentCompressionResistancePriority(.required, for: .horizontal)
     addSubview(label)
     NSLayoutConstraint.activate([
-      label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-      label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-      label.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-      label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+      label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+      label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+      label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
     ])
     setAccessibilityElement(true)
     setAccessibilityRole(.staticText)
@@ -261,20 +281,17 @@ final class RecoveryMasthead: NSView {
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 }
 
-/// One segment of the step bar: done, current (the flow gradient) or ahead.
+/// One segment of the step bar: clean accent for done/current, muted track for
+/// ahead (matching Stage 1's StepBar with no rainbow gradient).
 final class RecoveryStepSegment: AuroraLayerView {
   enum State { case done, current, ahead }
   private let state: State
   private let radius: Double
-  private let gradient = CAGradientLayer()
 
   init(_ state: State, radius: Double) {
     self.state = state
     self.radius = radius
     super.init(frame: .zero)
-    gradient.startPoint = CGPoint(x: 0, y: 0.5)
-    gradient.endPoint = CGPoint(x: 1, y: 0.5)
-    layer?.addSublayer(gradient)
     heightAnchor.constraint(equalToConstant: CGFloat(AuroraDesign.Size.stepBarHeight)).isActive =
       true
   }
@@ -284,18 +301,11 @@ final class RecoveryStepSegment: AuroraLayerView {
   override func paint(_ layer: CALayer) {
     layer.cornerRadius = CGFloat(radius)
     layer.masksToBounds = true
-    gradient.frame = layer.bounds
     switch state {
-    case .done:
+    case .done, .current:
       layer.backgroundColor = cg(\.flowStart)
-      gradient.isHidden = true
-    case .current:
-      layer.backgroundColor = nil
-      gradient.isHidden = false
-      gradient.colors = [cg(\.flowStart), cg(\.flowMid), cg(\.flowEnd)]
     case .ahead:
       layer.backgroundColor = cg(\.stepTrack)
-      gradient.isHidden = true
     }
   }
 }
@@ -346,8 +356,7 @@ final class RecoveryStepBar: NSView {
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 }
 
-/// The finishing bar: the flow gradient fills the done part and drifts along
-/// it while work runs. Reduce Motion keeps it still.
+/// Clean linear progress bar matching Stage 1's InstallPanel track.
 final class RecoveryProgressBar: AuroraLayerView {
   var fraction: Double = 0 {
     didSet {
@@ -357,41 +366,18 @@ final class RecoveryProgressBar: AuroraLayerView {
     }
   }
   private let fill = CALayer()
-  private let flow = CAGradientLayer()
-  // Double, not CGFloat: a stored CGFloat's field record refers to CGFloat's
-  // type descriptor in the Swift CoreFoundation overlay, which the macOS 13.5
-  // Recovery stub lacks (build-app.sh's link check).
-  private var shimmerWidth: Double = 0
-  private var motionObserver: NSObjectProtocol?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
-    fill.masksToBounds = true
-    flow.startPoint = CGPoint(x: 0, y: 0.5)
-    flow.endPoint = CGPoint(x: 1, y: 0.5)
-    fill.addSublayer(flow)
     layer?.addSublayer(fill)
     heightAnchor.constraint(equalToConstant: CGFloat(AuroraDesign.Size.progressHeight)).isActive =
       true
     setAccessibilityElement(true)
     setAccessibilityRole(.progressIndicator)
     setAccessibilityValue("0%")
-    motionObserver = NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil,
-      queue: .main
-    ) { [weak self] _ in self?.needsDisplay = true }
   }
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
-
-  deinit {
-    if let motionObserver { NSWorkspace.shared.notificationCenter.removeObserver(motionObserver) }
-  }
-
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    needsDisplay = true
-  }
 
   override func paint(_ layer: CALayer) {
     let height = bounds.height
@@ -399,40 +385,51 @@ final class RecoveryProgressBar: AuroraLayerView {
     layer.cornerRadius = height / 2
     layer.masksToBounds = true
     layer.backgroundColor = cg(\.progressTrack)
-    let done = width * CGFloat(min(max(fraction, 0), 1))
+    let clamped = min(max(fraction, 0), 1)
+    let done = clamped > 0 ? max(height, width * CGFloat(clamped)) : 0
     fill.frame = CGRect(x: 0, y: 0, width: done, height: height)
     fill.cornerRadius = height / 2
-    // Two periods of the flow, each as wide as the bar, so sliding one period
-    // to the right repeats seamlessly.
-    flow.frame = CGRect(x: 0, y: 0, width: width * 2, height: height)
-    let start = cg(\.flowStart)
-    let mid = cg(\.flowMid)
-    let end = cg(\.flowEnd)
-    flow.colors = [start, mid, end, start, mid, end, start]
-    let moving = !AuroraStyle.reduceMotion && window != nil && fraction > 0 && fraction < 1
-    if moving && (flow.animation(forKey: "shimmer") == nil || shimmerWidth != Double(width)) {
-      let shimmer = CABasicAnimation(keyPath: "transform.translation.x")
-      // NSNumber from Double: boxing a CGFloat into Any needs CGFloat's type
-      // metadata, which lives in the Swift CoreFoundation overlay that the
-      // macOS 13.5 Recovery stub lacks (build-app.sh's link check).
-      shimmer.fromValue = NSNumber(value: -Double(width))
-      shimmer.toValue = NSNumber(value: 0.0)
-      shimmer.duration = AuroraDesign.Motion.shimmerPeriod
-      shimmer.repeatCount = .infinity
-      shimmer.timingFunction = CAMediaTimingFunction(name: .linear)
-      flow.add(shimmer, forKey: "shimmer")
-      shimmerWidth = Double(width)
-    } else if !moving {
-      flow.removeAnimation(forKey: "shimmer")
-    }
+    fill.backgroundColor = cg(\.flowStart)
   }
 }
 
-/// A finishing step: done (filled dot), current (ring) or not reached yet.
-final class RecoveryChecklistRow: NSStackView {
-  enum State { case done, current, ahead }
+/// Elevated rounded card container matching Stage 1's `InstallerCard`.
+final class RecoveryCardBox: AuroraLayerView {
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+  }
 
-  private let dot = Dot()
+  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+
+  override func paint(_ layer: CALayer) {
+    layer.cornerRadius = CGFloat(AuroraDesign.Radius.card)
+    layer.backgroundColor = cg(\.surface)
+    layer.borderWidth = 1
+    layer.borderColor = cg(\.border)
+  }
+}
+
+/// Subtle hairline divider inside elevated cards.
+final class RecoveryDivider: AuroraLayerView {
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    heightAnchor.constraint(equalToConstant: 1).isActive = true
+  }
+
+  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+
+  override func paint(_ layer: CALayer) {
+    layer.backgroundColor = cg(\.border)
+  }
+}
+
+/// One step row inside a `RecoveryChecklistCard`: crisp checkmark / active
+/// indicator / waiting dot / muted ring at left and title beside it. Waiting
+/// rows never show a spinner.
+final class RecoveryChecklistRow: NSView {
+  enum State { case done, current, waiting, ahead }
+
+  private let mark = StepMark()
   private let label: NSTextField
 
   var state: State = .ahead {
@@ -443,67 +440,154 @@ final class RecoveryChecklistRow: NSStackView {
     label = AuroraStyle.label(text, AuroraDesign.Typography.checklist, color: AuroraTheme.text)
     self.state = state
     super.init(frame: .zero)
-    orientation = .horizontal
-    alignment = .centerY
-    spacing = 10
     translatesAutoresizingMaskIntoConstraints = false
-    addArrangedSubview(dot)
-    addArrangedSubview(label)
+    addSubview(mark)
+    addSubview(label)
+    NSLayoutConstraint.activate([
+      mark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+      mark.centerYAnchor.constraint(equalTo: centerYAnchor),
+      label.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 12),
+      label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+      label.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+      label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11),
+    ])
     apply()
   }
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 
   private func apply() {
-    dot.state = state
+    mark.state = state
     switch state {
     case .done:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
-      label.textColor = AuroraTheme.secondaryText
+      label.textColor = AuroraTheme.text
       label.setAccessibilityValue("Done")
     case .current:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklistCurrent)
       label.textColor = AuroraTheme.text
       label.setAccessibilityValue("In progress")
+    case .waiting:
+      label.font = AuroraStyle.font(AuroraDesign.Typography.checklistCurrent)
+      label.textColor = AuroraTheme.text
+      label.setAccessibilityValue("Next")
     case .ahead:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
-      label.textColor = AuroraTheme.tertiaryText
+      label.textColor = AuroraTheme.secondaryText
       label.setAccessibilityValue("Not started")
     }
   }
 
-  final class Dot: AuroraLayerView {
-    var state: State = .ahead { didSet { needsDisplay = true } }
+  final class StepMark: NSView {
+    var state: State = .ahead { didSet { update() } }
+    private let icon = NSImageView()
+    private let spinner = NSProgressIndicator()
 
     override init(frame frameRect: NSRect) {
       super.init(frame: frameRect)
+      translatesAutoresizingMaskIntoConstraints = false
       let side = CGFloat(AuroraDesign.Size.checklistDot)
+      icon.translatesAutoresizingMaskIntoConstraints = false
+      icon.imageScaling = .scaleProportionallyUpOrDown
+      spinner.style = .spinning
+      spinner.controlSize = .small
+      spinner.isIndeterminate = true
+      spinner.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(icon)
+      addSubview(spinner)
       NSLayoutConstraint.activate([
         widthAnchor.constraint(equalToConstant: side),
         heightAnchor.constraint(equalToConstant: side),
+        icon.centerXAnchor.constraint(equalTo: centerXAnchor),
+        icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+        icon.widthAnchor.constraint(equalToConstant: side),
+        icon.heightAnchor.constraint(equalToConstant: side),
+        spinner.centerXAnchor.constraint(equalTo: centerXAnchor),
+        spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
       ])
       setAccessibilityElement(false)
+      update()
     }
 
     required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 
-    override func paint(_ layer: CALayer) {
-      layer.cornerRadius = CGFloat(AuroraDesign.Size.checklistDot / 2)
+    private func update() {
       switch state {
       case .done:
-        layer.backgroundColor = cg(\.flowStart)
-        layer.borderWidth = 0
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        icon.isHidden = false
+        icon.image = AuroraStyle.symbol("checkmark.circle.fill", label: "Done")
+        icon.contentTintColor = AuroraStyle.color(\.accent)
       case .current:
-        layer.backgroundColor = nil
-        layer.borderWidth = CGFloat(AuroraDesign.Size.checklistRing)
-        layer.borderColor = cg(\.flowMid)
+        icon.isHidden = true
+        spinner.isHidden = false
+        spinner.startAnimation(nil)
+      case .waiting:
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        icon.isHidden = false
+        icon.image = AuroraStyle.symbol("circle.inset.filled", label: "Next")
+        icon.contentTintColor = AuroraStyle.color(\.accent)
       case .ahead:
-        layer.backgroundColor = nil
-        layer.borderWidth = CGFloat(AuroraDesign.Size.checklistRing)
-        layer.borderColor = cg(\.pendingRing)
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        icon.isHidden = false
+        icon.image = AuroraStyle.symbol("circle", label: "Not started")
+        icon.contentTintColor = AuroraStyle.color(\.pendingRing)
       }
     }
   }
+}
+
+/// Elevated card containing checklist rows separated by inset hairline dividers,
+/// matching Stage 1's redesigned InstallPanel step card.
+final class RecoveryChecklistCard: NSView {
+  init(items: [String], current: Int, active: Bool = true) {
+    super.init(frame: .zero)
+    translatesAutoresizingMaskIntoConstraints = false
+    let card = RecoveryCardBox()
+    addSubview(card)
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 0
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(stack)
+    for (index, item) in items.enumerated() {
+      if index > 0 {
+        let divContainer = NSView()
+        divContainer.translatesAutoresizingMaskIntoConstraints = false
+        let div = RecoveryDivider()
+        divContainer.addSubview(div)
+        NSLayoutConstraint.activate([
+          div.leadingAnchor.constraint(equalTo: divContainer.leadingAnchor, constant: 46),
+          div.trailingAnchor.constraint(equalTo: divContainer.trailingAnchor),
+          div.topAnchor.constraint(equalTo: divContainer.topAnchor),
+          div.bottomAnchor.constraint(equalTo: divContainer.bottomAnchor),
+        ])
+        stack.addArrangedSubview(divContainer)
+        divContainer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+      }
+      let rowState: RecoveryChecklistRow.State =
+        index < current ? .done : index == current ? (active ? .current : .waiting) : .ahead
+      let row = RecoveryChecklistRow(item, state: rowState)
+      stack.addArrangedSubview(row)
+      row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+    NSLayoutConstraint.activate([
+      card.leadingAnchor.constraint(equalTo: leadingAnchor),
+      card.trailingAnchor.constraint(equalTo: trailingAnchor),
+      card.topAnchor.constraint(equalTo: topAnchor),
+      card.bottomAnchor.constraint(equalTo: bottomAnchor),
+      stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+      stack.topAnchor.constraint(equalTo: card.topAnchor),
+      stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+    ])
+  }
+
+  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 }
 
 /// A text field in the mockups' style: a rounded box whose border takes the
@@ -576,47 +660,5 @@ final class RecoveryFieldBox: AuroraLayerView {
     layer.backgroundColor = cg(\.field)
     layer.borderWidth = 1.5
     layer.borderColor = editing ? cg(\.accent) : cg(\.fieldBorder)
-  }
-}
-
-/// A small card on the done page: a caption and a value.
-final class RecoveryInfoCard: AuroraLayerView {
-  init(caption: String, value: String, mark: NSView? = nil) {
-    super.init(frame: .zero)
-    let top = AuroraStyle.label(
-      caption, AuroraDesign.Typography.detail, color: AuroraTheme.secondaryText)
-    let bottom = AuroraStyle.label(
-      value, AuroraDesign.Typography.cardValue, color: AuroraTheme.text)
-    bottom.maximumNumberOfLines = 1
-    bottom.lineBreakMode = .byTruncatingTail
-    let valueRow = NSStackView(views: [mark, bottom].compactMap { $0 })
-    valueRow.orientation = .horizontal
-    valueRow.alignment = .centerY
-    valueRow.spacing = CGFloat(AuroraDesign.Space.s)
-    let stack = NSStackView(views: [top, valueRow])
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = CGFloat(AuroraDesign.Space.xs)
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(stack)
-    NSLayoutConstraint.activate([
-      widthAnchor.constraint(equalToConstant: CGFloat(AuroraDesign.Size.doneCardWidth)),
-      stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-      stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -18),
-      stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-      stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
-    ])
-    setAccessibilityElement(true)
-    setAccessibilityRole(.staticText)
-    setAccessibilityLabel(caption + ": " + value)
-  }
-
-  required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
-
-  override func paint(_ layer: CALayer) {
-    layer.cornerRadius = CGFloat(AuroraDesign.Radius.card)
-    layer.backgroundColor = cg(\.surface)
-    layer.borderWidth = 1
-    layer.borderColor = cg(\.border)
   }
 }

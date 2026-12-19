@@ -71,12 +71,16 @@
         SpaceSplitCard.selectedPreset(for: 137_438_953_472, in: normal), .balanced)
       XCTAssertEqual(
         SpaceSplitCard.selectedPreset(for: 497_120_000_000, in: normal), .half)
+      XCTAssertEqual(SpaceSplitCard.bytes(for: .max, in: normal), 500_000_000_000)
+      XCTAssertEqual(
+        SpaceSplitCard.selectedPreset(for: 500_000_000_000, in: normal), .max)
       XCTAssertEqual(
         SpaceSplitCard.selectedPreset(for: 32_000_000_000, in: normal), .light)
       XCTAssertNil(SpaceSplitCard.selectedPreset(for: 220_000_000_000, in: normal))
 
       // On a tight disk where Light and Balanced clamp to the same 40 GB,
-      // only one preset chip may be active.
+      // only one preset chip may be active, and at maximumBytes Max wins over
+      // a clamped Half.
       let tight = Self.makePlan(
         diskTotalBytes: 245_000_000_000, auroraBytes: 40_000_000_000,
         minimumBytes: 40_000_000_000, maximumBytes: 45_000_000_000,
@@ -88,6 +92,7 @@
       XCTAssertEqual(active, .light)
       let selectedCount = SpaceSplitCard.Preset.allCases.filter { $0 == active }.count
       XCTAssertEqual(selectedCount, 1)
+      XCTAssertEqual(SpaceSplitCard.selectedPreset(for: 45_000_000_000, in: tight), .max)
     }
 
     func testDraggedAllocationIsLinearAndClampedForMacOSAndOtherContainerResizes() {
@@ -218,7 +223,7 @@
             step: .space, title: "How much space for Fedora Remix?"
           ) {
             SpaceSplitCard(
-              plan: plan, targetName: "Fedora Remix", isBusy: false, onSizeChosen: { _ in })
+              plan: plan, targetName: "Fedora Remix", onSizeChosen: { _ in })
           } actions: {
             Button("Back", action: {}).auroraSecondaryButton()
             Button("Continue", action: {}).auroraPrimaryButton()

@@ -56,6 +56,10 @@
     /// -69606: A problem occurred while resizing APFS Container structures).
     /// Older apps show this as unclassified.
     case apfsResizeFailed = 15
+    /// The disk still holds partitions of an earlier installation of the
+    /// same release, with the filesystem IDs this one would get. The summary
+    /// names them. Older apps show this as unclassified.
+    case earlierInstallationPresent = 16
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."

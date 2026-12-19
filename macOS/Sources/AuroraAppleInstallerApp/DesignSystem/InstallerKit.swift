@@ -85,31 +85,30 @@ struct PresetChip: View {
           selected ? flavour.palette.accent.color : flavour.palette.secondaryText.color
         )
         .background(
-          Capsule().fill(
+          Capsule(style: .continuous).fill(
             selected
               ? flavour.palette.accent.color.opacity(0.14)
               : (hovered && isEnabled ? flavour.palette.raised.color : .clear))
         )
         .overlay(
-          Capsule().strokeBorder(
+          Capsule(style: .continuous).strokeBorder(
             selected ? flavour.palette.accent.color : flavour.palette.strongBorder.color,
             lineWidth: selected || contrast == .increased ? 1.5 : 1)
         )
-        .contentShape(Capsule())
+        .contentShape(Capsule(style: .continuous))
     }
     .buttonStyle(.plain)
-    .contentShape(.focusEffect, Capsule())
+    .contentShape(.focusEffect, Capsule(style: .continuous))
     .onHover { hovered = $0 }
     .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
 
-/// One install option: a title, its state in a line under it, and a switch.
-/// Its height never changes when it is turned on or off.
+/// One install option: a title, optional detail line, and a native switch.
 struct OptionToggleRow: View {
   let title: String
-  let detail: String
+  var detail: String? = nil
   @Binding var isOn: Bool
   @Environment(\.installerFlavour) private var flavour
 
@@ -118,14 +117,85 @@ struct OptionToggleRow: View {
       VStack(alignment: .leading, spacing: Space.xxs) {
         Text(title).font(Font.body.weight(.semibold))
           .foregroundStyle(flavour.palette.text.color)
-        Text(detail).font(InstallerTheme.caption)
-          .foregroundStyle(flavour.palette.secondaryText.color)
-          .lineLimit(1)
+        if let detail, !detail.isEmpty {
+          Text(detail).font(InstallerTheme.caption)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .lineLimit(1)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .toggleStyle(.switch)
     .tint(flavour.palette.accent.color)
+  }
+}
+
+/// Consistent two-line callout card for both neutral info notes (e.g.
+/// "Password needed") and caution banners (e.g. "Experimental on this Mac").
+struct InstallerNoticeCard<BodyContent: View>: View {
+  enum Tone {
+    case neutral
+    case caution
+  }
+
+  let tone: Tone
+  let systemImage: String
+  let title: String
+  @ViewBuilder var content: () -> BodyContent
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  private var surface: Color {
+    switch tone {
+    case .neutral: flavour.palette.surface.color
+    case .caution: flavour.palette.noticeSurface.color
+    }
+  }
+
+  private var border: Color {
+    switch tone {
+    case .neutral:
+      contrast == .increased ? flavour.palette.strongBorder.color : flavour.palette.border.color
+    case .caution:
+      flavour.palette.noticeBorder.color
+    }
+  }
+
+  private var iconTint: Color {
+    switch tone {
+    case .neutral: flavour.palette.secondaryText.color
+    case .caution: InstallerTheme.caution
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Space.xs) {
+      HStack(spacing: Space.s) {
+        Image(systemName: systemImage)
+          .imageScale(.small)
+          .foregroundStyle(iconTint)
+          .accessibilityHidden(true)
+        Text(title)
+          .font(InstallerTheme.detail.weight(.semibold))
+          .foregroundStyle(flavour.palette.text.color)
+      }
+      content()
+        .font(InstallerTheme.caption)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.horizontal, Space.l)
+    .padding(.vertical, Space.m)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+        .fill(surface)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+        .strokeBorder(border, lineWidth: contrast == .increased ? 1.5 : 1)
+    )
+    .accessibilityElement(children: .contain)
   }
 }
 
@@ -231,33 +301,63 @@ private struct ToastPresenter: ViewModifier {
   }
 }
 
-/// The soft brand glow at the top of the window. Still with Reduce Motion;
-/// gone with Reduce Transparency.
+/// Soft ambient brand glow at the top of the window that fades seamlessly into
+/// pure white/black with no visible edge. Breathes gently once on screen
+/// transitions (still at rest, with Reduce Motion, or in settled renders).
 struct InstallerBackdrop: View {
   var strength: Double = 1
+  var transitionID: String? = nil
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.installerArtworkSettled) private var settled
   @Environment(\.colorScheme) private var colorScheme
+  @State private var breath: Double = 0
+  @State private var breathTask: Task<Void, Never>?
 
   var body: some View {
     GeometryReader { proxy in
       if !reduceTransparency {
-        let width = min(proxy.size.width * 0.75, 760)
-        Ellipse()
+        let baseColor = flavour.palette.glow.first?.color ?? flavour.palette.accent.color
+        let peak =
+          flavour.palette.glowOpacity * strength * (colorScheme == .dark ? 1.0 : 0.72)
+          * (1.0 + 0.45 * breath)
+        let height = min(max(proxy.size.height * 0.50, 260), 380)
+        Rectangle()
           .fill(
-            RadialGradient(
-              colors: flavour.palette.glow.map {
-                $0.color.opacity(
-                  flavour.palette.glowOpacity * strength * (colorScheme == .dark ? 1 : 0.6))
-              } + [.clear],
-              center: .center, startRadius: 0, endRadius: width / 2)
+            EllipticalGradient(
+              stops: [
+                .init(color: baseColor.opacity(peak), location: 0.0),
+                .init(color: baseColor.opacity(peak * 0.58), location: 0.24),
+                .init(color: baseColor.opacity(peak * 0.22), location: 0.52),
+                .init(color: baseColor.opacity(peak * 0.06), location: 0.76),
+                .init(color: .clear, location: 1.0),
+              ],
+              center: UnitPoint(x: 0.5, y: -0.06),
+              startRadiusFraction: 0.0,
+              endRadiusFraction: 0.94 + 0.08 * breath
+            )
           )
-          .frame(width: width, height: width / 2)
-          .position(x: proxy.size.width / 2, y: -width / 10)
+          .frame(width: proxy.size.width, height: height)
+          .position(x: proxy.size.width / 2, y: height / 2)
       }
     }
     .allowsHitTesting(false)
     .accessibilityHidden(true)
+    .onAppear { breatheOnce() }
+    .onChange(of: transitionID) { _, _ in breatheOnce() }
+    .onDisappear { breathTask?.cancel() }
+  }
+
+  private func breatheOnce() {
+    guard !reduceMotion, !settled else { return }
+    breathTask?.cancel()
+    withAnimation(.easeInOut(duration: 0.55)) { breath = 1 }
+    breathTask = Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(550))
+      guard !Task.isCancelled else { return }
+      withAnimation(.easeInOut(duration: 0.75)) { breath = 0 }
+    }
   }
 }
 
@@ -271,8 +371,7 @@ struct InstallerBackdrop: View {
           PresetChip(title: "Balanced", selected: true) {}
           PresetChip(title: "Half", selected: false) {}
         }
-        SectionLabel(text: "Customise your install", accent: true)
-        OptionToggleRow(title: "Encryption", detail: "Off", isOn: .constant(false))
+        OptionToggleRow(title: "Encrypt Linux", isOn: .constant(false))
       }
     }
     HStack {

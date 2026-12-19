@@ -22,7 +22,7 @@
     /// The package defines AURORA_ENABLE_OMARCHY for the library only, from
     /// the same environment variable.
     private static let omarchyAvailability: DistributionDescriptor.Availability =
-      ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1" ? .everyone : .hidden
+      ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" ? .everyone : .hidden
 
     private static let expected = [
       Expected(
@@ -69,7 +69,7 @@
         desktops: ["hyprland"], defaultDesktop: "hyprland",
         notice:
           "Omarchy Aurora combines Omarchy with Aurora's Arch Linux ARM hardware stack and is "
-          + "not provided or endorsed by the Omarchy project.",
+          + "not provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
         legacyTitles: ["Omarchy"], layouts: ["alarm-btrfs-v1": "btrfs"],
         availability: omarchyAvailability),
     ]
@@ -110,7 +110,8 @@
           "Familiar and customizable", "Clean and focused", "Lightweight shell",
           "Omarchy\u{2019}s tiling desktop",
         ].map { Array($0.utf8) })
-      XCTAssertEqual(desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, nil])
+      XCTAssertEqual(
+        desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop"])
       XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling])
       XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland])
       for desktop in desktops {

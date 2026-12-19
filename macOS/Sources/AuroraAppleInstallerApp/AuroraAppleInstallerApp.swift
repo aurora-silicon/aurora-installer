@@ -494,6 +494,12 @@ struct AuroraAppleInstallerApp: App {
           onEraseInstallation: {
             removalTarget = $0
             showsRemoval = true
+          },
+          onChooseSystem: {
+            liveSession = nil
+            developerChoosesDistribution = false
+            choosingSystem = true
+            generation = UUID()
           })
       } else {
         liveContent
@@ -652,6 +658,9 @@ struct AuroraAppleInstallerApp: App {
               guard !removalBusy else { return }
               showsRemoval = false
               removalNeedsReview = false
+              liveSession = nil
+              developerChoosesDistribution = false
+              choosingSystem = true
               simulation.reset()
               generation = UUID()
             }.disabled(removalBusy)
@@ -669,7 +678,11 @@ struct AuroraAppleInstallerApp: App {
           developerChoosesDistribution = false
           choosingSystem = true
           generation = UUID()
-        }.disabled(!choosingSystem && liveSession?.canChangeChannel != true)
+        }.disabled(
+          !choosingSystem
+            && (liveSession?.isExecuting == true
+              || (!isSimulation && liveSession?.canChangeChannel != true))
+        )
         Divider()
         Button("Erase Linux…") {
           removalTarget = nil

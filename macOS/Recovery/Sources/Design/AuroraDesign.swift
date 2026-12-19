@@ -1,295 +1,300 @@
-// Shared installer design tokens. Plain Swift with no imports, so the macOS
-// installer (Stage 1) can compile the same file and both stages read one set
-// of values. The values come from the 12-01 mockups
-// (20261201-vibe-mockups/project/*.dc.html), which win over earlier tables.
-// Light values are derived from the dark mockups; Ryan has not signed them off.
+// Shared installer design tokens. Plain Swift with no imports, compiled by
+// BOTH the macOS Stage 1 installer (SwiftUI) and the Recovery Stage 2 /
+// Stub Upgrader app (AppKit) so every stage shares one exact visual language.
 
-/// Colours, sizes, type, motion and shared words for both installer stages.
-enum AuroraDesign {
+/// Colours, sizes, type, motion and shared words shared by Stage 1, Stage 2,
+/// and the Stub/Aura Upgrader.
+public enum AuroraDesign {
   /// Which front end the installer presents: all distributions, or Omarchy only.
-  enum Flavour: String, CaseIterable {
+  public enum Flavour: String, CaseIterable, Sendable {
     case aurora, omarchy
   }
 
   /// The appearance Stage 1 ran in, passed to Stage 2 through install-config.
-  enum Appearance: String, CaseIterable {
+  public enum Appearance: String, CaseIterable, Sendable {
     case dark, light
   }
 
   /// An sRGB colour: 0xRRGGBB and an opacity.
-  struct Colour: Equatable {
-    let rgb: UInt32
-    let alpha: Double
+  public struct Colour: Equatable, Sendable {
+    public let rgb: UInt32
+    public let alpha: Double
 
-    init(_ rgb: UInt32, alpha: Double = 1) {
+    public init(_ rgb: UInt32, alpha: Double = 1) {
       self.rgb = rgb
       self.alpha = alpha
     }
 
-    var red: Double { Double((rgb >> 16) & 0xFF) / 255 }
-    var green: Double { Double((rgb >> 8) & 0xFF) / 255 }
-    var blue: Double { Double(rgb & 0xFF) / 255 }
+    public var red: Double { Double((rgb >> 16) & 0xFF) / 255 }
+    public var green: Double { Double((rgb >> 8) & 0xFF) / 255 }
+    public var blue: Double { Double(rgb & 0xFF) / 255 }
   }
 
   /// One colour per appearance.
-  struct Pair: Equatable {
-    let light: Colour
-    let dark: Colour
+  public struct Pair: Equatable, Sendable {
+    public let light: Colour
+    public let dark: Colour
 
-    init(_ light: UInt32, _ dark: UInt32) {
+    public init(_ light: UInt32, _ dark: UInt32) {
       self.light = Colour(light)
       self.dark = Colour(dark)
     }
 
-    init(light: Colour, dark: Colour) {
+    public init(light: Colour, dark: Colour) {
       self.light = light
       self.dark = dark
     }
 
-    func colour(dark isDark: Bool) -> Colour { isDark ? dark : light }
+    public func colour(dark isDark: Bool) -> Colour { isDark ? dark : light }
   }
 
   /// Every colour a screen uses. Views never name a hex value.
-  struct Palette: Equatable {
-    /// Window background.
-    var background: Pair
+  public struct Palette: Equatable, Sendable {
+    /// Window background (pure white in light, pure black in dark).
+    public var background: Pair
     /// Cards, sheets and info boxes.
-    var surface: Pair
+    public var surface: Pair
     /// Card and window borders.
-    var border: Pair
-    var text: Pair
-    /// Running secondary text (mockup #9AA5B8).
-    var secondaryText: Pair
-    /// Labels of steps that are not current, footnotes (mockup #8592A6).
-    var tertiaryText: Pair
-    /// Lede paragraphs on centred pages (mockup #B8C1D1).
-    var ledeText: Pair
-    /// Field labels (mockup #C3CAD6).
-    var fieldLabel: Pair
-    var field: Pair
-    var fieldBorder: Pair
+    public var border: Pair
+    public var text: Pair
+    /// Running secondary text.
+    public var secondaryText: Pair
+    /// Labels of steps that are not current, footnotes.
+    public var tertiaryText: Pair
+    /// Lede paragraphs on centred pages.
+    public var ledeText: Pair
+    /// Field labels.
+    public var fieldLabel: Pair
+    public var field: Pair
+    public var fieldBorder: Pair
     /// Primary button fill and the focused field border.
-    var accent: Pair
+    public var accent: Pair
     /// Label on an accent fill.
-    var onAccent: Pair
+    public var onAccent: Pair
     /// Accent used as text: links, the Omarchy wordmark's "/mac".
-    var accentText: Pair
-    /// The flow: done steps and the start of every gradient.
-    var flowStart: Pair
-    var flowMid: Pair
-    var flowEnd: Pair
+    public var accentText: Pair
+    /// The flow: done steps and progress fill (clean accent, no rainbow).
+    public var flowStart: Pair
+    public var flowMid: Pair
+    public var flowEnd: Pair
     /// Step bar segments not reached yet.
-    var stepTrack: Pair
+    public var stepTrack: Pair
     /// Progress bar track.
-    var progressTrack: Pair
-    var secondaryFill: Pair
-    var secondaryBorder: Pair
+    public var progressTrack: Pair
+    public var secondaryFill: Pair
+    public var secondaryBorder: Pair
     /// Ring of a checklist row not reached yet, channel pill border.
-    var pendingRing: Pair
+    public var pendingRing: Pair
     /// The "+" between the marks on the done page.
-    var joiner: Pair
+    public var joiner: Pair
     /// Error badge: symbol, fill and border.
-    var danger: Pair
-    var dangerFill: Pair
-    var dangerBorder: Pair
+    public var danger: Pair
+    public var dangerFill: Pair
+    public var dangerBorder: Pair
     /// Developer mode badge fill and label.
-    var developer: Pair
-    var onDeveloper: Pair
+    public var developer: Pair
+    public var onDeveloper: Pair
     /// Opacity of the soft glow at the top of the window (dark, light).
-    var glowStrength: Pair
+    public var glowStrength: Pair
   }
 
-  static func palette(_ flavour: Flavour) -> Palette {
+  public static func palette(_ flavour: Flavour) -> Palette {
     switch flavour {
     case .aurora: return aurora
     case .omarchy: return omarchy
     }
   }
 
-  static let aurora = Palette(
-    background: Pair(0xF6F7FA, 0x0E1117),
-    surface: Pair(0xFFFFFF, 0x161B25),
-    border: Pair(0xDDE2EA, 0x232A37),
-    text: Pair(0x141A24, 0xE8ECF3),
-    secondaryText: Pair(0x505B6E, 0x9AA5B8),
-    tertiaryText: Pair(0x667186, 0x8592A6),
-    ledeText: Pair(0x3A4456, 0xB8C1D1),
-    fieldLabel: Pair(0x2F3848, 0xC3CAD6),
-    field: Pair(0xFFFFFF, 0x1A202B),
-    fieldBorder: Pair(0xC9D0DB, 0x2F3849),
-    accent: Pair(0x2240AB, 0x3F5FD8),
+  public static let aurora = Palette(
+    background: Pair(0xFFFFFF, 0x000000),
+    surface: Pair(0xF7F8FA, 0x111113),
+    border: Pair(0xE2E5EB, 0x26262B),
+    text: Pair(0x111114, 0xF5F5F7),
+    secondaryText: Pair(0x5A606B, 0x98989F),
+    tertiaryText: Pair(0x767D8A, 0x6E6E75),
+    ledeText: Pair(0x424854, 0xB8BAC2),
+    fieldLabel: Pair(0x2C3038, 0xD2D4DC),
+    field: Pair(0xFFFFFF, 0x0A0A0C),
+    fieldBorder: Pair(0xC8CDD6, 0x3A3A42),
+    accent: Pair(0x007AFF, 0x0A84FF),
     onAccent: Pair(0xFFFFFF, 0xFFFFFF),
-    accentText: Pair(0x2240AB, 0x9DB0F5),
-    flowStart: Pair(0xE08A2E, 0xF0A04B),
-    flowMid: Pair(0xA79CCB, 0xC7BEE3),
-    flowEnd: Pair(0x3F5FD8, 0x4A66E0),
-    stepTrack: Pair(0xDDE2EA, 0x232A37),
-    progressTrack: Pair(0xE3E7EE, 0x1F2633),
-    secondaryFill: Pair(0xEEF1F6, 0x222938),
-    secondaryBorder: Pair(0xD3D9E3, 0x2F3849),
-    pendingRing: Pair(0xC9D0DB, 0x2A3242),
-    joiner: Pair(0x98A1B0, 0x5B6577),
-    danger: Pair(0xC62828, 0xFF8A80),
-    dangerFill: Pair(0xFDECEC, 0x2A1A1A),
-    dangerBorder: Pair(0xF3C4C4, 0x5A2E2E),
-    developer: Pair(0xA35200, 0xFFB35C),
-    onDeveloper: Pair(0xFFFFFF, 0x1A1208),
+    accentText: Pair(0x0066D6, 0x409CFF),
+    flowStart: Pair(0x007AFF, 0x0A84FF),
+    flowMid: Pair(0x007AFF, 0x0A84FF),
+    flowEnd: Pair(0x007AFF, 0x0A84FF),
+    stepTrack: Pair(0xE2E5EB, 0x26262B),
+    progressTrack: Pair(0xECEEF2, 0x1C1C20),
+    secondaryFill: Pair(0xECEEF2, 0x1C1C20),
+    secondaryBorder: Pair(0xC8CDD6, 0x3A3A42),
+    pendingRing: Pair(0xC8CDD6, 0x3A3A42),
+    joiner: Pair(0x98A1B0, 0x5B606B),
+    danger: Pair(0xD93025, 0xFF453A),
+    dangerFill: Pair(0xFDECEA, 0x241416),
+    dangerBorder: Pair(0xF5C2C0, 0x4E2428),
+    developer: Pair(0xFF9500, 0xFF9F0A),
+    onDeveloper: Pair(0xFFFFFF, 0xFFFFFF),
     glowStrength: Pair(
-      light: Colour(0xFFFFFF, alpha: 0.6), dark: Colour(0xFFFFFF, alpha: 1)))
+      light: Colour(0xFFFFFF, alpha: 0.65), dark: Colour(0xFFFFFF, alpha: 1)))
 
-  static let omarchy = Palette(
-    background: Pair(0xF4F8F3, 0x0F1814),
-    surface: Pair(0xFFFFFF, 0x13201A),
-    border: Pair(0xD5E2D7, 0x1F2D25),
-    text: Pair(0x142019, 0xE3ECE5),
-    secondaryText: Pair(0x4C6052, 0x94A69A),
-    tertiaryText: Pair(0x617466, 0x7E9184),
-    ledeText: Pair(0x34463A, 0xB6C4BA),
-    fieldLabel: Pair(0x2B3A30, 0xC9D6CD),
-    field: Pair(0xFFFFFF, 0x13201A),
-    fieldBorder: Pair(0xC3D3C6, 0x2C4235),
-    accent: Pair(0x8BCF5A, 0x8BCF5A),
-    onAccent: Pair(0x0F1814, 0x0F1814),
-    accentText: Pair(0x3F7A1F, 0x9BDB6A),
-    flowStart: Pair(0x6FB23F, 0x8BCF5A),
-    flowMid: Pair(0x9BDB6A, 0xC2EE9E),
-    flowEnd: Pair(0x4E8F2A, 0x6FB23F),
-    stepTrack: Pair(0xD5E2D7, 0x1F2D25),
-    progressTrack: Pair(0xDDE8DF, 0x1F2D25),
-    secondaryFill: Pair(0xECF3EC, 0x17241D),
-    secondaryBorder: Pair(0xC3D3C6, 0x2C4235),
-    pendingRing: Pair(0xC3D3C6, 0x22332A),
-    joiner: Pair(0x8FA095, 0x5B6577),
-    danger: Pair(0xC62828, 0xFF8A80),
-    dangerFill: Pair(0xFDECEC, 0x2A1A1A),
-    dangerBorder: Pair(0xF3C4C4, 0x5A2E2E),
-    developer: Pair(0xA35200, 0xFFB35C),
-    onDeveloper: Pair(0xFFFFFF, 0x1A1208),
+  public static let omarchy = Palette(
+    background: Pair(0xFFFFFF, 0x000000),
+    surface: Pair(0xF7F8FA, 0x111113),
+    border: Pair(0xE2E5EB, 0x26262B),
+    text: Pair(0x111114, 0xF5F5F7),
+    secondaryText: Pair(0x5A606B, 0x98989F),
+    tertiaryText: Pair(0x767D8A, 0x6E6E75),
+    ledeText: Pair(0x424854, 0xB8BAC2),
+    fieldLabel: Pair(0x2C3038, 0xD2D4DC),
+    field: Pair(0xFFFFFF, 0x0A0A0C),
+    fieldBorder: Pair(0xC8CDD6, 0x3A3A42),
+    accent: Pair(0x3E7F1C, 0x8BCF5A),
+    onAccent: Pair(0xFFFFFF, 0x0B120C),
+    accentText: Pair(0x3E7F1C, 0x8BCF5A),
+    flowStart: Pair(0x3E7F1C, 0x6FB23F),
+    flowMid: Pair(0x6FB23F, 0x8BCF5A),
+    flowEnd: Pair(0x3E7F1C, 0x6FB23F),
+    stepTrack: Pair(0xE2E5EB, 0x26262B),
+    progressTrack: Pair(0xECEEF2, 0x1C1C20),
+    secondaryFill: Pair(0xECEEF2, 0x1C1C20),
+    secondaryBorder: Pair(0xC8CDD6, 0x3A3A42),
+    pendingRing: Pair(0xC8CDD6, 0x3A3A42),
+    joiner: Pair(0x98A1B0, 0x5B606B),
+    danger: Pair(0xD93025, 0xFF453A),
+    dangerFill: Pair(0xFCEBEE, 0x241417),
+    dangerBorder: Pair(0xF5C2C0, 0x4E2428),
+    developer: Pair(0xFF9500, 0xFF9F0A),
+    onDeveloper: Pair(0xFFFFFF, 0xFFFFFF),
     glowStrength: Pair(
-      light: Colour(0xFFFFFF, alpha: 0.6), dark: Colour(0xFFFFFF, alpha: 1)))
+      light: Colour(0xFFFFFF, alpha: 0.65), dark: Colour(0xFFFFFF, alpha: 1)))
 
   /// Spacing scale (points).
-  enum Space {
-    static let xxs: Double = 2
-    static let xs: Double = 4
-    static let s: Double = 8
-    static let m: Double = 12
-    static let l: Double = 16
-    static let xl: Double = 24
-    static let xxl: Double = 32
+  public enum Space {
+    public static let xxs: Double = 2
+    public static let xs: Double = 4
+    public static let s: Double = 8
+    public static let m: Double = 12
+    public static let l: Double = 16
+    public static let xl: Double = 24
+    public static let xxl: Double = 32
     /// Window side margin; masthead, content and footer share it.
-    static let margin: Double = 40
-    /// Window top to the masthead row.
-    static let mastheadTop: Double = 40
+    public static let margin: Double = 40
+    /// Window top to the masthead row (clears macOS traffic lights cleanly).
+    public static let mastheadTop: Double = 44
     /// Masthead to the step bar.
-    static let stepBarTop: Double = 18
+    public static let stepBarTop: Double = 16
     /// Step bar segment to its label, and between segments.
-    static let stepGap: Double = 6
+    public static let stepGap: Double = 6
     /// Field label to field.
-    static let labelGap: Double = 6
+    public static let labelGap: Double = 6
   }
 
   /// Fixed sizes (points).
-  enum Size {
-    static let windowWidth: Double = 840
-    static let windowHeight: Double = 680
-    static let windowMinWidth: Double = 800
-    static let windowMinHeight: Double = 580
+  public enum Size {
+    public static let windowWidth: Double = 840
+    public static let windowHeight: Double = 680
+    public static let windowMinWidth: Double = 800
+    public static let windowMinHeight: Double = 580
     /// Widest running text.
-    static let textWidth: Double = 520
+    public static let textWidth: Double = 540
     /// Widest field.
-    static let fieldWidth: Double = 380
-    static let fieldHeight: Double = 42
-    static let mastheadHeight: Double = 36
-    static let mastheadMark: Double = 34
-    static let omarchyMastheadMark: Double = 36
-    static let machineGlyphWidth: Double = 30
-    static let machineGlyphHeight: Double = 22
-    static let stepBarHeight: Double = 4
-    static let progressHeight: Double = 8
-    static let checklistDot: Double = 16
-    static let checklistRing: Double = 2
-    static let buttonHeight: Double = 38
-    static let buttonMinWidth: Double = 92
-    static let primaryPadding: Double = 24
-    static let secondaryPadding: Double = 18
-    static let doneMark: Double = 64
-    static let doneCardWidth: Double = 220
-    static let doneSymbol: Double = 20
-    static let issueBadge: Double = 44
-    static let sheetWidth: Double = 440
-    static let wideSheetWidth: Double = 520
+    public static let fieldWidth: Double = 420
+    public static let fieldHeight: Double = 38
+    public static let mastheadHeight: Double = 40
+    public static let mastheadMark: Double = 36
+    public static let omarchyMastheadMark: Double = 38
+    public static let machineGlyphWidth: Double = 30
+    public static let machineGlyphHeight: Double = 22
+    public static let stepBarHeight: Double = 4
+    public static let progressHeight: Double = 6
+    public static let checklistDot: Double = 18
+    public static let checklistRing: Double = 1.75
+    public static let buttonHeight: Double = 36
+    public static let buttonMinWidth: Double = 92
+    public static let primaryPadding: Double = 22
+    public static let secondaryPadding: Double = 18
+    public static let doneMark: Double = 60
+    public static let issueBadge: Double = 44
+    public static let sheetWidth: Double = 440
+    public static let wideSheetWidth: Double = 520
   }
 
-  enum Radius {
-    static let window: Double = 14
-    static let card: Double = 12
-    static let control: Double = 10
-    static let bar: Double = 4
-    static let omarchyBar: Double = 2
+  public enum Radius {
+    public static let window: Double = 14
+    public static let card: Double = 12
+    public static let control: Double = 8
+    public static let bar: Double = 3
+    public static let omarchyBar: Double = 2
   }
 
-  enum Weight: Equatable {
+  public enum Weight: Equatable, Sendable {
     case regular, medium, semibold, bold
   }
 
   /// A text style: size, weight, whether it is monospaced, letter spacing.
-  struct TextStyle: Equatable {
-    let size: Double
-    let weight: Weight
-    var monospaced = false
-    /// Extra space between letters, in points (the mockups' em values × size).
-    var tracking: Double = 0
+  public struct TextStyle: Equatable, Sendable {
+    public let size: Double
+    public let weight: Weight
+    public var monospaced = false
+    /// Extra space between letters, in points.
+    public var tracking: Double = 0
+
+    public init(size: Double, weight: Weight, monospaced: Bool = false, tracking: Double = 0) {
+      self.size = size
+      self.weight = weight
+      self.monospaced = monospaced
+      self.tracking = tracking
+    }
   }
 
-  enum Typography {
-    static let pageTitle = TextStyle(size: 24, weight: .bold, tracking: -0.48)
-    static let doneTitle = TextStyle(size: 34, weight: .bold, tracking: -0.68)
-    static let sheetTitle = TextStyle(size: 17, weight: .semibold)
-    static let mastheadTitle = TextStyle(size: 17, weight: .semibold)
-    static let omarchyWordmark = TextStyle(size: 16, weight: .bold, monospaced: true)
-    static let lede = TextStyle(size: 15, weight: .regular)
-    static let body = TextStyle(size: 14, weight: .regular)
-    static let emphasis = TextStyle(size: 14, weight: .semibold)
-    static let fieldLabel = TextStyle(size: 13, weight: .medium)
-    static let field = TextStyle(size: 15, weight: .regular)
-    static let checklist = TextStyle(size: 13, weight: .regular)
-    static let checklistCurrent = TextStyle(size: 13, weight: .medium)
-    static let detail = TextStyle(size: 12, weight: .regular)
-    static let stepLabel = TextStyle(size: 12, weight: .medium)
-    static let omarchyStepLabel = TextStyle(size: 11, weight: .regular, monospaced: true)
-    static let pill = TextStyle(size: 12, weight: .medium)
-    static let machineName = TextStyle(size: 13, weight: .semibold)
-    static let machineChip = TextStyle(size: 12, weight: .regular)
-    static let cardValue = TextStyle(size: 15, weight: .semibold)
-    static let primaryButton = TextStyle(size: 14, weight: .bold)
-    static let secondaryButton = TextStyle(size: 14, weight: .medium)
-    static let link = TextStyle(size: 13, weight: .medium)
-    static let joiner = TextStyle(size: 26, weight: .regular)
-    static let technical = TextStyle(size: 11, weight: .regular, monospaced: true)
+  public enum Typography {
+    public static let pageTitle = TextStyle(size: 26, weight: .bold, tracking: -0.45)
+    public static let doneTitle = TextStyle(size: 32, weight: .bold, tracking: -0.60)
+    public static let sheetTitle = TextStyle(size: 17, weight: .semibold)
+    public static let mastheadTitle = TextStyle(size: 19, weight: .semibold)
+    public static let omarchyWordmark = TextStyle(size: 18, weight: .bold, monospaced: true)
+    public static let lede = TextStyle(size: 15, weight: .regular)
+    public static let body = TextStyle(size: 14, weight: .regular)
+    public static let emphasis = TextStyle(size: 14, weight: .semibold)
+    public static let fieldLabel = TextStyle(size: 13, weight: .medium)
+    public static let field = TextStyle(size: 14, weight: .regular)
+    public static let checklist = TextStyle(size: 13, weight: .regular)
+    public static let checklistCurrent = TextStyle(size: 13, weight: .semibold)
+    public static let detail = TextStyle(size: 12, weight: .regular)
+    public static let stepLabel = TextStyle(size: 12, weight: .medium)
+    public static let omarchyStepLabel = TextStyle(size: 11, weight: .regular, monospaced: true)
+    public static let pill = TextStyle(size: 14, weight: .medium)
+    public static let machineName = TextStyle(size: 13, weight: .semibold)
+    public static let machineChip = TextStyle(size: 12, weight: .regular)
+    public static let cardValue = TextStyle(size: 15, weight: .semibold)
+    public static let primaryButton = TextStyle(size: 14, weight: .semibold)
+    public static let secondaryButton = TextStyle(size: 14, weight: .medium)
+    public static let link = TextStyle(size: 13, weight: .medium)
+    public static let joiner = TextStyle(size: 24, weight: .regular)
+    public static let technical = TextStyle(size: 11, weight: .regular, monospaced: true)
   }
 
   /// Durations in seconds; one easing curve.
-  enum Motion {
-    static let fast = 0.12
-    static let standard = 0.2
-    static let pageFade = 0.22
-    static let celebrate = 0.6
-    static let shimmerPeriod = 2.4
+  public enum Motion {
+    public static let fast = 0.12
+    public static let standard = 0.24
+    public static let pageFade = 0.22
+    public static let celebrate = 0.6
+    public static let shimmerPeriod = 2.4
     /// Cubic Bézier control points (0.2, 0, 0, 1).
-    static let easing: (Double, Double, Double, Double) = (0.2, 0, 0, 1)
-    static let hoverLighten = 0.08
-    static let pressDarken = 0.10
-    static let disabledOpacity = 0.45
-    static let primaryGlowOpacity = 0.35
-    static let primaryGlowRadius = 10.0
-    static let primaryGlowOffset = 6.0
+    public static let easing: (Double, Double, Double, Double) = (0.2, 0, 0, 1)
+    public static let hoverLighten = 0.06
+    public static let pressDarken = 0.10
+    public static let disabledOpacity = 0.45
+    /// No neon glow halo under primary buttons.
+    public static let primaryGlowOpacity = 0.0
+    public static let primaryGlowRadius = 0.0
+    public static let primaryGlowOffset = 0.0
   }
 
   /// Words both stages share.
-  enum Copy {
+  public enum Copy {
     /// The four steps, in order. Stage 2 is always on the last one.
-    static func steps(_ flavour: Flavour) -> [String] {
+    public static func steps(_ flavour: Flavour) -> [String] {
       switch flavour {
       case .aurora: return ["Choose", "Space", "Install", "Finish"]
       case .omarchy: return ["Welcome", "Space", "Install", "Finish"]
@@ -297,7 +302,7 @@ enum AuroraDesign {
     }
 
     /// How the step bar writes a step: Omarchy numbers them in lower case.
-    static func stepLabel(_ flavour: Flavour, index: Int) -> String {
+    public static func stepLabel(_ flavour: Flavour, index: Int) -> String {
       let name = steps(flavour)[index]
       switch flavour {
       case .aurora: return name
@@ -307,12 +312,12 @@ enum AuroraDesign {
     }
 
     /// What VoiceOver reads for the step bar.
-    static func stepAccessibility(_ flavour: Flavour, index: Int) -> String {
+    public static func stepAccessibility(_ flavour: Flavour, index: Int) -> String {
       let all = steps(flavour)
       return "Step \(index + 1) of \(all.count), \(all[index])"
     }
 
-    static func productName(_ flavour: Flavour) -> String {
+    public static func productName(_ flavour: Flavour) -> String {
       switch flavour {
       case .aurora: return "Aurora Installer"
       case .omarchy: return "Omarchy Mac Installer"
@@ -320,10 +325,10 @@ enum AuroraDesign {
     }
 
     /// The Omarchy masthead wordmark: name, then the accent suffix.
-    static let omarchyWordmark = ("omarchy", "/mac")
+    public static let omarchyWordmark = ("omarchy", "/mac")
 
     /// What gets installed when install-config doesn't name it.
-    static func defaultSystemName(_ flavour: Flavour) -> String {
+    public static func defaultSystemName(_ flavour: Flavour) -> String {
       switch flavour {
       case .aurora: return "Aurora"
       case .omarchy: return "Omarchy"
@@ -331,7 +336,7 @@ enum AuroraDesign {
     }
 
     /// The channel pill's text, or nil for the stable channel.
-    static func channelLabel(_ channel: String?) -> String? {
+    public static func channelLabel(_ channel: String?) -> String? {
       guard let channel, !channel.isEmpty, channel.lowercased() != "stable" else { return nil }
       return channel.prefix(1).uppercased() + channel.dropFirst().lowercased()
     }

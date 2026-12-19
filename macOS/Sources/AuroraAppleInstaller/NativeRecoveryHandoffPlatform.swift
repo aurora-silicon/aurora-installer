@@ -281,34 +281,9 @@
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
-      var treeHash = SHA256()
-      var installedBytes: UInt64 = 0
-      for member in espMembers.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) })
-      {
-        guard let relative = layout[member.name] else {
-          if !layout.values.contains(String(member.name.dropFirst(4))),
-            try !espTree.isAbsent(String(member.name.dropFirst(4)))
-          {
-            throw NativeHandoffValidationError.changedContent
-          }
-          continue
-        }
-        let expected = try await archive.read(member, maximumBytes: 64 << 20)
-        guard try espTree.read(relative, maximum: 64 << 20) == expected else {
-          throw NativeHandoffValidationError.changedContent
-        }
-        let name = Data(member.name.utf8)
-        var length = UInt64(name.count).bigEndian
-        treeHash.update(data: withUnsafeBytes(of: &length) { Data($0) })
-        treeHash.update(data: name)
-        treeHash.update(data: Data(SHA256.hash(data: expected)))
-        installedBytes += UInt64(expected.count)
-      }
-      guard installedBytes == esp.installedBytes,
-        treeHash.finalize().map({ String(format: "%02x", $0) }).joined() == esp.contentSha256
-      else {
-        throw NativeHandoffValidationError.changedContent
-      }
+      try await Self.verifyESP(
+        archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
+        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) })
       for part in evidence.installed.populatedPartitions.dropFirst() {
         guard let member = archive.members.first(where: { $0.name == part.population }),
           UInt64(member.sizeBytes) == part.installedBytes
@@ -335,6 +310,52 @@
       return NativePreparedRecoveryHandoff(
         target: target, systemIdentifier: systems[0].identifier,
         systemURL: systemURL, evidence: evidence, mounts: mounts)
+    }
+
+    static func verifyESP(
+      archive: IPSWArchive, espMembers: [IPSWArchiveMember], layout: [String: String],
+      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?
+    ) async throws {
+      var treeHash = SHA256()
+      var installedBytes: UInt64 = 0
+      func include(_ member: String, _ expected: Data) {
+        let name = Data(member.utf8)
+        var length = UInt64(name.count).bigEndian
+        treeHash.update(data: withUnsafeBytes(of: &length) { Data($0) })
+        treeHash.update(data: name)
+        treeHash.update(data: Data(SHA256.hash(data: expected)))
+        installedBytes += UInt64(expected.count)
+      }
+      for member in espMembers.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) })
+      {
+        guard let relative = layout[member.name] else {
+          if !layout.values.contains(String(member.name.dropFirst(4))),
+            try !espTree.isAbsent(String(member.name.dropFirst(4)))
+          {
+            throw NativeHandoffValidationError.changedContent
+          }
+          continue
+        }
+        let expected = try await archive.read(member, maximumBytes: 64 << 20)
+        guard try espTree.read(relative, maximum: 64 << 20) == expected else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        include(member.name, expected)
+      }
+      // Completion hashes receipt members in UTF-8 order. The generated
+      // "install-ids" member sorts after every "esp/" archive member.
+      if let installIDs {
+        guard try espTree.read(NativeInstallIDs.path, maximum: installIDs.count) == installIDs
+        else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        include(NativeInstallIDs.member, installIDs)
+      }
+      guard installedBytes == esp.installedBytes,
+        treeHash.finalize().map({ String(format: "%02x", $0) }).joined() == esp.contentSha256
+      else {
+        throw NativeHandoffValidationError.changedContent
+      }
     }
 
     func select(_ prepared: NativePreparedRecoveryHandoff, authorization: MachineOwnerAuthorization)

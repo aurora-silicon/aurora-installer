@@ -178,8 +178,8 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True, stable_release_tag="v0.1.0-alpha.22")
         self.assertFalse(output.exists())
 
-    def test_stable_default_accepts_final_rc_and_alpha_release_tags(self):
-        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.1.0-alpha.28"):
+    def test_stable_default_accepts_final_rc_beta_and_alpha_release_tags(self):
+        for tag in ("v0.1.0", "v0.1.0-rc.1", "v0.2.0-beta.1", "v0.1.0-alpha.28"):
             with self.subTest(tag=tag):
                 self.create_stable_catalogs(tag=tag)
                 output = self.root / f"output-{tag}"
@@ -192,7 +192,7 @@ class DistributionReleaseTests(unittest.TestCase):
                 )
 
     def test_stable_default_refuses_invalid_release_tags(self):
-        for tag in ("v0.1.0-alpha.0", "v0.1.0-rc.0", "v0.1.0-beta.1", "0.1.0", "v0.1.0-", "v0.1"):
+        for tag in ("v0.1.0-alpha.0", "v0.1.0-beta.0", "v0.1.0-rc.0", "v0.1.0-preview.1", "0.1.0", "v0.1.0-", "v0.1"):
             with self.subTest(tag=tag):
                 output = self.root / f"output-invalid-{tag}"
                 with patch.object(module, "ROOT", self.root), self.assertRaisesRegex(
@@ -676,13 +676,15 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
             text=True,
         )
 
-    def test_validate_immutable_inputs_accepts_final_rc_and_alpha_tags(self):
+    def test_validate_immutable_inputs_accepts_final_rc_beta_and_alpha_tags(self):
         for release_tag, stable_tag in (
             ("v0.1.0", ""),
             ("v0.1.0-rc.1", ""),
+            ("v0.1.0-beta.1", ""),
             ("v0.1.0-alpha.28", ""),
             ("v0.1.0", "v0.1.0"),
             ("v0.1.0", "v0.1.0-rc.1"),
+            ("v0.1.0", "v0.1.0-beta.1"),
             ("v0.1.0-rc.2", "v0.1.0-alpha.28"),
         ):
             with self.subTest(release_tag=release_tag, stable_tag=stable_tag):
@@ -699,13 +701,15 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
     def test_validate_immutable_inputs_rejects_bad_or_mismatched_tags(self):
         cases = (
             ("0.1.0", "v0.1.0-alpha.0", ""),
+            ("0.1.0", "v0.1.0-beta.0", ""),
             ("0.1.0", "v0.1.0-rc.0", ""),
-            ("0.1.0", "v0.1.0-beta.1", ""),
+            ("0.1.0", "v0.1.0-preview.1", ""),
             ("0.1.0", "0.1.0", ""),
             ("0.2.0", "v0.1.0", ""),
             ("0.1.0", "v0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0", "v0.1.0-beta.0"),
             ("0.1.0", "v0.1.0", "v0.1.0-rc.0"),
-            ("0.1.0", "v0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0", "v0.1.0-preview.1"),
             ("0.1.0", "v0.1.0", "0.1.0"),
         )
         for app_version, release_tag, stable_tag in cases:
@@ -723,9 +727,11 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
     def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
         cases = (
             ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
+            ("0.1.0", "v0.1.0-beta.1", True, "Aurora Installer 0.1.0 Beta 1"),
             ("0.1.0", "v0.1.0-rc.2", True, "Aurora Installer 0.1.0 RC 2"),
             ("0.1.0", "v0.1.0", False, "Aurora Installer 0.1.0"),
             ("0.2.0", "v0.2.0-alpha.1", True, "Aurora Installer 0.2.0 Alpha 1"),
+            ("0.2.0", "v0.2.0-beta.1", True, "Aurora Installer 0.2.0 Beta 1"),
         )
         for app_version, release_tag, expect_prerelease, expected_title in cases:
             with self.subTest(release_tag=release_tag):
@@ -754,8 +760,9 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
     def test_publish_step_rejects_invalid_or_mismatched_tags(self):
         for app_version, release_tag in (
             ("0.1.0", "v0.1.0-alpha.0"),
+            ("0.1.0", "v0.1.0-beta.0"),
             ("0.1.0", "v0.1.0-rc.0"),
-            ("0.1.0", "v0.1.0-beta.1"),
+            ("0.1.0", "v0.1.0-preview.1"),
             ("0.1.0", "0.1.0"),
             ("0.2.0", "v0.1.0"),
         ):

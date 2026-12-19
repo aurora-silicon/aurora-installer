@@ -1,4 +1,5 @@
 import AppKit
+import AuroraDesignTokens
 import SwiftUI
 
 /// A flavour's colours. Interactive controls, text, surfaces and separators
@@ -62,6 +63,10 @@ struct InstallerPalette: Sendable, Equatable {
     }
     /// The same hex value in both appearances.
     init(_ both: UInt32) { self.init(both, both) }
+
+    init(_ pair: AuroraDesign.Pair) {
+      self.init(pair.light.rgb, pair.dark.rgb)
+    }
 
     static func system(_ token: SystemColor) -> Pair {
       Pair(backing: .system(token))
@@ -163,14 +168,16 @@ extension NSColor {
 }
 
 extension InstallerPalette {
-  /// Native macOS semantic palette for Aurora Installer: follows Light/Dark
-  /// appearance and the user's macOS system accent colour live.
+  /// Aurora Installer palette: reads shared surface/border/background tokens
+  /// directly from `AuroraDesign.aurora` (shared with Stage 2 Recovery & Stub
+  /// Upgrader), while interactive controls and text follow the user's macOS
+  /// system accent and appearance live.
   static let aurora = InstallerPalette(
-    background: .system(.windowBackground),
-    surface: .system(.controlBackground),
-    raised: .system(.unemphasizedControl),
-    border: .system(.separator),
-    strongBorder: .system(.grid),
+    background: Pair(AuroraDesign.aurora.background),
+    surface: Pair(AuroraDesign.aurora.surface),
+    raised: Pair(AuroraDesign.aurora.secondaryFill),
+    border: Pair(AuroraDesign.aurora.border),
+    strongBorder: Pair(AuroraDesign.aurora.secondaryBorder),
     text: .system(.label),
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
@@ -180,27 +187,26 @@ extension InstallerPalette {
     onAccent: Pair(0xFFFFFF),
     link: .system(.link),
     gradient: [.system(.accent), .system(.accent)],
-    macOSSegment: Pair(0xDDE1EA, 0x2B3240),
-    macOSUsed: Pair(0xC4CAD6, 0x3E4757),
-    noticeSurface: Pair(0xFFF5E6, 0x1E1A14),
-    noticeBorder: Pair(0xF2D7AE, 0x3A2E1F),
+    macOSSegment: Pair(0xDDE1EA, 0x262B36),
+    macOSUsed: Pair(0xC4CAD6, 0x3A4252),
+    noticeSurface: Pair(0xFFF6E8, 0x1B160F),
+    noticeBorder: Pair(0xF0D4A8, 0x3D2E1B),
     noticeText: Pair(0x6B4A16, 0xE8C79A),
     danger: .system(.systemRed),
-    dangerSurface: Pair(0xFDECEA, 0x2A1A1A),
-    glow: [Pair(0xF0A04B), .system(.accent)],
-    glowOpacity: 0.10,
+    dangerSurface: Pair(AuroraDesign.aurora.dangerFill),
+    glow: [.system(.accent)],
+    glowOpacity: 0.22,
     developer: .system(.systemOrange),
     onDeveloper: Pair(0xFFFFFF))
 
-  /// Omarchy Mac flavour: follows macOS Light/Dark appearance, semantic
-  /// surfaces/labels, and the user's macOS accent colour on standard controls,
-  /// keeping Osaka Jade (#8BCF5A) only for minimal Omarchy brand accents.
+  /// Omarchy Mac flavour: reads shared surface/border/background tokens from
+  /// `AuroraDesign.omarchy` (shared with Stage 2 Recovery & Stub Upgrader).
   static let omarchy = InstallerPalette(
-    background: .system(.windowBackground),
-    surface: .system(.controlBackground),
-    raised: .system(.unemphasizedControl),
-    border: .system(.separator),
-    strongBorder: .system(.grid),
+    background: Pair(AuroraDesign.omarchy.background),
+    surface: Pair(AuroraDesign.omarchy.surface),
+    raised: Pair(AuroraDesign.omarchy.secondaryFill),
+    border: Pair(AuroraDesign.omarchy.border),
+    strongBorder: Pair(AuroraDesign.omarchy.secondaryBorder),
     text: .system(.label),
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
@@ -210,15 +216,15 @@ extension InstallerPalette {
     onAccent: Pair(0xFFFFFF),
     link: .system(.link),
     gradient: [Pair(0x3E7F1C, 0x6FB23F), Pair(0x6FB23F, 0xC2EE9E), Pair(0x3E7F1C, 0x6FB23F)],
-    macOSSegment: Pair(0xDCE5DA, 0x1F2D25),
+    macOSSegment: Pair(0xDCE5DA, 0x1E2A23),
     macOSUsed: Pair(0xC3D0C0, 0x2E4236),
-    noticeSurface: Pair(0xEEF8E6, 0x16241B),
-    noticeBorder: Pair(0xCFE6BD, 0x2C4235),
+    noticeSurface: Pair(0xEEF8E6, 0x142018),
+    noticeBorder: Pair(0xCFE6BD, 0x2A3F32),
     noticeText: Pair(0x2F5418, 0xC2EE9E),
     danger: .system(.systemRed),
-    dangerSurface: Pair(0xFCEBEE, 0x2A161B),
-    glow: [Pair(0x3E7F1C, 0x8BCF5A), Pair(0x2C4235)],
-    glowOpacity: 0.10,
+    dangerSurface: Pair(AuroraDesign.omarchy.dangerFill),
+    glow: [Pair(0x3E7F1C, 0x8BCF5A)],
+    glowOpacity: 0.22,
     developer: .system(.systemOrange),
     onDeveloper: Pair(0xFFFFFF))
 }

@@ -123,7 +123,9 @@
       let listing = try XCTUnwrap(
         PropertyListSerialization.propertyList(from: listingBytes, format: nil) as? [String: Any])
       var listed = 0
-      var recoveryFinished = false
+      var authorized = false
+      let state = root.appendingPathComponent("Aurora/Recovery/State")
+      let receipt = state.appendingPathComponent("installation.json")
       func discover(_ binding: String? = nil) throws -> CompletedRecoveryInstallation? {
         try RecoveryAccountHandoff.discover(
           in: root, binding: binding, owner: getuid(),
@@ -142,7 +144,11 @@
             }
             return self.target
           },
-          finished: { _ in recoveryFinished })
+          finished: { _ in
+            RecoveryAccountHandoff.recoveryFinished(
+              system: root, authorized: { authorized },
+              read: { url, _ in try Data(contentsOf: url) })
+          })
       }
 
       XCTAssertEqual(
@@ -160,16 +166,24 @@
 
       // A reset record that doesn't verify is refused, not skipped.
       let written = URL(fileURLWithPath: reset.path + ".preserved-install-written.evidence")
-      let receipt = try Data(contentsOf: written)
-      try (receipt + Data(" ".utf8)).write(to: written)
+      let resetReceipt = try Data(contentsOf: written)
+      try (resetReceipt + Data(" ".utf8)).write(to: written)
       XCTAssertThrowsError(try discover(resetHex))
       XCTAssertThrowsError(try discover())
-      try receipt.write(to: written)
+      try resetReceipt.write(to: written)
       XCTAssertNotNil(try discover())
 
-      // Once Recovery has finished the installation (the account skipped and
-      // deferred), startup discovery no longer offers the Recovery handoff.
-      recoveryFinished = true
+      // Only a newly authorized pending account reopens the installed target.
+      try fm.createDirectory(at: state, withIntermediateDirectories: true)
+      try JSONSerialization.data(withJSONObject: [
+        "status": "installed", "recoveryAccountRequired": true,
+      ]).write(to: receipt)
+      XCTAssertNil(try discover())
+      authorized = true
+      XCTAssertEqual(try discover()?.binding, freshHex)
+      try JSONSerialization.data(withJSONObject: [
+        "status": "installed", "recoveryAccountRequired": true, "recoveryAccountDeferred": true,
+      ]).write(to: receipt)
       XCTAssertNil(try discover())
       XCTAssertEqual(
         try discover(freshHex),
@@ -186,9 +200,8 @@
       let receipt = state.appendingPathComponent("installation.json")
       let pending = state.appendingPathComponent("installation.pending.json")
       func finished() -> Bool {
-        RecoveryAccountHandoff.recoveryFinished(system: system) { url, _ in
-          try Data(contentsOf: url)
-        }
+        RecoveryAccountHandoff.recoveryFinished(
+          system: system, authorized: { true }, read: { url, _ in try Data(contentsOf: url) })
       }
 
       // Stage 1 done, Recovery not yet run: the launcher is active, no receipt.
@@ -200,6 +213,13 @@
       XCTAssertFalse(finished(), "an active Finish Installation launcher is not finished")
       try fm.removeItem(at: marker)
       XCTAssertTrue(finished())
+      try JSONSerialization.data(withJSONObject: ["status": "installed"]).write(to: receipt)
+      XCTAssertTrue(finished())
+      try JSONSerialization.data(withJSONObject: [
+        "status": "installed", "recoveryAccountRequired": true,
+      ]).write(to: receipt)
+      XCTAssertFalse(finished())
+      try JSONSerialization.data(withJSONObject: ["status": "installed"]).write(to: receipt)
       try Data("{}".utf8).write(to: pending)
       XCTAssertFalse(finished(), "pending startup setup is not finished")
       try fm.removeItem(at: pending)
@@ -207,6 +227,42 @@
       XCTAssertFalse(finished())
       try fm.removeItem(at: receipt)
       XCTAssertFalse(finished())
+    }
+
+    func testLauncherRestorationRechecksAuthorizationOnlyForHandoff() throws {
+      let fm = FileManager.default
+      let system = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? fm.removeItem(at: system) }
+      let state = system.appendingPathComponent("Aurora/Recovery/State")
+      try fm.createDirectory(at: state, withIntermediateDirectories: true)
+      let receipt = state.appendingPathComponent("installation.json")
+      let marker = system.appendingPathComponent(".IAPhysicalMedia")
+      let pending = state.appendingPathComponent("installation.pending.json")
+      var authorized = true
+      func restore(_ handoff: Bool) throws -> Bool {
+        try RecoveryAccountHandoff.shouldRestoreLauncher(
+          system: system, resumeAccount: handoff, authorized: { authorized },
+          read: { url, _ in try Data(contentsOf: url) })
+      }
+      try JSONSerialization.data(withJSONObject: [
+        "status": "installed", "recoveryAccountRequired": true,
+      ]).write(to: receipt)
+      XCTAssertFalse(try restore(false))
+      XCTAssertTrue(try restore(true))
+      try Data().write(to: marker)
+      XCTAssertFalse(try restore(true))
+      try fm.removeItem(at: marker)
+      try Data().write(to: pending)
+      XCTAssertFalse(try restore(true))
+      try fm.removeItem(at: pending)
+      authorized = false
+      XCTAssertThrowsError(try restore(true))
+      try fm.removeItem(at: receipt)
+      XCTAssertThrowsError(try restore(true))
+      try JSONSerialization.data(withJSONObject: [
+        "status": "installed", "recoveryAccountDeferred": true,
+      ]).write(to: receipt)
+      XCTAssertTrue(try restore(false))
     }
 
     func testInterruptedRecoveryAppUpdatesRestoreOrKeepOnlyTheCommittedVersion() throws {
@@ -509,6 +565,45 @@
       dataUUID: "22222222-2222-4222-8222-222222222222",
       groupUUID: "33333333-3333-4333-8333-333333333333",
       prebootUUID: "44444444-4444-4444-8444-444444444444")
+
+    func testResumeRequiresExactlyThePendingVolumeOwner() throws {
+      let id = UUID().uuidString
+      let owner: [String: Any] = ["APFSCryptoUserUUID": id.lowercased(), "VolumeOwner": true]
+      let other: [String: Any] = ["APFSCryptoUserUUID": UUID().uuidString, "VolumeOwner": true]
+      let pointer = RecoveryAccountRecord(
+        target: target, username: "owner", generatedUID: id, phase: "prepared")
+      var saved = pointer
+      func matches(_ users: [[String: Any]]) -> Bool {
+        RecoveryAccountInstaller.matchesPendingOwner(pointer: pointer, saved: saved) { users }
+      }
+      XCTAssertTrue(matches([owner]))
+      saved.phase = "awaiting-ownership"
+      XCTAssertTrue(matches([other, owner]))
+      XCTAssertFalse(matches([other]))
+      XCTAssertFalse(matches([owner, owner]))
+      XCTAssertFalse(matches([other, ["APFSCryptoUserUUID": id, "VolumeOwner": false]]))
+      XCTAssertFalse(matches([["APFSCryptoUserUUID": id]]))
+      XCTAssertFalse(
+        RecoveryAccountInstaller.matchesPendingOwner(pointer: pointer, saved: saved) {
+          throw AccountSetupFailure("Unavailable")
+        })
+      for phase in ["creating", "allocating", "finalized"] {
+        saved.phase = phase
+        XCTAssertFalse(matches([owner]))
+      }
+      saved = pointer
+      saved.generatedUID = UUID().uuidString
+      XCTAssertFalse(matches([owner]))
+      saved = RecoveryAccountRecord(
+        target: target, username: "another", generatedUID: id, phase: "prepared")
+      XCTAssertFalse(matches([owner]))
+      let different = RecoveryAccountTarget(
+        volumeName: target.volumeName, systemUUID: target.systemUUID, dataUUID: UUID().uuidString,
+        groupUUID: target.groupUUID, prebootUUID: target.prebootUUID)
+      saved = RecoveryAccountRecord(
+        target: different, username: "owner", generatedUID: id, phase: "prepared")
+      XCTAssertFalse(matches([owner]))
+    }
 
     func testRecoveryAccountInputAndIdentityValidation() throws {
       try target.validate()
