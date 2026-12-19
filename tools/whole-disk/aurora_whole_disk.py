@@ -1934,8 +1934,8 @@ def initramfs_esp(uuid):
         if not os.path.exists(node):
             continue
         uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
-                  check=False).strip().upper()
-        if uid == uuid:
+                  check=False).strip()
+        if uid.upper() == uuid.upper():
             return node
     raise NotReady("The EFI partition isn't visible yet; retrying before mount.")
 
