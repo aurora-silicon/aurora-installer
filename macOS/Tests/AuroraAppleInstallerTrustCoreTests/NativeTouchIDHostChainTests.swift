@@ -11,6 +11,12 @@
     static let commonName: [UInt8] = [0x55, 0x04, 0x03]
     static let organization: [UInt8] = [0x55, 0x04, 0x0a]
     static let unit: [UInt8] = [0x55, 0x04, 0x0b]
+    static let hex = String(repeating: "0123456789abcdef", count: 4)
+    static let onlineCA = "Basic Attestation User Sub CA2"
+    static let factoryCA = "Basic Attestation Factory Sub CA3"
+    static let rootCA = "Basic Attestation User Root CA"
+    static let devicePurpose: UInt8 = 4
+    static let otherKeyPurpose: UInt8 = 3
 
     static func tlv(_ tag: UInt8, _ content: [UInt8]) -> [UInt8] {
       let count = content.count
@@ -27,9 +33,25 @@
         })
     }
 
+    /// Key usage properties carrying an attestation purpose, mixing short and
+    /// high tag numbers like the real extension.
+    static func properties(purpose: UInt8?, extra: [UInt8] = []) -> [UInt8] {
+      var items: [UInt8] =
+        tlv(0xa4, tlv(0x02, [0x0d]))
+        + [0xbf, 0x89, 0x30, 0x03, 0x02, 0x01, 0x01]
+        + extra
+        + [0xbf, 0x8b, 0x0c, 0x04, 0x02, 0x02, 0x01, 0x00]
+      if let purpose {
+        items += tlv(0xaa, tlv(0x02, [purpose]))
+      }
+      return tlv(
+        0x30,
+        tlv(0x06, NativeTouchIDHostChain.keyUsagePropertiesOID) + tlv(0x04, tlv(0x30, items)))
+    }
+
     static func certificate(
       subject: [([UInt8], String)], issuer: [([UInt8], String)], serial: UInt8,
-      signatureSize: Int = 70
+      signatureSize: Int = 70, extensions: [UInt8] = []
     ) -> [UInt8] {
       let algorithm = tlv(0x30, tlv(0x06, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]))
       let validity = tlv(
@@ -44,31 +66,49 @@
       let tbs = tlv(
         0x30,
         tlv(0xa0, tlv(0x02, [0x02])) + tlv(0x02, [0x01, serial]) + algorithm + name(issuer)
-          + validity + name(subject) + key + tlv(0xa3, tlv(0x30, [])))
+          + validity + name(subject) + key + tlv(0xa3, tlv(0x30, extensions)))
       let signature = tlv(0x03, [0x00] + [UInt8](repeating: 0x5a, count: signatureSize))
       return tlv(0x30, tbs + algorithm + signature)
     }
 
     static func leaf(
-      _ hex: String = String(repeating: "0123456789abcdef", count: 4),
+      _ hex: String = hex,
       unit unitValue: String = "BAA Certification",
-      issuer issuerName: String = "Basic Attestation User Sub CA2", serial: UInt8 = 1,
-      signatureSize: Int = 70
+      issuer issuerName: String = onlineCA, serial: UInt8 = 1,
+      signatureSize: Int = 70, purpose: UInt8? = devicePurpose
     ) -> [UInt8] {
       certificate(
         subject: [(commonName, hex), (unit, unitValue), (organization, "Apple Inc.")],
         issuer: [(commonName, issuerName), (organization, "Apple Inc.")], serial: serial,
-        signatureSize: signatureSize)
+        signatureSize: signatureSize, extensions: properties(purpose: purpose))
     }
 
-    static func intermediate(serial: UInt8 = 2) -> [UInt8] {
+    /// Factory chains name the leaf differently; only the purpose identifies it.
+    static func factoryLeaf(
+      serial: UInt8 = 1, signatureSize: Int = 70, purpose: UInt8? = devicePurpose
+    ) -> [UInt8] {
+      leaf(
+        "sik-" + hex.uppercased(), unit: "Devices", issuer: factoryCA, serial: serial,
+        signatureSize: signatureSize, purpose: purpose)
+    }
+
+    static func intermediate(serial: UInt8 = 2, cn: String = onlineCA) -> [UInt8] {
       certificate(
-        subject: [(commonName, "Basic Attestation User Sub CA2"), (organization, "Apple Inc.")],
-        issuer: [(commonName, "Basic Attestation User Root CA"), (organization, "Apple Inc.")],
+        subject: [(commonName, cn), (organization, "Apple Inc.")],
+        issuer: [(commonName, rootCA), (organization, "Apple Inc.")],
         serial: serial)
     }
 
-    static func chain(_ leaf: [UInt8] = leaf()) -> [UInt8] { leaf + intermediate() }
+    static func chain(_ leaf: [UInt8] = leaf(), intermediate: [UInt8] = intermediate()) -> [UInt8] {
+      leaf + intermediate
+    }
+
+    static func factoryChain(
+      serial: UInt8 = 1, signatureSize: Int = 70, purpose: UInt8? = devicePurpose
+    ) -> [UInt8] {
+      factoryLeaf(serial: serial, signatureSize: signatureSize, purpose: purpose)
+        + intermediate(serial: 5, cn: factoryCA)
+    }
 
     static func pem(_ der: [UInt8]) -> String {
       let body = Data(der).base64EncodedString(options: [
@@ -151,15 +191,81 @@
         Data(SyntheticHostChain.chain()))
     }
 
+    func testOnlineAndFactoryDeviceAttestationChains() throws {
+      for pair in [SyntheticHostChain.chain(), SyntheticHostChain.factoryChain()] {
+        XCTAssertTrue(Chain.isChain(Data(pair)))
+        XCTAssertEqual(try result([Data(pair)]), Data(pair))
+      }
+      // Subject naming is not what identifies the leaf.
+      let unusual = SyntheticHostChain.chain(
+        SyntheticHostChain.leaf(String(repeating: "A", count: 63), unit: "Other"))
+      XCTAssertEqual(try result([Data(unusual)]), Data(unusual))
+    }
+
     func testOtherCertificatesAreIgnored() throws {
       for leaf in [
-        SyntheticHostChain.leaf(String(repeating: "A", count: 64)),
-        SyntheticHostChain.leaf(String(repeating: "a", count: 63)),
-        SyntheticHostChain.leaf(unit: "Other Certification"),
+        SyntheticHostChain.leaf(purpose: SyntheticHostChain.otherKeyPurpose),
+        SyntheticHostChain.leaf(purpose: nil),
+        SyntheticHostChain.leaf(purpose: 0x44),
+        SyntheticHostChain.factoryLeaf(purpose: SyntheticHostChain.otherKeyPurpose),
         SyntheticHostChain.leaf(issuer: "Basic Attestation User Sub CA1"),
+        SyntheticHostChain.leaf(issuer: SyntheticHostChain.rootCA),
       ] {
-        XCTAssertNil(try result([Data(leaf)]))
+        let pair = Data(SyntheticHostChain.chain(leaf))
+        XCTAssertNil(try result([pair]))
+        XCTAssertFalse(Chain.isChain(pair))
       }
+      let bare = SyntheticHostChain.certificate(
+        subject: [(SyntheticHostChain.commonName, SyntheticHostChain.hex)],
+        issuer: [(SyntheticHostChain.commonName, SyntheticHostChain.onlineCA)], serial: 1)
+      XCTAssertNil(try result([Data(bare)]))
+      // Two purposes, or properties that do not parse, are not a device key.
+      for extra: [UInt8] in [
+        SyntheticHostChain.tlv(0xaa, SyntheticHostChain.tlv(0x02, [0x04])),
+        [0xbf, 0x80, 0x01, 0x00],
+        [0xbf, 0x89],
+      ] {
+        let malformed = SyntheticHostChain.certificate(
+          subject: [(SyntheticHostChain.commonName, SyntheticHostChain.hex)],
+          issuer: [(SyntheticHostChain.commonName, SyntheticHostChain.onlineCA)], serial: 1,
+          extensions: SyntheticHostChain.properties(
+            purpose: SyntheticHostChain.devicePurpose, extra: extra))
+        XCTAssertNil(try result([Data(malformed)]))
+      }
+    }
+
+    func testLeafNeedsItsOwnIntermediate() throws {
+      XCTAssertFalse(
+        Chain.isChain(Data(SyntheticHostChain.chain(SyntheticHostChain.factoryLeaf()))))
+      XCTAssertFalse(
+        Chain.isChain(
+          Data(
+            SyntheticHostChain.leaf()
+              + SyntheticHostChain.intermediate(cn: SyntheticHostChain.factoryCA))))
+      XCTAssertThrowsError(
+        try result([
+          Data(SyntheticHostChain.factoryLeaf()), Data(SyntheticHostChain.intermediate()),
+        ])
+      ) { XCTAssertEqual($0 as? Chain.Failure, .incomplete) }
+      let both = Data(
+        SyntheticHostChain.factoryLeaf() + SyntheticHostChain.intermediate()
+          + SyntheticHostChain.intermediate(serial: 5, cn: SyntheticHostChain.factoryCA))
+      XCTAssertEqual(try result([both]), Data(SyntheticHostChain.factoryChain()))
+    }
+
+    func testOtherEnclaveKeysBesideTheDeviceChain() throws {
+      let other = Data(
+        SyntheticHostChain.chain(
+          SyntheticHostChain.leaf(
+            String(repeating: "e", count: 64), serial: 9,
+            purpose: SyntheticHostChain.otherKeyPurpose)))
+      let factory = Data(SyntheticHostChain.factoryChain())
+      let online = Data(SyntheticHostChain.chain())
+      // A factory chain with an online chain for another key on the volume.
+      XCTAssertEqual(try result([other, factory]), factory)
+      // Two online chains from the same intermediate.
+      XCTAssertEqual(try result([online, other]), online)
+      XCTAssertEqual(try result([other + online]), online)
     }
 
     func testMalformedLengthsAreRejectedWithoutCrashing() throws {
@@ -285,6 +391,73 @@
       let missing = try Chain.scan(
         root: root.appendingPathComponent("missing"), limits: .init())
       XCTAssertNil(try missing.scanner.result())
+    }
+
+    func testDCRTIsPreferred() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "touchid-dcrt-" + UUID().uuidString)
+      let volume = root.appendingPathComponent("volume")
+      defer { try? FileManager.default.removeItem(at: root) }
+      let dcrtDir = volume.appendingPathComponent("MobileActivation/dcrt")
+      let dcrt = dcrtDir.appendingPathComponent("dcrt.der")
+      let logs = volume.appendingPathComponent("MobileActivation/logs")
+      try FileManager.default.createDirectory(at: dcrtDir, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+
+      let older = Data(SyntheticHostChain.chain(SyntheticHostChain.leaf(serial: 3)))
+      try older.write(to: logs.appendingPathComponent("old.der"))
+      let otherPem = SyntheticHostChain.pem(
+        SyntheticHostChain.leaf(
+          String(repeating: "e", count: 64), purpose: SyntheticHostChain.otherKeyPurpose))
+      try Data(otherPem.utf8).write(to: logs.appendingPathComponent("other.pem"))
+
+      for current in [Data(SyntheticHostChain.factoryChain()), Data(SyntheticHostChain.chain())] {
+        try current.write(to: dcrt)
+        XCTAssertThrowsError(try Chain.scan(root: volume, limits: .init()).scanner.result()) {
+          XCTAssertEqual($0 as? Chain.Failure, .ambiguous(2))
+        }
+        XCTAssertEqual(Chain.readDCRT(root: volume), current)
+        XCTAssertEqual(try Chain.readVolume(volume), current)
+      }
+
+      let alias = root.appendingPathComponent("volume-link")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: volume)
+      XCTAssertNil(Chain.readDCRT(root: alias))
+      XCTAssertNil(try Chain.readVolume(alias))
+
+      // A dcrt.der that is not exactly a device chain falls back to the search.
+      try FileManager.default.removeItem(at: logs.appendingPathComponent("old.der"))
+      let plist = try PropertyListSerialization.data(
+        fromPropertyList: ["c": Data(SyntheticHostChain.chain())], format: .binary, options: 0)
+      try plist.write(to: logs.appendingPathComponent("record.plist"))
+      for content in [
+        Data(SyntheticHostChain.chain()) + Data([0]),
+        Data(
+          SyntheticHostChain.chain(
+            SyntheticHostChain.leaf(purpose: SyntheticHostChain.otherKeyPurpose))),
+        Data(SyntheticHostChain.leaf()),
+      ] {
+        try content.write(to: dcrt)
+        XCTAssertNil(Chain.readDCRT(root: volume))
+        XCTAssertEqual(try Chain.readVolume(volume), Data(SyntheticHostChain.chain()))
+      }
+
+      // Symlinks are not followed.
+      let elsewhere = root.appendingPathComponent("elsewhere.der")
+      try Data(SyntheticHostChain.factoryChain()).write(to: elsewhere)
+      try FileManager.default.removeItem(at: dcrt)
+      try FileManager.default.createSymbolicLink(at: dcrt, withDestinationURL: elsewhere)
+      XCTAssertNil(Chain.readDCRT(root: volume))
+
+      let moved = root.appendingPathComponent("dcrt")
+      try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
+      try Data(SyntheticHostChain.factoryChain()).write(
+        to: moved.appendingPathComponent("dcrt.der"))
+      try FileManager.default.removeItem(at: dcrt)
+      try FileManager.default.removeItem(at: dcrtDir)
+      try FileManager.default.createSymbolicLink(at: dcrtDir, withDestinationURL: moved)
+      XCTAssertNil(Chain.readDCRT(root: volume))
+      XCTAssertNil(Chain.readDCRT(root: root.appendingPathComponent("missing")))
     }
   }
 #endif

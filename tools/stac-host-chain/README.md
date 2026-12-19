@@ -14,8 +14,10 @@ The check writes nothing. After a successful check, omit `--check` to install th
 
 1. Match the ESP identified by the bootloader to one partition. Require a single iBoot System Container by GPT type on the same NVMe disk. Verify the internal Apple controller and the partition’s device number.
 2. Require one unencrypted volume with the Hardware role and name. This is the live volume mounted at `/System/Volumes/Hardware` by macOS. The collector uses `apfuse info`, `walk` and `cat` without mounting the container. Each read selects both the slot and volume UUID. The partition, checkpoint and volume must still match after collection.
-3. Look for DER and base64 certificates in live regular files up to 1 MiB, within the installer’s scan limits. Record paths can change. Deleted records, snapshots, sibling volumes and disk images are excluded. A failed read stops collection.
-4. Require one distinct host leaf and one corresponding intermediate, together at most 4,096 bytes. Identical copies count once. Different leaves are ambiguous even when the subjects match and the dates differ.
+3. Use `/MobileActivation/dcrt/dcrt.der` when it is a regular file holding exactly a host leaf followed by its intermediate. macOS keeps the chain there, so nothing else is read.
+4. Otherwise, look for DER and base64 certificates in live regular files up to 1 MiB, within the installer’s scan limits. Deleted records, snapshots, sibling volumes and disk images are excluded. A failed read stops collection.
+5. The host leaf certifies the device attestation key: Apple’s key usage properties extension (1.2.840.113635.100.8.5) gives attestation purpose 4. Its intermediate is `Basic Attestation User Sub CA2` (issued online) or `Basic Attestation Factory Sub CA3` (provisioned at the factory), issued by `Basic Attestation User Root CA`, and the leaf’s issuer must equal the intermediate’s subject. Certificates for other enclave keys from the same intermediates are ignored.
+6. When searching, require one distinct host leaf and one corresponding intermediate, together at most 4,096 bytes. Identical copies count once. Different leaves are ambiguous even when the subjects match and the dates differ.
 
 A successful check establishes source and structure. The [kernel](https://github.com/aurora-silicon/linux/pull/6313) checks the leaf against the Secure Enclave’s public host object during pairing. The keyboard checks the signatures. Pairing can replace another operating system’s pairing, and reverting the driver leaves pairing and enrolment state in place.
 

@@ -19,11 +19,13 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tools" / "upgrade"))
 
-from asahi_firmware.touchid_host_chain import ChainError, ChainScanner, FILENAME, is_chain  # noqa: E402
+from asahi_firmware.touchid_host_chain import (  # noqa: E402
+    ChainError, ChainScanner, DCRT, FILENAME, is_chain)
 from aurora_owner import ISC_TYPE, parse_apfuse_info  # noqa: E402
 
 CHOSEN_ESP = pathlib.Path("/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition")
 RUNNING_BUNDLES = ("/lib/firmware/vendor/apple", "/run/aurora-firmware/vendorfw/apple")
+DCRT_PATH = "/" + "/".join(DCRT)
 
 
 class Refused(Exception):
@@ -130,15 +132,27 @@ def collect(apfuse="apfuse"):
     device, _, _, slot, volume_uuid = before
     pin = (f"--volume={slot}", f"--volume_uuid={volume_uuid}")
     listing = read_command(apfuse, "walk", device, *pin, "--no-content", "--no-xattrs")
-    scanner = ChainScanner()
-    for path, size in regular_files(listing):
+    files = list(regular_files(listing))
+
+    def cat(path, size):
         data = read_command(apfuse, "cat", path, device, *pin)
         if len(data) != size:
             raise Refused("Hardware file length changed")
-        scanner.add(data)
+        return data
+
+    # macOS keeps the chain at a fixed path. Search the volume only without it.
+    chain, sizes = None, dict(files)
+    if DCRT_PATH in sizes:
+        data = cat(DCRT_PATH, sizes[DCRT_PATH])
+        chain = data if is_chain(data) else None
+    if chain is None:
+        scanner = ChainScanner()
+        for path, size in files:
+            scanner.add(cat(path, size))
+        chain = scanner.result()
     if hardware_identity(apfuse) != before:
         raise Refused("Hardware source changed during collection")
-    return scanner.result()
+    return chain
 
 
 def default_output(roots=RUNNING_BUNDLES):

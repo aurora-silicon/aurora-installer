@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: MIT
 """The host certificate chain a Magic Keyboard with Touch ID pairs with.
 
-The chain is two concatenated DER certificates: this Mac's attestation leaf
-(subject CN = 64 lowercase hex digits, OU "BAA Certification", O "Apple
-Inc.", issuer CN "Basic Attestation User Sub CA2") and its intermediate
-(CN "Basic Attestation User Sub CA2", issuer CN "Basic Attestation User Root
-CA"). The leaf is bound to this Mac's Secure Enclave, so it is per-machine
-data and is only ever written into this Mac's own vendor firmware.
+The chain is two concatenated DER certificates: the certificate of this Mac's
+device attestation key and its intermediate. Chains issued online use the
+intermediate "Basic Attestation User Sub CA2"; chains provisioned at the
+factory use "Basic Attestation Factory Sub CA3". Both intermediates are
+issued by "Basic Attestation User Root CA". The leaf is recognised by Apple's
+key usage properties extension (1.2.840.113635.100.8.5), whose attestation
+purpose ([10] INTEGER) is 4 for the device attestation key. The same
+intermediates also issue certificates for other enclave keys with other
+purposes; those never pair a keyboard and are ignored. The leaf is bound to
+this Mac's Secure Enclave, so it is per-machine data and is only ever
+written into this Mac's own vendor firmware.
 
-macOS keeps a copy on the Hardware volume, but neither the file nor its
-container format is fixed, so it is found by content: raw DER, and base64
-(PEM, or a property list's <data>). The kernel checks the leaf against the
-enclave before it uses the chain, so only the structure is checked here and
-never the validity dates.
+macOS keeps the chain on the Hardware volume at MobileActivation/dcrt/dcrt.der,
+which is used whenever it holds a valid chain. Without one, the volume is
+searched by content: raw DER, and base64 (PEM, or a property list's <data>).
+The kernel checks the leaf against the enclave before it uses the chain, so
+only the structure is checked here and never the validity dates.
 """
 import base64, binascii, logging, os, re, stat
 from .core import FWFile
@@ -21,20 +26,20 @@ log = logging.getLogger("asahi_firmware.touchid_host_chain")
 
 FILENAME = "apple/stac-host-chain.der"
 HARDWARE_ROOT = "/System/Volumes/Hardware"
-LEAF_ISSUER = "Basic Attestation User Sub CA2"
-INTERMEDIATE_ISSUER = "Basic Attestation User Root CA"
-LEAF_UNIT = "BAA Certification"
-ORGANIZATION = "Apple Inc."
+# The chain's own path on the Hardware volume.
+DCRT = ("MobileActivation", "dcrt", "dcrt.der")
+ROOT_ISSUER = "Basic Attestation User Root CA"
+INTERMEDIATES = ("Basic Attestation User Sub CA2", "Basic Attestation Factory Sub CA3")
 # linux drivers/soc/apple/stac_ta_wire.rs limits the full pair to CHAIN_MAX.
 MAX_CHAIN = 4096
 MAX_CERTIFICATE = 16 << 10
 MAX_BASE64_RUN = 1 << 16
 
 OID_CN = b"\x55\x04\x03"
-OID_O = b"\x55\x04\x0a"
-OID_OU = b"\x55\x04\x0b"
+OID_KEY_USAGE_PROPERTIES = bytes.fromhex("2a864886f763640805")  # 1.2.840.113635.100.8.5
+PURPOSE_TAG = 0xaa  # [10], constructed, holding an INTEGER
+PURPOSE_DEVICE_ATTESTATION = 4
 STRING_TAGS = (0x0c, 0x13, 0x16, 0x14)
-LEAF_CN = re.compile(r"[0-9a-f]{64}\Z")
 BASE64_RUN = re.compile(rb"MII[A-Za-z0-9+/\t\n\r ]*(={0,2})")
 
 LEAF, INTERMEDIATE = "leaf", "intermediate"
@@ -46,21 +51,35 @@ class ChainError(Exception):
 
 
 class Certificate(object):
-    __slots__ = ("kind", "der")
+    """issuer and subject are the encoded Names, which must match exactly
+    for a leaf to chain to an intermediate."""
+    __slots__ = ("kind", "der", "issuer", "subject")
 
-    def __init__(self, kind, der):
-        self.kind, self.der = kind, der
+    def __init__(self, kind, der, issuer, subject):
+        self.kind, self.der, self.issuer, self.subject = kind, der, issuer, subject
 
 
-def element(b, off, end):
-    """One definite, minimally encoded TLV: (tag, start, end) or None."""
+def element(b, off, end, long_tags=False):
+    """One definite, minimally encoded TLV: (tag, start, end) or None. High
+    tag numbers (at most four tag bytes, the tag then being those bytes as
+    one big-endian integer) are only read with long_tags."""
     if off < 0 or off + 2 > end:
         return None
-    tag = b[off]
+    tag, pos = b[off], off + 1
     if tag & 0x1f == 0x1f:
-        return None
-    first = b[off + 1]
-    start, length = off + 2, first
+        if not long_tags or b[pos] == 0x80:
+            return None
+        while True:
+            if pos >= end or pos - off > 3:
+                return None
+            tag = tag << 8 | b[pos]
+            pos += 1
+            if not tag & 0x80:
+                break
+        if pos >= end:
+            return None
+    first = b[pos]
+    start, length = pos + 1, first
     if first >= 0x80:
         count = first & 0x7f
         if count < 1 or count > 3 or start + count > end or b[start] == 0:
@@ -74,12 +93,12 @@ def element(b, off, end):
     return tag, start, start + length
 
 
-def children(b, parent, maximum=64):
+def children(b, parent, maximum=64, long_tags=False):
     """The children of a constructed element; they must fill it exactly."""
     _, off, end = parent
     out = []
     while off < end:
-        child = element(b, off, end) if len(out) < maximum else None
+        child = element(b, off, end, long_tags) if len(out) < maximum else None
         if child is None:
             return None
         out.append(child)
@@ -118,6 +137,37 @@ def single(attrs, oid):
     return values[0] if len(values) == 1 else None
 
 
+def attestation_purpose(b, extensions):
+    """The attestation purpose in the key usage properties of a certificate's
+    [3] extensions element, or None when it is missing or malformed."""
+    outer = children(b, extensions, 1)
+    if not outer or outer[0][0] != 0x30:
+        return None
+    entries = children(b, outer[0])
+    if entries is None:
+        return None
+    values = []
+    for entry in entries:
+        parts = children(b, entry, 3) if entry[0] == 0x30 else None
+        if not parts or len(parts) < 2 or parts[0][0] != 0x06 or parts[-1][0] != 0x04:
+            return None
+        if bytes(b[parts[0][1]:parts[0][2]]) == OID_KEY_USAGE_PROPERTIES:
+            values.append(parts[-1])
+    if len(values) != 1:
+        return None
+    properties = element(b, values[0][1], values[0][2])
+    if properties is None or properties[0] != 0x30 or properties[2] != values[0][2]:
+        return None
+    items = children(b, properties, long_tags=True)
+    purposes = [i for i in items or () if i[0] == PURPOSE_TAG]
+    if len(purposes) != 1:
+        return None
+    number = children(b, purposes[0], 1)
+    if not number or number[0][0] != 0x02 or not 1 <= number[0][2] - number[0][1] <= 4:
+        return None
+    return int.from_bytes(b[number[0][1]:number[0][2]], "big", signed=True)
+
+
 def certificate(b, off, end=None):
     """The host leaf or its intermediate at `off`, or None."""
     end = len(b) if end is None else end
@@ -146,25 +196,30 @@ def certificate(b, off, end=None):
     if issuer_cn is None or subject_cn is None:
         return None
     der = bytes(b[off:outer[2]])
-    if subject_cn == LEAF_ISSUER and issuer_cn == INTERMEDIATE_ISSUER:
-        return Certificate(INTERMEDIATE, der)
-    if (issuer_cn == LEAF_ISSUER and LEAF_CN.match(subject_cn)
-            and single(subject, OID_OU) == LEAF_UNIT
-            and single(subject, OID_O) == ORGANIZATION):
-        return Certificate(LEAF, der)
+    names = bytes(b[fields[2][1]:fields[2][2]]), bytes(b[fields[4][1]:fields[4][2]])
+    if subject_cn in INTERMEDIATES and issuer_cn == ROOT_ISSUER:
+        return Certificate(INTERMEDIATE, der, *names)
+    extensions = [f for f in fields[6:] if f[0] == 0xa3]
+    if (issuer_cn in INTERMEDIATES and extensions
+            and attestation_purpose(b, extensions[0]) == PURPOSE_DEVICE_ATTESTATION):
+        return Certificate(LEAF, der, *names)
     return None
+
+
+def issued_by(leaf, intermediate):
+    return leaf.issuer == intermediate.subject
 
 
 class Found(object):
     def __init__(self):
-        self.leaves = set()
-        self.intermediates = set()
+        self.leaves = {}          # der: Certificate
+        self.intermediates = {}   # der: Certificate
         self.adjacent = []        # (leaf der, intermediate der)
 
 
 def scan_der(b, found):
     """Every 30 82 that starts a matching certificate. A leaf followed
-    directly by an intermediate is recorded as a pair."""
+    directly by its intermediate is recorded as a pair."""
     off, last_leaf = 0, None
     while True:
         off = b.find(b"\x30\x82", off)
@@ -175,12 +230,12 @@ def scan_der(b, found):
             off += 1
             continue
         if cert.kind == LEAF:
-            found.leaves.add(cert.der)
-            last_leaf = (cert.der, off + len(cert.der))
+            found.leaves[cert.der] = cert
+            last_leaf = (cert, off + len(cert.der))
         else:
-            found.intermediates.add(cert.der)
-            if last_leaf is not None and last_leaf[1] == off:
-                found.adjacent.append((last_leaf[0], cert.der))
+            found.intermediates[cert.der] = cert
+            if last_leaf is not None and last_leaf[1] == off and issued_by(last_leaf[0], cert):
+                found.adjacent.append((last_leaf[0].der, cert.der))
         off += len(cert.der)
 
 
@@ -223,8 +278,8 @@ def is_chain(data):
     if leaf is None or leaf.kind != LEAF:
         return False
     inter = certificate(data, len(leaf.der))
-    return inter is not None and inter.kind == INTERMEDIATE and \
-        len(leaf.der) + len(inter.der) == len(data)
+    return inter is not None and inter.kind == INTERMEDIATE and issued_by(leaf, inter) \
+        and len(leaf.der) + len(inter.der) == len(data)
 
 
 class ChainScanner(object):
@@ -232,18 +287,21 @@ class ChainScanner(object):
     and files containing both certificates in separate records."""
 
     def __init__(self):
-        self.leaves = set()
-        self.intermediates = set()
+        self.leaves = {}
+        self.intermediates = {}
         self.paired = {}
 
     def add(self, data):
         found = certificates(data)
         self.leaves.update(found.leaves)
-        self.intermediates |= found.intermediates
+        self.intermediates.update(found.intermediates)
         for leaf, inter in found.adjacent:
             self.paired.setdefault(leaf, set()).add(inter)
         if not found.adjacent and len(found.leaves) == 1 and len(found.intermediates) == 1:
-            self.paired.setdefault(next(iter(found.leaves)), set()).update(found.intermediates)
+            (leaf, cert), = found.leaves.items()
+            (inter, issuer), = found.intermediates.items()
+            if issued_by(cert, issuer):
+                self.paired.setdefault(leaf, set()).add(inter)
 
     def result(self):
         """Only byte-identical copies count as a single leaf."""
@@ -251,8 +309,9 @@ class ChainScanner(object):
             return None
         if len(self.leaves) != 1:
             raise ChainError(f"{len(self.leaves)} different host certificate chains")
-        leaf = next(iter(self.leaves))
-        candidates = self.paired.get(leaf) or self.intermediates
+        (leaf, cert), = self.leaves.items()
+        candidates = self.paired.get(leaf) or \
+            {der for der, inter in self.intermediates.items() if issued_by(cert, inter)}
         if not candidates:
             raise ChainError("a host certificate without its intermediate")
         if len(candidates) != 1:
@@ -261,6 +320,35 @@ class ChainScanner(object):
         if len(chain) > MAX_CHAIN:
             raise ChainError("host certificate chain exceeds the keyboard transport limit")
         return chain
+
+
+def read_dcrt(root):
+    """The chain at DCRT under root when it is a valid chain, else None.
+    Symlinks and other mounts are not followed."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(root, flags | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        dev = os.fstat(fd).st_dev
+        for part in DCRT[:-1]:
+            sub = os.open(part, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = sub
+            if os.fstat(fd).st_dev != dev:
+                return None
+        child = os.open(DCRT[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(child, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_dev != dev:
+                return None
+            data = f.read(MAX_CHAIN + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data if is_chain(data) else None
 
 
 def scan_tree(root, max_file=1 << 20, max_entries=20000, max_total=128 << 20, max_depth=16):
@@ -355,6 +443,11 @@ class TouchIDHostChainFWCollection(object):
         self._add(data)
 
     def load(self, root=HARDWARE_ROOT):
+        chain = read_dcrt(root)
+        if chain is not None:
+            self._add(chain)
+            log.info(f"  Collected {FILENAME} from {'/'.join(DCRT)}")
+            return
         try:
             chain, unreadable = scan_tree(root)
         except ChainError as e:
