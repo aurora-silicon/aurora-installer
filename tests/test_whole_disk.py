@@ -669,6 +669,240 @@ ATTRS = {"isc": 0x1000000000000021, "stub": 0x20, "recovery": 0x8000000000000004
 
 
 @unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
+class Initramfs(unittest.TestCase):
+    def setUp(self):
+        fixture = V2Planner()
+        fixture.setUp()
+        self.fixture = fixture
+        self.gpt = fixture.gpt()
+        self.root = dict(self.gpt["parts"][-2])
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = os.path.join(self.temp.name, wd.RECORD)
+        self.done = os.path.join(self.temp.name, wd.DONE)
+        self.record = dict(fixture.record, boot_mode="single_boot", one_shot_initramfs=True)
+        wd.write_atomic(self.path, self.record)
+        self.argv = ["initramfs", "--yes", "--disk", "/dev/d", "--esp-part", "/dev/d4",
+                     "--root-part", "/dev/d6"]
+        self.edits = []
+        self.copies = []
+
+        @contextlib.contextmanager
+        def esp_mount(node, *args, **kwargs):
+            self.assertEqual(node, "/dev/d4")
+            yield self.temp.name
+
+        def edit(disk, gpt, ops):
+            rows = {p["uuid"]: dict(p) for p in gpt["parts"]}
+            for op, uid, offset in ops:
+                if op == "move":
+                    rows[uid]["start"] = offset
+                elif op == "extend":
+                    rows[uid]["size"] = offset - rows[uid]["start"]
+            self.edits.append(ops)
+            self.gpt = dict(gpt, parts=sorted(rows.values(), key=lambda p: p["start"]))
+            return self.gpt
+
+        def direct(node, write=False):
+            def copy(src, dst, size):
+                self.assertEqual(node, "/dev/d")
+                self.assertTrue(write)
+                self.copies.append((src, dst, size))
+                return "verified"
+
+            return types.SimpleNamespace(copy=copy, sha256=lambda off, size: "verified",
+                                         close=lambda: None)
+
+        patches = mock.patch.multiple(
+            wd, read_chosen=lambda path: fixture.chosen, read_gpt=lambda disk: self.gpt,
+            container_info=fixture.inspect, esp_mounted=esp_mount,
+            disk_locked=lambda disk: contextlib.nullcontext(),
+            exclusive=lambda *args: contextlib.nullcontext(), gpt_edit=edit, Direct=direct,
+            kernel_parts=lambda disk: {wd.partnum(p["node"]): (p["start"], p["size"])
+                                       for p in self.gpt["parts"]},
+            kernel_sync=mock.DEFAULT, initramfs_filesystem=lambda node: "ext4",
+            initramfs_grow=mock.DEFAULT, require_enabled=lambda: None)
+        self.mocks = patches.start()
+        self.addCleanup(patches.stop)
+
+    def run_initramfs(self, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = wd.main(self.argv + list(flags))
+        return rc, out.getvalue()
+
+    def test_boot_mode_and_boolean_gate(self):
+        for record in (dict(self.record, boot_mode="dual_boot"),
+                       dict(self.record, one_shot_initramfs=False),
+                       dict(self.record, one_shot_initramfs=1), {}):
+            with self.subTest(record=record):
+                wd.write_atomic(self.path, record)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+                self.assertIn("skipping", message)
+                self.assertEqual(wd.read_record(self.path), record)
+        self.assertFalse(os.path.exists(self.done))
+        self.assertEqual(self.edits, [])
+
+    def test_single_boot_moves_extends_and_clears_marker_once(self):
+        rc, message = self.run_initramfs("--dry-run")
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(self.edits, [])
+        self.assertFalse(os.path.exists(self.done))
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(self.copies, [(6657 * MIB, 513 * MIB, 1024 * MIB),
+                                       (7681 * MIB, 1537 * MIB, 512 * MIB),
+                                       (8193 * MIB, 2049 * MIB, 1024 * MIB),
+                                       (9217 * MIB, 3073 * MIB, 4096 * MIB)])
+        root = self.gpt["parts"][-2]
+        end = self.root["start"] + self.root["size"]
+        self.assertEqual(root, dict(self.root, start=3073 * MIB, size=end - 3073 * MIB))
+        self.assertEqual(self.edits[-1], [("move", root["uuid"], 3073 * MIB),
+                                          ("extend", root["uuid"], end)])
+        self.assertEqual(self.mocks["kernel_sync"].call_count, 4)
+        self.mocks["initramfs_grow"].assert_called_once_with(root["node"], "ext4", wd.RUN_DIR)
+        self.assertEqual(wd.read_record(self.done)["claimedPartitionUUID"], root["uuid"])
+        self.assertFalse(os.path.exists(self.path))
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("No removal record", message)
+        self.assertEqual(len(self.edits), 4)
+
+    def test_post_switch_root_checksum_mismatch_returns_four(self):
+        direct = wd.Direct
+
+        def mismatching_root(node, write=False):
+            dev = direct(node, write)
+            if node == self.root["node"]:
+                dev.sha256 = lambda off, size: "mismatch"
+            return dev
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_root):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn(f"{self.root['node']} doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(wd.read_record(self.path), self.record)
+        faulted = wd.read_record(self.done)
+        self.assertEqual(faulted["phase"], "moving")
+        self.assertEqual(faulted["fault"], "post-switch-mismatch")
+        self.mocks["initramfs_grow"].assert_not_called()
+        edits = len(self.edits)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), edits)
+        self.mocks["initramfs_grow"].assert_not_called()
+
+    def test_resumes_after_copy_switch_or_growth_failure(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertEqual(len(self.edits), 2)
+        self.assertTrue(os.path.exists(self.path))
+        grow = self.mocks["initramfs_grow"]
+        grow.side_effect = wd.Refusal("growth failed")
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("growth failed", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(wd.read_record(self.done)["phase"], "moving")
+        grow.side_effect = None
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "initramfs-claimed"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertEqual(wd.read_record(self.done)["phase"], "claimed")
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(grow.call_count, 2)
+
+    def fail_at(self, point, fail):
+        if point == fail:
+            raise wd.Refusal(f"Interrupted at {point}")
+
+    def test_large_root_falls_back_to_userland_claim(self):
+        self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
+        self.gpt["parts"][-1]["start"] = 16385 * MIB
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("falls back to the userland move and claim", message)
+        self.assertEqual(self.copies, [])
+        self.assertEqual(self.edits, [])
+        self.assertFalse(os.path.exists(self.done))
+        record = wd.read_record(self.path)
+        self.assertEqual(record["boot_mode"], "single_boot")
+        self.assertFalse(record["one_shot_initramfs"])
+        self.assertEqual(record["initramfsFallback"], "root-too-large")
+
+    def test_premove_layout_refusals_fall_back_to_userland(self):
+        original = json.loads(json.dumps(self.gpt))
+
+        extra = json.loads(json.dumps(original))
+        recovery = extra["parts"].pop()
+        added = {"node": "/dev/d8", "start": recovery["start"], "size": 512 * MIB,
+                 "type": wd.LINUX, "uuid": wd.norm(U["swap"]), "name": "swap", "attrs": ""}
+        recovery["start"] += added["size"]
+        extra["parts"] += [added, recovery]
+        extra["parts"].sort(key=lambda p: p["start"])
+
+        gapped = json.loads(json.dumps(original))
+        gapped["parts"][-3]["size"] -= 2 * MIB  # /boot, immediately before root
+
+        rows = {"isc": (1, 16), "stub": (80, 16), "esp": (96, 8),
+                "boot": (104, 16), "root": (120, 16), "recovery": (144, 16)}
+        small = self.fixture.gpt(rows)
+        small_record = dict(self.record, freeOffset=17 * MIB, freeSize=63 * MIB)
+
+        for name, gpt, record in (("extra partition", extra, self.record),
+                                  ("gap before root", gapped, self.record),
+                                  ("less than 1 GiB growth", small, small_record)):
+            with self.subTest(layout=name):
+                self.gpt = gpt
+                self.copies.clear()
+                self.edits.clear()
+                self.mocks["initramfs_grow"].reset_mock()
+                wd.write_atomic(self.path, record)
+                if os.path.exists(self.done):
+                    os.unlink(self.done)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+                self.assertIn("falls back to the userland move and claim", message)
+                self.assertEqual(self.copies, [])
+                self.assertEqual(self.edits, [])
+                self.mocks["initramfs_grow"].assert_not_called()
+                self.assertFalse(os.path.exists(self.done))
+                written = wd.read_record(self.path)
+                self.assertEqual(written["boot_mode"], "single_boot")
+                self.assertFalse(written["one_shot_initramfs"])
+                self.assertEqual(written["initramfsFallback"], "layout-not-supported")
+
+    def test_corrupt_record_still_refuses_without_fallback(self):
+        bad = dict(self.record, espUUID=wd.norm(U["boot"]))
+        wd.write_atomic(self.path, bad)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("another installation", message)
+        self.assertEqual(wd.read_record(self.path), bad)
+        self.assertFalse(os.path.exists(self.done))
+
+    def test_started_migration_is_never_handed_back_to_userland(self):
+        self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
+        self.gpt["parts"][-1]["start"] = 16385 * MIB
+        plan = wd.v2_stage(self.gpt, self.fixture.chosen, self.record, None,
+                           [self.root["node"]], self.fixture.inspect)["plan"]
+        done = dict(self.record, layout="initramfs", phase="moving", v2=plan, rootFormat="ext4")
+        wd.write_atomic(self.done, done)
+        rc, message = self.run_initramfs("--dry-run")
+        self.assertEqual(rc, 0, message)
+        self.assertNotIn("falls back", message)
+        self.assertEqual(wd.read_record(self.path), self.record)
+
+
 class RawGpt(unittest.TestCase):
     """The tool's own GPT editor on an image file (both sector sizes): only
     the planned fields change, every other byte of every entry (attribute
@@ -1109,7 +1343,8 @@ class SmallChecks(unittest.TestCase):
         self.assertFalse(wd.REMOVE_MACOS_ENABLED)
         with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
             wd.require_enabled()
-        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"]):
+        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"], ["initramfs"],
+                     ["thaw"]):
             err = io.StringIO()
             with self.subTest(argv=argv), contextlib.redirect_stderr(err):
                 rc = wd.main(argv)
