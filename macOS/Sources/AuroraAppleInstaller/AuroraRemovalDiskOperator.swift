@@ -95,7 +95,9 @@
       else { throw invalid() }
       let identifiers = try records.map { try string($0, "DeviceIdentifier") }
       let storeMatches = identifiers.indices.filter { identifiers[$0] == store }
-      guard storeMatches.count == 1, let storeIndex = storeMatches.first else { throw invalid() }
+      guard Set(identifiers).count == identifiers.count,
+        storeMatches.count == 1, let storeIndex = storeMatches.first
+      else { throw invalid() }
       // Wave 2: whole-disk info and each partition's info (including the root
       // APFS physical store, queried once instead of twice) are independent.
       let diskIndex = identifiers.count
@@ -111,6 +113,8 @@
           })
       }
       guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
+        try string(diskInfo, "DeviceIdentifier") == disk,
+        try number(diskInfo, "Size") == number(entry, "Size"),
         diskInfo["Internal"] as? Bool == true,
         diskInfo["WholeDisk"] as? Bool == true,
         ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
@@ -121,7 +125,14 @@
       else { throw invalid() }
       let parts = try records.indices.map { index -> RemovalPartition in
         guard let info = try reads.value(index) as? [String: Any] else { throw invalid() }
-        guard try string(info, "ParentWholeDisk") == disk else { throw invalid() }
+        // A BSD name may have been reassigned between list and info.
+        let listed = records[index]
+        guard try string(info, "ParentWholeDisk") == disk,
+          try string(info, "DeviceIdentifier") == identifiers[index],
+          try uuid(info, "DiskUUID") == uuid(listed, "DiskUUID"),
+          try string(info, "Content") == string(listed, "Content"),
+          try number(info, "Size") == number(listed, "Size")
+        else { throw invalid() }
         let offset = try number(info, "PartitionMapPartitionOffset")
         let size = try number(info, "Size")
         guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
@@ -130,6 +141,10 @@
           type: try string(info, "Content"), offset: offset, size: size,
           name: info["VolumeName"] as? String ?? "")
       }.sorted { $0.offset < $1.offset }
+      guard Set(parts.map(\.uuid)).count == parts.count,
+        try parts.last?.end ?? 0 <= number(diskInfo, "Size"),
+        zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset })
+      else { throw invalid() }
       guard let groups = try initial.value(2) as? [String: String],
         let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
@@ -489,12 +504,16 @@
       let info = try plist(["info", "-plist", part.identifier])
       guard try string(info, "DeviceIdentifier") == part.identifier,
         try uuid(info, "DiskUUID") == part.uuid, try string(info, "ParentWholeDisk") == disk,
+        try string(info, "Content") == part.type,
         try number(info, "PartitionMapPartitionOffset") == part.offset,
         try number(info, "Size") == part.size
       else { throw RemovalFailure(message: "The disk identity changed. Removal stopped.") }
     }
 
-    private func mutate(_ arguments: [String]) throws { _ = try run(arguments) }
+    private func mutate(_ arguments: [String]) throws {
+      try Task.checkCancellation()
+      _ = try run(arguments)
+    }
     private func plist(_ arguments: [String]) throws -> [String: Any] {
       guard
         let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)

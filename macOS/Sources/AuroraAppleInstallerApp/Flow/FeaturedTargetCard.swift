@@ -11,6 +11,7 @@ struct FeaturedTargetCard: View {
   let target: DistributionDescriptor
   var note: String?
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -29,15 +30,15 @@ struct FeaturedTargetCard: View {
   }
 
   var body: some View {
-    // Two equal halves at every window size: the column is at least 720
-    // points wide, which leaves the text half room for the title row.
-    HStack(spacing: 0) {
+    // Two equal halves on one clean card surface: top-aligned identity + copy
+    // on the left, sharp non-rounded desktop screenshot on the right.
+    HStack(alignment: .top, spacing: Space.xl) {
       text
-        .padding(Space.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       picture
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
+    .padding(Space.xl)
     // Zero minimums: the card is exactly the size it is given, so nothing
     // inside can grow it past its own border.
     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -45,8 +46,8 @@ struct FeaturedTargetCard: View {
     .clipShape(Self.shape)
     .overlay(
       Self.shape.strokeBorder(
-        flavour.palette.accent.color.opacity(contrast == .increased ? 0.9 : 0.55),
-        lineWidth: contrast == .increased ? 2 : 1.5)
+        contrast == .increased ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+        lineWidth: contrast == .increased ? 1.5 : 1)
     )
     .contentShape(Self.shape)
     .accessibilityElement(children: .combine)
@@ -57,13 +58,12 @@ struct FeaturedTargetCard: View {
   private var text: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       HStack(spacing: Space.m) {
-        TargetLogo(target: target, size: 40)
+        TargetLogo(target: target, size: 42)
         Text(target.shortTitle)
           .font(Font.title.weight(.bold))
           .foregroundStyle(flavour.palette.text.color)
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
-        RecommendedTag().fixedSize()
       }
       if let pitch = target.pitch {
         Text(pitch)
@@ -71,69 +71,68 @@ struct FeaturedTargetCard: View {
           .foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)
       }
+      if !specTags.isEmpty {
+        HStack(spacing: Space.xs + 2) {
+          ForEach(specTags, id: \.self) { tag in
+            Text(tag)
+              .font(Font.caption.weight(.medium))
+              .foregroundStyle(flavour.palette.secondaryText.color)
+              .padding(.horizontal, Space.s)
+              .padding(.vertical, 3)
+              .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                  .fill(flavour.palette.raised.color)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                  .strokeBorder(flavour.palette.border.color, lineWidth: 1)
+              )
+          }
+        }
+      }
       if let note {
+        Spacer(minLength: Space.xs)
         Text(note)
           .font(InstallerTheme.caption)
           .foregroundStyle(flavour.palette.tertiaryText.color)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
-  /// The default desktop's screenshot or illustration (Omarchy: the
-  /// Hyprland tiling drawing), centred on a soft wash of the flavour's
-  /// gradient.
+  private var specTags: [String] {
+    var tags: [String] = []
+    if let desktop = target.desktops.first(where: { $0.desktop == target.defaultDesktop }) {
+      tags.append(desktop.title)
+    }
+    if target.encryptsByDefault {
+      tags.append("Encrypted")
+    }
+    return tags
+  }
+
+  /// The default desktop's screenshot or illustration, framed with crisp
+  /// square corners matching Omarchy's sharp tiling aesthetic.
   @ViewBuilder private var picture: some View {
     if let desktop = target.desktops.first(where: { $0.desktop == target.defaultDesktop })
       ?? target.desktops.first
     {
-      DesktopPreview(desktop: desktop)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      DesktopPreview(desktop: desktop, aspectRatio: nil)
         .overlay(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(flavour.palette.border.color)
+          Rectangle()
+            .strokeBorder(flavour.palette.border.color, lineWidth: 1)
         )
-        .padding(Space.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-          if reduceTransparency {
-            flavour.palette.raised.color.opacity(0.45)
-          } else {
-            LinearGradient(
-              colors: flavour.palette.gradientColors.map { $0.opacity(0.18) },
-              startPoint: .topLeading, endPoint: .bottomTrailing)
-          }
-        }
-        // One hairline between the halves, as the design canvas draws it.
-        .overlay(alignment: .leading) {
-          Rectangle().fill(flavour.palette.border.color).frame(width: 1)
-        }
+        .shadow(
+          color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.12),
+          radius: 14, y: 6
+        )
         .accessibilityHidden(true)
     }
   }
 }
 
-/// "Recommended" in the accent colour.
-struct RecommendedTag: View {
-  @Environment(\.installerFlavour) private var flavour
-
-  var body: some View {
-    Text("RECOMMENDED")
-      .font(Font.caption2.weight(.heavy))
-      .tracking(0.6)
-      .foregroundStyle(flavour.palette.onAccent.color)
-      .padding(.horizontal, Space.s).padding(.vertical, 3)
-      .background(
-        RoundedRectangle(cornerRadius: 5, style: .continuous).fill(flavour.palette.accent.color)
-      )
-      .accessibilityLabel("Recommended")
-  }
-}
-
-/// A capsule button for an "Also available" entry: the same height, text
-/// size and text colour as the large secondary button beside it, so the row
-/// shares one centre line and reads at full contrast.
+/// Subtle capsule pill for an "Also available" entry below the flagship hero.
 struct InstallerChipButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     InstallerChipBody(configuration: configuration)
@@ -143,26 +142,31 @@ struct InstallerChipButtonStyle: ButtonStyle {
 private struct InstallerChipBody: View {
   let configuration: ButtonStyleConfiguration
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered = false
 
+  private let shape = Capsule(style: .continuous)
+
   var body: some View {
     configuration.label
-      .font(InstallerTheme.label)
+      .font(Font.callout.weight(.medium))
       .foregroundStyle(flavour.palette.text.color)
       .padding(.horizontal, Space.m)
-      .frame(minHeight: InstallerTheme.buttonHeight)
+      .frame(minHeight: 30)
       .background(
-        Capsule().fill(hovered ? flavour.palette.raised.color : flavour.palette.surface.color)
+        shape.fill(hovered ? flavour.palette.raised.color : flavour.palette.surface.color)
       )
       .overlay(
-        Capsule().strokeBorder(
-          flavour.palette.strongBorder.color, lineWidth: contrast == .increased ? 1.5 : 1)
+        shape.strokeBorder(
+          hovered || contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
       )
       .opacity(configuration.isPressed ? 0.7 : 1)
-      .contentShape(Capsule())
-      .contentShape(.focusEffect, Capsule())
+      .contentShape(shape)
+      .contentShape(.focusEffect, shape)
       .onHover { hovered = $0 }
       .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
   }

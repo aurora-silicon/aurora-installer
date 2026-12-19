@@ -633,6 +633,7 @@
         if let source {
           try Task.checkCancellation()
           try platform.verifyPartition(source, before.disk)
+          try Task.checkCancellation()
           let size = source.size - approved.lengthBytes
           let arguments = ["apfs", "resizeContainer", source.identifier, String(size)]
           do {
@@ -679,6 +680,7 @@
         }
         try Task.checkCancellation()
         try platform.verifyPartition(predecessor, available.disk)
+        try Task.checkCancellation()
         try platform.command([
           "addPartition", predecessor.identifier, "apfs", label, String(firmware.stubBytes),
         ])

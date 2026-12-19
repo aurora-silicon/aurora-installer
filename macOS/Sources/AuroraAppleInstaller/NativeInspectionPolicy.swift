@@ -182,6 +182,41 @@
     let bootVersion: String?
     let macOSVersion: String?
     let recoveryVersion: String?
+    /// System Fallback Recovery's `SystemVersion.plist` `ProductVersion`
+    /// ("Main firmware version"). Optional so existing JSON fixtures and
+    /// callers without it keep decoding and using `macOSVersion`.
+    let mainFirmwareVersion: String?
+
+    init(
+      chipID: UInt64,
+      bootVersion: String?,
+      macOSVersion: String?,
+      recoveryVersion: String?,
+      mainFirmwareVersion: String? = nil
+    ) {
+      self.chipID = chipID
+      self.bootVersion = bootVersion
+      self.macOSVersion = macOSVersion
+      self.recoveryVersion = recoveryVersion
+      self.mainFirmwareVersion = mainFirmwareVersion
+    }
+
+    /// The effective macOS version for firmware admission: the newer of the
+    /// running macOS (`macOSVersion`) and the Mac's Main firmware version
+    /// (`mainFirmwareVersion`, `/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist`).
+    /// A Mac currently booted into an older macOS volume (for example macOS 15)
+    /// whose system firmware and SFR are already 27.3 (26C60) satisfies a 27.2
+    /// entry's macOS floor because its system firmware is already newer.
+    func effectiveFirmwareMacOSVersion() -> String? {
+      guard let running = macOSVersion, !running.isEmpty else {
+        return mainFirmwareVersion.flatMap { $0.isEmpty ? nil : $0 }
+      }
+      guard let main = mainFirmwareVersion, !main.isEmpty else { return running }
+      if (try? NativeInspectionPolicy.Version.atLeast(main, running)) == true {
+        return main
+      }
+      return running
+    }
   }
 
   struct NativeInspectionPolicy: Decodable, Sendable {
@@ -265,7 +300,7 @@
             && !Version.atLeast(entry.version, "26.0")
         }
       }()
-      guard let boot = hardware.bootVersion, let macOS = hardware.macOSVersion,
+      guard let boot = hardware.bootVersion, let macOS = hardware.effectiveFirmwareMacOSVersion(),
         let recovery = hardware.recoveryVersion
       else { return fallbackLarge ? large : small }
       let target = try metadata.target()

@@ -45,8 +45,31 @@ TARGET = "27.2"
 MIN_FREE_MB = 2048
 GROW_TARGET_MB = 8192
 APFS_BLOCK_SIZE = 4096
-IPSW = ("https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
-        "UniversalMac_27.2_26B123_Restore.ipsw")
+# Keep the installed launcher self-contained. Tests compare every entry
+# against macOS/scripts/restore-image-firmware.json and the supported models.
+COMPATIBLE = Path("/proc/device-tree/compatible")
+RESTORE_IMAGES = {
+    "26B123": (
+        "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/"
+        "UniversalMac_27.2_26B123_Restore.ipsw",
+        (
+            "j180d j274 j293 j313 j314c j314s j316c j316s j375c j375d j413 j414c j414s j415 j416c "
+            "j416s j433 j434 j456 j457 j473 j474s j475c j475d j493 j504 j514c j514m j514s j516c "
+            "j516m j516s j575c j575d j604 j613 j614c j614s j615 j616c j616s j623 j624 j700 j704 "
+            "j713 j714c j714s j715 j716c j716s j773g j773s j775c j775d j813 j815 j873g j873s"
+        ).split(),
+    ),
+    "26B7124": (
+        "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/"
+        "UniversalMac_27.2_26B7124_Restore.ipsw",
+        ("j804", "j833ct"),
+    ),
+    "26B8125": (
+        "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/"
+        "UniversalMac_27.2_26B8125_Restore.ipsw",
+        ("k114c", "k114s", "k116c", "k116s"),
+    ),
+}
 POWER_SUPPLIES = Path("/sys/class/power_supply")
 CHOSEN = "/proc/device-tree/chosen/"
 WRITER_LOCK = "/run/aurora-upgrade.lock"
@@ -109,6 +132,18 @@ class Stop(Exception):
 
 class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
+
+
+def restore_release():
+    """The first DT compatible is the board. Later entries can name shared SoCs."""
+    try:
+        board = COMPATIBLE.read_bytes().split(b"\0", 1)[0].decode("ascii")
+    except (OSError, UnicodeError) as exc:
+        raise Stop("Cannot read this Mac's board for restore image selection.") from exc
+    for build, (url, boards) in RESTORE_IMAGES.items():
+        if board.startswith("apple,") and board[6:] in boards:
+            return build, url
+    raise Stop(f"No macOS {TARGET} restore image is listed for this Mac.")
 
 
 def check_external_power(*, growing=False):
@@ -181,15 +216,37 @@ def out(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
-def chosen(*names, chosen_dir=CHOSEN):
-    for n in names:
-        for prefix in ("aurora,", "asahi,", ""):
-            try:
-                with open(f"{chosen_dir}{prefix}{n}", "rb") as f:
-                    return f.read().rstrip(b"\0").decode()
-            except OSError:
-                pass
-    raise Stop(f"this Linux was not started by Aurora (no {names[0]} in the device tree)")
+def boot_group(value):
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        raise Stop("invalid volume group UUID") from None
+    if not parsed.int or str(parsed) != value.lower():
+        raise Stop("invalid volume group UUID")
+    return str(parsed).upper()
+
+
+def chosen(name, *, chosen_dir=None):
+    """Accept legacy spellings only when all available boot facts agree."""
+    values = set()
+    for prefix in ("aurora,", "asahi,", ""):
+        try:
+            with open(os.path.join(chosen_dir or CHOSEN, prefix + name), "rb") as f:
+                value = f.read().removesuffix(b"\0").decode("ascii")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as exc:
+            raise Stop(f"cannot read {name} from the device tree") from exc
+        if name == "apfs-preboot-uuid":
+            value = boot_group(value)
+        elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+            raise Stop(f"invalid {name} in the device tree")
+        values.add(value)
+    if not values:
+        raise Stop(f"missing {name} in the device tree")
+    if len(values) != 1:
+        raise Stop(f"conflicting {name} values in the device tree")
+    return values.pop()
 
 
 def partitions():
@@ -202,35 +259,9 @@ def partitions():
 
 def check_boot_source(expected):
     """Read the running device tree only, even when the fallback booted."""
-    def group(value):
-        try:
-            parsed = uuid.UUID(value)
-        except ValueError:
-            raise Stop("invalid volume group UUID") from None
-        if not parsed.int or str(parsed) != value.lower():
-            raise Stop("invalid volume group UUID")
-        return parsed
-
-    def read_one(name, parse):
-        values = set()
-        for prefix in ("aurora,", "asahi,", ""):
-            try:
-                with open(os.path.join(CHOSEN, prefix + name), "rb") as f:
-                    value = f.read().removesuffix(b"\0").decode("ascii")
-            except FileNotFoundError:
-                continue
-            except (OSError, UnicodeError) as exc:
-                raise Stop(f"cannot read {name} from the device tree") from exc
-            values.add(parse(value))
-        if not values:
-            raise Stop(f"missing {name} in the device tree")
-        if len(values) != 1:
-            raise Stop(f"conflicting {name} values in the device tree")
-        return values.pop()
-
-    if group(expected) != read_one("apfs-preboot-uuid", group):
+    if boot_group(expected) != chosen("apfs-preboot-uuid"):
         raise Stop("Linux started from a different volume group. Keep the backups.")
-    if read_one("os-fw-version", str) != TARGET:
+    if chosen("os-fw-version") != TARGET:
         raise Stop(f"Linux did not start with macOS {TARGET} firmware. Keep the backups.")
     print(f"Boot source matches the requested volume group and macOS {TARGET} firmware.")
     print("Keep the backups until you verify Stage 1, Stage 2 and the startup disk.")
@@ -238,7 +269,10 @@ def check_boot_source(expected):
 
 
 def number(version):
-    return tuple(int(x) for x in version.split("."))
+    try:
+        return tuple(int(x) for x in version.split("."))
+    except ValueError:
+        raise Stop("invalid firmware version") from None
 
 
 def parse_bless_volumes(text):
@@ -618,7 +652,7 @@ def grouped_volumes(info):
 def check_recovery_app(apfuse, dev, report):
     """Check the bundle files that older inspect tools omit from the app status."""
     slots = re.findall(r'^  System +slot (\d+) "', report, re.MULTILINE)
-    apps = re.findall(r"^  app: +(Finish Installation\.app|Aurora Installer\.app) \(present\)$",
+    apps = re.findall(r"^  app: +(Finish Installation\.app|Aurora Installer\.app|Omarchy Installer\.app) \(present\)$",
                       report, re.MULTILINE)
     if len(slots) != 1 or len(apps) != 1:
         raise Stop(f"cannot identify the Recovery app and System volume on {dev}. Nothing was changed.")
@@ -733,6 +767,7 @@ class Upgrade:
         self.apfuse = a.apfuse
         self.basesystem = a.basesystem
         self.ipsw = a.ipsw
+        self.release = None
         self.backups = a.backup_dir
         self.requested_fallback = a.fallback
         self.stage_only = a.stage_only
@@ -741,7 +776,7 @@ class Upgrade:
         self.requested_owner = getattr(a, "owner", None)
         self.esp_dir = getattr(a, "esp_dir", "/boot/efi/aurora")
         self.grow_plan = None
-        self.group = chosen("apfs-preboot-uuid").upper()
+        self.group = chosen("apfs-preboot-uuid")
         self.old = chosen("os-fw-version")
         self.system = chosen("system-fw-version")
         devices = list(partitions())
@@ -923,6 +958,17 @@ class Upgrade:
         except (OSError, subprocess.CalledProcessError) as e:
             raise Stop(f"cannot read the default startup volume via {self.bless}: {e}")
 
+    def read_recovery_default_volume(self):
+        try:
+            return self.get_default_volume()
+        except (Stop, UnicodeError) as e:
+            raise Stop(
+                f"Cannot read the default startup volume ({e}). Do not restart. "
+                f"Keep the recovery record in {self.state_path()}, backups in {self.backups}, "
+                f"and any firmware journal or startup restoration marker. "
+                f"Once the startup selection is readable, run `{self.cancel_command()}`."
+            ) from e
+
     def require_default(self, expected, *, staged=False):
         if self.stage_only:
             return
@@ -942,7 +988,7 @@ class Upgrade:
     def list_volumes(self):
         try:
             return parse_bless_volumes(out(self.bless, "--list-volumes"))
-        except (OSError, subprocess.CalledProcessError) as e:
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as e:
             raise Stop(f"cannot list startup volumes via {self.bless}: {e}")
 
     def eligible_fallbacks(self):
@@ -981,11 +1027,25 @@ class Upgrade:
         if actual != name:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
 
-    def firmware(self, *more):
-        cmd = ["--personalize", "--ipsw", self.ipsw]
+    def restore_args(self):
+        # Resolve once before confirmation. Cancellation needs no restore media.
+        if self.release is None:
+            self.release = restore_release()
+        build, url = self.release
+        args = ["--firmware", TARGET, "--build", build, "--ipsw", url if self.ipsw is None else self.ipsw]
         if self.basesystem:
-            cmd += ["--basesystem", self.basesystem]
-        return self.run("update-firmware", *more, *cmd)
+            args += ["--basesystem", self.basesystem]
+        return args
+
+    def check_media(self):
+        args = self.restore_args()
+        print(f"Checking the restore image for macOS {TARGET} ({self.release[0]}) ...")
+        if self.run("check-firmware", *args):
+            raise Stop("Could not verify the restore image. Check the error above. "
+                       "If check-firmware is unknown, update aurora-stub. Nothing was changed.")
+
+    def firmware(self, *more):
+        return self.run("update-firmware", *more, "--personalize", *self.restore_args())
 
     def check(self):
         self.check_upgrade_record()
@@ -1398,7 +1458,7 @@ class Upgrade:
                 f"\n  * Before staging, it will {self.grow_plan['mode']} {self.stub} "
                 f"to {self.grow_target_mb} MB (keeping the same partition, PARTUUID, "
                 "container UUID, and volume group)."
-                "\n  * The installer checks the restore image after growth. If staging fails,"
+                "\n  * The installer checks the restore image again after growth. If staging fails,"
                 "\n    the larger container and new partition layout stay in place."
             )
         recovery_note = (
@@ -1477,7 +1537,7 @@ class Upgrade:
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or state.get("policy_digest") != digest or state.get("journal_digest") != self.journal_digest()
-                or self.get_default_volume() != state.get("fallback")):
+                or self.read_recovery_default_volume() != state.get("fallback")):
             raise Stop("Startup policy, journal or default changed. Keep the backups and do not restart.")
         if retired and state["policy_action"] == "check":
             raise Stop("Another operation set aside the startup policy. Keep the fallback selected.")
@@ -1509,7 +1569,7 @@ class Upgrade:
         if (state.get("container") != self.container or state.get("group") != self.group
                 or state.get("source_firmware", self.old) != self.old
                 or (not state.get("stage_only")
-                    and self.get_default_volume() not in (state.get("fallback"), state.get("original_default")))
+                    and self.read_recovery_default_volume() not in (state.get("fallback"), state.get("original_default")))
                 or self.read_policy() != (False, state["policy_digest"])):
             raise Stop("Cannot confirm the original startup policy and selection. Do not restart.")
 
@@ -1545,7 +1605,7 @@ class Upgrade:
         if state.get("switched_default") and original:
             # Also cover recovery records written before the marker existed.
             self.reserve_startup_restore(state)
-            current = self.get_default_volume() if state.get("rollback_verified") else None
+            current = self.read_recovery_default_volume() if state.get("rollback_verified") else None
             if current is not None and current not in (state.get("fallback"), original):
                 raise Stop("The startup selection changed. Keep the recovery record and do not restart.")
             if current != original:
@@ -1573,6 +1633,7 @@ class Upgrade:
 
     def upgrade(self):
         self.check()
+        self.check_media()
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
@@ -1755,15 +1816,14 @@ class Upgrade:
 
     def dry_run(self):
         self.check()
-        if self.grow_plan:
-            print("Partial check    skipped the restore image and its paired Recovery image. "
-                  "The installer checks them after growing the stub. "
-                  "If staging fails, the larger container and new partition layout stay in place.")
-            return 0
-        if "state: armed" in self.state:
-            print("Partial check    skipped the restore image and its paired Recovery image. "
-                  "The startup volume is armed for Finish Installation and will be "
-                  "disarmed automatically before staging.")
+        if self.grow_plan or "state: armed" in self.state:
+            self.check_media()
+            print("Partial check    verified the restore plan without personalizing or staging.")
+            if self.grow_plan:
+                print("If staging fails after growth, the larger container and new partition layout stay in place.")
+            if "state: armed" in self.state:
+                print("The startup volume is armed for Finish Installation and will be "
+                      "disarmed automatically before staging.")
             return 0
         return self.firmware("--dry-run")
 
@@ -1773,7 +1833,7 @@ def main(argv=None):
     p.add_argument("--aurora-stub", default="aurora-stub")
     p.add_argument("--aurora-bless", default="aurora-bless")
     p.add_argument("--apfuse", default="apfuse")
-    p.add_argument("--ipsw", default=IPSW)
+    p.add_argument("--ipsw", help="restore image for this Mac (default: select by board)")
     p.add_argument("--basesystem", help="a decrypted BaseSystem image")
     p.add_argument("--backup-dir", default=BACKUP_DIR)
     p.add_argument("--fallback", help="temporary default startup volume during Recovery (single-stub Macs)")

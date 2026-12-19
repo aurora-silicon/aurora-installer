@@ -199,6 +199,8 @@
       XCTAssertFalse(initialLayout.regions[1].isErasable)
       XCTAssertTrue(initialLayout.regions[2].isErasable)
       XCTAssertFalse(initialLayout.regions[2].recognized)
+      XCTAssertFalse(initialLayout.regions[2].hasStartupVolume)
+      XCTAssertFalse(initialLayout.regions[2].startsWithEFI)
       XCTAssertEqual(initialLayout.regions[2].memberUUIDs, [member2UUID])
       XCTAssertTrue(initialLayout.regions[3].isErasable)
       XCTAssertTrue(initialLayout.regions[3].recognized)

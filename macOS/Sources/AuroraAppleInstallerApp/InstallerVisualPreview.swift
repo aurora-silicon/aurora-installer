@@ -49,13 +49,20 @@
             VStack(alignment: .leading, spacing: Space.l) {
               SpaceSplitCard(
                 plan: plan, targetName: targetName,
-                isBusy: screen == "allocation-checking",
                 pendingAllocationBytes: screen == "allocation-checking" ? 160_000_000_000 : nil,
                 onSizeChosen: { allocation = $0 },
                 opensSizePromptForPreview: screen == "allocation-editing")
               if screen == "prefetch" {
                 PrefetchStrip(state: .downloading(completed: 1_520_000_000, total: 4_280_000_000))
               }
+            }
+          } note: {
+            if screen == "allocation-checking" {
+              HStack(spacing: Space.xs) {
+                NativeSpinner().controlSize(.small)
+                Text("Checking available space…")
+              }
+              .foregroundStyle(InstallerTheme.secondaryText)
             }
           } actions: {
             if screen == "allocation-checking" {

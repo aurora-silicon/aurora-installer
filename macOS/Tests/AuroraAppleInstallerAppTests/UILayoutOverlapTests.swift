@@ -197,7 +197,7 @@
                   step: .space, title: "How much space for \(target.shortTitle)?"
                 ) {
                   SpaceSplitCard(
-                    plan: spacePlan, targetName: target.shortTitle, isBusy: false,
+                    plan: spacePlan, targetName: target.shortTitle,
                     onSizeChosen: { _ in })
                 } note: {
                   Text(OmarchyStrings.current.diskIntro)
