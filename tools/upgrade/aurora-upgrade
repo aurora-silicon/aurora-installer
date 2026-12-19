@@ -1628,8 +1628,11 @@ class Upgrade:
 
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
-            raise Stop("the old firmware could not be put back: do not restart; "
-                       f"the backups are in {self.backups}")
+            raise Stop(
+                "Cannot confirm whether the old firmware was restored. Do not restart. "
+                f"Keep the recovery record in {self.state_path()}, backups in {self.backups}, "
+                f"and the firmware journal if present. Run `{self.cancel_command()}` to check and finish recovery."
+            )
 
     def upgrade(self):
         self.check()
@@ -1748,8 +1751,10 @@ class Upgrade:
         self.restore_policy(state)
         if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
-                "could not put the old firmware back; keeping the current default startup volume "
-                f"selected; recovery state kept in {self.state_path()} and backups are in {self.backups}"
+                "Cannot confirm whether the old firmware was restored; keeping the current default "
+                f"startup volume selected. Do not restart. Keep the recovery record in {self.state_path()}, "
+                f"backups in {self.backups}, and the firmware journal if present. "
+                f"Run `{self.cancel_command()}` to check and finish recovery."
             )
         self.finish_rollback(state)
         return 0
