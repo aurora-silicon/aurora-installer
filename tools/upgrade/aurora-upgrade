@@ -134,6 +134,10 @@ class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
 
 
+class StartupSwitchUncertain(Stop):
+    """The initial fallback switch could not launch or read back cleanly."""
+
+
 def restore_release():
     """The first DT compatible is the board. Later entries can name shared SoCs."""
     try:
@@ -1696,7 +1700,14 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.require_default(self.default, staged=True)
-                self.set_default_volume(self.fallback)
+                try:
+                    self.set_default_volume(self.fallback)
+                except (OSError, UnicodeError) as e:
+                    raise StartupSwitchUncertain(
+                        f'Cannot confirm whether default startup volume was switched to "{self.fallback}" ({e}). '
+                        f'Do not restart. Keep the recovery record in {self.state_path()}, backups in {self.backups}, '
+                        f'and the firmware journal. Check the startup selection and run `{self.cancel_command()}`.'
+                    ) from e
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
             self.save_state(state)
@@ -1716,6 +1727,10 @@ class Upgrade:
             if "policy_action" not in state:
                 state["switched_default"] = False
                 self.save_state(state)
+            raise
+        except StartupSwitchUncertain:
+            # Keep switched_default=True, backups, and journal so --cancel can
+            # roll back firmware once and restore default only if needed.
             raise
         except Stop as e:
             print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")
