@@ -1,21 +1,26 @@
 import Foundation
 
-// aurora-fresh-owner: a read-only check for the first-owner stage after a
-// fresh whole-disk installation removed macOS. It always fails closed when
-// no APFS volume owner exists: Apple documents no native way to create the
-// first owner or Secure Token without macOS Setup Assistant or an existing
-// owner, so this command never creates an account or writes to the disk.
+// aurora-fresh-owner: the first-owner and recovery-account stage of a fresh
+// whole-disk installation, plus a read-only check.
 //
 //   aurora-fresh-owner check --request REQUEST.json
+//   aurora-fresh-owner prepare --request REQUEST.json   < password
+//   aurora-fresh-owner enroll --request REQUEST.json
 //
 // REQUEST holds disk, stubBytes, espBytes, bootBytes, rootMinimumBytes and
-// label. Exit 0 when an existing owner can authorize the normal flow, 2 when
-// the first-owner path is blocked, 64 for usage.
+// label. `prepare` (run in System Recovery after aurora-fresh-payload) also
+// needs username, deviceIdentifier and either executeWindow or chipID. It
+// creates the offline recovery account and attempts the native ownership
+// handoff. `enroll` (run in the new startup container's paired Recovery) runs
+// bputil and kmutil interactively with the owner's password. Exit 0 success,
+// 1 failed, 2 refused, 64 usage.
 
 @main struct FreshFirstOwnerTool {
   static func usage() -> Never {
     FileHandle.standardError.write(
-      Data("usage: aurora-fresh-owner check --request REQUEST.json\n".utf8))
+      Data(
+        ("usage: aurora-fresh-owner check|prepare|enroll --request REQUEST.json\n")
+          .utf8))
     exit(64)
   }
 
@@ -28,66 +33,109 @@ import Foundation
       return v
     }
     let testTools = value("--test-tools")
-    guard args.count == 3, args[0] == "check", args[1] == "--request",
+    guard args.count == 3, ["check", "prepare", "enroll"].contains(args[0]),
+      args[1] == "--request",
       let data = FileManager.default.contents(atPath: args[2]),
       let r = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
       let disk = r["disk"] as? String, let label = r["label"] as? String, !label.isEmpty
     else { usage() }
+    let command = args[0]
     func number(_ value: Any?) -> UInt64 {
       guard let n = value as? NSNumber, n.int64Value > 0 else { return 0 }
       return n.uint64Value
     }
-    let request = FreshWholeDiskRequest(
+    let wholeDisk = FreshWholeDiskRequest(
       stubBytes: number(r["stubBytes"]), espBytes: number(r["espBytes"]),
       bootBytes: number(r["bootBytes"]), rootMinimumBytes: number(r["rootMinimumBytes"]),
       label: label)
-    var tools = FreshWholeDiskTools()
+    var tools = FreshOwnerTools()
     #if FRESH_WHOLE_DISK_TEST
       if let dir = testTools {
-        tools.diskutil = dir + "/diskutil"
-        tools.newfsMSDOS = dir + "/newfs_msdos"
-        tools.nvram = dir + "/nvram"
-        tools.bputil = dir + "/bputil"
+        tools.disk.diskutil = dir + "/diskutil"
+        tools.disk.newfsMSDOS = dir + "/newfs_msdos"
+        tools.disk.nvram = dir + "/nvram"
+        tools.disk.bputil = dir + "/bputil"
+        tools.dscl = dir + "/dscl"
+        tools.bless = dir + "/bless"
+        tools.updatePreboot = dir + "/diskutil"
       }
     #endif
     do {
-      let layout = try FreshWholeDiskInstall.read(disk, tools: tools)
-      let whole = try FreshWholeDisk.plan(layout, request: request)
-      guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
-        throw FreshStartupRefusal(
-          message: "The disk stage isn’t finished, so no startup container can be inspected.")
+      if command == "check" {
+        let layout = try FreshWholeDiskInstall.read(disk, tools: tools.disk)
+        let whole = try FreshWholeDisk.plan(layout, request: wholeDisk)
+        guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
+          throw FreshStartupRefusal(
+            message: "The disk stage isn’t finished, so no startup container can be inspected.")
+        }
+        let containerPlan = try FreshStartupContainer.plan(
+          whole, layout: layout, request: wholeDisk)
+        let container = layout.containers.first { $0.uuid == containerPlan.containerUUID }
+        let macOSPresent = layout.containers.contains {
+          $0.uuid != containerPlan.containerUUID && $0.looksLikeMacOS
+        }
+        guard let dataVolume = container?.volumes.first(where: { $0.roles == ["Data"] }) else {
+          throw FreshStartupRefusal(
+            message:
+              "The startup container has no Data volume yet; fill it before checking for an owner. Nothing was changed."
+          )
+        }
+        let listing = try FreshWholeDiskInstall.plist(
+          FreshWholeDiskInstall.run(
+            tools.disk.diskutil, ["apfs", "listUsers", dataVolume.uuid, "-plist"]))
+        let users = try FreshFirstOwner.parseUsers(listing)
+        let decision = FreshFirstOwner.decide(
+          macOSPresent: macOSPresent, startupContainerFound: container != nil, users: users)
+        let message = FreshFirstOwner.message(decision)
+        print(message)
+        if case .existingOwnerAvailable = decision { exit(0) }
+        FileHandle.standardError.write(Data("Refused: \(message)\n".utf8))
+        exit(2)
       }
-      let containerPlan = try FreshStartupContainer.plan(
-        whole, layout: layout, request: request)
-      let container = layout.containers.first { $0.uuid == containerPlan.containerUUID }
-      let macOSPresent = layout.containers.contains {
-        $0.uuid != containerPlan.containerUUID && $0.looksLikeMacOS
+      guard let username = r["username"] as? String, !username.isEmpty,
+        let deviceIdentifier = r["deviceIdentifier"] as? String, !deviceIdentifier.isEmpty
+      else { usage() }
+      let executeWindow: Bool
+      if let value = r["executeWindow"] as? Bool {
+        executeWindow = value
+      } else if let value = r["executeWindow"] as? NSNumber {
+        executeWindow = value.boolValue
+      } else if let chip = r["chipID"] as? NSNumber, chip.int64Value > 0 {
+        executeWindow = AuraStage1Format.usesExecuteWindow(chipID: chip.uint64Value)
+      } else {
+        usage()
       }
-      guard let dataVolume = container?.volumes.first(where: { $0.roles == ["Data"] }) else {
-        throw FreshStartupRefusal(
-          message:
-            "The startup container has no Data volume yet; fill it before checking for an owner. Nothing was changed."
+      let allowCustom =
+        (r["allowCustomBootArguments"] as? Bool
+          ?? (r["allowCustomBootArguments"] as? NSNumber)?.boolValue)
+        ?? (deviceIdentifier == "apple,j700")
+      let request = FreshOwnerRequest(
+        wholeDisk: wholeDisk, username: username, deviceIdentifier: deviceIdentifier,
+        executeWindow: executeWindow, allowCustomBootArguments: allowCustom)
+      if command == "prepare" {
+        guard let line = readLine(), let password = line.data(using: .utf8), !password.isEmpty
+        else { usage() }
+        let outcome = try FreshOwnerEnroll.prepare(
+          disk: disk, request: request, password: password, tools: tools, log: { print($0) })
+        print(
+          "Owner prepared: \(outcome.username) (\(outcome.generatedUID)), owner verified: \(outcome.ownerVerified)."
         )
+      } else {
+        try FreshOwnerEnroll.enrollBooted(
+          disk: disk, request: request, tools: tools, log: { print($0) })
+        print("Startup software enrollment finished.")
       }
-      let listing = try FreshWholeDiskInstall.plist(
-        FreshWholeDiskInstall.run(
-          tools.diskutil, ["apfs", "listUsers", dataVolume.uuid, "-plist"]))
-      let users = try FreshFirstOwner.parseUsers(listing)
-      let decision = FreshFirstOwner.decide(
-        macOSPresent: macOSPresent, startupContainerFound: container != nil, users: users)
-      let message = FreshFirstOwner.message(decision)
-      print(message)
-      if case .existingOwnerAvailable = decision { exit(0) }
-      FileHandle.standardError.write(Data("Refused: \(message)\n".utf8))
+    } catch let refusal as FreshPayloadRefusal {
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch let refusal as FreshStartupRefusal {
-      FileHandle.standardError.write(Data("Refused: \(refusal.message)\n".utf8))
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch let refusal as FreshWholeDiskRefusal {
-      FileHandle.standardError.write(Data("Refused: \(refusal.message)\n".utf8))
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch {
-      FileHandle.standardError.write(Data("Failed: \(error.localizedDescription)\n".utf8))
+      FileHandle.standardError.write(Data(("Failed: " + error.localizedDescription + "\n").utf8))
       exit(1)
     }
   }

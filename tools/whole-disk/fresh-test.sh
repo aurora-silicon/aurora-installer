@@ -22,8 +22,15 @@ clang -c -O1 -Wall -Wextra -Werror Tests/Linux/shim.c -o /out/startup-shim.o
 stage2="Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift Tests/Linux/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift"
 fresh="$s $e Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift"
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $fresh $stage2 Tools/FreshStartupTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-startup-test
-swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux $s $e Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tools/FreshFirstOwnerTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-owner-test'
+payload="$fresh $stage2 Sources/Account/AuraStage1.swift Sources/FreshPayload.swift Sources/FreshPayloadInstall.swift"
+swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check && /out/fresh-payload-check
+swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test
+swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshOwner.swift Tools/FreshFirstOwnerTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-owner-test'
 python3 -I "$here/fresh-image-test.py" "$out/fresh-whole-disk-tool" "$gpt" "$out/img"
+rm -rf "$out/img"
 python3 -I "$here/fresh-install-test.py" "$out/aurora-fresh-install-test" "$gpt" "$out/inst"
+rm -rf "$out/inst"
 python3 -I "$here/fresh-startup-test.py" "$out/aurora-fresh-startup-test" "$out/aurora-fresh-install-test" "$out/aurora-fresh-owner-test" "$out/startup"
-rm -rf "$out/img" "$out/inst" "$out/startup"
+rm -rf "$out/startup"
+python3 -I "$here/fresh-payload-test.py" "$out/aurora-fresh-payload-test" "$out/aurora-fresh-startup-test" "$out/aurora-fresh-install-test" "$out/aurora-fresh-owner-test" "$out/payload"
+rm -rf "$out/payload"

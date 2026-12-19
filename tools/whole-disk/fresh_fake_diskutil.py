@@ -155,6 +155,7 @@ def main():
         return
     labels = state.setdefault("labels", {})
     mounted = state.setdefault("mounted", [])
+    esp_mounted = state.setdefault("espMounted", [])
     stub_vols = state.setdefault("stubVolumes", {})
 
     def part_number(ident):
@@ -235,9 +236,17 @@ def main():
             out(info)
         elif ident in by_id:
             x = by_id[ident]
-            out({"DeviceIdentifier": ident, "ParentWholeDisk": "disk0", "DiskUUID": x["uuid"],
-                 "Content": TYPES[x["type"]], "PartitionMapPartitionOffset": x["first"] * SS,
-                 "Size": (x["last"] + 1 - x["first"]) * SS})
+            info = {"DeviceIdentifier": ident, "ParentWholeDisk": "disk0",
+                    "DiskUUID": x["uuid"], "Content": TYPES[x["type"]],
+                    "PartitionMapPartitionOffset": x["first"] * SS,
+                    "Size": (x["last"] + 1 - x["first"]) * SS}
+            if x["type"] == wd.EFI and ident in esp_mounted:
+                root = os.path.join(os.path.dirname(os.path.abspath(state_path)), "esp",
+                                    x["uuid"])
+                os.makedirs(root, exist_ok=True)
+                info.update({"MountPoint": root, "ReadOnlyVolume": False,
+                             "VolumeName": labels.get(x["uuid"], "EFI")})
+            out(info)
         else:
             die(f"Could not find disk: {ident}")
     elif args[:3] == ["apfs", "list", "-plist"]:
@@ -266,6 +275,9 @@ def main():
                 for gid, members in by_group.items():
                     groups.append({"APFSVolumeGroupUUID": gid, "Volumes": members})
         out({"Containers": [{"VolumeGroups": groups}]})
+    elif args[:2] == ["apfs", "updatePreboot"] and len(args) >= 3:
+        state.setdefault("log", []).append("updatePreboot")
+        json.dump(state, open(state_path, "w"))
     elif args[:2] == ["apfs", "listUsers"] and len(args) == 4 and "-plist" in (args[2], args[3]):
         vol = args[3] if args[2] == "-plist" else args[2]
         if vol not in all_volumes:
@@ -324,11 +336,18 @@ def main():
         json.dump(state, open(state_path, "w"))
         crash("addPartition " + kind)
     elif args[:1] == ["mount"] and len(args) == 2:
-        if args[1] not in all_volumes:
+        if args[1] in all_volumes:
+            if args[1] not in mounted:
+                ensure_volume_root(args[1])
+                mounted.append(args[1])
+        elif args[1] in by_id and by_id[args[1]]["type"] == wd.EFI:
+            x = by_id[args[1]]
+            os.makedirs(os.path.join(os.path.dirname(os.path.abspath(state_path)), "esp",
+                                     x["uuid"]), exist_ok=True)
+            if args[1] not in esp_mounted:
+                esp_mounted.append(args[1])
+        else:
             die(f"Unable to find disk for {args[1]}")
-        if args[1] not in mounted:
-            ensure_volume_root(args[1])
-            mounted.append(args[1])
     elif args[:2] == ["apfs", "changeVolumeRole"] and len(args) == 4 and args[3] == "D":
         hit = find_stub_volume(args[2], by_device=True)
         if not hit or hit[2]["roles"]:
