@@ -208,7 +208,8 @@
       ) throws -> (any NativeInstallationFinishing)? { self }
       func prepare(
         journal: URL, authorization: MachineOwnerAuthorization,
-        sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
+        sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+        bootMode _: BootMode
       ) async throws {
         guard FileManager.default.fileExists(atPath: esp.path) else {
           throw NativeHandoffValidationError.invalidTarget

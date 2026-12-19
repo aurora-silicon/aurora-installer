@@ -6,7 +6,8 @@
   protocol NativeInstallationFinishing: Sendable {
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
-      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
+      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+      bootMode: BootMode
     ) async throws
   }
 
@@ -64,7 +65,8 @@
 
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
-      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
+      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+      bootMode: BootMode
     ) async throws {
       _ = try await InstallerPerformance.measuring("vendor_firmware") {
         try await NativeVendorFirmware(
@@ -76,7 +78,9 @@
         try await NativeRecoveryInstallation(
           package: package, approved: approved, template: recovery,
           owner: owner, environment: environment, disks: disks
-        ).prepare(journal: journal, authorization: authorization, bootstrap: sourceBootstrap)
+        ).prepare(
+          journal: journal, authorization: authorization, bootstrap: sourceBootstrap,
+          bootMode: bootMode)
       }
       try await InstallerPerformance.measuring("installation_completion") {
         try await NativeInstallationCompletion(
