@@ -17,7 +17,7 @@ PROFILES = tuple(f"{distribution}-{desktop}" for distribution in ("fedora", "arc
 OMARCHY_PROFILE = "omarchy-hyprland"
 DEBIAN_PROFILES = tuple(f"debian-{desktop}" for desktop in ("kde", "gnome", "minimal"))
 UBUNTU_PROFILES = ("ubuntu-gnome", "ubuntu-minimal")
-INSTALLER_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|rc)\.[1-9][0-9]*)?")
+INSTALLER_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?")
 
 
 def check_bundled_default(catalog, default_channel, name):

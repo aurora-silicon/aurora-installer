@@ -46,6 +46,7 @@
     let plan: ValidatedEnginePlan
     let target: Target
     let installed: Installed
+    let imageIDs: NativeOSPartitionPlan.ImageIDs?
     let qualifiedCommonFirmware: [String]
     let stage2Member: String?
     let stage2Variants: Set<String>
@@ -125,6 +126,8 @@
           }
         ).count == 4
       else { throw NativeHandoffValidationError.invalidEvidence }
+      imageIDs = try NativeOSPartitionPlan.imageIDs(
+        template["aurora_install_ids"], volumeID: partitions[0]["volume_id"] as? String)
       if let policy = template["aurora_stage1"] {
         guard let values = policy as? [String: Any],
           Set(values.keys) == ["kind", "qualified_machines"],
@@ -168,6 +171,13 @@
         }
       }
       return parts
+    }
+
+    /// Rebuild the generated file from the authenticated payload and journal.
+    func installIDsDocument(for image: NativeOSPartitionPlan.ImageIDs) throws -> Data {
+      try NativeInstallIDs(stubUUID: target.uuid, planDigest: plan.planDigest).document(
+        image: image, bootPartitionUUID: installed.populatedPartitions[1].partitionUuid,
+        rootPartitionUUID: installed.populatedPartitions[2].partitionUuid)
     }
 
     /// `executeWindow` must match the layout the installer wrote: with a padded

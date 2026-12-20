@@ -22,7 +22,7 @@ struct InstallerPageLayout<Header: View, Content: View, Actions: View>: View {
     VStack(spacing: 0) {
       header()
         .inPageColumn()
-        .padding(.top, Space.l)
+        .padding(.top, InstallerPage<EmptyView, EmptyView, EmptyView>.mastheadTop)
         .padding(.bottom, Space.l)
       if scrollsContent {
         ScrollView(.vertical) {

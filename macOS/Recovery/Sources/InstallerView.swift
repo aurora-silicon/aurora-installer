@@ -8,8 +8,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private let titleLabel = NSTextField(labelWithString: "")
   private var backdrop: RecoveryBackdrop?
   private var stepBar: NSView?
-  /// The content's top: under the page title, or under the masthead on the done page.
-  private var contentTopConstraints: (NSLayoutConstraint, NSLayoutConstraint)?
+  /// The content's top: under the page title, under the step bar (installing),
+  /// or under the masthead (done).
+  private var contentTopConstraints: (NSLayoutConstraint, NSLayoutConstraint, NSLayoutConstraint)?
   private let content = NSView()
   private let footer = NSView()
   private var renderedStage: Stage?
@@ -99,13 +100,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     footer.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(footer)
 
-    // The done page drops the step bar and title and centres its own heading
-    // under the masthead.
+    // The done page drops the step bar and title; installing centres under the
+    // step bar; welcome/account sit under the page title.
     let contentBelowTitle = content.topAnchor.constraint(
       equalTo: titleLabel.bottomAnchor, constant: CGFloat(AuroraDesign.Space.m))
+    let contentBelowSteps = content.topAnchor.constraint(
+      equalTo: steps.bottomAnchor, constant: CGFloat(AuroraDesign.Space.l))
     let contentBelowMasthead = content.topAnchor.constraint(
       equalTo: masthead.bottomAnchor, constant: CGFloat(AuroraDesign.Space.xl))
-    contentTopConstraints = (contentBelowTitle, contentBelowMasthead)
+    contentTopConstraints = (contentBelowTitle, contentBelowSteps, contentBelowMasthead)
     NSLayoutConstraint.activate([
       masthead.topAnchor.constraint(
         equalTo: root.topAnchor, constant: CGFloat(AuroraDesign.Space.mastheadTop)),
@@ -247,19 +250,24 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     accountHint = nil
     skipButton = nil
 
-    // The done page is the mockups' celebration: no step bar or page title,
-    // a brighter glow and its own centred heading.
+    // The done and installing pages centre their own headings under the
+    // masthead/step bar, matching Stage 1's InstallPanel and DoneView.
     let done = model.stage == .complete
+    let installing = model.stage == .installing
     stepBar?.isHidden = done
-    titleLabel.isHidden = done
+    titleLabel.isHidden = done || installing
     backdrop?.celebrating = done
+    backdrop?.pulseTransition()
     if let constraints = contentTopConstraints {
-      // Deactivate before activating so the two never hold at once.
+      // Deactivate before activating so no two top constraints hold at once.
+      constraints.0.isActive = false
+      constraints.1.isActive = false
+      constraints.2.isActive = false
       if done {
-        constraints.0.isActive = false
+        constraints.2.isActive = true
+      } else if installing {
         constraints.1.isActive = true
       } else {
-        constraints.1.isActive = false
         constraints.0.isActive = true
       }
     }
@@ -290,18 +298,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     ]
   }
 
-  private func checklist(current: Int) -> NSStackView {
-    let stack = column(spacing: 10)
-    for (index, item) in checklistItems.enumerated() {
-      stack.addArrangedSubview(
-        RecoveryChecklistRow(
-          item, state: index < current ? .done : index == current ? .current : .ahead))
-    }
-    return stack
+  private func checklist(current: Int, active: Bool) -> NSView {
+    RecoveryChecklistCard(items: checklistItems, current: current, active: active)
   }
 
   private func buildWelcome() {
-    let stack = column(spacing: CGFloat(AuroraDesign.Space.xl))
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
     let detail =
       updating
       ? "This installs the startup software the installer prepared. Linux and its files stay as they are."
@@ -311,8 +313,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
         : "The last step installs the startup software for “" + DestinationVolume.name
           + "”. Your Mac then asks for a password to allow the new system to start."
     stack.addArrangedSubview(lede(detail))
-    stack.addArrangedSubview(checklist(current: 0))
-    // Setup puts its advanced key choice under the steps.
+    let stepsCard = checklist(current: 0, active: false)
+    stack.addArrangedSubview(stepsCard)
+    stepsCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    // Setup puts its advanced key choice under the steps card.
     if !updating && !model.recoveryInterface {
       let keys = RecoveryTextButton(
         title: "Startup Security Keys…", target: self, action: #selector(startupKeysPressed))
@@ -323,36 +327,56 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   private func buildInstalling() {
-    let stack = column(spacing: CGFloat(AuroraDesign.Space.m))
-    stack.addArrangedSubview(
-      lede(
-        (updating ? "Updating " : model.recoveryInterface ? "Restoring " : "Setting up ")
-          + DestinationVolume.name))
-    let progress = RecoveryProgressBar()
-    progress.setAccessibilityLabel("Progress")
-    stack.addArrangedSubview(progress)
-    progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-    progressBar = progress
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
+    stack.alignment = .centerX
+
+    let heading = AuroraStyle.label(
+      stageTitle, AuroraDesign.Typography.pageTitle, color: AuroraTheme.text, alignment: .center)
+    stack.addArrangedSubview(heading)
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xs), after: heading)
+
     let operation = AuroraStyle.label(
-      "", AuroraDesign.Typography.detail, color: AuroraTheme.tertiaryText)
+      (updating ? "Updating " : model.recoveryInterface ? "Restoring " : "Setting up ")
+        + DestinationVolume.name + "…",
+      AuroraDesign.Typography.body, color: AuroraTheme.secondaryText, alignment: .center)
     operation.maximumNumberOfLines = 1
     operation.lineBreakMode = .byTruncatingTail
     stack.addArrangedSubview(operation)
     operationLabel = operation
-    let steps = checklist(current: model.recoveryInterface && !updating ? 0 : 1)
-    stack.addArrangedSubview(steps)
     stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xl), after: operation)
-    place(stack)
+
+    let barAndSteps = column(spacing: CGFloat(AuroraDesign.Space.xl))
+    barAndSteps.alignment = .centerX
+    let progress = RecoveryProgressBar()
+    progress.setAccessibilityLabel("Progress")
+    barAndSteps.addArrangedSubview(progress)
+    progress.widthAnchor.constraint(equalToConstant: 448).isActive = true
+    progressBar = progress
+
+    let stepsCard = checklist(current: model.recoveryInterface && !updating ? 0 : 1, active: true)
+    barAndSteps.addArrangedSubview(stepsCard)
+    stepsCard.widthAnchor.constraint(equalTo: barAndSteps.widthAnchor).isActive = true
+
+    stack.addArrangedSubview(barAndSteps)
+    barAndSteps.widthAnchor.constraint(equalToConstant: 480).isActive = true
+
+    content.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+      stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+      stack.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
+    ])
   }
 
   private func buildAccount() {
-    let stack = column(spacing: CGFloat(AuroraDesign.Space.m))
+    let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
     let message =
       model.accountAlreadyStarted
       ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
       : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
-    stack.addArrangedSubview(lede(message))
-    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.l), after: stack.arrangedSubviews[0])
+    let intro = lede(message)
+    stack.addArrangedSubview(intro)
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xl), after: intro)
 
     let username = NSTextField()
     username.stringValue = model.accountUsername
@@ -395,7 +419,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var doneTitle: String {
     if model.accountNeedsAuthorization { return "Authorize recovery account" }
     if updating { return "Update complete" }
-    return model.recoveryInterface ? "Recovery complete" : "You’re all set"
+    return model.recoveryInterface ? "Recovery complete" : "You’re all set."
   }
 
   private func buildComplete() {
@@ -413,9 +437,11 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       let joiner = AuroraStyle.label("+", AuroraDesign.Typography.joiner, color: AuroraTheme.joiner)
       joiner.setAccessibilityElement(false)
       marks.append(joiner)
+      let isDark = AuroraStyle.isDark(view.effectiveAppearance)
       marks.append(
         RecoveryMark.view(
-          nil, monogram: RecoveryMark.monogram(systemName), side: side, label: systemName))
+          RecoveryBranding.distributionMark(dark: isDark),
+          monogram: RecoveryMark.monogram(systemName), side: side, label: systemName))
     }
     let markRow = NSStackView(views: marks)
     markRow.orientation = .horizontal
@@ -447,19 +473,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       AuroraStyle.label(
         message, AuroraDesign.Typography.lede, color: AuroraTheme.ledeText, alignment: .center,
         width: AuroraDesign.Size.textWidth))
-    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.xl), after: stack.arrangedSubviews.last!)
-
-    let cards = NSStackView(views: [
-      RecoveryInfoCard(caption: "Installed", value: systemName),
-      RecoveryInfoCard(caption: "Startup volume", value: DestinationVolume.name),
-    ])
-    cards.orientation = .horizontal
-    cards.alignment = .top
-    cards.spacing = CGFloat(AuroraDesign.Space.m)
-    stack.addArrangedSubview(cards)
     content.addSubview(stack)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
+      stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
       stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
       stack.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor),
     ])

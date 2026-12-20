@@ -1007,20 +1007,29 @@ enum RecoveryActions {
     try installed()["recoveryAccountRequired"] as? Bool == true
   }
 
+  /// The Stage 2 a restart will boot. The distribution may have updated it
+  /// since setup; that is logged, not refused (RecoveryStage2Check).
+  static func checkInstalledStage2() throws {
+    let config = try configuration.get()
+    let bundled = try asset("raw/boot.bin", manifest: manifest())
+    let target = try esp().appendingPathComponent(config.stage2Path)
+    let limit =
+      AuraBootMode(recorded: config.bootMode) == .macho
+      ? ExecuteWindow.auraSlot : MachOBootObject.maximumCustomStage2Bytes
+    if let installed = try RecoveryStage2Check.update(at: target, bundled: bundled, limit: limit) {
+      InstallerLog.shared.append(
+        "Stage 2 at \(config.stage2Path) was updated since setup (SHA-256 \(hash(installed)); setup installed \(hash(bundled))). Restarting with the updated one."
+      )
+    }
+  }
+
   static func restartCompletedSetup() throws {
     try recoveryOnly()
     let record = try installed()
     try RecoveryDirectRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
-      verifyBundle: {
-        let config = try configuration.get()
-        let expected = try asset("raw/boot.bin", manifest: manifest())
-        let target = try esp().appendingPathComponent(config.stage2Path)
-        try check(
-          try Data(contentsOf: target) == expected,
-          "The installed startup bundle changed. Restore it before restarting.")
-      },
+      verifyBundle: { try checkInstalledStage2() },
       isTargetDefault: targetIsDefaultBoot,
       restart: {
         InstallerLog.shared.append("Setup complete. Restarting now.")
@@ -1031,12 +1040,7 @@ enum RecoveryActions {
   static func skipRecoveryAccountAndRestart() throws {
     try recoveryOnly()
     let record = try installed()
-    let config = try configuration.get()
-    let expected = try asset("raw/boot.bin", manifest: manifest())
-    let target = try esp().appendingPathComponent(config.stage2Path)
-    try check(
-      try Data(contentsOf: target) == expected,
-      "The installed startup bundle changed. Restore it before restarting.")
+    try checkInstalledStage2()
     try RecoveryAccountRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
@@ -1206,7 +1210,7 @@ extension RecoveryActions {
   static let stubStage1Path = "Finish Installation.app/Contents/Resources/boot.bin"
   static let stubStage1MachOPath = "Finish Installation.app/Contents/Resources/boot.macho"
 
-  /// A Stage 1 the macOS installer staged that isn't enrolled yet.
+  /// A staged Stage 1 that still needs enrollment or cleanup.
   static func pendingStage1Update() -> Stage1Reenrollment? {
     guard recovering, let config = try? configuration.get() else { return nil }
     return Stage1Reenrollment.pending(
@@ -1287,7 +1291,9 @@ extension RecoveryActions {
     let stage1Path = operation.appendingPathComponent("stage1")
     let marker = volume.appendingPathComponent(".IAPhysicalMedia")
     let disabledMarker = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+    let completed = update.receipt(after: record, stage2SHA256: hash(stage2))
     try Stage1ReenrollmentRunner.run(
+      finishOnly: update.finishOnly,
       stage: {
         try stageStage1(enrolledStage1, mode: mode, at: stage1Path)
       },
@@ -1305,10 +1311,14 @@ extension RecoveryActions {
       },
       record: {
         progress(0.85, "Finishing the update")
-        try RecoveryFileTransaction.write(
-          JSONSerialization.data(
-            withJSONObject: update.receipt(after: record, stage2SHA256: hash(stage2)),
-            options: [.prettyPrinted, .sortedKeys]), to: receipt)
+        // Keep the update discoverable until the stub copies and launcher are durable.
+        if !update.finishOnly {
+          var pending = completed
+          pending["stage1CleanupPending"] = true
+          try RecoveryFileTransaction.write(
+            JSONSerialization.data(
+              withJSONObject: pending, options: [.prettyPrinted, .sortedKeys]), to: receipt)
+        }
         // A later Reset compares these with the payload's Stage 1.
         try RecoveryFileTransaction.write(raw, to: volume.appendingPathComponent(stubStage1Path))
         try RecoveryFileTransaction.write(
@@ -1322,8 +1332,12 @@ extension RecoveryActions {
         if fm.fileExists(atPath: marker.path) {
           try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
           try fm.removeItem(at: marker)
-          try RecoveryFileTransaction.flushDirectory(volume)
         }
+        // A previous attempt may have removed the marker but stopped before flushing it.
+        try RecoveryFileTransaction.flushDirectory(volume)
+        try RecoveryFileTransaction.write(
+          JSONSerialization.data(
+            withJSONObject: completed, options: [.prettyPrinted, .sortedKeys]), to: receipt)
       })
     try? fm.removeItem(at: stage1Path)
     InstallerLog.shared.append(

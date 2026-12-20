@@ -496,7 +496,8 @@ class JobPersistenceTests(unittest.TestCase):
         self.path.write_bytes(b"prior job")
 
     def publish(self):
-        return AO._publish_stage1_job(self.directory, b"new job")
+        with AO.stage1_job_writer_lock(self.directory) as dfd:
+            return AO._publish_stage1_job(self.directory, b"new job", dfd)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
     def test_filesystem_flush_precedes_directory_flush(self):
@@ -1466,6 +1467,50 @@ class Stage1JobCompressionTests(unittest.TestCase):
                     publish(esp, obj, sha.upper(), True)
                     self.assertIs(AO.read_stage1_job(job)["compress"], True)
 
+    def test_temporary_empty_directory_during_prior_read_cannot_drop_compression(self):
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, digest in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    saved = Path(td) / "saved"
+                    job = publish(esp, obj, digest, True)
+                    before = job.read_bytes()
+                    inode = job.stat().st_ino
+                    read = AO.read_stage1_job
+
+                    def during_swap(path, **kwargs):
+                        esp.rename(saved)
+                        esp.mkdir()
+                        try:
+                            return read(path, **kwargs)
+                        finally:
+                            esp.rmdir()
+                            saved.rename(esp)
+
+                    with patch.object(AO, "read_stage1_job", during_swap):
+                        with self.assertRaisesRegex(refusal, "--compress"):
+                            publish(esp, obj, digest, False)
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(job.stat().st_ino, inode)
+                    publish(esp, obj, digest, True)
+
+    def test_prior_read_refuses_a_symlink_or_pipe(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                esp.mkdir()
+                job = esp / "stage1-job.json"
+                _, obj, digest = self.FIXTURES[0]
+                job.symlink_to("missing")
+                with self.assertRaisesRegex(refusal, "Cannot read the existing"):
+                    publish(esp, obj, digest, False)
+                self.assertTrue(job.is_symlink())
+                job.unlink()
+                os.mkfifo(job)
+                with self.assertRaisesRegex(refusal, "Cannot read the existing"):
+                    publish(esp, obj, digest, False)
+                self.assertTrue(job.is_fifo())
+
     def test_transient_read_error_keeps_previous_job(self):
         import errno
         from unittest.mock import patch
@@ -1476,19 +1521,20 @@ class Stage1JobCompressionTests(unittest.TestCase):
                     job = publish(esp, obj, digest, True)
                     before = job.read_bytes()
                     inode = job.stat().st_ino
-                    original = Path.read_bytes
+                    original = os.open
                     failed = []
 
-                    def one_error(path):
-                        if path == job and not failed:
+                    def one_error(path, flags, *args, **kwargs):
+                        if path == job.name and not failed:
+                            self.assertTrue(os.path.samestat(os.fstat(kwargs["dir_fd"]), esp.stat()))
                             failed.append(path)
                             raise OSError(errno.EIO, "simulated read failure")
-                        return original(path)
+                        return original(path, flags, *args, **kwargs)
 
-                    with patch.object(Path, "read_bytes", one_error):
+                    with patch.object(os, "open", one_error):
                         with self.assertRaisesRegex(refusal, "simulated read failure"):
                             publish(esp, obj, digest, False)
-                    self.assertEqual(failed, [job])
+                    self.assertEqual(failed, [job.name])
                     self.assertEqual(job.read_bytes(), before)
                     self.assertEqual(job.stat().st_ino, inode)
                     self.assertEqual(list(esp.iterdir()), [job])
@@ -1517,6 +1563,183 @@ class Stage1JobCompressionTests(unittest.TestCase):
                 job.write_text("not json")
                 publish(esp, obj, sha, False)
                 self.assertIs(AO.read_stage1_job(job)["compress"], False)
+
+
+    def test_directory_creation_failure_is_a_writer_error(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                esp.write_bytes(b"occupied")
+                _, obj, sha = self.FIXTURES[0]
+                with self.assertRaisesRegex(refusal, "Cannot save the job at"):
+                    publish(esp, obj, sha, True)
+                self.assertEqual(esp.read_bytes(), b"occupied")
+                self.assertEqual(list(Path(td).iterdir()), [esp])
+
+    def test_identical_bytes_on_replacement_volume_do_not_verify(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                saved = Path(td) / "saved"
+                _, obj, sha = self.FIXTURES[0]
+                original_open = Path.open
+
+                def swap(path, *args, **kwargs):
+                    if path == esp / "stage1-job.json" and not saved.exists():
+                        esp.rename(saved)
+                        esp.mkdir()
+                        shutil.copyfile(saved / path.name, path)
+                    return original_open(path, *args, **kwargs)
+
+                with patch.object(Path, "open", swap):
+                    with self.assertRaisesRegex(refusal, "Stay in Linux"):
+                        publish(esp, obj, sha, True)
+                self.assertEqual((esp / "stage1-job.json").read_bytes(),
+                                 (saved / "stage1-job.json").read_bytes())
+
+    def test_directory_replaced_after_check_never_receives_the_job(self):
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                saved = Path(td) / "saved"
+                _, obj, sha = self.FIXTURES[0]
+                check = AO.refuse_dropped_compression
+
+                def swap(dest, payload, dfd):
+                    check(dest, payload, dfd)
+                    esp.rename(saved)
+                    esp.mkdir()
+                    dest.write_bytes(b"other volume")
+
+                with patch.object(AO, "refuse_dropped_compression", swap):
+                    with self.assertRaisesRegex(refusal, "Cannot save the job at"):
+                        publish(esp, obj, sha, True)
+                self.assertEqual((esp / "stage1-job.json").read_bytes(), b"other volume")
+                self.assertEqual(list(saved.iterdir()), [])
+
+    def test_overlapping_writer_is_busy_and_retries_cleanly(self):
+        # Issue #565: a writer paused after its previous-job check must not let
+        # another writer publish underneath it. Cover both writer orders.
+        from unittest.mock import patch
+        writers = self._writers()
+        for first_name, first, first_refusal in writers:
+            for second_name, second, second_refusal in writers:
+                for fixture, obj, sha in self.FIXTURES:
+                    with self.subTest(first=first_name, second=second_name, fixture=fixture), \
+                            tempfile.TemporaryDirectory() as td:
+                        esp = Path(td) / "esp"
+                        job = first(esp, obj, sha, False)
+                        original = AO.refuse_dropped_compression
+                        overlapped = []
+
+                        def check_then_overlap(dest, payload, dfd):
+                            original(dest, payload, dfd)
+                            if overlapped:
+                                return
+                            with self.assertRaises(second_refusal) as ctx:
+                                second(esp, obj, sha, True)
+                            overlapped.append(str(ctx.exception))
+
+                        with patch.object(AO, "refuse_dropped_compression", check_then_overlap):
+                            first(esp, obj, sha, False)
+                        self.assertEqual(len(overlapped), 1)
+                        self.assertIn("Another Stage 1 job writer", overlapped[0])
+                        self.assertIn("not changed", overlapped[0])
+                        # The busy writer reported no success; the job is the first writer's.
+                        self.assertIs(AO.read_stage1_job(job)["compress"], False)
+                        self.assertEqual(sorted(p.name for p in esp.iterdir()), ["stage1-job.json"])
+
+                        # A fresh retry succeeds, and later omission is refused.
+                        second(esp, obj, sha, True)
+                        self.assertIs(AO.read_stage1_job(job)["compress"], True)
+                        before = job.read_bytes()
+                        with self.assertRaisesRegex(first_refusal, "--compress"):
+                            first(esp, obj, sha, False)
+                        self.assertEqual(job.read_bytes(), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_writer_lock_covers_volume_flush_and_readback(self):
+        for writer, publish, _ in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                _, obj, sha = self.FIXTURES[0]
+                events = []
+                original_open = Path.open
+
+                def check_busy(phase):
+                    with self.assertRaisesRegex(AO.OwnerError, "Another Stage 1 job writer"):
+                        with AO.stage1_job_writer_lock(esp):
+                            self.fail("writer lock released before " + phase)
+                    events.append(phase)
+
+                def flush(fd):
+                    check_busy("flush")
+                    return 0
+
+                def observe(path, *args, **kwargs):
+                    if events and path == esp / "stage1-job.json":
+                        check_busy("readback")
+                    return original_open(path, *args, **kwargs)
+
+                with patch("ctypes.CDLL") as libc, patch.object(Path, "open", observe):
+                    libc.return_value.syncfs.side_effect = flush
+                    job = publish(esp, obj, sha, True)
+                self.assertEqual(events, ["flush", "readback"])
+                with AO.stage1_job_writer_lock(esp):
+                    self.assertTrue(AO.read_stage1_job(job)["compress"])
+
+    def test_lock_is_released_after_a_failed_publication(self):
+        import errno
+        from unittest.mock import patch
+        for writer, publish, refusal in self._writers():
+            for fixture, obj, sha in self.FIXTURES:
+                with self.subTest(writer=writer, fixture=fixture), tempfile.TemporaryDirectory() as td:
+                    esp = Path(td) / "esp"
+                    job = publish(esp, obj, sha, False)
+                    before = job.read_bytes()
+
+                    def failing_replace(*args, **kwargs):
+                        raise OSError(errno.EIO, "simulated replace failure")
+
+                    with patch.object(AO.os, "replace", failing_replace):
+                        with self.assertRaises(Exception) as ctx:
+                            publish(esp, obj, sha, True)
+                    self.assertIn("simulated replace failure", str(ctx.exception))
+                    self.assertEqual(job.read_bytes(), before)
+                    self.assertEqual(sorted(p.name for p in esp.iterdir()), ["stage1-job.json"])
+                    # The failed writer released the lock: the next one is not busy.
+                    publish(esp, obj, sha, True)
+                    self.assertIs(AO.read_stage1_job(job)["compress"], True)
+
+    def test_writer_in_another_process_holds_the_lock(self):
+        holder = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        for writer, publish, refusal in self._writers():
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as td:
+                esp = Path(td) / "esp"
+                obj, sha = self.FIXTURES[0][1], self.FIXTURES[0][2]
+                job = publish(esp, obj, sha, False)
+                before = job.read_bytes()
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", holder, str(esp)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "held")
+                    with self.assertRaisesRegex(refusal, "Another Stage 1 job writer"):
+                        publish(esp, obj, sha, True)
+                    self.assertEqual(job.read_bytes(), before)
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=30)
+                    proc.stdout.close()
+                publish(esp, obj, sha, True)
+                self.assertIs(AO.read_stage1_job(job)["compress"], True)
 
 
 if __name__ == "__main__":

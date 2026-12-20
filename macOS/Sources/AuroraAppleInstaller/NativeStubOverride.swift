@@ -195,7 +195,7 @@
       }
       let eligible = candidates.filter { entry in
         if let hw = liveHardware {
-          guard let boot = hw.bootVersion, let macOS = hw.macOSVersion,
+          guard let boot = hw.bootVersion, let macOS = hw.effectiveFirmwareMacOSVersion(),
             let recovery = hw.recoveryVersion,
             (try? NativeInspectionPolicy.Version.bootAtLeast(boot, entry.minimumBoot)) == true,
             (try? NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)) == true,
@@ -216,6 +216,8 @@
         candidates.last {
           ($0.models?.contains(model) ?? true)
             && (try? NativeInspectionPolicy.Version.atLeast($0.version, defaultFloor)) == true
+            && (try? NativeInspectionPolicy.Version.atLeast(
+              NativeFirmwareSelection.defaultTargetFirmwareVersion, $0.version)) == true
         }?.stubChoice
       let defaultChoice = preferred.flatMap { qualifiedChoices.contains($0) ? $0 : nil }
       let edgeEntry = eligible.last { entry in

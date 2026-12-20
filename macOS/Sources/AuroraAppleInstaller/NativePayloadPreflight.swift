@@ -146,7 +146,7 @@
     /// GRUB finds Boot by its filesystem UUID, never by a GPT slot number:
     /// either through the script built into the EFI image, or, when the
     /// image has no built-in prefix, through the grub.cfg beside it that
-    /// searches for that UUID and takes its prefix from the result.
+    /// searches for that UUID or its Boot marker and uses the result.
     static func portableGRUB(bootHeader: Data, efi: Data, config: Data? = nil) -> Bool {
       let uuidOffset = 0x468
       guard bootHeader.count >= uuidOffset + 16,
@@ -173,7 +173,25 @@
         return words.first == "search" && words.contains("--fs-uuid")
           && words.contains("--set=root") && words.last.map(String.init) == uuid
       }
-      return searches && text.contains("set prefix=($root)/grub")
+      if searches { return text.contains("set prefix=($root)/grub") }
+      // A first-boot UUID change can interrupt a filesystem search. The
+      // marker-based stub passes its selected partition directly to GRUB.
+      let marker = "($aurora_disk,gpt$aurora_number)/grub/aurora-boot-\(uuid)"
+      var required = [
+        "if test -f \"\(marker)\"; then",
+        #"set aurora_boot="$aurora_disk,gpt$aurora_number""#,
+        #"if [ -n "$aurora_boot" ]; then"#,
+        #"set root="$aurora_boot""#,
+        "export aurora_boot",
+        "set prefix=($root)/grub",
+        "configfile ($root)/grub/grub.cfg",
+      ][...]
+      for line in text.split(separator: "\n") {
+        if line.trimmingCharacters(in: .whitespaces) == required.first {
+          required = required.dropFirst()
+        }
+      }
+      return required.isEmpty
     }
 
     static func target(_ metadata: Data) throws -> [String: Any] {

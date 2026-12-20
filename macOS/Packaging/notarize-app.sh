@@ -53,6 +53,8 @@ verify_release_code() {
 
 verify_release_code "$app_path" "$INSTALLER_APP_IDENTIFIER"
 verify_release_code "$app_path/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER" "$INSTALLER_HELPER_IDENTIFIER"
+[[ ! -e "$app_path/Contents/Library/LaunchDaemons" && ! -L "$app_path/Contents/Library/LaunchDaemons" ]] \
+  || fail "release app must not bundle Contents/Library/LaunchDaemons (triggers macOS Background Items notification)"
 unexpected_engine=$(/usr/bin/find "$app_path" \( -name '*.py' -o -name '*.pyc' -o -name 'Python.framework' \
   -o -name 'python3*' -o -name 'installer-*.tar.gz' -o -path "$app_path/Contents/Resources/Engine" \) \
   -print -quit)
