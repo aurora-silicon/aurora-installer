@@ -2124,6 +2124,87 @@
       XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
     }
+
+    func testParallelPayloadDownloadAllowsFreshInstallWhileDownloadingWithoutWaiting()
+      async throws
+    {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.supportsParallelPayloadDownload = true
+      let gate = OperationGate()
+      environment.prefetchGate = gate
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await gate.waitUntilEntered()
+      XCTAssertNotEqual(session.prefetchState, .verified)
+      XCTAssertTrue(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertTrue(session.canStartInstallation)
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+
+      XCTAssertEqual(environment.prefetchWaitCount, 0)
+      XCTAssertEqual(environment.executeCount, 1)
+      await gate.release()
+    }
+
+    func testParallelPayloadDownloadStillBlocksFailedPrefetchAndPreservedReinstall() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.supportsParallelPayloadDownload = true
+      environment.prefetchFailure = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      for _ in 0..<20 {
+        if case .failed = session.prefetchState { break }
+        await Task.yield()
+      }
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.preservedPlan))
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertFalse(session.canStartInstallation)
+
+      let downloadingEnv = MockInstallerEnvironment()
+      downloadingEnv.payloadPrefetchRequired = true
+      downloadingEnv.supportsParallelPayloadDownload = true
+      let gate = OperationGate()
+      downloadingEnv.prefetchGate = gate
+      let preservedSession = InstallerSession(environment: downloadingEnv)
+      await preservedSession.inspect()
+      await preservedSession.continueToPlan()
+      preservedSession.continueToPlanReview()
+      await gate.waitUntilEntered()
+      XCTAssertFalse(
+        preservedSession.canStartWithCurrentPrefetch(for: downloadingEnv.preservedPlan))
+      await gate.release()
+
+      for blockedState in [
+        PayloadPrefetchState.waitingForUnmeteredNetwork,
+        PayloadPrefetchState.paused(completed: 1024, total: 4096),
+      ] {
+        let meteredEnv = MockInstallerEnvironment()
+        meteredEnv.payloadPrefetchRequired = true
+        meteredEnv.supportsParallelPayloadDownload = true
+        meteredEnv.initialPrefetchState = blockedState
+        let meteredGate = OperationGate()
+        meteredEnv.prefetchGate = meteredGate
+        let meteredSession = InstallerSession(environment: meteredEnv)
+        await meteredSession.inspect()
+        await meteredSession.continueToPlan()
+        meteredSession.continueToPlanReview()
+        await meteredGate.waitUntilEntered()
+        XCTAssertEqual(meteredSession.prefetchState, blockedState)
+        XCTAssertFalse(meteredSession.canStartWithCurrentPrefetch(for: meteredEnv.plan))
+        await meteredGate.release()
+      }
+    }
   }
 
   actor OperationGate {
@@ -2303,6 +2384,7 @@
 
     var lastAuroraBytes: UInt64?
     var payloadPrefetchRequired = false
+    var supportsParallelPayloadDownload = false
     var prefetchGate: OperationGate?
     private(set) var prefetchStartCount = 0
     private(set) var prefetchCancelCount = 0
@@ -2310,6 +2392,7 @@
     /// cancel after this count stops a download the preparation started.
     private(set) var cancelsBeforePrepare = 0
     var prefetchFailure = false
+    var initialPrefetchState: PayloadPrefetchState = .idle
     var payloadPrefetchState: PayloadPrefetchState = .idle
 
     func preparePlan(
@@ -2419,7 +2502,7 @@
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
       prefetchStartCount += 1
-      progress(.idle)
+      progress(initialPrefetchState)
       let fails = prefetchFailure
       await prefetchGate?.wait()
       if fails { throw PayloadPrefetchError.failed("retry") }

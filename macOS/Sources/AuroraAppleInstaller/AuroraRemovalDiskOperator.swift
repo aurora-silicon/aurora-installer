@@ -613,11 +613,15 @@
       var template = Array(
         FileManager.default.temporaryDirectory.appendingPathComponent("aurora-removal-XXXXXX")
           .path.utf8CString)
-      guard let created = mkdtemp(&template) else {
+      let path: String? = template.withUnsafeMutableBufferPointer { buffer in
+        guard let base = buffer.baseAddress, let created = mkdtemp(base) else { return nil }
+        return String(cString: created)
+      }
+      guard let path, !path.isEmpty else {
         throw RemovalFailure(
           message: "A private folder for checking the installation couldn’t be made.")
       }
-      return URL(fileURLWithPath: String(cString: created), isDirectory: true)
+      return URL(fileURLWithPath: path, isDirectory: true)
     }
     private func string(_ value: [String: Any], _ key: String) throws -> String {
       guard let result = value[key] as? String, !result.isEmpty else { throw invalid() }

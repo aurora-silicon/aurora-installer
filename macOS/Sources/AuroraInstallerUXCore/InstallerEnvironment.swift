@@ -772,6 +772,10 @@
     var helperStatus: HelperDisplay { get }
     var payloadPrefetchRequired: Bool { get }
     var payloadPrefetchState: PayloadPrefetchState { get }
+    /// Whether fresh installs can hand an in-progress OS payload download to
+    /// the privileged helper so it runs in parallel with APFS resize and stub
+    /// firmware preparation.
+    var supportsParallelPayloadDownload: Bool { get }
 
     /// Asks macOS for a graceful shutdown (the Apple menu's Shut Down).
     /// Returns true when the machine is actually going down; the preview
@@ -907,6 +911,7 @@
     public func requestRestart() -> Bool { false }
     public var payloadPrefetchRequired: Bool { false }
     public var payloadPrefetchState: PayloadPrefetchState { .verified }
+    public var supportsParallelPayloadDownload: Bool { false }
     public func setEncryptLinuxDisk(_ encrypt: Bool) {}
     public func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
