@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
 // aurora-fresh-owner: the first-owner and recovery-account stage of a fresh
 // whole-disk installation, plus a read-only check.
 //
@@ -22,6 +28,38 @@ import Foundation
         ("usage: aurora-fresh-owner check|prepare|enroll --request REQUEST.json\n")
           .utf8))
     exit(64)
+  }
+
+  private static func readPassword() -> Data? {
+    let isTTY = isatty(STDIN_FILENO) != 0
+    var original = termios()
+    var echoDisabled = false
+    if isTTY {
+      guard tcgetattr(STDIN_FILENO, &original) == 0 else {
+        FileHandle.standardError.write(
+          Data("Failed: terminal echo couldn't be disabled for password input.\n".utf8))
+        exit(1)
+      }
+      var hidden = original
+      hidden.c_lflag &= ~tcflag_t(ECHO)
+      guard tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0 else {
+        FileHandle.standardError.write(
+          Data("Failed: terminal echo couldn't be disabled for password input.\n".utf8))
+        exit(1)
+      }
+      echoDisabled = true
+    }
+    defer {
+      if echoDisabled {
+        var restored = original
+        _ = tcsetattr(STDIN_FILENO, TCSANOW, &restored)
+        FileHandle.standardError.write(Data("\n".utf8))
+      }
+    }
+    guard let line = readLine(), let password = line.data(using: .utf8), !password.isEmpty else {
+      return nil
+    }
+    return password
   }
 
   static func main() {
@@ -113,8 +151,7 @@ import Foundation
         wholeDisk: wholeDisk, username: username, deviceIdentifier: deviceIdentifier,
         executeWindow: executeWindow, allowCustomBootArguments: allowCustom)
       if command == "prepare" {
-        guard let line = readLine(), let password = line.data(using: .utf8), !password.isEmpty
-        else { usage() }
+        guard let password = readPassword() else { usage() }
         let outcome = try FreshOwnerEnroll.prepare(
           disk: disk, request: request, password: password, tools: tools, log: { print($0) })
         print(
