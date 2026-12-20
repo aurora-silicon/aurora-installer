@@ -92,10 +92,19 @@
   final class NativeHandoffMounts: @unchecked Sendable {
     private struct Owned {
       let identifier: String
+      let uuidKey: String
+      let uuid: String
+      let mountPath: String
       /// Mounted out of sight (`nobrowse`), as only the installation's own
       /// Linux ESP is: nothing of the person's can be open on it, so a
       /// forced unmount is the last resort when diskutil refuses.
       let forceable: Bool
+    }
+    private enum MountIdentity {
+      case unmounted
+      case matching(URL)
+      case changed(String)
+      case unknown
     }
     let environment: NativeHandoffEnvironment
     private let lock = NSLock()
@@ -121,40 +130,109 @@
       for volume in volumes.reversed() { unmount(volume) }
     }
 
+    private func mountIdentity(of volume: Owned) -> MountIdentity {
+      guard let info = try? environment.disk(volume.identifier) else { return .unknown }
+      guard let mount = info["MountPoint"] as? String, !mount.isEmpty else { return .unmounted }
+      guard (info[volume.uuidKey] as? String)?.uppercased() == volume.uuid else {
+        return .changed("its \(volume.uuidKey) changed")
+      }
+      let url = URL(fileURLWithPath: mount, isDirectory: true)
+      guard url.standardizedFileURL.path == volume.mountPath else {
+        return .changed("it moved to another mount point")
+      }
+      return .matching(url)
+    }
+
     private func unmount(_ volume: Owned) {
       let identifier = volume.identifier
       let run = environment.tolerantCommand ?? environment.command
-      var attempts = [["unmount", identifier]]
-      attempts += retryDelays.map { _ in ["unmount", identifier] }
-      if volume.forceable { attempts.append(["unmount", "force", identifier]) }
-      for (index, arguments) in attempts.enumerated() {
-        if index > 0 {
-          // Someone else may have unmounted it meanwhile; that is the outcome wanted.
-          if let info = try? environment.disk(identifier),
-            (info["MountPoint"] as? String)?.isEmpty != false
-          {
+      let plainAttempts = 1 + retryDelays.count
+      for attempt in 0..<plainAttempts {
+        if attempt > 0 {
+          switch mountIdentity(of: volume) {
+          case .unmounted:
             InstallerLog.record(
               .debug, source: "diskutil", "\(identifier) is no longer mounted")
             return
-          }
-          pause(index - 1 < retryDelays.count ? retryDelays[index - 1] : 0)
-        }
-        do {
-          _ = try run("/usr/sbin/diskutil", arguments)
-          if index > 0 {
+          case .changed(let reason):
             InstallerLog.record(
               .progress, source: "diskutil",
-              "Unmounted \(identifier) on attempt \(index + 1)"
-                + (arguments.contains("force") ? " (forced: it stayed busy)" : ""))
+              "Stopped unmounting \(identifier): \(reason)")
+            return
+          case .matching, .unknown:
+            break
+          }
+          pause(retryDelays[attempt - 1])
+        }
+        switch mountIdentity(of: volume) {
+        case .unmounted:
+          InstallerLog.record(
+            .debug, source: "diskutil", "\(identifier) is no longer mounted")
+          return
+        case .changed(let reason):
+          InstallerLog.record(
+            .progress, source: "diskutil",
+            "Stopped unmounting \(identifier): \(reason)")
+          return
+        case .unknown:
+          InstallerLog.record(
+            .debug, source: "diskutil",
+            "Skipped unmounting \(identifier) on attempt \(attempt + 1): "
+              + "couldn't verify its identity")
+          continue
+        case .matching:
+          break
+        }
+        do {
+          _ = try run("/usr/sbin/diskutil", ["unmount", identifier])
+          if attempt > 0 {
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Unmounted \(identifier) on attempt \(attempt + 1)")
           }
           return
         } catch {
           continue
         }
       }
+      if volume.forceable {
+        switch mountIdentity(of: volume) {
+        case .unmounted:
+          InstallerLog.record(
+            .debug, source: "diskutil", "\(identifier) is no longer mounted")
+          return
+        case .changed(let reason):
+          InstallerLog.record(
+            .progress, source: "diskutil",
+            "Skipped forced unmount of \(identifier): \(reason)")
+          return
+        case .unknown:
+          InstallerLog.record(
+            .error, source: "diskutil",
+            "Skipped forced unmount of \(identifier): couldn't verify its identity")
+          return
+        case .matching(let mountPoint):
+          if environment.mountIsBrowsable(mountPoint) {
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Skipped forced unmount of \(identifier): it is now mounted browsably")
+            return
+          }
+          do {
+            _ = try run("/usr/sbin/diskutil", ["unmount", "force", identifier])
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Unmounted \(identifier) on attempt \(plainAttempts + 1) (forced: it stayed busy)")
+            return
+          } catch {
+            break
+          }
+        }
+      }
+      let totalAttempts = plainAttempts + (volume.forceable ? 1 : 0)
       InstallerLog.record(
         .error, source: "diskutil",
-        "Couldn't unmount \(identifier) after \(attempts.count) attempts; it stays mounted "
+        "Couldn't unmount \(identifier) after \(totalAttempts) attempts; it stays mounted "
           + "until it is unmounted or the Mac restarts")
     }
     /// `browsable: false` mounts the volume out of sight of Finder,
@@ -177,14 +255,13 @@
         _ = try? environment.command("/usr/sbin/diskutil", ["unmount", identifier])
         info = try environment.disk(identifier)
       }
+      var didMount = false
       if (info["MountPoint"] as? String)?.isEmpty != false {
         var arguments = ["mount"]
         if !writable { arguments.append("readOnly") }
         if !browsable { arguments.append("nobrowse") }
         _ = try environment.command("/usr/sbin/diskutil", arguments + [identifier])
-        lock.withLock {
-          owned.append(Owned(identifier: identifier, forceable: !browsable && writable))
-        }
+        didMount = true
         info = try environment.disk(identifier)
       }
       guard (info[key] as? String)?.uppercased() == uuid.uppercased(),
@@ -195,13 +272,24 @@
       else {
         throw NativeHandoffValidationError.invalidTarget
       }
+      let mountURL = URL(fileURLWithPath: mount, isDirectory: true)
+      let isWritable =
+        info["WritableVolume"] as? Bool == true || info["ReadOnlyVolume"] as? Bool == false
+      if didMount {
+        let actualBrowsable = environment.mountIsBrowsable(mountURL)
+        lock.withLock {
+          owned.append(
+            Owned(
+              identifier: identifier, uuidKey: key, uuid: uuid.uppercased(), mountPath: mount,
+              forceable: !browsable && writable && isWritable && !actualBrowsable))
+        }
+      }
       if writable {
-        guard info["WritableVolume"] as? Bool == true || info["ReadOnlyVolume"] as? Bool == false
-        else {
+        guard isWritable else {
           throw NativeHandoffValidationError.invalidTarget
         }
       }
-      return URL(fileURLWithPath: mount, isDirectory: true)
+      return mountURL
     }
 
     /// Whether the volume at `mountPoint` was mounted without `nobrowse`.

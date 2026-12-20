@@ -9,7 +9,7 @@
     /// One FAT volume that diskutil mounts at `/Volumes/EFI`, as recorded.
     private final class FakeVolume: @unchecked Sendable {
       let lock = NSLock()
-      let uuid = UUID().uuidString
+      var uuid = UUID().uuidString
       let root: URL
       var mountPoint: String?
       var browsable = true
@@ -19,6 +19,13 @@
       var refuseForce = false
       /// diskutil refuses, yet the volume is gone by the time it answers.
       var goneWhenRefused = false
+      /// Every `diskutil info` query fails while true.
+      var failInfo = false
+      /// Called inside `lock` right after a busy unmount refusal.
+      var onBusyRefusal: ((Int) -> Void)?
+      /// Called inside `lock` right after a mount succeeds.
+      var onMount: (() -> Void)?
+      private var busyRefusals = 0
 
       init(root: URL, mountedBrowsable: Bool) {
         self.root = root
@@ -29,6 +36,7 @@
         XCTAssertEqual(executable, "/usr/sbin/diskutil")
         return try lock.withLock {
           if arguments == ["info", "-plist", "disk0s9"] {
+            if failInfo { throw NativeHandoffValidationError.invalidTarget }
             var info: [String: Any] = ["DiskUUID": uuid, "WritableVolume": true]
             info["MountPoint"] = mountPoint ?? ""
             return try PropertyListSerialization.data(
@@ -41,13 +49,16 @@
               if refuseForce { throw NativeHandoffValidationError.invalidTarget }
             } else if busyUnmounts > 0 {
               busyUnmounts -= 1
+              busyRefusals += 1
               if goneWhenRefused { mountPoint = nil }
+              onBusyRefusal?(busyRefusals)
               throw NativeHandoffValidationError.invalidTarget
             }
             mountPoint = nil
           case "mount":
             browsable = !arguments.contains("nobrowse")
             mountPoint = root.appendingPathComponent("EFI").path
+            onMount?()
           default: XCTFail("Unexpected disk command \(arguments)")
           }
           return Data()
@@ -177,6 +188,94 @@
       XCTAssertEqual(volume.commands.filter { $0.first == "unmount" }, [["unmount", "disk0s9"]])
       XCTAssertEqual(pauses.all, [])
       XCTAssertNil(volume.mountPoint)
+    }
+
+    func testAChangedUUIDStopsUnmountAndNeverForces() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.busyUnmounts = .max
+      let (mounts, pauses) = quickMounts(volume)
+      _ = try mounts.mounted(
+        "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+      volume.uuid = UUID().uuidString
+      mounts.unmountOwned()
+      XCTAssertEqual(volume.commands.filter { $0.first == "unmount" }, [])
+      XCTAssertEqual(pauses.all, [])
+      XCTAssertNotNil(volume.mountPoint)
+
+      // A UUID change right before force stops the forced unmount too.
+      let switched = FakeVolume(root: root, mountedBrowsable: false)
+      switched.busyUnmounts = .max
+      let (switchedMounts, _) = quickMounts(switched)
+      _ = try switchedMounts.mounted(
+        "disk0s9", uuid: switched.uuid, key: "DiskUUID", writable: true, browsable: false)
+      switched.onBusyRefusal = { count in
+        if count == 4 { switched.uuid = UUID().uuidString }
+      }
+      switchedMounts.unmountOwned()
+      XCTAssertFalse(switched.commands.contains { $0.contains("force") })
+      XCTAssertEqual(switched.commands.filter { $0.first == "unmount" }.count, 4)
+      XCTAssertNotNil(switched.mountPoint)
+    }
+
+    func testABrowsableRemountNeverForces() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.busyUnmounts = .max
+      let (mounts, _) = quickMounts(volume)
+      _ = try mounts.mounted(
+        "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+      volume.onBusyRefusal = { count in
+        if count == 4 { volume.browsable = true }
+      }
+      mounts.unmountOwned()
+      XCTAssertFalse(volume.commands.contains { $0.contains("force") })
+      XCTAssertEqual(volume.commands.filter { $0.first == "unmount" }.count, 4)
+      XCTAssertNotNil(volume.mountPoint)
+    }
+
+    func testAFailedIdentityQuerySkipsUnmountAndNeverForces() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.busyUnmounts = .max
+      let (mounts, _) = quickMounts(volume)
+      _ = try mounts.mounted(
+        "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+      volume.failInfo = true
+      mounts.unmountOwned()
+      XCTAssertEqual(volume.commands.filter { $0.first == "unmount" }, [])
+      XCTAssertNotNil(volume.mountPoint)
+
+      // If `diskutil info` fails right before force, force is skipped.
+      let beforeForce = FakeVolume(root: root, mountedBrowsable: false)
+      beforeForce.busyUnmounts = .max
+      let (beforeForceMounts, _) = quickMounts(beforeForce)
+      _ = try beforeForceMounts.mounted(
+        "disk0s9", uuid: beforeForce.uuid, key: "DiskUUID", writable: true, browsable: false)
+      beforeForce.onBusyRefusal = { count in
+        if count == 4 { beforeForce.failInfo = true }
+      }
+      beforeForceMounts.unmountOwned()
+      XCTAssertFalse(beforeForce.commands.contains { $0.contains("force") })
+      XCTAssertEqual(beforeForce.commands.filter { $0.first == "unmount" }.count, 4)
+      XCTAssertNotNil(beforeForce.mountPoint)
+    }
+
+    func testAPostMountUUIDMismatchDoesNotRecordOwnership() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      let expectedUUID = volume.uuid
+      volume.onMount = { volume.uuid = UUID().uuidString }
+      let (mounts, _) = quickMounts(volume)
+      XCTAssertThrowsError(
+        try mounts.mounted(
+          "disk0s9", uuid: expectedUUID, key: "DiskUUID", writable: true, browsable: false))
+      mounts.unmountOwned()
+      XCTAssertEqual(volume.commands, [["mount", "nobrowse", "disk0s9"]])
     }
 
     func testOtherVolumesKeepTheirMountsAndOptions() throws {
