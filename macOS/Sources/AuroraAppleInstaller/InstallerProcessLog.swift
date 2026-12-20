@@ -109,9 +109,14 @@
 
   /// `AccountNativeCommand.checked`, recorded in the Installer Log.
   enum InstallerLoggedCommand {
+    /// A tool that fails adds the last lines it wrote (its standard output
+    /// and standard error share one stream here) at `failureLevel`. A caller
+    /// that handles the failure itself, such as one that tries again, passes
+    /// `.debug` and says what it did.
     @discardableResult
     static func checked(
-      _ executable: String, _ arguments: [String], input: Data = Data(), timeout: UInt32 = 60
+      _ executable: String, _ arguments: [String], input: Data = Data(), timeout: UInt32 = 60,
+      failureLevel: InstallerLogLevel = .error
     ) throws -> Data {
       let log = InstallerProcessLog.begin(
         executable, arguments, secrets: input.isEmpty ? [] : [input])
@@ -123,7 +128,9 @@
         log?.failed("Couldn't finish")
         throw error
       }
-      log?.end(status: result.status)
+      log?.end(
+        status: result.status, standardError: result.status == 0 ? nil : result.output,
+        failureLevel: failureLevel)
       guard result.status == 0 else {
         throw AccountSetupFailure(
           "\(URL(fileURLWithPath: executable).lastPathComponent) could not complete the account setup."

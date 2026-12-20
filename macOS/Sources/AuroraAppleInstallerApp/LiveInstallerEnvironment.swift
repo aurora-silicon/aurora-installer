@@ -1055,7 +1055,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   func cancelPayloadPrefetch() {
-    lock.withLock { plannedPayload = nil }
+    let payload = lock.withLock {
+      defer { plannedPayload = nil }
+      return plannedPayload
+    }
+    // A download still running is stopped because the choices it served
+    // changed (a different release channel or distribution, or the Mac was
+    // inspected again): say so once, as information, before the transfer
+    // reports that it was cancelled.
+    switch prefetch.currentState() {
+    case .downloading, .paused, .waitingForUnmeteredNetwork, .verifying:
+      if let payload {
+        InstallerLog.progress(
+          "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",
+          source: "download")
+      }
+    default: break
+    }
     prefetch.cancel()
   }
 

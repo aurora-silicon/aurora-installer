@@ -14,6 +14,11 @@
       var mountPoint: String?
       var browsable = true
       var commands: [[String]] = []
+      /// How many plain unmounts diskutil refuses, as for a volume in use.
+      var busyUnmounts = 0
+      var refuseForce = false
+      /// diskutil refuses, yet the volume is gone by the time it answers.
+      var goneWhenRefused = false
 
       init(root: URL, mountedBrowsable: Bool) {
         self.root = root
@@ -31,7 +36,15 @@
           }
           commands.append(arguments)
           switch arguments.first {
-          case "unmount": mountPoint = nil
+          case "unmount":
+            if arguments.contains("force") {
+              if refuseForce { throw NativeHandoffValidationError.invalidTarget }
+            } else if busyUnmounts > 0 {
+              busyUnmounts -= 1
+              if goneWhenRefused { mountPoint = nil }
+              throw NativeHandoffValidationError.invalidTarget
+            }
+            mountPoint = nil
           case "mount":
             browsable = !arguments.contains("nobrowse")
             mountPoint = root.appendingPathComponent("EFI").path
@@ -88,6 +101,82 @@
       XCTAssertEqual(
         volume.commands, [["unmount", "disk0s9"], ["mount", "nobrowse", "disk0s9"]])
       XCTAssertFalse(volume.browsable)
+    }
+
+    private func quickMounts(_ volume: FakeVolume) -> (NativeHandoffMounts, Pauses) {
+      let mounts = NativeHandoffMounts(volume.environment())
+      let pauses = Pauses()
+      mounts.pause = { pauses.append($0) }
+      return (mounts, pauses)
+    }
+
+    private final class Pauses: @unchecked Sendable {
+      private let lock = NSLock()
+      private var values = [TimeInterval]()
+      func append(_ value: TimeInterval) { lock.withLock { values.append(value) } }
+      var all: [TimeInterval] { lock.withLock { values } }
+    }
+
+    func testABusyESPIsUnmountedOnALaterTryAfterAPause() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.busyUnmounts = 2
+      let (mounts, pauses) = quickMounts(volume)
+      _ = try mounts.mounted(
+        "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+      mounts.unmountOwned()
+      XCTAssertEqual(
+        volume.commands,
+        [
+          ["mount", "nobrowse", "disk0s9"], ["unmount", "disk0s9"], ["unmount", "disk0s9"],
+          ["unmount", "disk0s9"],
+        ])
+      XCTAssertEqual(pauses.all, [0.2, 0.5])
+      XCTAssertNil(volume.mountPoint)
+      // Released once: dropping the mounts later changes nothing.
+      mounts.unmountOwned()
+      XCTAssertEqual(volume.commands.count, 4)
+    }
+
+    func testAnESPThatStaysBusyIsForcedAndNothingElseIs() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let esp = FakeVolume(root: root, mountedBrowsable: false)
+      esp.busyUnmounts = .max
+      let (espMounts, _) = quickMounts(esp)
+      _ = try espMounts.mounted(
+        "disk0s9", uuid: esp.uuid, key: "DiskUUID", writable: true, browsable: false)
+      espMounts.unmountOwned()
+      XCTAssertEqual(esp.commands.filter { $0.first == "unmount" }.count, 5)
+      XCTAssertEqual(esp.commands.last, ["unmount", "force", "disk0s9"])
+      XCTAssertNil(esp.mountPoint)
+
+      // A volume mounted where Finder sees it may hold the person's open
+      // files: it is never forced, and stays mounted if diskutil refuses.
+      let other = FakeVolume(root: root, mountedBrowsable: false)
+      other.busyUnmounts = .max
+      let (otherMounts, _) = quickMounts(other)
+      _ = try otherMounts.mounted("disk0s9", uuid: other.uuid, key: "DiskUUID")
+      otherMounts.unmountOwned()
+      XCTAssertFalse(other.commands.contains { $0.contains("force") })
+      XCTAssertEqual(other.commands.filter { $0.first == "unmount" }.count, 4)
+      XCTAssertNotNil(other.mountPoint)
+    }
+
+    func testAnUnmountSomeoneElseFinishedEndsTheRetries() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.busyUnmounts = 1
+      volume.goneWhenRefused = true
+      let (mounts, pauses) = quickMounts(volume)
+      _ = try mounts.mounted(
+        "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+      mounts.unmountOwned()
+      XCTAssertEqual(volume.commands.filter { $0.first == "unmount" }, [["unmount", "disk0s9"]])
+      XCTAssertEqual(pauses.all, [])
+      XCTAssertNil(volume.mountPoint)
     }
 
     func testOtherVolumesKeepTheirMountsAndOptions() throws {

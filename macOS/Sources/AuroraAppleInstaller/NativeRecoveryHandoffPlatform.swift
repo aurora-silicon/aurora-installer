@@ -31,6 +31,10 @@
     /// do, so a line diskutil writes to standard error can't make a valid
     /// reply unreadable. Without it, queries go through `command`.
     var query: (@Sendable ([String]) throws -> Data)?
+    /// Runs a fixed tool whose failure the caller handles itself, such as an
+    /// unmount it tries again. Its failure and what the tool said are logged
+    /// as detail; the caller logs the outcome. Without it, `command` runs it.
+    var tolerantCommand: (@Sendable (String, [String]) throws -> Data)?
 
     static var live: Self {
       Self(
@@ -59,7 +63,8 @@
         },
         query: {
           try MacRemovalDiskOperator.systemRun("/usr/sbin/diskutil", $0, timeout: 120)
-        })
+        },
+        tolerantCommand: { try InstallerLoggedCommand.checked($0, $1, failureLevel: .debug) })
     }
 
     private static func localUser(_ name: String, attributes: [String]) throws -> ODRecord {
@@ -85,13 +90,72 @@
   }
 
   final class NativeHandoffMounts: @unchecked Sendable {
+    private struct Owned {
+      let identifier: String
+      /// Mounted out of sight (`nobrowse`), as only the installation's own
+      /// Linux ESP is: nothing of the person's can be open on it, so a
+      /// forced unmount is the last resort when diskutil refuses.
+      let forceable: Bool
+    }
     let environment: NativeHandoffEnvironment
-    private var owned = [String]()
+    private let lock = NSLock()
+    private var owned = [Owned]()
+    /// Pauses before each further unmount attempt. A volume that was just
+    /// written can stay busy for a moment (macOS's file system service still
+    /// flushing it, fseventsd), and diskutil refuses to unmount it then.
+    var retryDelays: [TimeInterval] = [0.2, 0.5, 1.0]
+    var pause: @Sendable (TimeInterval) -> Void = { usleep(useconds_t($0 * 1_000_000)) }
     init(_ environment: NativeHandoffEnvironment) { self.environment = environment }
-    deinit {
-      for identifier in owned.reversed() {
-        _ = try? environment.command("/usr/sbin/diskutil", ["unmount", identifier])
+    deinit { unmountOwned() }
+
+    /// Unmounts every volume these mounts mounted, newest first. A caller
+    /// calls this once nothing it opened on them is open any more; otherwise
+    /// it runs when the mounts are released. diskutil's refusal is logged with
+    /// its reason; a refused unmount is tried again after a short pause, and
+    /// an out-of-sight ESP is finally unmounted with `force`.
+    func unmountOwned() {
+      let volumes = lock.withLock {
+        defer { owned.removeAll() }
+        return owned
       }
+      for volume in volumes.reversed() { unmount(volume) }
+    }
+
+    private func unmount(_ volume: Owned) {
+      let identifier = volume.identifier
+      let run = environment.tolerantCommand ?? environment.command
+      var attempts = [["unmount", identifier]]
+      attempts += retryDelays.map { _ in ["unmount", identifier] }
+      if volume.forceable { attempts.append(["unmount", "force", identifier]) }
+      for (index, arguments) in attempts.enumerated() {
+        if index > 0 {
+          // Someone else may have unmounted it meanwhile; that is the outcome wanted.
+          if let info = try? environment.disk(identifier),
+            (info["MountPoint"] as? String)?.isEmpty != false
+          {
+            InstallerLog.record(
+              .debug, source: "diskutil", "\(identifier) is no longer mounted")
+            return
+          }
+          pause(index - 1 < retryDelays.count ? retryDelays[index - 1] : 0)
+        }
+        do {
+          _ = try run("/usr/sbin/diskutil", arguments)
+          if index > 0 {
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Unmounted \(identifier) on attempt \(index + 1)"
+                + (arguments.contains("force") ? " (forced: it stayed busy)" : ""))
+          }
+          return
+        } catch {
+          continue
+        }
+      }
+      InstallerLog.record(
+        .error, source: "diskutil",
+        "Couldn't unmount \(identifier) after \(attempts.count) attempts; it stays mounted "
+          + "until it is unmounted or the Mac restarts")
     }
     /// `browsable: false` mounts the volume out of sight of Finder,
     /// Spotlight, the Trash and fseventsd, so none of them writes its own
@@ -118,7 +182,9 @@
         if !writable { arguments.append("readOnly") }
         if !browsable { arguments.append("nobrowse") }
         _ = try environment.command("/usr/sbin/diskutil", arguments + [identifier])
-        owned.append(identifier)
+        lock.withLock {
+          owned.append(Owned(identifier: identifier, forceable: !browsable && writable))
+        }
         info = try environment.disk(identifier)
       }
       guard (info[key] as? String)?.uppercased() == uuid.uppercased(),
