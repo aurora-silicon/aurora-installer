@@ -6,7 +6,7 @@
 
   /// The "One restart to finish" page at the window's minimum and default
   /// sizes: the last step stays clear of the "Shut down this Mac now?"
-  /// dialog and of the footer, with room to spare.
+  /// dialog and of the footer, and so does the dialog.
   @MainActor
   final class RecoveryHandoffLayoutTests: XCTestCase {
     private static let sizes = [CGSize(width: 800, height: 580), CGSize(width: 840, height: 680)]
@@ -53,8 +53,11 @@
           let dialog = try XCTUnwrap(frames["handoff-dialog"], label)
           let note = try XCTUnwrap(frames["handoff-note"], label)
           // SwiftUI's global space runs top down.
+          XCTAssertFalse(
+            steps.insetBy(dx: -Space.l, dy: -Space.l).intersects(dialog),
+            "\(label): the steps meet the dialog")
           XCTAssertLessThanOrEqual(
-            steps.maxY + Space.l, dialog.minY, "\(label): step 3 meets the dialog")
+            dialog.maxY + Space.l, note.minY, "\(label): the dialog meets the footer")
           XCTAssertLessThanOrEqual(
             steps.maxY + Space.xl, note.minY, "\(label): step 3 meets the footer")
           XCTAssertGreaterThan(steps.minY, 0, label)

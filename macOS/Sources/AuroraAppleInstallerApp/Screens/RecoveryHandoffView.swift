@@ -99,10 +99,22 @@ struct RecoveryHandoffView: View {
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
       // The steps start level with the art, and the block keeps a gap
-      // under it: step 3 stays clear of the dialog and the footer at every
-      // window size.
+      // under it. The dialog sits over the art's lower part, so step 3 stays
+      // clear of it and of the footer at every window size.
       HStack(alignment: .top, spacing: Space.xxl) {
         art
+          .overlay(alignment: .bottom) {
+            if showingShutdownConfirmation {
+              shutdownDialog
+                .reportingFrame("handoff-dialog", to: onLayoutFrame)
+                // Over the art, covering part of it on purpose, as mocked.
+                .padding(Space.l)
+                .transition(
+                  reduceMotion
+                    ? AnyTransition.opacity
+                    : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
+            }
+          }
         instructions
           .reportingFrame("handoff-steps", to: onLayoutFrame)
       }
@@ -125,19 +137,6 @@ struct RecoveryHandoffView: View {
         Button(PlainLanguage.recoveryShutDown) { presentDialog() }
           .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
           .focused($shutDownButtonFocused)
-      }
-    }
-    .overlay(alignment: .bottom) {
-      if showingShutdownConfirmation {
-        shutdownDialog
-          .reportingFrame("handoff-dialog", to: onLayoutFrame)
-          // Low over the page, above the footer: it covers part of the art
-          // on purpose, as mocked.
-          .padding(.bottom, Space.xxl * 3)
-          .transition(
-            reduceMotion
-              ? AnyTransition.opacity
-              : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
       }
     }
     .animation(
@@ -250,7 +249,7 @@ struct RecoveryHandoffView: View {
       }
     }
     .padding(Space.l + Space.xs)
-    .frame(width: 460)
+    .frame(maxWidth: 460)
     .background {
       let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
       if reduceTransparency {
