@@ -123,6 +123,7 @@ class FakeEnv:
         self.stub_rcs = dict(stub_rcs or {})
         self.stub_calls = []
         self.bless_calls = []
+        self.oneshot = (1, b"", b"VariableNotFound\n")
         self.events = []
         self.staged_journal = b"staged"
         self.rolled_back = False
@@ -243,6 +244,10 @@ class FakeEnv:
         raise AssertionError(f"unexpected out(): {cmd}")
 
     def fake_run(self, cmd, **kw):
+        if cmd == ["aurora-nvram", "read", "system:alt-boot-volume"]:
+            if isinstance(self.oneshot, OSError):
+                raise self.oneshot
+            return UG.subprocess.CompletedProcess(cmd, *self.oneshot)
         if cmd[0] == "aurora-stub":
             sub = cmd[1]
             self.stub_calls.append(list(cmd))
@@ -2172,6 +2177,55 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.events)
             self.assertFalse(env.bless_calls)
             self.assertEqual(env.journal.read_bytes(), b"separate transaction")
+
+    def test_one_shot_requires_an_unambiguous_absent_variable(self):
+        for reply in (
+            (0, b"private selection", b""), (0, b"", b""), (1, b"", b""),
+            (1, b"", b"DeviceNotFound\n"), (1, b"", b"VariableNotFound\r\n"),
+            (1, b"\xff", b"VariableNotFound\n"), (2, b"", b"VariableNotFound\n"),
+            FileNotFoundError("aurora-nvram"),
+        ):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.oneshot = reply
+                for args in (["--check"], [], ["--stage-only"]):
+                    with self.assertRaisesRegex(UG.Stop, "one-time startup") as error:
+                        self._run(env, args)
+                    self.assertNotIn("private selection", str(error.exception))
+                    self.assertFalse(env.events)
+                    self.assertFalse(env.backup_dir.exists())
+
+    def test_one_shot_appearing_during_confirmation_stops_before_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            with mock.patch.object(UG.Upgrade, "confirm", lambda u: setattr(env, "oneshot", (0, b"other", b""))):
+                with self.assertRaisesRegex(UG.Stop, "one-time startup"):
+                    self._run(env, [])
+            self.assertFalse(env.backup_dir.exists())
+            self.assertFalse(env.events)
+
+    def test_late_one_shot_preserves_selection_and_recovery_record(self):
+        for step in ("update-firmware", "--set-boot", "policy-retire"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                run = env.fake_run
+
+                def select_once(cmd, **kwargs):
+                    result = run(cmd, **kwargs)
+                    if cmd[1] == step:
+                        env.oneshot = (0, b"other", b"")
+                    return result
+
+                with mock.patch.object(env, "fake_run", select_once):
+                    with self.assertRaisesRegex(UG.Stop, "one-time startup.*Do not restart.*--cancel"):
+                        self._run(env, [])
+                self.assertEqual(env.journal.read_bytes(), env.staged_journal)
+                state = json.loads((env.backup_dir / f"{CONTAINER}-state.json").read_text())
+                self.assertEqual(state["switched_default"], step != "update-firmware")
+                self.assertEqual(state["retired_policy"], step == "policy-retire")
+                self.assertEqual(env.events.count(("stub", "policy-retire")), int(step == "policy-retire"))
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertEqual(env.oneshot, (0, b"other", b""))
 
     def test_startup_change_during_confirmation_stops_before_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
