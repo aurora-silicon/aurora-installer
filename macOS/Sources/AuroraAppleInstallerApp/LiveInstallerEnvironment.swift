@@ -364,6 +364,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   var payloadPrefetchState: PayloadPrefetchState {
     prefetch.currentState()
   }
+
+  var supportsParallelPayloadDownload: Bool {
+    guard let payload = lock.withLock({ plannedPayload }) else { return false }
+    return VerifiedArtifactStager().requiresNetwork(for: payload.artifact)
+  }
   // MARK: Fail-closed gates
 
   var installationBlocked: Bool {
@@ -1354,6 +1359,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       if case .engineFailed = error as? EngineXPCSubmissionError { return nil }
       return "The installation service reported: \(error)"
     }
+    let deferredStagingDirectory: URL?
+    if operation == .install,
+      ["free", "resize"].contains(prepared.review.plan.candidateKind),
+      VerifiedArtifactStager().requiresNetwork(for: prepared.review.assets.payload.artifact)
+    {
+      deferredStagingDirectory = await prefetch.pauseForHelperHandoff(
+        for: prepared.review.assets.payload)
+    } else {
+      deferredStagingDirectory = nil
+    }
     do {
       progress = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
         try await InstallerLog.redacting(authorization, failure: failure) {
@@ -1376,7 +1391,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
               jobContext: jobContext,
-              stubRecoveryPrefetchURL: prefetchedRecovery
+              stubRecoveryPrefetchURL: prefetchedRecovery,
+              deferredPayloadStagingDirectory: deferredStagingDirectory
             )
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
@@ -1396,6 +1412,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
       EngineFailureUserLog.write(notice, operation: String(describing: operation))
       throw EngineXPCSubmissionError.engineFailed(notice)
+    } catch EngineXPCSubmissionError.machineOwnerCredentialsRejected {
+      if deferredStagingDirectory != nil {
+        prefetch.begin(payload: prepared.review.assets.payload)
+      }
+      throw EngineXPCSubmissionError.machineOwnerCredentialsRejected
     }
     InstallerLog.progress("The installation service finished: next \(progress.nextAction)")
     if operation == .install, let installed = ReleaseChannel(rawValue: lane) {

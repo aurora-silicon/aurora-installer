@@ -747,7 +747,7 @@ struct OnePageInstallerView: View {
       .disabled(
         (!acknowledged && !Self.usesSpaceScreen(plan)) || session.isBusy
           || session.isEditingSize || session.planNeedsCheck
-          || session.prefetchState != .verified
+          || !session.canStartWithCurrentPrefetch(for: plan)
       )
       .keyboardShortcut(.defaultAction)
 
