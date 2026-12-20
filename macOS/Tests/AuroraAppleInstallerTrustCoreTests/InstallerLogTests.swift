@@ -293,7 +293,8 @@
       try await InstallerLog.logging(into: quiet) {
         XCTAssertNoThrow(try InstallerLoggedCommand.checked("/bin/sh", ["-c", "echo fine"]))
       }
-      XCTAssertFalse(quiet.snapshot().contains { $0.message.contains("fine") })
+      // A tool that succeeds has nothing it said quoted.
+      XCTAssertFalse(quiet.snapshot().contains { $0.message.hasPrefix("stderr:") })
     }
 
     func testDownloadLinesShowHostSizeRateAndVerification() throws {
