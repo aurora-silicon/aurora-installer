@@ -11,6 +11,7 @@ import os
 import plistlib
 import re
 import shlex
+import struct
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stdout
@@ -86,6 +87,57 @@ def policy_tree(group=VGID, *, retired=False, content="a"):
     for part in (".img4", ".recovery.img4", ".fuos.im4m"):
         rows.append(f"{root}/{'1' * 96}{part}\tf\t0644\t0\t0\t1\t64\t1\t1\t1\t1\t{content * 64}\n")
     return "".join(rows)
+
+
+def write_gpt(pt, fault=None):
+    """Synthetic sparse disk with separately checksummed primary and backup maps."""
+    import uuid
+    import zlib
+
+    ss = pt["sectorsize"]
+    sectors = 16384 // ss
+    end = pt["lastlba"] + sectors + 1
+    mbr = bytearray(ss)
+    mbr[510:512] = b"\x55\xaa"
+    mbr[450] = 0xee
+    struct.pack_into("<II", mbr, 454, 1, end)
+    if fault == "hybrid":
+        mbr[466] = 0x83
+    if fault == "short mbr":
+        mbr[454] = 2
+    with open(pt["device"], "r+b") as f:
+        f.truncate((end + 1) * ss)
+        f.write(mbr)
+        for name, here, other, table in (("primary", 1, end, 2), ("backup", end, 1, end - sectors)):
+            entries = bytearray(16384)
+            for part in pt["partitions"]:
+                index = int(part["node"].split("p")[-1]) - 1
+                start = part["start"]
+                if fault == "split" and name == "backup" and index == 7:
+                    start -= 1
+                struct.pack_into("<16s16sQQ", entries, index * 128, uuid.UUID(part["type"]).bytes_le,
+                                 uuid.UUID(part["uuid"]).bytes_le, start, start + part["size"] - 1)
+            header = bytearray(ss)
+            if fault == "mirror" and name == "backup":
+                other = 2
+            struct.pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 65536, 92, 0, 0, here, other,
+                             pt["firstlba"], pt["lastlba"], uuid.UUID(pt["id"]).bytes_le, table,
+                             128, 128, zlib.crc32(entries))
+            if fault == "overlap" and name == "backup":
+                struct.pack_into("<Q", header, 72, 2)
+            if fault == "large count":
+                struct.pack_into("<I", header, 80, 0xffffffff)
+            if fault == "wrong disk" and name == "primary":
+                header[56] ^= 1
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            if fault == name + " header":
+                header[16] ^= 1
+            if fault == name + " array":
+                entries[0] ^= 1
+            f.seek(here * ss)
+            f.write(header)
+            f.seek(table * ss)
+            f.write(entries)
 
 
 class FakeEnv:
@@ -289,6 +341,7 @@ class FakeEnv:
             self.events.append(("sfdisk", cmd[-1]))
             start, size = re.search(r"start=(\d+), size=(\d+),", kw["input"]).groups()
             self.sfdisk_json["partitiontable"]["partitions"][0].update(start=int(start), size=int(size))
+            write_gpt(self.sfdisk_json["partitiontable"])
             return subprocess_result(0, "")
         if cmd[0] == "partx":
             self.events.append(("partx", cmd[-1]))
@@ -2298,23 +2351,28 @@ class FlowTests(unittest.TestCase):
             tmp,
             inspect_text=sample_inspect(container_mb=2384, free_mb=162),
         )
-        disk_img = Path(tmp) / "nvme0n1.img"
-        disk_img.write_bytes(b"\0" * (16 << 20))
+        disk_img = Path(tmp) / "nvme0n1"
+        disk_img.touch()
         env.parent_disk = str(disk_img)
-        stub_node = str(env.stub_img)
+        stub_node = f"{disk_img}p3"
+        env.info[stub_node] = env.info.pop(str(env.stub_img))
+        env.stub_img = env.stub_img.rename(stub_node)
         env.sfdisk_json = {
             "partitiontable": {
                 "label": "gpt", "unit": "sectors",
-                "device": str(disk_img),
+                "device": str(disk_img), "id": CONTAINER,
                 "sectorsize": 4096,
                 "firstlba": 6,
                 "lastlba": 2_000_000,
                 "partitions": [
-                    {"node": stub_node, "start": 10, "size": 1},
-                    {"node": f"{disk_img}p8", "start": 11, "size": 245},
+                    {"node": stub_node, "start": 10, "size": 1, "type": UG.APFS_TYPE,
+                     "uuid": "AA65F64B-C3C4-4496-82A1-381CEBC71DF5"},
+                    {"node": f"{disk_img}p8", "start": 11, "size": 245,
+                     "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "uuid": OTHER_GROUP},
                 ],
             }
         }
+        write_gpt(env.sfdisk_json["partitiontable"])
         env.sfdisk_dump = (
             f"label: gpt\n"
             f"device: {disk_img}\n"
@@ -2324,6 +2382,65 @@ class FlowTests(unittest.TestCase):
         env.post_grow_inspect_text = sample_inspect(container_mb=4096, free_mb=3500)
 
         return env, disk_img, stub_node
+
+    def test_growth_needs_matching_gpt_copies_and_protective_mbr(self):
+        faults = ("split", "primary header", "backup header", "primary array", "backup array",
+                  "mirror", "hybrid", "short mbr", "overlap", "large count", "wrong disk", "stale listing")
+        for ss in (512, 4096):
+            with tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                pt = env.sfdisk_json["partitiontable"]
+                end = 2048 + (4096 << 20) // ss
+                pt.update(sectorsize=ss, firstlba=34, lastlba=end + 500)
+                stub, neighbor = pt["partitions"]
+                stub.update(start=2048, size=2048)
+                neighbor.update(start=end, size=256)
+                write_gpt(pt)
+                target = 4096 << 20
+                self.assertEqual(UG.plan_stub_growth(env.sfdisk_json, stub["node"], target)["mode"],
+                                 "grow-in-place")
+                self.assertEqual(self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])[0], 0)
+                for fault in faults:
+                    with self.subTest(ss=ss, fault=fault):
+                        write_gpt(pt, fault)
+                        if fault == "stale listing":
+                            neighbor["start"] += 1
+                        before = disk.stat().st_mtime_ns
+                        for flags in (["--check"], ["--check", "--grow-stub"], ["--grow-stub"]):
+                            with self.assertRaisesRegex(UG.Stop, "GPT"):
+                                self._run(env, [*flags, "--grow-target-mb", "4096"])
+                        self.assertEqual(disk.stat().st_mtime_ns, before)
+                        self.assertFalse(env.events or env.backup_dir.exists())
+
+    def test_backup_gpt_damage_between_growth_steps_blocks_next_write(self):
+        for step in ("backup", "copy", "publication"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                method = {"backup": "backup", "copy": "_copy_and_verify_extent",
+                          "publication": "verify_published_growth"}[step]
+                original = getattr(UG.Upgrade, method)
+
+                def damage():
+                    with disk.open("r+b") as f:
+                        f.seek(-4096, os.SEEK_END)
+                        f.write(b"broken")
+
+                def interrupt(*args):
+                    if step == "publication":
+                        damage()
+                    original(*args)
+                    if step != "publication":
+                        damage()
+
+                with mock.patch.object(UG.Upgrade, method, interrupt):
+                    with self.assertRaisesRegex(UG.Stop, "GPT"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096) if step == "backup" else env.stub_img.read_bytes())
+                self.assertEqual(len(env.sfdisk_writes), int(step == "publication"))
+                self.assertFalse(env.apfuse_calls)
+                self.assertTrue(env.backup_dir.exists())
 
     def test_rejects_unknown_or_overlapping_partition_geometry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2346,12 +2463,14 @@ class FlowTests(unittest.TestCase):
             env, _, _ = self.cramped_stub(tmp)
             pt = env.sfdisk_json["partitiontable"]
             pt["lastlba"] = 255
+            write_gpt(pt)
             with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 8192 MiB.*filesystem"):
                 self._run(env, ["--check", "--grow-stub"])
             pt["lastlba"] = 3_000_000
             pt["partitions"].pop()
             env.inspect_text = sample_inspect(container_mb=8192, free_mb=162)
             pt["partitions"][0]["size"] = 2_097_152
+            write_gpt(pt)
             with self.assertRaisesRegex(UG.Stop, "already spans.*larger --grow-target-mb"):
                 self._run(env, ["--check", "--grow-stub"])
             self.assertEqual(env.events, [])
@@ -2448,6 +2567,7 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
                 if change == "neighbor":
                     env.sfdisk_json["partitiontable"]["partitions"][1]["size"] += 1
+                    write_gpt(env.sfdisk_json["partitiontable"])
                     env.sfdisk_dump = env.sfdisk_dump.replace(" 245,", " 246,")
                 elif change == "short":
                     backup.write_bytes(backup.read_bytes()[:20])
@@ -2467,6 +2587,7 @@ class FlowTests(unittest.TestCase):
         for target in ("file", "directory"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 env, disk, _ = self.cramped_stub(tmp)
+                before = disk.stat().st_mtime_ns
                 sync = os.fsync
                 seen = []
 
@@ -2484,7 +2605,10 @@ class FlowTests(unittest.TestCase):
                     with self.assertRaisesRegex(UG.Stop, "partition table backup"):
                         self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
                 self.assertEqual(seen, [target])
-                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+                self.assertEqual(disk.stat().st_mtime_ns, before)
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096))
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
 
     def test_changes_during_copy_stop_before_partition_update(self):
@@ -2558,13 +2682,17 @@ class FlowTests(unittest.TestCase):
         for bad_dump in (True, False):
             with self.subTest(bad_dump=bad_dump), tempfile.TemporaryDirectory() as tmp:
                 env, disk, _ = self.cramped_stub(tmp)
+                before = disk.stat().st_mtime_ns
                 if bad_dump:
                     env.sfdisk_dump = env.sfdisk_dump.replace(" 10,", " 12,")
                 else:
                     env.stub_img.write_bytes(b"S" * 8192)
                 with self.assertRaisesRegex(UG.Stop, "planned geometry|size differs"):
                     self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
-                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+                self.assertEqual(disk.stat().st_mtime_ns, before)
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096))
                 self.assertEqual(env.sfdisk_writes, [])
 
     def test_failed_stage_after_growth_reports_retained_layout(self):

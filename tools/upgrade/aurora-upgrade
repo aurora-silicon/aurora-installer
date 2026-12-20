@@ -21,6 +21,7 @@ The disk operations are performed by `aurora-stub` (aurora-silicon/apfs); this
 is the user-facing command.
 """
 import argparse
+import binascii
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,7 @@ import plistlib
 import re
 import shlex
 import stat
+import struct
 import subprocess
 import sys
 import uuid
@@ -463,6 +465,71 @@ def parse_container_space(inspect_text):
 
 def _align_up(val, align):
     return ((val + align - 1) // align) * align
+
+
+def verify_growth_gpt(pt):
+    """sfdisk can silently select one of two valid, conflicting partition maps."""
+    disk, ss = pt["device"], pt["sectorsize"]
+
+    def read(lba, size):
+        data = os.pread(f.fileno(), size, lba * ss)
+        if len(data) != size:
+            raise ValueError("short read")
+        return data
+
+    def table(here, other):
+        header = bytearray(read(here, ss))
+        magic, version, length, crc, reserved = struct.unpack_from("<8sIIII", header)
+        header[16:20] = bytes(4)
+        if (magic != b"EFI PART" or version != 0x10000 or length != 92 or reserved
+                or binascii.crc32(header[:length]) != crc):
+            raise ValueError(f"invalid header at sector {here}")
+        current, alternate, first, last = struct.unpack_from("<QQQQ", header, 24)
+        if ((current, alternate) != (here, other) or (first, last) != (pt["firstlba"], pt["lastlba"])
+                or uuid.UUID(bytes_le=bytes(header[56:72])) != uuid.UUID(pt["id"])):
+            raise ValueError("header does not match the disk layout")
+        start, count, size, checksum = struct.unpack_from("<QIII", header, 72)
+        # Bound untrusted lengths before reading either array. Each copy must
+        # occupy its own reserved space, outside the usable partition range.
+        if size != 128 or not 128 <= count <= 4096:
+            raise ValueError("unsupported partition entry layout")
+        low, high = (2, first) if here == 1 else (last + 1, here)
+        if start < low or start * ss + count * size > high * ss:
+            raise ValueError("partition array outside its reserved space")
+        entries = read(start, count * size)
+        if binascii.crc32(entries) != checksum:
+            raise ValueError(f"invalid partition array at sector {start}")
+        return entries
+
+    try:
+        with open(disk, "rb", buffering=0) as f:
+            sectors, remainder = divmod(f.seek(0, os.SEEK_END), ss)
+            if remainder or sectors < 3:
+                raise ValueError("invalid disk size")
+            mbr = read(0, ss)
+            if (mbr[510:512] != b"\x55\xaa" or mbr[446] or mbr[450] != 0xee
+                    or struct.unpack_from("<II", mbr, 454) != (1, min(sectors - 1, 0xffffffff))
+                    or any(mbr[462:510])):
+                raise ValueError("invalid protective MBR")
+            entries = table(1, sectors - 1)
+            if entries != table(sectors - 1, 1):
+                raise ValueError("primary and backup partition arrays disagree")
+
+        # Bind the agreed map to the actual sfdisk snapshot used for planning.
+        actual = {}
+        prefix = disk + ("p" if disk[-1].isdigit() else "")
+        for offset in range(0, len(entries), 128):
+            kind, guid, first, last = struct.unpack_from("<16s16sQQ", entries, offset)
+            if kind != bytes(16):
+                node = prefix + str(offset // 128 + 1)
+                actual[node] = (kind, guid, first, last - first + 1)
+        expected = {p["node"]: (uuid.UUID(p["type"]).bytes_le, uuid.UUID(p["uuid"]).bytes_le,
+                                p["start"], p["size"]) for p in pt["partitions"]}
+        if actual != expected:
+            raise ValueError("partition entries differ from the proposed layout")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError) as e:
+        raise Stop(f"Cannot verify both GPT copies on {disk} ({e}). "
+                   "Keep any backups and check the partition table before retrying.") from e
 
 
 def plan_stub_growth(sfdisk_data, stub_device, target_bytes=GROW_TARGET_MB << 20):
@@ -1119,6 +1186,7 @@ class Upgrade:
         plan = plan_stub_growth(sfdisk_data, self.stub, self.grow_target_mb << 20)
         if plan["disk"] != disk:
             raise Stop(f"GPT device does not match {disk}. Nothing was changed.")
+        verify_growth_gpt(sfdisk_data["partitiontable"])
         partition_mb = (plan["old_size"] * plan["sector_size"]) >> 20
         if partition_mb > total_mb:
             raise Stop(f"{self.stub} already spans {partition_mb} MiB, but APFS reports {total_mb} MiB. "
@@ -1254,6 +1322,7 @@ class Upgrade:
             raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
         self.verify_gpt_backup(backup, dump, sync=sync)
         check_external_power(growing=True)
+        verify_growth_gpt(self.grow_layout["partitiontable"])
 
     def save_gpt_backup(self, path, dump):
         # A previous attempt can leave a valid recovery copy. Never truncate it.
@@ -1320,6 +1389,7 @@ class Upgrade:
             current = json.loads(out("sfdisk", "--json", disk))
             if current != dict(self.grow_layout, partitiontable=expected) or parent_disk_of(self.stub) != disk:
                 raise Stop("The partition table differs from the intended layout.")
+            verify_growth_gpt(expected)
             bounds = plan["new_start"] * plan["sector_size"], plan["target_bytes"]
             if kernel_extent(self.stub) != bounds:
                 raise Stop("Linux still reports a different partition offset or size.")
