@@ -176,18 +176,20 @@
       return "Aurora"
     }
 
-    /// Size and short volume group ID for the target installation so the user
-    /// can confirm the exact Startup Options volume before shutting down.
+    /// The target's size for "Pick …", plus its short volume group ID only
+    /// when another startup disk on this Mac shows the same name and size.
     public var recoveryTargetDetail: String? {
-      var parts: [String] = []
-      if let bytes = installedAuroraBytes, bytes > 0 {
-        parts.append(PlainLanguage.bytes(bytes))
-      }
-      if let uuid = recoveryAccount?.target?.groupUUID, !uuid.isEmpty {
-        parts.append("ID \(String(uuid.prefix(8)))")
-      }
-      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+      let disks = (lastHost?.diskLayout?.rows ?? [])
+        .filter { $0.hasStartupVolume && $0.id != preservedSource }
+        .map { PlainLanguage.StartupDiskName(name: $0.name, bytes: $0.bytes) }
+      return PlainLanguage.recoveryTargetDetail(
+        volumeName: recoveryTargetVolumeName, bytes: installedAuroraBytes,
+        groupUUID: recoveryAccount?.target?.groupUUID, startupDisks: disks,
+        listsTarget: layoutListsRecoveryTarget && preservedSource == nil)
     }
+    /// The inspected disk layout was read after the Recovery target was
+    /// made (a reopened installer resuming the hand-off), so it lists it.
+    private var layoutListsRecoveryTarget = false
     /// Identifies the running payload download watcher. A size change re-plans
     /// the same payload, so the download keeps going across it.
     private var prefetchID = UUID()
@@ -398,10 +400,12 @@
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
           // Nothing is fetched until the person chooses what to do.
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = partitions
         } else if recoveryAccount?.target != nil || !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
+          layoutListsRecoveryTarget = recoveryAccount?.target != nil
           phase = .existingInstallRefused(host: host)
         } else if host.supported, !environment.installationBlocked,
           let shortfall = host.spaceShortfall
@@ -410,6 +414,7 @@
           phase = .unsupported(PlainLanguage.failure(for: shortfall).on(host))
         } else if host.supported, !environment.installationBlocked {
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = .welcome(host)
         } else if let model = host.unsupportedModel {
           phase = .unsupported(PlainLanguage.unsupportedModel(model).on(host))
@@ -1520,6 +1525,7 @@
       startOverMessage = nil
       isExecuting = false
       lastHost = nil
+      layoutListsRecoveryTarget = false
       preservingStage1 = false
       planTarget = nil
       preservedSource = nil
