@@ -624,7 +624,9 @@
         }
         // A changed or partially written disk intent cannot match this header.
         let before = facts.disk.snapshot
-        let requestedLabel = try package.developerStubName ?? metadata.target().name
+        let requestedLabel =
+          try package.developerStubName
+          ?? DistributionRegistry.startupVolumeName(forPayloadName: metadata.target().name)
         guard (1...80).contains(requestedLabel.unicodeScalars.count),
           !requestedLabel.utf8.contains(UInt8(ascii: "/")),
           !requestedLabel.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
