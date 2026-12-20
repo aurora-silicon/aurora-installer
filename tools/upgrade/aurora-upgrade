@@ -21,6 +21,7 @@ The disk operations are performed by `aurora-stub` (aurora-silicon/apfs); this
 is the user-facing command.
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -31,8 +32,9 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
@@ -136,6 +138,49 @@ class StartupChanged(Stop):
 
 class StartupSwitchUncertain(Stop):
     """The initial fallback switch could not launch or read back cleanly."""
+
+
+def copy_local_media(source, snapshot, size):
+    # Reflink where possible. Holding the source descriptor alone protects
+    # against renames but still exposes both helpers to in-place changes.
+    if hasattr(fcntl, "FICLONE"):
+        try:
+            fcntl.ioctl(snapshot.fileno(), fcntl.FICLONE, source.fileno())
+            return
+        except OSError as e:
+            if e.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL):
+                raise
+    space = os.fstatvfs(snapshot.fileno())
+    if space.f_bavail * space.f_frsize < size:
+        raise OSError(errno.ENOSPC, "not enough space in /var/tmp for a private copy")
+    remaining = size
+    while remaining:
+        chunk = source.read(min(remaining, 4 << 20))
+        if not chunk:
+            raise OSError("restore file ended during copy")
+        snapshot.write(chunk)
+        remaining -= len(chunk)
+    snapshot.flush()
+
+
+def retain_local_media(path, files):
+    """Give both firmware helpers the same anonymous, read-only copy."""
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or not before.st_size:
+                raise OSError("expected a nonempty regular file")
+            with tempfile.TemporaryFile(dir="/var/tmp") as snapshot:
+                copy_local_media(source, snapshot, before.st_size)
+                os.fsync(snapshot.fileno())
+                after = os.fstat(source.fileno())
+                if (before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size
+                        or os.fstat(snapshot.fileno()).st_size != before.st_size):
+                    raise OSError("restore file changed during copy")
+                return files.enter_context(open(f"/proc/self/fd/{snapshot.fileno()}", "rb"))
+    except OSError as e:
+        raise Stop(f"Cannot retain local restore file {path}: {e}. Check the file and free space "
+                   "in /var/tmp. No upgrade started.") from e
 
 
 def restore_release():
@@ -772,6 +817,7 @@ class Upgrade:
         self.basesystem = a.basesystem
         self.ipsw = a.ipsw
         self.release = None
+        self.media_fds = {}
         self.backups = a.backup_dir
         self.requested_fallback = a.fallback
         self.stage_only = a.stage_only
@@ -949,8 +995,8 @@ class Upgrade:
         except FileNotFoundError:
             pass
 
-    def run_helper(self, cmd, **kw):
-        return subprocess.run(cmd, pass_fds=self.writer_fds, **kw)
+    def run_helper(self, cmd, *, extra_fds=(), **kw):
+        return subprocess.run(cmd, pass_fds=self.writer_fds + extra_fds, **kw)
 
     def run(self, command, *more, **kw):
         sys.stdout.flush()
@@ -1036,20 +1082,27 @@ class Upgrade:
         if self.release is None:
             self.release = restore_release()
         build, url = self.release
-        args = ["--firmware", TARGET, "--build", build, "--ipsw", url if self.ipsw is None else self.ipsw]
+
+        def media_path(option, original):
+            fd = self.media_fds.get(option)
+            return original if fd is None else f"/proc/self/fd/{fd}"
+
+        ipsw = url if self.ipsw is None else media_path("--ipsw", self.ipsw)
+        args = ["--firmware", TARGET, "--build", build, "--ipsw", ipsw]
         if self.basesystem:
-            args += ["--basesystem", self.basesystem]
+            args += ["--basesystem", media_path("--basesystem", self.basesystem)]
         return args
 
     def check_media(self):
         args = self.restore_args()
         print(f"Checking the restore image for macOS {TARGET} ({self.release[0]}) ...")
-        if self.run("check-firmware", *args):
+        if self.run("check-firmware", *args, extra_fds=tuple(self.media_fds.values())):
             raise Stop("Could not verify the restore image. Check the error above. "
                        "If check-firmware is unknown, update aurora-stub. Nothing was changed.")
 
     def firmware(self, *more):
-        return self.run("update-firmware", *more, "--personalize", *self.restore_args())
+        return self.run("update-firmware", *more, "--personalize", *self.restore_args(),
+                        extra_fds=tuple(self.media_fds.values()))
 
     def check(self):
         self.check_upgrade_record()
@@ -1641,6 +1694,15 @@ class Upgrade:
 
     def upgrade(self):
         self.check()
+        with ExitStack() as files:
+            files.callback(self.media_fds.clear)
+            if self.ipsw is not None and "://" not in self.ipsw:
+                self.media_fds["--ipsw"] = retain_local_media(self.ipsw, files).fileno()
+            if self.basesystem:
+                self.media_fds["--basesystem"] = retain_local_media(self.basesystem, files).fileno()
+            return self.stage_upgrade()
+
+    def stage_upgrade(self):
         self.check_media()
         self.confirm()
         self.check_upgrade_record()
