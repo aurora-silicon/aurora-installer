@@ -1158,5 +1158,74 @@
         FileManager.default.fileExists(atPath: directory.appendingPathComponent(temporary).path))
       XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("resumed")), bytes)
     }
+
+    func testSharedPendingFetchSurvivesCancellingOneWaiter() async throws {
+      actor ControlledSource: FirmwareRangeReading {
+        nonisolated let sizeBytes: Int = 262_144
+        let payload = Data(repeating: 0x5a, count: 65_536)
+        private var reads = 0
+        private var startedWaiter: CheckedContinuation<Void, Never>?
+        private var releaseWaiter: CheckedContinuation<Void, Error>?
+        private var hasStarted = false
+        private var isReleased = false
+
+        func read(offset _: Int, count _: Int) async throws -> Data {
+          reads += 1
+          hasStarted = true
+          startedWaiter?.resume()
+          startedWaiter = nil
+          if !isReleased {
+            try await withTaskCancellationHandler {
+              try await withCheckedThrowingContinuation { continuation in
+                releaseWaiter = continuation
+              }
+            } onCancel: {
+              Task { await self.cancelPending() }
+            }
+          }
+          try Task.checkCancellation()
+          return payload
+        }
+
+        private func cancelPending() {
+          releaseWaiter?.resume(throwing: CancellationError())
+          releaseWaiter = nil
+        }
+
+        func waitUntilStarted() async {
+          if hasStarted { return }
+          await withCheckedContinuation { continuation in
+            startedWaiter = continuation
+          }
+        }
+
+        func release() {
+          isReleased = true
+          releaseWaiter?.resume()
+          releaseWaiter = nil
+        }
+
+        func readCount() -> Int { reads }
+      }
+
+      let directory = try root()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let source = ControlledSource()
+      let location = directory.appendingPathComponent("cache")
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: Data("shared-waiter".utf8))
+      let waiter1 = Task { try await cache.read(offset: 0, count: 65_536) }
+      await source.waitUntilStarted()
+      let waiter2 = Task { try await cache.read(offset: 0, count: 65_536) }
+      try await Task.sleep(for: .milliseconds(50))
+      waiter1.cancel()
+      try await Task.sleep(for: .milliseconds(20))
+      await source.release()
+      let result = try await waiter2.value
+      _ = try? await waiter1.value
+      XCTAssertEqual(result, Data(repeating: 0x5a, count: 65_536))
+      let reads = await source.readCount()
+      XCTAssertEqual(reads, 1)
+    }
   }
 #endif
