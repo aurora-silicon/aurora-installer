@@ -429,8 +429,9 @@
       let archive = try await IPSWArchive.open(RecordingRangeSource(bytes: ipsw.archive))
       let recovery = try XCTUnwrap(archive.members.first { $0.name == "recovery.dmg" })
 
-      let prefix = try XCTUnwrap(
-        await NativeStubAEAAnchor.readAuthenticatedPrefix(of: recovery, from: archive))
+      let rawPrefix = try await NativeStubAEAAnchor.readAuthenticatedPrefix(
+        of: recovery, from: archive)
+      let prefix = try XCTUnwrap(rawPrefix)
       XCTAssertEqual(prefix.count, NativeStubAEAAnchor.fixedPrefixOverhead + 16)
 
       let local = root.appendingPathComponent("prefetched.aea")
