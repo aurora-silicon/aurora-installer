@@ -1693,6 +1693,43 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(env.journal.read_bytes(), b"\xff")
                 self.assertEqual(env.events, [])
 
+    def test_failed_status_does_not_send_user_back_to_incompatible_helper(self):
+        for mode in (["--check"], [], ["--cancel"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                record = env.tmp / f"{CONTAINER}.upgrade-state.json"
+                record.write_bytes(b'{"policy_mode":"newer"}')
+                env.journal.write_bytes(b"pending step")
+                original = env.fake_run
+
+                def report(cmd, **kwargs):
+                    if cmd[1] != "upgrade-stub":
+                        return original(cmd, **kwargs)
+                    self.assertEqual(cmd[2], "--status")
+                    self.assertTrue(kwargs["capture_output"])
+                    result = subprocess_result(
+                        1, "journal: the last step was interrupted; a run with --commit settles it\n"
+                    )
+                    result.stderr = "unsupported policy mode"
+                    return result
+
+                env.fake_run = report
+                with self.assertRaises(UG.Stop) as error:
+                    self._run(env, mode)
+                message = str(error.exception)
+                self.assertIn(str(record), message)
+                self.assertIn("journal reports an interrupted step", message)
+                self.assertIn("helper that started", message)
+                self.assertIn("compatible newer", message)
+                self.assertIn("Do not restart or roll back", message)
+                self.assertNotIn("sudo aurora-stub", message)
+                self.assertNotIn("--commit", message)
+                self.assertNotIn("--cancel", message)
+                self.assertEqual(record.read_bytes(), b'{"policy_mode":"newer"}')
+                self.assertEqual(env.journal.read_bytes(), b"pending step")
+                self.assertFalse(env.backup_dir.exists())
+                self.assertEqual(env.events, [])
+
     def test_unified_upgrade_owns_the_journal_until_finalized(self):
         for mode in ([], ["--check"], ["--stage-only"], ["--cancel"]):
             for case in ("preflight", "backed-up", "staged", "policy-reset", "policy-commit-ambiguous",
@@ -1735,8 +1772,13 @@ class FlowTests(unittest.TestCase):
 
                     env.fake_run = report
                     with mock.patch.object(UG.Upgrade, "confirm") as confirm:
-                        with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status"):
+                        with self.assertRaisesRegex(UG.Stop, "upgrade-stub --status") as error:
                             self._run(env, mode)
+                        if case in ("unknown-helper", "unreadable"):
+                            self.assertNotIn("sudo aurora-stub", str(error.exception))
+                            self.assertNotIn("interrupted step", str(error.exception))
+                        elif case == "preflight":
+                            self.assertIn("sudo aurora-stub upgrade-stub --status", str(error.exception))
                         confirm.assert_not_called()
                     self.assertEqual(len(seen), 1)
                     self.assertEqual(record.read_text(), "record")
