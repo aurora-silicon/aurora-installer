@@ -35,7 +35,9 @@ import Foundation
   static let systemUUID = "22222222-2222-4222-8222-222222222222"
   static let prebootUUID = "33333333-3333-4333-8333-333333333333"
   static let recoveryUUID = "44444444-4444-4444-8444-444444444444"
-  static let groupUUID = "55555555-5555-4555-8555-555555555555"
+  // APFS names a group made with `-groupWith` after its Data volume.
+  static let groupUUID = dataUUID
+  static let otherGroupUUID = "55555555-5555-4555-8555-555555555555"
   static let optionalUUID = "66666666-6666-4666-8666-666666666666"
   static let pin = FreshStartupPin(
     sourceBytes: 1234, manifestSHA256: String(repeating: "a", count: 64), build: "26B123",
@@ -156,7 +158,7 @@ import Foundation
         plan,
         layout: layout([
           volume(dataUUID, "Aurora - Data", ["Data"], group: groupUUID),
-          volume(systemUUID, "Aurora", ["System"], group: dataUUID),
+          volume(systemUUID, "Aurora", ["System"], group: otherGroupUUID),
         ]))
     }
     refuses("wrong Data name") {
@@ -224,8 +226,8 @@ import Foundation
       _ = try FreshStartupContainer.reconcile(
         &mismatch, plan: plan,
         layout: layout([
-          volume(dataUUID, "Aurora - Data", ["Data"], group: dataUUID),
-          volume(systemUUID, "Aurora", ["System"], group: dataUUID),
+          volume(dataUUID, "Aurora - Data", ["Data"], group: otherGroupUUID),
+          volume(systemUUID, "Aurora", ["System"], group: otherGroupUUID),
         ]))
     }
     refuses("journal of another plan") {
