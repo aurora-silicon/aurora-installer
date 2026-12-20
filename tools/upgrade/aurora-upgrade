@@ -1440,6 +1440,8 @@ class Upgrade:
             f'    After shutdown, hold power again and select "{self.name}" to enroll the\n'
             "    bootloader. Each visit may require the Mac owner's password."
         )
+        # Restore media checks can outlast the initial free space estimate.
+        self.check_backup_space()
         print(WARNING_BASE.format(
             recovery_note=recovery_note,
             name=self.name,
