@@ -9,6 +9,9 @@
     /// Refuses, before the first disk change, a stage macOS lacks the free
     /// space for. Throws `MacOSFreeSpaceShortfall` with the stage's needs.
     func requireStagingSpace(journal: URL) throws
+    /// Same pre-disk-change check plus additional headroom required on the
+    /// staging volume (for example, a deferred payload downloading in parallel).
+    func requireStagingSpace(journal: URL, additionalBytes: UInt64) throws
     /// Refuses, before the first disk change, a stub too small for the padded
     /// Stage 1 Recovery enrolls there.
     func requireRoom(forExpandedStage1 bytes: UInt64) throws
@@ -19,6 +22,9 @@
   extension NativeStubFilesExecuting {
     var firmwarePlan: NativeStubFilePlan? { nil }
     func requireStagingSpace(journal: URL) throws {}
+    func requireStagingSpace(journal: URL, additionalBytes: UInt64) throws {
+      try requireStagingSpace(journal: journal)
+    }
     func requireRoom(forExpandedStage1 bytes: UInt64) throws {}
   }
 
@@ -229,32 +235,40 @@
     }
 
     func requireStagingSpace(journal: URL) throws {
-      guard let staging else { return }
-      let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
-      let saved = try file.readJournal()
-      let checkpoints =
-        saved.isEmpty
-        ? []
-        : try AppleInstallerTrustCore().validateEngineTranscript(saved).checkpoints.map(
-          \.identifier)
-      var pending: UInt64 = 0
-      if approved.candidateKind == "resize" {
-        let snapshot = try platform.environment.snapshot()
-        pending = Self.pendingShrinkBytes(
-          kind: approved.candidateKind,
-          source: snapshot.partitions.first { $0.identifier == approved.sourceIdentifier },
-          macOSStoreUUID: snapshot.macOSStoreUUID, offsetBytes: approved.offsetBytes,
-          lengthBytes: approved.lengthBytes)
+      try requireStagingSpace(journal: journal, additionalBytes: 0)
+    }
+
+    func requireStagingSpace(journal: URL, additionalBytes: UInt64) throws {
+      var baseRequired: UInt64 = 0
+      if let staging {
+        let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
+        let saved = try file.readJournal()
+        let checkpoints =
+          saved.isEmpty
+          ? []
+          : try AppleInstallerTrustCore().validateEngineTranscript(saved).checkpoints.map(
+            \.identifier)
+        var pending: UInt64 = 0
+        if approved.candidateKind == "resize" {
+          let snapshot = try platform.environment.snapshot()
+          pending = Self.pendingShrinkBytes(
+            kind: approved.candidateKind,
+            source: snapshot.partitions.first { $0.identifier == approved.sourceIdentifier },
+            macOSStoreUUID: snapshot.macOSStoreUUID, offsetBytes: approved.offsetBytes,
+            lengthBytes: approved.lengthBytes)
+        }
+        baseRequired =
+          Self.stagingFreeBytes(
+            staging.requiredFreeBytes, checkpoints: checkpoints, pendingShrink: pending) ?? 0
       }
-      guard
-        let required = Self.stagingFreeBytes(
-          staging.requiredFreeBytes, checkpoints: checkpoints, pendingShrink: pending)
-      else { return }
+      let (required, overflow) = baseRequired.addingReportingOverflow(additionalBytes)
+      let totalRequired = overflow ? UInt64.max : required
+      guard totalRequired > 0 else { return }
       guard let free = freeBytes(package.packageURL.deletingLastPathComponent()) else {
         throw NativeStubFileError.freeSpaceUnavailable
       }
-      guard free >= required else {
-        throw MacOSFreeSpaceShortfall(requiredBytes: required, availableBytes: free)
+      guard free >= totalRequired else {
+        throw MacOSFreeSpaceShortfall(requiredBytes: totalRequired, availableBytes: free)
       }
     }
 

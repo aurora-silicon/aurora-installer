@@ -235,11 +235,33 @@
       return retrySheet
     }
 
+    /// Whether the current prefetch state allows starting `plan`. Fresh
+    /// installs in environments that support parallel helper-side downloads
+    /// can start while the OS image is still downloading so disk preparation
+    /// and firmware staging overlap the download.
+    public func canStartWithCurrentPrefetch(for plan: PlanDisplay) -> Bool {
+      if prefetchState == .verified {
+        return true
+      }
+      guard environment.supportsParallelPayloadDownload,
+        !plan.preservesStage1,
+        !plan.updatesBootLoader
+      else {
+        return false
+      }
+      switch prefetchState {
+      case .failed, .cancelled, .waitingForUnmeteredNetwork, .paused:
+        return false
+      case .idle, .downloading, .verifying, .verified:
+        return true
+      }
+    }
+
     /// Preserved verbatim from `canStartInstallation`: every conjunct still has
     /// to hold, even though the phase machine already makes some of them
     /// structurally impossible to violate.
     public var canStartInstallation: Bool {
-      guard case .awaitingInstall(_, let helper, _) = phase else {
+      guard case .awaitingInstall(let plan, let helper, _) = phase else {
         return false
       }
       return !environment.installationBlocked
@@ -248,7 +270,7 @@
         && environment.engineSupported
         && environment.hasApprovedPlan
         && helper.isReady
-        && prefetchState == .verified
+        && canStartWithCurrentPrefetch(for: plan)
     }
 
     /// Preserved verbatim from `canRetryRecoveryAuthorization`.
@@ -1000,7 +1022,17 @@
         beginInstallingIfNeeded()
         // Recovery retry revalidates the original helper-owned package. A
         // reopened app has no download to wait for and must not start one.
-        if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
+        // Fresh installs with parallel helper download hand off any verified
+        // parts so disk preparation overlaps the remaining download.
+        let defersPayloadToHelper =
+          context.kind == .install
+          && plan.map({ canStartWithCurrentPrefetch(for: $0) && prefetchState != .verified })
+            == true
+        if defersPayloadToHelper {
+          // Stop watching before handing off to the helper, so pausing the
+          // app-side prefetch does not mark the UI download state as failed.
+          forgetPrefetchWatcher()
+        } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
           try await environment.waitUntilPayloadVerified()
           prefetchState = .verified
         }
@@ -1112,6 +1144,9 @@
             helper: helper,
             sheet: .presented(rejected)
           )
+          if prefetchState != .verified {
+            startPrefetchIfNeeded()
+          }
         } else {
           retrySheet = .presented(rejected)
           phase = .failed(
