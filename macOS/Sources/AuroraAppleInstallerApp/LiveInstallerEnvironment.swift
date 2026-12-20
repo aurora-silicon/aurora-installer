@@ -1368,7 +1368,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
             if prefetchedRecovery == nil {
               await StubPrefetchOrchestrator.shared.pauseForInstall()
             }
-            try await coordinator.execute(
+            return try await coordinator.execute(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1381,7 +1381,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
-            try await coordinator.retryRecoveryAuthorization(
+            return try await coordinator.retryRecoveryAuthorization(
               prepared,
               approval: approval,
               configuration: configuration,
