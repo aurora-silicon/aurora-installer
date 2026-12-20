@@ -135,7 +135,8 @@ cp --sparse=always "$luks" "$luks_systemd"
 # x86 QEMU has no Apple device tree. Supply only the synthetic /chosen path;
 # the installed hooks still choose the disk, ESP and root themselves.
 prefix=$work/runtime
-make -s -C "$here" install PREFIX="$prefix" PYTHON="$(command -v python3)"
+make -s -C "$here" install PREFIX="$prefix" SYSCONFDIR="$work/sysconfig" \
+  PYTHON="$(command -v python3)"
 # The disposable integration fixture exercises the feature as it behaves once
 # the production Remove macOS gate is enabled.
 sed -i 's/^REMOVE_MACOS_ENABLED = False$/REMOVE_MACOS_ENABLED = True/' \

@@ -3,10 +3,16 @@
 
 aurora_whole_disk_initramfs() {
   local rc line
+  if [[ -e /run/aurora-whole-disk/initramfs-fatal ]]; then
+    IFS= read -r rc < /run/aurora-whole-disk/initramfs-fatal || rc=4
+    [[ $rc =~ ^[0-9]+$ ]] || rc=4
+    return "$rc"
+  fi
   [[ ! -e /run/aurora-whole-disk/initramfs-ran ]] || return 0
-  # A real attempt is not repeated at pre-mount. A clean failure clears the
-  # active attempt marker so the booted fallback can count it; rc 5 means the
-  # ESP was not visible yet, so pre-mount gets one retry.
+  # A real attempt is not repeated at pre-mount. A controlled refusal (rc 2)
+  # clears the active attempt marker so the booted fallback can count it; rc 5
+  # means the ESP was not visible yet, so pre-mount gets one retry. Any other
+  # failure is fatal and its status is replayed if a later hook pass runs.
   [[ ! -e /run/aurora-whole-disk/initramfs-attempted ]] || return 0
   [[ ! -e /run/aurora-whole-disk/initramfs-hook-ran ]] || return 0
   # The pre-mount hook is too late for LUKS: cryptsetup can start at coldplug.
@@ -50,12 +56,13 @@ aurora_whole_disk_initramfs() {
     rm -f /run/aurora-whole-disk/initramfs-attempted \
       /run/aurora-whole-disk/initramfs-hook-ran
     return 0
-  elif (( rc == 3 || rc == 4 )); then
-    return "$rc"
   elif (( rc == 0 )); then
     : > /run/aurora-whole-disk/initramfs-ran
-  else
+  elif (( rc == 2 )); then
     rm -f /run/aurora-whole-disk/initramfs-attempted
+  else
+    printf '%s\n' "$rc" > /run/aurora-whole-disk/initramfs-fatal || :
+    return "$rc"
   fi
   return 0
 }

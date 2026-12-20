@@ -1498,6 +1498,7 @@ exit "${FAKE_RC:-0}"
         vmtest = os.path.join(HERE, "..", "tools", "whole-disk", "vm-test.sh")
         with open(vmtest) as f:
             text = f.read()
+        self.assertIn('SYSCONFDIR="$work/sysconfig"', text)
         block = text.split("cat > \"$work/hook-probe.sh\" <<'SH'\n", 1)[1].split(
             "\nSH\n", 1)[0]
         with tempfile.TemporaryDirectory() as d:
@@ -1534,6 +1535,20 @@ exit "${FAKE_RC:-0}"
         self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
         with open(counter) as f:
             self.assertEqual(f.read().strip(), "1")
+
+    def test_hook_replays_fatal_statuses_without_repeating(self):
+        for code in ("3", "4", "137"):
+            with self.subTest(rc=code):
+                hook, run_dir, counter, env, _ = self.hook_fixture()
+                env["FAKE_RC"] = code
+                for _ in range(2):
+                    result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(code), result.stdout + result.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
+                with open(os.path.join(run_dir, "initramfs-fatal")) as f:
+                    self.assertEqual(f.read().strip(), code)
+                self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
 
     def test_hook_retries_not_ready_once_before_mount(self):
         hook, run_dir, counter, env, _ = self.hook_fixture()
