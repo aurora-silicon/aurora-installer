@@ -93,6 +93,8 @@ CHUNK = 4 * MIB
 RUN_DIR = "/run/aurora-whole-disk"
 INITRAMFS_ATTEMPTED = "initramfs-attempted"
 FALLBACK_BOOTS = 2
+ESP_PROBE_SECONDS = 8.0
+ESP_PROBE_INTERVAL = 0.1
 # Optional: a command `move` and `claim` start as `<command> PERCENT TEXT` to
 # show how far they are (a boot splash, say). PERCENT is 0-100, or empty when
 # the step has no measure. Unset, nothing is started.
@@ -1912,23 +1914,33 @@ def initramfs_esp(uuid):
     link = f"/dev/disk/by-partuuid/{uuid.lower()}"
     if os.path.exists(link):
         return os.path.realpath(link)
-    # The pre-udev hook can run before by-partuuid links exist. Look once at
-    # the kernel's block devices without waiting; pre-mount runs after udev.
-    try:
-        names = os.listdir("/sys/class/block")
-    except OSError as e:
-        raise NotReady(f"The EFI partition isn't visible yet ({e}); retrying before mount.")
-    for name in sorted(names):
-        if not os.path.exists(f"/sys/class/block/{name}/partition"):
-            continue
-        node = f"/dev/{name}"
-        if not os.path.exists(node):
-            continue
-        uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
-                  check=False).strip()
-        if uid.upper() == uuid.upper():
-            return node
-    raise NotReady("The EFI partition isn't visible yet; retrying before mount.")
+    # The pre-udev hook runs before udev creates by-partuuid links. Apple NVMe
+    # probing is asynchronous, so poll the kernel's block devices briefly here;
+    # waiting for pre-mount is too late once coldplug has opened a LUKS root.
+    deadline = time.monotonic() + ESP_PROBE_SECONDS
+    list_error = None
+    while True:
+        try:
+            names = os.listdir("/sys/class/block")
+            list_error = None
+        except OSError as e:
+            names = []
+            list_error = e
+        for name in sorted(names):
+            if not os.path.exists(f"/sys/class/block/{name}/partition"):
+                continue
+            node = f"/dev/{name}"
+            if not os.path.exists(node):
+                continue
+            uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
+                      check=False).strip()
+            if uid.upper() == uuid.upper():
+                return node
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = f" ({list_error})" if list_error else ""
+            raise NotReady(f"The EFI partition isn't visible yet{detail}; retrying before mount.")
+        time.sleep(min(ESP_PROBE_INTERVAL, remaining))
 
 
 def initramfs_filesystem(node):
