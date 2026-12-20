@@ -340,13 +340,16 @@ enum RecoveryActions {
     try check(inRecovery && geteuid() == 0, "Open Aurora Installer in its paired Recovery.")
     try verifyVolume()
   }
-  static func esp() throws -> URL {
+  static func esp(mountIfNeeded: Bool = true) throws -> URL {
     var info = try disk(espUUID)
     try check(
       (info["DiskUUID"] as? String)?.uppercased() == espUUID
         && (info["Content"] as? String) == "EFI",
       "The startup partition does not match this installation.")
     if (info["MountPoint"] as? String)?.isEmpty != false {
+      guard mountIfNeeded else {
+        throw RecoveryFailure(message: "The startup partition is not mounted.")
+      }
       try run("/usr/sbin/diskutil", ["mount", espUUID])
       info = try disk(espUUID)
     }
@@ -1389,11 +1392,14 @@ extension RecoveryActions {
   /// The Recovery timing log, kept on the stub with the setup state and on the
   /// startup partition, where Linux and a later installer run can read it
   /// without APFS. Best effort: a timing log never stops setup.
+  /// When `mountESP` is false (such as on the failure path), the ESP copy is
+  /// written only if the ESP is already mounted, so logging never mounts the
+  /// ESP read-write on its own.
   static let timingESPPath = "aurora/logs/recovery-timing.log"
-  static func saveTiming() {
+  static func saveTiming(mountESP: Bool = true) {
     guard inRecovery else { return }
     RecoveryTiming.shared.save(to: state.appendingPathComponent("timing.log"))
-    if let espRoot = try? esp() {
+    if let espRoot = try? esp(mountIfNeeded: mountESP) {
       RecoveryTiming.shared.save(to: espRoot.appendingPathComponent(timingESPPath))
     }
   }

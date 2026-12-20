@@ -103,9 +103,11 @@
       // before each image is checked or written.
       try platform.disks.verifySourceOwner(package, authorization, sourceBootstrap, baseline)
       let verify: @Sendable (RemovalPartition) throws -> Void = { partition in
+        // Read from diskutil: an image is written to the partition next.
         guard
           NativeUpdateVolumeAdmission.matches(
-            try self.platform.disks.snapshot(), recorded: baseline, stubStoreUUID: receipt.stubUUID)
+            try DiskLayoutCache.fresh { try self.platform.disks.snapshot() },
+            recorded: baseline, stubStoreUUID: receipt.stubUUID)
         else {
           throw NativeOSPartitionError.changedLayout
         }

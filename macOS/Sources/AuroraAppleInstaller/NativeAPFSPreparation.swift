@@ -652,7 +652,10 @@
         try requireSourceOwner(
           file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: false,
           layout: before)
-        guard try platform.snapshot() == before else { throw NativeAPFSError.changedLayout }
+        // Read from diskutil: the container is resized from this layout.
+        guard try DiskLayoutCache.fresh({ try platform.snapshot() }) == before else {
+          throw NativeAPFSError.changedLayout
+        }
         try file.append(
           type: "event",
           payload: [

@@ -139,6 +139,8 @@
           let exited = DispatchSemaphore(value: 0)
           process.terminationHandler = { _ in exited.signal() }
           try Task.checkCancellation()
+          let change = DiskLayoutCache.shared.starting(executable, arguments)
+          defer { change?.finish() }
           let log = InstallerProcessLog.begin(executable, arguments)
           do { try process.run() } catch {
             log?.failed("Couldn't start")
@@ -302,9 +304,11 @@
         }
         let predecessor = created.last ?? stub
         try platform.disks.verifyPartition(predecessor, current.disk)
+        // Read from diskutil: the partition is added after this layout.
         guard
           NativeUpdateVolumeAdmission.matches(
-            try platform.disks.snapshot(), recorded: current, stubStoreUUID: stub.uuid)
+            try DiskLayoutCache.fresh { try platform.disks.snapshot() }, recorded: current,
+            stubStoreUUID: stub.uuid)
         else {
           throw NativeOSPartitionError.changedLayout
         }

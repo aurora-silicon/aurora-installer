@@ -262,6 +262,20 @@
       taskBuffer ?? lock.withLock { processWide }
     }
 
+    /// The task's log and secrets, for work it hands to threads that don't
+    /// inherit task-local values, such as `DispatchQueue.concurrentPerform`.
+    struct Carried: Sendable {
+      let buffer: InstallerLogBuffer?
+      let secrets: [Data]
+      func run<T>(_ body: () throws -> T) rethrows -> T {
+        try InstallerLog.$taskBuffer.withValue(buffer) {
+          try InstallerLog.$secrets.withValue(secrets, operation: body)
+        }
+      }
+    }
+
+    static func carried() -> Carried { Carried(buffer: taskBuffer, secrets: secrets) }
+
     /// Runs `body` with its lines, and the firmware transfers it makes, going
     /// to `buffer`, without `secrets` in any of them.
     public static func logging<T>(
