@@ -20,6 +20,10 @@
     /// Whether a volume mounted at this directory is one Finder, Spotlight
     /// and the Trash can reach. Fixtures mount nothing, so they say no.
     var mountIsBrowsable: @Sendable (URL) -> Bool = { _ in false }
+    /// Whether `disk("/")` answers from the first read in this process
+    /// (`RunningSystemInfo`). Its readers use only the running system's
+    /// volume group and container, which can't change while macOS runs.
+    var keepsRunningSystem = false
     /// The account's own short name for the name the person typed.
     /// OpenDirectory matches names without regard to case and accepts an
     /// account's aliases, so "Mina" signs in as "mina"; macOS keys its
@@ -34,7 +38,11 @@
 
     static var live: Self {
       Self(
-        snapshot: { try MacRemovalDiskOperator().snapshot(maximumPartitions: 4096) },
+        snapshot: {
+          var disks = MacRemovalDiskOperator()
+          disks.layoutCache = .shared
+          return try disks.snapshot(maximumPartitions: 4096)
+        },
         device: { try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier },
         command: { try InstallerLoggedCommand.checked($0, $1) },
         ownerUUID: { name in
@@ -51,6 +59,7 @@
         sourcePrebootMount: URL(fileURLWithPath: "/System/Volumes/Preboot"),
         verifyMount: NativeHandoffFileTree.verifyVolumeRoot,
         mountIsBrowsable: NativeHandoffMounts.isBrowsable,
+        keepsRunningSystem: true,
         ownerName: { name in
           guard let recordName = try localUser(name, attributes: []).recordName,
             !recordName.isEmpty
@@ -70,7 +79,17 @@
     }
 
     func plist(_ arguments: [String]) throws -> [String: Any] {
-      let output = try query?(arguments) ?? command("/usr/sbin/diskutil", arguments)
+      try Self.dictionary(try query?(arguments) ?? command("/usr/sbin/diskutil", arguments))
+    }
+    func disk(_ identifier: String) throws -> [String: Any] {
+      let arguments = ["info", "-plist", identifier]
+      guard keepsRunningSystem, identifier == "/" else { return try plist(arguments) }
+      return try Self.dictionary(
+        RunningSystemInfo.read {
+          try query?(arguments) ?? command("/usr/sbin/diskutil", arguments)
+        })
+    }
+    private static func dictionary(_ output: Data) throws -> [String: Any] {
       guard
         let value = try PropertyListSerialization.propertyList(from: output, format: nil)
           as? [String: Any]
@@ -79,9 +98,24 @@
       }
       return value
     }
-    func disk(_ identifier: String) throws -> [String: Any] {
-      try plist(["info", "-plist", identifier])
+  }
+
+  /// `diskutil info -plist /`, read once per process for
+  /// `NativeHandoffEnvironment.keepsRunningSystem`. The owner check used to
+  /// read it three times a step.
+  enum RunningSystemInfo {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kept: Data?
+
+    static func read(_ query: () throws -> Data) throws -> Data {
+      if let kept = lock.withLock({ kept }) { return kept }
+      let data = try query()
+      lock.withLock { kept = kept ?? data }
+      return data
     }
+
+    /// For tests.
+    static func forget() { lock.withLock { kept = nil } }
   }
 
   final class NativeHandoffMounts: @unchecked Sendable {
@@ -361,7 +395,8 @@
     func select(_ prepared: NativePreparedRecoveryHandoff, authorization: MachineOwnerAuthorization)
       throws
     {
-      _ = try prepared.evidence.requireLayout(environment.snapshot())
+      // Read from diskutil: the startup disk is chosen from this layout.
+      _ = try prepared.evidence.requireLayout(DiskLayoutCache.fresh { try environment.snapshot() })
       let info = try environment.disk(prepared.systemIdentifier)
       guard (info["VolumeUUID"] as? String)?.uppercased() == prepared.target.systemUUID,
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == prepared.target.groupUUID,
