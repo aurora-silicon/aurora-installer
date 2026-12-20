@@ -790,6 +790,41 @@ class Initramfs(unittest.TestCase):
         self.assertIn("handed off to userland", message)
         self.assertEqual(self.edits, [])
 
+    def test_hook_failed_attempt_clears_stamp_and_does_not_repeat(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake = os.path.join(root, "aurora-whole-disk")
+            counter = os.path.join(root, "calls")
+            run_dir = os.path.join(root, "run")
+            with open(fake, "w") as f:
+                f.write("""#!/bin/bash
+count=0
+[[ -f $COUNTER ]] && count=$(cat "$COUNTER")
+count=$((count + 1))
+printf '%s\n' "$count" > "$COUNTER"
+exit 2
+""")
+            os.chmod(fake, 0o755)
+            module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                                  "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+            with open(module) as f:
+                script = f.read()
+            script = script.replace("/usr/bin/aurora-whole-disk", fake)
+            script = script.replace("/run/aurora-whole-disk", run_dir)
+            script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
+            script = script.replace("/dev/kmsg", "/dev/null")
+            hook = os.path.join(root, "hook.sh")
+            with open(hook, "w") as f:
+                f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
+            env = dict(os.environ, COUNTER=counter)
+            for _ in range(2):
+                result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            with open(counter) as f:
+                self.assertEqual(f.read().strip(), "1")
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-hook-ran")))
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
     def test_luks_growth_is_pending_until_mounted_root_is_grown(self):
         with mock.patch.object(wd, "initramfs_filesystem", return_value="crypto_LUKS"):
             with mock.patch.object(wd, "test_stop", side_effect=lambda point: (

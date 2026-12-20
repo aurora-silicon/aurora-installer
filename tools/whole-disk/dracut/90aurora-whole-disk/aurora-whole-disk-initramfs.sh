@@ -6,6 +6,10 @@
 aurora_whole_disk_initramfs() {
   local output rc line
   [[ ! -e /run/aurora-whole-disk/initramfs-ran ]] || return 0
+  # A real attempt is not repeated at pre-mount. A non-fatal failure clears
+  # the active attempt marker so the booted fallback can count it.
+  [[ ! -e /run/aurora-whole-disk/initramfs-attempted ]] || return 0
+  [[ ! -e /run/aurora-whole-disk/initramfs-hook-ran ]] || return 0
   # The pre-mount hook is too late for LUKS: cryptsetup can start at coldplug.
   if [[ -e /proc/device-tree/chosen/aurora,efi-system-partition ||
         -e /proc/device-tree/chosen/asahi,efi-system-partition ]]; then
@@ -13,6 +17,7 @@ aurora_whole_disk_initramfs() {
   fi
   mkdir -p /run/aurora-whole-disk
   : > /run/aurora-whole-disk/initramfs-attempted
+  : > /run/aurora-whole-disk/initramfs-hook-ran
   rc=0
   output=$(LC_ALL=C /usr/bin/aurora-whole-disk initramfs --yes 2>&1) || rc=$?
   while IFS= read -r line; do
@@ -25,6 +30,8 @@ aurora_whole_disk_initramfs() {
     return "$rc"
   elif (( rc == 0 )); then
     : > /run/aurora-whole-disk/initramfs-ran
+  else
+    rm -f /run/aurora-whole-disk/initramfs-attempted
   fi
   return 0
 }
