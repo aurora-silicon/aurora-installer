@@ -577,7 +577,7 @@ struct FreshPayloadPlan {
       dirFD = nextFD
     }
     let leaf = parts.last!
-    let fd = openat(dirFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let fd = openat(dirFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     if fd < 0 {
       if !required && errno == ENOENT { return nil }
       throw FreshPayloadRefusal.refuse("The vendor firmware file \(relative) can’t be read.")
