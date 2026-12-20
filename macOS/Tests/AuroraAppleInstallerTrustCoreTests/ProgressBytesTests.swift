@@ -7,7 +7,12 @@
     func testNothingDownloadedYet() {
       XCTAssertEqual(ProgressBytes.text(completed: 0, total: 5_300_000_000), "0 MB of 5.3 GB")
       XCTAssertEqual(ProgressBytes.text(completed: 640_000, total: 5_300_000_000), "0 MB of 5.3 GB")
-      XCTAssertEqual(ProgressBytes.text(completed: 0, total: 0), "0 bytes of 0 bytes")
+    }
+
+    func testUnknownTotalShowsOnlyTheDownloadedAmount() {
+      XCTAssertEqual(ProgressBytes.text(completed: 0, total: 0), "0 bytes")
+      XCTAssertEqual(ProgressBytes.text(completed: 120_000_000, total: 0), "120 MB")
+      XCTAssertEqual(ProgressBytes.text(completed: 1_590_000_000, total: 0), "1.5 GB")
     }
 
     func testUnderAGigabyteReadsInWholeMegabytes() {
