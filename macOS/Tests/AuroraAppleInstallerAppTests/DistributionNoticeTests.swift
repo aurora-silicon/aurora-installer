@@ -58,11 +58,15 @@
       let brand = try FileManager.default.contentsOfDirectory(
         atPath: resources.appendingPathComponent("BrandSources").path)
       XCTAssertEqual(brand, ["manifest.json"])
-      // Startup volumes are Aurora's product branding: no project's mark.
+      // A startup volume shows the logo of the distribution it holds, as the
+      // Asahi Linux installer does (Ryan, 2026-12-20): one icon per entry
+      // with a logo, and the Aurora mark for the rest.
       let icons = try FileManager.default.contentsOfDirectory(
         atPath: Self.packageRoot.appendingPathComponent("Packaging/DistributionIcons").path
       ).filter { $0.hasSuffix(".icns") }
-      XCTAssertEqual(icons, ["aurora.icns"])
+      XCTAssertEqual(
+        Set(icons),
+        Set(["aurora.icns"] + DistributionRegistry.all.compactMap { $0.logo.map { $0 + ".icns" } }))
     }
 
     func testEveryDistributionLogoHasARecordedSourceLicenceAndCondition() throws {
