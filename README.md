@@ -4,6 +4,8 @@ A native macOS app for installing Aurora Linux on Apple Silicon Macs alongside m
 
 Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, **Aurora NixOS**, or **Aurora, based on Debian testing**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
 
+**Aurora Fedora Remix** defaults to GNOME. If you switch from another distribution, the installer keeps your selected desktop when Fedora offers it. You can change the desktop before installation.
+
 The app and privileged helper use a built-in Swift engine for disk planning, partitioning, image writing, firmware extraction and Recovery setup. Installation runs without a Python runtime or a downloaded engine.
 
 ## Screenshots
@@ -81,6 +83,8 @@ Licensed under [MIT](LICENSE); third-party notices remain with their sources.
 
 ## Release channels
 
-A new installation opens on Edge when the selected distribution profile's signed, qualified Edge catalog (built from both Linux and Mesa `aurora-edge` sources) admits the Mac and lists it as family-qualified (its chip family passed the Edge rows on a named machine), and on Testing, shown as Nightly, otherwise. An Edge catalog that cannot be fetched or verified never falls back to Testing, Reset and Update Boot Loader keep the channel an installation came from, and a choice in the Release channel menu always wins.
+For a new installation, the standard app checks the signed catalogs for your selected profile. It selects **Beta** if the Beta catalog offers an image for your Mac. Otherwise it selects **Edge** if the Edge catalog offers an image for your Mac and qualifies its chip family. If neither check qualifies your Mac, the app keeps **Nightly** (Testing). Use **Check Channels Again** to retry a failed check.
+
+Your choice in the Release channel menu takes priority. Reset and Update Boot Loader use the existing installation’s recorded channel when you haven’t made a choice, or Nightly if there’s no record.
 
 New Edge catalogs use a separate endpoint from the legacy development URL. Signed channel identity, packaged source revisions/trees and detached qualification evidence separate Edge from Testing. Existing development rollback state is retained for Testing; Edge uses its own rollback floor. No existing Testing set is promoted to Edge by these changes.
