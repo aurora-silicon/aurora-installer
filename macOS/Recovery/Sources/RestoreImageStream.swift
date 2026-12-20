@@ -13,12 +13,14 @@ extension RestoreImageDirectory {
   public static let streamChunk = 4 << 20
 
   /// `maximumInput` caps the body bytes read; reading past it is refused.
+  /// `maximumSize` caps the member's declared sizes (defaults to `maximumMember`).
   public func stream(
-    _ entry: Entry, chunkBytes: Int = streamChunk, maximumInput: Int = maximumMember, read: Read,
+    _ entry: Entry, chunkBytes: Int = streamChunk, maximumInput: Int = maximumMember,
+    maximumSize: Int = maximumMember, read: Read,
     consume: (Data) throws -> Void
   ) throws {
-    guard chunkBytes > 0, chunkBytes <= 64 << 20, entry.size <= Self.maximumMember,
-      entry.compressedSize <= Self.maximumMember, maximumInput > 0
+    guard chunkBytes > 0, chunkBytes <= 64 << 20, maximumSize > 0, entry.size <= maximumSize,
+      entry.compressedSize <= maximumSize, maximumInput > 0
     else { throw Failure.invalidArchive }
     let offset = try dataOffset(entry, read: read)
     var produced = 0

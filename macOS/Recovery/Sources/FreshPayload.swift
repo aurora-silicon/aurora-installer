@@ -505,17 +505,20 @@ struct FreshPayloadPlan {
         throw FreshPayloadRefusal.refuse(
           "The payload’s \(name) doesn’t match the disk-stage image pin.")
       }
+      let limit = max(1, max(entry.size, entry.compressedSize))
       var digest = FreshWholeDiskSHA256()
-      var count = 0
+      var count: UInt64 = 0
       do {
-        try directory.stream(entry, chunkBytes: 1 << 20, read: read) { chunk in
+        try directory.stream(
+          entry, chunkBytes: 1 << 20, maximumInput: limit, maximumSize: limit, read: read
+        ) { chunk in
           digest.update(chunk)
-          count += chunk.count
+          count += UInt64(chunk.count)
         }
       } catch {
         throw FreshPayloadRefusal.refuse("The payload’s \(name) couldn’t be verified.")
       }
-      guard UInt64(count) == pin.size, digest.finish() == pin.sha256.lowercased() else {
+      guard count == pin.size, digest.finish() == pin.sha256.lowercased() else {
         throw FreshPayloadRefusal.refuse(
           "The payload’s \(name) doesn’t match the disk-stage image pin.")
       }
