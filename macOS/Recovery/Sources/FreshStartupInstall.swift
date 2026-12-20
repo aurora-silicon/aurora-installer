@@ -411,6 +411,19 @@ enum FreshStartupInstall {
       let step = FreshStartupContainer.next(state)
       guard let intent = step.intent else { break }
       let before = state.phase
+      if case .addSystem = step {
+        // `diskutil rename` leaves Data mounted under its first name, the one
+        // the System volume takes. Data is remounted under its own name
+        // first, so both volumes are where a restart mounts them and links
+        // between them stay valid.
+        let data = state.volumes["Data"]!
+        if (try? FreshWholeDiskInstall.run(tools.diskutil, ["unmount", data])) == nil {
+          log("The Data volume couldn’t be remounted under its new name; continuing.")
+        }
+        dataRoot = try mountVolume(
+          data, tools: tools, expectedName: request.wholeDisk.label + " - Data")
+        durableURL = dataRoot.appendingPathComponent(durableJournalPath)
+      }
       journal.intent = intent
       try save(journal, durable: durableURL, working: journalURL)
       let arguments = try FreshStartupContainer.command(

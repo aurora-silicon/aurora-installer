@@ -223,8 +223,10 @@ def main():
         fail(f"full startup fill: {p.returncode} {p.stdout}\n{p.stderr}")
     s, roles, journal = check_ready(d, "full")
     log = list(s["log"])
-    commands = [x for x in log if x.startswith(("changeVolumeRole", "rename", "addVolume"))]
-    if commands != ["changeVolumeRole", "rename", "addVolume Aurora",
+    commands = [x for x in log
+                if x.startswith(("changeVolumeRole", "rename", "unmount", "addVolume"))]
+    # Data is remounted under its new name before System takes the old one.
+    if commands != ["changeVolumeRole", "rename", "unmount Aurora - Data", "addVolume Aurora",
                      "addVolume Preboot", "addVolume Recovery"]:
         fail(f"volume commands {commands}")
     lines.append("full fill: " + " -> ".join(commands) + f" ({len(journal['files'])} files verified)")

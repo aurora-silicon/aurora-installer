@@ -10,6 +10,7 @@ refusals.
 usage: fresh-payload-test.py PAYLOAD_TOOL STARTUP_TOOL DISK_STAGE_TOOL OWNER_TOOL WORKDIR
 """
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -644,6 +645,59 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     p = run("enroll")
     if p.returncode or "already enrolled" not in p.stdout or log("policy-log") != calls:
         fail(f"enroll rerun: {p.returncode} {p.stdout} {p.stderr}")
+
+    # A restart into the paired recoveryOS mounts the volumes elsewhere.
+    # `diskutil rename` leaves Data at the installation's name, so links made
+    # then lead back into the System volume once it is mounted there; enroll
+    # points them at the Data volume again before it uses them.
+    volumes = os.path.join(d, "vols")
+
+    def mounted_as(names):
+        # Each volume's files move to the named mount point; the path this
+        # test knows them by stays, as a link to it.
+        s = json.load(open(state_path))
+        s["mountPoints"] = {}
+        for role in ("System", "Data"):
+            known = os.path.join(volumes, vols[role]["uuid"])
+            os.rename(os.path.realpath(known), os.path.join(volumes, "moving-" + role))
+            if os.path.islink(known):
+                os.unlink(known)
+        for role in ("System", "Data"):
+            known = os.path.join(volumes, vols[role]["uuid"])
+            if role in names:
+                os.rename(os.path.join(volumes, "moving-" + role),
+                          os.path.join(volumes, names[role]))
+                os.symlink(names[role], known)
+                s["mountPoints"][vols[role]["uuid"]] = os.path.join(volumes, names[role])
+            else:
+                os.rename(os.path.join(volumes, "moving-" + role), known)
+        json.dump(s, open(state_path, "w"))
+
+    def links():
+        return [os.readlink(os.path.join(system, link)) for link in ("var", "private/var")]
+
+    # The installation as it was before it was enrolled.
+    os.unlink(receipt)
+    os.rename(os.path.join(system, "IAPhysicalMedia-disabled.plist"), marker)
+    mounted_as({"Data": "Aurora", "System": "Aurora 1"})
+    p = run("prepare")
+    if p.returncode or links() != ["../Aurora/private/var", "../../Aurora/private/var"]:
+        fail(f"owner prepare before Data is remounted: {p.returncode} {p.stderr} {links()}")
+    mounted_as({"System": "Aurora", "Data": "Aurora - Data"})
+    try:
+        os.stat(os.path.join(system, "private/var"))
+        fail("the stale System account link doesn't loop after a restart")
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+    os.unlink(os.path.join(tools, "policy-log"))
+    p = run("enroll")
+    if p.returncode or not os.path.exists(receipt) \
+            or links() != ["../Aurora - Data/private/var", "../../Aurora - Data/private/var"] \
+            or any(os.path.realpath(os.path.join(system, link)) != os.path.realpath(
+                os.path.join(data, "private/var")) for link in ("var", "private/var")):
+        fail(f"enroll after a restart: {p.returncode} {p.stdout} {p.stderr} {links()}")
+    mounted_as({})
 
 
 def main():

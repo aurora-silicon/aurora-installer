@@ -1070,6 +1070,10 @@ enum FreshOwnerEnroll {
         "The startup container has no verified APFS volume owner; run aurora-fresh-owner prepare first. Nothing was changed."
       )
     }
+    // The volumes are mounted under other names after a restart, so the
+    // System volume's account links are pointed at the Data volume again
+    // (as RecoveryAccountCore.finalize).
+    try linkAccountPaths(mounts)
     let payloadRoot = mounts.system.appendingPathComponent(
       "Aurora/Recovery/InstallData/AuraPayloads")
     guard

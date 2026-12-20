@@ -199,6 +199,9 @@ def main():
                  "Name": name, "Roles": [role]} for name, role in VOLS[kind]]
 
     def files(vid):
+        # STATE's mountPoints places a volume elsewhere, as a restart does.
+        if vid in state.get("mountPoints", {}):
+            return state["mountPoints"][vid]
         return os.path.join(os.path.dirname(os.path.abspath(state_path)), "vols", vid)
 
     def ensure_volume_root(vid):
@@ -378,6 +381,11 @@ def main():
                 esp_mounted.append(args[1])
         else:
             die(f"Unable to find disk for {args[1]}")
+    elif args[:1] == ["unmount"] and len(args) == 2 and args[1] in all_volumes:
+        if args[1] not in mounted:
+            die(f"unmount: {args[1]} is not mounted")
+        mounted.remove(args[1])
+        state.setdefault("log", []).append("unmount " + all_volumes[args[1]]["Name"])
     elif args[:2] == ["apfs", "changeVolumeRole"] and len(args) == 4 and args[3] == "D":
         hit = find_stub_volume(args[2], by_device=True)
         if not hit or hit[2]["roles"]:
