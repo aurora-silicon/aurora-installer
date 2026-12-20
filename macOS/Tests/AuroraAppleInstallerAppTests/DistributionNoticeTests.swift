@@ -117,6 +117,25 @@
     private static let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
 
+    /// Recovery's pages say "<name> is ready" with the startup name, never a
+    /// chooser title in the "based on" form. Recovery is its own package, so
+    /// its table is checked against the registry here.
+    func testRecoveryNamesEveryBasedOnTitleByItsStartupName() throws {
+      let source = try String(
+        contentsOf: Self.packageRoot.appendingPathComponent(
+          "Recovery/Sources/InstallConfiguration.swift"),
+        encoding: .utf8)
+      let basedOn = DistributionRegistry.all.filter { $0.title.contains(", based on ") }
+      XCTAssertFalse(basedOn.isEmpty)
+      for entry in basedOn {
+        XCTAssertFalse(entry.startupName.contains("based on"), entry.id)
+        XCTAssertTrue(
+          source.contains("\"\(entry.title)\": \"\(entry.startupName)\""),
+          "Recovery/Sources/InstallConfiguration.swift lacks \(entry.title) -> \(entry.startupName)"
+        )
+      }
+    }
+
     private static func brandManifest() throws -> [String: [String: String]] {
       let url = packageRoot.appendingPathComponent("Resources/BrandSources/manifest.json")
       return try XCTUnwrap(
