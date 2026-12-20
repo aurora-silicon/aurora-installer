@@ -1247,7 +1247,7 @@
             startedWaiter?.resume()
             startedWaiter = nil
             await withTaskCancellationHandler {
-              await withCheckedContinuation { continuation in
+              await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 if firstFinished {
                   continuation.resume()
                 } else {
