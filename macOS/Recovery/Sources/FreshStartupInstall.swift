@@ -69,59 +69,8 @@ enum FreshStartupInstall {
   // MARK: Journal
 
   private static func save(_ journal: FreshStartupJournal, to url: URL) throws {
-    let data = try JSONEncoder().encode(journal)
-    let parent = url.deletingLastPathComponent()
-    try FileManager.default.createDirectory(
-      at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let temp = url.appendingPathExtension("new")
-    let descriptor = open(
-      temp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard descriptor >= 0 else {
-      throw failure(
-        "The startup-container journal at \(url.path) can’t be written (errno \(errno)).")
-    }
-    var closed = false
-    defer { if !closed { close(descriptor) } }
-    var done = 0
-    data.withUnsafeBytes { bytes in
-      while done < bytes.count {
-        let count = write(
-          descriptor, bytes.baseAddress!.advanced(by: done), bytes.count - done)
-        if count < 0, errno == EINTR { continue }
-        guard count > 0 else { break }
-        done += count
-      }
-    }
-    guard done == data.count else {
-      close(descriptor)
-      closed = true
-      unlink(temp.path)
-      throw failure(
-        "The startup-container journal at \(url.path) can’t be written (errno \(errno)).")
-    }
-    guard fsync(descriptor) == 0 else {
-      close(descriptor)
-      closed = true
-      unlink(temp.path)
-      throw failure(
-        "The startup-container journal at \(url.path) can’t be synced (errno \(errno)).")
-    }
-    close(descriptor)
-    closed = true
-    guard rename(temp.path, url.path) == 0 else {
-      unlink(temp.path)
-      throw failure("The startup-container journal at \(url.path) can’t be saved (errno \(errno)).")
-    }
-    let directory = open(parent.path, O_RDONLY | O_CLOEXEC)
-    guard directory >= 0 else {
-      throw failure(
-        "The startup-container journal at \(url.path) can’t be synced (errno \(errno)).")
-    }
-    defer { close(directory) }
-    guard fsync(directory) == 0 else {
-      throw failure(
-        "The startup-container journal at \(url.path) can’t be synced (errno \(errno)).")
-    }
+    try FreshWholeDiskInstall.writeDurable(
+      JSONEncoder().encode(journal), to: url, label: "The startup-container journal")
   }
 
   private static func load(_ url: URL) throws -> FreshStartupJournal? {

@@ -4,6 +4,12 @@ import Foundation
   import CommonCrypto
 #endif
 
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
 /// Carries out a `FreshWholeDisk` plan with diskutil, newfs_msdos and raw
 /// writes, one step at a time, re-reading the disk after every step. It is
 /// the disk half of a fresh whole-disk installation from recoveryOS: macOS
@@ -146,6 +152,83 @@ enum FreshWholeDiskInstall {
     FreshWholeDiskInstallFailure(message: message)
   }
 
+  private final class PipeData {
+    private let lock = NSLock()
+    private var bytes = Data()
+
+    func store(_ data: Data) {
+      lock.lock()
+      bytes = data
+      lock.unlock()
+    }
+
+    func load() -> Data {
+      lock.lock()
+      defer { lock.unlock() }
+      return bytes
+    }
+  }
+
+  private static func posixWrite(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
+    #if canImport(Darwin)
+      return Darwin.write(fd, bytes, count)
+    #else
+      return Glibc.write(fd, bytes, count)
+    #endif
+  }
+
+  /// Writes small state that a recoveryOS restart must be able to trust: file
+  /// contents flushed before the rename, then the directory holding the name.
+  static func writeDurable(_ data: Data, to url: URL, label: String) throws {
+    let parent = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(
+      at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let temp = url.appendingPathExtension("new")
+    let descriptor = open(
+      temp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else {
+      throw failure("\(label) at \(url.path) can’t be written (errno \(errno)).")
+    }
+    var closed = false
+    defer { if !closed { close(descriptor) } }
+    var done = 0
+    data.withUnsafeBytes { bytes in
+      while done < bytes.count {
+        let count = posixWrite(
+          descriptor, bytes.baseAddress!.advanced(by: done), bytes.count - done)
+        if count < 0, errno == EINTR { continue }
+        guard count > 0 else { break }
+        done += count
+      }
+    }
+    guard done == data.count else {
+      close(descriptor)
+      closed = true
+      unlink(temp.path)
+      throw failure("\(label) at \(url.path) can’t be written (errno \(errno)).")
+    }
+    guard fsync(descriptor) == 0 else {
+      close(descriptor)
+      closed = true
+      unlink(temp.path)
+      throw failure("\(label) at \(url.path) can’t be synced (errno \(errno)).")
+    }
+    close(descriptor)
+    closed = true
+    guard rename(temp.path, url.path) == 0 else {
+      unlink(temp.path)
+      throw failure("\(label) at \(url.path) can’t be saved (errno \(errno)).")
+    }
+    let directory = open(parent.path, O_RDONLY | O_CLOEXEC)
+    guard directory >= 0 else {
+      throw failure("\(label) at \(url.path) can’t be synced (errno \(errno)).")
+    }
+    defer { close(directory) }
+    guard fsync(directory) == 0 else {
+      throw failure("\(label) at \(url.path) can’t be synced (errno \(errno)).")
+    }
+  }
+
   /// Runs a command and returns its standard output; any other exit fails.
   static func run(_ path: String, _ arguments: [String]) throws -> Data {
     let process = Process()
@@ -157,9 +240,23 @@ enum FreshWholeDiskInstall {
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
     try process.run()
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    let message = err.fileHandleForReading.readDataToEndOfFile()
+    let outData = PipeData()
+    let errData = PipeData()
+    let draining = DispatchGroup()
+    draining.enter()
+    DispatchQueue.global().async {
+      outData.store(out.fileHandleForReading.readDataToEndOfFile())
+      draining.leave()
+    }
+    draining.enter()
+    DispatchQueue.global().async {
+      errData.store(err.fileHandleForReading.readDataToEndOfFile())
+      draining.leave()
+    }
     process.waitUntilExit()
+    draining.wait()
+    let data = outData.load()
+    let message = errData.load()
     guard process.terminationStatus == 0 else {
       let text = String(decoding: message.isEmpty ? data : message, as: UTF8.self)
       throw failure(

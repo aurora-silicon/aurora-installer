@@ -172,7 +172,8 @@ enum FreshPayloadInstall {
       let destination = parent.appendingPathComponent(leaf)
       var info = stat()
       if lstat(destination.path, &info) == 0 {
-        guard info.st_mode & S_IFMT == S_IFREG,
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner,
+          info.st_mode & 0o022 == 0, info.st_nlink == 1,
           let existing = FileManager.default.contents(atPath: destination.path),
           existing == data
         else {
@@ -395,19 +396,8 @@ enum FreshPayloadInstall {
   // MARK: Journal
 
   private static func saveJournal(_ journal: FreshPayloadJournal, to url: URL) throws {
-    let data = try JSONEncoder().encode(journal)
-    let parent = url.deletingLastPathComponent()
-    try FileManager.default.createDirectory(
-      at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let temp = url.appendingPathExtension("new")
-    try? FileManager.default.removeItem(at: temp)
-    guard
-      FileManager.default.createFile(
-        atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600])
-    else { throw refuse("The payload journal at \(url.path) can’t be written.") }
-    guard rename(temp.path, url.path) == 0 else {
-      throw refuse("The payload journal at \(url.path) can’t be saved.")
-    }
+    try FreshWholeDiskInstall.writeDurable(
+      JSONEncoder().encode(journal), to: url, label: "The payload journal")
   }
 
   private static func loadJournal(_ url: URL) throws -> FreshPayloadJournal? {

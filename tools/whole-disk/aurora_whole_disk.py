@@ -154,7 +154,12 @@ def read_chosen(path):
         raise Refusal("The boot firmware didn't name this installation's EFI partition and startup "
                       "container (device tree /chosen). This only runs on an Apple silicon Mac "
                       f"started by {PRODUCT}.")
-    return {"esp": esp, "group": norm(group),
+    try:
+        group = norm(group)
+    except ValueError:
+        raise Refusal("The boot firmware named a malformed startup container UUID in device tree "
+                      "/chosen; nothing was changed.") from None
+    return {"esp": esp, "group": group,
             "system_fw": aurora("system-fw-version"), "os_fw": aurora("os-fw-version"),
             "iboot1": aurora("iboot1-version")}
 

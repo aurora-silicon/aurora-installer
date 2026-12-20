@@ -184,9 +184,20 @@ enum FreshOwnerEnroll {
     let result = try FreshCommand.captured(
       tools.dscl, ["-f", database.path, "localonly"], input: input)
     let output = String(decoding: result.output, as: UTF8.self)
-    if output.contains("eDSAuthFailed") { return false }
-    guard output.contains("Password:") || output.contains("Goodbye") else { return false }
-    return result.status == 0 && !output.contains("DS Error:")
+    guard output.contains("Password:"), output.contains("Goodbye") else {
+      throw refuse("Native password verification did not complete.")
+    }
+    if output.contains("eDSAuthFailed"),
+      output.contains("Authentication for node /Local/Target failed.")
+    {
+      return false
+    }
+    guard result.status == 0, !output.contains("DS Error:"), !output.contains("failed."),
+      !output.contains("Unknown command")
+    else {
+      throw refuse("Native password verification could not complete.")
+    }
+    return true
   }
 
   private static func writeJSON(_ object: [String: Any], to path: String, mode: mode_t) throws {
@@ -496,8 +507,8 @@ enum FreshOwnerEnroll {
       disk: disk, label: request.wholeDisk.label, username: request.username,
       generatedUID: account.uid, phase: account.phase)
     let journalBytes = try JSONEncoder().encode(journal)
-    try directories(journalPath.deletingLastPathComponent())
-    _ = try? journalBytes.write(to: journalPath, options: .atomic)
+    try FreshWholeDiskInstall.writeDurable(
+      journalBytes, to: journalPath, label: "The owner journal")
     if try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) {
       log("The recovery account is already an APFS volume owner.")
     } else if try hasAnyOwner(mounts.dataUUID, tools: tools) {
@@ -554,9 +565,8 @@ enum FreshOwnerEnroll {
     try writeJSON(
       record, to: mounts.system.appendingPathComponent(pointerPath).path, mode: 0o600)
     journal.phase = "finalized"
-    if let data = try? JSONEncoder().encode(journal) {
-      _ = try? data.write(to: journalPath, options: .atomic)
-    }
+    try FreshWholeDiskInstall.writeDurable(
+      JSONEncoder().encode(journal), to: journalPath, label: "The owner journal")
     log("First owner \(request.username) verified on the startup container.")
     return FreshOwnerOutcome(
       username: request.username, generatedUID: account.uid, ownerVerified: true)

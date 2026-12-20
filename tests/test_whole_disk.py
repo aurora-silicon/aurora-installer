@@ -456,6 +456,10 @@ class WholeDiskImage(unittest.TestCase):
     def test_chosen_required(self):
         with self.assertRaisesRegex(wd.Refusal, "device tree"):
             wd.read_chosen(os.path.join(self.dir, "none"))
+        with open(os.path.join(self.chosen, "apfs-preboot-uuid"), "wb") as f:
+            f.write(b"not-a-uuid\0")
+        with self.assertRaisesRegex(wd.Refusal, "malformed startup container UUID"):
+            wd.read_chosen(self.chosen)
 
 
 U = {"isc": "11111111-0000-4000-8000-000000000001", "macos": "11111111-0000-4000-8000-000000000002",

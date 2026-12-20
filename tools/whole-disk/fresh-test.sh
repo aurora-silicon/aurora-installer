@@ -3,13 +3,36 @@
 # the Recovery planner's checks, then the planner and the disk stage
 # (aurora-fresh-install built for tests) replayed on the J473's factory table.
 #   fresh-test.sh OUT [GPT]   (GPT: j473, the default, or a file with LBA 1-5)
-# Needs docker (swift:6.2), python3, sfdisk and mkfs.vfat. OUT holds the
-# binaries and the sparse images (251 GB apparent each, a few MB used).
+# Needs docker and enough disk for the sparse images (251 GB apparent each, a
+# few MB used). The Python replay runs in a pinned Ubuntu image because the
+# Swift binaries need a matching glibc and the tests need sfdisk --sector-size.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-rec=$here/../../macOS/Recovery
+root=$here/../..
+rec=$root/macOS/Recovery
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 gpt=${2:-j473}
+runner=aurora-fresh-test-runner:ubuntu-26.04-v1
+if ! docker image inspect "$runner" >/dev/null 2>&1; then
+  build=$(mktemp -d)
+  trap 'rm -rf "$build"' EXIT
+  cat > "$build/Dockerfile" <<'DOCKERFILE'
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 fdisk dosfstools libcurl4 && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+  docker build -t "$runner" "$build"
+fi
+gpt_mount=()
+gpt_in_container=$gpt
+if [[ -f $gpt ]]; then
+  gpt_host=$(cd "$(dirname "$gpt")" && pwd)/$(basename "$gpt")
+  gpt_mount=(-v "$gpt_host":/fresh-gpt:ro)
+  gpt_in_container=/fresh-gpt
+fi
+fresh_python() {
+  docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+    -v "$root":/src:ro -v "$out":/out "${gpt_mount[@]}" -w /src "$runner" python3 -I "$@"
+}
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$rec":/src:ro -v "$out":/out -w /src swift:6.2 bash -c '
 set -e
 s="Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
@@ -26,11 +49,12 @@ payload="$fresh $stage2 Sources/Account/AuraStage1.swift Sources/FreshPayload.sw
 swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check && /out/fresh-payload-check
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshOwner.swift Tools/FreshFirstOwnerTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-owner-test'
-python3 -I "$here/fresh-image-test.py" "$out/fresh-whole-disk-tool" "$gpt" "$out/img"
+fresh_python -m unittest discover -s tests -p 'test_whole_disk.py'
+fresh_python tools/whole-disk/fresh-image-test.py /out/fresh-whole-disk-tool "$gpt_in_container" /out/img
 rm -rf "$out/img"
-python3 -I "$here/fresh-install-test.py" "$out/aurora-fresh-install-test" "$gpt" "$out/inst"
+fresh_python tools/whole-disk/fresh-install-test.py /out/aurora-fresh-install-test "$gpt_in_container" /out/inst
 rm -rf "$out/inst"
-python3 -I "$here/fresh-startup-test.py" "$out/aurora-fresh-startup-test" "$out/aurora-fresh-install-test" "$out/aurora-fresh-owner-test" "$out/startup"
+fresh_python tools/whole-disk/fresh-startup-test.py /out/aurora-fresh-startup-test /out/aurora-fresh-install-test /out/aurora-fresh-owner-test /out/startup
 rm -rf "$out/startup"
-python3 -I "$here/fresh-payload-test.py" "$out/aurora-fresh-payload-test" "$out/aurora-fresh-startup-test" "$out/aurora-fresh-install-test" "$out/aurora-fresh-owner-test" "$out/payload"
+fresh_python tools/whole-disk/fresh-payload-test.py /out/aurora-fresh-payload-test /out/aurora-fresh-startup-test /out/aurora-fresh-install-test /out/aurora-fresh-owner-test /out/payload
 rm -rf "$out/payload"
