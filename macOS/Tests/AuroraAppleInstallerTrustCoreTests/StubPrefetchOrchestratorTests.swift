@@ -73,7 +73,8 @@
             "sourceURL": futureGenericURL.absoluteString,
             "version": "27.5",
           ],
-        ]
+        ],
+        deviceRequiredDefaultBuilds: ["j700": "26C60"]
       )
 
       let j413Hardware = NativeInspectionHardware(
@@ -487,7 +488,8 @@
     }
 
     private func makePolicyFixture(
-      extraFirmware: [[String: Any]]
+      extraFirmware: [[String: Any]],
+      deviceRequiredDefaultBuilds: [String: String?] = [:]
     ) throws -> NativeInspectionPolicy {
       var object =
         try JSONSerialization.jsonObject(with: Data(NativeInspectionPolicySource.json.utf8))
@@ -495,6 +497,19 @@
       var entries = object["firmware"] as! [[String: Any]]
       entries.append(contentsOf: extraFirmware)
       object["firmware"] = entries
+      if !deviceRequiredDefaultBuilds.isEmpty {
+        var devices = object["devices"] as! [String: [String: Any]]
+        for (board, build) in deviceRequiredDefaultBuilds {
+          guard var device = devices[board] else { continue }
+          if let build {
+            device["requiredDefaultBuild"] = build
+          } else {
+            device.removeValue(forKey: "requiredDefaultBuild")
+          }
+          devices[board] = device
+        }
+        object["devices"] = devices
+      }
       let encoded = try JSONSerialization.data(withJSONObject: object)
       return try JSONDecoder().decode(NativeInspectionPolicy.self, from: encoded)
     }
