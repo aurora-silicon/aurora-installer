@@ -338,7 +338,8 @@ enum FreshPayloadInstall {
   static func verifyStages(
     whole: FreshWholeDiskPlan, container: FreshStartupContainerPlan,
     state: FreshStartupContainerState, mounts: FreshPayloadMounts,
-    request: FreshWholeDiskRequest, owner: uid_t
+    request: FreshWholeDiskRequest, owner: uid_t,
+    expectedPins: (boot: FreshPayloadImagePin, root: FreshPayloadImagePin)? = nil
   ) throws {
     let diskJournalURL = mounts.data.appendingPathComponent(
       FreshWholeDiskInstall.durableJournalPath)
@@ -349,11 +350,23 @@ enum FreshPayloadInstall {
       diskJournal.rows == FreshWholeDiskInstall.rows(whole),
       diskJournal.created["stub"] == container.partition.uuid,
       ["esp", "boot", "root"].allSatisfy(diskJournal.written.contains),
-      diskJournal.imagePins?["boot"] != nil, diskJournal.imagePins?["root"] != nil
+      let bootPin = diskJournal.imagePins?["boot"],
+      let rootPin = diskJournal.imagePins?["root"]
     else {
       throw refuse(
         "The disk stage’s journal on the startup container is missing or changed. Nothing was changed."
       )
+    }
+    if let expected = expectedPins {
+      guard bootPin.size == expected.boot.size,
+        bootPin.sha256 == expected.boot.sha256.lowercased(),
+        rootPin.size == expected.root.size,
+        rootPin.sha256 == expected.root.sha256.lowercased()
+      else {
+        throw refuse(
+          "The payload’s boot or root image pins don’t match the disk stage’s journal. Nothing was changed."
+        )
+      }
     }
     let startupURL = mounts.data.appendingPathComponent(
       "Aurora/Recovery/State/fresh-startup.json")
@@ -440,7 +453,8 @@ enum FreshPayloadInstall {
       disk: disk, wholeDisk: request.wholeDisk, tools: tools)
     try verifyStages(
       whole: whole, container: container, state: state, mounts: mounts,
-      request: request.wholeDisk, owner: owner)
+      request: request.wholeDisk, owner: owner,
+      expectedPins: (boot: request.boot, root: request.root))
     let journalURL = mounts.data.appendingPathComponent(journalPath)
     if let saved = try loadJournal(journalURL) {
       guard saved.disk == disk, saved.label == request.wholeDisk.label,
