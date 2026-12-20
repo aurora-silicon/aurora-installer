@@ -21,6 +21,19 @@ import Foundation
 // bputil and kmutil interactively with the owner's password. Exit 0 success,
 // 1 failed, 2 refused, 64 usage.
 
+private var savedPasswordTermios = termios()
+private var hasSavedPasswordTermios: sig_atomic_t = 0
+
+private func restorePasswordTermiosOnSignal(_ sig: Int32) {
+  if hasSavedPasswordTermios != 0 {
+    var restored = savedPasswordTermios
+    _ = tcsetattr(STDIN_FILENO, TCSANOW, &restored)
+    hasSavedPasswordTermios = 0
+  }
+  _ = signal(sig, SIG_DFL)
+  _ = raise(sig)
+}
+
 @main struct FreshFirstOwnerTool {
   static func usage() -> Never {
     FileHandle.standardError.write(
@@ -34,15 +47,26 @@ import Foundation
     let isTTY = isatty(STDIN_FILENO) != 0
     var original = termios()
     var echoDisabled = false
+    let handledSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+    var previousHandlers: [(Int32, (@convention(c) (Int32) -> Void)?)] = []
     if isTTY {
       guard tcgetattr(STDIN_FILENO, &original) == 0 else {
         FileHandle.standardError.write(
           Data("Failed: terminal echo couldn't be disabled for password input.\n".utf8))
         exit(1)
       }
+      savedPasswordTermios = original
+      hasSavedPasswordTermios = 1
+      for sig in handledSignals {
+        previousHandlers.append((sig, signal(sig, restorePasswordTermiosOnSignal)))
+      }
       var hidden = original
       hidden.c_lflag &= ~tcflag_t(ECHO)
       guard tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0 else {
+        hasSavedPasswordTermios = 0
+        for (sig, handler) in previousHandlers {
+          _ = signal(sig, handler)
+        }
         FileHandle.standardError.write(
           Data("Failed: terminal echo couldn't be disabled for password input.\n".utf8))
         exit(1)
@@ -53,6 +77,10 @@ import Foundation
       if echoDisabled {
         var restored = original
         _ = tcsetattr(STDIN_FILENO, TCSANOW, &restored)
+        hasSavedPasswordTermios = 0
+        for (sig, handler) in previousHandlers {
+          _ = signal(sig, handler)
+        }
         FileHandle.standardError.write(Data("\n".utf8))
       }
     }
