@@ -55,6 +55,7 @@ def sample_inspect(
     *,
     container_mb=3814,
     free_mb=2431,
+    os_fw="26.6.2",
     state="installed",
     boot_bin_aligned="yes",
     enrolled_line=(
@@ -70,6 +71,7 @@ def sample_inspect(
         '  System   slot 1 "Aurora" 55A10B28-A674-49C4-8197-2F57012A9E04: unsealed, unencrypted, case-insensitive; writable',
         f"state: {state}",
         "System:",
+        f"  version:         {os_fw} (25G83)",
         "  app:             Finish Installation.app (present)",
         "  recovery marker: .IAPhysicalMedia (armed)" if state.startswith("armed") else "  recovery marker: disabled",
         f"  boot.bin: 3473408 bytes, sha256 855e0af4ba8ba081, m1n1 a7a2cc8b, 16 KiB aligned: {boot_bin_aligned}",
@@ -117,7 +119,7 @@ class FakeEnv:
         self.stub_img.write_bytes(b"STUB" * 1024)
         self.isc_img.write_bytes(b"ISCP" * 512)
         self.backup_dir = self.tmp / "backups"
-        self.inspect_text = inspect_text if inspect_text is not None else sample_inspect()
+        self.inspect_text = inspect_text if inspect_text is not None else sample_inspect(os_fw=os_fw)
         self.default_vol = default_vol
         self.volumes = volumes
         self.stub_rcs = dict(stub_rcs or {})
@@ -1842,7 +1844,8 @@ class FlowTests(unittest.TestCase):
 
     def test_cancel_rejects_inconsistent_staging_records(self):
         for changes in ({"container": "other"}, {"name": "other"}, {"switched_default": "no"},
-                        {"group": "other"}, {"source_firmware": "other"}, {"stage_only": True},
+                        {"group": "other"}, {"source_firmware": "other"}, {"source_build": None},
+                        {"source_build": ""}, {"source_build": "25G83 "}, {"stage_only": True},
                         {"original_default": None}, {"fallback": ""}, {"retired_policy": 1}):
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
                 env = FakeEnv(tmp)
@@ -1863,7 +1866,7 @@ class FlowTests(unittest.TestCase):
             self._run(env, [])
             path = env.backup_dir / f"{CONTAINER}-state.json"
             state = json.loads(path.read_text())
-            for key in ("policy_action", "policy_digest", "journal_digest", "group", "source_firmware"):
+            for key in ("policy_action", "policy_digest", "journal_digest", "group", "source_firmware", "source_build"):
                 state.pop(key, None)
             path.write_text(json.dumps(state))
             env.events.clear()
@@ -2082,7 +2085,7 @@ class FlowTests(unittest.TestCase):
 
     def test_failed_stage_without_journal_verifies_before_reporting_restoration(self):
         for args in ([], ["--stage-only"]):
-            for change in ("none", "binding", "enrollment", "status", "version"):
+            for change in ("none", "binding", "enrollment", "status", "version", "build", "duplicate"):
                 with self.subTest(args=args, change=change), tempfile.TemporaryDirectory() as tmp:
                     env = FakeEnv(tmp, stub_rcs={"update-firmware": 1})
                     state = env.backup_dir / f"{CONTAINER}-state.json"
@@ -2092,6 +2095,10 @@ class FlowTests(unittest.TestCase):
                         env.rollback_report = env.rollback_report.replace(ENROLLED, "  enrolled Stage 1: none")
                     elif change == "status":
                         env.stub_rcs["readback"] = 1
+                    elif change == "build":
+                        env.rollback_report = env.rollback_report.replace("25G83", "25G84")
+                    elif change == "duplicate":
+                        env.rollback_report += "\n  version:         26.6.2 (25G84)"
                     elif change == "version":
                         env.rollback_report = env.rollback_report.replace("26.6.2", "27.2")
                     with self.assertRaises(UG.Stop) as exc:
@@ -2103,6 +2110,49 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(env.default_vol, "Aurora")
                     if args:
                         self.assertFalse(env.bless_calls)
+
+    def test_bad_source_build_stops_before_backup(self):
+        for version in ("", "26.6.2 ()", "13.5 (22G74)", "26.6.2 (25G83)\n  version: 26.6.2 (25G84)"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.inspect_text = env.inspect_text.replace("26.6.2 (25G83)", version)
+                with self.assertRaisesRegex(UG.Stop, "source firmware"):
+                    self._run(env, [])
+                self.assertFalse(env.backup_dir.exists())
+                self.assertEqual(env.events, [])
+
+    def test_cancel_rechecks_saved_build_before_restoring_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            state = env.backup_dir / f"{CONTAINER}-state.json"
+            original = env.rollback_report
+            env.inspect_text = env.inspect_text.replace("25G83", "25G84")
+            env.rollback_report = original.replace("25G83", "25G84")
+            with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            self.assertTrue(state.exists())
+            self.assertFalse(env.journal.exists())
+            env.events.clear()
+            with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [])
+            env.rollback_report = original
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events, [("bless-set", "Aurora")])
+            self.assertFalse(state.exists())
+
+    def test_cancel_accepts_older_record_without_source_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            path = env.backup_dir / f"{CONTAINER}-state.json"
+            state = json.loads(path.read_text())
+            self.assertEqual(state.pop("source_build"), "25G83")
+            path.write_text(json.dumps(state))
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_failed_stage_with_journal_verifies_undo_and_keeps_retry_record(self):
         for args in ([], ["--stage-only"]):
@@ -2566,6 +2616,17 @@ class FlowTests(unittest.TestCase):
                     self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
                 self.assertEqual(disk.read_bytes(), bytes(16 << 20))
                 self.assertEqual(env.sfdisk_writes, [])
+
+    def test_changed_build_after_growth_stops_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            env.post_grow_inspect_text = env.post_grow_inspect_text.replace("25G83", "25G84")
+            with self.assertRaisesRegex(UG.Stop, "source firmware build after growth"):
+                self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertTrue(env.backup_dir.exists())
+            self.assertNotIn(("stub", "update-firmware"), env.events)
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_failed_stage_after_growth_reports_retained_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
