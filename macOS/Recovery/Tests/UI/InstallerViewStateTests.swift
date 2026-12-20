@@ -38,6 +38,7 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(laptop.symbolName, "laptopcomputer")
     XCTAssertNotNil(laptop.image)
     laptop.layoutSubtreeIfNeeded()
+    // The frame is the box, as Stage 1's `.frame(width:height:)` is.
     XCTAssertEqual(laptop.fittingSize.width, CGFloat(AuroraDesign.MachineGlyph.box))
     XCTAssertEqual(laptop.fittingSize.height, CGFloat(AuroraDesign.MachineGlyph.box))
     XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac mini (2023)").symbolName, "macmini")

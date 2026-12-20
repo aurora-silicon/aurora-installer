@@ -179,6 +179,10 @@ final class RecoveryMachineGlyph: NSImageView {
   }
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+
+  /// A symbol image view pads its frame past its alignment rectangle; the
+  /// box is the frame, as in Stage 1, so the symbol stays centred in it.
+  override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 }
 
 /// Mark, product name, channel; this Mac's name and chip at the trailing edge.
