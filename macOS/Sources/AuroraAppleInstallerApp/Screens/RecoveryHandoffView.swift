@@ -16,9 +16,9 @@ struct RecoveryHandoffView: View {
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
-  /// The "Shut down this Mac now?" dialog, overlaid low over the page. It
-  /// is up when the page opens; Cancel puts it away and Shut Down… in the
-  /// footer brings it back.
+  /// The "Shut down this Mac now?" dialog, hovering centred in the window
+  /// over the page. It is up when the page opens; Cancel puts it away and
+  /// Shut Down… in the footer brings it back.
   @State private var showingShutdownConfirmation = true
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
@@ -99,22 +99,9 @@ struct RecoveryHandoffView: View {
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
       // The steps start level with the art, and the block keeps a gap
-      // under it. The dialog sits over the art's lower part, so step 3 stays
-      // clear of it and of the footer at every window size.
+      // under it, so step 3 stays clear of the footer at every window size.
       HStack(alignment: .top, spacing: Space.xxl) {
         art
-          .overlay(alignment: .bottom) {
-            if showingShutdownConfirmation {
-              shutdownDialog
-                .reportingFrame("handoff-dialog", to: onLayoutFrame)
-                // Over the art, covering part of it on purpose, as mocked.
-                .padding(Space.l)
-                .transition(
-                  reduceMotion
-                    ? AnyTransition.opacity
-                    : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
-            }
-          }
         instructions
           .reportingFrame("handoff-steps", to: onLayoutFrame)
       }
@@ -137,6 +124,19 @@ struct RecoveryHandoffView: View {
         Button(PlainLanguage.recoveryShutDown) { presentDialog() }
           .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
           .focused($shutDownButtonFocused)
+      }
+    }
+    .overlay {
+      // Hovers centred in the window, over the art and the steps as a
+      // dialog does, with room to every window edge and clear of the footer.
+      if showingShutdownConfirmation {
+        shutdownDialog
+          .reportingFrame("handoff-dialog", to: onLayoutFrame)
+          .padding(Self.dialogMargin)
+          .transition(
+            reduceMotion
+              ? AnyTransition.opacity
+              : AnyTransition.opacity.combined(with: .scale(scale: 0.96)))
       }
     }
     .animation(
@@ -215,6 +215,13 @@ struct RecoveryHandoffView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  /// The least room between the dialog and each window edge.
+  static let dialogMargin = Space.xxl
+  /// The dialog's width, unless the window is narrower.
+  static let dialogWidth: CGFloat = 460
+  /// The room inside the dialog's edge, all round.
+  static let dialogPadding = Space.xl
+
   /// The confirmation, drawn as the mockups' small dialog. Shutting down
   /// isn't destructive, so Shut Down takes Return and Escape cancels.
   private var shutdownDialog: some View {
@@ -222,7 +229,7 @@ struct RecoveryHandoffView: View {
       BrandImage(flavour.logo, in: flavour.logoSubdirectory)
         .frame(width: 32, height: 32)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: Space.xs) {
+      VStack(alignment: .leading, spacing: Space.s) {
         Text(Copy.dialogTitle)
           .font(InstallerTheme.heading)
           .accessibilityAddTraits(.isHeader)
@@ -245,11 +252,12 @@ struct RecoveryHandoffView: View {
             .auroraPrimaryButton(size: .regular)
             .disabled(busy)
         }
-        .padding(.top, Space.s)
+        .padding(.top, Space.m)
       }
     }
-    .padding(Space.l + Space.xs)
-    .frame(maxWidth: 460)
+    .padding(Self.dialogPadding)
+    .frame(maxWidth: Self.dialogWidth)
+    .fixedSize(horizontal: false, vertical: true)
     .background {
       let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
       if reduceTransparency {
