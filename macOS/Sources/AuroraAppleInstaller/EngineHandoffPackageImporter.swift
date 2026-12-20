@@ -14,6 +14,8 @@
   }
 
   public struct ImportedEngineHandoffPackage: Sendable {
+    public static let deferredPayloadStagingDirectoryName = "payload-staging"
+
     public let packageURL: URL
     public let manifestURL: URL
     public let requestURL: URL
@@ -26,6 +28,9 @@
     public let customStage1URL: URL?
     /// Verified custom Aura Stage 2 binary carried in Developer mode.
     public let customStage2URL: URL?
+    /// Non-nil when the helper downloads and verifies `payloadURL` in parallel
+    /// with disk preparation instead of importing it up front from the app.
+    public let deferredPayload: PinnedInstallerArtifact?
     public let bindingDigest: String
     public let planDigest: String
     public let deviceIdentifier: String
@@ -38,6 +43,11 @@
     public let developerInstallMode: DeveloperInstallMode?
     /// Developer Startup Options stub volume name (`nil` for normal installs).
     public let developerStubName: String?
+    /// Optional app-prefetched recovery AEA imported into the helper's private
+    /// package. Never trusted on faith: `NativeStubFilesExecution` re-anchors
+    /// its AEA1 header directly against Apple's CDN and verifies all segments
+    /// through Apple's FCS key, falling back to Apple's CDN on any mismatch.
+    public let stubRecoveryPrefetchURL: URL?
 
     public init(
       packageURL: URL,
@@ -50,6 +60,7 @@
       recoveryTemplateURL: URL? = nil,
       customStage1URL: URL? = nil,
       customStage2URL: URL? = nil,
+      deferredPayload: PinnedInstallerArtifact? = nil,
       bindingDigest: String,
       planDigest: String,
       deviceIdentifier: String,
@@ -57,11 +68,13 @@
       installationIntent: ImportedInstallationIntent = .fresh,
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
-      developerStubName: String? = nil
+      developerStubName: String? = nil,
+      stubRecoveryPrefetchURL: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
+      self.stubRecoveryPrefetchURL = stubRecoveryPrefetchURL
       self.packageURL = packageURL
       self.manifestURL = manifestURL
       self.requestURL = requestURL
@@ -72,6 +85,7 @@
       self.recoveryTemplateURL = recoveryTemplateURL
       self.customStage1URL = customStage1URL
       self.customStage2URL = customStage2URL
+      self.deferredPayload = deferredPayload
       self.bindingDigest = bindingDigest
       self.planDigest = planDigest
       self.deviceIdentifier = deviceIdentifier
@@ -168,6 +182,10 @@
           == manifest.customStage1.map({ package.packageURL.appendingPathComponent($0.fileName) }),
         package.customStage2URL
           == manifest.customStage2.map({ package.packageURL.appendingPathComponent($0.fileName) }),
+        package.stubRecoveryPrefetchURL
+          == manifest.stubRecoveryPrefetch.map({
+            package.packageURL.appendingPathComponent($0.fileName)
+          }),
         identity.repairManifestDigest == nil
       else { throw EngineHandoffImportError.bindingMismatch }
       if intent == .reinstall {
@@ -257,12 +275,35 @@
         from: sourceDescriptor,
         to: metadataURL
       )
-      try copyArtifact(
-        manifest.payload,
-        role: "payload",
-        from: sourceDescriptor,
-        to: payloadURL
-      )
+      let deferredPayload = try manifest.deferredPayloadArtifact()
+      if let deferredPayload {
+        var payloadProbe = stat()
+        guard
+          fstatat(
+            sourceDescriptor, manifest.payload.fileName, &payloadProbe, AT_SYMLINK_NOFOLLOW) != 0,
+          errno == ENOENT
+        else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        if let stagedParts = manifest.payloadSource?.stagedParts, !stagedParts.isEmpty {
+          try importStagedPayloadParts(
+            stagedParts,
+            for: deferredPayload,
+            from: sourceDescriptor,
+            into: package.appendingPathComponent(
+              ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName,
+              isDirectory: true
+            )
+          )
+        }
+      } else {
+        try copyArtifact(
+          manifest.payload,
+          role: "payload",
+          from: sourceDescriptor,
+          to: payloadURL
+        )
+      }
 
       let restoreImageURL = package.appendingPathComponent(manifest.restoreImage.fileName)
       try copyArtifact(
@@ -292,6 +333,14 @@
         try copyArtifact(
           artifact, role: "custom-stage2", from: sourceDescriptor, to: customStage2URL)
       }
+      let stubRecoveryPrefetchURL = manifest.stubRecoveryPrefetch.map {
+        package.appendingPathComponent($0.fileName)
+      }
+      if let artifact = manifest.stubRecoveryPrefetch, let stubRecoveryPrefetchURL {
+        try copyArtifact(
+          artifact, role: "stub-recovery-prefetch", from: sourceDescriptor,
+          to: stubRecoveryPrefetchURL)
+      }
       keepPackage = true
       return ImportedEngineHandoffPackage(
         packageURL: package,
@@ -304,6 +353,7 @@
         recoveryTemplateURL: recoveryTemplateURL,
         customStage1URL: customStage1URL,
         customStage2URL: customStage2URL,
+        deferredPayload: deferredPayload,
         bindingDigest: identity.bindingDigest,
         planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier,
@@ -311,7 +361,8 @@
         installationIntent: intent(for: request),
         stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
-        developerStubName: request.developerStubName
+        developerStubName: request.developerStubName,
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL
       )
     }
 
@@ -350,13 +401,56 @@
         readRetainedFile("identity.json", from: descriptor, control: true))
       try validateBindings(manifest: manifest, request: request, identity: identity)
       let artifacts = manifest.artifacts
-      let expectedNames = Set(
-        ["manifest.json", "request.json", "identity.json"] + artifacts.map(\.fileName))
-      guard Set(try FileManager.default.contentsOfDirectory(atPath: package.path)) == expectedNames
-      else {
-        throw EngineHandoffImportError.invalidManifest
+      var contents = Set(try FileManager.default.contentsOfDirectory(atPath: package.path))
+      let stagingName = ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName
+      let deferredPayload: PinnedInstallerArtifact?
+      let artifactsToVerify: [ImportedArtifactRecord]
+      if let payloadSource = manifest.payloadSource,
+        !contents.contains(manifest.payload.fileName)
+      {
+        _ = payloadSource
+        deferredPayload = try manifest.deferredPayloadArtifact()
+        let nonPayload = artifacts.filter { $0.fileName != manifest.payload.fileName }
+        var expectedNames = Set(
+          ["manifest.json", "request.json", "identity.json"] + nonPayload.map(\.fileName))
+        if contents.contains(stagingName) {
+          let stagingFD = openat(
+            descriptor, stagingName, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+          guard stagingFD >= 0 else {
+            throw EngineHandoffImportError.unsafeSourceDirectory
+          }
+          defer { Darwin.close(stagingFD) }
+          var stagingStatus = stat()
+          guard fstat(stagingFD, &stagingStatus) == 0,
+            stagingStatus.st_mode & S_IFMT == S_IFDIR,
+            stagingStatus.st_mode & 0o077 == 0,
+            stagingStatus.st_uid == geteuid()
+          else {
+            throw EngineHandoffImportError.unsafeSourceDirectory
+          }
+          expectedNames.insert(stagingName)
+        }
+        guard contents == expectedNames else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        artifactsToVerify = nonPayload
+      } else {
+        if manifest.payloadSource != nil, contents.contains(stagingName) {
+          NativeDeferredPayloadStager.removePrivateDirectoryIfPresent(
+            package.appendingPathComponent(stagingName, isDirectory: true),
+            owner: geteuid()
+          )
+          contents = Set(try FileManager.default.contentsOfDirectory(atPath: package.path))
+        }
+        let expectedNames = Set(
+          ["manifest.json", "request.json", "identity.json"] + artifacts.map(\.fileName))
+        guard contents == expectedNames else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        deferredPayload = nil
+        artifactsToVerify = artifacts
       }
-      for artifact in artifacts {
+      for artifact in artifactsToVerify {
         _ = try readRetainedFile(
           artifact.fileName, from: descriptor, control: false,
           expectedBytes: artifact.sizeBytes, expectedDigest: artifact.digest,
@@ -378,11 +472,15 @@
         customStage2URL: manifest.customStage2.map {
           package.appendingPathComponent($0.fileName)
         },
+        deferredPayload: deferredPayload,
         bindingDigest: identity.bindingDigest, planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier, storeIdentifier: request.storeIdentifier,
         installationIntent: intent(for: request), stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
-        developerStubName: request.developerStubName)
+        developerStubName: request.developerStubName,
+        stubRecoveryPrefetchURL: manifest.stubRecoveryPrefetch.map {
+          package.appendingPathComponent($0.fileName)
+        })
     }
 
     private func readRetainedFile(
@@ -604,6 +702,48 @@
       }
     }
 
+    private func importStagedPayloadParts(
+      _ stagedParts: [String],
+      for artifact: PinnedInstallerArtifact,
+      from sourceDirectory: Int32,
+      into stagingDirectory: URL
+    ) throws {
+      let partsFD = openat(
+        sourceDirectory, "parts", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+      guard partsFD >= 0 else {
+        throw EngineHandoffImportError.unsafeSourceDirectory
+      }
+      defer { Darwin.close(partsFD) }
+      var partsStatus = stat()
+      guard fstat(partsFD, &partsStatus) == 0,
+        (partsStatus.st_mode & S_IFMT) == S_IFDIR,
+        partsStatus.st_mode & 0o077 == 0
+      else {
+        throw EngineHandoffImportError.unsafeSourceDirectory
+      }
+      try FileManager.default.createDirectory(
+        at: stagingDirectory,
+        withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let partsByName = Dictionary(uniqueKeysWithValues: artifact.parts.map { ($0.fileName, $0) })
+      for name in stagedParts {
+        guard let part = partsByName[name] else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        try copyArtifact(
+          ImportedArtifactRecord(
+            fileName: part.fileName,
+            digest: part.expectedDigest,
+            sizeBytes: part.expectedSizeBytes
+          ),
+          role: "payload-part",
+          from: partsFD,
+          to: stagingDirectory.appendingPathComponent(part.fileName, isDirectory: false)
+        )
+      }
+    }
+
     private func writePrivate(_ data: Data, to url: URL) throws {
       try data.write(to: url, options: .withoutOverwriting)
       try FileManager.default.setAttributes(
@@ -628,6 +768,10 @@
         if rawObject["recovery_template"] != nil { manifestKeys.insert("recovery_template") }
         if rawObject["custom_stage1"] != nil { manifestKeys.insert("custom_stage1") }
         if rawObject["custom_stage2"] != nil { manifestKeys.insert("custom_stage2") }
+        if rawObject["stub_recovery_prefetch"] != nil {
+          manifestKeys.insert("stub_recovery_prefetch")
+        }
+        if rawObject["payload_source"] != nil { manifestKeys.insert("payload_source") }
         if rawObject["repair_manifest"] != nil {
           manifestKeys.insert("repair_manifest")
         }
@@ -638,13 +782,27 @@
         )
         for key in [
           "engine", "metadata", "payload", "restore_image", "repair_manifest",
-          "recovery_template", "custom_stage1", "custom_stage2",
+          "recovery_template", "custom_stage1", "custom_stage2", "stub_recovery_prefetch",
         ]
         where object[key] != nil {
           guard let artifact = object[key] as? [String: Any],
             Set(artifact.keys) == ["file_name", "digest", "size_bytes"]
           else {
             throw EngineHandoffImportError.invalidManifest
+          }
+        }
+        if let rawSource = object["payload_source"] {
+          guard let source = rawSource as? [String: Any],
+            Set(source.keys) == ["source_url", "parts", "staged_parts"],
+            let rawParts = source["parts"] as? [[String: Any]],
+            source["staged_parts"] is [String]
+          else {
+            throw EngineHandoffImportError.invalidManifest
+          }
+          for part in rawParts {
+            guard Set(part.keys) == ["source_url", "file_name", "digest", "size_bytes"] else {
+              throw EngineHandoffImportError.invalidManifest
+            }
           }
         }
         let manifest = try JSONDecoder().decode(
@@ -654,11 +812,15 @@
         let fileNames = manifest.artifacts.map(\.fileName)
         guard [1, 2].contains(manifest.format),
           (manifest.format == 1) == (manifest.engine != nil),
+          manifest.payloadSource == nil || manifest.format == 2,
           manifest.requestFile == "request.json",
           manifest.identityFile == "identity.json",
           Set(fileNames).count == fileNames.count,
           Set(fileNames).isDisjoint(
-            with: ["manifest.json", "request.json", "identity.json"]
+            with: [
+              "manifest.json", "request.json", "identity.json", "parts",
+              ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName,
+            ]
           ),
           manifest.artifacts.allSatisfy(validArtifact),
           manifest.restoreImage.fileName == RestoreImageHelper.fileName,
@@ -673,10 +835,15 @@
           manifest.customStage2 == nil
             || (manifest.customStage2?.fileName == MachOBootObject.customStage2FileName
               && manifest.customStage2!.sizeBytes > 0
-              && manifest.customStage2!.sizeBytes <= MachOBootObject.maximumCustomStage2Bytes)
+              && manifest.customStage2!.sizeBytes <= MachOBootObject.maximumCustomStage2Bytes),
+          manifest.stubRecoveryPrefetch == nil
+            || (manifest.stubRecoveryPrefetch?.fileName == StubRecoveryPrefetch.fileName
+              && manifest.stubRecoveryPrefetch!.sizeBytes > 0
+              && manifest.stubRecoveryPrefetch!.sizeBytes <= StubRecoveryPrefetch.maximumBytes)
         else {
           throw EngineHandoffImportError.invalidManifest
         }
+        _ = try manifest.deferredPayloadArtifact()
         return manifest
       } catch let error as EngineHandoffImportError {
         throw error
@@ -848,11 +1015,17 @@
         manifest.metadata.digest == identity.metadataDigest,
         manifest.payload.digest == identity.payloadDigest,
         manifest.repairManifest?.digest == identity.repairManifestDigest,
+        manifest.stubRecoveryPrefetch == nil
+          || (request.operation == "install" && request.stubOverride == nil
+            && ["free", "resize"].contains(request.candidateKind)),
         (request.operation == "repair-installed-system"
           && identity.repairManifestDigest != nil)
           || (["install", ImportedInstallationIntent.reinstallOperation].contains(
             request.operation)
-            && identity.repairManifestDigest == nil)
+            && identity.repairManifestDigest == nil),
+        manifest.payloadSource == nil
+          || (request.operation == "install"
+            && ["free", "resize"].contains(request.candidateKind))
       else {
         throw EngineHandoffImportError.bindingMismatch
       }
@@ -923,13 +1096,58 @@
     let recoveryTemplate: ImportedArtifactRecord?
     let customStage1: ImportedArtifactRecord?
     let customStage2: ImportedArtifactRecord?
+    let stubRecoveryPrefetch: ImportedArtifactRecord?
+    let payloadSource: ImportedPayloadSource?
 
     var artifacts: [ImportedArtifactRecord] {
       var list = [metadata, payload, restoreImage]
-      for optional in [engine, repairManifest, recoveryTemplate, customStage1, customStage2] {
+      for optional in [
+        engine, repairManifest, recoveryTemplate, customStage1, customStage2,
+        stubRecoveryPrefetch,
+      ] {
         if let record = optional { list.append(record) }
       }
       return list
+    }
+
+    func deferredPayloadArtifact() throws -> PinnedInstallerArtifact? {
+      guard let source = payloadSource else { return nil }
+      guard let url = URL(string: source.sourceURL) else {
+        throw EngineHandoffImportError.invalidManifest
+      }
+      let parts = try source.parts.map { part -> PinnedArtifactPart in
+        guard let partURL = URL(string: part.sourceURL) else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        do {
+          return try PinnedArtifactPart(
+            sourceURL: partURL,
+            fileName: part.fileName,
+            expectedDigest: part.digest,
+            expectedSizeBytes: part.sizeBytes
+          )
+        } catch {
+          throw EngineHandoffImportError.invalidManifest
+        }
+      }
+      let partNames = Set(parts.map(\.fileName))
+      guard Set(source.stagedParts).count == source.stagedParts.count,
+        Set(source.stagedParts).isSubset(of: partNames)
+      else {
+        throw EngineHandoffImportError.invalidManifest
+      }
+      do {
+        return try PinnedInstallerArtifact(
+          role: "payload",
+          sourceURL: url,
+          fileName: payload.fileName,
+          expectedDigest: payload.digest,
+          expectedSizeBytes: payload.sizeBytes,
+          parts: parts
+        )
+      } catch {
+        throw EngineHandoffImportError.invalidManifest
+      }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -945,6 +1163,34 @@
       case recoveryTemplate = "recovery_template"
       case customStage1 = "custom_stage1"
       case customStage2 = "custom_stage2"
+      case stubRecoveryPrefetch = "stub_recovery_prefetch"
+      case payloadSource = "payload_source"
+    }
+  }
+
+  private struct ImportedPayloadSource: Decodable {
+    let sourceURL: String
+    let parts: [ImportedPayloadPart]
+    let stagedParts: [String]
+
+    enum CodingKeys: String, CodingKey {
+      case sourceURL = "source_url"
+      case parts
+      case stagedParts = "staged_parts"
+    }
+  }
+
+  private struct ImportedPayloadPart: Decodable {
+    let sourceURL: String
+    let fileName: String
+    let digest: String
+    let sizeBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+      case sourceURL = "source_url"
+      case fileName = "file_name"
+      case digest
+      case sizeBytes = "size_bytes"
     }
   }
 

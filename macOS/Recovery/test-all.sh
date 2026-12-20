@@ -108,3 +108,4 @@ rc=0; "$out/aurora-fresh-payload" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 # binary can be run there by hand; CI keeps it with the Recovery evidence.
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Tools/RestoreImageKeyTool.swift -o "$out/aurora-restore-key"
 Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
+compile_run timing Sources/RecoveryTiming.swift Tests/RecoveryTimingCheck.swift

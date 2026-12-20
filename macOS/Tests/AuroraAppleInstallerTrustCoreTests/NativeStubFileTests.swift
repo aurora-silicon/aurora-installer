@@ -1158,5 +1158,354 @@
         FileManager.default.fileExists(atPath: directory.appendingPathComponent(temporary).path))
       XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("resumed")), bytes)
     }
+
+    func testSharedPendingFetchSurvivesCancellingOneWaiter() async throws {
+      actor ControlledSource: FirmwareRangeReading {
+        nonisolated let sizeBytes: Int = 262_144
+        let payload = Data(repeating: 0x5a, count: 65_536)
+        private var reads = 0
+        private var startedWaiter: CheckedContinuation<Void, Never>?
+        private var releaseWaiter: CheckedContinuation<Void, Error>?
+        private var hasStarted = false
+        private var isReleased = false
+
+        func read(offset _: Int, count _: Int) async throws -> Data {
+          reads += 1
+          hasStarted = true
+          startedWaiter?.resume()
+          startedWaiter = nil
+          if !isReleased {
+            try await withTaskCancellationHandler {
+              try await withCheckedThrowingContinuation { continuation in
+                releaseWaiter = continuation
+              }
+            } onCancel: {
+              Task { await self.cancelPending() }
+            }
+          }
+          try Task.checkCancellation()
+          return payload
+        }
+
+        private func cancelPending() {
+          releaseWaiter?.resume(throwing: CancellationError())
+          releaseWaiter = nil
+        }
+
+        func waitUntilStarted() async {
+          if hasStarted { return }
+          await withCheckedContinuation { continuation in
+            startedWaiter = continuation
+          }
+        }
+
+        func release() {
+          isReleased = true
+          releaseWaiter?.resume()
+          releaseWaiter = nil
+        }
+
+        func readCount() -> Int { reads }
+      }
+
+      let directory = try root()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let source = ControlledSource()
+      let location = directory.appendingPathComponent("cache")
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: Data("shared-waiter".utf8))
+      let waiter1 = Task { try await cache.read(offset: 0, count: 65_536) }
+      await source.waitUntilStarted()
+      let waiter2 = Task { try await cache.read(offset: 0, count: 65_536) }
+      try await Task.sleep(for: .milliseconds(50))
+      waiter1.cancel()
+      try await Task.sleep(for: .milliseconds(20))
+      await source.release()
+      let result = try await waiter2.value
+      _ = try? await waiter1.value
+      XCTAssertEqual(result, Data(repeating: 0x5a, count: 65_536))
+      let reads = await source.readCount()
+      XCTAssertEqual(reads, 1)
+    }
+
+    func testSecondWaiterJoiningCancelledFetchStartsFreshAndSucceeds() async throws {
+      actor ControlledCancelSource: FirmwareRangeReading {
+        nonisolated let sizeBytes: Int = 262_144
+        let payload = Data(repeating: 0x6b, count: 65_536)
+        private var reads = 0
+        private var firstStarted = false
+        private var firstCancelled = false
+        private var firstFinished = false
+        private var startedWaiter: CheckedContinuation<Void, Never>?
+        private var cancelledWaiter: CheckedContinuation<Void, Never>?
+        private var finishWaiter: CheckedContinuation<Void, Never>?
+
+        func read(offset _: Int, count _: Int) async throws -> Data {
+          reads += 1
+          if reads == 1 {
+            firstStarted = true
+            startedWaiter?.resume()
+            startedWaiter = nil
+            await withTaskCancellationHandler {
+              await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if firstFinished {
+                  continuation.resume()
+                } else {
+                  finishWaiter = continuation
+                }
+              }
+            } onCancel: {
+              Task { await self.markFirstCancelled() }
+            }
+            throw CancellationError()
+          }
+          return payload
+        }
+
+        private func markFirstCancelled() {
+          firstCancelled = true
+          cancelledWaiter?.resume()
+          cancelledWaiter = nil
+        }
+
+        func waitUntilFirstStarted() async {
+          if firstStarted { return }
+          await withCheckedContinuation { continuation in
+            startedWaiter = continuation
+          }
+        }
+
+        func waitUntilFirstCancelled() async {
+          if firstCancelled { return }
+          await withCheckedContinuation { continuation in
+            cancelledWaiter = continuation
+          }
+        }
+
+        func finishFirstWithCancellation() {
+          firstFinished = true
+          finishWaiter?.resume()
+          finishWaiter = nil
+        }
+
+        func readCount() -> Int { reads }
+      }
+
+      let directory = try root()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let source = ControlledCancelSource()
+      let location = directory.appendingPathComponent("cache")
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: Data("cancel-join".utf8))
+      let waiter1 = Task { try await cache.read(offset: 0, count: 65_536) }
+      await source.waitUntilFirstStarted()
+      waiter1.cancel()
+      await source.waitUntilFirstCancelled()
+      let waiter2 = Task { try await cache.read(offset: 0, count: 65_536) }
+      try await Task.sleep(for: .milliseconds(30))
+      await source.finishFirstWithCancellation()
+      let result = try await waiter2.value
+      _ = try? await waiter1.value
+      XCTAssertEqual(result, Data(repeating: 0x6b, count: 65_536))
+      let reads = await source.readCount()
+      XCTAssertEqual(reads, 2)
+    }
+
+    actor OverlapGate {
+      private var recoveryRange: Range<Int>?
+      private var recoveryStarted = false
+      private var overlapped = false
+      private var waiters: [CheckedContinuation<Void, Never>] = []
+
+      func arm(recoveryRange: Range<Int>) {
+        self.recoveryRange = recoveryRange
+      }
+
+      func recordRead(offset: Int, count: Int) async {
+        guard let recoveryRange else { return }
+        let span = offset..<(offset + count)
+        if span.overlaps(recoveryRange) {
+          recoveryStarted = true
+          let pending = waiters
+          waiters.removeAll()
+          for waiter in pending { waiter.resume() }
+          return
+        }
+        if recoveryStarted {
+          overlapped = true
+          return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+          if recoveryStarted {
+            continuation.resume()
+          } else {
+            waiters.append(continuation)
+          }
+        }
+        if recoveryStarted { overlapped = true }
+      }
+
+      func didOverlap() -> Bool { overlapped }
+    }
+
+    struct OverlapSource: FirmwareRangeReading {
+      let bytes: Data
+      let gate: OverlapGate
+      var sizeBytes: Int { bytes.count }
+      func read(offset: Int, count: Int) async throws -> Data {
+        await gate.recordRead(offset: offset, count: count)
+        return bytes.subdata(in: offset..<(offset + count))
+      }
+    }
+
+    func testRecoveryMemberOverlapsWithSmallStubCopiesAndPreservesReceiptOrder() async throws {
+      let fixture = try ExecutionFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      let vector = try XCTUnwrap(vectors().vectors.first { $0.success })
+      let gate = OverlapGate()
+      let archive = try await IPSWArchive.open(OverlapSource(bytes: vector.archive, gate: gate))
+      let source = try await NativeStubFilePlan(
+        archive: archive,
+        source: NativeFirmwareSelection(
+          version: "26.6.2", sourceURL: URL(string: "https://updates.cdn-apple.com/test.ipsw")!,
+          stubBytes: 6_000_000_000),
+        deviceClass: "j700ap", boardID: 1, chipID: 2)
+      let recoveryOffset = try await source.archive.dataOffset(for: source.recoveryMember)
+      let recoveryEnd = recoveryOffset + source.recoveryMember.compressedSize
+      await gate.arm(recoveryRange: source.recoveryMember.localHeaderOffset..<recoveryEnd)
+      let execution = NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved,
+        plan: source, owner: geteuid(), platform: fixture.platform, cache: nil)
+      try await execution.prepare(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.bootstrap)
+      let overlapped = await gate.didOverlap()
+      XCTAssertTrue(overlapped)
+      let recoveryIndex = source.copies.count + 2
+      let recoveryReceiptURL = URL(
+        fileURLWithPath: fixture.journal.path + ".native-stub-file-\(recoveryIndex).evidence")
+      let recoveryEntry = try JSONDecoder().decode(
+        NativeStubFilesExecution.Installed.self, from: Data(contentsOf: recoveryReceiptURL))
+      let targetGroup = try XCTUnwrap(
+        fixture.snapshot.containers[1].volumes.first { $0.roles == ["System"] }?.group)
+      XCTAssertEqual(recoveryEntry.role, "Recovery")
+      XCTAssertEqual(
+        recoveryEntry.path, targetGroup + "/usr/standalone/firmware/arm64eBaseSystem.dmg")
+      let summaryURL = URL(fileURLWithPath: fixture.journal.path + ".native-stub-files.evidence")
+      let summary = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: summaryURL)) as? [String: Any])
+      let files = try XCTUnwrap(summary["files"] as? [[String: Any]])
+      let regularCopies = source.copies.filter { source.linkTargets[$0.member] == nil }.count
+      XCTAssertEqual(files.count, regularCopies + 6)
+    }
+
+    actor CancelOverlapGate {
+      private var recoveryRange: Range<Int>?
+      private var smallInFlight = false
+      private var smallCancelled = false
+      private var smallStartedWaiters: [CheckedContinuation<Void, Never>] = []
+      private var smallHoldWaiters: [Int: CheckedContinuation<Void, Error>] = [:]
+      private var cancelledIDs: Set<Int> = []
+      private var nextID = 0
+
+      func arm(recoveryRange: Range<Int>) {
+        self.recoveryRange = recoveryRange
+      }
+
+      func recordRead(offset: Int, count: Int) async throws {
+        guard let recoveryRange else { return }
+        let span = offset..<(offset + count)
+        if span.overlaps(recoveryRange) { return }
+        let id = nextID
+        nextID += 1
+        smallInFlight = true
+        let waiters = smallStartedWaiters
+        smallStartedWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        do {
+          try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+              (continuation: CheckedContinuation<Void, Error>) in
+              if cancelledIDs.contains(id) {
+                continuation.resume(throwing: CancellationError())
+              } else {
+                smallHoldWaiters[id] = continuation
+              }
+            }
+          } onCancel: {
+            Task { await self.cancelSmallRead(id: id) }
+          }
+        } catch is CancellationError {
+          smallCancelled = true
+          throw CancellationError()
+        }
+      }
+
+      private func cancelSmallRead(id: Int) {
+        cancelledIDs.insert(id)
+        if let waiter = smallHoldWaiters.removeValue(forKey: id) {
+          smallCancelled = true
+          waiter.resume(throwing: CancellationError())
+        }
+      }
+
+      func waitUntilSmallInFlight() async {
+        if smallInFlight { return }
+        await withCheckedContinuation { continuation in
+          smallStartedWaiters.append(continuation)
+        }
+      }
+
+      func didCancelSmallRead() -> Bool { smallCancelled }
+    }
+
+    struct CancelOverlapSource: FirmwareRangeReading {
+      let bytes: Data
+      let gate: CancelOverlapGate
+      var sizeBytes: Int { bytes.count }
+      func read(offset: Int, count: Int) async throws -> Data {
+        try await gate.recordRead(offset: offset, count: count)
+        return bytes.subdata(in: offset..<(offset + count))
+      }
+    }
+
+    func testRecoveryFailureCancelsAndCleansUpOverlappedStubCopies() async throws {
+      let fixture = try ExecutionFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      let vector = try XCTUnwrap(vectors().vectors.first { $0.name == "aea" })
+      let gate = CancelOverlapGate()
+      let archive = try await IPSWArchive.open(
+        CancelOverlapSource(bytes: vector.archive, gate: gate))
+      let source = try await NativeStubFilePlan(
+        archive: archive,
+        source: NativeFirmwareSelection(
+          version: "26.6.2", sourceURL: URL(string: "https://updates.cdn-apple.com/test.ipsw")!,
+          stubBytes: 6_000_000_000),
+        deviceClass: "j700ap", boardID: 1, chipID: 2)
+      let recoveryOffset = try await source.archive.dataOffset(for: source.recoveryMember)
+      let recoveryEnd = recoveryOffset + source.recoveryMember.compressedSize
+      await gate.arm(recoveryRange: source.recoveryMember.localHeaderOffset..<recoveryEnd)
+      var platform = fixture.platform
+      platform.decode = { _, _, _, _, _ in
+        await gate.waitUntilSmallInFlight()
+        throw NativeStubFileError.invalidImage
+      }
+      let execution = NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved,
+        plan: source, owner: geteuid(), platform: platform, cache: nil)
+      do {
+        try await execution.prepare(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.bootstrap)
+        XCTFail("decode failure should abort stub_files")
+      } catch let error as NativeStubFileError {
+        XCTAssertEqual(error, .invalidImage)
+      }
+      let smallCancelled = await gate.didCancelSmallRead()
+      XCTAssertTrue(smallCancelled)
+      let decodeDir = fixture.directory.appendingPathComponent(
+        "native-stub-decode-" + fixture.approved.planDigest)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: decodeDir.path))
+    }
   }
 #endif

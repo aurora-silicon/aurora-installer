@@ -787,6 +787,50 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 })
                 self.assertNotEqual(result.returncode, 0, f"expected failure for {bad_path!r}")
 
+    def test_only_standard_build_uses_release_artifact_and_filename(self):
+        outputs = self.root / "outputs"
+        for flavour in ("aurora", "omarchy"):
+            for playground in ("0", "1"):
+                for local in ("0", "1"):
+                    with self.subTest(flavour=flavour, playground=playground, local=local):
+                        outputs.write_text("")
+                        result = self.run_step("Select DMG artifact", {
+                            "APP_VERSION": "0.2.0",
+                            "AURORA_FLAVOUR": flavour,
+                            "AURORA_PLAYGROUND": playground,
+                            "AURORA_LOCAL_PAYLOAD_TEST_BUILD": local,
+                            "GITHUB_OUTPUT": str(outputs),
+                        })
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        names = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                        standard = flavour == "aurora" and playground == local == "0"
+                        self.assertEqual(names["artifact"] == "notarized-installer-dmg", standard)
+                        self.assertEqual(names["filename"] == "Aurora-Installer-0.2.0.dmg", standard)
+                        if (flavour, playground, local) == ("aurora", "0", "1"):
+                            self.assertEqual(names["artifact"], "test-local-payload-installer-dmg")
+                            self.assertEqual(names["filename"], "Aurora-Installer-0.2.0-local-test.dmg")
+
+    def test_publish_rejects_wrong_or_extra_dmg_before_release_creation(self):
+        download = self.root / "download"
+        download.mkdir()
+        notes = self.write_notes(self.root)
+        for filenames in ((), ("Aurora-Installer-0.2.0-playground.dmg",),
+                          ("Aurora-Installer-0.1.0.dmg",), ("Aurora-Installer-0.2.0.dmg", "other.dmg")):
+            with self.subTest(filenames=filenames):
+                for filename in filenames:
+                    (download / filename).write_bytes(b"dmg")
+                result = self.run_step("Publish the notarized installer release", {
+                    "APP_VERSION": "0.2.0",
+                    "RELEASE_TAG": "v0.2.0-beta.1",
+                    "GITHUB_WORKSPACE": str(self.root),
+                    "NOTES_PATH": notes,
+                })
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Expected exactly one release DMG", result.stderr)
+                self.assertFalse(self.gh_log.exists())
+                for filename in filenames:
+                    (download / filename).unlink()
+
     def test_publish_step_sets_title_and_prerelease_flag_by_tag_kind(self):
         cases = (
             ("0.1.0", "v0.1.0-alpha.28", True, "Aurora Installer 0.1.0 Alpha 28"),
@@ -800,7 +844,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
             with self.subTest(release_tag=release_tag):
                 workdir = self.root / f"pub-{release_tag}"
                 (workdir / "download").mkdir(parents=True)
-                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                (workdir / f"download/Aurora-Installer-{app_version}.dmg").write_bytes(b"dmg")
                 notes_rel = self.write_notes(workdir)
                 if self.gh_log.exists():
                     self.gh_log.unlink()
@@ -818,7 +862,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 }, cwd=workdir)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv = json.loads(self.gh_log.read_text())
-                self.assertEqual(argv[:4], ["release", "create", release_tag, "download/AuroraInstaller.dmg"])
+                self.assertEqual(argv[:4], ["release", "create", release_tag, f"download/Aurora-Installer-{app_version}.dmg"])
                 self.assertEqual("--prerelease" in argv, expect_prerelease)
                 title_index = argv.index("--title")
                 self.assertEqual(argv[title_index + 1], expected_title)
@@ -835,7 +879,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
             with self.subTest(app_version=app_version, release_tag=release_tag):
                 workdir = self.root / f"bad-{app_version}-{release_tag}"
                 (workdir / "download").mkdir(parents=True)
-                (workdir / "download/AuroraInstaller.dmg").write_bytes(b"dmg")
+                (workdir / f"download/Aurora-Installer-{app_version}.dmg").write_bytes(b"dmg")
                 notes_rel = self.write_notes(workdir)
                 if self.gh_log.exists():
                     self.gh_log.unlink()

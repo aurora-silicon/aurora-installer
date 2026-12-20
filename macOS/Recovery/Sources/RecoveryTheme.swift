@@ -94,8 +94,18 @@ class RecoveryStyledButton: NSButton {
   }
 
   override func drawFocusRingMask() {
-    let radius = bounds.height / 2
+    let radius = Self.focusRingRadius(role: role, bounds: bounds)
     NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+  }
+
+  /// The focus ring follows the button's own shape: the filled and outlined
+  /// pills get a pill, and a link, which has no chrome around its words,
+  /// gets a softly rounded rectangle instead of a stretched capsule.
+  static func focusRingRadius(role: Role, bounds: NSRect) -> CGFloat {
+    switch role {
+    case .primary, .secondary: bounds.height / 2
+    case .link: min(CGFloat(AuroraDesign.Space.s), bounds.height / 2)
+    }
   }
 
   override var focusRingMaskBounds: NSRect { bounds }
