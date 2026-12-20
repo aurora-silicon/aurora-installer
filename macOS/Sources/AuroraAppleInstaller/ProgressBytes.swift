@@ -11,8 +11,11 @@
     private static let mb: UInt64 = 1_000_000
     private static let kb: UInt64 = 1_000
 
-    /// "<done> of <total>". Once `completed` reaches `total`, both read the same.
+    /// "<done> of <total>". When `total` is 0 (unknown), shows only the
+    /// downloaded amount. Once `completed` reaches a non-zero `total`, both
+    /// read the same.
     public static func text(completed: UInt64, total: UInt64) -> String {
+      guard total > 0 else { return amount(completed, roundingDown: true) }
       let totalText = amount(total, roundingDown: false)
       guard completed < total else { return "\(totalText) of \(totalText)" }
       // Next to a total of a megabyte or more, the first kilobytes read "0 MB".
