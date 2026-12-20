@@ -277,7 +277,7 @@ env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --
   "$work/initramfs.img" "$kver" > "$work/dracut.log" 2>&1 || { tail -30 "$work/dracut.log"; exit 1; }
 
 env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --force --nostrip --no-hostonly \
-  --modules "systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules dm crypt aurora-whole-disk" \
+  --modules "systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules dm crypt systemd-cryptsetup aurora-whole-disk" \
   --add-drivers "${drivers[*]}" --install "poweroff sync grep cryptsetup findmnt" \
   --include "$work/guest" /etc/aurora-vm-test \
   --include "$work/guest/chosen" /etc/aurora-vm-test/chosen \
