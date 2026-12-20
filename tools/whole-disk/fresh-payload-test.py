@@ -374,6 +374,11 @@ if "--user" not in args:
     open(selection, "w").write(open(os.path.join(here, "previous-boot")).read())
     sys.exit(0)
 secret = sys.stdin.readline().rstrip("\n")
+if os.path.exists(os.path.join(here, "bless-needs-policy")):
+    # recoveryOS with no macOS left: no boot policy to check the owner against.
+    print('Bootability failed Error Domain=BYErrorDomain Code=103 "Owner authentication is '
+          'required" UserInfo={BYErrorHint=LocalAuthenticationRequired}')
+    sys.exit(103)
 if "--device" not in args:
     # By mount point: only an existing owner can select the installation.
     if not os.path.exists(os.path.join(here, "bless-grants")) or secret != "@PASSWORD@" \
@@ -552,9 +557,24 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
                         ("AllUsersInfo.plist", {uid: {"name": "aurora_owner"}}),
                         ("CryptoUserInfo.plist", {"users": [uid]})):
         plistlib.dump(value, open(os.path.join(metadata, name), "wb"))
+    # A token file that isn't one is refused; no token file at all is how an
+    # account made in recoveryOS with no macOS left looks, and is accepted.
+    plistlib.dump({"SecureAccessToken": b""}, open(os.path.join(db, "secureaccesstoken.plist"), "wb"))
     p = run("prepare")
     if p.returncode != 2 or "disk token" not in p.stderr:
-        fail(f"owner prepare without the native token: {p.returncode} {p.stderr}")
+        fail(f"owner prepare with an empty native token: {p.returncode} {p.stderr}")
+    os.unlink(os.path.join(db, "secureaccesstoken.plist"))
+    # There, bless can't authenticate the owner either (error 103): the owner
+    # is finalized and the startup disk is left to Startup Options.
+    put("boot-volume", previous)
+    put("bless-needs-policy", "")
+    p = run("prepare")
+    if p.returncode or record()["phase"] != "finalized" or "Startup Options" not in p.stdout \
+            or "no Secure Access Token" not in p.stdout \
+            or os.path.exists(os.path.join(metadata, "secureaccesstoken.plist")) \
+            or open(os.path.join(tools, "boot-volume")).read() != previous:
+        fail(f"owner prepare with no macOS left: {p.returncode} {p.stdout} {p.stderr}")
+    os.unlink(os.path.join(tools, "bless-needs-policy"))
     token = {"SecureAccessToken": b"native-token"}
     plistlib.dump(token, open(os.path.join(db, "secureaccesstoken.plist"), "wb"))
     # Another startup disk is selected when the owner is finalized: the

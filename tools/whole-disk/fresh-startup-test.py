@@ -204,6 +204,25 @@ def main():
     lba = fit.table_bytes("j473")
     lines = []
 
+    # Apple's key service redirects once to its CDN: one redirect between
+    # the admitted hosts is followed, anything else is refused.
+    key = "/fcs-keys/abc="
+    for count, url, want in [
+        (1, "https://fcs-keys-pub-prod.cdn-apple.com" + key, 0),
+        (1, "https://wkms-public.apple.com" + key, 0),
+        (2, "https://fcs-keys-pub-prod.cdn-apple.com" + key, 2),
+        (1, "http://fcs-keys-pub-prod.cdn-apple.com" + key, 2),
+        (1, "https://fcs-keys-pub-prod.cdn-apple.com.example.com" + key, 2),
+        (1, "https://example.com" + key, 2),
+        (1, "https://fcs-keys-pub-prod.cdn-apple.com:8443" + key, 2),
+        (1, "https://user@fcs-keys-pub-prod.cdn-apple.com" + key, 2),
+        (1, "https://fcs-keys-pub-prod.cdn-apple.com" + key + "?a=b", 2),
+        (1, "https://fcs-keys-pub-prod.cdn-apple.com" + key + "#a", 2),
+    ]:
+        p = subprocess.run([startup, "--test-key-redirect", str(count), url])
+        if p.returncode != want:
+            fail(f"release key redirect {count} to {url}: {p.returncode}")
+
     d, disk = fresh_case(workdir, disk_stage, "full", lba)
     req = startup_request(d)
     before_bad = state(d)["log"]

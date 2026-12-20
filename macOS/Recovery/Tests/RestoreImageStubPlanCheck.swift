@@ -127,6 +127,14 @@ import Foundation
     // The pin: the image's size, its manifest and the build it names.
     let ok = images["ok"]!
     let good = try pin(ok, build: build)
+    // The device tree names the class in capitals; the manifest in lower case.
+    do {
+      _ = try plan(
+        ok, version: version, deviceClass: deviceClass.uppercased(), board: board, chip: chip,
+        pin: good)
+    } catch {
+      expect(false, "device class in capitals: \(error)")
+    }
     func refusesPin(_ pin: RestoreImageStubPlan.Pin, _ what: String) {
       do {
         _ = try plan(

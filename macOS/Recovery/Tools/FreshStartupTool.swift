@@ -34,6 +34,15 @@ import Foundation
       args.removeSubrange(i...i + 1)
       return v
     }
+    #if FRESH_WHOLE_DISK_TEST
+      // --test-key-redirect COUNT URL: whether that redirect of a release
+      // key fetch would be followed (exit 0) or refused (exit 2).
+      if args.count == 3, args[0] == "--test-key-redirect", let count = Int(args[1]) {
+        exit(
+          FreshRestoreImageSource.releaseKeyRedirectAdmitted(count, to: URL(string: args[2]))
+            ? 0 : 2)
+      }
+    #endif
     let dryRun = args.contains("--dry-run")
     args.removeAll { $0 == "--dry-run" }
     let requestPath = value("--request")

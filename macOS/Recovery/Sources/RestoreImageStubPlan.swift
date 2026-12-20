@@ -99,7 +99,8 @@ public struct RestoreImageStubPlan {
           let info = $0["Info"] as? [String: Any]
         else { return false }
         return hex(board) == boardID && hex(chip) == chipID
-          && info["DeviceClass"] as? String == deviceClass
+          // The device tree spells the class in capitals (J293AP); the manifest doesn't.
+          && (info["DeviceClass"] as? String)?.lowercased() == deviceClass.lowercased()
           && info["RestoreBehavior"] as? String == Self.restoreBehavior
           && info["Variant"] as? String == Self.variant
       }),

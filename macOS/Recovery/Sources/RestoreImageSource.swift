@@ -183,13 +183,27 @@ struct FreshRestoreImageSource {
     return (task.data, version)
   }
 
+  /// Whether `url` is a plain HTTPS URL on one of Apple's public FCS key hosts.
+  static func releaseKeyURLAdmitted(_ url: URL?) -> Bool {
+    guard let url else { return false }
+    return url.scheme == "https" && url.port == nil && url.user == nil && url.password == nil
+      && url.query == nil && url.fragment == nil
+      && ["wkms-public.apple.com", "fcs-keys-pub-prod.cdn-apple.com"].contains(url.host ?? "")
+  }
+
+  /// Whether the `count`th redirect of a release key fetch is followed: only
+  /// the first, and only to an admitted URL.
+  static func releaseKeyRedirectAdmitted(_ count: Int, to url: URL?) -> Bool {
+    count == 1 && releaseKeyURLAdmitted(url)
+  }
+
   /// Fetches a release key PEM from the key URL an archive names. Only
-  /// Apple's public FCS key hosts are admitted; redirects are refused, the
-  /// response is bounded, and the body must be the whole 200 response.
+  /// Apple's public FCS key hosts are admitted. Apple's key service answers
+  /// with a redirect to its CDN, so one redirect to an admitted URL is
+  /// followed and any other is refused; the response is bounded, and the
+  /// body must be the whole 200 response.
   static func fetchReleaseKey(_ url: URL, maximum: Int = 16384) throws -> Data {
-    guard url.scheme == "https", url.port == nil, url.user == nil, url.password == nil,
-      url.query == nil, url.fragment == nil,
-      ["wkms-public.apple.com", "fcs-keys-pub-prod.cdn-apple.com"].contains(url.host ?? "")
+    guard releaseKeyURLAdmitted(url)
     else { throw refuse("the release key URL isn't on Apple's public FCS service") }
     final class Task: NSObject, URLSessionDataDelegate, @unchecked Sendable {
       let maximum: Int
@@ -197,7 +211,8 @@ struct FreshRestoreImageSource {
       var data = Data()
       var error: Error?
       var tooLarge = false
-      var redirected = false
+      var redirects = 0
+      var refusedRedirect = false
       let done = DispatchSemaphore(value: 0)
       init(maximum: Int) { self.maximum = maximum }
       func urlSession(
@@ -205,8 +220,13 @@ struct FreshRestoreImageSource {
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
       ) {
-        redirected = true
-        completionHandler(nil)
+        redirects += 1
+        guard FreshRestoreImageSource.releaseKeyRedirectAdmitted(redirects, to: request.url) else {
+          refusedRedirect = true
+          completionHandler(nil)
+          return
+        }
+        completionHandler(request)
       }
       func urlSession(
         _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -239,7 +259,9 @@ struct FreshRestoreImageSource {
     ).resume()
     task.done.wait()
     session.finishTasksAndInvalidate()
-    guard !task.redirected else { throw refuse("the release key URL redirected") }
+    guard !task.refusedRedirect else {
+      throw refuse("the release key URL redirected somewhere other than Apple's public FCS service")
+    }
     guard let response = task.response, response.statusCode == 200 else {
       throw refuse("the release key URL didn't return HTTP 200")
     }
