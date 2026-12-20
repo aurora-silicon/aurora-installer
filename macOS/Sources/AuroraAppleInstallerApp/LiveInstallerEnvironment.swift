@@ -55,6 +55,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let resolution = Self.resolveStubOverride(stubVersion)
     stubOverride = resolution.choice
     stubOverrideRefusal = resolution.refusal
+    if stubVersion != nil {
+      StubPrefetchOrchestrator.shared.cancelAndDiscard()
+    }
     customStub = resolution.custom.map { request in
       CustomStubResolution(request: request) { request in
         let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
@@ -191,14 +194,36 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// The choice made in the Release channel menu, or this launch's default
-  /// for a new installation: Edge where the profile's verified Edge catalog
-  /// admits this Mac and lists it as family-qualified, Nightly where it doesn't.
+  /// for a new installation: Beta where the profile's verified Beta catalog
+  /// admits this Mac, else Edge where the profile's verified Edge catalog
+  /// admits this Mac and lists it as family-qualified, else Nightly.
   private static func releaseChannel(
     configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
   ) async -> ReleaseChannel {
     await ReleaseChannelPreference().resolve(
       configuration: configuration, profileID: selection.profileID,
-      checkEdge: edgeCheck(configuration: configuration, selection: selection))
+      checkEdge: edgeCheck(configuration: configuration, selection: selection),
+      checkBeta: betaCheck(configuration: configuration, selection: selection))
+  }
+
+  /// The same read the channel menu's Beta entry makes, against the same
+  /// rollback floor.
+  private static func betaCheck(
+    configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
+  ) -> ReleaseChannelPreference.BetaCheck {
+    { deviceIdentifier in
+      let stateDirectory: URL
+      do {
+        stateDirectory = try installerWorkspace(
+          buildProfile: InstallerBuildProfile.current, selection: selection
+        ).state
+      } catch {
+        return ReleaseChannelAvailability(checkError: error)
+      }
+      return await availability(
+        of: .rc, configuration: configuration, stateDirectory: stateDirectory,
+        deviceIdentifier: deviceIdentifier)
+    }
   }
 
   /// The same read the channel menu's Edge entry makes, against the same
@@ -360,6 +385,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   var payloadPrefetchState: PayloadPrefetchState {
     prefetch.currentState()
+  }
+
+  var supportsParallelPayloadDownload: Bool {
+    guard let payload = lock.withLock({ plannedPayload }) else { return false }
+    return VerifiedArtifactStager().requiresNetwork(for: payload.artifact)
   }
   // MARK: Fail-closed gates
 
@@ -1047,7 +1077,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   func cancelPayloadPrefetch() {
-    lock.withLock { plannedPayload = nil }
+    let payload = lock.withLock {
+      defer { plannedPayload = nil }
+      return plannedPayload
+    }
+    // A download still running is stopped because the choices it served
+    // changed (a different release channel or distribution, or the Mac was
+    // inspected again): say so once, as information, before the transfer
+    // reports that it was cancelled.
+    switch prefetch.currentState() {
+    case .downloading, .paused, .waitingForUnmeteredNetwork, .verifying:
+      if let payload {
+        InstallerLog.progress(
+          "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",
+          source: "download")
+      }
+    default: break
+    }
     prefetch.cancel()
   }
 
@@ -1351,24 +1397,45 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       if case .engineFailed = error as? EngineXPCSubmissionError { return nil }
       return "The installation service reported: \(error)"
     }
+    let deferredStagingDirectory: URL?
+    if operation == .install,
+      ["free", "resize"].contains(prepared.review.plan.candidateKind),
+      VerifiedArtifactStager().requiresNetwork(for: prepared.review.assets.payload.artifact)
+    {
+      deferredStagingDirectory = await prefetch.pauseForHelperHandoff(
+        for: prepared.review.assets.payload)
+    } else {
+      deferredStagingDirectory = nil
+    }
     do {
       progress = try await InstallerJobObservation.observingStatusDetail(statusDetail) {
         try await InstallerLog.redacting(authorization, failure: failure) {
           switch operation {
           case .install:
-            try await coordinator.execute(
+            let prefetchedRecovery =
+              prepared.stubOverride == nil && prepared.review.plan.candidateKind != "reinstall"
+              ? StubPrefetchOrchestrator.shared.readyRecoveryForHost(
+                deviceIdentifier: host.identity.deviceIdentifier,
+                metadata: prepared.review.assets.metadata)?.fileURL
+              : nil
+            if prefetchedRecovery == nil {
+              await StubPrefetchOrchestrator.shared.pauseForInstall()
+            }
+            return try await coordinator.execute(
               prepared,
               approval: approval,
               configuration: configuration,
               handoffDirectory: workspace.handoff,
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
-              jobContext: jobContext
+              jobContext: jobContext,
+              stubRecoveryPrefetchURL: prefetchedRecovery,
+              deferredPayloadStagingDirectory: deferredStagingDirectory
             )
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
-            try await coordinator.retryRecoveryAuthorization(
+            return try await coordinator.retryRecoveryAuthorization(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1383,6 +1450,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
       EngineFailureUserLog.write(notice, operation: String(describing: operation))
       throw EngineXPCSubmissionError.engineFailed(notice)
+    } catch EngineXPCSubmissionError.machineOwnerCredentialsRejected {
+      if deferredStagingDirectory != nil {
+        prefetch.begin(payload: prepared.review.assets.payload)
+      }
+      throw EngineXPCSubmissionError.machineOwnerCredentialsRejected
     }
     InstallerLog.progress("The installation service finished: next \(progress.nextAction)")
     if operation == .install, let installed = ReleaseChannel(rawValue: lane) {
@@ -1481,6 +1553,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       ).first
     else { return }
     lock.withLock { reusableAssets = nil }
+    StubPrefetchOrchestrator.shared.cancelAndDiscard()
     Self.discardDownloads(
       productBase: support.appendingPathComponent(buildProfile.workspaceName, isDirectory: true))
   }

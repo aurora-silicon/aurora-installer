@@ -1029,6 +1029,30 @@
       Self.waitSynchronously(reserveCancellation())
     }
 
+    /// Pauses the app-side prefetch and waits for active writers to retire so
+    /// the privileged helper can safely clone verified parts from the work
+    /// directory and finish the download in parallel with disk preparation.
+    /// Returns `nil` when the canonical payload file is already complete.
+    public func pauseForHelperHandoff(for payload: StagedInstallerArtifact) async -> URL? {
+      let alreadyVerified = lock.withLock {
+        runningDigest == payload.artifact.expectedDigest && latest == .verified
+      }
+      if alreadyVerified, FileManager.default.fileExists(atPath: payload.fileURL.path) {
+        return nil
+      }
+      let retirement = reserveCancellation()
+      await retirement.value
+      if FileManager.default.fileExists(atPath: payload.fileURL.path),
+        matchesPinned(payload.artifact, payload.fileURL)
+      {
+        return nil
+      }
+      return payload.fileURL.deletingLastPathComponent().appendingPathComponent(
+        Self.workDirectoryName(for: payload.artifact.expectedDigest),
+        isDirectory: true
+      )
+    }
+
     /// Logical cancellation returns immediately; owned retirement runs off-main.
     public func cancel() {
       _ = reserveCancellation()

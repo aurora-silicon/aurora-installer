@@ -155,18 +155,48 @@
         identity: identity)
     }
 
-    /// The IDs this payload's partitions get when installed.
-    static func payload(metadata: Data, archive: IPSWArchive) async throws -> Payload {
+    /// Pre-disk-change check when the payload archive is still downloading:
+    /// checks the ESP FAT serial from `metadata.json` against existing
+    /// partitions outside the approved space. Once the payload is staged,
+    /// `check(_:)` re-runs with the full Boot and Root image UUIDs as well.
+    static func checkMetadataESP(
+      _ package: ImportedEngineHandoffPackage, owner: uid_t = 0,
+      disks: NativeAPFSPlatform = .live,
+      identity: (RemovalPartition) -> NativeFilesystemIdentity? = NativeSharedImageIDs.liveIdentity
+    ) throws {
+      guard package.installationIntent == .fresh else { return }
+      let approved = try EngineHandoffPackageImporter().executionPlan(package, owner: owner)
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65_536)
+      guard SHA256Digest(hashing: metadata).rawValue == approved.metadataDigest else {
+        throw NativeOSPartitionError.invalidMetadata
+      }
+      guard let serial = try espSerial(from: metadata) else { return }
+      let snapshot = try disks.snapshot()
+      guard snapshot.disk == approved.storeIdentifier else {
+        throw NativeOSPartitionError.changedLayout
+      }
+      let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
+      try refuse(
+        Payload(esp: serial, boot: nil, root: nil),
+        partitions: snapshot.partitions, skipping: approved.offsetBytes..<end,
+        identity: identity)
+    }
+
+    static func espSerial(from metadata: Data) throws -> UInt32? {
       let template = try NativePayloadPreflight.target(metadata)
       guard let partitions = template["partitions"] as? [[String: Any]], let esp = partitions.first
       else { throw NativeOSPartitionError.invalidMetadata }
-      var serial: UInt32?
-      if let value = esp["volume_id"] {
-        guard let text = value as? String,
-          let parsed = NativeFATBootSectors.serial(volumeID: text)
-        else { throw NativeOSPartitionError.invalidMetadata }
-        serial = parsed
-      }
+      guard let value = esp["volume_id"] else { return nil }
+      guard let text = value as? String,
+        let parsed = NativeFATBootSectors.serial(volumeID: text)
+      else { throw NativeOSPartitionError.invalidMetadata }
+      return parsed
+    }
+
+    /// The IDs this payload's partitions get when installed.
+    static func payload(metadata: Data, archive: IPSWArchive) async throws -> Payload {
+      let serial = try espSerial(from: metadata)
       var images = [NativeFilesystemIdentity?]()
       for name in ["boot.img", "root.img"] {
         let found = archive.members.filter { $0.name == name && !$0.isDirectory }

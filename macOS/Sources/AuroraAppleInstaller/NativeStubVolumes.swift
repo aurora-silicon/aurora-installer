@@ -83,7 +83,8 @@
         admit: (RemovalContainer, RemovalContainer) throws -> Void
       ) throws {
         try Task.checkCancellation()
-        let fresh = try platform.snapshot()
+        // Read from diskutil: the volume change is made from this layout.
+        let fresh = try DiskLayoutCache.fresh { try platform.snapshot() }
         let before = try container(fresh)
         let previous = try container(current)
         let kept = before.volumes.filter { item in

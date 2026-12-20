@@ -293,7 +293,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       return ["Restoring the startup software", "Restart"]
     }
     return [
-      "Approved by your Mac", "Setting " + systemName + " up to start",
+      "Approved by your Mac", "Setting up " + systemName + " to start",
       "Restart into " + systemName,
     ]
   }
@@ -324,6 +324,24 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       stack.addArrangedSubview(keys)
     }
     place(stack)
+    clearInitialButtonFocus()
+  }
+
+  override func viewDidAppear() {
+    super.viewDidAppear()
+    clearInitialButtonFocus()
+  }
+
+  /// When the window opens, AppKit focuses the first control in the key-view
+  /// loop, which on this page is Startup Security Keys…, so a secondary
+  /// choice opened looking selected. Nothing is focused until the person
+  /// presses Tab, which still reaches every button with its focus ring. Text
+  /// fields keep the focus the account page gives them.
+  private func clearInitialButtonFocus() {
+    DispatchQueue.main.async { [weak self] in
+      guard let window = self?.view.window, window.firstResponder is NSButton else { return }
+      window.makeFirstResponder(nil)
+    }
   }
 
   private func buildInstalling() {

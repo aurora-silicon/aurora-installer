@@ -154,7 +154,9 @@ final class InstallerModel {
     }
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        let record = try RecoveryActions.createRecoveryAccount(username: name, password: secret)
+        let record = try RecoveryTiming.shared.measure("account_create") {
+          try RecoveryActions.createRecoveryAccount(username: name, password: secret)
+        }
         InstallerLog.shared.append(
           record.phase == "finalized"
             ? "Recovery account ownership and metadata verified."
@@ -235,7 +237,9 @@ final class InstallerModel {
     preparingTools = true
     DispatchQueue.global(qos: .userInitiated).async {
       let flags = Result { try RecoveryActions.readBootArguments() }
-      let command = Result { try RecoveryActions.installCommand() }
+      let command = Result {
+        try RecoveryTiming.shared.measure("launch_tools") { try RecoveryActions.installCommand() }
+      }
       DispatchQueue.main.async {
         self.preparingTools = false
         switch flags {
@@ -296,10 +300,14 @@ final class InstallerModel {
     InstallerLog.shared.beginAttempt()
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        try RecoveryActions.requireEnrollmentEnvironment()
+        try RecoveryTiming.shared.measure("launch_environment_check") {
+          try RecoveryActions.requireEnrollmentEnvironment()
+        }
         InstallerLog.shared.append(
           "Recovery environment verified. Resolving the installation owner.")
-        let owner = try RecoveryActions.resolveOwner()
+        let owner = try RecoveryTiming.shared.measure("launch_owner") {
+          try RecoveryActions.resolveOwner()
+        }
         let sourceOwner =
           (try RecoveryActions.configuration.get()).bootstrap?.ownerUUIDs.contains(
             owner.uuid.uuidString) == true
@@ -308,6 +316,7 @@ final class InstallerModel {
           self.authorizationOwner = owner
           self.authorizationUsesSourceOwner = sourceOwner
           self.environmentVerified = true
+          RecoveryTiming.shared.begin("wait_for_install")
           finished(true)
         }
       } catch {
@@ -421,6 +430,8 @@ final class InstallerModel {
       }
       let credential = password
       password.removeAll(keepingCapacity: false)
+      RecoveryTiming.shared.end("wait_for_install")
+      RecoveryTiming.shared.mark("install_requested")
       let selection = bootSelection
       let keys = startupKeys
       stage = .installing
@@ -442,9 +453,13 @@ final class InstallerModel {
             }
           }
           let account = try RecoveryActions.recoveryAccount()
+          RecoveryTiming.shared.begin("wait_for_restart")
+          RecoveryActions.saveTiming()
           DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription, level: .error)
+          RecoveryTiming.shared.mark("install_failed")
+          RecoveryActions.saveTiming(mountESP: false)
           DispatchQueue.main.async {
             if let issue = error as? EnrollmentGateIssue {
               self.environmentIssue = issue
@@ -748,6 +763,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
     installMenus()
     LaunchTrace.mark("menus.installed")
+    RecoveryTiming.shared.sink = { InstallerLog.shared.append($0, level: .debug, source: "timing") }
+    RecoveryTiming.shared.mark("window_shown")
     if renderPreviewIfRequested(window) { return }
     if model.stage1Update != nil {
       // Updating Stage 1 changes boot policy, so it checks this Recovery first.
@@ -967,6 +984,7 @@ if CommandLine.arguments.dropFirst().first == "--aura-command" {
   }
 }
 
+RecoveryTiming.shared.launched()
 LaunchTrace.mark("entry.beforeNSApplication")
 let app = NSApplication.shared
 LaunchTrace.mark("entry.NSApplicationCreated")

@@ -311,8 +311,24 @@ jobs:
           fi
           xcodebuildmcp swift-package build --package-path "$PWD" --configuration "$configuration" 2>&1 | tee "$RUNNER_TEMP/evidence/build.log"
           bash Recovery/build-recovery.sh "$RUNNER_TEMP/recovery-template" 2>&1 | tee "$RUNNER_TEMP/evidence/recovery.log"
+      - name: Select DMG artifact
+        id: dmg
+        env:
+          APP_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          suffix=
+          if [[ $AURORA_FLAVOUR == omarchy ]]; then suffix+=-omarchy; fi
+          if [[ $AURORA_PLAYGROUND == 1 ]]; then suffix+=-playground; fi
+          if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then suffix+=-local-test; fi
+          artifact=notarized-installer-dmg
+          if [[ -n $suffix ]]; then artifact="test${suffix}-installer-dmg"; fi
+          if [[ $suffix == -local-test ]]; then artifact=test-local-payload-installer-dmg; fi
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "filename=Aurora-Installer-$APP_VERSION$suffix.dmg" >> "$GITHUB_OUTPUT"
       - name: Sign, notarize and package the tiny application
         env:
+          DMG_FILENAME: ${{ steps.dmg.outputs.filename }}
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -388,11 +404,9 @@ jobs:
           bash Packaging/notarize-app.sh "$app"
           # Keep a qualified app if later DMG packaging/publication fails.
           ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/qualified-notarized-app.zip"
-          suffix=
-          if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then suffix=-local-test; fi
-          bash Packaging/make-download-dmg.sh "$app" "$RUNNER_TEMP/download/Aurora-Installer-$AURORA_APP_VERSION$suffix.dmg"
+          bash Packaging/make-download-dmg.sh "$app" "$RUNNER_TEMP/download/$DMG_FILENAME"
           cp "$RUNNER_TEMP/release/profile-manifest.json" "$RUNNER_TEMP/evidence/"
-          shasum -a 256 "$RUNNER_TEMP/download/"*.dmg > "$RUNNER_TEMP/evidence/dmg.sha256"
+          (cd "$RUNNER_TEMP/download" && shasum -a 256 "$DMG_FILENAME") > "$RUNNER_TEMP/evidence/dmg.sha256"
           PACKAGE
           bash Packaging/with-apple-signing.sh bash Packaging/with-apple-notary.sh bash "$RUNNER_TEMP/package.sh" \
             2>&1 | tee "$RUNNER_TEMP/evidence/packaging.log"
@@ -412,8 +426,8 @@ jobs:
           retention-days: 14
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ${{ inputs.test-local-payloads && 'test-local-payload-installer-dmg' || 'notarized-installer-dmg' }}
-          path: ${{ runner.temp }}/download/*.dmg
+          name: ${{ steps.dmg.outputs.artifact }}
+          path: ${{ runner.temp }}/download/${{ steps.dmg.outputs.filename }}
           if-no-files-found: error
           retention-days: 14
   release:
@@ -510,15 +524,10 @@ jobs:
           if not authored:
               sys.exit(f'notes_path must not be empty: {raw!r}')
 
-          dmgs = sorted(Path('download').glob('*.dmg'))
-          if not dmgs:
-              sys.exit('No DMG artifacts found in download/.')
-          digest_lines = []
-          for dmg in dmgs:
-              if dmg.is_symlink() or not dmg.is_file():
-                  sys.exit(f'Unexpected non-regular DMG artifact: {dmg}')
-              digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
-              digest_lines.append(f'- **DMG SHA-256 (`{dmg.name}`):** `{digest}`')
+          dmg = Path('download') / f"Aurora-Installer-{os.environ['APP_VERSION']}.dmg"
+          if list(Path('download').glob('*.dmg')) != [dmg] or dmg.is_symlink() or not dmg.is_file():
+              sys.exit(f'Expected exactly one release DMG: {dmg}')
+          digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
 
           profiles = 'twelve distribution profiles'
           if os.environ.get('OMARCHY') == 'true':
@@ -531,11 +540,11 @@ jobs:
               f"- **Source:** `{os.environ['GITHUB_SHA']}`",
               f"- **Profiles:** `{os.environ['PROFILES_REVISION']}`",
               f"- **Build evidence:** {os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-              *digest_lines,
+              f'- **DMG SHA-256 (`{dmg.name}`):** `{digest}`',
               '',
               f'Signed and notarized DMG for {profiles}. Nightly and Edge read their signed catalogs at install time.',
           ])
           Path('notes.md').write_text(f'{authored}\n\n{footer}\n', encoding='utf-8')
           PYPUBLISH
-          gh release create "$RELEASE_TAG" download/*.dmg --repo "$GITHUB_REPOSITORY" \
+          gh release create "$RELEASE_TAG" "download/Aurora-Installer-$APP_VERSION.dmg" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" ${release_args[@]+"${release_args[@]}"} --title "$title" --notes-file notes.md

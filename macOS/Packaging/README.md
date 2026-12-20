@@ -36,6 +36,20 @@ descriptor whose helper identity does not match the compiled product is rejected
 
 ## Build
 
+The checked-in `Release/` directory alone produces a bundle for structural checks. Its missing distribution profiles leave every release channel disabled. An ad-hoc app also needs the developer package to install its privileged helper before it can install a system or update the bootloader.
+
+For a local developer installation, run these commands from `macOS/` with a verified [distribution checkout](../Release/README.md) and a fresh output directory.
+
+```sh
+python3 scripts/prepare-distribution-release.py \
+  --profiles /path/to/aurora-distributions/site/installer/Profiles \
+  --output ./release-inputs --sealed
+AURORA_DEVELOPER_BUILD=1 Packaging/build-app.sh ./release-inputs ./test_build
+Packaging/build-developer-pkg.sh "./test_build/Aurora Installer.app" ./test_build/Aurora-Installer-Dev.pkg
+```
+
+Install the resulting local package and open Aurora Installer from Applications. For normal use, download the signed app from [the installer releases](https://github.com/aurora-silicon/aurora-installer/releases).
+
 Provide a directory containing the production-owned `release.json` and the exact
 32-byte `trust-root.ed25519.pub` named by that descriptor:
 

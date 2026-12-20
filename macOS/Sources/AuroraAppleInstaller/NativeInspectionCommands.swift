@@ -25,6 +25,8 @@
       defer { errors.cancel() }
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
+      let change = DiskLayoutCache.shared.starting("/usr/sbin/diskutil", arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin("/usr/sbin/diskutil", arguments)
       do { try process.run() } catch {
         log?.failed("Couldn't start")

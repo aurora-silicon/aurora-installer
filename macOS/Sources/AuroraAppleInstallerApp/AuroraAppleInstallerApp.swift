@@ -167,22 +167,34 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
   /// The one instance logs into the shared store, and the live installer
   /// also appends to the person's log file. Simulations stay in memory, so a
   /// rehearsal never reads as a real installation.
-  private func startInstallerLog() {
-    let store = InstallerLogStore.shared
-    InstallerLog.setProcessBuffer(store.buffer)
-    let simulated =
-      ProcessInfo.processInfo.arguments.contains("--simulate")
-      || ProcessInfo.processInfo.arguments.contains(where: {
+  private static var isSimulatedLaunch: Bool {
+    let args = ProcessInfo.processInfo.arguments
+    return args.contains("--simulate")
+      || args.contains(where: {
         $0.hasPrefix("--preview-screen=") || $0.hasPrefix("--render-flow=")
+          || $0.hasPrefix("--snapshot=")
       })
       || Bundle.main.object(forInfoDictionaryKey: "AuroraPreviewOnly") as? Bool == true
       || Playground.isSimulating
+      || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+  }
+
+  private func startInstallerLog() {
+    let store = InstallerLogStore.shared
+    InstallerLog.setProcessBuffer(store.buffer)
+    let simulated = Self.isSimulatedLaunch
     if !simulated, let directory = InstallerLogFile.defaultDirectory() {
       store.persist(to: InstallerLogFile(directory: directory))
     }
     InstallerLog.progress(
       "\(InstallerProductIdentity.appName) \(InstallerVersion.current().map { "\($0)" } ?? "") "
         + "started" + (simulated ? " (simulation; nothing is saved to disk)" : ""))
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    if !Self.isSimulatedLaunch {
+      StubPrefetchOrchestrator.shared.cancelForQuit()
+    }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -207,6 +219,10 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     // next login, so someone rebooting from Aurora into macOS met the
     // installer again. Opt out for good.
     NSApp.disableRelaunchOnLogin()
+    if !Self.isSimulatedLaunch {
+      StubPrefetchOrchestrator.shared.beginForHost(
+        hasDevOverride: DeveloperMode.shared.requestedStubVersion != nil)
+    }
     #if DEBUG
       if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--render-flow=") }) {
         // Offscreen only: no installer window is shown while it renders.
@@ -454,6 +470,9 @@ struct AuroraAppleInstallerApp: App {
         backend: developerBackend,
         onContinue: { request in
           stubOverride = DeveloperMode.shared.stubOverride
+          if stubOverride != nil {
+            StubPrefetchOrchestrator.shared.cancelAndDiscard()
+          }
           if request.mode.choosesDistribution && InstallerFlavour.current.allowsDistributionPicker {
             developerChoosesDistribution = true
           } else {
@@ -729,6 +748,7 @@ struct AuroraAppleInstallerApp: App {
                   await session.refreshChannelAvailability()
                   return session.edgeCheck
                 },
+                beta: { session.channelAvailability[.rc] },
                 isCurrent: { selection.profileID == profileID && liveSession === session })
               if let decided { channel = decided }
             }
@@ -845,6 +865,9 @@ struct AuroraAppleInstallerApp: App {
     guard !on else { return }
     let usedStubOverride = stubOverride != nil
     stubOverride = nil
+    if usedStubOverride && !isSimulation {
+      StubPrefetchOrchestrator.shared.beginForHost(hasDevOverride: false)
+    }
     let preference = ReleaseChannelPreference()
     let usedDeveloperChannel = channel.map(DeveloperMode.isDeveloperChannel) ?? false
     preference.select(DeveloperMode.choiceAfterLeaving(preference.stored))

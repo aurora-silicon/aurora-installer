@@ -316,6 +316,48 @@
     /// Opens the Shut Down confirmation, hence the ellipsis.
     public static let recoveryShutDown = "Shut Down…"
     public static let shutdownConfirmationTitle = "Shut down now?"
+    /// A startup disk as Startup Options lists it: its name, and its size
+    /// when known.
+    public struct StartupDiskName: Equatable, Sendable {
+      public let name: String
+      public let bytes: UInt64?
+      public init(name: String, bytes: UInt64?) {
+        self.name = name
+        self.bytes = bytes
+      }
+    }
+
+    /// The words after the target's name in "Pick …": its size, in plain
+    /// words. The volume group's short ID is added only when another startup
+    /// disk would read the same, that is it has the same name and, when both
+    /// sizes are known, the same size; nothing friendlier tells them apart,
+    /// because Startup Options shows neither size nor a stable order.
+    ///
+    /// `startupDisks` are the Mac's startup disks. `listsTarget` says the
+    /// list was read after the target was made, so one of them is the target
+    /// itself and a second is needed before the name is ambiguous.
+    public static func recoveryTargetDetail(
+      volumeName: String, bytes: UInt64?, groupUUID: String?,
+      startupDisks: [StartupDiskName], listsTarget: Bool = false
+    ) -> String? {
+      let size = bytes.flatMap { $0 > 0 ? PlainLanguage.bytes($0) : nil }
+      func key(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      }
+      let readsTheSame = startupDisks.filter { disk in
+        guard key(disk.name) == key(volumeName) else { return false }
+        guard let size, let other = disk.bytes, other > 0 else { return true }
+        return PlainLanguage.bytes(other) == size
+      }
+      var parts = size.map { [$0] } ?? []
+      if readsTheSame.count >= (listsTarget ? 2 : 1),
+        let uuid = groupUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty
+      {
+        parts.append("ID \(String(uuid.prefix(8)).uppercased())")
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     /// Formats the Startup Options volume name with optional size/ID details.
     public static func recoveryTargetLabel(
       volumeName: String = "Aurora", targetDetail: String? = nil
@@ -1584,6 +1626,13 @@
       if count >= mb { return "\(Int((count / mb).rounded())) MB" }
       if count >= kb { return "\(Int((count / kb).rounded())) KB" }
       return "\(value) bytes"
+    }
+
+    /// Download progress: "4.1 GB of 5.3 GB", "850 MB of 5.3 GB". Unlike
+    /// `bytes`, gigabytes keep one decimal so the readout moves with the bar,
+    /// and the part done never reads as the total before it is complete.
+    public static func progressBytes(completed: UInt64, total: UInt64) -> String {
+      ProgressBytes.text(completed: completed, total: total)
     }
 
     /// Whole gigabytes, rounded up: for amounts the person must free, where
