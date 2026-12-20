@@ -15,6 +15,9 @@
     /// Refuses, before the first disk change, a stub too small for the padded
     /// Stage 1 Recovery enrolls there.
     func requireRoom(forExpandedStage1 bytes: UInt64) throws
+    /// Best-effort warming of restore-image ranges into `NativeStubRestoreCache`
+    /// while post-resize APFS volume creation runs. Never writes to target volumes.
+    func warmCache(journal: URL) async
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap) async throws
@@ -26,6 +29,7 @@
       try requireStagingSpace(journal: journal)
     }
     func requireRoom(forExpandedStage1 bytes: UInt64) throws {}
+    func warmCache(journal _: URL) async {}
   }
 
   /// Room on the stub for what Recovery adds after the restore. The padded file is
@@ -269,6 +273,53 @@
       }
       guard free >= totalRequired else {
         throw MacOSFreeSpaceShortfall(requiredBytes: totalRequired, availableBytes: free)
+      }
+    }
+
+    func warmCache(journal: URL) async {
+      guard cache != nil else { return }
+      if let file = try? NativeInstallJournalFile(url: journal, package: package, owner: owner),
+        let saved = try? file.readJournal(), !saved.isEmpty,
+        let transcript = try? AppleInstallerTrustCore().validateEngineTranscript(saved),
+        transcript.checkpoints.contains(where: { $0.identifier == "stub-and-esp-installed" })
+      {
+        return
+      }
+      let members = plan.readMembers
+      guard !members.isEmpty else { return }
+      let archive = plan.archive
+      let maxConcurrency = 4
+      await InstallerPerformance.measuring("stub_cache_warm") {
+        await withTaskGroup(of: Bool.self) { group in
+          var next = 0
+          func submit(_ member: IPSWArchiveMember) {
+            group.addTask {
+              do {
+                try Task.checkCancellation()
+                try await archive.prefetch(member)
+                return true
+              } catch is MacOSFreeSpaceShortfall {
+                return false
+              } catch {
+                return !Task.isCancelled
+              }
+            }
+          }
+          while next < min(maxConcurrency, members.count) {
+            submit(members[next])
+            next += 1
+          }
+          while let keepGoing = await group.next() {
+            guard keepGoing, !Task.isCancelled else {
+              group.cancelAll()
+              break
+            }
+            if next < members.count {
+              submit(members[next])
+              next += 1
+            }
+          }
+        }
       }
     }
 

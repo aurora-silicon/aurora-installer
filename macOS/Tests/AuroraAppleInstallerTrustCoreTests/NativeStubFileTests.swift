@@ -1159,6 +1159,158 @@
       XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("resumed")), bytes)
     }
 
+    func testSharedPendingFetchSurvivesCancellingOneWaiter() async throws {
+      actor ControlledSource: FirmwareRangeReading {
+        nonisolated let sizeBytes: Int = 262_144
+        let payload = Data(repeating: 0x5a, count: 65_536)
+        private var reads = 0
+        private var startedWaiter: CheckedContinuation<Void, Never>?
+        private var releaseWaiter: CheckedContinuation<Void, Error>?
+        private var hasStarted = false
+        private var isReleased = false
+
+        func read(offset _: Int, count _: Int) async throws -> Data {
+          reads += 1
+          hasStarted = true
+          startedWaiter?.resume()
+          startedWaiter = nil
+          if !isReleased {
+            try await withTaskCancellationHandler {
+              try await withCheckedThrowingContinuation { continuation in
+                releaseWaiter = continuation
+              }
+            } onCancel: {
+              Task { await self.cancelPending() }
+            }
+          }
+          try Task.checkCancellation()
+          return payload
+        }
+
+        private func cancelPending() {
+          releaseWaiter?.resume(throwing: CancellationError())
+          releaseWaiter = nil
+        }
+
+        func waitUntilStarted() async {
+          if hasStarted { return }
+          await withCheckedContinuation { continuation in
+            startedWaiter = continuation
+          }
+        }
+
+        func release() {
+          isReleased = true
+          releaseWaiter?.resume()
+          releaseWaiter = nil
+        }
+
+        func readCount() -> Int { reads }
+      }
+
+      let directory = try root()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let source = ControlledSource()
+      let location = directory.appendingPathComponent("cache")
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: Data("shared-waiter".utf8))
+      let waiter1 = Task { try await cache.read(offset: 0, count: 65_536) }
+      await source.waitUntilStarted()
+      let waiter2 = Task { try await cache.read(offset: 0, count: 65_536) }
+      try await Task.sleep(for: .milliseconds(50))
+      waiter1.cancel()
+      try await Task.sleep(for: .milliseconds(20))
+      await source.release()
+      let result = try await waiter2.value
+      _ = try? await waiter1.value
+      XCTAssertEqual(result, Data(repeating: 0x5a, count: 65_536))
+      let reads = await source.readCount()
+      XCTAssertEqual(reads, 1)
+    }
+
+    func testSecondWaiterJoiningCancelledFetchStartsFreshAndSucceeds() async throws {
+      actor ControlledCancelSource: FirmwareRangeReading {
+        nonisolated let sizeBytes: Int = 262_144
+        let payload = Data(repeating: 0x6b, count: 65_536)
+        private var reads = 0
+        private var firstStarted = false
+        private var firstCancelled = false
+        private var firstFinished = false
+        private var startedWaiter: CheckedContinuation<Void, Never>?
+        private var cancelledWaiter: CheckedContinuation<Void, Never>?
+        private var finishWaiter: CheckedContinuation<Void, Never>?
+
+        func read(offset _: Int, count _: Int) async throws -> Data {
+          reads += 1
+          if reads == 1 {
+            firstStarted = true
+            startedWaiter?.resume()
+            startedWaiter = nil
+            await withTaskCancellationHandler {
+              await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if firstFinished {
+                  continuation.resume()
+                } else {
+                  finishWaiter = continuation
+                }
+              }
+            } onCancel: {
+              Task { await self.markFirstCancelled() }
+            }
+            throw CancellationError()
+          }
+          return payload
+        }
+
+        private func markFirstCancelled() {
+          firstCancelled = true
+          cancelledWaiter?.resume()
+          cancelledWaiter = nil
+        }
+
+        func waitUntilFirstStarted() async {
+          if firstStarted { return }
+          await withCheckedContinuation { continuation in
+            startedWaiter = continuation
+          }
+        }
+
+        func waitUntilFirstCancelled() async {
+          if firstCancelled { return }
+          await withCheckedContinuation { continuation in
+            cancelledWaiter = continuation
+          }
+        }
+
+        func finishFirstWithCancellation() {
+          firstFinished = true
+          finishWaiter?.resume()
+          finishWaiter = nil
+        }
+
+        func readCount() -> Int { reads }
+      }
+
+      let directory = try root()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let source = ControlledCancelSource()
+      let location = directory.appendingPathComponent("cache")
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: Data("cancel-join".utf8))
+      let waiter1 = Task { try await cache.read(offset: 0, count: 65_536) }
+      await source.waitUntilFirstStarted()
+      waiter1.cancel()
+      await source.waitUntilFirstCancelled()
+      let waiter2 = Task { try await cache.read(offset: 0, count: 65_536) }
+      try await Task.sleep(for: .milliseconds(30))
+      await source.finishFirstWithCancellation()
+      let result = try await waiter2.value
+      _ = try? await waiter1.value
+      XCTAssertEqual(result, Data(repeating: 0x6b, count: 65_536))
+      let reads = await source.readCount()
+      XCTAssertEqual(reads, 2)
+    }
+
     actor OverlapGate {
       private var recoveryRange: Range<Int>?
       private var recoveryStarted = false
