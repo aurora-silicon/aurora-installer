@@ -21,7 +21,11 @@ aurora_whole_disk_initramfs() {
   : > /run/aurora-whole-disk/initramfs-hook-ran
   LC_ALL=C PYTHONUNBUFFERED=1 /usr/bin/aurora-whole-disk initramfs --yes 2>&1 |
     while IFS= read -r line || [[ -n $line ]]; do
-      printf '%s\n' "$line"
+      if [[ -w /dev/console ]]; then
+        printf '%s\n' "$line" >/dev/console
+      else
+        printf '%s\n' "$line"
+      fi
       if [[ -w /dev/kmsg ]]; then
         printf '<6>aurora-whole-disk: %s\n' "$line" 2>/dev/null >/dev/kmsg || :
       fi
