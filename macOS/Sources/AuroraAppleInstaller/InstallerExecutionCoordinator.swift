@@ -23,6 +23,7 @@
       machineOwnerAuthorization: MachineOwnerAuthorization,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
       jobContext: InstallerJobExecutionContext? = nil,
+      stubRecoveryPrefetchURL: URL? = nil,
       deferredPayloadStagingDirectory: URL? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
@@ -34,6 +35,7 @@
         operation: .install,
         journalProgress: journalProgress,
         jobContext: jobContext,
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
         deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
       )
     }
@@ -92,6 +94,7 @@
       operation: EngineHandoffOperation,
       journalProgress: (@Sendable (Data) -> Void)?,
       jobContext: InstallerJobExecutionContext?,
+      stubRecoveryPrefetchURL: URL? = nil,
       deferredPayloadStagingDirectory: URL? = nil
     ) async throws -> InstallerExecutionProgress {
       let submitter = try AuthenticatedEngineXPCSubmitter(
@@ -122,6 +125,7 @@
         developerStubName: prepared.developerStubName,
         developerStage1URL: prepared.developerStage1URL,
         developerStage2URL: prepared.developerStage2URL,
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
         deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
       )
       return try await execute(
