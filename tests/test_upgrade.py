@@ -1200,6 +1200,32 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.backup_dir.parent.exists())
                 self.assertFalse(env.events)
 
+    def test_backup_space_lost_during_preflight_stops_before_prompt(self):
+        for argv in ([], ["--stage-only"]):
+            for existing in (False, True):
+                with self.subTest(argv=argv, existing=existing), tempfile.TemporaryDirectory() as tmp:
+                    env = FakeEnv(tmp)
+                    if existing:
+                        env.backup_dir.mkdir()
+                    space = mock.Mock(f_bavail=(2 << 30) + 4096, f_frsize=1)
+                    confirm = UG.Upgrade.confirm
+                    prompt = mock.Mock(side_effect=AssertionError("unexpected confirmation"))
+
+                    def consume_before_prompt(upgrade):
+                        # The same filesystem can fill up while checking restore media.
+                        space.f_bavail -= 1
+                        with mock.patch("builtins.input", prompt):
+                            confirm(upgrade)
+
+                    with mock.patch.object(UG.os, "statvfs", return_value=space), \
+                            mock.patch.object(UG.Upgrade, "confirm", consume_before_prompt):
+                        with self.assertRaisesRegex(UG.Stop, "Not enough free disk space"):
+                            self._run(env, argv)
+                    prompt.assert_not_called()
+                    self.assertEqual(env.backup_dir.exists(), existing)
+                    self.assertFalse(list(env.backup_dir.glob("*")))
+                    self.assertFalse(env.events or env.journal.exists())
+
     def test_backup_space_rechecked_after_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
