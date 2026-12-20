@@ -25,6 +25,7 @@ build() {
 
   for tree in "${trees[@]}"; do
     [[ -d $tree ]] || continue
+    # tkinter is unused here, and its native libraries are optional on the host.
     while IFS= read -r -d '' path; do
       if [[ $path == *.so ]]; then
         extensions+=("$path")
@@ -34,7 +35,8 @@ build() {
         chmod a-x "$BUILDROOT$path" || return 1
       fi
     done < <(find "$tree" \( -name __pycache__ -o -name site-packages -o -name dist-packages \
-      -o -name test -o -name tests \) -prune -o \( -type f -o -type l \) -print0)
+      -o -name test -o -name tests -o -name tkinter -o -name '_tkinter*' \) -prune \
+      -o \( -type f -o -type l \) -print0)
   done
   if (( ${#extensions[@]} )); then
     while IFS= read -r dep; do

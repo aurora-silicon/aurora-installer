@@ -1311,8 +1311,12 @@ fi
             for name in ("site.py", "os.py"):
                 with open(os.path.join(stdlib, name), "w") as f:
                     f.write("# stdlib\n")
-            with open(os.path.join(platstdlib, "archive.so"), "w") as f:
-                f.write("native\n")
+            os.makedirs(os.path.join(stdlib, "tkinter"))
+            with open(os.path.join(stdlib, "tkinter", "__init__.py"), "w") as f:
+                f.write("# unused gui toolkit\n")
+            for name in ("archive.so", "_tkinter-test.so"):
+                with open(os.path.join(platstdlib, name), "w") as f:
+                    f.write("native\n")
             for name in ("aurora_whole_disk.py", "apfs_ro.py"):
                 with open(os.path.join(libdir, name), "w") as f:
                     f.write("# tool\n")
@@ -1355,6 +1359,8 @@ install
             self.assertIn(os.path.join(stdlib, "site.py"), separate)
             self.assertIn(os.path.join(stdlib, "os.py"), separate)
             self.assertIn(os.path.join(platstdlib, "archive.so"), separate)
+            self.assertNotIn(os.path.join(stdlib, "tkinter", "__init__.py"), separate)
+            self.assertNotIn(os.path.join(platstdlib, "_tkinter-test.so"), separate)
             same = install(stdlib, stdlib)
             self.assertEqual(same.count(os.path.join(stdlib, "site.py")), 1)
             self.assertEqual(same.count(os.path.join(stdlib, "os.py")), 1)
@@ -1627,8 +1633,12 @@ fi
             for name in ("site.py", "os.py"):
                 with open(os.path.join(stdlib, name), "w") as f:
                     f.write("# stdlib\n")
-            with open(os.path.join(platstdlib, "archive.so"), "w") as f:
-                f.write("native\n")
+            os.makedirs(os.path.join(stdlib, "tkinter"))
+            with open(os.path.join(stdlib, "tkinter", "__init__.py"), "w") as f:
+                f.write("# unused gui toolkit\n")
+            for name in ("archive.so", "_tkinter-test.so"):
+                with open(os.path.join(platstdlib, name), "w") as f:
+                    f.write("native\n")
             for name in ("aurora_whole_disk.py", "apfs_ro.py", "initramfs-runner"):
                 with open(os.path.join(libdir, name), "w") as f:
                     f.write("# tool\n")
@@ -1665,6 +1675,12 @@ build
         self.assertIn(f"file:{os.path.join(stdlib, 'site.py')}>{os.path.join(stdlib, 'site.py')}", added)
         self.assertIn(
             f"file:{os.path.join(platstdlib, 'archive.so')}>{os.path.join(platstdlib, 'archive.so')}", added)
+        self.assertNotIn(
+            f"file:{os.path.join(stdlib, 'tkinter', '__init__.py')}>"
+            f"{os.path.join(stdlib, 'tkinter', '__init__.py')}", added)
+        self.assertNotIn(
+            f"file:{os.path.join(platstdlib, '_tkinter-test.so')}>"
+            f"{os.path.join(platstdlib, '_tkinter-test.so')}", added)
         self.assertIn(
             f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-initramfs.service')}>"
             "/usr/lib/systemd/system/aurora-whole-disk-initramfs.service", added)
