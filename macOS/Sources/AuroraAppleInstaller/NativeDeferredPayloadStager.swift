@@ -122,11 +122,9 @@
     static func statusDetail(for progress: ArtifactStagingProgress) -> String {
       switch progress.phase {
       case .downloading:
-        let completed = ByteCountFormatter.string(
-          fromByteCount: Int64(clamping: progress.bytesCompleted), countStyle: .file)
-        let total = ByteCountFormatter.string(
-          fromByteCount: Int64(clamping: progress.totalBytes), countStyle: .file)
-        return "Downloading OS image (\(completed) of \(total))…"
+        let amounts = ProgressBytes.text(
+          completed: progress.bytesCompleted, total: progress.totalBytes)
+        return "Downloading OS image (\(amounts))…"
       case .assembling:
         return "Assembling OS image…"
       case .verified:

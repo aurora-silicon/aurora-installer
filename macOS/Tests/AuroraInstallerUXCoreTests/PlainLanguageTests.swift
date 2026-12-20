@@ -1269,6 +1269,20 @@
       XCTAssertEqual(PlainLanguage.bytes(512), "512 bytes")
     }
 
+    func testDownloadProgressKeepsOneDecimalAndNeverReachesTheTotalEarly() {
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 120_000_000, total: 5_300_000_000),
+        "120 MB of 5.3 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 4_960_000_000, total: 5_000_000_000),
+        "4.9 GB of 5.0 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 5_000_000_000, total: 5_000_000_000),
+        "5.0 GB of 5.0 GB")
+      // Space amounts elsewhere stay whole numbers.
+      XCTAssertEqual(PlainLanguage.bytes(4_960_000_000), "5 GB")
+    }
+
     func testPlanAcknowledgementOnlyMentionsAResizeWhenMacOSShrinks() {
       XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: true).contains("resizing"))
       XCTAssertFalse(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("resiz"))

@@ -1586,6 +1586,13 @@
       return "\(value) bytes"
     }
 
+    /// Download progress: "4.1 GB of 5.3 GB", "850 MB of 5.3 GB". Unlike
+    /// `bytes`, gigabytes keep one decimal so the readout moves with the bar,
+    /// and the part done never reads as the total before it is complete.
+    public static func progressBytes(completed: UInt64, total: UInt64) -> String {
+      ProgressBytes.text(completed: completed, total: total)
+    }
+
     /// Whole gigabytes, rounded up: for amounts the person must free, where
     /// rounding down would ask for too little.
     public static func bytesRoundedUp(_ value: UInt64) -> String {
