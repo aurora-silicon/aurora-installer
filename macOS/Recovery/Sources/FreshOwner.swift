@@ -617,18 +617,20 @@ enum FreshOwnerEnroll {
     guard kmutilStatus == 0 else {
       throw refuse("kmutil didn’t enroll the startup software (status \(kmutilStatus)).")
     }
-    let rawURL = payloadRoot.appendingPathComponent("raw/aura-raw.bin")
     let stage2URL = payloadRoot.appendingPathComponent("raw/boot.bin")
-    guard let raw = FileManager.default.contents(atPath: rawURL.path),
-      let stage2 = FileManager.default.contents(atPath: stage2URL.path)
-    else { throw refuse("The startup payload’s Stage 1 or Stage 2 copy is missing.") }
-    let receipt: [String: Any] = [
+    guard let stage2 = FileManager.default.contents(atPath: stage2URL.path) else {
+      throw refuse("The startup payload’s Stage 2 copy is missing.")
+    }
+    var receipt: [String: Any] = [
       "status": "installed", "mode": request.executeWindow ? "macho" : "macho-standard",
-      "stage1SHA256": RecoveryDigest.sha256(raw),
+      "stage1SHA256": RecoveryDigest.sha256(object),
       "stage2SHA256": RecoveryDigest.sha256(stage2),
       "stage2Path": request.executeWindow
         ? "m1n1/boot-ctxr.bin" : "m1n1/boot.bin",
     ]
+    if request.executeWindow {
+      receipt["executeWindowSize"] = ExecuteWindow.size
+    }
     let receiptURL = mounts.system.appendingPathComponent("Aurora/Recovery/State/installation.json")
     try writeJSON(receipt, to: receiptURL.path, mode: 0o600)
     log("Startup software enrolled and installation receipt recorded.")
