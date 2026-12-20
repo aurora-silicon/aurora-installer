@@ -555,7 +555,7 @@ enum RecoveryActions {
           ["prepared", "awaiting-ownership"].contains(selected.phase),
           "The recovery account is not ready for initial enrollment.")
         InstallerLog.shared.append(
-          "Initial enrollment uses the recorded macOS owner. Authorize the new recovery account in Startup Disk after setup."
+          "Initial enrollment uses the recorded macOS owner. After Startup Disk authorization, finish the new recovery account in this Recovery."
         )
       }
     }
@@ -1095,9 +1095,48 @@ enum RecoveryActions {
     // With no credential yet, finalize leaves the prepared account unchanged.
     return try RecoveryAccountInstaller.finalize(target, password: password)
   }
+
+  /// `aura finish-recovery-account`: resumes the account record after account
+  /// creation or after Startup Disk ownership is granted. Startup Disk restarts
+  /// the Mac by itself, so this command is the explicit second pass that writes
+  /// and verifies the Recovery metadata once the account is an APFS owner.
+  static func finishRecoveryAccountCommand() throws {
+    try requireEnrollmentEnvironment()
+    _ = try installed()
+    guard let record = try RecoveryAccountInstaller.inspect(accountTarget()) else {
+      throw RecoveryFailure(
+        message:
+          "This installation has no recovery account yet. Open Aurora Installer and choose Utilities → Create Recovery Account… first."
+      )
+    }
+    if record.phase == "finalized" {
+      print("Recovery account \(record.username) is already finalized.")
+      return
+    }
+    var password = readSecret("Password for \(record.username): ")
+    defer { password.resetBytes(in: 0..<password.count) }
+    let final = try createRecoveryAccount(username: record.username, password: password)
+    if final.phase == "finalized" {
+      print(
+        "Recovery account \(final.username) is finalized and ready to authorize startup security.")
+    } else {
+      print(
+        "Recovery account \(final.username) is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
+      )
+    }
+  }
 }
 
 extension RecoveryActions {
+  static func readSecret(_ prompt: String) -> Data {
+    let size = 1024
+    var buffer = [CChar](repeating: 0, count: size)
+    defer { buffer.withUnsafeMutableBytes { aurora_account_wipe($0.baseAddress, $0.count) } }
+    guard readpassphrase(prompt, &buffer, size, RPP_ECHO_OFF) != nil else { return Data() }
+    let length = buffer.firstIndex(of: 0) ?? 0
+    return Data(buffer[..<length].map { UInt8(bitPattern: $0) })
+  }
+
   static func installed() throws -> [String: Any] {
     guard recovering,
       let value = try JSONSerialization.jsonObject(with: Data(contentsOf: receipt))
@@ -1177,11 +1216,15 @@ extension RecoveryActions {
       try run("/usr/sbin/nvram", ["boot-args=" + after])
       try check(try readBootArguments() == after, "Firmware boot arguments did not verify.")
       print("Aura \(arguments[0]) \(arguments[1]) for the next boot.")
+    case ["finish-recovery-account"]:
+      try finishRecoveryAccountCommand()
     case ["remove-macos"], ["remove-macos", "--dry-run"]:
       try removeMacOS(dryRun: arguments.count == 2)
     default:
       throw RecoveryFailure(
-        message: "Usage: aura [recover | debug on/off | proxy on/off | remove-macos [--dry-run]]")
+        message:
+          "Usage: aura [recover | finish-recovery-account | debug on/off | proxy on/off | remove-macos [--dry-run]]"
+      )
     }
   }
   static func installCommand() throws {

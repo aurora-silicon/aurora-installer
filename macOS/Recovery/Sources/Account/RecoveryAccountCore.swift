@@ -949,7 +949,7 @@ public enum RecoveryAccountInstaller {
       })
     else {
       throw AccountSetupFailure(
-        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users."
+        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users. Startup Disk restarts the Mac immediately; afterwards open this installation’s Recovery again and finish the account (or run this installation’s `aura` script with `finish-recovery-account` in Terminal)."
       )
     }
   }
