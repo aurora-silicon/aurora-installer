@@ -474,6 +474,30 @@ class BootCheckTests(unittest.TestCase):
         self.assertIn("Keep the backups", self.check_boot(VGID.lower()))
         self.assertIn("Boot source matches", self.run_check([f"--booted-from={VGID}"]))
 
+    def test_boot_check_explains_radio_results_without_running_the_service(self):
+        output = " ".join(self.check_boot().split())
+        self.assertEqual(output.count("sudo journalctl -b -u aurora-wifi-firmware.service --no-pager"), 1)
+        self.assertIn("what the Wi-Fi and Bluetooth drivers loaded", output)
+        self.assertIn("Staged for the next boot", output)
+        self.assertIn("verify the startup disk is safe to boot", output)
+        self.assertIn("save your work, restart normally and check again", output)
+        self.assertIn("Drivers and files current", output)
+        self.assertIn("leave the files in place", output)
+        self.assertIn("Failed, deferred or reverted", output)
+        self.assertIn("keep the log and backups", output)
+        self.assertIn("No service or log", output)
+        self.assertIn("your distribution's firmware checks", output)
+
+    def test_wrong_boot_source_does_not_offer_a_radio_restart(self):
+        output = io.StringIO()
+        with mock.patch.object(UG, "CHOSEN", str(self.chosen)), redirect_stdout(output):
+            with self.assertRaisesRegex(UG.Stop, "different volume group"):
+                UG.check_boot_source(OTHER_GROUP)
+            self.fw.write_bytes(b"13.5\0")
+            with self.assertRaisesRegex(UG.Stop, "firmware"):
+                UG.check_boot_source(VGID)
+        self.assertEqual(output.getvalue(), "")
+
     def test_boot_check_rejects_explicit_defaults_and_duplicate_targets(self):
         for args in [
             ["--grow-target-mb", str(UG.GROW_TARGET_MB)],
