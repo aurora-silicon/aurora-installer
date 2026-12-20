@@ -474,23 +474,30 @@ enum FreshOwnerEnroll {
       request: request.wholeDisk, owner: owner)
     try verifyPayloadReady(disk: disk, request: request, mounts: mounts, tools: tools)
     let journalPath = mounts.data.appendingPathComponent(statePath)
-    var journal = try? JSONDecoder().decode(
-      FreshOwnerJournal.self, from: FileManager.default.contents(atPath: journalPath.path) ?? Data()
-    )
-    if let existing = journal, existing.disk != disk || existing.label != request.wholeDisk.label {
-      throw refuse("The owner journal belongs to another installation.")
+    if let journalData = FileManager.default.contents(atPath: journalPath.path) {
+      guard let existing = try? JSONDecoder().decode(FreshOwnerJournal.self, from: journalData),
+        existing.schema == 1
+      else {
+        throw refuse("The owner journal is unreadable.")
+      }
+      guard existing.disk == disk, existing.label == request.wholeDisk.label else {
+        throw refuse("The owner journal belongs to another installation.")
+      }
+      guard existing.username == request.username else {
+        throw refuse(
+          "The owner journal already prepared account \(existing.username); retry with that username."
+        )
+      }
     }
     let account = try createAccount(
       mounts: mounts, label: request.wholeDisk.label, username: request.username,
       password: password, tools: tools, log: log)
-    journal = FreshOwnerJournal(
+    var journal = FreshOwnerJournal(
       disk: disk, label: request.wholeDisk.label, username: request.username,
       generatedUID: account.uid, phase: account.phase)
-    if let j = journal {
-      let data = try JSONEncoder().encode(j)
-      try directories(journalPath.deletingLastPathComponent())
-      _ = try? data.write(to: journalPath, options: .atomic)
-    }
+    let journalBytes = try JSONEncoder().encode(journal)
+    try directories(journalPath.deletingLastPathComponent())
+    _ = try? journalBytes.write(to: journalPath, options: .atomic)
     if try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) {
       log("The recovery account is already an APFS volume owner.")
     } else if try hasAnyOwner(mounts.dataUUID, tools: tools) {
@@ -546,12 +553,9 @@ enum FreshOwnerEnroll {
       ).path, mode: 0o600)
     try writeJSON(
       record, to: mounts.system.appendingPathComponent(pointerPath).path, mode: 0o600)
-    if let j = journal {
-      var finalized = j
-      finalized.phase = "finalized"
-      if let data = try? JSONEncoder().encode(finalized) {
-        _ = try? data.write(to: journalPath, options: .atomic)
-      }
+    journal.phase = "finalized"
+    if let data = try? JSONEncoder().encode(journal) {
+      _ = try? data.write(to: journalPath, options: .atomic)
     }
     log("First owner \(request.username) verified on the startup container.")
     return FreshOwnerOutcome(
