@@ -676,12 +676,11 @@ enum FreshOwnerEnroll {
   }
 
   /// Checks the Preboot metadata `diskutil apfs updatePreboot` generated for
-  /// the owner and copies the native Secure Access Token, when the account
-  /// database has one, beside it. Nothing
+  /// the owner and copies the native Secure Access Token beside it. Nothing
   /// is made up here: recoveryOS reads these files to offer the owner, and a
   /// placeholder would name an owner it can't unlock.
   private static func verifyOwnerMetadata(
-    mounts: FreshPayloadMounts, username: String, uid: String, log: (String) -> Void
+    mounts: FreshPayloadMounts, username: String, uid: String
   ) throws {
     let metadata = mounts.preboot.appendingPathComponent(mounts.groupUUID)
       .appendingPathComponent("var/db")
@@ -709,23 +708,14 @@ enum FreshOwnerEnroll {
     }
     let source = mounts.data.appendingPathComponent(
       "private/var/db/dslocal/nodes/Default/secureaccesstoken.plist")
-    // An account made in recoveryOS with no macOS beside it has no token
-    // file: its volume ownership and Preboot records are the whole of it.
     var info = stat()
-    if lstat(source.path, &info) != 0 {
-      guard errno == ENOENT else {
-        throw refuse("The target’s native Recovery disk token couldn’t be inspected.")
-      }
-      log("The account database has no Secure Access Token file; none was copied to Preboot.")
-      return
-    }
-    guard info.st_mode & S_IFMT == S_IFREG,
+    guard lstat(source.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
       info.st_size <= 1 << 20, let token = FileManager.default.contents(atPath: source.path),
       let values = try? plist(token),
       let wrapped = values["SecureAccessToken"] as? Data, !wrapped.isEmpty
     else {
       throw refuse(
-        "The target’s native Recovery disk token isn’t usable. The account was preserved; run prepare again to resume."
+        "The target’s native Recovery disk token is not available yet. The account was preserved; run prepare again to resume."
       )
     }
     let destination = metadata.appendingPathComponent("secureaccesstoken.plist")
@@ -829,57 +819,35 @@ enum FreshOwnerEnroll {
     return (value["APFSVolumeGroupID"] as? String)?.uppercased() == mounts.groupUUID.uppercased()
   }
 
-  /// `bless --setBoot` as the owner, the password on standard input. False
-  /// when bless wants an owner this recoveryOS can't authenticate (error 103,
-  /// LocalAuthenticationRequired): with no macOS left, no installation has a
-  /// boot policy for it to check the owner against.
+  /// `bless --setBoot` as the owner, the password on standard input.
   private static func blessTarget(
     mounts: FreshPayloadMounts, username: String, password: Data, tools: FreshOwnerTools,
     log: (String) -> Void
-  ) throws -> Bool {
+  ) throws {
     var input = password
     input.append(10)
     let arguments = ["--mount", mounts.system.path, "--setBoot", "--user", username, "--stdinpass"]
     let result = try FreshCommand.captured(tools.bless, arguments, input: input)
-    let output = String(decoding: result.output, as: UTF8.self)
-    log(
-      "bless \(arguments.joined(separator: " ")) exited \(result.status): "
-        + output.trimmingCharacters(in: .whitespacesAndNewlines))
-    if result.status == 103 || output.contains("LocalAuthenticationRequired") { return false }
+    log("bless \(arguments.joined(separator: " ")) exited \(result.status).")
     guard result.status == 0 else {
       throw refuse("bless couldn’t select this installation as the startup disk.")
     }
-    return true
   }
 
   /// This installation is the startup disk: selected with the owner's
-  /// authorization when another volume is, then read back. Where this
-  /// recoveryOS can't authenticate the owner for bless, the selection is
-  /// left to Startup Options and this returns false.
-  @discardableResult
+  /// authorization when another volume is, then read back.
   private static func selectStartup(
     mounts: FreshPayloadMounts, username: String, password: Data, tools: FreshOwnerTools,
-    log: (String) -> Void, label: String? = nil
-  ) throws -> Bool {
+    log: (String) -> Void
+  ) throws {
     if !isStartup(mounts, tools: tools) {
       log("Another startup disk is selected; selecting this installation.")
-      guard
-        try blessTarget(
-          mounts: mounts, username: username, password: password, tools: tools, log: log)
-      else {
-        guard let label else {
-          throw refuse("bless couldn’t select this installation as the startup disk.")
-        }
-        log(
-          "This Recovery can’t authorize the owner to select a startup disk. Shut down, hold the power button, and choose \(label) in Startup Options."
-        )
-        return false
-      }
+      try blessTarget(
+        mounts: mounts, username: username, password: password, tools: tools, log: log)
     }
     guard isStartup(mounts, tools: tools) else {
       throw refuse("The startup disk selection isn’t this installation’s volume group.")
     }
-    return true
   }
 
   /// The payload stage's journal and the configuration it wrote for this
@@ -927,13 +895,21 @@ enum FreshOwnerEnroll {
     else { throw refuse("Use a nonempty password without line breaks.") }
   }
 
+  /// What `prepare` says when the lockout it can cause wasn't accepted.
+  static let lockoutWarning =
+    "Preparing the first owner is unproven and has left a Mac with no usable Recovery: after it, paired Recovery and System Recovery opened only Recovery Assistant (Activate Mac failed, no Terminal), leaving Erase Mac or a DFU restore. To test it anyway, add --accept-recovery-lockout. Nothing was changed."
+
   /// Creates the recovery account and attempts the first ownership grant in
   /// System Recovery. `password` is consumed in memory only.
   static func prepare(
     disk: String, request: FreshOwnerRequest, password: Data,
     tools: FreshOwnerTools = FreshOwnerTools(), owner: uid_t = geteuid(),
-    log: (String) -> Void = { _ in }
+    acceptsRecoveryLockout: Bool = false, log: (String) -> Void = { _ in }
   ) throws -> FreshOwnerOutcome {
+    // On a J293 with no macOS left, the account this makes was never
+    // activated: from then on paired and System Recovery both opened
+    // Recovery Assistant's Activate Mac, which failed, with no Terminal.
+    guard acceptsRecoveryLockout else { throw refuse(lockoutWarning) }
     guard tools.isRoot() else {
       throw refuse("The recovery account must be prepared as root. Nothing was changed.")
     }
@@ -1022,14 +998,12 @@ enum FreshOwnerEnroll {
       try save(account.phase)
     }
     _ = try FreshWholeDiskInstall.run(tools.updatePreboot, updatePreboot)
-    try verifyOwnerMetadata(
-      mounts: mounts, username: request.username, uid: account.uid, log: log)
+    try verifyOwnerMetadata(mounts: mounts, username: request.username, uid: account.uid)
     guard try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) else {
       throw refuse("Recovery ownership changed during finalization.")
     }
     try selectStartup(
-      mounts: mounts, username: request.username, password: password, tools: tools, log: log,
-      label: request.wholeDisk.label)
+      mounts: mounts, username: request.username, password: password, tools: tools, log: log)
     try save("finalized")
     log("First owner \(request.username) verified on the startup container.")
     return FreshOwnerOutcome(
@@ -1185,11 +1159,9 @@ enum FreshOwnerEnroll {
           log(
             "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
           )
-          guard
-            try blessTarget(
-              mounts: mounts, username: account.username, password: password, tools: tools,
-              log: log)
-          else { throw refuse("bless couldn’t select this installation as the startup disk.") }
+          try blessTarget(
+            mounts: mounts, username: account.username, password: password, tools: tools,
+            log: log)
         },
         restorePrevious: {
           log("bputil still failed; selecting the previous startup volume again.")

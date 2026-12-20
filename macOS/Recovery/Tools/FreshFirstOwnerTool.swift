@@ -41,7 +41,8 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
   static func usage() -> Never {
     FileHandle.standardError.write(
       Data(
-        ("usage: aurora-fresh-owner check|prepare|enroll --request REQUEST.json\n")
+        ("usage: aurora-fresh-owner check|prepare|enroll --request REQUEST.json"
+          + " [--accept-recovery-lockout]\n")
           .utf8))
     exit(64)
   }
@@ -101,6 +102,8 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       args.removeSubrange(i...i + 1)
       return v
     }
+    let acceptsRecoveryLockout = args.contains("--accept-recovery-lockout")
+    args.removeAll { $0 == "--accept-recovery-lockout" }
     let testTools = value("--test-tools")
     let testHardware = value("--test-hardware")
     guard args.count == 3, ["check", "prepare", "enroll"].contains(args[0]),
@@ -187,7 +190,8 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       guard let password = readPassword() else { usage() }
       if command == "prepare" {
         let outcome = try FreshOwnerEnroll.prepare(
-          disk: disk, request: request, password: password, tools: tools, log: { print($0) })
+          disk: disk, request: request, password: password, tools: tools,
+          acceptsRecoveryLockout: acceptsRecoveryLockout, log: { print($0) })
         print(
           "Owner prepared: \(outcome.username) (\(outcome.generatedUID)), owner verified: \(outcome.ownerVerified)."
         )
