@@ -278,7 +278,7 @@
         + "echo 'Unmount was dissented by PID 1 (launchd)' >&2; exit 1"
       for level in [InstallerLogLevel.error, .debug] {
         let buffer = InstallerLogBuffer(capacity: 100)
-        await InstallerLog.logging(into: buffer) {
+        try await InstallerLog.logging(into: buffer) {
           XCTAssertThrowsError(
             try InstallerLoggedCommand.checked("/bin/sh", ["-c", script], failureLevel: level))
         }
@@ -290,7 +290,7 @@
         }
       }
       let quiet = InstallerLogBuffer(capacity: 100)
-      await InstallerLog.logging(into: quiet) {
+      try await InstallerLog.logging(into: quiet) {
         XCTAssertNoThrow(try InstallerLoggedCommand.checked("/bin/sh", ["-c", "echo fine"]))
       }
       XCTAssertFalse(quiet.snapshot().contains { $0.message.contains("fine") })
