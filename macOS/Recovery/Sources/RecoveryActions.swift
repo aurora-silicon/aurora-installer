@@ -1103,33 +1103,29 @@ enum RecoveryActions {
   static func finishRecoveryAccountCommand() throws {
     try requireEnrollmentEnvironment()
     _ = try installed()
-    guard let record = try RecoveryAccountInstaller.inspect(accountTarget()) else {
-      throw RecoveryFailure(
-        message:
-          "This installation has no recovery account yet. Open Aurora Installer and choose Utilities → Create Recovery Account… first."
-      )
-    }
-    if record.phase == "finalized" {
-      print("Recovery account \(record.username) is already finalized.")
-      return
-    }
-    var password = readSecret("Password for \(record.username): ")
-    defer { password.resetBytes(in: 0..<password.count) }
-    let final = try createRecoveryAccount(username: record.username, password: password)
-    if final.phase == "finalized" {
-      print(
-        "Recovery account \(final.username) is finalized and ready to authorize startup security.")
-    } else {
-      print(
-        "Recovery account \(final.username) is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
-      )
-    }
+    try RecoveryAccountFinish.perform(
+      account: {
+        // recoveryAccount() runs the live APFS ownership check on a finalized
+        // record before it is reported as successful.
+        try recoveryAccount().map {
+          RecoveryAccountFinish.Record(username: $0.username, phase: $0.phase)
+        }
+      },
+      readPassword: { readSecret("Password for \($0): ") },
+      resume: {
+        let final = try createRecoveryAccount(username: $0, password: $1)
+        return RecoveryAccountFinish.Record(username: final.username, phase: final.phase)
+      },
+      report: { print($0) })
   }
 }
 
 extension RecoveryActions {
   static func readSecret(_ prompt: String) -> Data {
-    let size = 1024
+    // readpassphrase truncates silently at size-1 bytes; the buffer is one
+    // byte past the validatePassword limit so oversized input stays detectable
+    // and RecoveryAccountFinish rejects it instead of using a truncated one.
+    let size = RecoveryAccountFinish.promptBufferSize
     var buffer = [CChar](repeating: 0, count: size)
     defer { buffer.withUnsafeMutableBytes { aurora_account_wipe($0.baseAddress, $0.count) } }
     guard readpassphrase(prompt, &buffer, size, RPP_ECHO_OFF) != nil else { return Data() }
