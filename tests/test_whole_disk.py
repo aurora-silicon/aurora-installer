@@ -1550,6 +1550,22 @@ exit "${FAKE_RC:-0}"
                     self.assertEqual(f.read().strip(), code)
                 self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
 
+    def test_hook_fails_closed_when_fatal_outcome_cannot_be_recorded(self):
+        for code in ("3", "4", "137"):
+            with self.subTest(rc=code):
+                hook, run_dir, counter, env, _ = self.hook_fixture()
+                os.makedirs(run_dir)
+                os.symlink("missing/fatal", os.path.join(run_dir, "initramfs-fatal"))
+                env["FAKE_RC"] = code
+                first = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(first.returncode, int(code), first.stdout + first.stderr)
+                second = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(second.returncode, 4, second.stdout + second.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
+                self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+                self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
     def test_hook_retries_not_ready_once_before_mount(self):
         hook, run_dir, counter, env, _ = self.hook_fixture()
         env["FAKE_RC"] = "5"

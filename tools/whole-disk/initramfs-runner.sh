@@ -13,7 +13,11 @@ aurora_whole_disk_initramfs() {
   # clears the active attempt marker so the booted fallback can count it; rc 5
   # means the ESP was not visible yet, so pre-mount gets one retry. Any other
   # failure is fatal and its status is replayed if a later hook pass runs.
-  [[ ! -e /run/aurora-whole-disk/initramfs-attempted ]] || return 0
+  # An attempt marker without one of those outcomes is incomplete; do not boot
+  # past a migration whose outcome could not be recorded.
+  if [[ -e /run/aurora-whole-disk/initramfs-attempted ]]; then
+    return 4
+  fi
   [[ ! -e /run/aurora-whole-disk/initramfs-hook-ran ]] || return 0
   # The pre-mount hook is too late for LUKS: cryptsetup can start at coldplug.
   if [[ -e /proc/device-tree/chosen/aurora,efi-system-partition ||
@@ -37,9 +41,9 @@ aurora_whole_disk_initramfs() {
       fi
     fi
   fi
-  mkdir -p /run/aurora-whole-disk
-  : > /run/aurora-whole-disk/initramfs-attempted
-  : > /run/aurora-whole-disk/initramfs-hook-ran
+  mkdir -p /run/aurora-whole-disk || return 4
+  : > /run/aurora-whole-disk/initramfs-attempted || return 4
+  : > /run/aurora-whole-disk/initramfs-hook-ran || return 4
   LC_ALL=C PYTHONUNBUFFERED=1 /usr/bin/aurora-whole-disk initramfs --yes 2>&1 |
     while IFS= read -r line || [[ -n $line ]]; do
       if [[ -w /dev/console ]]; then
