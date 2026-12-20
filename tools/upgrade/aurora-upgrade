@@ -134,6 +134,10 @@ class StartupChanged(Stop):
     """A startup choice made since preflight must survive a stopped upgrade."""
 
 
+class StartupSwitchUncertain(Stop):
+    """The initial fallback switch could not launch or read back cleanly."""
+
+
 def restore_release():
     """The first DT compatible is the board. Later entries can name shared SoCs."""
     try:
@@ -1022,7 +1026,7 @@ class Upgrade:
     def set_default_volume(self, name):
         r = self.run_helper([self.bless, "--set-boot", name, "-y"])
         if r.returncode != 0:
-            raise Stop(f'could not set default startup volume to "{name}"')
+            raise Stop(f'cannot confirm whether default startup volume was set to "{name}"')
         actual = self.get_default_volume()
         if actual != name:
             raise Stop(f'default startup volume read back as "{actual}", expected "{name}"')
@@ -1611,11 +1615,12 @@ class Upgrade:
             if current != original:
                 try:
                     self.set_default_volume(original)
-                except Stop as restore_err:
+                except (Stop, OSError, UnicodeError) as restore_err:
                     raise Stop(
-                        f'The old firmware is back. The installer could not restore default startup volume '
-                        f'to "{original}" ({restore_err}). See the recovery state kept '
-                        f'in {self.state_path()}. Run `{self.cancel_command()}` to finish restoring.'
+                        f'The old firmware is back, but the installer cannot confirm that default '
+                        f'startup volume "{original}" is selected ({restore_err}). Do not restart. '
+                        f'See the recovery state kept in {self.state_path()} and keep the startup '
+                        f'restoration marker. Run `{self.cancel_command()}` to finish restoring.'
                     ) from restore_err
             # Keep the record available for retry until the marker is durably gone.
             if self.check_restore_marker(resume=True):
@@ -1699,7 +1704,14 @@ class Upgrade:
                 state["switched_default"] = True
                 self.save_state(state)
                 self.require_default(self.default, staged=True)
-                self.set_default_volume(self.fallback)
+                try:
+                    self.set_default_volume(self.fallback)
+                except (OSError, UnicodeError) as e:
+                    raise StartupSwitchUncertain(
+                        f'Cannot confirm whether default startup volume was switched to "{self.fallback}" ({e}). '
+                        f'Do not restart. Keep the recovery record in {self.state_path()}, backups in {self.backups}, '
+                        f'and the firmware journal. Check the startup selection and run `{self.cancel_command()}`.'
+                    ) from e
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
             self.save_state(state)
@@ -1719,6 +1731,10 @@ class Upgrade:
             if "policy_action" not in state:
                 state["switched_default"] = False
                 self.save_state(state)
+            raise
+        except StartupSwitchUncertain:
+            # Keep switched_default=True, backups, and journal so --cancel can
+            # roll back firmware once and restore default only if needed.
             raise
         except Stop as e:
             print(f"\nPreparation failed ({e}). Checking whether rollback is safe.")

@@ -50,51 +50,44 @@
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
     }
 
+    /// Validates `metadata.json` and firmware selection without opening the
+    /// payload archive, so a deferred payload download can overlap disk
+    /// preparation while still rejecting invalid metadata or unqualified
+    /// firmware before the first disk change.
+    @discardableResult
+    static func checkMetadataOnly(
+      _ package: ImportedEngineHandoffPackage, owner: uid_t = 0,
+      firmwareFacts: @Sendable () throws -> NativeFirmwareSelection.Facts = {
+        try NativeFirmwareSelection.Facts.live()
+      }
+    ) throws -> NativeFirmwareSelection.Facts {
+      guard package.metadataURL.deletingLastPathComponent().path == package.packageURL.path,
+        package.payloadURL.deletingLastPathComponent().path == package.packageURL.path
+      else { throw NativePayloadPreflightError.invalidPayload }
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65_536)
+      _ = try validateMetadata(metadata, payloadName: package.payloadURL.lastPathComponent)
+      let facts = try firmwareFacts()
+      let installation = try NativeInstallationMetadata(data: metadata)
+      let policy = try NativeInspectionPolicy.sealed()
+      if package.installationIntent == .reinstall {
+        _ = try NativeFirmwareSelection.chooseForPreservedInstall(
+          deviceIdentifier: package.deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy)
+      } else {
+        _ = try NativeFirmwareSelection.choose(
+          deviceIdentifier: package.deviceIdentifier, facts: facts, metadata: installation,
+          policy: policy, stubOverride: package.stubOverride)
+      }
+      return facts
+    }
+
     /// The caller has already authenticated the archive and supplied the
     /// helper's signed native Recovery template. Embedded legacy Recovery apps
     /// are never used by this execution path.
     static func validate(metadata: Data, payloadName: String, archive: IPSWArchive) async throws {
-      let template = try target(metadata)
-      var icon = PublishedContractNames.legacyVolumeIcon
-      var filesystem: String?
-      if let layout = template["layout_kind"], !(layout is NSNull) {
-        // Each layout binds the profiles of the distributions that declare it.
-        guard let layout = layout as? String,
-          let contract = DistributionRegistry.payloadLayout(layout),
-          let profile = template["installation_profile"] as? String,
-          contract.profileIDs.contains(profile),
-          AuroraInstallationSelection.allProfileIDs.contains(profile)
-        else { throw NativePayloadPreflightError.invalidMetadata }
-        icon = "aurora-volume.icns"
-        filesystem = contract.filesystem
-      }
-      guard template["package"] as? String == payloadName,
-        // aura.bin names aura's Stage 1; payloads made before aura name it
-        // m1n1.bin. The native engine reads Stage 1 from the payload's ESP.
-        ["aura.bin", "m1n1.bin"].contains(template["boot_object"] as? String ?? ""),
-        template["next_object"] as? String == "m1n1/boot.bin",
-        template["icon"] as? String == icon
-      else { throw NativePayloadPreflightError.invalidMetadata }
-      if let mode = template["recovery_gui"], !(mode is NSNull),
-        mode as? String != PublishedContractNames.nativeRecoveryGUI
-      {
-        throw NativePayloadPreflightError.unsupportedRecovery
-      }
+      let (template, icon, filesystem) = try validateMetadata(metadata, payloadName: payloadName)
       guard let partitions = template["partitions"] as? [[String: Any]], partitions.count == 3
-      else { throw NativePayloadPreflightError.invalidPartitions }
-      for (index, partition) in partitions.enumerated() {
-        let source = partition["source"]
-        let image = partition["image"]
-        guard partition["name"] as? String == ["EFI", "Boot", "Root"][index],
-          partition["type"] as? String == (index == 0 ? "EFI" : "Linux"),
-          index == 0 ? source as? String == "esp" : absent(source),
-          index == 0 ? absent(image) : image as? String == ["", "boot.img", "root.img"][index],
-          try flag(partition["expand"], default: false) == (index == 2)
-        else { throw NativePayloadPreflightError.invalidPartitions }
-      }
-      guard partitions[0]["format"] as? String == "fat",
-        try flag(partitions[0]["copy_firmware"]) == true,
-        try flag(partitions[0]["copy_installer_data"]) == true
       else { throw NativePayloadPreflightError.invalidPartitions }
       try await archive.validateEntries()
       let members = Dictionary(uniqueKeysWithValues: archive.members.map { ($0.name, $0) })
@@ -192,6 +185,54 @@
         }
       }
       return required.isEmpty
+    }
+
+    static func validateMetadata(
+      _ metadata: Data, payloadName: String
+    ) throws -> (template: [String: Any], icon: String, filesystem: String?) {
+      let template = try target(metadata)
+      var icon = PublishedContractNames.legacyVolumeIcon
+      var filesystem: String?
+      if let layout = template["layout_kind"], !(layout is NSNull) {
+        // Each layout binds the profiles of the distributions that declare it.
+        guard let layout = layout as? String,
+          let contract = DistributionRegistry.payloadLayout(layout),
+          let profile = template["installation_profile"] as? String,
+          contract.profileIDs.contains(profile),
+          AuroraInstallationSelection.allProfileIDs.contains(profile)
+        else { throw NativePayloadPreflightError.invalidMetadata }
+        icon = "aurora-volume.icns"
+        filesystem = contract.filesystem
+      }
+      guard template["package"] as? String == payloadName,
+        // aura.bin names aura's Stage 1; payloads made before aura name it
+        // m1n1.bin. The native engine reads Stage 1 from the payload's ESP.
+        ["aura.bin", "m1n1.bin"].contains(template["boot_object"] as? String ?? ""),
+        template["next_object"] as? String == "m1n1/boot.bin",
+        template["icon"] as? String == icon
+      else { throw NativePayloadPreflightError.invalidMetadata }
+      if let mode = template["recovery_gui"], !(mode is NSNull),
+        mode as? String != PublishedContractNames.nativeRecoveryGUI
+      {
+        throw NativePayloadPreflightError.unsupportedRecovery
+      }
+      guard let partitions = template["partitions"] as? [[String: Any]], partitions.count == 3
+      else { throw NativePayloadPreflightError.invalidPartitions }
+      for (index, partition) in partitions.enumerated() {
+        let source = partition["source"]
+        let image = partition["image"]
+        guard partition["name"] as? String == ["EFI", "Boot", "Root"][index],
+          partition["type"] as? String == (index == 0 ? "EFI" : "Linux"),
+          index == 0 ? source as? String == "esp" : absent(source),
+          index == 0 ? absent(image) : image as? String == ["", "boot.img", "root.img"][index],
+          try flag(partition["expand"], default: false) == (index == 2)
+        else { throw NativePayloadPreflightError.invalidPartitions }
+      }
+      guard partitions[0]["format"] as? String == "fat",
+        try flag(partitions[0]["copy_firmware"]) == true,
+        try flag(partitions[0]["copy_installer_data"]) == true
+      else { throw NativePayloadPreflightError.invalidPartitions }
+      return (template, icon, filesystem)
     }
 
     static func target(_ metadata: Data) throws -> [String: Any] {

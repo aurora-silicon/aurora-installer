@@ -45,6 +45,7 @@
     private let developerStubName: String?
     private let developerStage1URL: URL?
     private let developerStage2URL: URL?
+    private let deferredPayloadStagingDirectory: URL?
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
@@ -63,13 +64,15 @@
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
       developerStage1URL: URL? = nil,
-      developerStage2URL: URL? = nil
+      developerStage2URL: URL? = nil,
+      deferredPayloadStagingDirectory: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.developerStage1URL = developerStage1URL
       self.developerStage2URL = developerStage2URL
+      self.deferredPayloadStagingDirectory = deferredPayloadStagingDirectory
       self.assets = assets
       self.handoffDirectory = handoffDirectory
       self.submitter = submitter
@@ -93,6 +96,7 @@
             developerStubName: developerStubName,
             developerStage1URL: developerStage1URL,
             developerStage2URL: developerStage2URL,
+            deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
             in: handoffDirectory
           )
         }
@@ -113,6 +117,8 @@
       "manifest.json",
       "request.json",
       "identity.json",
+      "parts",
+      ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName,
       RestoreImageHelper.fileName,
       NativeRecoveryTemplate.archiveFileName,
       MachOBootObject.customStage1FileName,
@@ -129,6 +135,7 @@
       developerStubName: String?,
       developerStage1URL: URL?,
       developerStage2URL: URL?,
+      deferredPayloadStagingDirectory: URL?,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -212,7 +219,26 @@
         customStage2Artifact = nil
       }
       try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
-      try copyVerified(assets.payload, role: "payload", to: payloadURL)
+      let payloadSource: EngineHandoffPayloadSource?
+      let canDeferPayload =
+        deferredPayloadStagingDirectory != nil
+        && invocation.pinnedInstaller.operation == "install"
+        && ["free", "resize"].contains(invocation.plan.candidateKind)
+        && !FileManager.default.fileExists(atPath: assets.payload.fileURL.path)
+      if canDeferPayload, let stagingDirectory = deferredPayloadStagingDirectory {
+        let stagedPartNames = try copyStagedPayloadParts(
+          for: assets.payload.artifact,
+          from: stagingDirectory,
+          to: pending.appendingPathComponent("parts", isDirectory: true)
+        )
+        payloadSource = EngineHandoffPayloadSource(
+          artifact: assets.payload.artifact,
+          stagedParts: stagedPartNames
+        )
+      } else {
+        try copyVerified(assets.payload, role: "payload", to: payloadURL)
+        payloadSource = nil
+      }
 
       let requestURL = pending.appendingPathComponent("request.json")
       let identityURL = pending.appendingPathComponent("identity.json")
@@ -234,7 +260,8 @@
           restoreImage: restoreImageArtifact,
           recoveryTemplate: recoveryArtifact,
           customStage1: customStage1Artifact,
-          customStage2: customStage2Artifact
+          customStage2: customStage2Artifact,
+          payloadSource: payloadSource
         ),
         to: manifestURL
       )
@@ -442,6 +469,83 @@
       }
     }
 
+    private func copyStagedPayloadParts(
+      for artifact: PinnedInstallerArtifact,
+      from stagingDirectory: URL,
+      to partsDirectory: URL
+    ) throws -> [String] {
+      guard !artifact.parts.isEmpty else { return [] }
+      var stagedNames: [String] = []
+      var createdDirectory = false
+      for part in artifact.parts {
+        let source = stagingDirectory.appendingPathComponent(part.fileName, isDirectory: false)
+        let sourceFD = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard sourceFD >= 0 else { continue }
+        defer { Darwin.close(sourceFD) }
+        var status = stat()
+        guard fstat(sourceFD, &status) == 0,
+          (status.st_mode & S_IFMT) == S_IFREG,
+          status.st_mode & 0o022 == 0,
+          status.st_size > 0,
+          UInt64(status.st_size) == part.expectedSizeBytes
+        else { continue }
+        if !createdDirectory {
+          try FileManager.default.createDirectory(
+            at: partsDirectory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+          )
+          createdDirectory = true
+        }
+        let destination = partsDirectory.appendingPathComponent(part.fileName, isDirectory: false)
+        if fclonefileat(sourceFD, AT_FDCWD, destination.path, 0) == 0 {
+          guard chmod(destination.path, S_IRUSR) == 0 else {
+            unlink(destination.path)
+            continue
+          }
+          stagedNames.append(part.fileName)
+          continue
+        }
+        let destinationFD = Darwin.open(
+          destination.path,
+          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+          S_IRUSR
+        )
+        guard destinationFD >= 0 else { continue }
+        var destinationOpen = true
+        defer {
+          if destinationOpen { Darwin.close(destinationFD) }
+        }
+        let sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: false)
+        let destinationHandle = FileHandle(fileDescriptor: destinationFD, closeOnDealloc: false)
+        var copied: UInt64 = 0
+        var copyFailed = false
+        while true {
+          do {
+            guard let chunk = try sourceHandle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty
+            else { break }
+            try destinationHandle.write(contentsOf: chunk)
+            copied &+= UInt64(chunk.count)
+          } catch {
+            copyFailed = true
+            break
+          }
+        }
+        if !copyFailed, copied == part.expectedSizeBytes,
+          (try? destinationHandle.synchronize()) != nil
+        {
+          try? destinationHandle.close()
+          destinationOpen = false
+          stagedNames.append(part.fileName)
+        } else {
+          try? destinationHandle.close()
+          destinationOpen = false
+          unlink(destination.path)
+        }
+      }
+      return stagedNames
+    }
+
     private func writePrivateJSON<T: Encodable>(
       _ value: T,
       to destination: URL
@@ -569,6 +673,7 @@
     let recoveryTemplate: EngineHandoffArtifact?
     let customStage1: EngineHandoffArtifact?
     let customStage2: EngineHandoffArtifact?
+    let payloadSource: EngineHandoffPayloadSource?
 
     init(
       invocation: ClosedEngineInvocation,
@@ -576,7 +681,8 @@
       restoreImage: EngineHandoffArtifact,
       recoveryTemplate: EngineHandoffArtifact?,
       customStage1: EngineHandoffArtifact? = nil,
-      customStage2: EngineHandoffArtifact? = nil
+      customStage2: EngineHandoffArtifact? = nil,
+      payloadSource: EngineHandoffPayloadSource? = nil
     ) {
       bindingDigest = invocation.candidateIdentity.bindingDigest
       metadata = EngineHandoffArtifact(staged: assets.metadata)
@@ -585,6 +691,7 @@
       self.recoveryTemplate = recoveryTemplate
       self.customStage1 = customStage1
       self.customStage2 = customStage2
+      self.payloadSource = payloadSource
     }
 
     enum CodingKeys: String, CodingKey {
@@ -598,6 +705,46 @@
       case recoveryTemplate = "recovery_template"
       case customStage1 = "custom_stage1"
       case customStage2 = "custom_stage2"
+      case payloadSource = "payload_source"
+    }
+  }
+
+  private struct EngineHandoffPayloadSource: Encodable {
+    let sourceURL: String
+    let parts: [EngineHandoffPayloadPart]
+    let stagedParts: [String]
+
+    init(artifact: PinnedInstallerArtifact, stagedParts: [String]) {
+      sourceURL = artifact.sourceURL.absoluteString
+      parts = artifact.parts.map(EngineHandoffPayloadPart.init)
+      self.stagedParts = stagedParts
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case sourceURL = "source_url"
+      case parts
+      case stagedParts = "staged_parts"
+    }
+  }
+
+  private struct EngineHandoffPayloadPart: Encodable {
+    let sourceURL: String
+    let fileName: String
+    let digest: String
+    let sizeBytes: UInt64
+
+    init(_ part: PinnedArtifactPart) {
+      sourceURL = part.sourceURL.absoluteString
+      fileName = part.fileName
+      digest = part.expectedDigest
+      sizeBytes = part.expectedSizeBytes
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case sourceURL = "source_url"
+      case fileName = "file_name"
+      case digest
+      case sizeBytes = "size_bytes"
     }
   }
 

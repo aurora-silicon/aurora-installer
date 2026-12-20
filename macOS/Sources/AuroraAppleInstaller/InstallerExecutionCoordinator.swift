@@ -22,7 +22,8 @@
       handoffDirectory: URL,
       machineOwnerAuthorization: MachineOwnerAuthorization,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
-      jobContext: InstallerJobExecutionContext? = nil
+      jobContext: InstallerJobExecutionContext? = nil,
+      deferredPayloadStagingDirectory: URL? = nil
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -32,7 +33,8 @@
         machineOwnerAuthorization: machineOwnerAuthorization,
         operation: .install,
         journalProgress: journalProgress,
-        jobContext: jobContext
+        jobContext: jobContext,
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
       )
     }
 
@@ -89,7 +91,8 @@
       machineOwnerAuthorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation,
       journalProgress: (@Sendable (Data) -> Void)?,
-      jobContext: InstallerJobExecutionContext?
+      jobContext: InstallerJobExecutionContext?,
+      deferredPayloadStagingDirectory: URL? = nil
     ) async throws -> InstallerExecutionProgress {
       let submitter = try AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
@@ -118,7 +121,8 @@
         developerInstallMode: prepared.developerInstallMode,
         developerStubName: prepared.developerStubName,
         developerStage1URL: prepared.developerStage1URL,
-        developerStage2URL: prepared.developerStage2URL
+        developerStage2URL: prepared.developerStage2URL,
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
       )
       return try await execute(
         prepared,

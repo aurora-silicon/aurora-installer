@@ -15,3 +15,11 @@ The signing secrets are environment secrets of the `apple-signing` environment, 
 Record the actual DMG/notarization result for each candidate alongside its source and catalog revisions. Source checks and signing authentication probes alone do not qualify a deliverable.
 
 For unpublished payloads, use the artifact-only [private local-payload test build](private-local-payload-install.md). Release-configuration binaries always exclude that local source.
+
+## Rebuilding an existing prerelease
+
+For an approved respin, keep the original tag and marketing version. Dispatch the intended installer revision with the matching release tag and current profiles revision. Set `publish-release=false`, `flavour=aurora`, `playground=false` and `test-local-payloads=false`. The publishing job creates a new release and does not replace assets. Check that the push run of Native checks passed for the exact build commit, since artifact-only runs skip the publishing job's check.
+
+Download `notarized-installer-dmg` and `native-dmg-evidence` from the same successful run. Check the source in `toolchain.txt`, the profile manifest and the signing and notarization results. Run `shasum -a 256 -c /path/to/evidence/dmg.sha256` in the directory containing the single `Aurora-Installer-<version>.dmg`. Playground, Omarchy-only and local test images have distinct artifact names and filename suffixes. Never rename one for release.
+
+After qualification and owner approval, preserve the previous DMG and notes for rollback. Replace the DMG on the existing release, record `Respin: <build commit> + SHA-256 <digest>` and update the source, profiles and build evidence links. Download the published asset again and verify its digest against the same evidence.
