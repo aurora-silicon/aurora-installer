@@ -1,6 +1,9 @@
 import Foundation
 
-struct RecoveryFailure: Error { let message: String }
+struct AccountSetupFailure: Error {
+  let message: String
+  init(_ message: String) { self.message = message }
+}
 
 @main struct RecoveryAccountFinishCheck {
   enum Injected: Error { case failure }
@@ -42,7 +45,7 @@ struct RecoveryFailure: Error { let message: String }
         resume: { _, _ in preconditionFailure("Missing account resumed") },
         report: { _ in })
       preconditionFailure("Missing account accepted")
-    } catch let error as RecoveryFailure {
+    } catch let error as AccountSetupFailure {
       precondition(error.message.contains("no recovery account yet"))
     }
 
@@ -55,7 +58,7 @@ struct RecoveryFailure: Error { let message: String }
         resume: { _, _ in preconditionFailure("Oversized password resumed") },
         report: { _ in preconditionFailure("Oversized password reported") })
       preconditionFailure("Oversized password accepted")
-    } catch let error as RecoveryFailure {
+    } catch let error as AccountSetupFailure {
       precondition(error.message.contains("too long"))
       precondition(error.message.contains("4,096"))
     }

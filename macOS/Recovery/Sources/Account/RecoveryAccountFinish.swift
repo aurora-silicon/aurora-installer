@@ -6,7 +6,8 @@ import Foundation
 /// live check is injected so fixtures can drive it;
 /// `RecoveryActions.finishRecoveryAccountCommand` wires the real ones.
 enum RecoveryAccountFinish {
-  /// Matches `RecoveryAccountInstaller.validatePassword`. readpassphrase
+  /// The limit `RecoveryAccountInstaller.validatePassword` enforces.
+  /// readpassphrase
   /// silently truncates input at size-1 bytes, so the prompt buffer is one
   /// byte past the limit and oversized input is rejected instead of setting
   /// or resuming with a truncated password.
@@ -28,9 +29,8 @@ enum RecoveryAccountFinish {
     report: (String) -> Void
   ) throws {
     guard let record = try account() else {
-      throw RecoveryFailure(
-        message:
-          "This installation has no recovery account yet. Open Aurora Installer and choose Utilities → Create Recovery Account… first."
+      throw AccountSetupFailure(
+        "This installation has no recovery account yet. Open Aurora Installer and choose Utilities → Create Recovery Account… first."
       )
     }
     if record.phase == "finalized" {
@@ -40,7 +40,7 @@ enum RecoveryAccountFinish {
     var password = try readPassword(record.username)
     defer { password.resetBytes(in: 0..<password.count) }
     guard password.count <= maximumPasswordBytes else {
-      throw RecoveryFailure(message: "The password is too long: use at most 4,096 bytes.")
+      throw AccountSetupFailure("The password is too long: use at most 4,096 bytes.")
     }
     let final = try resume(record.username, password)
     if final.phase == "finalized" {
