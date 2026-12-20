@@ -1349,6 +1349,91 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(self._run(env, argv[2:])[0], 0)
                 self.assertEqual(env.default_vol, "Aurora")
 
+    def test_cancellation_confirms_only_the_record_cleaned_on_this_filesystem(self):
+        for mode in ("full", "stage-only", "retry"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                actual = Path(tmp) / "original backups"
+                actual.mkdir()
+                env.backup_dir = Path(tmp) / "current"
+                env.backup_dir.symlink_to(actual)
+                self._run(env, ["--stage-only"] if mode == "stage-only" else [])
+                if mode == "retry":
+                    env.set_boot_fail_on.add("Aurora")
+                    with self.assertRaises(UG.Stop), mock.patch("builtins.print") as output:
+                        self._run(env, ["--cancel"])
+                    self.assertNotIn("Cancellation complete", str(output.call_args_list))
+                    env.set_boot_fail_on.clear()
+                record = actual / f"{CONTAINER}-state.json"
+                device = actual.stat().st_dev
+                rc, output = self._run(env, ["--cancel"])
+                self.assertEqual(rc, 0)
+                self.assertFalse(record.exists())
+                self.assertEqual(output.count("Cancellation complete"), 1)
+                self.assertIn(str(record.resolve()), output)
+                self.assertIn(f"{os.major(device)}:{os.minor(device)}", output)
+                self.assertIn("Keep your backups", output)
+                self.assertIn("original disk", output)
+
+    def test_cleanup_retry_preserves_copied_record_on_another_filesystem(self):
+        for argv in ([], ["--stage-only"]):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self._run(env, argv)
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                unlink = UG.os.unlink
+
+                def fail_record(path, *args, **kwargs):
+                    if path == record.name:
+                        raise OSError("cannot remove record")
+                    return unlink(path, *args, **kwargs)
+
+                with mock.patch.object(UG.os, "unlink", fail_record), self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--cancel"])
+                retry = shlex.split(str(ctx.exception).split("`")[1])[2:]
+                saved = record.read_bytes()
+                original = env.backup_dir.rename(env.tmp / "original")
+                env.backup_dir.mkdir()
+                record.write_bytes(saved)
+                env.events.clear()
+                other = mock.Mock(f_fsid=os.statvfs(original).f_fsid + 1)
+                with mock.patch.object(UG.os, "fstatvfs", return_value=other), \
+                        self.assertRaisesRegex(UG.Stop, "original backup filesystem"):
+                    self._run(env, retry)
+                self.assertEqual(record.read_bytes(), saved)
+                self.assertFalse(env.events)
+                env.backup_dir.rename(env.tmp / "other")
+                original.rename(env.backup_dir)
+                self.assertEqual(self._run(env, retry)[0], 0)
+                self.assertFalse(record.exists() or env.events)
+
+    def test_copied_record_still_allows_rollback_after_backup_disk_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            env.events.clear()
+            with mock.patch.object(UG.os, "fstatvfs", side_effect=OSError("unavailable")), \
+                    self.assertRaisesRegex(UG.Stop, "original backup filesystem"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.default_vol, "Aurora")
+            self.assertEqual(env.events.count(("stub", "rollback")), 1)
+            self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+            env.events.clear()
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertFalse(record.exists() or env.events)
+
+    def test_cancel_accepts_older_record_without_filesystem_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            state = json.loads(record.read_text())
+            del state["backup_fsid"]
+            record.write_text(json.dumps(state))
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertFalse(record.exists())
+
     def test_cleanup_retry_keeps_original_target_when_backup_alias_moves(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
