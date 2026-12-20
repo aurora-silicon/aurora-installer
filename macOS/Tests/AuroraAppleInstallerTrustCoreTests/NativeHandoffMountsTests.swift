@@ -264,7 +264,7 @@
       XCTAssertNotNil(beforeForce.mountPoint)
     }
 
-    func testAPostMountUUIDMismatchDoesNotRecordOwnership() throws {
+    func testAPostMountUUIDMismatchUnmountsPlainWithoutForcingOrRecordingOwnership() throws {
       let root = try volumes()
       defer { try? FileManager.default.removeItem(at: root) }
       let volume = FakeVolume(root: root, mountedBrowsable: false)
@@ -274,8 +274,24 @@
       XCTAssertThrowsError(
         try mounts.mounted(
           "disk0s9", uuid: expectedUUID, key: "DiskUUID", writable: true, browsable: false))
+      XCTAssertNil(volume.mountPoint)
       mounts.unmountOwned()
-      XCTAssertEqual(volume.commands, [["mount", "nobrowse", "disk0s9"]])
+      XCTAssertEqual(
+        volume.commands, [["mount", "nobrowse", "disk0s9"], ["unmount", "disk0s9"]])
+
+      // Even if the mismatched mount refuses plain unmount, it is never forced.
+      let busy = FakeVolume(root: root, mountedBrowsable: false)
+      let busyUUID = busy.uuid
+      busy.busyUnmounts = .max
+      busy.onMount = { busy.uuid = UUID().uuidString }
+      let (busyMounts, _) = quickMounts(busy)
+      XCTAssertThrowsError(
+        try busyMounts.mounted(
+          "disk0s9", uuid: busyUUID, key: "DiskUUID", writable: true, browsable: false))
+      busyMounts.unmountOwned()
+      XCTAssertEqual(
+        busy.commands, [["mount", "nobrowse", "disk0s9"], ["unmount", "disk0s9"]])
+      XCTAssertFalse(busy.commands.contains { $0.contains("force") })
     }
 
     func testOtherVolumesKeepTheirMountsAndOptions() throws {

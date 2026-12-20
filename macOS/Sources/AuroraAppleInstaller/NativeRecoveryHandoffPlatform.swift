@@ -262,7 +262,13 @@
         if !browsable { arguments.append("nobrowse") }
         _ = try environment.command("/usr/sbin/diskutil", arguments + [identifier])
         didMount = true
-        info = try environment.disk(identifier)
+        do {
+          info = try environment.disk(identifier)
+        } catch {
+          _ = try? (environment.tolerantCommand ?? environment.command)(
+            "/usr/sbin/diskutil", ["unmount", identifier])
+          throw error
+        }
       }
       guard (info[key] as? String)?.uppercased() == uuid.uppercased(),
         let mount = info["MountPoint"] as? String,
@@ -270,6 +276,15 @@
           || (sourcePreboot && mount == environment.sourcePrebootMount.path),
         URL(fileURLWithPath: mount).standardizedFileURL.path == mount
       else {
+        if didMount {
+          let actualMount = (info["MountPoint"] as? String).map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+          }
+          if let actualMount, !actualMount.isEmpty, actualMount != "/" {
+            _ = try? (environment.tolerantCommand ?? environment.command)(
+              "/usr/sbin/diskutil", ["unmount", identifier])
+          }
+        }
         throw NativeHandoffValidationError.invalidTarget
       }
       let mountURL = URL(fileURLWithPath: mount, isDirectory: true)
@@ -280,7 +295,8 @@
         lock.withLock {
           owned.append(
             Owned(
-              identifier: identifier, uuidKey: key, uuid: uuid.uppercased(), mountPath: mount,
+              identifier: identifier, uuidKey: key, uuid: uuid.uppercased(),
+              mountPath: mountURL.standardizedFileURL.path,
               forceable: !browsable && writable && isWritable && !actualBrowsable))
         }
       }
