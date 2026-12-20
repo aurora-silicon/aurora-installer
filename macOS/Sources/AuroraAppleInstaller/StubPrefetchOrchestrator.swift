@@ -259,27 +259,25 @@
     /// disk (for example, when the user selects a developer stub override or
     /// after an installation finishes on macOS).
     public func cancelAndDiscard() {
-      let (running, priorCleanup, directory): (Task<Void, Never>?, Task<Void, Never>?, URL?) =
-        lock.withLock {
-          devOverrideActive = true
-          generation = UUID()
-          let task = activeTask
-          let prior = cleanupTask
-          activeTask = nil
-          readyArtifact = nil
-          state = .discarded
-          task?.cancel()
-          return (task, prior, directoryProvider())
-        }
-      onState(.discarded)
-      let cleanup = Task.detached(priority: .utility) {
-        await running?.value
-        await priorCleanup?.value
-        if let directory {
-          Self.removeContents(of: directory)
+      lock.withLock {
+        devOverrideActive = true
+        generation = UUID()
+        let running = activeTask
+        let priorCleanup = cleanupTask
+        let directory = directoryProvider()
+        activeTask = nil
+        readyArtifact = nil
+        state = .discarded
+        running?.cancel()
+        cleanupTask = Task.detached(priority: .utility) {
+          await running?.value
+          await priorCleanup?.value
+          if let directory {
+            Self.removeContents(of: directory)
+          }
         }
       }
-      lock.withLock { cleanupTask = cleanup }
+      onState(.discarded)
     }
 
     /// Awaits completion of the current prefetch and any pending discard cleanup.
