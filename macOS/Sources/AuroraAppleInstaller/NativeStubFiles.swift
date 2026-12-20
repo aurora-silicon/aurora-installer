@@ -382,66 +382,50 @@
       try stores["System"]!.tree.createDirectory("Finish Installation.app/Contents/Resources")
       let immutableStores = stores
       let immutableRoots = roots
-      let canOverlapRecovery = !plan.copies.contains(where: { plan.isTopLevelRestore($0) })
       let recoveryIndex = plan.copies.count + 2
-      let admin: Data
-      if canOverlapRecovery {
-        enum StubParallelStage: Sendable {
-          case copies([Installed], Data)
-          case recovery(Installed)
-        }
-        var copiedRecords: [Installed]?
-        var adminBytes: Data?
-        var recoveryRecord: Installed?
-        try await withThrowingTaskGroup(of: StubParallelStage.self) { taskGroup in
-          taskGroup.addTask {
-            let (records, ownerMetadata) = try await self.populateSmallStubEntries(
-              members: members, group: group, stores: immutableStores, roots: immutableRoots,
-              file: file, snapshot: snapshot, mounts: mounts, authorization: authorization,
-              sourceBootstrap: sourceBootstrap)
-            return .copies(records, ownerMetadata)
-          }
-          taskGroup.addTask {
-            let record = try await self.restoreEntry(
-              self.plan.recoveryMember, index: recoveryIndex, role: "Recovery",
-              path: "usr/standalone/firmware/arm64eBaseSystem.dmg", compressed: true, group: group,
-              stores: immutableStores, file: file)
-            return .recovery(record)
-          }
-          do {
-            while let part = try await taskGroup.next() {
-              switch part {
-              case .copies(let records, let ownerMetadata):
-                copiedRecords = records
-                adminBytes = ownerMetadata
-              case .recovery(let record):
-                recoveryRecord = record
-              }
-            }
-          } catch {
-            taskGroup.cancelAll()
-            throw error
-          }
-        }
-        guard let copiedRecords, copiedRecords.count == recoveryIndex, let adminBytes,
-          let recoveryRecord
-        else { throw NativeStubFileError.writeFailed }
-        installed = copiedRecords
-        installed.append(recoveryRecord)
-        admin = adminBytes
-      } else {
-        let (records, ownerMetadata) = try await populateSmallStubEntries(
-          members: members, group: group, stores: immutableStores, roots: immutableRoots,
-          file: file, snapshot: snapshot, mounts: mounts, authorization: authorization,
-          sourceBootstrap: sourceBootstrap)
-        installed = records
-        admin = ownerMetadata
-        let recoveryRecord = try await restoreEntry(
-          plan.recoveryMember, index: installed.count, role: "Recovery",
-          path: "usr/standalone/firmware/arm64eBaseSystem.dmg", compressed: true, group: group,
-          stores: immutableStores, file: file)
-        installed.append(recoveryRecord)
+      enum StubParallelStage: Sendable {
+        case copies([Installed], Data)
+        case recovery(Installed)
       }
+      var copiedRecords: [Installed]?
+      var adminBytes: Data?
+      var recoveryRecord: Installed?
+      try await withThrowingTaskGroup(of: StubParallelStage.self) { taskGroup in
+        taskGroup.addTask {
+          let (records, ownerMetadata) = try await self.populateSmallStubEntries(
+            members: members, group: group, stores: immutableStores, roots: immutableRoots,
+            file: file, snapshot: snapshot, mounts: mounts, authorization: authorization,
+            sourceBootstrap: sourceBootstrap)
+          return .copies(records, ownerMetadata)
+        }
+        taskGroup.addTask {
+          let record = try await self.restoreEntry(
+            self.plan.recoveryMember, index: recoveryIndex, role: "Recovery",
+            path: "usr/standalone/firmware/arm64eBaseSystem.dmg", compressed: true, group: group,
+            stores: immutableStores, file: file)
+          return .recovery(record)
+        }
+        do {
+          while let part = try await taskGroup.next() {
+            switch part {
+            case .copies(let records, let ownerMetadata):
+              copiedRecords = records
+              adminBytes = ownerMetadata
+            case .recovery(let record):
+              recoveryRecord = record
+            }
+          }
+        } catch {
+          taskGroup.cancelAll()
+          throw error
+        }
+      }
+      guard let copiedRecords, copiedRecords.count == recoveryIndex, let adminBytes,
+        let recoveryRecord
+      else { throw NativeStubFileError.writeFailed }
+      installed = copiedRecords
+      installed.append(recoveryRecord)
+      let admin = adminBytes
       guard
         let users = try PropertyListSerialization.propertyList(from: admin, format: nil)
           as? [String: [String: Any]]
@@ -757,8 +741,12 @@
           try await $0.member(member, archive: plan.archive, at: $1, compressed: compressed)
         }
       }
+      let workspaceName =
+        member == plan.recoveryMember
+        ? "native-stub-decode-" + approved.planDigest
+        : "native-stub-decode-" + approved.planDigest + "-" + String(index)
       let directory = package.packageURL.deletingLastPathComponent()
-        .appendingPathComponent("native-stub-decode-" + approved.planDigest)
+        .appendingPathComponent(workspaceName)
       if mkdir(directory.path, 0o700) != 0 && errno != EEXIST {
         throw NativeStubFileError.unsafeFile
       }

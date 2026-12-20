@@ -1219,8 +1219,8 @@
           stubBytes: 6_000_000_000),
         deviceClass: "j700ap", boardID: 1, chipID: 2)
       let recoveryOffset = try await source.archive.dataOffset(for: source.recoveryMember)
-      await gate.arm(
-        recoveryRange: recoveryOffset..<(recoveryOffset + source.recoveryMember.compressedSize))
+      let recoveryEnd = recoveryOffset + source.recoveryMember.compressedSize
+      await gate.arm(recoveryRange: source.recoveryMember.localHeaderOffset..<recoveryEnd)
       let execution = NativeStubFilesExecution(
         package: fixture.package, approved: fixture.approved,
         plan: source, owner: geteuid(), platform: fixture.platform, cache: nil)
@@ -1247,13 +1247,94 @@
       XCTAssertEqual(files.count, regularCopies + 6)
     }
 
+    actor CancelOverlapGate {
+      private var recoveryRange: Range<Int>?
+      private var smallInFlight = false
+      private var smallCancelled = false
+      private var smallStartedWaiters: [CheckedContinuation<Void, Never>] = []
+      private var smallHoldWaiters: [Int: CheckedContinuation<Void, Error>] = [:]
+      private var cancelledIDs: Set<Int> = []
+      private var nextID = 0
+
+      func arm(recoveryRange: Range<Int>) {
+        self.recoveryRange = recoveryRange
+      }
+
+      func recordRead(offset: Int, count: Int) async throws {
+        guard let recoveryRange else { return }
+        let span = offset..<(offset + count)
+        if span.overlaps(recoveryRange) { return }
+        let id = nextID
+        nextID += 1
+        smallInFlight = true
+        let waiters = smallStartedWaiters
+        smallStartedWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        do {
+          try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+              if cancelledIDs.contains(id) {
+                continuation.resume(throwing: CancellationError())
+              } else {
+                smallHoldWaiters[id] = continuation
+              }
+            }
+          } onCancel: {
+            Task { await self.cancelSmallRead(id: id) }
+          }
+        } catch is CancellationError {
+          smallCancelled = true
+          throw CancellationError()
+        }
+      }
+
+      private func cancelSmallRead(id: Int) {
+        cancelledIDs.insert(id)
+        if let waiter = smallHoldWaiters.removeValue(forKey: id) {
+          smallCancelled = true
+          waiter.resume(throwing: CancellationError())
+        }
+      }
+
+      func waitUntilSmallInFlight() async {
+        if smallInFlight { return }
+        await withCheckedContinuation { continuation in
+          smallStartedWaiters.append(continuation)
+        }
+      }
+
+      func didCancelSmallRead() -> Bool { smallCancelled }
+    }
+
+    struct CancelOverlapSource: FirmwareRangeReading {
+      let bytes: Data
+      let gate: CancelOverlapGate
+      var sizeBytes: Int { bytes.count }
+      func read(offset: Int, count: Int) async throws -> Data {
+        try await gate.recordRead(offset: offset, count: count)
+        return bytes.subdata(in: offset..<(offset + count))
+      }
+    }
+
     func testRecoveryFailureCancelsAndCleansUpOverlappedStubCopies() async throws {
       let fixture = try ExecutionFixture()
       defer { try? FileManager.default.removeItem(at: fixture.directory) }
       let vector = try XCTUnwrap(vectors().vectors.first { $0.name == "aea" })
-      let source = try await plan(vector)
+      let gate = CancelOverlapGate()
+      let archive = try await IPSWArchive.open(
+        CancelOverlapSource(bytes: vector.archive, gate: gate))
+      let source = try await NativeStubFilePlan(
+        archive: archive,
+        source: NativeFirmwareSelection(
+          version: "26.6.2", sourceURL: URL(string: "https://updates.cdn-apple.com/test.ipsw")!,
+          stubBytes: 6_000_000_000),
+        deviceClass: "j700ap", boardID: 1, chipID: 2)
+      let recoveryOffset = try await source.archive.dataOffset(for: source.recoveryMember)
+      let recoveryEnd = recoveryOffset + source.recoveryMember.compressedSize
+      await gate.arm(recoveryRange: source.recoveryMember.localHeaderOffset..<recoveryEnd)
       var platform = fixture.platform
       platform.decode = { _, _, _, _, _ in
+        await gate.waitUntilSmallInFlight()
         throw NativeStubFileError.invalidImage
       }
       let execution = NativeStubFilesExecution(
@@ -1267,6 +1348,8 @@
       } catch let error as NativeStubFileError {
         XCTAssertEqual(error, .invalidImage)
       }
+      let smallCancelled = await gate.didCancelSmallRead()
+      XCTAssertTrue(smallCancelled)
       let decodeDir = fixture.directory.appendingPathComponent(
         "native-stub-decode-" + fixture.approved.planDigest)
       XCTAssertFalse(FileManager.default.fileExists(atPath: decodeDir.path))
