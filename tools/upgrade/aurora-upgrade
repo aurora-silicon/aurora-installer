@@ -954,6 +954,14 @@ class Upgrade:
 
     def run(self, command, *more, **kw):
         sys.stdout.flush()
+        if command in ("disarm", "update-firmware") and "--commit" in more:
+            # Saving the recovery record and disarming can each outlast the
+            # previous power check. Leave rollback available on battery.
+            try:
+                check_external_power(growing=bool(self.grow_plan))
+            except Stop as e:
+                raise Stop(f"{e} Do not restart. Keep the recovery record and backups in {self.backups}. "
+                           f"Check recovery with `{self.cancel_command()}`.") from e
         return self.run_helper([self.tool, command, *self.args(), *more], **kw).returncode
 
     def get_default_volume(self):
@@ -1480,6 +1488,8 @@ class Upgrade:
             grow_note=grow_note,
             fallback_note=fallback_note,
         ))
+        # Checking restore media can take minutes.
+        check_external_power(growing=bool(self.grow_plan))
         if input("Type UPGRADE to go on, anything else to stop: ").strip() != "UPGRADE":
             raise Stop("stopped. Nothing was changed.")
 
