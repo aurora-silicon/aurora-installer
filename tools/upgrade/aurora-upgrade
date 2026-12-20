@@ -126,6 +126,22 @@ Cancel staging before running the full upgrade.
 """
 
 
+RADIO_CHECK_STEPS = """
+Check what the Wi-Fi and Bluetooth drivers loaded this boot. Files on the
+EFI partition can be newer than the firmware in use. Read the current boot log.
+  sudo journalctl -b -u aurora-wifi-firmware.service --no-pager
+
+  * Staged for the next boot? Let the service finish. Then verify the
+    startup disk is safe to boot, save your work, restart normally and
+    check again.
+  * Drivers and files current? Then leave the files in place and test both radios.
+  * Failed, deferred or reverted? Then keep the log and backups. Resolve the
+    problem before treating the radios as upgraded.
+  * No service or log? Radio status is unknown. Use your distribution's
+    firmware checks.
+"""
+
+
 class Stop(Exception):
     pass
 
@@ -269,6 +285,7 @@ def check_boot_source(expected):
         raise Stop(f"Linux did not start with macOS {TARGET} firmware. Keep the backups.")
     print(f"Boot source matches the requested volume group and macOS {TARGET} firmware.")
     print("Keep the backups until you verify Stage 1, Stage 2 and the startup disk.")
+    print(RADIO_CHECK_STEPS.rstrip())
     return 0
 
 
