@@ -243,7 +243,9 @@ enum FreshWholeDiskInstall {
   }
 
   /// Runs a command and returns its standard output; any other exit fails.
-  static func run(_ path: String, _ arguments: [String]) throws -> Data {
+  static func run(_ path: String, _ arguments: [String], timeout: TimeInterval? = nil) throws
+    -> Data
+  {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = arguments
@@ -253,6 +255,12 @@ enum FreshWholeDiskInstall {
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
     try process.run()
+    if let timeout {
+      // A command that outlives its limit is ended, and fails by its status.
+      DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+        if process.isRunning { process.terminate() }
+      }
+    }
     let outData = PipeData()
     let errData = PipeData()
     let draining = DispatchGroup()
@@ -771,9 +779,12 @@ enum FreshWholeDiskInstall {
 
   /// Find My keeps Activation Lock on the Mac after macOS is gone, and then
   /// only that Apple Account can restore it. As for Remove macOS
-  /// (`MacOSRemovalActions.findMyEnabled`): refuse while NVRAM holds a Find My
-  /// token or `system_profiler` reports Activation Lock as anything but
-  /// disabled, and when the firmware variables can't be read.
+  /// (`MacOSRemovalActions.findMyEnabled`): refuse when the firmware
+  /// variables can't be read, while NVRAM holds a Find My token, or when
+  /// `system_profiler` reports Activation Lock as anything but disabled. A
+  /// recoveryOS without `system_profiler`, or whose hardware profile has no
+  /// Activation Lock entry, is decided by NVRAM alone; a `system_profiler`
+  /// that is there but fails, hangs or prints something unreadable refuses.
   static func refuseWithFindMy(tools: FreshWholeDiskTools) throws {
     guard let data = try? run(tools.nvram, ["-x", "-p"]),
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
@@ -784,21 +795,19 @@ enum FreshWholeDiskInstall {
           "This Mac’s firmware variables couldn’t be read, so it isn’t known whether Find My is on. Nothing was changed."
       )
     }
-    // Deleting macOS can't be undone, so Activation Lock has to be reported
-    // off: an unreadable or silent hardware profile is a refusal.
-    guard let data = try? run(tools.systemProfiler, ["SPHardwareDataType", "-xml"]),
-      let hardwareProfile = try? PropertyListSerialization.propertyList(from: data, format: nil)
-        as? [[String: Any]],
-      hardwareProfile.contains(where: { section in
-        (section["_items"] as? [[String: Any]] ?? []).contains {
-          ($0["activation_lock_status"] as? String)?.lowercased() == "activation_lock_disabled"
-        }
-      })
-    else {
-      throw FreshWholeDiskRefusal(
-        message:
-          "This Mac didn’t report that Activation Lock is off, so it isn’t known whether Find My is on. Nothing was changed."
-      )
+    var hardwareProfile: [[String: Any]]?
+    if FileManager.default.isExecutableFile(atPath: tools.systemProfiler) {
+      guard
+        let data = try? run(tools.systemProfiler, ["SPHardwareDataType", "-xml"], timeout: 30),
+        let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil)
+          as? [[String: Any]]
+      else {
+        throw FreshWholeDiskRefusal(
+          message:
+            "This Mac’s hardware profile couldn’t be read, so it isn’t known whether Activation Lock is off. Nothing was changed."
+        )
+      }
+      hardwareProfile = parsed
     }
     if MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile) {
       throw FreshWholeDiskRefusal(

@@ -175,9 +175,12 @@ enum FreshWholeDisk {
   /// - the first partitions of this same layout, in place (an installation
   ///   that stopped part way, even without its journal).
   /// Anything else refuses.
-  static func plan(_ layout: WholeDiskLayout, request: FreshWholeDiskRequest) throws
-    -> FreshWholeDiskPlan
-  {
+  ///
+  /// A later stage, which checks this installation's journal on the startup
+  /// container itself, passes `stubCheckedByJournal`, as it does to `next`.
+  static func plan(
+    _ layout: WholeDiskLayout, request: FreshWholeDiskRequest, stubCheckedByJournal: Bool = false
+  ) throws -> FreshWholeDiskPlan {
     let parts = layout.partitions.sorted { $0.offset < $1.offset }
     let (isc, recovery) = try ends(parts)
     let middle = Array(parts.dropFirst().dropLast())
@@ -214,7 +217,7 @@ enum FreshWholeDisk {
       disk: layout.disk, isc: isc, systemRecovery: recovery, macOS: nil, macOSPartition: nil,
       extentOffset: extentOffset, extentSize: extentSize, rows: rows)
     do {
-      _ = try next(plan, now: layout)
+      _ = try next(plan, now: layout, stubCheckedByJournal: stubCheckedByJournal)
     } catch {
       throw refuse(
         "This disk holds more than macOS between Apple’s containers (\(middle.map(\.identifier).joined(separator: ", "))). A fresh whole-disk installation needs a Mac with only macOS; a Mac with Aurora already installed uses Remove macOS instead. Nothing was changed."

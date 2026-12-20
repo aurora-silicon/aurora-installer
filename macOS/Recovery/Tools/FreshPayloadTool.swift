@@ -11,7 +11,8 @@ import Foundation
 // REQUEST carries the disk-stage request fields (disk, stubBytes, espBytes,
 // bootBytes, rootMinimumBytes, label, boot/root pins), payload {source,size,
 // sha256}, metadata {source,size,sha256}, deviceIdentifier, firmware,
-// optional vendorFirmwareDirectory and either chipID or executeWindow.
+// optional vendorFirmwareDirectory and optionally chipID or executeWindow, which must
+// agree with this Mac's own chip.
 // Exit 0 installed, 1 failed, 2 refused.
 
 @main struct FreshPayloadTool {
@@ -38,6 +39,7 @@ import Foundation
         tools.disk.bputil = dir + "/bputil"
         tools.codesign = dir + "/codesign"
       }
+      let testHardware = value("--test-hardware")
     #endif
     let cliVendorDir = value("--vendorfw-dir")
     if let cliVendorDir, cliVendorDir.isEmpty { usage() }
@@ -45,9 +47,28 @@ import Foundation
       let data = FileManager.default.contents(atPath: requestPath),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else { usage() }
-    guard let (disk, request) = FreshPayloadRequest.parse(object, vendorDirectory: cliVendorDir)
-    else { usage() }
     do {
+      // The chip is this Mac's own, as the disk stage's preflight read it.
+      var chipID = UInt64(0)
+      #if FRESH_WHOLE_DISK_TEST
+        if let path = testHardware {
+          chipID = try FreshHardware.parse(FileManager.default.contents(atPath: path) ?? Data())
+            .chipID
+        }
+      #endif
+      if chipID == 0 { chipID = try FreshHardware.live().chipID }
+      guard
+        let (disk, request) = FreshPayloadRequest.parse(
+          object, vendorDirectory: cliVendorDir, chipID: chipID)
+      else {
+        guard FreshPayloadRequest.parse(object, vendorDirectory: cliVendorDir) != nil else {
+          usage()
+        }
+        throw FreshPayloadRefusal(
+          message:
+            "The request is for another chip or boot object than this Mac’s. Nothing was changed."
+        )
+      }
       let outcome = try FreshPayloadInstall.install(
         disk: disk, request: request, tools: tools, log: { print($0) })
       print(
@@ -57,6 +78,9 @@ import Foundation
       FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch let refusal as FreshWholeDiskRefusal {
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
+      exit(2)
+    } catch let refusal as FreshHardwareRefusal {
       FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch {

@@ -79,6 +79,34 @@ func syntheticStage1() -> Data {
         fatalError("\(label) unexpectedly accepted")
       } catch {}
     }
+    // The boot object is this Mac's chip's: a request may leave it out, but
+    // can't name another chip or the other boot object.
+    let named: [String: Any] = [
+      "disk": "disk0", "stubBytes": 5_999_951_872, "espBytes": 524_288_000,
+      "bootBytes": 2_147_483_648, "rootMinimumBytes": 34_359_738_368, "label": "Aurora",
+      "payload": ["source": "/p", "size": 1, "sha256": String(repeating: "a", count: 64)],
+      "metadata": ["source": "/m", "size": 1, "sha256": String(repeating: "b", count: 64)],
+      "boot": ["source": "/b", "size": 1, "sha256": String(repeating: "c", count: 64)],
+      "root": ["source": "/r", "size": 1, "sha256": String(repeating: "d", count: 64)],
+      "deviceIdentifier": "apple,j700", "firmware": "27.2",
+    ]
+    func requestChip(_ extra: [String: Any], chip: UInt64?) -> UInt64? {
+      FreshPayloadRequest.parse(
+        named.merging(extra) { $1 }, vendorDirectory: nil, chipID: chip)?.request.chipID
+    }
+    if requestChip([:], chip: 0x8103) != nil {
+      precondition(requestChip([:], chip: nil) == nil, "a request alone must say its boot object")
+      precondition(requestChip([:], chip: 0x8132) == 0x8132, "the Mac's chip decides")
+      precondition(requestChip(["executeWindow": false], chip: 0x8103) == 0x8103)
+      precondition(
+        requestChip(["executeWindow": true], chip: 0x8103) == nil, "wrong execute window")
+      precondition(
+        requestChip(["executeWindow": false], chip: 0x8132) == nil, "wrong execute window")
+      precondition(requestChip(["chipID": 0x8132], chip: 0x8103) == nil, "another chip")
+      precondition(requestChip(["chipID": 0x8103], chip: 0x8103) == 0x8103)
+    } else {
+      fatalError("the request fixture no longer parses")
+    }
     refuses("wrong package") {
       _ = try FreshPayloadTemplate.parse(
         metadata: metadata(package: "other.zip"), payloadName: "payload.zip",

@@ -252,7 +252,8 @@ enum FreshStartupInstall {
         sourceBytes: request.sourceBytes, manifestSHA256: request.manifestSHA256,
         build: request.build), sha256: RecoveryDigest.sha256)
     let layout = try FreshWholeDiskInstall.read(disk, tools: tools)
-    let whole = try FreshWholeDisk.plan(layout, request: request.wholeDisk)
+    let whole = try FreshWholeDisk.plan(
+      layout, request: request.wholeDisk, stubCheckedByJournal: true)
     guard
       try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
         == .laidOut
@@ -356,7 +357,8 @@ enum FreshStartupInstall {
     )
 
     var layout = try FreshWholeDiskInstall.read(disk, tools: tools)
-    let whole = try FreshWholeDisk.plan(layout, request: request.wholeDisk)
+    let whole = try FreshWholeDisk.plan(
+      layout, request: request.wholeDisk, stubCheckedByJournal: true)
     guard
       try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
         == .laidOut

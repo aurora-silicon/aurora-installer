@@ -48,7 +48,7 @@ payload="$fresh $stage2 Sources/Account/AuraStage1.swift Sources/FreshPayload.sw
 # The disk stage checks the later stages’ inputs before it deletes macOS, so it links them.
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Sources/FreshPreflight.swift Tools/FreshWholeDiskInstallTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-install-test
 swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check && /out/fresh-payload-check
-swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test
+swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test
 # The owner stage runs dscl and bless detached from any terminal, as the app does.
 clang -c -O1 -Wall -Wextra -Werror Native/account-command.c -o /out/account-command.o
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Tests/Linux/Native -I Compression/include $payload Sources/BootSelection.swift Sources/FreshHardware.swift Sources/FreshOwner.swift Tools/FreshFirstOwnerTool.swift /out/startup-shim.o /out/account-command.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-owner-test'

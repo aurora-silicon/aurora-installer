@@ -336,7 +336,7 @@ enum FreshPayloadInstall {
     disk: String, wholeDisk: FreshWholeDiskRequest, tools: FreshPayloadTools
   ) throws -> Identified {
     let layout = try FreshWholeDiskInstall.read(disk, tools: tools.disk)
-    let whole = try FreshWholeDisk.plan(layout, request: wholeDisk)
+    let whole = try FreshWholeDisk.plan(layout, request: wholeDisk, stubCheckedByJournal: true)
     guard
       try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
         == .laidOut

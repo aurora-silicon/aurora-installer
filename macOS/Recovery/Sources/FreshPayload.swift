@@ -88,15 +88,25 @@ struct FreshPayloadRequest: Equatable {
       let deviceIdentifier = object["deviceIdentifier"] as? String, !deviceIdentifier.isEmpty,
       let firmware = object["firmware"] as? String, !firmware.isEmpty
     else { return nil }
+    // This Mac's own chip decides which boot object is written. A request
+    // that names another chip, or the other boot object, is not parsed, so
+    // every stage given the same chip reads a request the same way.
+    let declaredChip = (object["chipID"] as? NSNumber).flatMap {
+      $0.int64Value > 0 ? $0.uint64Value : nil
+    }
+    let declaredWindow =
+      object["executeWindow"] as? Bool ?? (object["executeWindow"] as? NSNumber)?.boolValue
     let chipID: UInt64
-    if let raw = object["chipID"] as? NSNumber, raw.int64Value > 0 {
-      chipID = raw.uint64Value
-    } else if let hardwareChip {
+    if let hardwareChip {
+      guard declaredChip == nil || declaredChip == hardwareChip,
+        declaredWindow == nil
+          || declaredWindow == AuraStage1Format.usesExecuteWindow(chipID: hardwareChip)
+      else { return nil }
       chipID = hardwareChip
-    } else if let executeWindow = object["executeWindow"] as? Bool {
-      chipID = executeWindow ? 0x8132 : 0x8103
-    } else if let executeWindow = object["executeWindow"] as? NSNumber {
-      chipID = executeWindow.boolValue ? 0x8132 : 0x8103
+    } else if let declaredChip {
+      chipID = declaredChip
+    } else if let declaredWindow {
+      chipID = declaredWindow ? 0x8132 : 0x8103
     } else {
       return nil
     }

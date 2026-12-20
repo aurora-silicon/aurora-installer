@@ -186,11 +186,16 @@ def pin(path):
     return {"source": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def run_payload(tool, d, request, vendorfw_dir=None):
+def run_payload(tool, d, request, vendorfw_dir=None, chip=0x8103):
+    """Runs the payload stage on a Mac whose own chip is `chip`."""
     path = os.path.join(d, "payload-request.json")
     with open(path, "w") as f:
         json.dump(request, f)
-    cmd = [tool, "--request", path, "--test-tools", os.path.join(d, "tools")]
+    hardware = os.path.join(d, "payload-hardware.json")
+    with open(hardware, "w") as f:
+        json.dump({"chipID": chip, "boardID": 0, "compatible": ["J700AP", "apple,j700"]}, f)
+    cmd = [tool, "--request", path, "--test-tools", os.path.join(d, "tools"),
+           "--test-hardware", hardware]
     if vendorfw_dir is not None:
         cmd.extend(["--vendorfw-dir", vendorfw_dir])
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -313,7 +318,13 @@ if not rest:
         print("Authentication for node /Local/Target failed. (-14090, eDSAuthFailed)")
     print("Goodbye")
 elif rest[0] == "-list":
-    pass
+    # A new database's node isn't registered yet the first times it's asked.
+    racing = os.path.join(os.path.dirname(sys.argv[0]), "dscl-node-races")
+    left = int(open(racing).read() or 0) if os.path.exists(racing) else 0
+    if left:
+        open(racing, "w").write(str(left - 1))
+        print("<dscl_cmd> DS Error: -14009 (eDSUnknownNodeName)")
+        sys.exit(56)
 elif rest[0] == "-create":
     record = load(rest[1])
     if record is None:
@@ -361,9 +372,14 @@ if "--user" not in args:
     # Only the earlier selection is ever put back without an owner.
     open(selection, "w").write(open(os.path.join(here, "previous-boot")).read())
     sys.exit(0)
-if "--device" not in args:
-    sys.exit(1)
 secret = sys.stdin.readline().rstrip("\n")
+if "--device" not in args:
+    # By mount point: only an existing owner can select the installation.
+    if not os.path.exists(os.path.join(here, "bless-grants")) or secret != "@PASSWORD@" \
+            or args[args.index("--mount") + 1] != "@SYSTEMPATH@":
+        sys.exit(1)
+    open(selection, "w").write("@SYSTEM@")
+    sys.exit(0)
 # The stand-in diskutil knows volumes by UUID: the System volume's.
 assert args[args.index("--device") + 1].startswith("/dev/disk"), args
 open(selection, "w").write("@SYSTEM@")
@@ -407,6 +423,14 @@ secret = sys.stdin.readline().rstrip("\n")
 staged = args[args.index("-c") + 1] if "-c" in args else None
 with open(os.path.join(here, "policy-log"), "a") as log:
     log.write(name + " " + " ".join(args) + (" staged" if staged and os.path.isfile(staged) else "") + "\n")
+if name == "bputil":
+    # `bputil-unpaired` holds how many more runs fail with a pairing error.
+    unpaired = os.path.join(here, "bputil-unpaired")
+    left = int(open(unpaired).read() or 0) if os.path.exists(unpaired) else 0
+    if left:
+        open(unpaired, "w").write(str(left - 1))
+        print("Failed to create local policy: pairing (17)")
+        sys.exit(17)
 sys.exit(0 if secret == "@PASSWORD@" else 1)
 """
 
@@ -428,7 +452,8 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             os.unlink(path)
         open(path, "w").write(text.replace("@DB@", db).replace("@STATE@", state_path)
                               .replace("@PASSWORD@", password)
-                              .replace("@SYSTEM@", vols["System"]["uuid"]))
+                              .replace("@SYSTEM@", vols["System"]["uuid"])
+                              .replace("@SYSTEMPATH@", system))
         os.chmod(path, 0o700)
 
     def put(name, text):
@@ -468,7 +493,15 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     # A first attempt that stops before the password is set leaves a user
     # record; the retry completes it instead of taking it as an account.
     put("dscl-stops", "")
+    put("dscl-node-races", "3")
     p = run("prepare")
+    if open(os.path.join(tools, "dscl-node-races")).read() != "0":
+        fail(f"owner prepare gave up on a new database's node: {p.returncode} {p.stderr}")
+    # recoveryOS has no firmlinks: the System volume's var paths lead to Data.
+    for link in ("var", "private/var"):
+        if os.path.realpath(os.path.join(system, link)) != os.path.realpath(
+                os.path.join(data, "private/var")):
+            fail(f"System {link} doesn't lead to the Data volume's private/var")
     user = os.path.join(db, "users/aurora_owner.plist")
     if p.returncode != 2 or not os.path.isfile(user) or record()["phase"] != "creating" \
             or "ShadowHashData" in plistlib.load(open(user, "rb")):
@@ -523,10 +556,17 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
         fail(f"owner prepare without the native token: {p.returncode} {p.stderr}")
     token = {"SecureAccessToken": b"native-token"}
     plistlib.dump(token, open(os.path.join(db, "secureaccesstoken.plist"), "wb"))
+    # Another startup disk is selected when the owner is finalized: the
+    # installation is selected with the owner's authorization, then read back.
+    put("boot-volume", previous)
+    os.unlink(os.path.join(tools, "bless-log"))
     p = run("prepare")
     if p.returncode or record()["phase"] != "finalized" or plistlib.load(open(
             os.path.join(metadata, "secureaccesstoken.plist"), "rb")) != token:
         fail(f"owner prepare: {p.returncode} {p.stdout} {p.stderr}")
+    if open(os.path.join(tools, "boot-volume")).read() != vols["System"]["uuid"] \
+            or log("bless-log") != [f"--mount {system} --setBoot --user aurora_owner --stdinpass"]:
+        fail(f"owner prepare left another startup disk selected: {log('bless-log')}")
     p = run("prepare")
     if p.returncode:
         fail(f"owner prepare rerun: {p.returncode} {p.stdout} {p.stderr}")
@@ -566,13 +606,31 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             or os.path.exists(receipt):
         fail(f"enroll with another password: {p.returncode} {p.stderr}")
     os.unlink(os.path.join(tools, "policy-log"))
-    # The request can't choose the policy or the boot object.
+    # bputil refuses for pairing (17) with another startup disk selected: the
+    # installation is selected and bputil tried once more; when that fails
+    # too, the earlier selection is put back and nothing is enrolled.
+    put("boot-volume", previous)
+    put("bputil-unpaired", "2")
+    os.unlink(os.path.join(tools, "bless-log"))
+    p = run("enroll")
+    if p.returncode != 2 or "pairing 17" not in p.stderr or os.path.exists(receipt) \
+            or open(os.path.join(tools, "boot-volume")).read() != previous \
+            or len(log("bless-log")) != 2 or any("kmutil" in line for line in log("policy-log")):
+        fail(f"enroll, unpaired twice: {p.returncode} {p.stderr} {log('bless-log')}")
+    # Paired once selected: the second bputil run is the one that counts.
+    put("bputil-unpaired", "1")
+    os.unlink(os.path.join(tools, "bless-log"))
+    os.unlink(os.path.join(tools, "policy-log"))
     json.dump(dict(owner_req, allowCustomBootArguments=False, executeWindow=True),
               open(owner_req_path, "w"))
     p = run("enroll")
     group = vols["System"]["group"].upper()
     calls = log("policy-log")
+    if open(os.path.join(tools, "boot-volume")).read() != vols["System"]["uuid"] \
+            or log("bless-log") != [f"--mount {system} --setBoot --user aurora_owner --stdinpass"]:
+        fail(f"enroll didn't select the installation after a pairing error: {log('bless-log')}")
     if p.returncode or calls != [
+            f"bputil -nca -v {group} --test-user aurora_owner",
             f"bputil -nca -v {group} --test-user aurora_owner",
             f"kmutil configure-boot -c {staged} -v {system} --test-user aurora_owner staged"]:
         fail(f"enroll: {p.returncode} {p.stdout} {p.stderr} {calls}")
@@ -633,7 +691,27 @@ def main():
     p = run_payload(payload_tool, d, request)
     if p.returncode != 2 or "--vendorfw-dir" not in p.stderr:
         fail(f"missing vendorfw-dir refusal: {p.returncode} {p.stdout}\n{p.stderr}")
-    p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
+    # Firmware updates add an Update volume to a filled startup container,
+    # which then has macOS's System-plus-Update shape. The stages after the
+    # disk stage still plan the disk, on their journal's word.
+    late = fst.state(d)
+    stub = next(u for u, kind in late["kinds"].items() if kind == "stub")
+    late["stubVolumes"][stub].append(
+        {"uuid": "0D0C0B0A-0908-4706-8504-030201000F0E", "name": "Update", "roles": ["Update"],
+         "group": None})
+    json.dump(late, open(os.path.join(d, "state.json"), "w"))
+    # The boot object is this Mac's chip's, whatever the request says.
+    before = fst.state(d).get("log")
+    for label, bad, chip in (
+            ("a request for the other boot object", dict(request, executeWindow=True), 0x8103),
+            ("a request naming another chip", dict(request, chipID=0x8132), 0x8103),
+            ("a chip that needs the other boot object", request, 0x8132)):
+        p = run_payload(payload_tool, d, bad, vendorfw_dir=vendorfw_dir, chip=chip)
+        if p.returncode != 2 or "another chip or boot object" not in p.stderr \
+                or fst.state(d).get("log") != before:
+            fail(f"{label}: {p.returncode} {p.stdout}\n{p.stderr}")
+    silent = {k: v for k, v in request.items() if k != "executeWindow"}
+    p = run_payload(payload_tool, d, silent, vendorfw_dir=vendorfw_dir)
     if p.returncode:
         fail(f"payload stage: {p.returncode}\n{p.stdout}\n{p.stderr}")
     state = fst.state(d)

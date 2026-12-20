@@ -86,7 +86,7 @@ rc=0; "$out/aurora-fresh-startup" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 xcrun swiftc "${fresh_payload[@]}" Sources/FreshHardware.swift Sources/FreshPreflight.swift \
   Tools/FreshWholeDiskInstallTool.swift -o "$out/aurora-fresh-install"
 rc=0; "$out/aurora-fresh-install" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
-xcrun swiftc "${fresh_payload[@]}" Tools/FreshPayloadTool.swift -o "$out/aurora-fresh-payload"
+xcrun swiftc "${fresh_payload[@]}" Sources/FreshHardware.swift Tools/FreshPayloadTool.swift -o "$out/aurora-fresh-payload"
 rc=0; "$out/aurora-fresh-payload" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 # The owner stage runs dscl and bless detached from any terminal and authorizes
 # bputil and kmutil on a pseudo-terminal, through the app's own C module (Native/).

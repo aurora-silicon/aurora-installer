@@ -20,6 +20,7 @@ struct FreshOwnerTools {
   var isRoot: () -> Bool = { geteuid() == 0 }
   /// This Mac's chip and board, from its device tree.
   var hardware: () throws -> FreshHardwareIdentity = { try FreshHardware.live() }
+  var dsclRetryInterval: TimeInterval = 0.2
 }
 
 /// What the person asks for. Which boot object is enrolled, and whether
@@ -114,7 +115,7 @@ enum FreshCommand {
   static func authorized(
     _ path: String, _ arguments: [String], username: String, password: Data,
     log: @escaping (String) -> Void
-  ) throws -> Int32 {
+  ) throws -> (status: Int32, output: String) {
     guard let secret = String(data: password, encoding: .utf8) else {
       throw Failure(message: "The owner password isn’t text.")
     }
@@ -129,7 +130,8 @@ enum FreshCommand {
           { text, context in
             guard let text, let context else { return }
             let box = Unmanaged<Output>.fromOpaque(context).takeUnretainedValue()
-            box.text += String(cString: text)
+            // Each call carries everything the command has printed so far.
+            box.text = String(cString: text)
           }, context)
       }
       let shown = box.text.replacingOccurrences(of: secret, with: "********")
@@ -138,7 +140,7 @@ enum FreshCommand {
       if result < 0 {
         log("Authorization failed: " + String(cString: aurora_authorization_failure(result)))
       }
-      return result
+      return (result, shown)
     #elseif FRESH_WHOLE_DISK_TEST
       // Disk-image tests have no pseudo-terminal authorization: the stand-in
       // reads the password from its input, still without a terminal.
@@ -149,7 +151,7 @@ enum FreshCommand {
         .replacingOccurrences(of: secret, with: "********")
         .trimmingCharacters(in: .whitespacesAndNewlines)
       if !shown.isEmpty { log(shown) }
-      return result.status
+      return (result.status, shown)
     #else
       throw Failure(message: "Owner authorization runs only in recoveryOS.")
     #endif
@@ -245,15 +247,72 @@ enum FreshOwnerEnroll {
   private static func dscl(
     _ database: URL, _ arguments: [String], input: Data = Data(), tools: FreshOwnerTools
   ) throws -> FreshCommandResult {
-    let result = try FreshCommand.captured(
+    var result = try FreshCommand.captured(
       tools.dscl, ["-f", database.path, "localonly"] + arguments, input: input)
-    let output = String(decoding: result.output, as: UTF8.self)
-    guard result.status == 0, !output.contains("DS Error:"), !output.contains("Invalid Path")
+    var output = String(decoding: result.output, as: UTF8.self)
+    // Opening a new localonly database can race its node's registration. Only
+    // that error, and only commands safe to repeat, are tried again; a
+    // credential command never is (as RecoveryAccountCore.ds).
+    var attempt = 0
+    while attempt < 19, output.contains("eDSUnknownNodeName"),
+      ["-create", "-merge", "-delete", "-read", "-list"].contains(arguments.first ?? "")
+    {
+      attempt += 1
+      Thread.sleep(forTimeInterval: tools.dsclRetryInterval)
+      result = try FreshCommand.captured(
+        tools.dscl, ["-f", database.path, "localonly"] + arguments, input: input)
+      output = String(decoding: result.output, as: UTF8.self)
+    }
+    guard result.status == 0, !output.contains("DS Error:"), !output.contains("failed."),
+      !output.contains("Invalid Path")
     else {
       throw refuse(
         "The target account database couldn’t complete \(arguments.first ?? "a command").")
     }
     return result
+  }
+
+  /// recoveryOS doesn't follow the System volume's firmlinks, so `var` and
+  /// `private/var` there are made links to the Data volume's `private/var`,
+  /// where the account database is (as RecoveryAccountCore.prepareLookup).
+  private static func linkAccountPaths(_ mounts: FreshPayloadMounts) throws {
+    let target = mounts.data.appendingPathComponent("private/var")
+    func relative(from origin: URL) -> String {
+      let a = origin.standardizedFileURL.pathComponents
+      let b = target.standardizedFileURL.pathComponents
+      let shared = zip(a, b).prefix { $0 == $1 }.count
+      return (Array(repeating: "..", count: a.count - shared) + b.dropFirst(shared))
+        .joined(separator: "/")
+    }
+    for link in [
+      mounts.system.appendingPathComponent("var"),
+      mounts.system.appendingPathComponent("private/var"),
+    ] {
+      let parent = link.deletingLastPathComponent()
+      try directories(parent)
+      let wanted = relative(from: parent)
+      var status = stat()
+      if lstat(link.path, &status) == 0 {
+        if status.st_mode & S_IFMT == S_IFLNK {
+          if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == wanted {
+            continue
+          }
+          guard unlink(link.path) == 0 else {
+            throw refuse("The System volume’s \(link.lastPathComponent) link can’t be replaced.")
+          }
+        } else {
+          guard status.st_mode & S_IFMT == S_IFDIR, rmdir(link.path) == 0 else {
+            throw refuse(
+              "An existing System account path was preserved; it cannot be replaced.")
+          }
+        }
+      } else if errno != ENOENT {
+        throw refuse("The System volume’s account paths couldn’t be inspected.")
+      }
+      guard symlink(wanted, link.path) == 0 else {
+        throw refuse("The System volume’s account paths couldn’t be linked to its Data volume.")
+      }
+    }
   }
 
   private static func authenticate(
@@ -435,6 +494,7 @@ enum FreshOwnerEnroll {
         mounts: mounts, label: label, username: username, uid: uid, phase: phase,
         tokenReconciled: false)
     }
+    try linkAccountPaths(mounts)
     let recordPath = database.appendingPathComponent("users/\(username).plist")
     var info = stat()
     let exists = lstat(recordPath.path, &info) == 0
@@ -753,17 +813,39 @@ enum FreshOwnerEnroll {
     return id.uuidString
   }
 
-  private static func selectStartup(
-    mounts: FreshPayloadMounts, tools: FreshOwnerTools
+  private static func isStartup(_ mounts: FreshPayloadMounts, tools: FreshOwnerTools) -> Bool {
+    guard let volume = bootVolume(tools: tools), let value = try? info(volume, tools: tools)
+    else { return false }
+    return (value["APFSVolumeGroupID"] as? String)?.uppercased() == mounts.groupUUID.uppercased()
+  }
+
+  /// `bless --setBoot` as the owner, the password on standard input.
+  private static func blessTarget(
+    mounts: FreshPayloadMounts, username: String, password: Data, tools: FreshOwnerTools,
+    log: (String) -> Void
   ) throws {
-    let selected = try plist(
-      FreshWholeDiskInstall.run(tools.bless, ["--getBoot", "--plist"]))
-    guard let volume = selected["Boot Volume"] as? String, !volume.isEmpty else {
-      throw refuse("bless didn’t report the selected startup volume.")
+    var input = password
+    input.append(10)
+    let arguments = ["--mount", mounts.system.path, "--setBoot", "--user", username, "--stdinpass"]
+    let result = try FreshCommand.captured(tools.bless, arguments, input: input)
+    log("bless \(arguments.joined(separator: " ")) exited \(result.status).")
+    guard result.status == 0 else {
+      throw refuse("bless couldn’t select this installation as the startup disk.")
     }
-    let value = try info(volume, tools: tools)
-    guard (value["APFSVolumeGroupID"] as? String)?.uppercased() == mounts.groupUUID.uppercased()
-    else {
+  }
+
+  /// This installation is the startup disk: selected with the owner's
+  /// authorization when another volume is, then read back.
+  private static func selectStartup(
+    mounts: FreshPayloadMounts, username: String, password: Data, tools: FreshOwnerTools,
+    log: (String) -> Void
+  ) throws {
+    if !isStartup(mounts, tools: tools) {
+      log("Another startup disk is selected; selecting this installation.")
+      try blessTarget(
+        mounts: mounts, username: username, password: password, tools: tools, log: log)
+    }
+    guard isStartup(mounts, tools: tools) else {
       throw refuse("The startup disk selection isn’t this installation’s volume group.")
     }
   }
@@ -912,7 +994,8 @@ enum FreshOwnerEnroll {
     guard try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) else {
       throw refuse("Recovery ownership changed during finalization.")
     }
-    try selectStartup(mounts: mounts, tools: tools)
+    try selectStartup(
+      mounts: mounts, username: request.username, password: password, tools: tools, log: log)
     try save("finalized")
     log("First owner \(request.username) verified on the startup container.")
     return FreshOwnerOutcome(
@@ -1044,17 +1127,53 @@ enum FreshOwnerEnroll {
     let bputilArguments = RecoveryBootPolicy.authorizationArguments(
       groupUUID: group, allowCustomBootArguments: config.allowCustomBootArguments)
     log("Running bputil \(bputilArguments.joined(separator: " ")).")
-    let bputilStatus = try FreshCommand.authorized(
-      tools.disk.bputil, bputilArguments, username: account.username, password: password,
-      log: log)
-    guard bputilStatus == 0 else {
-      throw refuse("bputil didn’t accept the owner authorization (status \(bputilStatus)).")
+    // A pairing (17) refusal is answered once by selecting this installation
+    // as the startup disk; if bputil still refuses, the earlier selection is
+    // put back so the Mac doesn't start an installation without a policy.
+    var previousBoot: String?
+    do {
+      try RecoveryBootPolicyAuthorization.run(
+        authorize: {
+          let (status, output) = try FreshCommand.authorized(
+            tools.disk.bputil, bputilArguments, username: account.username, password: password,
+            log: log)
+          if status != 0 {
+            throw RecoveryBootPolicyAuthorization.CommandFailure(status: status, output: output)
+          }
+        },
+        isTargetDefault: { isStartup(mounts, tools: tools) },
+        selectTarget: {
+          previousBoot = bootVolume(tools: tools)
+          log(
+            "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
+          )
+          try blessTarget(
+            mounts: mounts, username: account.username, password: password, tools: tools,
+            log: log)
+        },
+        restorePrevious: {
+          log("bputil still failed; selecting the previous startup volume again.")
+          guard restoreBoot(previousBoot, tools: tools, log: log) else {
+            throw refuse("The previous startup disk could not be selected again.")
+          }
+        })
+    } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {
+      throw refuse(
+        "bputil could not authorize this installation because this Recovery session is not paired with it (pairing 17), even after selecting it as the startup disk. Shut down, hold the power button continuously until Startup Options appears, select this installation, and try again."
+      )
+    } catch RecoveryBootPolicyAuthorization.Failure.startupNotRestored {
+      throw refuse(
+        "bputil could not authorize this installation, and the previous startup disk could not be selected again. Before restarting, choose a startup disk in Startup Options, or the Mac will try to start this unfinished installation."
+      )
+    } catch let failure as RecoveryBootPolicyAuthorization.CommandFailure {
+      throw refuse("bputil didn’t accept the owner authorization (status \(failure.status)).")
     }
     let kmutilArguments = config.mode.enrollmentArguments(
       stage1: staged.path, volume: mounts.system.path)
     log("Running kmutil \(kmutilArguments.joined(separator: " ")).")
     let kmutilStatus = try FreshCommand.authorized(
-      tools.kmutil, kmutilArguments, username: account.username, password: password, log: log)
+      tools.kmutil, kmutilArguments, username: account.username, password: password, log: log
+    ).status
     guard kmutilStatus == 0 else {
       throw refuse("kmutil didn’t enroll the startup software (status \(kmutilStatus)).")
     }

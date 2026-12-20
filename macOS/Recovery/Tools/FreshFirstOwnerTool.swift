@@ -147,7 +147,7 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
     do {
       if command == "check" {
         let layout = try FreshWholeDiskInstall.read(disk, tools: tools.disk)
-        let whole = try FreshWholeDisk.plan(layout, request: wholeDisk)
+        let whole = try FreshWholeDisk.plan(layout, request: wholeDisk, stubCheckedByJournal: true)
         guard
           try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
             == .laidOut
@@ -203,6 +203,9 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch let refusal as FreshWholeDiskRefusal {
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
+      exit(2)
+    } catch let refusal as FreshHardwareRefusal {
       FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)
     } catch {

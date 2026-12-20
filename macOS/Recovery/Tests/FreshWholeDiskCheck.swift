@@ -183,6 +183,27 @@ import Foundation
     check(
       try FreshWholeDisk.next(FreshWholeDisk.plan(disk, request: request), now: disk) == .laidOut,
       "replan a finished disk")
+    // A firmware update gives the filled startup container an Update volume,
+    // and with it macOS's shape. Only a stage that checked this
+    // installation's journal on that container plans the disk then.
+    let filled = layout(
+      disk.partitions,
+      disk.containers + [
+        WholeDiskContainer(
+          uuid: "66666666-6666-4666-8666-666666666666", reference: "disk4",
+          storeUUID: parts[.stub]!.uuid,
+          volumes: [
+            vol("77777777-7777-4777-8777-777777777777", "Aurora - Data", "Data", macGroup),
+            vol("88888888-8888-4888-8888-888888888888", "Aurora", "System", macGroup),
+            vol("99999999-9999-4999-8999-999999999999", "Update", "Update"),
+          ])
+      ])
+    refuses("a filled startup container with an Update volume, journal unchecked") {
+      _ = try FreshWholeDisk.plan(filled, request: request)
+    }
+    check(
+      try FreshWholeDisk.plan(filled, request: request, stubCheckedByJournal: true).rows
+        == plan.rows, "later stages plan a filled startup container with an Update volume")
 
     // The reviewed plan must still hold before deletion.
     try FreshWholeDisk.requireUnchanged(plan, now: factory, request: request)

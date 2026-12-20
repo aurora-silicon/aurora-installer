@@ -230,12 +230,10 @@ public struct RestoreImageStubFiles {
       var info = stat()
       guard fstat(root, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner,
         info.st_mode & 0o002 == 0
-      else {
-        close(root)
-        throw Failure.unsafeFile
-      }
+      else { throw Failure.unsafeFile }
     }
-    deinit { close(root) }
+    // Also runs when `init` throws, which is what closes `root` then.
+    deinit { if root >= 0 { close(root) } }
 
     /// A directory of `owner`'s that no one else can write.
     static func requireDirectory(_ descriptor: Int32, owner: uid_t) throws {
