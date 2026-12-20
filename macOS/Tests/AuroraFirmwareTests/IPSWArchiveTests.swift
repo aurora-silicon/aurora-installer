@@ -589,7 +589,8 @@ final class IPSWArchiveTests: XCTestCase, @unchecked Sendable {
         }
         do {
           try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation {
+              (continuation: CheckedContinuation<Void, Error>) in
               if cancelledIDs.contains(id) {
                 continuation.resume(throwing: CancellationError())
               } else {
