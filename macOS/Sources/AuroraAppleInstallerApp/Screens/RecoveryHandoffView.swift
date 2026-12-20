@@ -9,6 +9,9 @@ struct RecoveryHandoffView: View {
   var selection = AuroraInstallationSelection()
   var device: MacHeaderDisplay = .unknown
   var onReinstall: (() -> Void)? = nil
+  /// Reports the steps', the dialog's and the footer note's frames in the
+  /// window, for layout tests.
+  var onLayoutFrame: ((String, CGRect) -> Void)? = nil
   @State private var busy = false
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
@@ -66,7 +69,7 @@ struct RecoveryHandoffView: View {
   /// target's size and short ID when known, so the right volume is clear.
   private var pickName: String {
     let distributionName =
-      selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+      selection.distribution.descriptor?.startupName ?? selection.distribution.title
     return Self.resolvedPickName(
       resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
       fallbackVolumeName: volumeName,
@@ -95,13 +98,31 @@ struct RecoveryHandoffView: View {
     InstallerPage(
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
-      HStack(alignment: .center, spacing: Space.xxl) {
+      // The steps start level with the art, and the block keeps a gap
+      // under it. The dialog sits over the art's lower part, so step 3 stays
+      // clear of it and of the footer at every window size.
+      HStack(alignment: .top, spacing: Space.xxl) {
         art
+          .overlay(alignment: .bottom) {
+            if showingShutdownConfirmation {
+              shutdownDialog
+                .reportingFrame("handoff-dialog", to: onLayoutFrame)
+                // Over the art, covering part of it on purpose, as mocked.
+                .padding(Space.l)
+                .transition(
+                  reduceMotion
+                    ? AnyTransition.opacity
+                    : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
+            }
+          }
         instructions
+          .reportingFrame("handoff-steps", to: onLayoutFrame)
       }
       .frame(maxWidth: .infinity)
+      .padding(.bottom, Space.xl)
     } note: {
       Text(shutdownNote ?? Copy.notReady)
+        .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
         Button("Reset or Erase…", action: onReinstall)
@@ -116,18 +137,6 @@ struct RecoveryHandoffView: View {
         Button(PlainLanguage.recoveryShutDown) { presentDialog() }
           .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
           .focused($shutDownButtonFocused)
-      }
-    }
-    .overlay(alignment: .bottom) {
-      if showingShutdownConfirmation {
-        shutdownDialog
-          // Low over the page, above the footer: it covers part of the art
-          // on purpose, as mocked.
-          .padding(.bottom, Space.xxl * 3)
-          .transition(
-            reduceMotion
-              ? AnyTransition.opacity
-              : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
       }
     }
     .animation(
@@ -240,7 +249,7 @@ struct RecoveryHandoffView: View {
       }
     }
     .padding(Space.l + Space.xs)
-    .frame(width: 460)
+    .frame(maxWidth: 460)
     .background {
       let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
       if reduceTransparency {
@@ -297,6 +306,19 @@ struct RecoveryHandoffView: View {
         failure = error.localizedDescription
         showingFailure = true
       }
+    }
+  }
+}
+
+extension View {
+  /// Reports this view's frame in the window to `report`, when given.
+  fileprivate func reportingFrame(_ id: String, to report: ((String, CGRect) -> Void)?)
+    -> some View
+  {
+    onGeometryChange(for: CGRect.self) {
+      $0.frame(in: .global)
+    } action: {
+      report?(id, $0)
     }
   }
 }

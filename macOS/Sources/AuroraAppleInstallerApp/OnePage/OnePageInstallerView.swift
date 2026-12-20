@@ -762,7 +762,7 @@ struct OnePageInstallerView: View {
       .disabled(
         (!acknowledged && !Self.usesSpaceScreen(plan)) || session.isBusy
           || session.isEditingSize || session.planNeedsCheck
-          || session.prefetchState != .verified
+          || !session.canStartWithCurrentPrefetch(for: plan)
       )
       .keyboardShortcut(.defaultAction)
 
@@ -1153,7 +1153,7 @@ struct PrefetchStrip: View {
     switch state {
     case .downloading(let completed, let total), .paused(let completed, let total):
       total > 0 && completed < total
-        ? "\(PlainLanguage.bytes(completed)) of \(PlainLanguage.bytes(total))" : nil
+        ? PlainLanguage.progressBytes(completed: completed, total: total) : nil
     default:
       nil
     }
@@ -1206,7 +1206,8 @@ struct DownloadPanel: View {
         HStack {
           if let package, update.stage == .downloading, package.totalBytes > 0 {
             Text(
-              "\(PlainLanguage.bytes(package.bytesCompleted)) of \(PlainLanguage.bytes(package.totalBytes))"
+              PlainLanguage.progressBytes(
+                completed: package.bytesCompleted, total: package.totalBytes)
             )
             .monospacedDigit()
           }

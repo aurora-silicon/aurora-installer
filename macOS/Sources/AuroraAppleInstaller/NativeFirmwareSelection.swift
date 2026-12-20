@@ -90,6 +90,27 @@
       else { throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: pin.build) }
     }
 
+    /// Unrestricted metadata used when resolving a board's qualified default
+    /// stub directly from the signed policy table before a release catalog has
+    /// been fetched (for example, speculative stub prefetch on app open).
+    private static let unrestrictedMetadata: NativeInstallationMetadata = {
+      let payload =
+        #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","#
+        + #""default_os_name":"Aurora","partitions":[{"size":"1GiB"}]}]}"#
+      return try! NativeInstallationMetadata(data: Data(payload.utf8))
+    }()
+
+    /// Resolves this board's qualified default stub directly from the signed
+    /// policy table without waiting for a release catalog, using zero hardcoded
+    /// macOS versions.
+    static func chooseQualifiedDefault(
+      deviceIdentifier: String, facts: Facts, policy: NativeInspectionPolicy
+    ) throws -> Self {
+      try choose(
+        deviceIdentifier: deviceIdentifier, facts: facts, metadata: Self.unrestrictedMetadata,
+        policy: policy, stubOverride: nil, enforceDeviceMinimum: true)
+    }
+
     /// Execution requires usable versions. Inspection's conservative size
     /// fallback is intentionally not an installation admission rule.
     ///
@@ -166,6 +187,11 @@
         else { return nil }
         return required
       }()
+      let qualifiedDefaultCap: String? =
+        stubOverride == nil && enforceDeviceMinimum
+        ? try policy.qualifiedDefaultTargetVersion(
+          for: model, chip: chip, device: device, supportedFirmware: target.supportedFirmware)
+        : nil
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
       for entry in policy.firmware {
@@ -186,7 +212,15 @@
           else { continue }
           overrideKnown = true
         }
+        let withinDefaultCap: Bool
+        if let qualifiedDefaultCap {
+          withinDefaultCap = try NativeInspectionPolicy.Version.atLeast(
+            qualifiedDefaultCap, entry.version)
+        } else {
+          withinDefaultCap = true
+        }
         guard try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
+          withinDefaultCap,
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
             || (entry.models?.contains(model) ?? true),

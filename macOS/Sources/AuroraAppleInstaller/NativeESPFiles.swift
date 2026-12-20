@@ -391,10 +391,11 @@
       // The owner is resolved from this pass's layout, read again right after.
       try disks.verifySourceOwner(package, authorization, sourceBootstrap, snapshot)
       try disks.verifyPartition(esp, snapshot.disk)
+      // Read from diskutil: the ESP is mounted and written next.
       guard
         NativeESPLabelAdmission.matches(
-          try disks.snapshot(), recorded: snapshot, espUUID: esp.uuid,
-          label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
+          try DiskLayoutCache.fresh { try disks.snapshot() }, recorded: snapshot,
+          espUUID: esp.uuid, label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
       let mounts = NativeHandoffMounts(environment)
       let espURL = try mounts.mounted(
