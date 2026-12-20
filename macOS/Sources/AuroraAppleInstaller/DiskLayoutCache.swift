@@ -42,6 +42,8 @@
 
     struct Token {
       fileprivate let generation: UInt64
+      /// When the read's first query started.
+      fileprivate let startedAt: UInt64
     }
 
     /// One command that may change disks. Keeps the cache from handing out
@@ -65,6 +67,7 @@
       let snapshot: RemovalSnapshot
       let maximumPartitions: Int
       let generation: UInt64
+      /// When the read's first query started; its age counts from here.
       let readAt: UInt64
     }
 
@@ -111,18 +114,22 @@
       guard startWatching() else { return nil }
       return lock.withLock {
         reads += 1
-        return changesRunning == 0 ? Token(generation: generation) : nil
+        return changesRunning == 0 ? Token(generation: generation, startedAt: now()) : nil
       }
     }
 
-    /// Keeps a snapshot read since `token`, unless something changed meanwhile.
+    /// Keeps a snapshot read since `token`, unless something changed meanwhile
+    /// or a read that started later has already been kept: an older read
+    /// finishing last never replaces a newer one.
     func keep(_ snapshot: RemovalSnapshot, maximumPartitions: Int, since token: Token?) {
       guard let token else { return }
       lock.withLock {
-        guard changesRunning == 0, token.generation == generation else { return }
+        guard changesRunning == 0, token.generation == generation,
+          entry.map({ $0.readAt <= token.startedAt }) ?? true
+        else { return }
         entry = Entry(
           snapshot: snapshot, maximumPartitions: maximumPartitions,
-          generation: generation, readAt: now())
+          generation: generation, readAt: token.startedAt)
       }
     }
 

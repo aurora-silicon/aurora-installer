@@ -189,18 +189,81 @@
       }
     }
 
-    func testTheRunningSystemIsReadOncePerProcess() throws {
+    func testOnlyAValidatedRunningSystemIsKept() throws {
       RunningSystemInfo.forget()
       defer { RunningSystemInfo.forget() }
+      let group = UUID().uuidString
       var reads = 0
-      for _ in 0..<5 {
-        XCTAssertEqual(
-          try RunningSystemInfo.read {
-            reads += 1
-            return Data("root".utf8)
-          }, Data("root".utf8))
+      var replies: [[String: Any]] = [
+        // Malformed but successful replies: handed back, never kept.
+        ["APFSContainerReference": "disk3"],
+        ["APFSVolumeGroupID": "not-a-uuid", "APFSContainerReference": "disk3"],
+        ["APFSVolumeGroupID": group, "APFSContainerReference": "disk3; rm"],
+        [
+          "APFSVolumeGroupID": group, "APFSContainerReference": "disk3",
+          "FreeSpace": 1, "MountPoint": "/",
+        ],
+      ]
+      func read() throws -> [String: Any] {
+        try RunningSystemInfo.read {
+          reads += 1
+          return replies.removeFirst()
+        }
       }
-      XCTAssertEqual(reads, 1)
+      XCTAssertNil(try read()["APFSVolumeGroupID"])
+      XCTAssertEqual(try read()["APFSVolumeGroupID"] as? String, "not-a-uuid")
+      XCTAssertEqual(try read()["APFSContainerReference"] as? String, "disk3; rm")
+      for _ in 0..<5 {
+        let info = try read()
+        XCTAssertEqual(info["APFSVolumeGroupID"] as? String, group)
+        XCTAssertEqual(info["APFSContainerReference"] as? String, "disk3")
+        // Only the identity is kept, never a fact that changes.
+        XCTAssertEqual(info.count, 2)
+      }
+      XCTAssertEqual(reads, 4)
+      XCTAssertTrue(replies.isEmpty)
+    }
+
+    func testAFailedFreshReadForgetsTheKeptLayout() throws {
+      let model = F.converged()
+      let perSnapshot = try queriesPerSnapshot(model)
+      let (fake, disks, cache, _) = fixture(model)
+      _ = try disks.snapshot(maximumPartitions: 4096)
+      _ = try disks.snapshot(maximumPartitions: 4096)
+      XCTAssertEqual(cache.hits, 1)
+      fake.override["list -plist internal physical"] = ["AllDisksAndPartitions": []]
+      XCTAssertThrowsError(
+        try DiskLayoutCache.fresh { try disks.snapshot(maximumPartitions: 4096) })
+      fake.override = [:]
+      let queried = fake.log.count
+      XCTAssertEqual(try disks.snapshot(maximumPartitions: 4096), model)
+      XCTAssertEqual(fake.log.count, queried + perSnapshot, "read again, not the old layout")
+      XCTAssertEqual(cache.hits, 1)
+    }
+
+    func testAReadThatOverlappedAFailureIsNotKept() throws {
+      let world = World()
+      let cache = DiskLayoutCache(timeToLive: 15, now: { world.now() }, watch: { world.watch($0) })
+      _ = cache.snapshot(maximumPartitions: 4096)
+      let overlapping = cache.begin()
+      cache.invalidate()  // what a failed read does
+      cache.keep(F.converged(), maximumPartitions: 4096, since: overlapping)
+      XCTAssertNil(cache.snapshot(maximumPartitions: 4096))
+    }
+
+    func testAnOlderReadFinishingLastDoesNotReplaceANewerOne() throws {
+      let world = World()
+      let cache = DiskLayoutCache(timeToLive: 15, now: { world.now() }, watch: { world.watch($0) })
+      _ = cache.snapshot(maximumPartitions: 4096)
+      let older = cache.begin()
+      world.advance(seconds: 1)
+      let newer = cache.begin()
+      cache.keep(F.alarm(), maximumPartitions: 4096, since: newer)
+      cache.keep(F.converged(), maximumPartitions: 4096, since: older)
+      XCTAssertEqual(cache.snapshot(maximumPartitions: 4096)?.snapshot, F.alarm())
+      // Its age counts from when its read began.
+      world.advance(seconds: 15)
+      XCTAssertNil(cache.snapshot(maximumPartitions: 4096))
     }
 
     func testEveryParallelQueryOfASnapshotIsLogged() async throws {

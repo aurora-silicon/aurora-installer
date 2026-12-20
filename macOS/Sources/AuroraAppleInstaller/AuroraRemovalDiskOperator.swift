@@ -69,7 +69,15 @@
         return kept.snapshot
       }
       let token = layoutCache?.begin()
-      let snapshot = try readSnapshot(maximumPartitions: maximumPartitions)
+      let snapshot: RemovalSnapshot
+      do {
+        snapshot = try readSnapshot(maximumPartitions: maximumPartitions)
+      } catch {
+        // A read that fails, fresh or not, says the kept layout can no longer
+        // be trusted: forget it, and keep no read that started before.
+        layoutCache?.invalidate()
+        throw error
+      }
       layoutCache?.keep(snapshot, maximumPartitions: maximumPartitions, since: token)
       return snapshot
     }

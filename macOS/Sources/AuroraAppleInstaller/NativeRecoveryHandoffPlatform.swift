@@ -84,10 +84,7 @@
     func disk(_ identifier: String) throws -> [String: Any] {
       let arguments = ["info", "-plist", identifier]
       guard keepsRunningSystem, identifier == "/" else { return try plist(arguments) }
-      return try Self.dictionary(
-        RunningSystemInfo.read {
-          try query?(arguments) ?? command("/usr/sbin/diskutil", arguments)
-        })
+      return try RunningSystemInfo.read { try plist(arguments) }
     }
     private static func dictionary(_ output: Data) throws -> [String: Any] {
       guard
@@ -100,18 +97,41 @@
     }
   }
 
-  /// `diskutil info -plist /`, read once per process for
-  /// `NativeHandoffEnvironment.keepsRunningSystem`. The owner check used to
-  /// read it three times a step.
+  /// The running system's volume group and APFS container, from the first
+  /// `diskutil info -plist /` in this process that names both validly, for
+  /// `NativeHandoffEnvironment.keepsRunningSystem`. Neither can change while
+  /// macOS runs; the owner check used to read them three times a step. Only
+  /// that validated identity is kept: a reply without it is handed back as
+  /// it came, for the caller to refuse, and the next call reads again.
   enum RunningSystemInfo {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var kept: Data?
+    struct Identity: Equatable, Sendable {
+      let volumeGroup: String
+      let containerReference: String
 
-    static func read(_ query: () throws -> Data) throws -> Data {
-      if let kept = lock.withLock({ kept }) { return kept }
-      let data = try query()
-      lock.withLock { kept = kept ?? data }
-      return data
+      init?(_ info: [String: Any]) {
+        guard let group = info["APFSVolumeGroupID"] as? String,
+          let uuid = UUID(uuidString: group),
+          let reference = info["APFSContainerReference"] as? String,
+          NativeInspectionCommands.identifier(reference)
+        else { return nil }
+        volumeGroup = uuid.uuidString
+        containerReference = reference
+      }
+
+      var info: [String: Any] {
+        ["APFSVolumeGroupID": volumeGroup, "APFSContainerReference": containerReference]
+      }
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kept: Identity?
+
+    static func read(_ query: () throws -> [String: Any]) throws -> [String: Any] {
+      if let kept = lock.withLock({ kept }) { return kept.info }
+      let info = try query()
+      guard let identity = Identity(info) else { return info }
+      lock.withLock { kept = kept ?? identity }
+      return identity.info
     }
 
     /// For tests.
