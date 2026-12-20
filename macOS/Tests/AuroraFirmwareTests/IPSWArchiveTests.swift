@@ -556,4 +556,93 @@ final class IPSWArchiveTests: XCTestCase, @unchecked Sendable {
     let missesAfterStream = await source.missCount()
     XCTAssertEqual(missesAfterStream, missesAfterPrefetch)
   }
+
+  func testPrefetchCancellationDrainsAllInFlightRangeReadsBeforeReturning() async throws {
+    actor TrackingRangeSource: FirmwareRangeReading {
+      nonisolated let sizeBytes: Int
+      let inner: ZIPSource
+      private var bodyReads = 0
+      private var activeBodyReads = 0
+      private var drainedCount = 0
+      private var twoActiveWaiter: CheckedContinuation<Void, Never>?
+      private var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
+      private var cancelledIDs: Set<Int> = []
+
+      init(_ inner: ZIPSource) {
+        self.inner = inner
+        sizeBytes = inner.sizeBytes
+      }
+
+      func read(offset: Int, count: Int) async throws -> Data {
+        guard count == 4 << 20 else {
+          return try await inner.read(offset: offset, count: count)
+        }
+        bodyReads += 1
+        if bodyReads == 1 {
+          return try await inner.read(offset: offset, count: count)
+        }
+        let id = bodyReads
+        activeBodyReads += 1
+        if activeBodyReads == 2 {
+          twoActiveWaiter?.resume()
+          twoActiveWaiter = nil
+        }
+        do {
+          try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+              if cancelledIDs.contains(id) {
+                continuation.resume(throwing: CancellationError())
+              } else {
+                waiters[id] = continuation
+              }
+            }
+          } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+          }
+        } catch {
+          let delay = Task.detached { try? await Task.sleep(for: .milliseconds(40)) }
+          _ = await delay.value
+          activeBodyReads -= 1
+          drainedCount += 1
+          throw error
+        }
+        activeBodyReads -= 1
+        return try await inner.read(offset: offset, count: count)
+      }
+
+      private func cancelWaiter(id: Int) {
+        cancelledIDs.insert(id)
+        waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+      }
+
+      func waitUntilTwoActive() async {
+        if activeBodyReads >= 2 { return }
+        await withCheckedContinuation { continuation in
+          twoActiveWaiter = continuation
+        }
+      }
+
+      func activeBodyReadCount() -> Int { activeBodyReads }
+      func completedDrainCount() -> Int { drainedCount }
+    }
+
+    let body = Data(repeating: 0x3c, count: 12 << 20)
+    let zip = try SingleMemberZIP.archive(name: "Firmware/payload.bin", raw: body, deflate: false)
+    let source = TrackingRangeSource(ZIPSource(data: zip))
+    let archive = try await IPSWArchive.open(source)
+    let member = try XCTUnwrap(archive.members.first { $0.name == "Firmware/payload.bin" })
+    let prefetchTask = Task {
+      try await archive.prefetch(member)
+    }
+    await source.waitUntilTwoActive()
+    prefetchTask.cancel()
+    do {
+      try await prefetchTask.value
+      XCTFail("Expected cancelled prefetch to throw CancellationError")
+    } catch is CancellationError {}
+    let activeAfterReturn = await source.activeBodyReadCount()
+    let drainedAfterReturn = await source.completedDrainCount()
+    XCTAssertEqual(activeAfterReturn, 0)
+    XCTAssertEqual(drainedAfterReturn, 2)
+  }
 }

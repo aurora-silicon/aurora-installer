@@ -275,10 +275,34 @@ public struct IPSWArchive: Sendable {
   public func prefetch(_ member: IPSWArchiveMember) async throws {
     guard !member.isDirectory, !member.isSymbolicLink else { return }
     let offset = try await recordOffset(for: member)
-    let body = RangesAhead(source: source, offset: offset, count: member.compressedSize)
-    defer { body.cancel() }
-    while try await body.next() != nil {
-      try Task.checkCancellation()
+    let end = offset + member.compressedSize
+    let reader = self.source
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      var nextOffset = offset
+      var inFlight = 0
+      var window = 1
+      do {
+        while true {
+          while inFlight < window, nextOffset < end {
+            try Task.checkCancellation()
+            let start = nextOffset
+            let count = min(Self.rangeBytes, end - start)
+            nextOffset += count
+            inFlight += 1
+            group.addTask {
+              try Task.checkCancellation()
+              _ = try await Self.exact(reader, offset: start, count: count)
+            }
+          }
+          guard try await group.next() != nil else { break }
+          inFlight -= 1
+          try Task.checkCancellation()
+          window = min(window * 2, Self.rangesInFlight)
+        }
+      } catch {
+        group.cancelAll()
+        throw error
+      }
     }
   }
 
