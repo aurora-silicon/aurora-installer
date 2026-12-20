@@ -119,6 +119,10 @@ class StaleGeometry(Refusal):
     pass
 
 
+class NotReady(Refusal):
+    """Transient early-boot state: retry at the next dracut hook point."""
+
+
 class PostSwitchMismatch(Refusal):
     pass
 
@@ -1908,22 +1912,23 @@ def initramfs_esp(uuid):
     link = f"/dev/disk/by-partuuid/{uuid.lower()}"
     if os.path.exists(link):
         return os.path.realpath(link)
-    # Coldplug has not made /dev/disk links yet in dracut's pre-udev hook.
-    deadline = time.monotonic() + 15
-    probed = set()
-    while True:
-        for node, kind in map(str.split, run(["lsblk", "-nrpo", "PATH,TYPE"]).splitlines()):
-            if kind != "part" or node in probed:
-                continue
-            uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
-                      check=False).strip().upper()
-            if uid == uuid:
-                return node
-            if uid:
-                probed.add(node)
-        if time.monotonic() >= deadline:
-            raise Refusal("Couldn't locate this installation's EFI partition.")
-        time.sleep(0.25)
+    # The pre-udev hook can run before by-partuuid links exist. Look once at
+    # the kernel's block devices without waiting; pre-mount runs after udev.
+    try:
+        names = os.listdir("/sys/class/block")
+    except OSError as e:
+        raise NotReady(f"The EFI partition isn't visible yet ({e}); retrying before mount.")
+    for name in sorted(names):
+        if not os.path.exists(f"/sys/class/block/{name}/partition"):
+            continue
+        node = f"/dev/{name}"
+        if not os.path.exists(node):
+            continue
+        uid = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", node],
+                  check=False).strip()
+        if uid.upper() == uuid.upper():
+            return node
+    raise NotReady("The EFI partition isn't visible yet; retrying before mount.")
 
 
 def initramfs_filesystem(node):
@@ -1985,6 +1990,8 @@ def cmd_initramfs(a):
     chosen = read_chosen(a.chosen)
     esp_node = os.path.realpath(a.esp_part) if a.esp_part else initramfs_esp(chosen["esp"])
     parents = [] if a.disk else run(["lsblk", "-no", "PKNAME", esp_node]).split()
+    if not a.disk and not parents:
+        raise NotReady("Couldn't find the disk of this installation's EFI partition yet.")
     if not a.disk and len(parents) != 1:
         raise Refusal("Couldn't find the disk of this installation's EFI partition.")
     disk = os.path.realpath(a.disk) if a.disk else "/dev/" + parents[0]
@@ -2734,6 +2741,9 @@ def main(argv=None):
         if a.cmd == "claim" and a.grow_luks:
             return cmd_claim(a)
         return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
+    except NotReady as e:
+        print(f"aurora-whole-disk: {e}", file=sys.stderr)
+        return 5 if a.cmd == "initramfs" else 2
     except StaleGeometry as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 3 if a.cmd == "initramfs" else 2

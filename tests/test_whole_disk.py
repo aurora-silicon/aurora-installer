@@ -790,11 +790,64 @@ class Initramfs(unittest.TestCase):
         self.assertIn("handed off to userland", message)
         self.assertEqual(self.edits, [])
 
+    def test_esp_lookup_uses_one_sysfs_pass_without_sleeping(self):
+        esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
+        present = {"/sys/class/block/vda4/partition", "/dev/vda4"}
+        for queried, reported in ((esp_uuid, esp_uuid.lower()),
+                                  (esp_uuid.lower(), esp_uuid.upper())):
+            with self.subTest(queried=queried, reported=reported):
+                commands = []
+
+                def fake_run(argv, input=None, check=True):
+                    commands.append(argv)
+                    return reported + "\n"
+
+                with mock.patch.object(wd.os.path, "exists",
+                                       side_effect=present.__contains__), \
+                        mock.patch.object(wd.os, "listdir", return_value=["vda", "vda4"]), \
+                        mock.patch.object(wd, "run", side_effect=fake_run), \
+                        mock.patch.object(wd.time, "sleep") as sleep:
+                    self.assertEqual(wd.initramfs_esp(queried), "/dev/vda4")
+                    sleep.assert_not_called()
+                self.assertEqual(commands, [[
+                    "blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", "/dev/vda4"]])
+
+    def test_unprobed_esp_returns_five_for_pre_mount_retry(self):
+        with mock.patch.object(wd.os.path, "exists", return_value=False), \
+                mock.patch.object(wd.os, "listdir", return_value=["vda"]), \
+                mock.patch.object(wd.time, "sleep") as sleep:
+            with self.assertRaisesRegex(wd.NotReady, "isn't visible yet"):
+                wd.initramfs_esp(wd.norm(U["esp"]))
+            sleep.assert_not_called()
+        err = io.StringIO()
+        with mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(wd.main(["initramfs"]), 5)
+        self.assertIn("not visible", err.getvalue())
+
+    def hook_script(self, root, fake):
+        counter = os.path.join(root, "calls")
+        run_dir = os.path.join(root, "run")
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+        with open(module) as f:
+            script = f.read()
+        script = script.replace("/usr/bin/aurora-whole-disk", fake)
+        script = script.replace("/run/aurora-whole-disk", run_dir)
+        script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
+        script = script.replace("/dev/kmsg", "/dev/null")
+        hook = os.path.join(root, "hook.sh")
+        with open(hook, "w") as f:
+            f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
+        return hook, counter, run_dir, dict(os.environ, COUNTER=counter)
+
+    def run_hook(self, hook, env):
+        result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_hook_failed_attempt_clears_stamp_and_does_not_repeat(self):
         with tempfile.TemporaryDirectory() as root:
             fake = os.path.join(root, "aurora-whole-disk")
-            counter = os.path.join(root, "calls")
-            run_dir = os.path.join(root, "run")
             with open(fake, "w") as f:
                 f.write("""#!/bin/bash
 count=0
@@ -804,23 +857,35 @@ printf '%s\n' "$count" > "$COUNTER"
 exit 2
 """)
             os.chmod(fake, 0o755)
-            module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
-                                  "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
-            with open(module) as f:
-                script = f.read()
-            script = script.replace("/usr/bin/aurora-whole-disk", fake)
-            script = script.replace("/run/aurora-whole-disk", run_dir)
-            script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
-            script = script.replace("/dev/kmsg", "/dev/null")
-            hook = os.path.join(root, "hook.sh")
-            with open(hook, "w") as f:
-                f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
-            env = dict(os.environ, COUNTER=counter)
+            hook, counter, run_dir, env = self.hook_script(root, fake)
             for _ in range(2):
-                result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.run_hook(hook, env)
             with open(counter) as f:
                 self.assertEqual(f.read().strip(), "1")
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-hook-ran")))
+            self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
+    def test_hook_retries_at_pre_mount_until_the_esp_is_found(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake = os.path.join(root, "aurora-whole-disk")
+            with open(fake, "w") as f:
+                f.write("""#!/bin/bash
+count=0
+[[ -f $COUNTER ]] && count=$(cat "$COUNTER")
+count=$((count + 1))
+printf '%s\n' "$count" > "$COUNTER"
+if (( count == 1 )); then
+  exit 5
+fi
+exit 2
+""")
+            os.chmod(fake, 0o755)
+            hook, counter, run_dir, env = self.hook_script(root, fake)
+            for _ in range(3):
+                self.run_hook(hook, env)
+            with open(counter) as f:
+                self.assertEqual(f.read().strip(), "2")
             self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
             self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-hook-ran")))
             self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
