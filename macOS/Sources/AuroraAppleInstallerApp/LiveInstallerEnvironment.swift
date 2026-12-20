@@ -55,6 +55,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let resolution = Self.resolveStubOverride(stubVersion)
     stubOverride = resolution.choice
     stubOverrideRefusal = resolution.refusal
+    if stubVersion != nil {
+      StubPrefetchOrchestrator.shared.cancelAndDiscard()
+    }
     customStub = resolution.custom.map { request in
       CustomStubResolution(request: request) { request in
         let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
@@ -1371,7 +1374,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try await InstallerLog.redacting(authorization, failure: failure) {
           switch operation {
           case .install:
-            try await coordinator.execute(
+            let prefetchedRecovery =
+              prepared.stubOverride == nil && prepared.review.plan.candidateKind != "reinstall"
+              ? StubPrefetchOrchestrator.shared.readyRecoveryForHost(
+                deviceIdentifier: host.identity.deviceIdentifier,
+                metadata: prepared.review.assets.metadata)?.fileURL
+              : nil
+            if prefetchedRecovery == nil {
+              await StubPrefetchOrchestrator.shared.pauseForInstall()
+            }
+            return try await coordinator.execute(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1379,12 +1391,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
               jobContext: jobContext,
+              stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
-            try await coordinator.retryRecoveryAuthorization(
+            return try await coordinator.retryRecoveryAuthorization(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1502,6 +1515,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       ).first
     else { return }
     lock.withLock { reusableAssets = nil }
+    StubPrefetchOrchestrator.shared.cancelAndDiscard()
     Self.discardDownloads(
       productBase: support.appendingPathComponent(buildProfile.workspaceName, isDirectory: true))
   }

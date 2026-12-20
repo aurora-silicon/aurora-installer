@@ -431,6 +431,9 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
     DeveloperMode.shared.stubOverride = request.requestedStub.map {
       StubOverrideChoice(version: $0, build: "")
     }
+    if request.requestedStub != nil {
+      StubPrefetchOrchestrator.shared.cancelAndDiscard()
+    }
     DeveloperMode.shared.installMode = request.mode.installMode
     DeveloperMode.shared.stubName =
       DeveloperStubLayout.sanitizedStubName(request.stubName)

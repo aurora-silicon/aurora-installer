@@ -45,6 +45,7 @@
     private let developerStubName: String?
     private let developerStage1URL: URL?
     private let developerStage2URL: URL?
+    private let stubRecoveryPrefetchURL: URL?
     private let deferredPayloadStagingDirectory: URL?
 
     /// `restoreImage` is the app's signed decoder in its sealed
@@ -65,6 +66,7 @@
       developerStubName: String? = nil,
       developerStage1URL: URL? = nil,
       developerStage2URL: URL? = nil,
+      stubRecoveryPrefetchURL: URL? = nil,
       deferredPayloadStagingDirectory: URL? = nil
     ) {
       self.stubOverride = stubOverride
@@ -72,6 +74,7 @@
       self.developerStubName = DeveloperStubLayout.sanitizedStubName(developerStubName)
       self.developerStage1URL = developerStage1URL
       self.developerStage2URL = developerStage2URL
+      self.stubRecoveryPrefetchURL = stubRecoveryPrefetchURL
       self.deferredPayloadStagingDirectory = deferredPayloadStagingDirectory
       self.assets = assets
       self.handoffDirectory = handoffDirectory
@@ -96,6 +99,7 @@
             developerStubName: developerStubName,
             developerStage1URL: developerStage1URL,
             developerStage2URL: developerStage2URL,
+            stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
             deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
             in: handoffDirectory
           )
@@ -123,6 +127,7 @@
       NativeRecoveryTemplate.archiveFileName,
       MachOBootObject.customStage1FileName,
       MachOBootObject.customStage2FileName,
+      StubRecoveryPrefetch.fileName,
     ]
 
     func prepare(
@@ -135,6 +140,7 @@
       developerStubName: String?,
       developerStage1URL: URL?,
       developerStage2URL: URL?,
+      stubRecoveryPrefetchURL: URL?,
       deferredPayloadStagingDirectory: URL?,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
@@ -218,6 +224,16 @@
       } else {
         customStage2Artifact = nil
       }
+      let stubRecoveryPrefetchArtifact: EngineHandoffArtifact?
+      if stubOverride == nil, invocation.plan.candidateKind != "reinstall",
+        let stubRecoveryPrefetchURL
+      {
+        stubRecoveryPrefetchArtifact = copyOptionalStubRecoveryPrefetch(
+          stubRecoveryPrefetchURL,
+          to: pending.appendingPathComponent(StubRecoveryPrefetch.fileName))
+      } else {
+        stubRecoveryPrefetchArtifact = nil
+      }
       try copyVerified(assets.metadata, role: "metadata", to: metadataURL)
       let payloadSource: EngineHandoffPayloadSource?
       let canDeferPayload =
@@ -261,6 +277,7 @@
           recoveryTemplate: recoveryArtifact,
           customStage1: customStage1Artifact,
           customStage2: customStage2Artifact,
+          stubRecoveryPrefetch: stubRecoveryPrefetchArtifact,
           payloadSource: payloadSource
         ),
         to: manifestURL
@@ -338,6 +355,78 @@
         digest: SHA256Digest.prefixedHex(hasher.finalize()),
         sizeBytes: size
       )
+    }
+
+    /// Clones or streams an optional app-prefetched recovery AEA into the
+    /// handoff package. Because this is strictly an optimization (the helper
+    /// re-anchors and cryptographically authenticates it or falls back to
+    /// Apple's CDN), any I/O failure omits it instead of aborting handoff.
+    private func copyOptionalStubRecoveryPrefetch(
+      _ source: URL, to destination: URL
+    ) -> EngineHandoffArtifact? {
+      let fd = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard fd >= 0 else { return nil }
+      defer { Darwin.close(fd) }
+      var status = stat()
+      guard fstat(fd, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o022 == 0,
+        status.st_size > 0,
+        UInt64(status.st_size) <= StubRecoveryPrefetch.maximumBytes
+      else { return nil }
+      let expectedSize = UInt64(status.st_size)
+      if fclonefileat(fd, AT_FDCWD, destination.path, 0) == 0 {
+        guard chmod(destination.path, S_IRUSR) == 0,
+          let handle = try? FileHandle(forReadingFrom: destination)
+        else {
+          unlink(destination.path)
+          return nil
+        }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var size: UInt64 = 0
+        while let chunk = try? handle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty {
+          size += UInt64(chunk.count)
+          hasher.update(data: chunk)
+        }
+        guard size == expectedSize else {
+          unlink(destination.path)
+          return nil
+        }
+        return EngineHandoffArtifact(
+          fileName: StubRecoveryPrefetch.fileName,
+          digest: SHA256Digest.prefixedHex(hasher.finalize()),
+          sizeBytes: size)
+      }
+      let out = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR)
+      guard out >= 0 else { return nil }
+      defer { Darwin.close(out) }
+      let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      let writer = FileHandle(fileDescriptor: out, closeOnDealloc: false)
+      var hasher = SHA256()
+      var size: UInt64 = 0
+      do {
+        while let chunk = try reader.read(upToCount: 4 * 1_048_576), !chunk.isEmpty {
+          size += UInt64(chunk.count)
+          guard size <= expectedSize else {
+            unlink(destination.path)
+            return nil
+          }
+          try writer.write(contentsOf: chunk)
+          hasher.update(data: chunk)
+        }
+        guard size == expectedSize else {
+          unlink(destination.path)
+          return nil
+        }
+        return EngineHandoffArtifact(
+          fileName: StubRecoveryPrefetch.fileName,
+          digest: SHA256Digest.prefixedHex(hasher.finalize()),
+          sizeBytes: size)
+      } catch {
+        unlink(destination.path)
+        return nil
+      }
     }
 
     private func validateBindings(
@@ -673,6 +762,7 @@
     let recoveryTemplate: EngineHandoffArtifact?
     let customStage1: EngineHandoffArtifact?
     let customStage2: EngineHandoffArtifact?
+    let stubRecoveryPrefetch: EngineHandoffArtifact?
     let payloadSource: EngineHandoffPayloadSource?
 
     init(
@@ -682,6 +772,7 @@
       recoveryTemplate: EngineHandoffArtifact?,
       customStage1: EngineHandoffArtifact? = nil,
       customStage2: EngineHandoffArtifact? = nil,
+      stubRecoveryPrefetch: EngineHandoffArtifact? = nil,
       payloadSource: EngineHandoffPayloadSource? = nil
     ) {
       bindingDigest = invocation.candidateIdentity.bindingDigest
@@ -691,6 +782,7 @@
       self.recoveryTemplate = recoveryTemplate
       self.customStage1 = customStage1
       self.customStage2 = customStage2
+      self.stubRecoveryPrefetch = stubRecoveryPrefetch
       self.payloadSource = payloadSource
     }
 
@@ -705,6 +797,7 @@
       case recoveryTemplate = "recovery_template"
       case customStage1 = "custom_stage1"
       case customStage2 = "custom_stage2"
+      case stubRecoveryPrefetch = "stub_recovery_prefetch"
       case payloadSource = "payload_source"
     }
   }
