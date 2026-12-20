@@ -770,6 +770,16 @@ class BackupStorage:
         except OSError as e:
             raise BackupChanged(message) from e
 
+    def filesystem_id(self):
+        # The device number can change when the backup disk is reconnected.
+        try:
+            fsid = os.fstatvfs(self.fd).f_fsid
+        except OSError as e:
+            raise BackupChanged("Cannot identify the original backup filesystem. Keep the backups.") from e
+        if not fsid:
+            raise BackupChanged("Cannot identify the original backup filesystem. Keep the backups.")
+        return fsid
+
     def check_writable(self):
         # A disconnected disk can still pass cached stat and read checks.
         # Require a fresh write on the pinned directory before each commit.
@@ -1018,6 +1028,20 @@ class Upgrade:
     def remove_state(self, state):
         path = self.state_path()
         status = "Rollback verified. " if state.get("rollback_verified") else ""
+        # A surviving copy can still restore firmware and the startup choice.
+        # Only retire the record automatically on the original filesystem.
+        if "backup_fsid" in state:
+            try:
+                current = self.storage.filesystem_id()
+            except BackupChanged:
+                current = None
+            expected = state["backup_fsid"]
+            if type(expected) is not int or expected != current:
+                raise BackupChanged(
+                    f"{status}Kept the recovery record at {path}. Cannot confirm the original backup filesystem. "
+                    "Keep the backups and reconnect the original disk before retrying cleanup. "
+                    "If it is lost, preserve this copy for manual review."
+                )
         try:
             self.storage.check()
             os.unlink(os.path.basename(path), dir_fd=self.storage.fd)
@@ -1755,6 +1779,7 @@ class Upgrade:
         self.check()
         self.confirm()
         self.storage.check()
+        backup_fsid = self.storage.filesystem_id()
         self.check_upgrade_record()
         self.require_default(self.default)
         check_external_power(growing=bool(self.grow_plan))
@@ -1778,6 +1803,7 @@ class Upgrade:
             "name": self.name,
             "group": self.group,
             "source_firmware": self.old,
+            "backup_fsid": backup_fsid,
             "policy_digest": self.policy_digest,
             "stage_only": self.stage_only,
             "original_default": self.default,
