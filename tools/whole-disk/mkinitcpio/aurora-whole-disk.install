@@ -5,7 +5,7 @@ build() {
   local python=@PYTHON@ libdir=@LIBDIR@ stdlib platstdlib path dep tree binary
   local -a trees=() extensions=()
 
-  for binary in bash sfdisk blockdev partx lsblk blkid mount umount \
+  for binary in bash mkdir rm sfdisk blockdev partx lsblk blkid mount umount \
     udevadm modprobe tr btrfs e2fsck resize2fs; do
     add_binary "$binary" || return 1
   done
@@ -45,6 +45,7 @@ build() {
       awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u)
   fi
 
+  add_symlink /usr/bin/sh bash || return 1
   add_binary @PREFIX@/bin/aurora-whole-disk /usr/bin/aurora-whole-disk || return 1
   add_file "$libdir/initramfs-runner" /usr/lib/aurora-whole-disk/initramfs-runner 755 || return 1
   add_file "$libdir/aurora_whole_disk.py" || return 1
@@ -57,6 +58,8 @@ build() {
     /usr/lib/systemd/system/aurora-whole-disk-initramfs.service || return 1
   add_file "$libdir/initcpio/aurora-whole-disk-sysroot.conf" \
     /usr/lib/systemd/system/sysroot.mount.d/aurora-whole-disk.conf || return 1
+  add_file "$libdir/initcpio/aurora-whole-disk-sysroot.conf" \
+    /usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-whole-disk.conf || return 1
   add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service \
     ../aurora-whole-disk-initramfs.service || return 1
 

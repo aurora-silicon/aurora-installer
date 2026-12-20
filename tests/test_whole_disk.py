@@ -1670,7 +1670,10 @@ build
             with open(log) as f:
                 added = f.read().splitlines()
         self.assertIn("binary:bash", added)
+        self.assertIn("binary:mkdir", added)
+        self.assertIn("binary:rm", added)
         self.assertIn("binary:udevadm", added)
+        self.assertIn("symlink:/usr/bin/sh>bash", added)
         self.assertIn("runscript", added)
         self.assertIn(f"file:{os.path.join(stdlib, 'site.py')}>{os.path.join(stdlib, 'site.py')}", added)
         self.assertIn(
@@ -1687,6 +1690,9 @@ build
         self.assertIn(
             f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-sysroot.conf')}>"
             "/usr/lib/systemd/system/sysroot.mount.d/aurora-whole-disk.conf", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-sysroot.conf')}>"
+            "/usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-whole-disk.conf", added)
         self.assertIn(
             "symlink:/usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service>"
             "../aurora-whole-disk-initramfs.service", added)
