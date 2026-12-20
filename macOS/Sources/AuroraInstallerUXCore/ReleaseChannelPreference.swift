@@ -156,8 +156,8 @@
     ) -> ReleaseChannel {
       if beta == .available { return .rc }
       switch edge.availability {
-      case .available: edge.qualifiesThisMac ? .edge : descriptorDefault
-      case .checkFailed, .noRelease, .notPublished, .modelUnavailable: descriptorDefault
+      case .available: return edge.qualifiesThisMac ? .edge : descriptorDefault
+      case .checkFailed, .noRelease, .notPublished, .modelUnavailable: return descriptorDefault
       }
     }
 
