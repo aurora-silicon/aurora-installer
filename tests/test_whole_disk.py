@@ -693,7 +693,9 @@ class Initramfs(unittest.TestCase):
             self.assertEqual(node, "/dev/d4")
             yield self.temp.name
 
-        def edit(disk, gpt, ops):
+        def edit(disk, gpt, ops, before_store=None):
+            if before_store is not None:
+                before_store()
             rows = {p["uuid"]: dict(p) for p in gpt["parts"]}
             for op, uid, offset in ops:
                 if op == "move":
@@ -897,7 +899,7 @@ class Initramfs(unittest.TestCase):
         with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
                 self.fail_at(point, "table-esp"))):
             rc, message = self.run_initramfs()
-        self.assertEqual(rc, 2, message)
+        self.assertEqual(rc, 4, message)
         self.assertEqual(len(self.edits), 2)
         self.assertTrue(os.path.exists(self.path))
         grow = self.mocks["initramfs_grow"]
@@ -989,7 +991,7 @@ class Initramfs(unittest.TestCase):
         with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
                 self.fail_at(point, "table-esp"))):
             rc, message = self.run_initramfs()
-        self.assertEqual(rc, 2, message)
+        self.assertEqual(rc, 4, message)
         self.assertEqual(len(self.edits), 2)
         self.assertTrue(wd.read_record(self.done).get("pendingESP"))
         with open(self.path, "rb") as f:
@@ -1033,7 +1035,7 @@ class Initramfs(unittest.TestCase):
         with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
                 self.fail_at(point, "table-esp"))):
             rc, message = self.run_initramfs()
-        self.assertEqual(rc, 2, message)
+        self.assertEqual(rc, 4, message)
         base_direct = wd.Direct
 
         def mismatching_node(node, write=False):
@@ -1063,6 +1065,75 @@ class Initramfs(unittest.TestCase):
                     self.assertEqual(rw_mounts, [])
                     self.assertEqual(wd.read_record(self.done), before_done)
                     self.assertEqual(len(self.edits), 2)
+
+    def test_pending_esp_readback_error_returns_four_and_keeps_pending(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        before = wd.read_record(self.done)
+        base_direct = wd.Direct
+
+        def failing_disk(node, write=False):
+            if node == "/dev/d" and not write:
+                raise OSError("simulated EIO")
+            return base_direct(node, write)
+
+        with mock.patch.object(wd, "Direct", side_effect=failing_disk):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be read back after the switch", message)
+        self.assertEqual(wd.read_record(self.done), before)
+
+    def test_pending_esp_clear_failure_returns_four_and_keeps_pending(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        before = wd.read_record(self.done)
+        original_write = wd.write_atomic
+
+        def fail_pending_clear(path, obj):
+            if (path == self.done and isinstance(obj, dict) and "pendingESP" not in obj
+                    and os.path.exists(self.done)
+                    and isinstance(wd.read_record(self.done), dict)
+                    and "pendingESP" in wd.read_record(self.done)):
+                raise OSError("simulated clear failure")
+            return original_write(path, obj)
+
+        with mock.patch.object(wd, "write_atomic", side_effect=fail_pending_clear):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be marked verified after the switch", message)
+        self.assertEqual(wd.read_record(self.done), before)
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_root_clear_failure_returns_four_and_keeps_pending_verify(self):
+        original_write = wd.write_atomic
+
+        def fail_root_clear(path, obj):
+            if path == self.done and isinstance(obj, dict) and "pendingVerify" not in obj:
+                current = wd.read_record(self.done) if os.path.exists(self.done) else None
+                if (isinstance(current, dict)
+                        and current.get("pendingVerify", {}).get("key") == "root"):
+                    raise OSError("simulated root clear failure")
+            return original_write(path, obj)
+
+        with mock.patch.object(wd, "write_atomic", side_effect=fail_root_clear):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be marked verified after the switch", message)
+        pending = wd.read_record(self.done)
+        self.assertNotIn("fault", pending)
+        self.assertEqual(pending["pendingVerify"]["key"], "root")
+        self.assertEqual(pending["pendingVerify"]["sha256"], "verified")
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
 
     def test_failed_fault_write_keeps_boot_pending_verify(self):
         base_direct = wd.Direct
@@ -1115,7 +1186,7 @@ class Initramfs(unittest.TestCase):
 
         with mock.patch.object(wd, "Direct", side_effect=cut_root_read):
             rc, message = self.run_initramfs()
-        self.assertEqual(rc, 2, message)
+        self.assertEqual(rc, 4, message)
         self.assertIn("simulated power cut", message)
         self.assertEqual(len(self.edits), 4)
         self.assertEqual(len(self.copies), 4)
