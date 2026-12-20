@@ -94,8 +94,6 @@ class ISPFWCollection(object):
         self.load(source_path)
 
     def extract_isp(self, data):
-        files = []
-        found = 0
         for offset in range(0, len(data), ISP_SETFILE_ALIGNMENT):
             hdrdata = data[offset:offset + 8*4]
             if len(hdrdata) < 8*4:
@@ -118,15 +116,8 @@ class ISPFWCollection(object):
             dat += bytes(round_up(setfile.size, 64) - length)
             sensor_name = f"{setfile.sensor:x}_{setfile.name}"
 
-            log.info(f"isp-extract: {found + 1}/{ISP_SETFILE_COUNT}: Found sensor {sensor_name} data at offset {offset:#x}")
+            log.info(f"isp-extract: Found sensor {sensor_name} data at offset {offset:#x}")
             yield FWFile(f"apple/isp_{setfile.name}.dat", dat)
-
-            found += 1
-
-        if found != ISP_SETFILE_COUNT:
-            log.warning(f"isp-extract: Found {found}/{ISP_SETFILE_COUNT} calibration files.")
-        else:
-            log.info(f"isp-extract: Found all {found}/{ISP_SETFILE_COUNT} sensor calibration files!")
 
     def load(self, source_path):
         if os.path.isdir(source_path):
@@ -141,7 +132,7 @@ class ISPFWCollection(object):
             if not os.path.isfile(bin_path):
                 continue
 
-            log.info(f"Extracting firmware from camera daemon at {bin_path}")
+            log.debug("Extracting firmware from camera daemon at %s", bin_path)
             with open(bin_path, "rb") as fd:
                 data = fd.read()
             name = os.path.basename(bin_path)
@@ -153,8 +144,16 @@ class ISPFWCollection(object):
                     raise ValueError("Conflicting camera sensor tuning")
                 files[fwf.name] = fwf
 
+        # The daemons may contain overlapping sets. Count the distinct outputs
+        # before adding camera network files, which are separate from tuning.
         if not self.sources:
-            log.warning("Camera daemon not found, cannot extract ISP sensor tuning. Webcam output will be low quality.")
+            log.warning("Camera source missing. Could not check sensor tuning for this Mac.")
+        elif len(files) < ISP_SETFILE_COUNT:
+            log.warning(
+                "The archive provided %d/%d known camera tuning files across all models. "
+                "This count cannot tell whether this Mac's sensor needs a missing file.",
+                len(files), ISP_SETFILE_COUNT,
+            )
 
         if os.path.isdir(source_path):
             self._load_ane(source_path, files)
@@ -173,8 +172,10 @@ class ISPFWCollection(object):
             return
 
         for board in sorted(os.listdir(afpp_dir)):
+            if board.startswith("._") or board == ".DS_Store":
+                continue
             if not ISP_ANE_BOARD_RE.match(board):
-                log.warning("isp-ane: Skipping invalid board directory %r", board)
+                log.warning("isp-ane: Skipping an invalid board directory.")
                 continue
             board_dir = os.path.join(afpp_dir, board)
             try:
@@ -188,15 +189,15 @@ class ISPFWCollection(object):
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
-                log.warning("isp-ane: Skipping non-regular file %s", afpp_path)
+                log.warning("isp-ane: Skipping a non-regular file.")
                 continue
             if st.st_size <= 0 or st.st_size > ISP_ANE_MAX_BYTES:
-                log.warning("isp-ane: Skipping %s with invalid size %d", afpp_path, st.st_size)
+                log.warning("isp-ane: Skipping a file with invalid size %d", st.st_size)
                 continue
             with open(afpp_path, "rb") as fd:
                 data = fd.read(ISP_ANE_MAX_BYTES + 1)
             if not data or len(data) > ISP_ANE_MAX_BYTES:
-                log.warning("isp-ane: Skipping %s with invalid length %d", afpp_path, len(data))
+                log.warning("isp-ane: Skipping a file with invalid length %d", len(data))
                 continue
             fw_name = isp_ane_firmware_name(board)
             fwf = FWFile(fw_name, data)

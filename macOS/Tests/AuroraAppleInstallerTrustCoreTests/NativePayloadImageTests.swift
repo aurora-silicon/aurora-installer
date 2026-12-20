@@ -18,7 +18,7 @@
       var espLabel: String?
       var extraStubVolumes = [RemovalVolume]()
       var extraMacVolumes = [RemovalVolume]()
-      init(deviceIdentifier: String = "apple,j700") async throws {
+      init(deviceIdentifier: String = "apple,j700", installIDs: Bool = false) async throws {
         let base = try NativeStubFileTests.ExecutionFixture(deviceIdentifier: deviceIdentifier)
         self.base = base
         let archive = try await IPSWArchive.open(
@@ -41,7 +41,9 @@
         try FileManager.default.setAttributes(
           [.posixPermissions: 0o600], ofItemAtPath: baselinePath.path)
         let layout = try NativeOSPartitionPlan(
-          metadata: NativeOSPartitionTests.metadata(),
+          metadata: installIDs
+            ? NativeOSPartitionTests.metadata(installIDs: NativeOSPartitionTests.imageIDs)
+            : NativeOSPartitionTests.metadata(),
           available: base.approved.lengthBytes - stub.size)
         let receipt = NativeOSPartitionsExecution.Receipt(
           plan: base.approved.planDigest,

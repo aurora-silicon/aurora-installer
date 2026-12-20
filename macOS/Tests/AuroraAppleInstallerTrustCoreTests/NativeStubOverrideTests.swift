@@ -5,6 +5,22 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativeStubOverrideTests: XCTestCase {
+    func testHostShortfallDoesNotAdvertiseAnOlderOverrideAsDefault() throws {
+      let board = "apple,j616s"
+      let older = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      let preview = try XCTUnwrap(NativeStubOverride.boardPolicy(for: board, hardware: nil))
+      XCTAssertEqual(preview.minimumVersion, "15.1")
+      XCTAssertEqual(preview.defaultChoice?.version, "27.2")
+      let live = try XCTUnwrap(NativeStubOverride.boardPolicy(for: board, hardware: older))
+      XCTAssertNil(live.defaultChoice)
+      XCTAssertEqual(live.minimumVersion, preview.minimumVersion)
+      XCTAssertFalse(NativeStubOverride.isVersionBelowMinimum("26.6.2", deviceIdentifier: board))
+      XCTAssertFalse(NativeStubOverride.isVersionBelowMinimum("15.1", deviceIdentifier: board))
+      XCTAssertTrue(NativeStubOverride.isVersionBelowMinimum("14.8.3", deviceIdentifier: board))
+    }
+
     private let neo = NativeInspectionHardware(
       chipID: 0x8140, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
       recoveryVersion: "25.7.83.0.0,0")
@@ -41,6 +57,7 @@
         [
           StubOverrideChoice(version: "26.6", build: "25G72"),
           StubOverrideChoice(version: "26.6.2", build: "25G83"),
+          StubOverrideChoice(version: "27.2", build: "26B123"),
         ])
       // Every candidate of every Mac the policy knows is one of its entries.
       let known = Set(policy.firmware.map(\.stubChoice))
@@ -57,11 +74,14 @@
     }
 
     func testNoOverrideKeepsTheDefault() throws {
-      let standard = try choose(neo, override: nil)
-      XCTAssertEqual(standard.version, "26.6.2")
-      XCTAssertEqual(standard.stubChoice, StubOverrideChoice(version: "26.6.2", build: "25G83"))
+      let current = NativeInspectionHardware(
+        chipID: 0x8140, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
+        recoveryVersion: "26.2.131.0.0,0")
+      let standard = try choose(current, override: nil)
+      XCTAssertEqual(standard.version, "27.2")
+      XCTAssertEqual(standard.stubChoice, StubOverrideChoice(version: "27.2", build: "26B123"))
       // Naming the default is the default.
-      XCTAssertEqual(try choose(neo, override: standard.stubChoice), standard)
+      XCTAssertEqual(try choose(current, override: standard.stubChoice), standard)
     }
 
     func testTheOverridePicksTheNamedEntryAndKeepsItsChecks() throws {
@@ -78,24 +98,13 @@
       XCTAssertEqual(short.cautions.count, 1)
       XCTAssertTrue(short.cautions[0].contains("may not start"))
       // Without an override the floors still choose for the owner.
-      XCTAssertEqual(try choose(oldNeo, override: nil).version, "26.6")
+      XCTAssertThrowsError(try choose(oldNeo, override: nil))
     }
 
-    func testTheOverrideBypassesTheBoardListButNotTheFloors() throws {
-      // 26B123 doesn't list the J700, but an override may still name it. Its
-      // floors become a caution on this Neo, not a refusal.
+    func testTheOverrideWarnsBelowTheDefaultFloors() throws {
       let early = try choose(neo, override: StubOverrideChoice(version: "27.2", build: "26B123"))
       XCTAssertEqual(early.pin?.build, "26B123")
       XCTAssertEqual(early.cautions.count, 1)
-      let current = NativeInspectionHardware(
-        chipID: 0x8140, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2.1",
-        recoveryVersion: "26.2.131.0.0,0")
-      let picked = try choose(
-        current, override: StubOverrideChoice(version: "27.2", build: "26B123"))
-      XCTAssertEqual(picked.stubChoice, StubOverrideChoice(version: "27.2", build: "26B123"))
-      XCTAssertEqual(picked.pin?.build, "26B123")
-      // Without an override the same Mac keeps its qualified default.
-      XCTAssertNotEqual(try choose(current, override: nil).pin?.build, "26B123")
       // The release's firmware list doesn't hold an override back either.
       XCTAssertEqual(
         try choose(
@@ -201,6 +210,28 @@
       }
     }
 
+    /// A board the pinned 27.2 entry names is stopped below 27.2 by default,
+    /// but an expert override to one of its older entries is the owner's
+    /// explicit choice and selects that entry.
+    func testAnOverrideIsNotStoppedByThePinnedBoardRule() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let j615 = NativeInspectionHardware(
+        chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      func choose(_ override: StubOverrideChoice?) throws -> NativeFirmwareSelection {
+        try NativeFirmwareSelection.choose(
+          deviceIdentifier: "apple,j615",
+          facts: .init(deviceIdentifier: "apple,j615", hardware: j615),
+          metadata: metadata(supported: nil), policy: policy, stubOverride: override)
+      }
+      XCTAssertThrowsError(try choose(nil)) {
+        XCTAssertEqual(
+          $0 as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"))
+      }
+      let older = try XCTUnwrap(policy.firmware.first { $0.version == "14.8.3" }).stubChoice
+      XCTAssertEqual(try choose(older).version, "14.8.3")
+    }
+
     func testResolveTakesAVersionOrABuildAndRefusesTheRest() throws {
       let policy = try NativeInspectionPolicy.sealed()
       func resolve(_ text: String) throws -> StubOverrideChoice {
@@ -242,6 +273,138 @@
         "25G83")
       XCTAssertEqual(
         NativeStubOverride.build(inSourceURL: "https://updates.cdn-apple.com/x/f6d1.zip"), "")
+    }
+
+    func testJ616sAllowsOlderStubOverridesDownToLaunchWhileKeeping272Default() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let device = try XCTUnwrap(policy.devices["j616s"])
+      XCTAssertEqual(device.minimum, "15.1")
+      XCTAssertEqual(device.defaultMinimum, "27.2")
+      XCTAssertEqual(policy.chipMinimum[String(0x6040)], "15.1")
+      let j616s272 = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      let j616s2662 = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      let meta = try metadata(supported: nil)
+      func select(
+        _ hardware: NativeInspectionHardware, override: StubOverrideChoice?
+      ) throws -> NativeFirmwareSelection {
+        try NativeFirmwareSelection.choose(
+          deviceIdentifier: "apple,j616s",
+          facts: .init(deviceIdentifier: "apple,j616s", hardware: hardware),
+          metadata: meta, policy: policy, stubOverride: override)
+      }
+      // Fresh install still defaults to 27.2 and asks 26.6.2 hosts to update.
+      let standard = try select(j616s272, override: nil)
+      XCTAssertEqual(standard.version, "27.2")
+      XCTAssertEqual(standard.pin?.build, "26B123")
+      XCTAssertThrowsError(try select(j616s2662, override: nil)) { error in
+        XCTAssertEqual(
+          error as? NativeFirmwareSelectionError, .macOSUpdateRequired(version: "27.2"))
+      }
+      // Initial inspection with baselineMetadata still sizes J616s at 6 GB.
+      XCTAssertEqual(
+        try policy.stubBytes(
+          "apple,j616s", hardware: j616s272, metadata: policy.baselineMetadata),
+        5_999_951_872)
+      // --stub-version 26.6.2 / 25G83 is offered, resolves, and selects 25G83.
+      let expected2662 = StubOverrideChoice(version: "26.6.2", build: "25G83")
+      let candidates = try NativeStubOverride.candidates(
+        deviceIdentifier: "apple,j616s", hardware: j616s272, policy: policy)
+      XCTAssertTrue(candidates.contains(expected2662))
+      XCTAssertEqual(
+        try NativeStubOverride.resolve(
+          "26.6.2", deviceIdentifier: "apple,j616s", hardware: j616s272, policy: policy),
+        expected2662)
+      XCTAssertEqual(
+        try NativeStubOverride.resolve(
+          "25G83", deviceIdentifier: "apple,j616s", hardware: j616s272, policy: policy),
+        expected2662)
+      for host in [j616s272, j616s2662] {
+        let picked = try select(host, override: expected2662)
+        XCTAssertEqual(picked.version, "26.6.2")
+        XCTAssertEqual(picked.stubBytes, 5_999_951_872)
+        XCTAssertEqual(picked.cautions, [])
+        XCTAssertTrue(
+          picked.sourceURL.lastPathComponent.hasSuffix("UniversalMac_26.6.2_25G83_Restore.ipsw"))
+      }
+      XCTAssertEqual(
+        NativeStubOverride.warning(chosen: expected2662, default: standard.stubChoice),
+        "macOS stub override: 26.6.2 (25G83) instead of the default 27.2 (26B123);"
+          + " this combination is untested")
+      // Custom stubs down to J616s launch (15.1) are allowed; older builds are refused.
+      let pkg =
+        "https://swcdn.apple.com/content/downloads/00/00/000-00000-A_TEST/"
+        + "fixture/InstallAssistant.pkg"
+      let launch = StubOverrideChoice(version: "15.1", build: "24B2083", sourceURL: pkg)
+      let custom = try select(j616s272, override: launch)
+      XCTAssertEqual(custom.version, "15.1")
+      XCTAssertEqual(custom.stubBytes, 2_499_805_184)
+      XCTAssertEqual(custom.cautions.count, 1)
+      XCTAssertEqual(
+        try policy.stubBytes(
+          "apple,j616s", hardware: j616s272, metadata: meta, stubOverride: launch),
+        2_499_805_184)
+      let tooOld = StubOverrideChoice(version: "14.8.3", build: "23J220", sourceURL: pkg)
+      XCTAssertThrowsError(try select(j616s272, override: tooOld)) { error in
+        XCTAssertEqual(
+          error as? NativeFirmwareSelectionError,
+          .stubOverride(.belowMinimum(requested: tooOld.title, minimum: "15.1")))
+      }
+    }
+
+    func testOverridesAllowDownToLaunchBuildAcrossGenerationsAndRefuseBelow() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let meta = try metadata(supported: nil)
+      let pkg =
+        "https://swcdn.apple.com/content/downloads/00/00/000-00000-A_TEST/"
+        + "fixture/InstallAssistant.pkg"
+      let cases:
+        [(board: String, chip: UInt64, launch: String, below: String, defaultVer: String)] =
+          [
+            ("j413", 0x8112, "12.4", "12.3.1", "27.2"),
+            ("j433", 0x8122, "13.7.8", "13.5", "27.2"),
+            ("j473", 0x8112, "13.2", "13.1", "27.2"),
+            ("j504", 0x8122, "13.7.8", "13.5", "27.2"),
+            ("j516s", 0x6030, "14.1", "13.7.8", "27.2"),
+            ("j613", 0x8122, "14.4", "14.3.1", "27.2"),
+            ("j616s", 0x6040, "15.1", "14.8.3", "27.2"),
+            ("j713", 0x8132, "15.3.2", "15.3.1", "27.2"),
+            ("j704", 0x8142, "26.0.1", "15.7.9", "27.2"),
+            ("j700", 0x8140, "26.3.1", "26.3", "27.2"),
+            ("j714s", 0x6050, "26.3.1", "26.3", "27.2"),
+            ("j873g", 0x8152, "27.0", "26.6.2", "27.2"),
+            ("k114s", 0x6050, "27.2", "27.1", "27.2"),
+          ]
+      for item in cases {
+        let deviceID = "apple," + item.board
+        let hw = NativeInspectionHardware(
+          chipID: item.chip, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+          recoveryVersion: "26.2.125.8.0,0")
+        let facts = NativeFirmwareSelection.Facts(deviceIdentifier: deviceID, hardware: hw)
+        let standard = try NativeFirmwareSelection.choose(
+          deviceIdentifier: deviceID, facts: facts, metadata: meta, policy: policy)
+        XCTAssertEqual(standard.version, item.defaultVer, item.board)
+        let atLaunch = StubOverrideChoice(version: item.launch, build: "20A1", sourceURL: pkg)
+        let picked = try NativeFirmwareSelection.choose(
+          deviceIdentifier: deviceID, facts: facts, metadata: meta, policy: policy,
+          stubOverride: atLaunch)
+        XCTAssertEqual(picked.version, item.launch, item.board)
+        let under = StubOverrideChoice(version: item.below, build: "20A0", sourceURL: pkg)
+        XCTAssertThrowsError(
+          try NativeFirmwareSelection.choose(
+            deviceIdentifier: deviceID, facts: facts, metadata: meta, policy: policy,
+            stubOverride: under),
+          item.board
+        ) { error in
+          XCTAssertEqual(
+            error as? NativeFirmwareSelectionError,
+            .stubOverride(.belowMinimum(requested: under.title, minimum: item.launch)),
+            item.board)
+        }
+      }
     }
   }
 #endif

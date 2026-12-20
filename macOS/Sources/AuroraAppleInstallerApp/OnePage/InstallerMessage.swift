@@ -22,24 +22,29 @@ struct InstallerMessage<Accessory: View, Actions: View>: View {
   var remedy: [String] = []
   @ViewBuilder var accessory: () -> Accessory
   @ViewBuilder var actions: () -> Actions
+  @Environment(\.installerFlavour) private var flavour
+  @ScaledMetric(relativeTo: .largeTitle) private var scaledSymbolSize: CGFloat = Self.symbolSize
+  @AccessibilityFocusState private var headlineFocused: Bool
 
   var body: some View {
     VStack(spacing: Space.xl) {
       VStack(spacing: Space.m) {
         if let symbol {
           Image(systemName: symbol)
-            .font(.system(size: Self.symbolSize, weight: .regular))
+            .font(.system(size: scaledSymbolSize, weight: .regular))
             .foregroundStyle(tint)
             .accessibilityHidden(true)
         }
         Text(headline)
           .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
           .accessibilityAddTraits(.isHeader)
+          .accessibilityFocused($headlineFocused)
         if !lines.isEmpty {
-          lineGroup(lines, style: InstallerTheme.secondaryText)
+          lineGroup(lines, style: flavour.palette.secondaryText.color)
         }
         if !remedy.isEmpty {
-          lineGroup(remedy, style: InstallerTheme.text).padding(.top, Space.xs)
+          lineGroup(remedy, style: flavour.palette.text.color).padding(.top, Space.xs)
         }
         accessory()
       }
@@ -52,6 +57,7 @@ struct InstallerMessage<Accessory: View, Actions: View>: View {
     .fixedSize(horizontal: false, vertical: true)
     .frame(maxWidth: Self.textWidth)
     .frame(maxWidth: .infinity)
+    .onAppear { headlineFocused = true }
   }
 
   private func lineGroup(_ group: [String], style: Color) -> some View {

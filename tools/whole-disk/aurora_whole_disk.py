@@ -34,7 +34,9 @@ import hashlib
 import json
 import mmap
 import os
+import plistlib
 import re
+import shlex
 import signal
 import stat
 import struct
@@ -49,6 +51,21 @@ _here = os.path.dirname(os.path.abspath(__file__))
 # asahi_firmware/apfs_ro.py.
 sys.path[:0] = [_here, os.path.join(_here, "..", "..", "asahi_firmware")]
 import apfs_ro  # noqa: E402
+
+
+def product_name(directory=_here):
+    """The name the messages use for this system and its installer. A
+    distribution that ships this tool under its own name puts that name in a
+    one-line file `product` beside this file. On-disk names never change."""
+    try:
+        with open(os.path.join(directory, "product"), encoding="utf-8") as f:
+            name = f.read().strip()
+    except OSError:
+        return "Aurora"
+    return name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}", name) else "Aurora"
+
+
+PRODUCT = product_name()
 
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"
 APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
@@ -71,16 +88,30 @@ MOVED = ("stub", "esp", "boot")
 MOVE_NAMES = {"stub": "startup container", "esp": "EFI partition", "boot": "/boot partition"}
 CHUNK = 4 * MIB
 RUN_DIR = "/run/aurora-whole-disk"
+# Optional: a command `move` and `claim` start as `<command> PERCENT TEXT` to
+# show how far they are (a boot splash, say). PERCENT is 0-100, or empty when
+# the step has no measure. Unset, nothing is started.
+PROGRESS_ENV = "AURORA_WHOLE_DISK_PROGRESS"
 # Test-only fault injection (tools/whole-disk/image-test.sh): when this names a
 # point, the tool kills itself there with SIGKILL; "fail-sync-<stub|esp|boot>"
 # skips the kernel update after that partition's table write and
 # "fail-remove" makes `btrfs device remove` fail. Unset (always, outside that
 # test) it does nothing.
 TEST_STOP = "AURORA_WHOLE_DISK_TEST_STOP"
+# Test-only (image-test.sh, where the "root" is a loop device and the machine
+# must stay up): when set, the move of an encrypted root thaws the file system
+# and returns instead of restarting the machine.
+TEST_NO_RESTART = "AURORA_WHOLE_DISK_TEST_NO_RESTART"
+# linux/fs.h: _IOWR('X', 119, int) and _IOWR('X', 120, int).
+FIFREEZE, FITHAW = 0xC0045877, 0xC0045878
 
 
 class Refusal(Exception):
     pass
+
+
+class TooBig(Refusal):
+    """An encrypted root whose file system doesn't fit the freed space yet."""
 
 
 def run(argv, input=None, check=True):
@@ -122,7 +153,7 @@ def read_chosen(path):
     if not esp or not group:
         raise Refusal("The boot firmware didn't name this installation's EFI partition and startup "
                       "container (device tree /chosen). This only runs on an Apple silicon Mac "
-                      "started by Aurora.")
+                      f"started by {PRODUCT}.")
     return {"esp": esp, "group": norm(group),
             "system_fw": aurora("system-fw-version"), "os_fw": aurora("os-fw-version"),
             "iboot1": aurora("iboot1-version")}
@@ -151,23 +182,68 @@ def read_gpt(disk):
             "last": (t["lastlba"] + 1) * ss, "parts": parts}
 
 
+REQUIRED_PREBOOT_FILES = (
+    "AdminUserRecoveryInfo.plist",
+    "AllUsersInfo.plist",
+    "CryptoUserInfo.plist",
+    "secureaccesstoken.plist",
+)
+STUB_MARKERS = ("/Aurora/Recovery/State/installation.json", "/Finish Installation.app")
+
+
+def _apfs_exists(vol, path):
+    try:
+        vol.resolve(path)
+        return True
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return False
+
+
+def _apfs_read(vol, path):
+    try:
+        ino, _ = vol.resolve(path)
+        return vol.read_file(ino)
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return None
+
+
+def _plist_contains_uuid(value, expected):
+    if isinstance(value, str):
+        return value.upper() == expected
+    if isinstance(value, (list, tuple)):
+        return any(_plist_contains_uuid(item, expected) for item in value)
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and k.upper() == expected) or _plist_contains_uuid(v, expected)
+            for k, v in value.items()
+        )
+    return False
+
+
 def container_info(node):
-    """Volumes of the APFS container on `node`: (name, role, group, encrypted).
-    The device is closed again before this returns: `move` re-points the
-    partition afterwards, and the kernel won't while it is open."""
+    """Volumes of the APFS container on `node`: (name, role, group, encrypted,
+    aurora_stub). The device is closed again before this returns: `move`
+    re-points the partition afterwards, and the kernel won't while it is open."""
     fd = os.open(node, os.O_RDONLY | os.O_CLOEXEC)
     try:
         src = type("_Fd", (), {"pread": staticmethod(lambda n, off: os.pread(fd, n, off))})
         c = apfs_ro.Container(src)
-        return [{"name": v.name, "role": v.role, "group": v.group.upper(),
-                 "encrypted": v.encrypted} for v in c.volumes()]
+        out = []
+        for v in c.volumes():
+            stub = (v.role == apfs_ro.ROLE_SYSTEM
+                    and any(_apfs_exists(v, marker) for marker in STUB_MARKERS))
+            out.append({"name": v.name, "role": v.role, "group": v.group.upper(),
+                        "encrypted": v.encrypted, "aurora_stub": stub})
+        return out
     finally:
         os.close(fd)
 
 
 def looks_like_macos(vols):
-    """A System volume and an Update volume; installer-made startup
-    containers have no Update volume."""
+    """A System volume and an Update volume, excluding Aurora startup
+    containers (which may also carry an Update volume after firmware updates)."""
+    if any(v.get("aurora_stub") for v in vols):
+        return False
     return (any(v["role"] == apfs_ro.ROLE_SYSTEM for v in vols)
             and any(v["role"] == ROLE_UPDATE for v in vols))
 
@@ -202,7 +278,7 @@ def classify(gpt, chosen, inspect=None):
     inspect = inspect or container_info
     parts = gpt["parts"]
     if len(parts) < 4 or parts[0]["type"] != ISC or parts[-1]["type"] != RECOVERY:
-        raise Refusal("This disk doesn't have the layout of an Apple silicon Mac with Aurora "
+        raise Refusal(f"This disk doesn't have the layout of an Apple silicon Mac with {PRODUCT} "
                       "(Apple's iSC container first, System Recovery last).")
     for a, b in zip(parts, parts[1:]):
         if a["start"] + a["size"] > b["start"]:
@@ -241,14 +317,14 @@ def classify(gpt, chosen, inspect=None):
         raise Refusal("This installation's startup container isn't on this disk.")
     if len(macos) > 1:
         raise Refusal(f"This disk has {len(macos)} macOS installations; remove the extra ones "
-                      "with Aurora Installer's Erase first.")
+                      f"with {PRODUCT} Installer's Erase first.")
     return {"own": own, "macos": macos[0] if macos else None, "others": others}
 
 
 OWNER_PHASES = {
-    "allocating": "this installation's recovery account wasn't finished. Open Aurora Installer "
+    "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
                   "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "creating": "this installation's recovery account wasn't finished. Open Aurora Installer "
+    "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
                 "in its Recovery again to finish it, then authorize it in Startup Disk",
     "prepared": "this installation's recovery account isn't authorized yet. Choose this "
                 "installation in Startup Disk and authorize the account there",
@@ -257,29 +333,79 @@ OWNER_PHASES = {
 }
 
 
+def _missing_preboot_files(container, group, username, generated_uid):
+    """Verify the four Preboot recovery metadata plists for this owner."""
+    if not group or not username or not generated_uid:
+        return list(REQUIRED_PREBOOT_FILES)
+    try:
+        preboot = container.volume(role=ROLE_PREBOOT)
+    except (apfs_ro.ApfsError, OSError, KeyError):
+        return list(REQUIRED_PREBOOT_FILES)
+    expected = generated_uid.upper()
+    base = f"/{group.upper()}/var/db"
+    missing = []
+    for name in REQUIRED_PREBOOT_FILES:
+        raw = _apfs_read(preboot, f"{base}/{name}")
+        if raw is None:
+            missing.append(name)
+            continue
+        try:
+            data = plistlib.loads(raw)
+        except Exception:
+            missing.append(name)
+            continue
+        if name == "AdminUserRecoveryInfo.plist":
+            entry = data.get(username) if isinstance(data, dict) else None
+            guid = entry.get("GeneratedUID") if isinstance(entry, dict) else None
+            if not isinstance(guid, str) or guid.upper() != expected:
+                missing.append(name)
+        elif name in ("AllUsersInfo.plist", "CryptoUserInfo.plist"):
+            if not _plist_contains_uuid(data, expected):
+                missing.append(name)
+        elif name == "secureaccesstoken.plist":
+            token = data.get("SecureAccessToken") if isinstance(data, dict) else None
+            if not isinstance(token, (bytes, bytearray)) or not token:
+                missing.append(name)
+    return missing
+
+
 def owner_state(node, group=None):
     """What this installation's startup container says about its own owner:
-    Aurora Recovery's receipt and the recovery account it records. Recovery
-    checks the account itself (APFS volume owner, password) before removing
-    anything; this only tells whether that can succeed. Only a finalized
-    account of this installation's own volume group passes."""
-    def read(vol, path):
-        try:
-            ino, _ = vol.resolve(path)
-            return vol.read_file(ino)
-        except (apfs_ro.ApfsError, OSError, KeyError):
-            return None
+    Aurora Recovery's receipt, promoted SystemVersion metadata, Preboot
+    recovery plists, and the recovery account record. Recovery verifies live
+    APFS volume ownership, FileVault recovery key availability, Activation
+    Lock, and the owner's password before removing anything."""
     try:
-        vol = apfs_ro.Container(node).volume(role=apfs_ro.ROLE_SYSTEM)
+        c = apfs_ro.Container(node)
+        vol = c.volume(role=apfs_ro.ROLE_SYSTEM)
     except (apfs_ro.ApfsError, OSError) as e:
         return {"recovery": False, "account": None, "phase": None, "problem": f"unreadable ({e})"}
-    receipt = read(vol, "/Aurora/Recovery/State/installation.json")
-    pointer = read(vol, "/Aurora/Recovery/account-target.json")
-    recovery = receipt is not None and read(vol, "/aura") is not None
-    return owner_problem(recovery, pointer, group)
+    receipt = _apfs_read(vol, "/Aurora/Recovery/State/installation.json")
+    pointer = _apfs_read(vol, "/Aurora/Recovery/account-target.json")
+    recovery = receipt is not None and _apfs_read(vol, "/aura") is not None
+    promoted = (
+        not _apfs_exists(vol, "/.IAPhysicalMedia")
+        and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
+        and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
+    )
+    rec = None
+    if pointer:
+        try:
+            parsed = json.loads(pointer)
+            if isinstance(parsed, dict):
+                rec = parsed
+        except ValueError:
+            pass
+    preboot_missing = None
+    if recovery and rec and rec.get("phase") == "finalized":
+        target_group = group or ((rec.get("target") or {}).get("groupUUID"))
+        preboot_missing = _missing_preboot_files(
+            c, target_group, rec.get("username"), rec.get("generatedUID"))
+    return owner_problem(recovery, pointer, group, promoted=promoted,
+                         preboot_missing=preboot_missing)
 
 
-def owner_problem(recovery, pointer, group=None):
+def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missing=None):
     state = {"recovery": recovery, "account": None, "phase": None, "problem": None}
     rec = None
     if pointer:
@@ -292,20 +418,31 @@ def owner_problem(recovery, pointer, group=None):
             rec = None
             state["problem"] = "the recovery account record is unreadable"
     if not recovery:
-        state["problem"] = ("this installation has no Aurora Recovery yet (it was installed by an "
-                            "older installer). Update it with Aurora Installer (Partitions → ⋯ → "
-                            "Update Boot Loader, which installs Aurora Recovery) or reinstall")
+        state["problem"] = (f"this installation has no {PRODUCT} Recovery yet (it was installed "
+                            f"by an older installer). Update it with {PRODUCT} Installer "
+                            "(Partitions → ⋯ → Update Boot Loader, which installs "
+                            f"{PRODUCT} Recovery) or reinstall")
     elif state["problem"]:
         pass
     elif not state["account"]:
-        state["problem"] = ("this installation has no recovery account of its own yet. Create it in "
-                            "its Recovery (Aurora Installer → Utilities → Create Recovery Account…) "
+        state["problem"] = ("this installation has no recovery account of its own yet. Create it "
+                            f"in its Recovery ({PRODUCT} Installer → Utilities → Create Recovery "
+                            "Account…) "
                             "and authorize it in Startup Disk")
     elif group and not _same_group(rec, group):
         state["problem"] = "the recovery account record names another installation"
     elif state["phase"] != "finalized":
         state["problem"] = OWNER_PHASES.get(
             state["phase"], f"the recovery account is in an unknown state ({state['phase']!r})")
+    elif promoted is False:
+        state["problem"] = ("this installation's startup container is still marked as installing "
+                            "(.IAPhysicalMedia present or SystemVersion.plist hidden); finish "
+                            "recovery account setup in Recovery first")
+    elif preboot_missing:
+        names = ", ".join(sorted(preboot_missing))
+        state["problem"] = (f"this installation's Preboot recovery metadata is incomplete "
+                            f"(missing or mismatched: {names}); finish recovery account setup "
+                            "in Recovery first")
     return state
 
 
@@ -335,12 +472,67 @@ def free_extents(gpt):
     return out
 
 
-def root_devices(root, disk=None):
+def parse_crypt_table(text):
+    """(offset, length) in bytes of the encrypted data on the device below,
+    from `dmsetup table` of a mapping that is exactly one dm-crypt target
+    starting at 0. Anything else (LVM, integrity, a re-encryption under way,
+    which maps several segments) refuses."""
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or len(lines[0]) < 8 or lines[0][2] != "crypt":
+        raise Refusal("The encrypted root isn't one plain dm-crypt mapping; the freed space "
+                      "stays free.")
+    f = lines[0]
+    try:
+        start, length, iv_offset, offset = int(f[0]), int(f[1]), int(f[5]), int(f[7])
+    except ValueError:
+        raise Refusal("Couldn't read the encrypted root's mapping; the freed space stays free.")
+    if start != 0 or iv_offset != 0 or length <= 0 or offset < 0:
+        # With iv_offset 0 the ciphertext depends only on the place inside
+        # the mapping, so it stays valid when the partition moves.
+        raise Refusal("The encrypted root's mapping doesn't start at its first sector; the "
+                      "freed space stays free.")
+    return offset * 512, length * 512
+
+
+def crypt_mapping(node):
+    """The dm-crypt mapping `node` (/dev/dm-N): its name, the one partition
+    below it, and where the encrypted data lies on that partition."""
+    base = f"/sys/class/block/{os.path.basename(os.path.realpath(node))}"
+    try:
+        with open(os.path.join(base, "dm", "uuid")) as f:
+            dm_uuid = f.read().strip()
+        with open(os.path.join(base, "dm", "name")) as f:
+            name = f.read().strip()
+        below = sorted(os.listdir(os.path.join(base, "slaves")))
+    except OSError as e:
+        raise Refusal(f"Couldn't read the mapping of {node} ({e}).")
+    if not dm_uuid.startswith("CRYPT-") or len(below) != 1:
+        raise Refusal(f"{node} isn't an encrypted volume on one partition; the freed space "
+                      "stays free.")
+    # No --showkeys: the key field is printed blanked or as a keyring reference.
+    offset, length = parse_crypt_table(run(["dmsetup", "table", name]))
+    return {"node": os.path.realpath(node), "name": name, "part": "/dev/" + below[0],
+            "offset": offset, "length": length}
+
+
+def root_crypt(root):
+    """The dm-crypt mapping when the btrfs at `root` is one device that is
+    such a mapping (a LUKS root), else None."""
+    devs = btrfs_devs(root)
+    if len(devs) != 1:
+        return None
+    kind = run(["lsblk", "-dn", "-o", "TYPE", devs[0]["path"]]).strip()
+    return crypt_mapping(devs[0]["path"]) if kind == "crypt" else None
+
+
+def root_devices(root, disk=None, crypt=None):
     """The block devices of the btrfs file system mounted at `root`, each a
-    plain partition of `disk` when given."""
+    plain partition of `disk` when given. With `crypt` (root_crypt), the
+    encrypted volume counts as the partition below it: only callers that
+    never put a plain partition into the file system pass it."""
     fstype = run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", root]).strip()
     if fstype != "btrfs":
-        raise Refusal(f"The root file system is {fstype or 'unknown'}, not btrfs: Aurora can only "
+        raise Refusal(f"The root file system is {fstype or 'unknown'}, not btrfs: {PRODUCT} can only "
                       "add space to a btrfs root. The freed space stays free.")
     devs = []
     for line in run(["btrfs", "filesystem", "show", root]).splitlines():
@@ -350,6 +542,8 @@ def root_devices(root, disk=None):
             devs.append(os.path.realpath(line.split(" path ", 1)[1].strip()))
     if not devs:
         raise Refusal("Couldn't list the root file system's devices.")
+    if crypt and devs == [crypt["node"]]:
+        devs = [os.path.realpath(crypt["part"])]
     for d in devs:
         kind = run(["lsblk", "-dn", "-o", "TYPE", d]).strip()
         if kind != "part":
@@ -384,18 +578,18 @@ def plan_text(gpt, chosen, layout):
                 RECOVERY: "Apple System Recovery", EFI: "EFI partition"}.get(p["type"], p["name"]
                                                                               or p["type"])
         if p["uuid"] == layout["own"]["uuid"]:
-            what = f"Aurora startup container “{system_name(layout['own'])}” and its Recovery"
+            what = f"{PRODUCT} startup container “{system_name(layout['own'])}” and its Recovery"
         elif any(o["uuid"] == p["uuid"] for o in layout["others"]):
             what = "another startup container"
         elif p["uuid"] == chosen["esp"]:
-            what = "Aurora EFI partition"
+            what = f"{PRODUCT} EFI partition"
         if p["type"] == LINUX:
             mounts = run(["findmnt", "-n", "-o", "TARGET", "--source", p["node"]],
                          check=False).split()
             what = "Linux " + (", ".join(sorted(set(mounts))) if mounts else "partition")
         lines.append(f"  {p['node']}  {gb(p['size'])}  {what}")
     lines.append(f"System firmware {chosen['system_fw']} ({chosen['iboot1']}) stays at that "
-                 f"version once macOS is gone; Aurora's startup firmware is {chosen['os_fw']}.")
+                 f"version once macOS is gone; {PRODUCT}'s startup firmware is {chosen['os_fw']}.")
     return "\n".join(lines)
 
 
@@ -421,7 +615,7 @@ def cmd_plan(a, owner=owner_state):
               "Or open the app instead with "
               f"'/Volumes/{system_name(layout['own'])}/aura' and choose Utilities → Remove macOS…. "
               "It refuses unless this installation's recovery account is a working owner. "
-              "Then start Aurora; it adds the space to Linux "
+              f"Then start {PRODUCT}; it adds the space to Linux "
               f"({gb(layout['macos']['size'])}).")
     print("\nDry run: nothing was changed.")
     return 0
@@ -727,6 +921,7 @@ def gpt_apply(entries, ss, ops, first_usable, last_usable):
     """The entry array after `ops`, each one of:
       ("move", uuid, start)   the entry's first and last LBA shifted to start
       ("add", start, size, type, name, uuid)   a new entry in the first free slot
+      ("extend", uuid, end)   the entry's last LBA set so it ends at byte `end`
       ("merge", new, old)     new's slot gets old's whole entry with new's first
                               LBA (old's GPT UUID, type, name, attributes, end);
                               old's slot is emptied
@@ -740,6 +935,11 @@ def gpt_apply(entries, ss, ops, first_usable, last_usable):
                 raise Refusal("A partition boundary isn't on a sector boundary.")
             first = op[2] // ss
             struct.pack_into("<QQ", out[i], 32, first, first + info["last"] - info["first"])
+        elif op[0] == "extend":
+            i = _slot(out, op[1])
+            if op[2] % ss or op[2] // ss <= entry_info(out[i])["first"]:
+                raise Refusal("A partition boundary isn't on a sector boundary.")
+            struct.pack_into("<Q", out[i], 40, op[2] // ss - 1)
         elif op[0] == "add":
             _, start, size, ptype, name, uid = op
             if start % ss or size % ss or size <= 0:
@@ -852,7 +1052,7 @@ def disk_io(disk):
     return FileIO(disk)
 
 
-def gpt_edit(disk, gpt, ops, check_kernel=True):
+def gpt_edit(disk, gpt, ops, check_kernel=True, before_store=None):
     """One edit of the table (gpt_apply), written to both copies, read back
     and compared: both copies must hold exactly the planned entry array and
     keep the header fields. Returns the new table as read_gpt sees it."""
@@ -868,6 +1068,8 @@ def gpt_edit(disk, gpt, ops, check_kernel=True):
             raise Refusal("The two copies of the partition table disagree about the disk; "
                           "nothing was changed.")
         want = gpt_apply(before["entries"], ss, ops, live["first"], live["last"])
+        if before_store is not None:
+            before_store()
         gpt_store(io, before, want)
         after = gpt_load(io, ss, size)
     finally:
@@ -1072,6 +1274,85 @@ def exclusive(node, what):
         os.close(fd)
 
 
+class Progress:
+    """Reports to the PROGRESS_ENV command. It is never waited for: while the
+    root is frozen a child that writes to it would not end until the thaw,
+    so a report is skipped while the one before it still runs."""
+
+    def __init__(self, clock=time.monotonic, start=subprocess.Popen, pause=time.sleep):
+        self.clock, self.start, self.pause = clock, start, pause
+        self.shown = None
+        self.child = None
+        self.last = None
+        self.meter = None
+
+    def say(self, percent, text, force=True, hold=0):
+        """With `hold`, the report is given that many seconds to be seen
+        (the last one before a restart): it waits for the report before it,
+        then for this one, and for the rest of the time."""
+        argv = shlex.split(os.environ.get(PROGRESS_ENV, ""))
+        if not argv:
+            return
+        now = self.clock()
+        if not force and self.last is not None and now - self.last < 1:
+            return
+        until = now + hold
+        while self.child is not None and self.child.poll() is None:
+            if self.clock() >= until:
+                return
+            self.pause(0.1)
+        self.last = now
+        try:
+            self.child = self.start(
+                argv + ["" if percent is None else str(percent), text],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError:
+            self.child = None
+        if hold:
+            self.pause(max(until - self.clock(), 0))
+
+    def measure(self, total, text, lo=0, hi=100):
+        """Until `done`, every chunk read from the disk counts toward `total`
+        bytes, shown between `lo` and `hi` percent with the time left."""
+        self.meter = {"total": max(total, 1), "at": 0, "text": text, "lo": lo, "hi": hi,
+                      "since": self.clock()}
+        self.shown = None
+        self.say(lo, text + ".")
+
+    def add(self, n):
+        m = self.meter
+        if m is None:
+            return
+        m["at"] = min(m["at"] + n, m["total"])
+        spent = self.clock() - m["since"]
+        left = ""
+        if spent >= 5 and m["at"]:
+            # The estimate wavers around each minute: it only goes down, unless
+            # the copy slowed by more than a minute.
+            minutes = int((m["total"] - m["at"]) * spent / m["at"]) // 60 + 1
+            if self.shown is None or minutes < self.shown or minutes > self.shown + 1:
+                self.shown = minutes
+            left = ", " + time_left(self.shown)
+        self.say(m["lo"] + (m["hi"] - m["lo"]) * m["at"] // m["total"],
+                 m["text"] + left + ".", force=False)
+
+    def done(self):
+        self.meter = None
+
+
+def time_left(minutes):
+    if minutes <= 1:
+        return "less than a minute left"
+    if minutes < 60:
+        return f"about {minutes} minutes left"
+    return f"about {minutes // 60} h {minutes % 60} min left"
+
+
+PROGRESS = Progress()
+KEEP_ON = "Don't turn off your Mac"
+
+
 class Direct:
     """Unbuffered (O_DIRECT) access to a block device, so what is read is
     what is on the disk, not a cached page."""
@@ -1093,6 +1374,7 @@ class Direct:
                     raise Refusal(f"Short read at byte {off + done}.")
                 yield done, mv
             done += k
+            PROGRESS.add(k)
 
     def read(self, off, n):
         out = bytearray()
@@ -1117,7 +1399,7 @@ class Direct:
             h.update(mv)
         return h.hexdigest()
 
-    def copy(self, src, dst, n):
+    def copy(self, src, dst, n, progress=False):
         if dst < src + n and src < dst + n:
             raise Refusal("The copy would overlap the partition it copies; nothing was changed.")
         h = hashlib.sha256()
@@ -1125,6 +1407,8 @@ class Direct:
             h.update(mv)
             if os.pwritev(self.fd, [mv], dst + done) != len(mv):
                 raise Refusal(f"Short write at byte {dst + done}.")
+            if progress and done and done % (4 << 30) == 0:
+                print(f"  copied {gb(done)} of {gb(n)}", flush=True)
         os.fsync(self.fd)
         return h.hexdigest()
 
@@ -1283,13 +1567,220 @@ def migrate_problem(root, disk, gpt, old, new_size):
     return None
 
 
-def plan_lines(plan):
+def crypt_need(crypt, fs_size, part_size):
+    """How much of the root partition, from its start, holds the LUKS header
+    and the encrypted file system (to the next 4096 bytes, a whole number
+    of sectors on every disk)."""
+    return min(align_up(crypt["offset"] + fs_size, 4096), part_size)
+
+
+def crypt_fs_room(crypt, hole):
+    """The largest file system whose ciphertext, after the LUKS header, fits
+    in `hole` bytes."""
+    return max(0, (hole - crypt["offset"]) // MIB * MIB)
+
+
+def crypt_problem(root, crypt, part, hole):
+    """Why an encrypted root can't be moved into `hole` bytes before it, or
+    None. The partition keeps its table entry (GPT UUID, number, name), so
+    nothing that names it has to change."""
+    devs = btrfs_devs(root)
+    if len(devs) != 1 or devs[0]["path"] != crypt["node"]:
+        return "the btrfs root isn't on exactly the one encrypted volume"
+    if os.path.realpath(crypt["part"]) != os.path.realpath(part["node"]):
+        return f"the encrypted volume is on {crypt['part']}, not on {part['node']}"
+    if crypt["offset"] + crypt["length"] > part["size"]:
+        return "the encrypted volume is bigger than its partition"
+    try:
+        with open("/proc/swaps") as f:
+            swaps = f.read()
+    except OSError:
+        swaps = ""
+    # Swap is written below the file system, so a freeze doesn't stop it.
+    problem = swap_problem(swaps, file_device, {crypt["node"]})
+    if problem:
+        return problem
+    if not root_fits(devs[0]["used"], crypt_fs_room(crypt, hole)):
+        return (f"the root holds {gb(devs[0]['used'])} and the space macOS had is {gb(hole)}, "
+                "too little to copy it there")
+    return None
+
+
+@contextlib.contextmanager
+def frozen(root):
+    """The file system at `root` frozen (FIFREEZE): all of it is on the disk
+    and nothing more is written until it is thawed. Thaws on the way out
+    unless the caller is about to write the GPT, after which even a failed
+    write or readback may have switched the root and requires a restart."""
+    fd = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
+    mask = None
+
+    def stop(signum, frame):
+        raise SystemExit(1)
+
+    def switching():
+        nonlocal mask
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK,
+                                      (signal.SIGTERM, signal.SIGINT, signal.SIGHUP))
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        try:
+            fcntl.ioctl(fd, FIFREEZE, 0)
+        except OSError as e:
+            raise Refusal(f"Couldn't freeze the root file system ({e}); nothing was changed.")
+        try:
+            yield switching
+        finally:
+            if mask is None:
+                thaw(fd)
+            else:
+                restart_now()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        os.close(fd)
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def thaw(fd):
+    try:
+        fcntl.ioctl(fd, FITHAW, 0)
+        return True
+    except OSError:
+        return False  # wasn't frozen
+
+
+def restart_now():
+    """Restarts the machine at once, with no sync and no shutdown: the root
+    is frozen with all of it on the disk, and whatever would be written to
+    it now would go to the place the partition table no longer names. Never
+    returns, so the root is never thawed there; if the restart doesn't come,
+    the start stops here and a power cycle starts from the new place."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()
+    while True:
+        with contextlib.suppress(OSError):
+            run(["systemctl", "reboot", "--force", "--force"], check=False)
+        time.sleep(30)
+        try:
+            with open("/proc/sysrq-trigger", "w") as f:
+                f.write("b")
+        except OSError:
+            pass
+        time.sleep(30)
+        print("The restart didn't happen; turn the Mac off and on with the power button.",
+              flush=True)
+
+
+def crypt_move(a, disk, gpt, plan, crypt, note):
+    """Moves an encrypted root to the start of the space macOS had, as it is
+    on the disk: the root is frozen, the part of its partition that holds
+    the LUKS header and the encrypted file system is copied and both copies
+    are checked, then one table write points the partition's entry at the
+    copy and lets it end where it ended before. No key is needed and none
+    is touched. Until that write the old place is the live one. The kernel
+    can't follow while the volume is open, so the machine restarts at once;
+    the volume then opens over the whole partition and `claim` grows the
+    file system. Raises TooBig when the file system doesn't fit yet."""
+    old, new = plan["root"], plan["newRoot"]
+    part = next((p for p in gpt["parts"] if p["uuid"] == old["uuid"]), None)
+    if part is None or part["start"] != old["start"] \
+            or part["start"] + part["size"] != old["end"]:
+        raise Refusal("The root partition isn't where the plan has it; nothing was changed.")
+    require_geometry(disk, part)
+    problem = crypt_problem(a.root, crypt, part, new["size"])
+    if problem:
+        raise Refusal(f"The encrypted root can't be moved: {problem}. The space macOS had "
+                      "stays free.")
+    testing = bool(os.environ.get(TEST_NO_RESTART))
+    if not a.reboot_on_stale and not testing:
+        raise Refusal("An encrypted root is moved only at start "
+                      "(aurora-whole-disk-move.service), because the Mac has to restart right "
+                      "after; restart.")
+    note("moving-root")
+    PROGRESS.say(a.progress_from, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}.")
+    with frozen(a.root) as switching:
+        fs = btrfs_devs(a.root)[0]
+        need = crypt_need(crypt, fs["size"], part["size"])
+        if need > new["size"]:
+            raise TooBig(f"The encrypted root ({gb(need)}) is bigger than the space macOS had "
+                         f"({gb(new['size'])}).")
+        print(f"Copying the encrypted root ({gb(need)}) to byte {new['start']}; the root file "
+              "system is frozen meanwhile.", flush=True)
+        with disk_locked(disk):
+            dev = Direct(disk, write=True)
+            # One copy and two reads to compare them: three passes over `need`.
+            PROGRESS.measure(3 * need, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}",
+                             lo=a.progress_from)
+            try:
+                src_sum = dev.copy(part["start"], new["start"], need, progress=True)
+                test_stop("copied-root")
+                dst_sum = dev.sha256(new["start"], need)
+                again = dev.sha256(part["start"], need)
+            finally:
+                PROGRESS.done()
+                dev.close()
+            if not src_sum == dst_sum == again:
+                raise Refusal(f"The copy of the encrypted root doesn't match it (sha256 {src_sum} "
+                              f"/ {dst_sum} / {again}); nothing was switched.")
+            after = gpt_edit(disk, gpt, [("move", old["uuid"], new["start"]),
+                                         ("extend", old["uuid"], old["end"])],
+                             before_store=None if testing else switching)
+        test_stop("table-root")
+        moved = next(p for p in after["parts"] if p["uuid"] == old["uuid"])
+        if (moved["start"], moved["start"] + moved["size"]) != (new["start"], old["end"]):
+            raise Refusal("The partition table didn't come out as planned; stop and check "
+                          f"`sfdisk -l {disk}`.")
+        try:
+            note("moved-root", rootSha256=dst_sum, rootCopied=need)
+        except (Refusal, OSError) as e:
+            print(f"Couldn't record the root move: {e}", file=sys.stderr)
+        print(f"Moved the encrypted root to byte {new['start']} (sha256 {dst_sum}). Restarting "
+              "so it is opened from there; the file system grows after that.", flush=True)
+        PROGRESS.say(100, "Restarting to finish.", hold=3)
+    return 3
+
+
+def crypt_prepare(a, st, crypt, note):
+    """The claim service's part for an encrypted root that wasn't moved at
+    start: makes the file system small enough for the move when it isn't."""
+    part, hole = st["old"], st["size"]
+    problem = crypt_problem(a.root, crypt, part, hole)
+    if problem:
+        raise Refusal(f"The encrypted root can't be moved: {problem}. The space macOS had "
+                      "stays free.")
+    fs = btrfs_devs(a.root)[0]
+    if crypt_need(crypt, fs["size"], part["size"]) > hole:
+        target = crypt_fs_room(crypt, hole)
+        print(f"Makes the root file system smaller for now ({gb(fs['size'])} -> {gb(target)}) so "
+              "its encrypted partition fits into the space macOS had; this can take a while.",
+              flush=True)
+        note("root-shrinking", shrinkTo=target)
+        PROGRESS.say(None, f"Making room to move {PRODUCT}. {KEEP_ON}.")
+        run(["btrfs", "filesystem", "resize", f"{fs['devid']}:{target}", a.root])
+        got = btrfs_devs(a.root)[0]["size"]
+        if got > target:
+            raise Refusal(f"btrfs is {got} bytes, not {target}; nothing more was changed.")
+        note("root-shrunk")
+    print("Restart: the encrypted root moves into the space macOS had at the next start "
+          "(aurora-whole-disk-move.service) and grows to the whole of it after that.")
+    return 0
+
+
+def plan_lines(plan, crypt=None):
     out = []
     for k in MOVED:
         m = plan["moves"][k]
         out.append(f"  {MOVE_NAMES[k]} {m['uuid']} ({gb(m['size'])}): byte {m['from']} -> "
                    f"{m['to']}")
     r, n = plan["root"], plan["newRoot"]
+    if crypt:
+        out.append(f"  root: the encrypted partition {r['uuid']} is copied as it is to byte "
+                   f"{n['start']} and then reaches from there to byte {r['end']} (same GPT "
+                   "UUID, no key needed)")
+        return out
     out.append(f"  root: btrfs moves to a new partition at byte {n['start']}, which then takes "
                f"the old root's place up to byte {r['end']} and its GPT UUID {r['uuid']}")
     return out
@@ -1344,17 +1835,19 @@ def stale_parts(disk, gpt, uuids):
 
 def move_gate(gpt, chosen):
     """True when a free extent of at least 1 GiB ends at a partition up to
-    the one after the ESP: only then can a move be due, and only then is the
+    the second after the ESP (the root, once /boot is moved: an encrypted
+    root moves here too): only then can a move be due, and only then is the
     ESP mounted to look for Recovery's record."""
     parts = gpt["parts"]
     i = next((i for i, p in enumerate(parts) if p["uuid"] == chosen["esp"]), None)
     if i is None:
         return False
-    ends = {p["start"] for p in parts[:i + 2]}
+    ends = {p["start"] for p in parts[:i + 3]}
     return any(s + n in ends and n >= MIN_CLAIM for s, n in free_extents(gpt))
 
 
 def cmd_move(a):
+    a.progress_from = 0
     chosen = read_chosen(a.chosen)
     run(["udevadm", "settle", "--timeout=30"], check=False)
     disk = a.disk or disk_of(chosen["esp"])
@@ -1391,19 +1884,56 @@ def cmd_move(a):
         print("The space macOS had was already added.")
         return 0
     started = False
+    crypt = None
+    otherwise = "aurora-whole-disk-claim.service adds the space macOS had as a second device " \
+        "of the root instead."
+    rec = dict(record)
+    rec.update(v2 or {})
+
+    def note(phase, **kw):
+        # The record lives on the ESP; it is written only while the ESP isn't
+        # being copied, and the GPT, not the record, says which copy is live.
+        rec.update(kw, phase=phase)
+        node = next(p["node"] for p in gpt["parts"] if p["uuid"] == chosen["esp"])
+        with esp_mounted(node, a.run_dir, write=True) as esp:
+            write_atomic(os.path.join(esp, DONE), rec)
+
+    def move_root():
+        try:
+            return crypt_move(a, disk, gpt, rec["v2"], crypt, note)
+        except TooBig as e:
+            print(f"{e} aurora-whole-disk-claim.service makes the file system smaller first; "
+                  "the root moves at the start after that.")
+            return 0
+
     try:
-        devs = root_devices(a.root, disk)
+        crypt = root_crypt(a.root)
+        if crypt:
+            # Never a second, unencrypted device beside an encrypted root.
+            otherwise = "The space macOS had stays free."
+        devs = root_devices(a.root, disk, crypt)
         st = v2_stage(gpt, chosen, record, v2, devs)
         started = st["stage"] != "initial"
+        if crypt and st["stage"] == "root-create":
+            rec["v2"] = st["plan"]
+            print("Moves this installation's encrypted root into the space macOS had:")
+            print(plan_lines(st["plan"], crypt)[-1], flush=True)
+            if a.dry_run:
+                print("Dry run: nothing was changed.")
+                return 0
+            if not a.yes and input("Type 'move' to continue: ").strip() != "move":
+                print("Nothing was changed.")
+                return 1
+            return move_root()
         if st["stage"] not in ("initial", "move"):
             print("The partitions were already moved; aurora-whole-disk-claim.service "
                   "finishes the claim.")
             return 0
         plan = st["plan"]
         if not started:
-            problem = migrate_problem(a.root, disk, gpt, next(
-                p for p in gpt["parts"] if p["uuid"] == plan["root"]["uuid"]),
-                plan["newRoot"]["size"])
+            root_part = next(p for p in gpt["parts"] if p["uuid"] == plan["root"]["uuid"])
+            problem = crypt_problem(a.root, crypt, root_part, plan["newRoot"]["size"]) if crypt \
+                else migrate_problem(a.root, disk, gpt, root_part, plan["newRoot"]["size"])
             if problem:
                 raise Refusal(f"The root can't be moved onto one partition: {problem}.")
             for k in MOVED:
@@ -1413,12 +1943,11 @@ def cmd_move(a):
     except Refusal as e:
         if started or (v2 is not None and v2.get("phase") != "moving-stub"):
             raise  # a claim under way: never fall back, fail where it shows
-        print(f"The partitions stay where they are: {e} aurora-whole-disk-claim.service adds "
-              "the space macOS had as a second device of the root instead.")
+        print(f"The partitions stay where they are: {e} {otherwise}")
         return 0
     print("Moves this installation's partitions into the space macOS had, one after another "
           "(each is copied and checked before its partition table entry moves):")
-    print("\n".join(plan_lines(plan)), flush=True)
+    print("\n".join(plan_lines(plan, crypt)), flush=True)
     if a.dry_run:
         print("Dry run: nothing was changed.")
         return 0
@@ -1426,20 +1955,16 @@ def cmd_move(a):
         if input("Type 'move' to continue: ").strip() != "move":
             print("Nothing was changed.")
             return 1
-    rec = dict(record)
-    rec.update(v2 or {})
     rec["v2"] = plan
 
-    def note(phase):
-        # The record lives on the ESP; it is written only while the ESP isn't
-        # being copied, and the GPT, not the record, says which copy is live.
-        rec["phase"] = phase
-        node = next(p["node"] for p in gpt["parts"] if p["uuid"] == chosen["esp"])
-        with esp_mounted(node, a.run_dir, write=True) as esp:
-            write_atomic(os.path.join(esp, DONE), rec)
-
+    todo = MOVED[MOVED.index(st["next"]):]
+    # With an encrypted root next, the small partitions take the bar's first tenth.
+    a.progress_from = 10 if crypt else 0
+    PROGRESS.measure(3 * sum(plan["moves"][k]["size"] for k in todo),
+                     f"Moving {PRODUCT}'s startup files. {KEEP_ON}",
+                     hi=10 if crypt else 100)
     try:
-        for k in MOVED[MOVED.index(st["next"]):]:
+        for k in todo:
             note(f"moving-{k}")
             started = True
             part = next(p for p in gpt["parts"] if p["uuid"] == plan["moves"][k]["uuid"])
@@ -1447,7 +1972,9 @@ def cmd_move(a):
             rec.setdefault("sha256", {})[k] = digest
             note(f"moved-{k}")
             test_stop(f"moved-{k}")
+        PROGRESS.done()
     except Exception as e:
+        PROGRESS.done()
         now = read_gpt(disk)
         stale = stale_parts(disk, now, {m["uuid"] for m in plan["moves"].values()})
         if stale:
@@ -1469,11 +1996,15 @@ def cmd_move(a):
         if any(p["uuid"] == plan["moves"][k]["uuid"] and p["start"] == plan["moves"][k]["to"]
                for k in MOVED for p in now["parts"]):
             raise
-        print(f"The partitions stay where they are: {e} aurora-whole-disk-claim.service adds "
-              "the space macOS had as a second device of the root instead.")
+        print(f"The partitions stay where they are: {e} {otherwise}")
         return 0
+    if crypt:
+        print("Moved the startup container, the EFI partition and /boot; the encrypted root "
+              "is next.", flush=True)
+        return move_root()
     print("Moved the startup container, the EFI partition and /boot; "
           "aurora-whole-disk-claim.service moves the root next.")
+    PROGRESS.say(None, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}.")
     return 0
 
 
@@ -1488,7 +2019,7 @@ def claim_root(a, disk, chosen, record, v2, st, done_path, path):
         write_atomic(done_path, rec)
 
     print("Finishes moving the root into the space macOS had:")
-    print("\n".join(plan_lines(st["plan"])))
+    print("\n".join(plan_lines(st["plan"], a.crypt)))
     if a.dry_run:
         print(f"Next step: {st['stage']}.\nDry run: nothing was changed.")
         return 0
@@ -1512,6 +2043,8 @@ def claim_root(a, disk, chosen, record, v2, st, done_path, path):
         require_geometry(disk, part)
     for _ in range(8):
         stage = st["stage"]
+        if stage == "root-create" and a.crypt:
+            return crypt_prepare(a, st, a.crypt, note)
         if stage == "root-create":
             problem = migrate_problem(a.root, disk, gpt, st["old"], st["size"])
             if problem:
@@ -1539,6 +2072,7 @@ def claim_root(a, disk, chosen, record, v2, st, done_path, path):
             print(f"Moving the root file system from {st['old']['node']} to {st['new']['node']} "
                   "(btrfs device remove; this takes a while, and continues after a restart).",
                   flush=True)
+            PROGRESS.say(None, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}.")
             argv = ["btrfs", "device", "remove", st["old"]["node"], a.root]
             if os.environ.get(TEST_STOP) == "fail-remove":
                 argv = ["sh", "-c", "echo 'test: device remove fails' >&2; exit 1"]
@@ -1596,21 +2130,29 @@ def claim_root(a, disk, chosen, record, v2, st, done_path, path):
             require_geometry(disk, root)
             run(["udevadm", "trigger", "--action=change", root["node"]], check=False)
             run(["udevadm", "settle", "--timeout=30"], check=False)
-            dev = next((d for d in btrfs_devs(a.root) if d["path"] == os.path.realpath(root["node"])),
-                       None)
+            on, room = os.path.realpath(root["node"]), root["size"]
+            if a.crypt:
+                on, room = a.crypt["node"], root["size"] - a.crypt["offset"]
+                if a.crypt["length"] < room - MIB:
+                    raise Refusal("The encrypted volume doesn't reach the end of its partition "
+                                  "(opened before the partition grew, or a fixed size in its "
+                                  "header); after a restart the file system grows, or run "
+                                  f"`cryptsetup resize {a.crypt['name']}`.")
+            dev = next((d for d in btrfs_devs(a.root) if d["path"] == on), None)
             if dev is None:
-                raise Refusal(f"btrfs doesn't list {root['node']}.")
+                raise Refusal(f"btrfs doesn't list {on}.")
+            PROGRESS.say(None, f"Growing {PRODUCT} to fill the disk.")
             run(["btrfs", "filesystem", "resize", f"{dev['devid']}:max", a.root])
             got = next(d for d in btrfs_devs(a.root) if d["devid"] == dev["devid"])["size"]
-            if got < root["size"] - MIB:
-                raise Refusal(f"btrfs grew to {got} bytes, not {root['size']}.")
+            if got < room - MIB:
+                raise Refusal(f"btrfs grew to {got} bytes, not {room}.")
             return claim_done(rec, root, st["plan"]["newRoot"]["size"], "one-root", done_path, path)
         elif stage == "finish":
             new = st["new"]
             return claim_done(rec, new, new["size"], "two-devices", done_path, path)
         gpt = read_gpt(disk)
         kernel_sync(disk, gpt)
-        st = v2_stage(gpt, chosen, record, rec, root_devices(a.root, disk))
+        st = v2_stage(gpt, chosen, record, rec, root_devices(a.root, disk, a.crypt))
     raise Refusal("The claim didn't finish; run `sudo aurora-whole-disk claim` again.")
 
 
@@ -1632,6 +2174,7 @@ def cmd_claim(a):
     path, done_path = os.path.join(esp, RECORD), os.path.join(esp, DONE)
     disk = a.disk or disk_of(chosen["esp"])
     done = read_record(done_path) if os.path.exists(done_path) else None
+    a.crypt = root_crypt(a.root)
     unfinished = None
     if isinstance(done, dict) and done.get("phase", "claimed") != "claimed":
         unfinished, done = done, None  # a one-root claim under way: see below
@@ -1645,7 +2188,7 @@ def cmd_claim(a):
         if os.path.exists(path):
             # Stopped between writing claimed.json and removing removed.json.
             node = done.get("claimedNode") if isinstance(done, dict) else None
-            if not node or node not in root_devices(a.root, disk):
+            if not node or node not in root_devices(a.root, disk, a.crypt):
                 raise Refusal(f"{DONE} and {RECORD} are both on the EFI partition but the claimed "
                               "partition isn't in the root file system; nothing was changed.")
             if not a.dry_run:
@@ -1657,7 +2200,7 @@ def cmd_claim(a):
         return 0
     record = read_record(path)
     gpt = read_gpt(disk)
-    devs = root_devices(a.root, disk)
+    devs = root_devices(a.root, disk, a.crypt)
     v2 = unfinished if isinstance(unfinished, dict) and isinstance(unfinished.get("v2"), dict) \
         and unfinished.get("removedPartitionUUID") == record.get("removedPartitionUUID") else None
     try:
@@ -1669,6 +2212,13 @@ def cmd_claim(a):
                       "at the next start (aurora-whole-disk-move.service). Restart.")
     if st and st["stage"] != "initial":
         return claim_root(a, disk, chosen, record, v2, st, done_path, path)
+    if a.crypt:
+        # Adding the freed space as a partition of its own would put data
+        # beside the encrypted volume, unencrypted.
+        raise Refusal("The root is encrypted, so the space macOS had is only added by moving "
+                      "the encrypted partition into it at start (aurora-whole-disk-move.service)"
+                      + (f", and that isn't possible: {why}" if why else "; restart.")
+                      + " The freed space stays free.")
     try:
         _, start, size, resume = claim_plan(gpt, chosen, record)
     except Refusal:
@@ -1725,6 +2275,54 @@ def cmd_claim(a):
     return 0
 
 
+def cmd_thaw(a):
+    """Thaws the root if a `move` that was killed left it frozen. When the
+    kill came after the table switch, the kernel still has the root at the
+    old place: then it restarts instead, as the move would have."""
+    try:
+        chosen = read_chosen(a.chosen)
+        disk = a.disk or disk_of(chosen["esp"])
+        gpt = read_gpt(disk)
+        crypt = root_crypt(a.root)
+        if crypt:
+            node = os.path.realpath(crypt["part"])
+            part = next((p for p in gpt["parts"] if p["node"] == node), None)
+            if part is None:
+                raise Refusal(f"{node} isn't in the partition table of {disk}.")
+            stale = stale_parts(disk, gpt, {part["uuid"]})
+        else:
+            root_devices(a.root)
+            stale = []
+    except (Refusal, OSError, ValueError) as e:
+        raise Refusal(f"Couldn't verify it is safe to thaw the root file system ({e}); restart.")
+    if stale and not os.environ.get(TEST_NO_RESTART):
+        try:
+            print("The encrypted root was moved; restarting so it is opened from the new place.",
+                  flush=True)
+        finally:
+            restart_now()
+        return 3
+    fd = os.open(a.root, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if thaw(fd):
+            print("Thawed the root file system.")
+    finally:
+        os.close(fd)
+    return 0
+
+
+REMOVE_MACOS_ENABLED = False
+DISABLED_ISSUE_URL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
+DISABLED_MESSAGE = (
+    f"Remove macOS is temporarily disabled: see issue #423 ({DISABLED_ISSUE_URL})."
+)
+
+
+def require_enabled():
+    if not REMOVE_MACOS_ENABLED:
+        raise Refusal(DISABLED_MESSAGE)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-whole-disk", description=__doc__.split("\n")[0])
     ap.add_argument("--chosen", default="/proc/device-tree/chosen", help=argparse.SUPPRESS)
@@ -1744,9 +2342,12 @@ def main(argv=None):
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--yes", action="store_true", help="don't ask (the boot-time service)")
     c.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    t = sub.add_parser("thaw", help=argparse.SUPPRESS)  # the move unit's ExecStopPost
+    t.add_argument("--root", default="/", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
-        return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim}[a.cmd](a)
+        require_enabled()
+        return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
     except Refusal as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 2

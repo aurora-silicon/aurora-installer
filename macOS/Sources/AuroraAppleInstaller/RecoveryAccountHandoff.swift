@@ -103,7 +103,9 @@
       try RecoveryFileTransaction.flushDirectory(state)
     }
 
-    static func updateRecoveryApp(for target: RecoveryAccountTarget) throws {
+    static func updateRecoveryApp(
+      for target: RecoveryAccountTarget, resumeAccount: Bool = false
+    ) throws {
       let source = URL(fileURLWithPath: InstallerProductIdentity.installedRecoveryTemplateDirectory)
         .appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName)
       let fm = FileManager.default
@@ -187,10 +189,9 @@
         try RecoveryFileTransaction.flushDirectory(backup.deletingLastPathComponent())
         try fm.moveItem(at: candidate, to: destination)
         try RecoveryFileTransaction.flushDirectory(system)
-        let receipt = system.appendingPathComponent("Aurora/Recovery/State/installation.json")
-        if let bytes = try? RecoveryAccountInstaller.protectedRead(receipt, limit: 65536),
-          let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-          value["recoveryAccountDeferred"] as? Bool == true
+        if try shouldRestoreLauncher(
+          system: system, resumeAccount: resumeAccount,
+          authorized: { RecoveryAccountInstaller.canResumeAccount(system: system, target: target) })
         {
           let saved = try RecoveryAccountInstaller.protectedRead(
             system.appendingPathComponent("IAPhysicalMedia-disabled.plist"), limit: 65536)
@@ -198,7 +199,7 @@
             let launch = try PropertyListSerialization.propertyList(from: saved, format: nil)
               as? [String: Any],
             launch["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
-          else { throw AccountSetupFailure("The deferred Recovery launcher is unavailable.") }
+          else { throw AccountSetupFailure("The saved Recovery launcher is unavailable.") }
           try RecoveryFileTransaction.write(
             saved, to: system.appendingPathComponent(".IAPhysicalMedia"))
         }
@@ -408,9 +409,7 @@
           do {
             try requireLivePartitions(evidence: evidence, listing: listing)
           } catch { continue }
-          // Recovery already finished this installation. Skipping the optional
-          // recovery account there defers it; that is not an unfinished handoff,
-          // so leave the installation to the existing-install options.
+          // Leave completed and deferred installs to the existing-install options.
           if binding == nil, finished(current) { continue }
           found.append(
             CompletedRecoveryInstallation(
@@ -427,28 +426,62 @@
       return found.first
     }
 
-    /// Recovery has finished when its receipt says so, no startup setup is
-    /// pending and the Finish Installation launcher is no longer active.
+    /// An installed receipt can precede account finalization in paired Recovery.
     static func recoveryFinished(_ target: RecoveryAccountTarget) -> Bool {
       guard let info = try? AccountNativeCommand.disk(target.systemUUID),
         (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
         let mount = info["MountPoint"] as? String, !mount.isEmpty
       else { return false }
-      return recoveryFinished(system: URL(fileURLWithPath: mount, isDirectory: true))
+      let system = URL(fileURLWithPath: mount, isDirectory: true)
+      return recoveryFinished(
+        system: system,
+        authorized: { RecoveryAccountInstaller.canResumeAccount(system: system, target: target) })
+    }
+
+    static func launcherInactive(system: URL) -> Bool {
+      let fm = FileManager.default
+      let pending = system.appendingPathComponent("Aurora/Recovery/State/installation.pending.json")
+      return !fm.fileExists(atPath: pending.path)
+        && !fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path)
+    }
+
+    static func needsAccountResume(
+      receipt: [String: Any], authorized: () -> Bool
+    ) -> Bool {
+      return receipt["status"] as? String == "installed"
+        && receipt["recoveryAccountRequired"] as? Bool == true
+        && receipt["recoveryAccountDeferred"] as? Bool != true
+        && authorized()
+    }
+
+    static func shouldRestoreLauncher(
+      system: URL, resumeAccount: Bool, authorized: () -> Bool,
+      read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
+    ) throws -> Bool {
+      let receipt = system.appendingPathComponent("Aurora/Recovery/State/installation.json")
+      let bytes = try? read(receipt, 65536)
+      let value = bytes.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      // Preserve the existing explicit setup route for deferred accounts.
+      if value?["recoveryAccountDeferred"] as? Bool == true { return true }
+      guard resumeAccount, launcherInactive(system: system) else { return false }
+      // A successful handoff permits shutdown. Roll back if authorization changed.
+      guard let value, needsAccountResume(receipt: value, authorized: authorized) else {
+        throw AccountSetupFailure("The Recovery account changed. Reopen this installer.")
+      }
+      return true
     }
 
     static func recoveryFinished(
-      system: URL,
+      system: URL, authorized: () -> Bool,
       read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
     ) -> Bool {
-      let fm = FileManager.default
       let state = system.appendingPathComponent("Aurora/Recovery/State")
-      guard !fm.fileExists(atPath: system.appendingPathComponent(".IAPhysicalMedia").path),
-        !fm.fileExists(atPath: state.appendingPathComponent("installation.pending.json").path),
+      guard launcherInactive(system: system),
         let bytes = try? read(state.appendingPathComponent("installation.json"), 65536),
         let receipt = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
       else { return false }
       return receipt["status"] as? String == "installed"
+        && !needsAccountResume(receipt: receipt, authorized: authorized)
     }
 
     static func partitionList() throws -> [String: Any] {

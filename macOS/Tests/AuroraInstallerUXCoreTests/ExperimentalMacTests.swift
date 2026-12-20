@@ -6,10 +6,12 @@
   final class ExperimentalMacTests: XCTestCase {
     func testExperimentalBoardsAreMarkedAndOthersAreNot() {
       let experimental = [
-        "j575d", "j614s", "j604", "j623", "j624", "j715", "j773g", "j614c", "j773s", "j575c",
-        "j616c", "j516s", "j813", "j873g", "j704", "j815", "j804", "j833ct", "j714c", "j714s",
-        "j716c", "j716s", "j775c", "j775d", "j873s", "k114c", "k114s", "k116c", "k116s",
-        "j415", "j493",
+        "j180d", "j293", "j314c", "j314s", "j316c", "j316s", "j375c", "j375d", "j414c", "j414s",
+        "j415", "j416c", "j416s", "j433", "j434", "j456", "j457", "j474s", "j475c", "j475d",
+        "j493", "j504", "j514c", "j514m", "j516c", "j516m", "j516s", "j575c", "j575d", "j604",
+        "j613", "j614c", "j614s", "j616c", "j623", "j624", "j704", "j714c", "j714s", "j715",
+        "j716c", "j716s", "j773g", "j773s", "j775c", "j775d", "j804", "j813", "j815", "j833ct",
+        "j873g", "j873s", "k114c", "k114s", "k116c", "k116s",
       ]
       for board in experimental {
         XCTAssertTrue(ExperimentalMac.isExperimental("apple," + board), board)
@@ -17,8 +19,7 @@
       }
       XCTAssertEqual(ExperimentalMac.boards.count, experimental.count)
       let others = [
-        "j274", "j413", "j473", "j616s", "j713", "j700", "j314s", "j316s", "j314c", "j316c",
-        "j375c", "j375d",
+        "j274", "j313", "j413", "j473", "j514s", "j615", "j616s", "j700", "j713",
       ]
       for board in others {
         XCTAssertFalse(ExperimentalMac.isExperimental("apple," + board), board)

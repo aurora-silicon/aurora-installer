@@ -18,8 +18,8 @@ The generated `Aurora Installer.app` contains:
 - the SwiftUI application in `Contents/MacOS`;
 - the separately signed auxiliary decoder in `Contents/Helpers`, under its own fixed identifier;
 - the root helper in `Contents/Library/LaunchServices`, named by its label, with its Info.plist (carrying the build number it reports and the app it accepts) and, for builds with a real signing identity, its launchd job linked into `__TEXT` sections;
-- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity;
-- the launch-daemon property list the fallback installer package derives its system daemon from, in `Contents/Library/LaunchDaemons`, pointing at the same helper; every package installs a copy of that helper in `/Library/PrivilegedHelperTools` and points its system daemon there, never into `/Applications`;
+- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity; signed builds never bundle `Contents/Library/LaunchDaemons`, so macOS shows no "Background Items Added" notification;
+- for ad-hoc local developer builds only, a launch-daemon property list in `Contents/Library/LaunchDaemons` that `build-developer-pkg.sh` derives its unsigned test daemon from (always installing its helper copy in `/Library/PrivilegedHelperTools`, never pointing into `/Applications`);
 - the immutable release descriptor and Ed25519 trust root in
   `Contents/Resources/Release`;
 - the native Recovery template in `Contents/Resources/RecoveryTemplate`.

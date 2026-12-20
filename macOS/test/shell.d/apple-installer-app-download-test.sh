@@ -74,4 +74,15 @@ mkdir -p "$other/Contents"
 if AURORA_DOWNLOAD_ZIP_UNSTAPLED=1 "$ROOT/Packaging/make-download-zip.sh" "$other" "$test_tmp/other.zip" >/dev/null 2>&1; then
   fail "only the installer app is packaged"
 fi
-pass "the download zip holds exactly the installer app"
+with_daemon="$test_tmp/daemon-check/$INSTALLER_APP_NAME.app"
+mkdir -p "$with_daemon/Contents/MacOS" "$with_daemon/Contents/Library/LaunchServices" "$with_daemon/Contents/Library/LaunchDaemons"
+printf 'app\n' >"$with_daemon/Contents/MacOS/app"
+printf 'helper\n' >"$with_daemon/Contents/Library/LaunchServices/$helper_id"
+printf '<plist/>\n' >"$with_daemon/Contents/Library/LaunchDaemons/$helper_id.plist"
+if AURORA_DOWNLOAD_ZIP_UNSTAPLED=1 "$ROOT/Packaging/make-download-zip.sh" "$with_daemon" "$test_tmp/with-daemon.zip" >/dev/null 2>&1; then
+  fail "a download app carrying Contents/Library/LaunchDaemons is rejected"
+fi
+[[ ! -e $test_tmp/with-daemon.zip ]] || fail "no zip is left behind for an app with LaunchDaemons"
+grep -Fq 'Contents/Library/LaunchDaemons' "$ROOT/Packaging/notarize-app.sh" ||
+  fail "notarize-app.sh refuses signed apps bundling Contents/Library/LaunchDaemons"
+pass "the download zip holds exactly the installer app without LaunchDaemons"

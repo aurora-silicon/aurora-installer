@@ -329,11 +329,15 @@ public enum ProResInitFirmware {
       var offsets = Set<UInt64>()
       var blockMissing = false
       for part in block.parts {
-        let (applied, tables) =
-          try part.resolved
-          ? resolved(
+        let applied: Int
+        let tables: [(UInt64, [Row])]
+        if part.resolved {
+          (applied, tables) = try resolved(
             image, part, figs, chipID: chipID, block: block.label, knownBase: collectionBase)
-          : candidates(image, part, figs, soc: profile.soc, knownBase: collectionBase)
+        } else {
+          (applied, tables) = try candidates(
+            image, part, figs, soc: profile.soc, knownBase: collectionBase)
+        }
         selectors += applied
         if applied == 0 {
           blockMissing = true

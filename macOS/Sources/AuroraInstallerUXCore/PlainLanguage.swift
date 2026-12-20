@@ -157,6 +157,12 @@
     /// System Settings → General → Software Update.
     public static let softwareUpdateSettingsURL = URL(
       string: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension")!
+    public static let openDateAndTime = "Open Date & Time"
+    /// System Settings → General → Date & Time.
+    public static let dateTimeSettingsURL = URL(
+      string: "x-apple.systempreferences:com.apple.Date-Time-Settings.extension")!
+    public static let certificateDateFailureHeadline = "Couldn’t verify a secure connection"
+    public static let catalogDateFailureHeadline = "Couldn’t verify the release list for this date"
     public static let helperBeingReplacedHeadline = "The installation service is being updated"
     public static let helperBeingReplacedDetail =
       "Another copy of the installer is updating the service. The disk wasn’t changed. Try again in a moment."
@@ -435,10 +441,10 @@
     public static let doneHeadline = "Aurora is installed"
     public static let startOver = "Start over"
     public static let downloadInstaller = "Download installer"
-    public static let rcBadge = "Release candidate"
+    public static let rcBadge = "Beta"
     public static let channelMenuTitle = "Release channel"
     public static let channelStable = "Stable"
-    public static let channelRC = "Release candidate"
+    public static let channelRC = "Beta"
     public static let channelNightly = "Nightly"
     public static let channelEdge = "Edge"
     public static let channelEdgeNotPublished = "No release"
@@ -454,9 +460,9 @@
     public static let developerModeBadge = "Developer mode"
     public static let developerModeLeave = "Turn off"
     public static let developerModeBadgeHelp =
-      "Shows Edge, release candidates and other expert options. Press Command-D to turn it off."
+      "Shows expert options such as macOS stub overrides. Press Command-D to turn it off."
     public static let developerModeOnLog =
-      "Developer mode is on. Edge, release candidates and expert options are shown."
+      "Developer mode is on. Expert options are shown."
     public static let developerModeOffLog =
       "Developer mode is off. Developer-only choices were reset to their defaults."
     public static let developerStubMenuTitle = "macOS Stub"
@@ -483,9 +489,9 @@
     }
 
     /// The masthead's channel label. A new installation is labelled whenever
-    /// it reads a channel other than Stable, so Nightly, a release candidate
-    /// or Edge shows while it installs. A Reset or boot loader update of an
-    /// existing installation always names its channel, Stable included: it
+    /// it reads a channel other than Stable, so Beta, Nightly or Edge shows
+    /// while it installs. A Reset or boot loader update of an existing
+    /// installation always names its channel, Stable included: it
     /// reads the channel recorded for that installation, or Nightly when none
     /// was, which may differ from the channel the installed system follows.
     public static func mastheadChannelLabel(
@@ -516,15 +522,53 @@
       return "\(name) (\(state))"
     }
 
-    /// Whether the channel menu lets this item be chosen. The channel in use
-    /// always stays chosen; one not yet checked, or whose check failed, can
-    /// be chosen to try it.
+    /// Whether the channel menu lets this item be chosen. Every channel shown
+    /// in the menu stays selectable; if a channel has no payload for this Mac,
+    /// selecting it explains why in plain words on screen.
     public static func channelMenuItemEnabled(
       _ channel: ReleaseChannel,
       selected: ReleaseChannel?,
       availability: ReleaseChannelAvailability?
     ) -> Bool {
-      channel == selected || availability?.isSelectable ?? true
+      true
+    }
+
+    /// Plain-English explanation shown at the top of the Release channel menu
+    /// whenever changing channels is temporarily locked, so the menu is never
+    /// silently greyed out. Returns `nil` when channels can be chosen.
+    public static func channelMenuLockReason(
+      choosingSystem: Bool,
+      removalNeedsReview: Bool,
+      showsRemoval: Bool,
+      isSimulation: Bool,
+      channelResolved: Bool,
+      sessionCanChangeChannel: Bool?,
+      installationStarted: Bool = false,
+      recoveryActive: Bool = false,
+      editingOrPromptActive: Bool = false
+    ) -> String? {
+      if isSimulation {
+        return "Use Simulation → Test Channel in simulation mode"
+      }
+      if removalNeedsReview || showsRemoval {
+        return "Finish or close Erase Linux to change channels"
+      }
+      if choosingSystem {
+        return "Choose a distribution first to pick a channel"
+      }
+      if installationStarted {
+        return "Channel can’t be changed after installation starts"
+      }
+      if recoveryActive {
+        return "Channel can’t be changed during Recovery setup"
+      }
+      if editingOrPromptActive {
+        return "Finish the current prompt to change channels"
+      }
+      if !channelResolved || sessionCanChangeChannel != true {
+        return "Checking this Mac and available channels…"
+      }
+      return nil
     }
 
     public static var doneVerifiedRows: [PlanFactRow] {
@@ -552,9 +596,24 @@
       }
     }
 
+    public static func completionWarning(
+      installConf: InstallConfHandoff,
+      warnings: [String] = []
+    ) -> String? {
+      var lines = [String]()
+      if let confWarning = installConfWarning(installConf), !confWarning.isEmpty {
+        lines.append(confWarning)
+      }
+      for warning in warnings where !warning.isEmpty && !lines.contains(warning) {
+        lines.append(warning)
+      }
+      return lines.isEmpty ? nil : lines.joined(separator: "\n\n")
+    }
+
     public static func nextActionMessage(
       _ action: InstallerNextAction,
-      installConf: InstallConfHandoff = .recorded
+      installConf: InstallConfHandoff = .recorded,
+      warnings: [String] = []
     ) -> String {
       let base: String
       switch action {
@@ -570,7 +629,7 @@
       case .manualRecovery:
         base = "The installation needs manual recovery before it can continue."
       }
-      if let warning = installConfWarning(installConf) {
+      if let warning = completionWarning(installConf: installConf, warnings: warnings) {
         return base + " " + warning
       }
       return base
@@ -844,6 +903,20 @@
             ? "\(freeMacOSSpace) Then choose Check again. \(purgeableSpaceNote)"
             : "\(freeMacOSSpace) Then choose \(retry) to pick up where it stopped. \(purgeableSpaceNote)"
         )
+      case .earlierInstallationPresent:
+        // Two copies of one release share partition IDs, and the new
+        // installation could start with the other copy's files.
+        return FailureDisplay(
+          headline: "An earlier installation of this release is still on this Mac",
+          plainDetail: notice.summary.isEmpty
+            ? "Partitions from an earlier installation of this release are still on the disk. "
+              + diskState
+            : cause,
+          technicalDetail: technicalDetail,
+          remedy:
+            "Back up anything you need from it, then erase it in Partitions on this Mac and "
+            + "choose \(unchanged ? "Check again" : retry). The installer never removes it for you."
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer stopped with an error",
@@ -910,7 +983,9 @@
     /// lost behind the plain-language headline.
     public static func failure(
       for error: any Error,
-      retryRecoveryAvailable: Bool = false
+      retryRecoveryAvailable: Bool = false,
+      now: Date = Date(),
+      timeZone: TimeZone = .current
     ) -> FailureDisplay {
       let technical = String(describing: error)
 
@@ -923,15 +998,16 @@
       }
 
       if retryRecoveryAvailable {
-        // An interrupted download or a full macOS volume says so; Try again
-        // continues from the last completed step once that is fixed.
+        // Keep the specific cause and remedy when the person needs to
+        // fix something before choosing Try again.
         if case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
           notice.reason == .networkUnavailable || notice.reason == .macOSSpaceRequired
+            || notice.reason == .earlierInstallationPresent
         {
-          let network = engineFailure(notice, technicalDetail: technical)
+          let display = engineFailure(notice, technicalDetail: technical)
           return FailureDisplay(
-            headline: network.headline, plainDetail: network.plainDetail,
-            technicalDetail: network.technicalDetail, remedy: network.remedy,
+            headline: display.headline, plainDetail: display.plainDetail,
+            technicalDetail: display.technicalDetail, remedy: display.remedy,
             retryRecoveryAvailable: true)
         }
         return FailureDisplay(
@@ -1120,7 +1196,10 @@
       if let shortfall = error as? MacOSFreeSpaceShortfall {
         return macOSSpaceShortfall(shortfall, technicalDetail: technical)
       }
-      if error is URLError {
+      if let urlError = error as? URLError {
+        if SystemClockCheck.isCertificateDateError(urlError) {
+          return certificateDateFailure(technicalDetail: technical, now: now, timeZone: timeZone)
+        }
         return FailureDisplay(
           headline: "The network connection failed",
           plainDetail: "The installer couldn’t reach the server.",
@@ -1308,7 +1387,13 @@
             technicalDetail: technical,
             remedy: "Open Details, then try again."
           )
-        case .catalogUnreachable:
+        case .catalogCertificateDateInvalid:
+          return certificateDateFailure(technicalDetail: technical, now: now, timeZone: timeZone)
+        case .catalogUnreachable(let code):
+          if SystemClockCheck.isCertificateDateURLErrorCode(code) {
+            return certificateDateFailure(
+              technicalDetail: technical, now: now, timeZone: timeZone)
+          }
           return FailureDisplay(
             headline: "The release list couldn’t be downloaded",
             plainDetail:
@@ -1357,13 +1442,19 @@
       }
 
       if let catalog = error as? SupportCatalogError {
-        return FailureDisplay(
-          headline: "The release list couldn’t be verified",
-          plainDetail:
-            "Its signature or version doesn’t match what this installer needs. Installation can’t continue.",
-          technicalDetail: String(describing: catalog),
-          remedy: "Try again later, or download the latest installer."
-        )
+        switch catalog {
+        case .notYetValid, .expired:
+          return catalogDateFailure(
+            technicalDetail: String(describing: catalog), now: now, timeZone: timeZone)
+        default:
+          return FailureDisplay(
+            headline: "The release list couldn’t be verified",
+            plainDetail:
+              "Its signature or version doesn’t match what this installer needs. Installation can’t continue.",
+            technicalDetail: String(describing: catalog),
+            remedy: "Try again later, or download the latest installer."
+          )
+        }
       }
 
       return FailureDisplay(
@@ -1373,6 +1464,44 @@
         technicalDetail: technical,
         remedy:
           "If the installation started, keep your Mac plugged in and check Completed steps before you try again."
+      )
+    }
+
+    /// A TLS certificate date mismatch reported directly by the TLS error chain.
+    private static func certificateDateFailure(
+      technicalDetail: String,
+      now: Date,
+      timeZone: TimeZone
+    ) -> FailureDisplay {
+      let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
+      return FailureDisplay(
+        headline: certificateDateFailureHeadline,
+        plainDetail:
+          "The installer couldn’t verify the server’s security certificate for this Mac’s current date and time (\(formattedDate)). Nothing was installed.",
+        technicalDetail: technicalDetail,
+        remedy:
+          "Check this Mac’s date and time in System Settings → General → Date & Time, then choose Check again. If this date and time is correct, do not change it — your network connection may not be secure.",
+        actionURL: dateTimeSettingsURL,
+        actionTitle: openDateAndTime
+      )
+    }
+
+    /// A cryptographically signed catalog whose validity window disagrees with this Mac's clock.
+    private static func catalogDateFailure(
+      technicalDetail: String,
+      now: Date,
+      timeZone: TimeZone
+    ) -> FailureDisplay {
+      let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
+      return FailureDisplay(
+        headline: catalogDateFailureHeadline,
+        plainDetail:
+          "The signed release list couldn’t be verified for this Mac’s current date and time (\(formattedDate)). Nothing was installed.",
+        technicalDetail: technicalDetail,
+        remedy:
+          "Check this Mac’s date and time in System Settings → General → Date & Time, then choose Check again. If this date and time is correct, do not change it — your network connection may not be secure.",
+        actionURL: dateTimeSettingsURL,
+        actionTitle: openDateAndTime
       )
     }
 

@@ -2,7 +2,7 @@
 import Darwin
 import Foundation
 
-struct DecodedSegment {
+struct DecodedSegment: Sendable {
   let offset: Int
   let size: Int
   let plainSize: Int
@@ -10,6 +10,27 @@ struct DecodedSegment {
   let mac: Data
   let cluster: Int
   let index: Int
+}
+
+private struct SegmentDecodeItem: Sendable {
+  let id: Int
+  let data: Data
+  let description: DecodedSegment
+  let clusterKey: Data
+}
+
+private func decodeSegment(_ item: SegmentDecodeItem) throws -> Data {
+  let material = derive(
+    item.clusterKey, info: indexedInfo("AEA_SK", item.description.index), size: 80)
+  try authenticate(material, data: item.data, expected: item.description.mac)
+  var plain = try ctr(material, data: item.data)
+  if item.description.size != item.description.plainSize {
+    plain = try boundedLZFSE(plain, maximum: item.description.plainSize)
+  }
+  try require(
+    plain.count == item.description.plainSize && plain.sha256 == item.description.hash,
+    "AEA plaintext segment SHA-256 mismatch.")
+  return plain
 }
 func decodeRanges(_ recipe: RangeRecipe, fetched: [RangeRecord: Data]) async throws -> [Int: Data] {
   guard let prefix = fetched[recipe.prefix] else { throw RestoreFailure("Missing AEA prefix.") }
@@ -49,9 +70,12 @@ func decodeRanges(_ recipe: RangeRecipe, fetched: [RangeRecord: Data], archiveKe
       && rootPlain[24] == UInt8(ascii: "e") && rootPlain[25] == 2,
     "AEA image parameters differ from recipe.")
   var descriptions: [Int: DecodedSegment] = [:]
+  var clusterKeys: [Int: Data] = [:]
+  clusterKeys.reserveCapacity(recipe.headers.count)
   for header in recipe.headers {
     guard let data = fetched[header.record] else { throw RestoreFailure("Missing AEA cluster.") }
     let clusterKey = derive(main, info: indexedInfo("AEA_CK", header.cluster), size: 32)
+    clusterKeys[header.cluster] = clusterKey
     let material = derive(clusterKey, info: Data("AEA_CHEK".utf8), size: 80)
     let expected = try unhex(header.expectedMAC)
     if header.cluster == 0 {
@@ -84,26 +108,98 @@ func decodeRanges(_ recipe: RangeRecipe, fetched: [RangeRecord: Data], archiveKe
       offset += size
     }
   }
-  var decoded: [Int: Data] = [:]
+  var workItems: [SegmentDecodeItem] = []
+  workItems.reserveCapacity(recipe.segments.count)
   for (key, record) in recipe.segments {
     try Task.checkCancellation()
     guard let id = Int(key), let description = descriptions[id],
+      let clusterKey = clusterKeys[description.cluster],
       description.offset == record.offset, description.size == record.size,
       let data = fetched[record]
     else { throw RestoreFailure("AEA segment differs from recipe.") }
-    let clusterKey = derive(main, info: indexedInfo("AEA_CK", description.cluster), size: 32)
-    let material = derive(clusterKey, info: indexedInfo("AEA_SK", description.index), size: 80)
-    try authenticate(material, data: data, expected: description.mac)
-    var plain = try ctr(material, data: data)
-    if description.size != description.plainSize {
-      plain = try boundedLZFSE(plain, maximum: description.plainSize)
+    workItems.append(
+      SegmentDecodeItem(id: id, data: data, description: description, clusterKey: clusterKey))
+  }
+  workItems.sort { $0.id < $1.id }
+  var decoded: [Int: Data] = [:]
+  decoded.reserveCapacity(workItems.count)
+  if workItems.count <= 1 {
+    for item in workItems {
+      try Task.checkCancellation()
+      decoded[item.id] = try decodeSegment(item)
     }
-    try require(
-      plain.count == description.plainSize && plain.sha256 == description.hash,
-      "AEA plaintext segment SHA-256 mismatch.")
-    decoded[id] = plain
+  } else {
+    let items = workItems
+    let workers = min(items.count, max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8)))
+    let slots = ConcurrentSlotBuffer<Result<Data, any Error>>(count: items.count)
+    defer { slots.deallocate() }
+    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+      let start = worker * items.count / workers
+      let end = (worker + 1) * items.count / workers
+      for index in start..<end {
+        if Task.isCancelled {
+          slots.store(.failure(CancellationError()), at: index)
+          return
+        }
+        do {
+          slots.store(.success(try decodeSegment(items[index])), at: index)
+        } catch {
+          slots.store(.failure(error), at: index)
+        }
+      }
+    }
+    for index in 0..<items.count {
+      try Task.checkCancellation()
+      guard let outcome = slots.load(at: index) else { throw CancellationError() }
+      decoded[items[index].id] = try outcome.get()
+    }
   }
   return decoded
+}
+
+private func assembleRangeFile(_ file: RangeFile, decoded: [Int: Data]) throws -> Data {
+  var storage: [Data] = []
+  storage.reserveCapacity(file.storage.count)
+  for record in file.storage {
+    var data = Data()
+    data.reserveCapacity(record.size)
+    for span in record.spans {
+      var offset = span.offset
+      var remaining = span.size
+      while remaining > 0 {
+        guard let segment = decoded[offset / segmentBytes], offset % segmentBytes < segment.count
+        else {
+          throw RestoreFailure("Missing plaintext dependency.")
+        }
+        let count = min(remaining, segment.count - offset % segmentBytes)
+        data.append(try segment.part(offset % segmentBytes, count))
+        offset += count
+        remaining -= count
+      }
+    }
+    try require(
+      data.count == record.size && data.sha256 == record.sha256, "APFS storage SHA-256 mismatch.")
+    storage.append(data)
+  }
+  var result = try file.compressed ? decompressStorage(storage) : storage[0]
+  try require(result.sha256 == file.rawSHA256, "Source firmware SHA-256 mismatch.")
+  if file.transform == "nvram" {
+    try require(result.allSatisfy { $0 <= 127 }, "Non-ASCII NVRAM.")
+    var normalized = ""
+    for line in String(decoding: result, as: UTF8.self).components(separatedBy: "\n")
+    where !line.isEmpty {
+      guard let equal = line.firstIndex(of: "=") else {
+        throw RestoreFailure("Invalid NVRAM record.")
+      }
+      normalized +=
+        line[..<equal].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\u{b}\u{c}"))
+        + "=" + line[line.index(after: equal)...] + "\n"
+    }
+    result = Data(normalized.utf8)
+  }
+  try require(
+    result.count == file.size && result.sha256 == file.sha256, "Output firmware SHA-256 mismatch.")
+  return result
 }
 
 func assembleRangeFiles(
@@ -113,48 +209,43 @@ func assembleRangeFiles(
   let fm = FileManager.default
   let work = try workspace ?? privateDirectory(beside: output, prefix: ".firmware-ranges-")
   defer { try? fm.removeItem(at: work) }
-  for file in recipe.files {
+  let assembled: [Data]
+  if recipe.files.count <= 1 {
+    assembled = try recipe.files.map { file in
+      try Task.checkCancellation()
+      return try assembleRangeFile(file, decoded: decoded)
+    }
+  } else {
+    let files = recipe.files
+    let workers = min(files.count, max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8)))
+    let slots = ConcurrentSlotBuffer<Result<Data, any Error>>(count: files.count)
+    defer { slots.deallocate() }
+    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+      let start = worker * files.count / workers
+      let end = (worker + 1) * files.count / workers
+      for index in start..<end {
+        if Task.isCancelled {
+          slots.store(.failure(CancellationError()), at: index)
+          return
+        }
+        do {
+          slots.store(.success(try assembleRangeFile(files[index], decoded: decoded)), at: index)
+        } catch {
+          slots.store(.failure(error), at: index)
+        }
+      }
+    }
+    var results: [Data] = []
+    results.reserveCapacity(files.count)
+    for index in 0..<files.count {
+      try Task.checkCancellation()
+      guard let outcome = slots.load(at: index) else { throw CancellationError() }
+      results.append(try outcome.get())
+    }
+    assembled = results
+  }
+  for (file, result) in zip(recipe.files, assembled) {
     try Task.checkCancellation()
-    var storage: [Data] = []
-    for record in file.storage {
-      var data = Data()
-      for span in record.spans {
-        var offset = span.offset
-        var remaining = span.size
-        while remaining > 0 {
-          guard let segment = decoded[offset / segmentBytes], offset % segmentBytes < segment.count
-          else {
-            throw RestoreFailure("Missing plaintext dependency.")
-          }
-          let count = min(remaining, segment.count - offset % segmentBytes)
-          data.append(try segment.part(offset % segmentBytes, count))
-          offset += count
-          remaining -= count
-        }
-      }
-      try require(
-        data.count == record.size && data.sha256 == record.sha256, "APFS storage SHA-256 mismatch.")
-      storage.append(data)
-    }
-    var result = try file.compressed ? decompressStorage(storage) : storage[0]
-    try require(result.sha256 == file.rawSHA256, "Source firmware SHA-256 mismatch.")
-    if file.transform == "nvram" {
-      try require(result.allSatisfy { $0 <= 127 }, "Non-ASCII NVRAM.")
-      var normalized = ""
-      for line in String(decoding: result, as: UTF8.self).components(separatedBy: "\n")
-      where !line.isEmpty {
-        guard let equal = line.firstIndex(of: "=") else {
-          throw RestoreFailure("Invalid NVRAM record.")
-        }
-        normalized +=
-          line[..<equal].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\u{b}\u{c}"))
-          + "=" + line[line.index(after: equal)...] + "\n"
-      }
-      result = Data(normalized.utf8)
-    }
-    try require(
-      result.count == file.size && result.sha256 == file.sha256, "Output firmware SHA-256 mismatch."
-    )
     let target = work.appendingPathComponent(file.name)
     try fm.createDirectory(
       at: target.deletingLastPathComponent(), withIntermediateDirectories: true,

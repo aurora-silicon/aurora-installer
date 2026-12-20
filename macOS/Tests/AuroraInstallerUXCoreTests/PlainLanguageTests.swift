@@ -165,7 +165,7 @@
 
     func testChannelBadgesNameEveryChannel() {
       XCTAssertEqual(PlainLanguage.badge(for: .stable), "Stable")
-      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Release candidate")
+      XCTAssertEqual(PlainLanguage.badge(for: .rc), "Beta")
       XCTAssertEqual(PlainLanguage.badge(for: .testing), "Nightly")
       XCTAssertEqual(PlainLanguage.badge(for: .edge), "Edge")
     }
@@ -179,23 +179,23 @@
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
-        "Release candidate (Not available for this Mac)")
+        "Beta (Not available for this Mac)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
-        "Release candidate (Couldn’t load)")
+        "Beta (Couldn’t load)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.verification)),
-        "Release candidate (Couldn’t verify)")
+        "Beta (Couldn’t verify)")
     }
 
-    func testUnpublishedEdgeIsClearlyNamedAndCannotBeChosen() {
+    func testUnpublishedEdgeIsClearlyNamedAndStaysSelectable() {
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .notPublished),
         "Edge (No release)")
       XCTAssertEqual(
         PlainLanguage.channelMenuItem(.edge, availability: .noRelease),
         "Edge (No release)")
-      XCTAssertFalse(
+      XCTAssertTrue(
         PlainLanguage.channelMenuItemEnabled(
           .edge, selected: .testing, availability: .notPublished))
       XCTAssertTrue(
@@ -222,13 +222,13 @@
       }
       XCTAssertEqual(label(.testing, existing: false), "Nightly")
       XCTAssertEqual(label(.edge, existing: false), "Edge")
-      XCTAssertEqual(label(.rc, existing: false), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: false), "Beta")
       XCTAssertNil(label(.stable, existing: false))
       XCTAssertNil(label(nil, existing: false))
       XCTAssertEqual(label(.testing, existing: true), "Nightly")
       XCTAssertEqual(label(.edge, existing: true), "Edge")
       XCTAssertEqual(label(.stable, existing: true), "Stable")
-      XCTAssertEqual(label(.rc, existing: true), "Release candidate")
+      XCTAssertEqual(label(.rc, existing: true), "Beta")
       XCTAssertNil(label(nil, existing: true))
     }
 
@@ -247,6 +247,106 @@
       XCTAssertEqual(download.headline, "The network connection failed")
     }
 
+    func testCertificateDateAndSignedCatalogTimeErrorsShowDateAndSecurityGuidance() {
+      let sampleNow = Date(timeIntervalSince1970: 1_797_662_400)
+      let utc = TimeZone(secondsFromGMT: 0)!
+      let formattedDate = SystemClockCheck.formattedLocalDate(sampleNow, timeZone: utc)
+
+      let untrustedPeerCertExpired = URLError(
+        .serverCertificateUntrusted,
+        userInfo: [
+          "_kCFStreamErrorDomainKey": NSNumber(value: 3),
+          "_kCFStreamErrorCodeKey": NSNumber(value: -9814),
+        ])
+      let untrustedNotYetValid = URLError(
+        .serverCertificateUntrusted,
+        userInfo: [
+          NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -67819)
+        ])
+      let sslExpired = URLError(
+        .secureConnectionFailed,
+        userInfo: [
+          NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -9828)
+        ])
+
+      let tlsFailures: [FailureDisplay] = [
+        PlainLanguage.failure(
+          for: URLError(.serverCertificateNotYetValid), now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: URLError(.serverCertificateHasBadDate), now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: untrustedPeerCertExpired, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: untrustedNotYetValid, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: sslExpired, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogCertificateDateInvalid(
+            URLError.serverCertificateUntrusted.rawValue),
+          now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateNotYetValid.rawValue),
+          now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateHasBadDate.rawValue),
+          now: sampleNow, timeZone: utc),
+      ]
+      for failure in tlsFailures {
+        XCTAssertEqual(failure.headline, PlainLanguage.certificateDateFailureHeadline)
+        XCTAssertTrue(failure.plainDetail.contains("couldn’t verify"))
+        XCTAssertTrue(failure.plainDetail.contains(formattedDate))
+        XCTAssertTrue(failure.remedy?.contains("System Settings → General → Date & Time") == true)
+        XCTAssertTrue(
+          failure.remedy?.contains(
+            "If this date and time is correct, do not change it — your network connection may not be secure."
+          ) == true)
+        XCTAssertFalse(failure.plainDetail.localizedCaseInsensitiveContains("sntp"))
+        XCTAssertFalse(failure.remedy?.localizedCaseInsensitiveContains("sntp") == true)
+        XCTAssertEqual(failure.actionURL, PlainLanguage.dateTimeSettingsURL)
+        XCTAssertEqual(failure.actionTitle, PlainLanguage.openDateAndTime)
+        XCTAssertTrue(PlainLanguage.checkAgainCanHelp(failure))
+      }
+
+      // Cryptographically signed catalog time failures also show clock + security guidance.
+      for catalogError: SupportCatalogError in [.notYetValid, .expired] {
+        let failure = PlainLanguage.failure(for: catalogError, now: sampleNow, timeZone: utc)
+        XCTAssertEqual(failure.headline, PlainLanguage.catalogDateFailureHeadline)
+        XCTAssertTrue(failure.plainDetail.contains("couldn’t be verified"))
+        XCTAssertTrue(failure.plainDetail.contains(formattedDate))
+        XCTAssertTrue(failure.remedy?.contains("System Settings → General → Date & Time") == true)
+        XCTAssertTrue(
+          failure.remedy?.contains(
+            "If this date and time is correct, do not change it — your network connection may not be secure."
+          ) == true)
+        XCTAssertEqual(failure.technicalDetail, String(describing: catalogError))
+        XCTAssertEqual(failure.actionURL, PlainLanguage.dateTimeSettingsURL)
+        XCTAssertEqual(failure.actionTitle, PlainLanguage.openDateAndTime)
+      }
+
+      // Unrelated network/timeout errors and bare -1200/-1202 never show a clock hint.
+      let unrelatedNetwork: [FailureDisplay] = [
+        PlainLanguage.failure(for: URLError(.notConnectedToInternet)),
+        PlainLanguage.failure(for: URLError(.timedOut)),
+        PlainLanguage.failure(for: URLError(.secureConnectionFailed)),
+        PlainLanguage.failure(for: URLError(.serverCertificateUntrusted)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.secureConnectionFailed.rawValue)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateUntrusted.rawValue)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.notConnectedToInternet.rawValue)),
+      ]
+      for failure in unrelatedNetwork {
+        XCTAssertNotEqual(failure.headline, PlainLanguage.certificateDateFailureHeadline)
+        XCTAssertNotEqual(failure.headline, PlainLanguage.catalogDateFailureHeadline)
+        XCTAssertFalse(failure.remedy?.contains("Date & Time") == true)
+        XCTAssertFalse(failure.remedy?.localizedCaseInsensitiveContains("sntp") == true)
+        XCTAssertNil(failure.actionURL)
+      }
+    }
+
     func testACatalogBelowTheBuildFloorSaysTheInstallerIsNewerThanTheServer() {
       // A first run below the build's floor is not a rollback of anything
       // this Mac accepted; the card and the log say what it is.
@@ -262,19 +362,98 @@
       XCTAssertNotEqual(rollback.headline, failure.headline)
     }
 
-    func testOnlyChannelsWithNothingForThisMacAreDisabled() {
+    func testEveryVisibleChannelStaysSelectableEvenWhenUnavailable() {
       func enabled(_ channel: ReleaseChannel, _ availability: ReleaseChannelAvailability?) -> Bool {
         PlainLanguage.channelMenuItemEnabled(
           channel, selected: .testing, availability: availability)
       }
-      XCTAssertFalse(enabled(.stable, .noRelease))
-      XCTAssertFalse(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
+      XCTAssertTrue(enabled(.stable, .noRelease))
+      XCTAssertTrue(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
       XCTAssertTrue(enabled(.rc, .available))
       XCTAssertTrue(enabled(.rc, nil))
-      // The channel in use stays chosen whatever it offers.
+      XCTAssertTrue(enabled(.edge, .notPublished))
       XCTAssertTrue(enabled(.testing, .noRelease))
+    }
+
+    func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
+        "Choose a distribution first to pick a channel")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: true, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: true, channelResolved: true, sessionCanChangeChannel: true),
+        "Use Simulation → Test Channel in simulation mode")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          installationStarted: true),
+        "Channel can’t be changed after installation starts")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          recoveryActive: true),
+        "Channel can’t be changed during Recovery setup")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false,
+          editingOrPromptActive: true),
+        "Finish the current prompt to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: true),
+        "Checking this Mac and available channels…")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: false),
+        "Checking this Mac and available channels…")
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
+      let visible = DeveloperMode.menuChannels(isOn: false, inUse: .testing)
+      XCTAssertEqual(visible, [.stable, .rc, .testing, .edge])
+      XCTAssertEqual(visible.map(PlainLanguage.badge(for:)), ["Stable", "Beta", "Nightly", "Edge"])
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.rc, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.rc, availability: .available), "Beta")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.edge, selected: .testing, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.edge, availability: .available), "Edge")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.testing, selected: .edge, availability: .available))
+      XCTAssertEqual(PlainLanguage.channelMenuItem(.testing, availability: .available), "Nightly")
+      XCTAssertTrue(
+        PlainLanguage.channelMenuItemEnabled(.stable, selected: .edge, availability: .noRelease))
+      XCTAssertEqual(
+        PlainLanguage.channelMenuItem(.stable, availability: .noRelease),
+        "Stable (No Mac release yet)")
     }
 
     func testNoMacReleaseReadsApartFromAMissingModelAndAServerFailure() {
@@ -448,6 +627,44 @@
             unchanged && (reason == .approvedSpaceChanged || reason == .diskLayoutChanged))
         }
       }
+    }
+
+    func testAnEarlierInstallationOfThisReleaseIsNamedAndLeftForThePersonToRemove() throws {
+      let summary =
+        "This disk still holds an earlier install of this release: disk0s4 (EFI ID, 524.3 MB), "
+        + "disk0s5 (Boot ID, 2.1 GB), disk0s6 (Root ID, 120.0 GB). "
+        + "Remove it first, then install again."
+      let display = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: true,
+          summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(
+        display.headline, "An earlier installation of this release is still on this Mac")
+      XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
+      let remedy = try XCTUnwrap(display.remedy)
+      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
+      XCTAssertTrue(remedy.contains("Check again"), remedy)
+      XCTAssertFalse(display.replanAvailable)
+    }
+
+    func testARetryKeepsTheEarlierInstallationsPartitionsAndRemovalInstructions() throws {
+      let summary =
+        "This disk still holds an earlier install of this release: disk0s6 (Root ID, 120.0 GB). "
+        + "Remove it first, then install again."
+      let error = EngineXPCSubmissionError.engineFailed(
+        EngineFailureNotice(
+          reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: false,
+          summary: summary))
+      let display = PlainLanguage.failure(for: error, retryRecoveryAvailable: true)
+      XCTAssertEqual(
+        display.headline, "An earlier installation of this release is still on this Mac")
+      XCTAssertTrue(display.plainDetail.hasPrefix(summary), display.plainDetail)
+      XCTAssertEqual(display.technicalDetail, String(describing: error))
+      let remedy = try XCTUnwrap(display.remedy)
+      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
+      XCTAssertTrue(remedy.contains(PlainLanguage.retry), remedy)
+      XCTAssertTrue(display.retryRecoveryAvailable)
     }
 
     func testAResetOnlyErasingFixesOffersEraseLinuxNotCheckAgain() throws {
@@ -935,7 +1152,7 @@
     }
 
     func testFailuresWithoutAnActionCarryNoLink() {
-      let failure = PlainLanguage.failure(for: SupportCatalogError.expired)
+      let failure = PlainLanguage.failure(for: SupportCatalogError.invalidSignature)
 
       XCTAssertNil(failure.actionURL)
       XCTAssertNil(failure.actionTitle)
@@ -1087,6 +1304,23 @@
       XCTAssertTrue(
         PlainLanguage.nextActionMessage(.enterRecovery, installConf: .unconfirmed(encrypt: false))
           .contains(PlainLanguage.encryptionOptOutRecorded))
+    }
+
+    func testCompletionWarningSurfacesSpeakerTuningWarnings() throws {
+      let tuningWarning =
+        "Speaker tuning was not collected (no audio acoustic-id). Linux will keep the built-in speakers muted."
+      XCTAssertNil(PlainLanguage.completionWarning(installConf: .recorded, warnings: []))
+      XCTAssertEqual(
+        PlainLanguage.completionWarning(installConf: .recorded, warnings: [tuningWarning]),
+        tuningWarning)
+      let combined = try XCTUnwrap(
+        PlainLanguage.completionWarning(installConf: .notRecorded, warnings: [tuningWarning]))
+      XCTAssertTrue(combined.contains(PlainLanguage.encryptionChoiceNotRecorded))
+      XCTAssertTrue(combined.contains(tuningWarning))
+      XCTAssertTrue(
+        PlainLanguage.nextActionMessage(
+          .enterRecovery, installConf: .recorded, warnings: [tuningWarning]
+        ).contains(tuningWarning))
     }
 
     func testCopyAuditOmitsAsahiExceptTheInstallerEngine() throws {

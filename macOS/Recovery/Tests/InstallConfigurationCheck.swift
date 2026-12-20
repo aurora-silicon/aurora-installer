@@ -32,7 +32,8 @@ import Foundation
       ("unknown", "unused"), ("allowCustomBootArguments", 1),
       ("allowCustomBootArguments", "true"), ("secureBootKeys", "mine"),
       ("secureBootKeys", true), ("secureBootKeys", "Aurora"), ("secureBootLabKey", "true"),
-      ("secureBootLabKey", 1),
+      ("secureBootLabKey", 1), ("measuredBoot", "on"), ("measuredBoot", 1),
+      ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
     ] as [(String, Any)] {
       var changed = value
       changed[key] = bad
@@ -56,12 +57,50 @@ import Foundation
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: chosen))
       precondition(decoded.secureBootKeys == owner)
     }
+    // Measured boot and enforcing are optional booleans; absent is no policy.
+    precondition(config.measuredBoot == nil && config.secureBootEnforce == nil)
+    for on in [false, true] {
+      var scoped = value
+      scoped["measuredBoot"] = on
+      scoped["secureBootEnforce"] = !on
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
+      precondition(decoded.measuredBoot == on && decoded.secureBootEnforce == !on)
+    }
     for allowed in [false, true] {
       var scoped = value
       scoped["allowCustomBootArguments"] = allowed
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
       precondition(decoded.allowCustomBootArguments == allowed)
     }
+    // Presentation hints from Stage 1 are optional strings; values Recovery
+    // doesn't know are ignored rather than refused.
+    precondition(config.appearance == nil && config.flavour == nil)
+    precondition(config.distributionName == nil && config.channel == nil)
+    var presented = value
+    presented["appearance"] = "light"
+    presented["flavour"] = "omarchy"
+    presented["distributionName"] = "Fedora Remix"
+    presented["channel"] = "nightly"
+    let shown = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: presented))
+    precondition(shown.appearance == "light" && shown.flavour == "omarchy")
+    precondition(shown.distributionName == "Fedora Remix" && shown.channel == "nightly")
+    presented["appearance"] = "sepia"
+    presented["flavour"] = "windows"
+    _ = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: presented))
+    for key in InstallConfiguration.presentationKeys {
+      for bad in [true, 1, ["dark"]] as [Any] {
+        var changed = value
+        changed[key] = bad
+        do {
+          _ = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: changed))
+          preconditionFailure("accepted a non-string \(key)")
+        } catch {}
+      }
+    }
+    precondition(InstallConfiguration.isDisplayName("Fedora Remix", limit: 80))
+    precondition(!InstallConfiguration.isDisplayName("", limit: 80))
+    precondition(!InstallConfiguration.isDisplayName("two\nlines", limit: 80))
+    precondition(!InstallConfiguration.isDisplayName(String(repeating: "a", count: 25), limit: 24))
     for key in value.keys {
       var changed = value
       changed.removeValue(forKey: key)

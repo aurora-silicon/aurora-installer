@@ -67,7 +67,7 @@ def main():
             catalog, verified = conformance.load_catalog(args.catalogs, profile, args.cache)
             if not verified:
                 raise SystemExit('live catalog signature did not verify: ' + profile)
-            template = next(m for m in catalog['models'] if m['status'] == 'enabled')
+            template = conformance.shared_model(catalog['models'], profile)
             metadata = json.loads(conformance.fetch(template['metadataArtifact']['sourceURL'], args.cache))
             metadata['os_list'][0]['aurora_stage1']['qualified_machines'] = qualified
             data = (json.dumps(metadata, indent=2) + '\n').encode()

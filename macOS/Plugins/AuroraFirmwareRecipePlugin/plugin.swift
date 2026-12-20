@@ -6,7 +6,7 @@ struct AuroraFirmwareRecipePlugin: BuildToolPlugin {
   func createBuildCommands(context: PluginContext, target: any Target) throws -> [Command] {
     let resources = context.package.directoryURL.appending(
       components: "Sources", "AuroraFirmware", "Resources")
-    let recipe = resources.appending(component: "j700-25G83-ranges.json")
+    let recipe = resources.appending(component: "j700-26B123-ranges.json")
     let output = context.pluginWorkDirectoryURL.appending(component: "EmbeddedFirmwareRecipe.swift")
     let generator = try context.tool(named: "AuroraFirmwareRecipeGenerator").url
     // Each restore image list and every recipe beside it; the generator
@@ -41,6 +41,9 @@ struct AuroraFirmwareRecipePlugin: BuildToolPlugin {
         "radio-firmware", "radio-firmware", "EmbeddedRadioFirmwareRecipes", "Wi-Fi firmware"),
       try list(
         "isp-ane", "isp-ane", "EmbeddedISPANERecipes", "camera ANE"),
+      try list(
+        "display-calibration", "display-calibration", "EmbeddedDisplayCalibrationRecipes",
+        "display calibration"),
     ]
   }
 }

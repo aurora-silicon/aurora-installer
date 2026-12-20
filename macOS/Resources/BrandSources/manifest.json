@@ -25,6 +25,22 @@
     "transformation": "Downscaled to 640x400, full screenshot retained; magick SOURCE -resize 640x -strip OUTPUT",
     "sha256": "94a4fb9fc0c67fb13eb21ba7b10eeb3b218d88852a20b0374eaf4b576d8fe01c"
   },
+  "Omarchy-Desktop.png": {
+    "source": "https://raw.githubusercontent.com/omacom/omarchy/quattro/themes/white/preview.png",
+    "source_sha256": "39dc4e9f3dbb5ca58beaec2d3023d446bd2faabec3ebae1af97be43b7ff3cd15",
+    "attribution": "Omarchy (omacom/omarchy) White desktop theme preview",
+    "license": "MIT (https://github.com/omacom/omarchy/blob/quattro/LICENSE)",
+    "transformation": "Downscaled from 2560x1440 to 1280x720 PNG; magick SOURCE -resize 1280x -strip OUTPUT",
+    "sha256": "20f66693e44efda287250fd61fc57fcf705c9beb41cdf2bf8bcc1b062f4651a6"
+  },
+  "Omarchy-Desktop-dark.png": {
+    "source": "https://raw.githubusercontent.com/omacom/omarchy/quattro/themes/vantablack/preview.png",
+    "source_sha256": "a8d982f5905158c78e30cd2cca0aeecffb875bd10caa4f8f9e197f72406c57d0",
+    "attribution": "Omarchy (omacom/omarchy) Vantablack desktop theme preview",
+    "license": "MIT (https://github.com/omacom/omarchy/blob/quattro/LICENSE)",
+    "transformation": "Downscaled from 2560x1440 to 1280x720 PNG; magick SOURCE -resize 1280x -strip OUTPUT",
+    "sha256": "8e752992a109c2308771658c6d3a00e80043e09deff78a87fa178126c9d4b85a"
+  },
   "DistributionLogos/omarchy.png": {
     "source": "aurora-silicon/omarchy-mac Packaging/IconPack-Original-Osaka-Jade (512 px export)",
     "attribution": "Omarchy Mac (Aurora Silicon)",

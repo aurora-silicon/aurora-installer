@@ -13,7 +13,7 @@
   ///     cd macOS && AURORA_UI_SHOTS_DIR=$PWD/.build/ui-shots \
   ///       swift test --filter UIScreenshotTests
   ///
-  /// It writes `<dir>/<appearance>-<W>x<H>/<screen>.png` for the light and
+  /// It writes `<dir>/<appearance>-<W>x<H>/<flavour>-<screen>.png` for the light and
   /// dark appearances at the window's default and minimum sizes, and
   /// `<dir>/index.txt` with every file written and every screen that failed.
   /// Screens draw in an offscreen window; `AURORA_UI_SHOTS_RENDERER=imagerenderer`
@@ -50,13 +50,49 @@
     static var staticScreens: [Screen] {
       var screens = [Screen]()
 
-      // The chooser as the window composes it, Developer mode badge included.
+      // The first screen as the app opens it: the flavour's offer with its
+      // featured target selected (the hero card, or a single target's
+      // welcome).
+      let flavour = InstallerFlavour.current
+      for developerMode in [false, true] {
+        let offered = flavour.offered(from: DeveloperMode.distributions(isOn: developerMode))
+        let selection =
+          flavour.featured(in: offered).map { AuroraInstallationSelection($0) }
+          ?? AuroraInstallationSelection()
+        screens.append(
+          Screen(name: "chooser-main-dev-\(developerMode ? "on" : "off")") { _ in
+            AnyView(
+              Self.window(developerMode: developerMode) {
+                AuroraWelcomeView(
+                  selection: .constant(selection), device: .simulation,
+                  channel: InstallerSimulationEnvironment.launchChannel,
+                  distributions: offered, onContinue: {})
+              })
+          })
+      }
+
+      // A flavour that offers one target (Omarchy) never shows a list of
+      // distributions, in Developer mode too: its per-distribution chooser
+      // shots and the preview chooser fixture are listed as skipped.
+      let singleTarget = Self.isSingleTargetFlavour
+      let singleTargetReason =
+        "skipped: the \(flavour.id.rawValue) flavour offers one target and never shows a distribution list"
+
+      // The chooser as the window composes it, Developer mode badge included:
+      // another selection opens the full list.
       for distribution in AuroraDistribution.allCases {
         for developerMode in [false, true] {
           let name = "chooser-\(distribution.rawValue)-dev-\(developerMode ? "on" : "off")"
-          var shown = DeveloperMode.distributions(isOn: developerMode)
+          guard !singleTarget else {
+            screens.append(
+              Screen(
+                name: name, notes: [singleTargetReason], framing: .skipped,
+                build: { _ in AnyView(EmptyView()) }))
+            continue
+          }
+          var shown = flavour.offered(from: DeveloperMode.distributions(isOn: developerMode))
           var notes = [String]()
-          if !shown.contains(distribution) {
+          if !shown.contains(where: { $0.distribution == distribution }) {
             guard developerMode else {
               screens.append(
                 Screen(
@@ -65,7 +101,9 @@
                   framing: .skipped, build: { _ in AnyView(EmptyView()) }))
               continue
             }
-            shown.append(distribution)
+            if let descriptor = DistributionRegistry.descriptor(for: distribution) {
+              shown.append(descriptor)
+            }
             notes.append("not in this build's chooser list; appended for the render")
           }
           let distributions = shown
@@ -82,7 +120,81 @@
         }
       }
 
+      // Developer mode's own first screen: every mode, the Custom stub
+      // field, and the live build, where only Install is available today.
+      let developerBackends: [(String, any DeveloperSetupBackend)] = [
+        ("", SimulatedDeveloperSetup()), ("live-", LiveDeveloperSetup()),
+      ]
+      for (prefix, backend) in developerBackends {
+        for mode in DeveloperBootMode.allCases {
+          screens.append(
+            Screen(name: "developer-setup-\(prefix)\(mode.rawValue)", notes: [textFields]) { _ in
+              AnyView(
+                Self.window(developerMode: true) {
+                  DeveloperSetupView(
+                    device: .simulation, channel: InstallerSimulationEnvironment.launchChannel,
+                    backend: backend, initialMode: mode, onContinue: { _ in },
+                    onReplaceStage1: {}, onErase: {})
+                })
+            })
+        }
+      }
+      screens.append(
+        Screen(name: "developer-setup-custom-stub", notes: [textFields]) { _ in
+          AnyView(
+            Self.window(developerMode: true) {
+              DeveloperSetupView(
+                device: .simulation, channel: InstallerSimulationEnvironment.launchChannel,
+                backend: SimulatedDeveloperSetup(), initialStub: .custom, initialCustomStub: "26.6",
+                onContinue: { _ in }, onErase: {})
+            })
+        })
+
+      // The stub check: a caution, a refusal, and Edge waiting for the tick.
+      let simulatedStubs = SimulatedDeveloperSetup().stubOptions
+      let stubChecks: [(String, DeveloperStubOption, String)] = [
+        ("developer-setup-custom-caution", .custom, "26.6"),
+        ("developer-setup-custom-refused", .custom, "15.0"),
+        ("developer-setup-edge-confirm", simulatedStubs[1], ""),
+      ]
+      for (name, stub, custom) in stubChecks {
+        screens.append(
+          Screen(name: name, notes: [textFields]) { _ in
+            AnyView(
+              Self.window(developerMode: true) {
+                DeveloperSetupView(
+                  device: .simulation, channel: InstallerSimulationEnvironment.launchChannel,
+                  backend: SimulatedDeveloperSetup(), initialStub: stub, initialCustomStub: custom,
+                  onContinue: { _ in }, onErase: {})
+              })
+          })
+      }
+
+      // About and Legal and Trademarks, in both flavours whichever this
+      // build is.
+      for flavour in [InstallerFlavour.aurora, .omarchy] {
+        screens.append(
+          Screen(name: "about-\(flavour.id.rawValue)", framing: .fixed(InstallerAboutView.size)) {
+            _ in
+            AnyView(
+              InstallerAboutView(shortVersion: "0.1", buildVersion: "2611301059")
+                .environment(\.installerFlavour, flavour))
+          })
+        screens.append(
+          Screen(name: "legal-\(flavour.id.rawValue)", framing: .fixed(LegalNoticesView.size)) {
+            _ in
+            AnyView(LegalNoticesView().environment(\.installerFlavour, flavour))
+          })
+      }
+
       for screen in visualPreviewScreens {
+        if singleTarget, screen == "chooser" {
+          screens.append(
+            Screen(
+              name: "preview-\(screen)", notes: [singleTargetReason], framing: .skipped,
+              build: { _ in AnyView(EmptyView()) }))
+          continue
+        }
         var notes = [String]()
         if ["loading", "install", "recovery"].contains(screen) { notes.append(nativeSpinner) }
         screens.append(
@@ -104,6 +216,26 @@
             Self.window(developerMode: false) {
               RecoveryHandoffView(
                 volumeName: "Aurora Fedora Remix", device: .simulation, onReinstall: {})
+            })
+        })
+      screens.append(
+        Screen(name: "done-installed") { _ in
+          let targetName =
+            InstallerFlavour.current.id == .omarchy ? "Omarchy" : "Fedora Remix"
+          return AnyView(
+            Self.window(developerMode: false) {
+              InstallerDoneView(
+                headline: InstallerFlavour.current.id == .omarchy
+                  ? OmarchyStrings.current.finishTitle : "You’re all set",
+                detail: "Restart your Mac to start \(targetName).",
+                targetName: targetName, restartMessage: nil
+              ) {
+                Button(
+                  InstallerFlavour.current.id == .omarchy
+                    ? OmarchyStrings.current.finishReboot : "Restart"
+                ) {}
+                .auroraPrimaryButton()
+              }
             })
         })
 
@@ -133,7 +265,19 @@
       return screens
     }
 
-    /// The window's content as the app's `WindowGroup` composes it.
+    /// Whether this build's flavour offers a single target, with Developer
+    /// mode on or off: it then has a welcome instead of a chooser.
+    static var isSingleTargetFlavour: Bool {
+      let flavour = InstallerFlavour.current
+      return [false, true].allSatisfy { developerMode in
+        flavour.isSingleTarget(
+          flavour.offered(from: DeveloperMode.distributions(isOn: developerMode)))
+      }
+    }
+
+    /// The window's content as the app's `WindowGroup` composes it. Animated
+    /// artwork draws its final frame: the capture comes a fraction of a
+    /// second after layout, before the wordmark's cascade has finished.
     static func window<Content: View>(
       developerMode: Bool, @ViewBuilder _ content: () -> Content
     ) -> some View {
@@ -141,6 +285,7 @@
         content()
       }
       .installerWindowStyle()
+      .environment(\.installerArtworkSettled, true)
     }
 
     // MARK: Tests
@@ -148,7 +293,7 @@
     private func makeShots() throws -> Shots {
       guard let path = ProcessInfo.processInfo.environment["AURORA_UI_SHOTS_DIR"], !path.isEmpty
       else { throw XCTSkip("Set AURORA_UI_SHOTS_DIR to render the installer screens.") }
-      _ = NSApplication.shared
+      Shots.prepareApplication()
       return try Shots(directory: URL(fileURLWithPath: path))
     }
 
@@ -168,6 +313,7 @@
           shots.log("probe \(renderer.rawValue): FAILED \(failure.reason)")
         }
       }
+      shots.log("probe window: \(shots.lastWindowState)")
     }
 
     func testScreens() throws {
@@ -187,7 +333,12 @@
 
     // MARK: Simulation flows
 
-    private static let selection = AuroraInstallationSelection()
+    /// The flavour's preselected target, as the app starts with it.
+    private static let selection =
+      InstallerFlavour.current.featured(
+        in: InstallerFlavour.current.offered(from: DistributionRegistry.installable)
+      )
+      .map { AuroraInstallationSelection($0) } ?? AuroraInstallationSelection()
 
     private static func session(_ environment: any InstallerEnvironment) -> InstallerSession {
       InstallerSession(
@@ -196,12 +347,13 @@
           && InstallerBuildProfile.current.allowsEncryption)
     }
 
-    private static func page(_ session: InstallerSession, developerMode: Bool = false)
-      -> AnyView
-    {
+    private static func page(
+      _ session: InstallerSession, developerMode: Bool = false, showsReview: Bool = false
+    ) -> AnyView {
       AnyView(
         window(developerMode: developerMode) {
-          OnePageInstallerView(renderingSession: session, selection: Self.selection)
+          OnePageInstallerView(
+            renderingSession: session, selection: Self.selection, showsReview: showsReview)
         })
     }
 
@@ -231,10 +383,11 @@
     }
 
     private func capturePage(
-      _ shots: Shots, _ name: String, _ session: InstallerSession, developerMode: Bool = false
+      _ shots: Shots, _ name: String, _ session: InstallerSession, developerMode: Bool = false,
+      showsReview: Bool = false
     ) {
       shots.capture(name, notes: Self.notes(for: session)) { _ in
-        Self.page(session, developerMode: developerMode)
+        Self.page(session, developerMode: developerMode, showsReview: showsReview)
       }
     }
 
@@ -261,12 +414,30 @@
         }
         capturePage(shots, name, session)
         capturePage(shots, name + "-devmode", session, developerMode: true)
-        guard case .planReview = session.phase else { continue }
+        guard case .planReview(let plan, _) = session.phase else { continue }
 
+        // A new installation's plan is two screens: Space, then Ready to
+        // install (a flavour without the review approves from Space).
+        if OnePageInstallerView.usesSpaceScreen(plan) {
+          capturePage(shots, name + "-2a-space", session)
+          if InstallerFlavour.current.has(.review) {
+            capturePage(shots, name + "-2b-ready", session, showsReview: true)
+          }
+          // Developer mode's Startup security statement: on Ready to
+          // install, or on Space in a flavour without it.
+          if scenario == .success {
+            if InstallerFlavour.current.has(.review) {
+              capturePage(
+                shots, name + "-2b-ready-devmode", session, developerMode: true, showsReview: true)
+            } else {
+              capturePage(shots, name + "-2a-space-devmode", session, developerMode: true)
+            }
+          }
+        }
         session.setAcknowledged(true)
         session.approve()
         _ = Shots.drive(session, limit: 2, {})
-        capturePage(shots, name + "-2-approval", session)
+        capturePage(shots, name + "-2c-approved", session)
         session.presentInstallCredentials()
         captureCredentialSheet(shots, name + "-3-password", session)
         guard session.credentialSheet.context != nil else { continue }
@@ -405,6 +576,8 @@
     let directory: URL
     let preferred: Renderer
     let settle: TimeInterval
+    /// How the last offscreen window stood when it was captured.
+    private(set) var lastWindowState = "none drawn"
     private var lines = [String]()
     private var windowFailures = 0
     private var windowGivenUp = false
@@ -429,7 +602,10 @@
         try? FileManager.default.removeItem(at: url)
         text += """
           Aurora installer UI shots. Renderer: \(preferred.rawValue); window settle \(settle) s.
-          Buttons draw bordered: offscreen renders can't capture Liquid Glass.
+          Buttons draw bordered: offscreen renders can't capture Liquid Glass. The default
+          action keeps its prominent (accent-filled) bordered style.
+          Window renders draw in a key, main window: a shot noted "window not key" may show
+          the default action grey, as an inactive window does.
           ImageRenderer draws AppKit-backed controls (buttons, toggles, text fields, menus) and
           NSViewRepresentable views as placeholders; a screen's notes name the representables.
 
@@ -484,6 +660,9 @@
         } else if windowGivenUp && preferred == .window {
           extra.append("fallback: ImageRenderer")
         }
+        if renderer == .window, !lastWindowState.hasPrefix("key") {
+          extra.append("window not key (\(lastWindowState))")
+        }
         switch result {
         case .success(let image):
           let file = write(image, folder: variant.folder, name: name)
@@ -520,6 +699,31 @@
       return result
     }
 
+    /// A borderless window that can be key and main, so default buttons draw
+    /// as the app's active window draws them rather than greyed out.
+    private final class CaptureWindow: NSWindow {
+      override var canBecomeKey: Bool { true }
+      override var canBecomeMain: Bool { true }
+    }
+
+    /// Off every screen, so nothing shows on the display or at the login window.
+    private static let offscreenOrigin = NSPoint(x: -30_000, y: -30_000)
+
+    /// The app's bundled images come from the source tree (the test runner is
+    /// the main bundle), and the process becomes an active app so its
+    /// windows can be key.
+    static func prepareApplication() {
+      let macOS = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      InstallerResources.debugDirectories = [
+        macOS.appendingPathComponent("Resources"),
+        macOS.appendingPathComponent("Design/Assets"),
+      ]
+      let app = NSApplication.shared
+      if app.activationPolicy() == .prohibited { _ = app.setActivationPolicy(.accessory) }
+      app.activate()
+    }
+
     /// The method `RemovalSheetLayoutTests` uses: an offscreen window, then
     /// the view's cached display. `size` nil: the view's fitting size.
     private func renderInWindow<V: View>(_ view: V, size: CGSize?, dark: Bool)
@@ -530,13 +734,21 @@
       // The window keeps the installer's size instead of the page's ideal one.
       if size != nil { host.sizingOptions = [] }
       host.appearance = appearance
-      let frame = NSRect(origin: .zero, size: size ?? host.fittingSize)
-      let window = NSWindow(
+      let frame = NSRect(origin: Self.offscreenOrigin, size: size ?? host.fittingSize)
+      let window = CaptureWindow(
         contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
       window.appearance = appearance
       window.contentView = host
-      host.frame = frame
+      host.frame = NSRect(origin: .zero, size: frame.size)
+      window.setFrameOrigin(Self.offscreenOrigin)
+      if !NSApp.isActive { NSApp.activate() }
+      window.makeKeyAndOrderFront(nil)
+      if !window.isKeyWindow {
+        window.orderFrontRegardless()
+        window.makeKey()
+      }
+      window.makeMain()
       defer {
         window.contentView = nil
         window.orderOut(nil)
@@ -554,6 +766,10 @@
         }
       }
       Self.pump(settle)
+      lastWindowState =
+        (window.isKeyWindow ? "key" : "not key") + (window.isMainWindow ? ", main" : ", not main")
+        + (NSApp.isActive ? ", app active" : ", app inactive")
+        + " at \(Int(window.frame.minX)),\(Int(window.frame.minY))"
       host.layoutSubtreeIfNeeded()
       host.display()
       guard host.bounds.width > 0, host.bounds.height > 0 else {
@@ -598,7 +814,9 @@
 
     @discardableResult
     func write(_ image: NSBitmapImageRep, folder: String, name: String) -> String {
-      let relative = "\(folder)/\(name).png"
+      // The flavour is chosen at compile time (AURORA_FLAVOUR), so each run
+      // names its shots with it and the two flavours' runs never collide.
+      let relative = "\(folder)/\(InstallerFlavour.current.id.rawValue)-\(name).png"
       let url = directory.appendingPathComponent(relative)
       do {
         try FileManager.default.createDirectory(
