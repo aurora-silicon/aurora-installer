@@ -1489,7 +1489,7 @@ exit "${FAKE_RC:-0}"
 
 
 class InitramfsHelpers(unittest.TestCase):
-    def test_esp_lookup_uses_one_sysfs_pass_without_sleeping(self):
+    def test_esp_lookup_found_immediately_does_not_sleep(self):
         esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
         present = {"/sys/class/block/vda4/partition", "/dev/vda4"}
         for queried, reported in ((esp_uuid, esp_uuid.lower()),
@@ -1511,13 +1511,48 @@ class InitramfsHelpers(unittest.TestCase):
                 self.assertEqual(commands, [[
                     "blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", "/dev/vda4"]])
 
-    def test_esp_lookup_not_ready_returns_five_for_initramfs(self):
+    def test_esp_lookup_polls_until_apple_nvme_partition_appears(self):
+        esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
+        scans = []
+        now = [0.0]
+
+        def listdir(path):
+            scans.append(path)
+            return ["vda", "vda4"] if len(scans) >= 3 else ["vda"]
+
+        def exists(path):
+            return "vda4" in path and len(scans) >= 3
+
+        def fake_run(argv, input=None, check=True):
+            return esp_uuid.lower() + "\n"
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(wd.os.path, "exists", side_effect=exists), \
+                mock.patch.object(wd.os, "listdir", side_effect=listdir), \
+                mock.patch.object(wd, "run", side_effect=fake_run), \
+                mock.patch.object(wd.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(wd.time, "sleep", side_effect=sleep) as sleep_mock:
+            self.assertEqual(wd.initramfs_esp(esp_uuid), "/dev/vda4")
+        self.assertEqual(len(scans), 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_unprobed_esp_times_out_and_returns_five_for_pre_mount_retry(self):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
         with mock.patch.object(wd.os.path, "exists", return_value=False), \
                 mock.patch.object(wd.os, "listdir", return_value=["vda"]), \
-                mock.patch.object(wd.time, "sleep") as sleep:
+                mock.patch.object(wd.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(wd.time, "sleep", side_effect=sleep) as sleep_mock:
             with self.assertRaisesRegex(wd.NotReady, "isn't visible yet"):
                 wd.initramfs_esp(wd.norm(U["esp"]))
-            sleep.assert_not_called()
+        self.assertGreaterEqual(now[0], wd.ESP_PROBE_SECONDS)
+        self.assertLess(now[0], wd.ESP_PROBE_SECONDS + 2 * wd.ESP_PROBE_INTERVAL)
+        self.assertLessEqual(sleep_mock.call_count, 81)
         err = io.StringIO()
         with mock.patch.object(wd, "REMOVE_MACOS_ENABLED", True), \
                 mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \

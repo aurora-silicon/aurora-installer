@@ -1793,12 +1793,6 @@
         }
         func prepare(
           journal _: URL, authorization _: MachineOwnerAuthorization,
-          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
-        ) async throws {
-          XCTFail("Expected remotePrefetch overload to be called")
-        }
-        func prepare(
-          journal _: URL, authorization _: MachineOwnerAuthorization,
           sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate,
           bootMode _: BootMode,
           remotePrefetch: NativeVendorFirmware.RemotePrefetch?
