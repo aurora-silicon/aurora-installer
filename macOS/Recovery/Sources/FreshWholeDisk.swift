@@ -187,7 +187,7 @@ enum FreshWholeDisk {
     let extentSize = recovery.offset - isc.end
     let rows = try rows(extentOffset: extentOffset, extentSize: extentSize, request: request)
     if middle.count == 1, let part = middle.first, part.type == "Apple_APFS",
-      !(part.offset == rows[0].offset && part.size == rows[0].size)
+      !inPlace(part, row: rows[0], index: 0)
     {
       let found = layout.containers.filter { $0.storeUUID == part.uuid }
       guard found.count == 1 else {
@@ -232,12 +232,34 @@ enum FreshWholeDisk {
     }
   }
 
+  /// diskutil may round a new partition's start or size to the disk's
+  /// alignment, so a partition this installation made is accepted within this
+  /// much of each planned boundary. The slack of earlier rows carries forward.
+  static let alignmentSlack: UInt64 = 1 << 20
+
+  private static func near(_ a: UInt64, _ b: UInt64, within slack: UInt64) -> Bool {
+    (a > b ? a - b : b - a) <= slack
+  }
+
+  /// Whether `made` is where the plan's row `index` goes, within the
+  /// alignment slack every row up to it may have added.
+  static func inPlace(_ made: WholeDiskPartition, row: FreshWholeDiskRow, index: Int) -> Bool {
+    let slack = alignmentSlack * UInt64(index + 1)
+    return made.type == row.role.type && near(made.offset, row.offset, within: slack)
+      && near(made.size, row.size, within: slack)
+  }
+
   /// The step this reading of the disk calls for. The two Apple containers
   /// must be exactly as planned; the rows already made must be exactly as
   /// planned, in order, with nothing after them. Anything else refuses.
-  static func next(_ plan: FreshWholeDiskPlan, now layout: WholeDiskLayout) throws
-    -> FreshWholeDiskStep
-  {
+  /// `ownStub` is the GPT UUID of the startup partition this installation's
+  /// journal made. A caller of a later stage, which checks that journal on the
+  /// startup container itself, passes `stubCheckedByJournal`. Either lets the
+  /// startup container hold the late Update volume macOS's tools add.
+  static func next(
+    _ plan: FreshWholeDiskPlan, now layout: WholeDiskLayout, ownStub: String? = nil,
+    stubCheckedByJournal: Bool = false
+  ) throws -> FreshWholeDiskStep {
     guard layout.disk == plan.disk else {
       throw refuse("The internal disk changed identity. Nothing more was changed.")
     }
@@ -273,14 +295,20 @@ enum FreshWholeDisk {
       throw refuse(
         "The disk has partitions this installation didn’t plan. Nothing more was changed.")
     }
-    for (made, row) in zip(middle, plan.rows) {
-      guard made.type == row.role.type, made.offset == row.offset, made.size == row.size else {
+    var previousEnd = isc.end
+    for (index, (made, row)) in zip(middle, plan.rows).enumerated() {
+      // Each partition follows the one before it, with at most alignment
+      // slack between them, and stays before System Recovery.
+      guard inPlace(made, row: row, index: index), made.offset >= previousEnd,
+        made.offset - previousEnd <= alignmentSlack, made.end <= recovery.offset
+      else {
         throw refuse(
           "\(made.identifier) isn’t where this installation planned its \(row.role.rawValue) partition. Nothing more was changed."
         )
       }
-      // A startup container made here holds no macOS (no Update volume).
-      if row.role == .stub,
+      previousEnd = made.end
+      // A startup container this installation didn't make holds no macOS.
+      if row.role == .stub, !stubCheckedByJournal, made.uuid != ownStub,
         layout.containers.contains(where: { $0.storeUUID == made.uuid && $0.looksLikeMacOS })
       {
         throw refuse(
@@ -295,20 +323,25 @@ enum FreshWholeDisk {
 
   /// After the last step: every row is there, in place, and the Apple
   /// containers are untouched. Returns the new partitions by role.
-  static func verifyLaidOut(_ plan: FreshWholeDiskPlan, after layout: WholeDiskLayout) throws
-    -> [FreshWholeDiskRole: WholeDiskPartition]
-  {
-    guard try next(plan, now: layout) == .laidOut else {
+  static func verifyLaidOut(
+    _ plan: FreshWholeDiskPlan, after layout: WholeDiskLayout, ownStub: String? = nil,
+    stubCheckedByJournal: Bool = false
+  ) throws -> [FreshWholeDiskRole: WholeDiskPartition] {
+    guard
+      try next(
+        plan, now: layout, ownStub: ownStub, stubCheckedByJournal: stubCheckedByJournal)
+        == .laidOut
+    else {
       throw refuse("The installation’s partitions aren’t all there yet.")
     }
     let parts = layout.partitions.sorted { $0.offset < $1.offset }
     let middle = Array(parts.dropFirst().dropLast())
-    guard middle.last?.end == plan.systemRecovery.offset, middle.first?.offset == plan.isc.end
+    // `next` bounded the slack before each partition; the last one must
+    // reach System Recovery within the same bound.
+    guard let last = middle.last, last.end <= plan.systemRecovery.offset,
+      plan.systemRecovery.offset - last.end <= alignmentSlack
     else {
       throw refuse("The installation doesn’t fill the space between Apple’s containers.")
-    }
-    for (a, b) in zip(middle, middle.dropFirst()) where a.end != b.offset {
-      throw refuse("There is a gap between \(a.identifier) and \(b.identifier).")
     }
     return Dictionary(uniqueKeysWithValues: zip(plan.rows.map(\.role), middle))
   }
@@ -370,8 +403,12 @@ enum FreshWholeDisk {
       return ["addPartition", predecessor, "apfs", request.label, String(row.size)]
     case .esp:
       return ["addPartition", predecessor, "%EFI%", "%noformat%", String(row.size)]
-    case .boot, .root:
+    case .boot:
       return ["addPartition", predecessor, "%Linux%", "%noformat%", String(row.size)]
+    case .root:
+      // Size 0 is diskutil's "the rest of the free space": the root ends where
+      // System Recovery starts whatever alignment the earlier rows got.
+      return ["addPartition", predecessor, "%Linux%", "%noformat%", "0"]
     }
   }
 

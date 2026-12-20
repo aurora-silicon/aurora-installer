@@ -265,6 +265,11 @@ def perform(disk, step, counter):
     slot = int(pred.rsplit("s", 1)[1]) - 1
     entries = disk.table()["entries"]
     start = (wd.entry_info(entries[slot])["last"] + 1) * SS
+    if size == 0:
+        # diskutil's "the rest of the free space": up to the next partition.
+        after = min(e["first"] for e in map(wd.entry_info, entries)
+                    if e and e["first"] * SS >= start)
+        size = after * SS - start
     counter[0] += 1
     uid = str(uuid.uuid5(uuid.NAMESPACE_OID, f"new-{counter[0]}")).upper()
     name = args[3] if kind == "apfs" else ""

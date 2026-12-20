@@ -47,8 +47,6 @@ xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/Mac
   Sources/RestoreImageStream.swift Sources/FreshPayload.swift Tests/FreshPayloadCheck.swift \
   -o "$out/fresh-payload-check"
 "$out/fresh-payload-check"
-xcrun swiftc -parse-as-library Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift Tools/FreshWholeDiskInstallTool.swift -o "$out/aurora-fresh-install"
-rc=0; "$out/aurora-fresh-install" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 compile_run restore-image-key -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCheck.swift
 compile_run restore-image-key-cryptokit -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCryptoKitCheck.swift
 compile_run restore-image-member -parse-as-library Sources/RestoreImageMember.swift Tests/RestoreImageMemberCheck.swift
@@ -69,41 +67,39 @@ compile_run fresh-startup -target "$(uname -m)-apple-macos13.0" -parse-as-librar
   Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
   Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift \
   Tests/FreshStartupCheck.swift "$out/recovery-compression.o" -lcompression
-xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
-  Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift \
-  Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift \
-  Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift \
-  Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift \
-  Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift \
-  Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
-  Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift \
-  Tools/FreshStartupTool.swift "$out/recovery-compression.o" -lcompression -o "$out/aurora-fresh-startup"
+# The fresh whole-disk stages, each for the app's oldest recoveryOS (macOS 13)
+# from the sources its Linux test build links (tools/whole-disk/fresh-test.sh).
+fresh=(-target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include
+  Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift
+  Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift
+  Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift
+  Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift
+  Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift
+  Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift
+  Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift
+  "$out/recovery-compression.o" -lcompression)
+fresh_payload=("${fresh[@]}" Sources/Account/AuraStage1.swift Sources/FreshPayload.swift
+  Sources/FreshPayloadInstall.swift)
+xcrun swiftc "${fresh[@]}" Tools/FreshStartupTool.swift -o "$out/aurora-fresh-startup"
 rc=0; "$out/aurora-fresh-startup" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
-xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
-  Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift \
-  Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift \
-  Sources/FreshFirstOwner.swift Sources/Account/AuraStage1.swift Sources/FreshPayload.swift \
-  Sources/FreshPayloadInstall.swift Sources/FreshOwner.swift \
-  Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift \
-  Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift \
-  Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
-  Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift \
-  Tools/FreshFirstOwnerTool.swift "$out/recovery-compression.o" -lcompression \
-  -o "$out/aurora-fresh-owner"
-rc=0; "$out/aurora-fresh-owner" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
-xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
-  Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift \
-  Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift \
-  Sources/FreshFirstOwner.swift Sources/Account/AuraStage1.swift Sources/FreshPayload.swift \
-  Sources/FreshPayloadInstall.swift Sources/FreshOwner.swift \
-  Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift \
-  Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift \
-  Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
-  Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift \
-  Tools/FreshPayloadTool.swift "$out/recovery-compression.o" -lcompression \
-  -o "$out/aurora-fresh-payload"
+# The disk stage checks the later stages' inputs before it deletes macOS, so it links them.
+xcrun swiftc "${fresh_payload[@]}" Sources/FreshHardware.swift Sources/FreshPreflight.swift \
+  Tools/FreshWholeDiskInstallTool.swift -o "$out/aurora-fresh-install"
+rc=0; "$out/aurora-fresh-install" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
+xcrun swiftc "${fresh_payload[@]}" Tools/FreshPayloadTool.swift -o "$out/aurora-fresh-payload"
 rc=0; "$out/aurora-fresh-payload" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
-./Tools/require-macos13.sh "$out/fresh-startup" "$out/aurora-fresh-startup" "$out/aurora-fresh-owner" "$out/aurora-fresh-payload"
+# The owner stage runs dscl and bless detached from any terminal and authorizes
+# bputil and kmutil on a pseudo-terminal, through the app's own C module (Native/).
+for native in Authorization account-command; do
+  xcrun clang -target "$(uname -m)-apple-macos13.0" -c -Wall -Wextra -Werror -I Native \
+    "Native/$native.c" -o "$out/fresh-$native.o"
+done
+xcrun swiftc "${fresh_payload[@]}" -I Tools/Native Sources/BootSelection.swift \
+  Sources/FreshHardware.swift Sources/FreshOwner.swift Tools/FreshFirstOwnerTool.swift \
+  "$out/fresh-Authorization.o" "$out/fresh-account-command.o" -o "$out/aurora-fresh-owner"
+rc=0; "$out/aurora-fresh-owner" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
+./Tools/require-macos13.sh "$out/fresh-startup" "$out/aurora-fresh-startup" \
+  "$out/aurora-fresh-install" "$out/aurora-fresh-owner" "$out/aurora-fresh-payload"
 # Built for the app's oldest recoveryOS (Package.swift: macOS 13) so the same
 # binary can be run there by hand; CI keeps it with the Recovery evidence.
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Tools/RestoreImageKeyTool.swift -o "$out/aurora-restore-key"

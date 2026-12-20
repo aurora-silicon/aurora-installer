@@ -9,6 +9,8 @@ for fresh-install-test.py. Only what aurora-fresh-install calls:
            apfs addVolume REF apfs NAME -role S|B|R [-groupWith DEVICE]
   newfs_msdos -F 32 -v LABEL [-I ID] /dev/rdisk0sN
   nvram -x -p
+  mount -u -w MOUNTPOINT
+  system_profiler SPHardwareDataType -xml
   bputil -d -v GROUP
 
 Partition N is GPT entry N. The APFS view (which container holds which
@@ -19,11 +21,12 @@ mounted volumes (a restart of recoveryOS empties it, the files stay).
 STATE["crash"], when set to a command word, makes that command do its work
 and then exit 137, as if Recovery stopped right after the change; it is then
 cleared. STATE["nvram"] is the firmware variables nvram prints ("fail": nvram
-fails). STATE["recovery"] is which recoveryOS bputil describes: "system"
+fails). STATE["activationLock"] is the Activation Lock status system_profiler
+reports ("fail": it fails; default disabled). STATE["recovery"] is which recoveryOS bputil describes: "system"
 (the default; not paired with macOS), "macos" (macOS's own, paired),
 "garbled" (output without the fields) or "fail".
 
-usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil) ARGS...
+usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil|mount|system_profiler) ARGS...
 """
 
 import json
@@ -131,6 +134,17 @@ def main():
         return
 
     kinds = state["kinds"]
+    if prog == "mount":
+        # mount -u -w MOUNTPOINT: every stand-in volume is already writable.
+        if args[:2] != ["-u", "-w"] or len(args) != 3 or not os.path.isdir(args[2]):
+            die(f"mount: unsupported {args}")
+        return
+    if prog == "system_profiler":
+        if args != ["SPHardwareDataType", "-xml"] or state.get("activationLock") == "fail":
+            die("system_profiler: can't read the hardware data")
+        status = state.get("activationLock", "activation_lock_disabled")
+        out([{"_items": [{"activation_lock_status": status} if status else {}]}])
+        return
     if prog == "nvram":
         if args != ["-x", "-p"] or state.get("nvram") == "fail":
             die("nvram: can't read the firmware variables")
@@ -223,7 +237,7 @@ def main():
             v = all_volumes[ident]
             info = {"VolumeUUID": ident, "DiskUUID": ident, "VolumeName": v["Name"],
                     "MountPoint": files(ident) if ident in mounted else "",
-                    "DeviceIdentifier": v.get("DeviceIdentifier")}
+                    "DeviceIdentifier": v.get("DeviceIdentifier") or ""}
             for _, x in by_id.items():
                 kind = kinds.get(x["uuid"])
                 if kind == "stub":
@@ -278,6 +292,13 @@ def main():
     elif args[:2] == ["apfs", "updatePreboot"] and len(args) >= 3:
         state.setdefault("log", []).append("updatePreboot")
         json.dump(state, open(state_path, "w"))
+    elif args[:2] == ["apfs", "unlockVolume"] and "-verify" in args \
+            and "-stdinpassphrase" in args:
+        # APFS itself checks the owner's password: STATE["passphrase"].
+        given = sys.stdin.readline().rstrip("\n")
+        if state.get("passphrase") is None or given != state["passphrase"]:
+            die("Passphrase incorrect or user does not exist")
+        print("Passphrase valid")
     elif args[:2] == ["apfs", "listUsers"] and len(args) == 4 and "-plist" in (args[2], args[3]):
         vol = args[3] if args[2] == "-plist" else args[2]
         if vol not in all_volumes:
@@ -304,6 +325,11 @@ def main():
             die(f"addPartition: bad arguments {args}")
         start = (by_id[pred]["last"] + 1) * SS
         nxt = [x["first"] * SS for x in by_id.values() if x["first"] * SS >= start]
+        if size == 0:
+            # As diskutil does: size 0 takes all the free space that follows.
+            if not nxt:
+                die("addPartition: no partition bounds the free space after " + pred)
+            size = min(nxt) - start
         if nxt and start + size > min(nxt):
             die("addPartition: not enough free space after " + pred)
         state["n"] = state.get("n", 0) + 1
@@ -335,6 +361,10 @@ def main():
         state.setdefault("log", []).append("addPartition " + kind)
         json.dump(state, open(state_path, "w"))
         crash("addPartition " + kind)
+    elif args[:2] == ["mount", "readOnly"] and len(args) == 3 and args[2] in all_volumes:
+        if args[2] not in mounted:
+            ensure_volume_root(args[2])
+            mounted.append(args[2])
     elif args[:1] == ["mount"] and len(args) == 2:
         if args[1] in all_volumes:
             if args[1] not in mounted:
@@ -380,7 +410,8 @@ def main():
             hit = find_stub_volume(group_with, by_device=True)
             if not hit:
                 die(f"addVolume: no groupWith volume {group_with}")
-            group = hit[2].get("group") or u5("group", x["uuid"])
+            # As APFS does: the group is named after the volume grouped with.
+            group = hit[2].get("group") or hit[2]["uuid"]
             hit[2]["group"] = group
         v = {"uuid": new_uuid, "name": name, "roles": roles, "group": group,
              "device": device}

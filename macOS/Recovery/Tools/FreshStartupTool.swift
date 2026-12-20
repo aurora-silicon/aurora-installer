@@ -48,28 +48,7 @@ import Foundation
       let data = FileManager.default.contents(atPath: requestPath!),
       let r = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else { usage() }
-    func number(_ value: Any?) -> UInt64 {
-      guard let n = value as? NSNumber, n.int64Value > 0 else { return 0 }
-      return n.uint64Value
-    }
-    func string(_ key: String) -> String? {
-      guard let value = r[key] as? String, !value.isEmpty else { return nil }
-      return value
-    }
-    guard let disk = string("disk"), let label = string("label"),
-      let version = string("productVersion"), let deviceClass = string("deviceClass"),
-      let build = string("build"), let manifest = string("manifestSHA256"),
-      let image = string("image"), manifest.count == 64
-    else { usage() }
-    let request = FreshStartupRequest(
-      wholeDisk: FreshWholeDiskRequest(
-        stubBytes: number(r["stubBytes"]), espBytes: number(r["espBytes"]),
-        bootBytes: number(r["bootBytes"]), rootMinimumBytes: number(r["rootMinimumBytes"]),
-        label: label),
-      productVersion: version, deviceClass: deviceClass,
-      boardID: number(r["boardID"]), chipID: number(r["chipID"]),
-      sourceBytes: Int(number(r["sourceBytes"])), manifestSHA256: manifest.lowercased(),
-      build: build)
+    guard let (disk, image, request) = FreshStartupRequest.parse(r) else { usage() }
     var releasePEM: Data?
     if let path = releaseKeyPath {
       guard let pem = FileManager.default.contents(atPath: path), pem.count <= 16384 else {
@@ -105,16 +84,8 @@ import Foundation
           disk: disk, request: request, source: source, tools: tools, log: say)
         exit(0)
       }
-      let keyProvider: ((RestoreImageDirectory.Entry, [String: Data]) throws -> Data?) =
-        { _, metadata in
-          if let singleKey { return singleKey }
-          if let releasePEM {
-            return try RestoreImageKey.unwrap(metadata, releaseKey: releasePEM)
-          }
-          let url = try RestoreImageKey.keyURL(metadata)
-          let pem = try FreshRestoreImageSource.fetchReleaseKey(url)
-          return try RestoreImageKey.unwrap(metadata, releaseKey: pem)
-        }
+      let keyProvider = FreshStartupInstall.keyProvider(
+        archiveKey: singleKey, releaseKey: releasePEM)
       let outcome = try FreshStartupInstall.install(
         disk: disk, request: request, source: source, archiveKey: keyProvider,
         journalURL: URL(fileURLWithPath: journalPath!), tools: tools, log: say)

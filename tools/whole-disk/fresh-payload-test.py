@@ -196,6 +196,398 @@ def run_payload(tool, d, request, vendorfw_dir=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
 
 
+def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_path):
+    """The disk stage checks every later stage's inputs and this Mac's
+    identity, read-only, before it deletes macOS; then it runs."""
+    tools = os.path.join(d, "tools")
+    listing = plistlib.loads(subprocess.run(
+        [os.path.join(tools, "diskutil"), "apfs", "list", "-plist"],
+        capture_output=True, check=True).stdout)
+    isc = next(v["APFSVolumeUUID"] for c in listing["Containers"] for v in c["Volumes"]
+               if v["Name"] == "iSCPreboot")
+    sfr = os.path.join(d, "vols", isc, "SFR/current")
+    os.makedirs(sfr, exist_ok=True)
+
+    def firmware(version):
+        with open(os.path.join(sfr, "SystemVersion.plist"), "wb") as f:
+            plistlib.dump({"ProductVersion": version}, f)
+
+    hardware = {"chipID": startup_req["chipID"], "boardID": startup_req["boardID"],
+                "compatible": [startup_req["deviceClass"].upper(), "J700AP", "AppleARM"]}
+    payload_req = {**req, "disk": "disk0", "payload": pin(payload_path),
+                   "metadata": pin(meta_path), "deviceIdentifier": "apple,j700",
+                   "firmware": "27.2", "allowCustomBootArguments": True}
+
+    def run(label, needle, startup=startup_req, payload=payload_req, hw=hardware,
+            sfr_version="27.2", give=True, vendor=True):
+        firmware(sfr_version)
+        paths = {}
+        for name, value in (("startup", startup), ("payload", payload), ("hardware", hw)):
+            paths[name] = os.path.join(d, f"preflight-{name}.json")
+            json.dump(value, open(paths[name], "w"))
+        extra = ["--test-hardware", paths["hardware"]]
+        if vendor:
+            extra += ["--vendorfw-dir", vendorfw_dir]
+        if give:
+            extra += ["--startup-request", paths["startup"],
+                      "--payload-request", paths["payload"]]
+        before = disk.pread(0, 8 * fsi.SS)
+        p = fsi.install(disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
+        if needle is None:
+            if p.returncode or "Preflight passed" not in p.stdout:
+                fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
+            return
+        if p.returncode != 2 or needle not in p.stderr or fst.state(d).get("log") \
+                or disk.pread(0, 8 * fsi.SS) != before or "Nothing was changed" not in p.stderr:
+            fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
+
+    vendorfw_dir = os.path.join(d, "vendorfw")
+    os.makedirs(vendorfw_dir, exist_ok=True)
+    open(os.path.join(vendorfw_dir, "firmware.tar"), "wb").write(b"tar")
+    open(os.path.join(vendorfw_dir, "firmware.cpio"), "wb").write(b"cpio")
+    open(os.path.join(vendorfw_dir, "manifest.txt"), "wb").write(b"manifest\n")
+    run("no later-stage requests", "weren’t given", give=False)
+    run("no vendor firmware", "vendor firmware", vendor=False)
+    run("payload with another digest", "pinned SHA-256",
+        payload=dict(payload_req, payload=dict(payload_req["payload"], sha256="0" * 64)))
+    run("metadata with another digest", "metadata",
+        payload=dict(payload_req, metadata=dict(payload_req["metadata"], sha256="0" * 64)))
+    run("payload pinning another root image", "another root image",
+        payload=dict(payload_req, root=payload_req["boot"]))
+    run("restore image that isn't there", "",
+        startup=dict(startup_req, image=os.path.join(d, "missing.ipsw")))
+    run("restore identity for another build", "",
+        startup=dict(startup_req, manifestSHA256="0" * 64))
+    run("another chip", "chip", hw=dict(hardware, chipID=hardware["chipID"] + 1))
+    run("another board", "board", hw=dict(hardware, boardID=hardware["boardID"] + 1))
+    run("another device", "apple,j700",
+        hw=dict(hardware, compatible=[startup_req["deviceClass"].upper()]))
+    run("another system firmware", "system firmware", sfr_version="26.0")
+    run("unqualified release firmware", "", payload=dict(payload_req, firmware="26.0"),
+        sfr_version="26.0")
+    run("all inputs usable", None)
+
+
+FAKE_DSCL = r"""#!/usr/bin/env python3
+# dscl -f DB localonly ...: user and group records as plists under DB, a
+# password only ever read from standard input, never from a terminal.
+import hashlib, os, plistlib, sys, uuid
+try:
+    os.open("/dev/tty", os.O_RDWR)
+    sys.exit("dscl: has a controlling terminal")
+except OSError:
+    pass
+args = sys.argv[1:]
+assert args[0] == "-f" and args[2] == "localonly", args
+db, rest = args[1], args[3:]
+
+
+def path(entry):
+    kind, name = entry.split("/")[-2:]
+    return os.path.join(db, kind.lower(), name + ".plist")
+
+
+def load(entry):
+    try:
+        return plistlib.load(open(path(entry), "rb"))
+    except FileNotFoundError:
+        return None
+
+
+def save(entry, record):
+    os.makedirs(os.path.dirname(path(entry)), exist_ok=True)
+    plistlib.dump(record, open(path(entry), "wb"))
+
+
+KEYS = {"UniqueID": "uid", "PrimaryGroupID": "gid", "RealName": "realname",
+        "NFSHomeDirectory": "home", "UserShell": "shell",
+        "AuthenticationAuthority": "authentication_authority",
+        "GroupMembership": "users", "GroupMembers": "groupmembers"}
+digest = lambda secret: hashlib.sha256(secret).digest()
+if not rest:
+    lines = sys.stdin.buffer.read().split(b"\n")
+    name = lines[1].decode().split()[1]
+    print("Password:")
+    record = load("Users/" + name) or {}
+    if record.get("ShadowHashData") != [digest(lines[2])]:
+        print("Authentication for node /Local/Target failed. (-14090, eDSAuthFailed)")
+    print("Goodbye")
+elif rest[0] == "-list":
+    pass
+elif rest[0] == "-create":
+    record = load(rest[1])
+    if record is None:
+        record = {"name": [rest[1].rsplit("/", 1)[1]]}
+        if "/Users/" in rest[1]:
+            record["generateduid"] = [str(uuid.uuid4()).upper()]
+    record[KEYS[rest[2]]] = [rest[3]]
+    save(rest[1], record)
+elif rest[0] == "-merge":
+    record = load(rest[1])
+    values = record.setdefault(KEYS[rest[2]], [])
+    if rest[3] not in values:
+        values.append(rest[3])
+    save(rest[1], record)
+elif rest[0] == "-delete":
+    record = load(rest[1])
+    record[KEYS[rest[2]]] = [v for v in record.get(KEYS[rest[2]], []) if v != rest[3]]
+    save(rest[1], record)
+elif rest[0] == "-passwd":
+    if os.path.exists(os.path.join(os.path.dirname(sys.argv[0]), "dscl-stops")):
+        sys.exit(1)
+    record = load(rest[1])
+    record["ShadowHashData"] = [digest(sys.stdin.buffer.read().split(b"\n")[0])]
+    save(rest[1], record)
+elif rest[0] == "-read":
+    record = load(rest[1])
+    print("AuthenticationAuthority: " + " ".join(record.get("authentication_authority", [])))
+else:
+    sys.exit(f"dscl: {rest}")
+"""
+
+FAKE_BLESS = r"""#!/usr/bin/env python3
+# bless: the startup selection is the file `boot-volume`. With `bless-grants`
+# present, --setBoot --user makes that account an APFS volume owner.
+import json, os, plistlib, sys
+here = os.path.dirname(sys.argv[0])
+args = sys.argv[1:]
+selection = os.path.join(here, "boot-volume")
+if args[:1] == ["--getBoot"]:
+    sys.stdout.buffer.write(plistlib.dumps({"Boot Volume": open(selection).read()}))
+    sys.exit(0)
+with open(os.path.join(here, "bless-log"), "a") as log:
+    log.write(" ".join(args) + "\n")
+if "--user" not in args:
+    # Only the earlier selection is ever put back without an owner.
+    open(selection, "w").write(open(os.path.join(here, "previous-boot")).read())
+    sys.exit(0)
+if "--device" not in args:
+    sys.exit(1)
+secret = sys.stdin.readline().rstrip("\n")
+# The stand-in diskutil knows volumes by UUID: the System volume's.
+assert args[args.index("--device") + 1].startswith("/dev/disk"), args
+open(selection, "w").write("@SYSTEM@")
+if os.path.exists(os.path.join(here, "bless-grants")):
+    name = args[args.index("--user") + 1]
+    record = plistlib.load(open(os.path.join("@DB@", "users", name + ".plist"), "rb"))
+    state = json.load(open("@STATE@"))
+    state["users"] = [{"APFSCryptoUserUUID": record["generateduid"][0],
+                       "APFSCryptoUserType": "LocalOpenDirectory", "VolumeOwner": True}]
+    state["passphrase"] = secret
+    json.dump(state, open("@STATE@", "w"))
+"""
+
+FAKE_POLICY = r"""#!/usr/bin/env python3
+# bputil and kmutil for enrollment. `policy` is what bputil -d -v reports.
+import os, struct, sys
+here = os.path.dirname(sys.argv[0])
+name = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+if name == "bputil" and args[:2] == ["-d", "-v"]:
+    sys.stdout.write(open(os.path.join(here, "policy")).read())
+    sys.exit(0)
+if name == "kmutil" and args[:2] == ["configure-boot", "--help"]:
+    print("usage: kmutil configure-boot [--compress]")
+    sys.exit(0)
+if name == "kmutil" and args[:1] == ["inspect"]:
+    data = open(args[args.index("-B") + 1], "rb").read()
+    count, offset = struct.unpack_from("<I", data, 16)[0], 32
+    for _ in range(count):
+        command, size = struct.unpack_from("<II", data, offset)
+        if command == 0x19 and data[offset + 8:offset + 24].rstrip(b"\0") == b"__TEXT_EXEC":
+            vmsize, fileoff = struct.unpack_from("<QQ", data, offset + 32)
+            print("kcbz: 0")
+            print("kcrz: %d" % (fileoff + vmsize + int(
+                os.path.exists(os.path.join(here, "kmutil-differs")))))
+        offset += size
+    sys.exit(0)
+# Owner-authorized: the stand-in for the pseudo-terminal passes the user as
+# arguments and the password on standard input.
+secret = sys.stdin.readline().rstrip("\n")
+staged = args[args.index("-c") + 1] if "-c" in args else None
+with open(os.path.join(here, "policy-log"), "a") as log:
+    log.write(name + " " + " ".join(args) + (" staged" if staged and os.path.isfile(staged) else "") + "\n")
+sys.exit(0 if secret == "@PASSWORD@" else 1)
+"""
+
+
+def check_owner(owner, d, tools, request, vols, system, stage1_object):
+    """The first owner: a phased account that a retry completes, a refused
+    handoff that puts the startup selection back, native Preboot metadata
+    that is never made up, and enrollment gated on root, the paired
+    recoveryOS, this Mac's chip and the installation's own configuration."""
+    password = "correct horse battery staple"
+    data = os.path.join(d, "vols", vols["Data"]["uuid"])
+    preboot = os.path.join(d, "vols", vols["Preboot"]["uuid"])
+    db = os.path.join(data, "private/var/db/dslocal/nodes/Default")
+    state_path = os.path.join(d, "state.json")
+    for name, text in (("dscl", FAKE_DSCL), ("bless", FAKE_BLESS), ("bputil", FAKE_POLICY),
+                       ("kmutil", FAKE_POLICY)):
+        path = os.path.join(tools, name)
+        if os.path.lexists(path):
+            os.unlink(path)
+        open(path, "w").write(text.replace("@DB@", db).replace("@STATE@", state_path)
+                              .replace("@PASSWORD@", password)
+                              .replace("@SYSTEM@", vols["System"]["uuid"]))
+        os.chmod(path, 0o700)
+
+    def put(name, text):
+        open(os.path.join(tools, name), "w").write(text)
+
+    def log(name):
+        path = os.path.join(tools, name)
+        return open(path).read().splitlines() if os.path.exists(path) else []
+
+    listing = plistlib.loads(subprocess.run(
+        [os.path.join(tools, "diskutil"), "apfs", "list", "-plist"],
+        capture_output=True, check=True).stdout)
+    previous = next(v["APFSVolumeUUID"] for c in listing["Containers"] for v in c["Volumes"]
+                    if v["Name"] == "iSCPreboot")
+    put("boot-volume", previous)
+    put("previous-boot", previous)
+    owner_req = dict(request, username="aurora_owner")
+    owner_req_path = os.path.join(d, "owner-request.json")
+    json.dump(owner_req, open(owner_req_path, "w"))
+    hardware_path = os.path.join(d, "owner-hardware.json")
+
+    def hardware(chip=0x8103, compatible=("J700AP", "apple,j700")):
+        json.dump({"chipID": chip, "boardID": 0, "compatible": list(compatible)},
+                  open(hardware_path, "w"))
+
+    def run(command, secret=password):
+        return subprocess.run(
+            [owner, command, "--request", owner_req_path, "--test-tools", tools,
+             "--test-hardware", hardware_path],
+            input=secret + "\n", capture_output=True, text=True, timeout=120)
+
+    def record():
+        return json.load(open(os.path.join(
+            data, "private/var/db/omarchy-recovery-account/state.json")))
+
+    hardware()
+    # A first attempt that stops before the password is set leaves a user
+    # record; the retry completes it instead of taking it as an account.
+    put("dscl-stops", "")
+    p = run("prepare")
+    user = os.path.join(db, "users/aurora_owner.plist")
+    if p.returncode != 2 or not os.path.isfile(user) or record()["phase"] != "creating" \
+            or "ShadowHashData" in plistlib.load(open(user, "rb")):
+        fail(f"owner prepare stopped early: {p.returncode} {p.stdout} {p.stderr}")
+    os.unlink(os.path.join(tools, "dscl-stops"))
+    p = run("prepare")
+    if p.returncode != 2 or "no existing APFS volume owner" not in p.stderr \
+            or "earlier startup selection was put back" not in p.stderr:
+        fail(f"owner prepare refusal: {p.returncode} {p.stdout} {p.stderr}")
+    made = plistlib.load(open(user, "rb"))
+    saved = record()
+    if saved["phase"] != "awaiting-ownership" or saved["generatedUID"] != made["generateduid"][0] \
+            or not made.get("ShadowHashData") or made["gid"] != ["20"] \
+            or ";DisabledTags;SecureToken" in made.get("authentication_authority", []):
+        fail(f"owner account after retry: {saved} {made}")
+    admin = plistlib.load(open(os.path.join(db, "groups/admin.plist"), "rb"))
+    if admin["users"] != ["aurora_owner"] or admin["groupmembers"] != made["generateduid"]:
+        fail(f"admin membership: {admin}")
+    if open(os.path.join(tools, "boot-volume")).read() != previous \
+            or not any("--stdinpass" in line for line in log("bless-log")) \
+            or any(password in line for line in log("bless-log")):
+        fail(f"startup selection after a refused handoff: {log('bless-log')}")
+    if not os.path.isfile(os.path.join(system, "Aurora/Recovery/account-target.json")):
+        fail("owner prepare did not write its account pointer")
+    p = run("prepare", secret="another password")
+    if p.returncode != 2 or "did not verify" not in p.stderr:
+        fail(f"owner prepare with another password: {p.returncode} {p.stderr}")
+    p = run("enroll")
+    if p.returncode != 2 or log("policy-log"):
+        fail(f"enroll without an owner: {p.returncode} {p.stderr}")
+
+    # bless grants ownership, but Preboot has no native metadata for the
+    # owner: nothing is made up, and the run refuses.
+    put("bless-grants", "")
+    metadata = os.path.join(preboot, vols["System"]["group"], "var/db")
+    p = run("prepare")
+    if p.returncode != 2 or "has not been generated" not in p.stderr \
+            or os.path.exists(os.path.join(metadata, "AdminUserRecoveryInfo.plist")) \
+            or record()["phase"] == "finalized":
+        fail(f"owner prepare without Preboot metadata: {p.returncode} {p.stdout} {p.stderr}")
+    uid = made["generateduid"][0]
+    if ";SecureToken;" not in plistlib.load(open(user, "rb"))["authentication_authority"] \
+            or not record()["tokenReconciled"]:
+        fail("the Secure Token wasn't recorded once APFS accepted the password")
+    os.makedirs(metadata, exist_ok=True)
+    for name, value in (("AdminUserRecoveryInfo.plist", {"aurora_owner": {"GeneratedUID": uid}}),
+                        ("AllUsersInfo.plist", {uid: {"name": "aurora_owner"}}),
+                        ("CryptoUserInfo.plist", {"users": [uid]})):
+        plistlib.dump(value, open(os.path.join(metadata, name), "wb"))
+    p = run("prepare")
+    if p.returncode != 2 or "disk token" not in p.stderr:
+        fail(f"owner prepare without the native token: {p.returncode} {p.stderr}")
+    token = {"SecureAccessToken": b"native-token"}
+    plistlib.dump(token, open(os.path.join(db, "secureaccesstoken.plist"), "wb"))
+    p = run("prepare")
+    if p.returncode or record()["phase"] != "finalized" or plistlib.load(open(
+            os.path.join(metadata, "secureaccesstoken.plist"), "rb")) != token:
+        fail(f"owner prepare: {p.returncode} {p.stdout} {p.stderr}")
+    p = run("prepare")
+    if p.returncode:
+        fail(f"owner prepare rerun: {p.returncode} {p.stdout} {p.stderr}")
+
+    # Enrollment. Each refusal runs neither bputil -nc nor kmutil configure-boot.
+    paired = ("Current OS environment: one true recoveryOS\n"
+              "OS Pairing Status                             : Paired\n")
+    marker = os.path.join(system, ".IAPhysicalMedia")
+    marked = open(marker, "rb").read()
+    staged = os.path.join(system, "Aurora/Recovery/State/fresh-stage1.macho")
+    receipt = os.path.join(system, "Aurora/Recovery/State/installation.json")
+
+    def refused(label, needle):
+        p = run("enroll")
+        if p.returncode != 2 or needle not in p.stderr or log("policy-log") \
+                or os.path.exists(staged) or os.path.exists(receipt) \
+                or not os.path.exists(marker):
+            fail(f"enroll, {label}: {p.returncode} {p.stdout} {p.stderr} {log('policy-log')}")
+
+    put("policy", paired.replace(": Paired", ": Not Paired"))
+    refused("another installation's Recovery", "paired Recovery")
+    put("policy", paired.replace("one true recoveryOS", "ordinary recoveryOS"))
+    refused("ordinary Recovery", "power button")
+    put("policy", "something else\n")
+    refused("unreadable policy", "verify the recovery environment")
+    put("policy", paired)
+    hardware(chip=0x8132)
+    refused("a chip that needs the other boot object", "chip")
+    hardware(compatible=("J999AP", "apple,j999"))
+    refused("another device", "apple,j700")
+    hardware()
+    put("kmutil-differs", "")
+    refused("kmutil deriving another layout", "not enrolled")
+    os.unlink(os.path.join(tools, "kmutil-differs"))
+    p = run("enroll", secret="another password")
+    if p.returncode != 2 or "bputil" not in p.stderr or os.path.exists(staged) \
+            or os.path.exists(receipt):
+        fail(f"enroll with another password: {p.returncode} {p.stderr}")
+    os.unlink(os.path.join(tools, "policy-log"))
+    # The request can't choose the policy or the boot object.
+    json.dump(dict(owner_req, allowCustomBootArguments=False, executeWindow=True),
+              open(owner_req_path, "w"))
+    p = run("enroll")
+    group = vols["System"]["group"].upper()
+    calls = log("policy-log")
+    if p.returncode or calls != [
+            f"bputil -nca -v {group} --test-user aurora_owner",
+            f"kmutil configure-boot -c {staged} -v {system} --test-user aurora_owner staged"]:
+        fail(f"enroll: {p.returncode} {p.stdout} {p.stderr} {calls}")
+    done = json.load(open(receipt))
+    if done["mode"] != "macho-standard" or done["stage2Path"] != "m1n1/boot.bin" \
+            or done["stage1SHA256"] != hashlib.sha256(stage1_object).hexdigest() \
+            or os.path.exists(staged) or os.path.exists(marker) \
+            or open(os.path.join(system, "IAPhysicalMedia-disabled.plist"), "rb").read() != marked \
+            or password in p.stdout + p.stderr:
+        fail(f"after enroll: {done} {p.stdout}")
+    p = run("enroll")
+    if p.returncode or "already enrolled" not in p.stdout or log("policy-log") != calls:
+        fail(f"enroll rerun: {p.returncode} {p.stdout} {p.stderr}")
+
+
 def main():
     payload_tool, startup, disk_stage, owner, workdir = sys.argv[1:6]
     os.makedirs(workdir, exist_ok=True)
@@ -210,12 +602,12 @@ def main():
         open(path, "wb").write(data)
         req[role] = {"source": path, "size": len(data), "sha256": digest}
     json.dump(req, open(req_path, "w"))
-    fst.run_disk_stage(disk_stage, d, disk)
     startup_req = fst.startup_request(d)
+    payload_path, meta_path, raw, obj = make_payload(d, boot_data, root_data)
+    check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_path)
     p = fst.run_startup(startup, d, startup_req)
     if p.returncode:
         fail(f"startup fill: {p.returncode}: {p.stdout}\n{p.stderr}")
-    payload_path, meta_path, raw, obj = make_payload(d, boot_data, root_data)
     tools = os.path.join(d, "tools")
     codesign = os.path.join(tools, "codesign")
     open(codesign, "w").write("#!/bin/sh\nexit 0\n")
@@ -318,52 +710,11 @@ def main():
     p = run_payload(payload_tool, d, bad, vendorfw_dir=vendorfw_dir)
     if p.returncode != 2 or "metadata" not in p.stderr:
         fail(f"wrong metadata pin: {p.returncode} {p.stderr}")
-    # Owner prepare with no pre-existing native owner: creates the offline
-    # account then refuses because the native handoff granted no ownership.
-    dscl = os.path.join(tools, "dscl")
-    open(dscl, "w").write("""#!/usr/bin/env python3
-import os, plistlib, sys
-args = sys.argv[1:]
-db = args[1] if len(args) > 2 and args[0] == "-f" else "/tmp"
-rest = args[3:] if len(args) > 2 and args[0] == "-f" else args
-if rest[:1] == ["-create"] and len(rest) >= 4 and rest[2] == "UniqueID":
-    name = rest[1].rsplit("/", 1)[1]
-    users = os.path.join(db, "users")
-    os.makedirs(users, exist_ok=True)
-    rec = {"generateduid": ["11111111-1111-4111-8111-111111111111"],
-           "uid": ["501"], "gid": ["20"], "name": [name]}
-    path = os.path.join(users, name + ".plist")
-    if not os.path.exists(path):
-        with open(path, "wb") as f:
-            plistlib.dump(rec, f)
-elif rest[:1] == ["-read"]:
-    print("AuthenticationAuthority: ;ShadowHash;")
-sys.stdin.buffer.read() if not sys.stdin.isatty() else None
-print("Password:")
-print("Goodbye")
-""")
-    os.chmod(dscl, 0o700)
-    bless = os.path.join(tools, "bless")
-    open(bless, "w").write("#!/bin/sh\nexit 0\n")
-    os.chmod(bless, 0o700)
-    owner_req = dict(request, username="aurora_owner")
-    owner_req_path = os.path.join(d, "owner-request.json")
-    json.dump(owner_req, open(owner_req_path, "w"))
-    p = subprocess.run(
-        [owner, "prepare", "--request", owner_req_path, "--test-tools", tools],
-        input="correct horse battery staple\n", capture_output=True, text=True, timeout=120)
-    if p.returncode != 2 or "no existing APFS volume owner" not in p.stderr:
-        fail(f"owner prepare refusal: {p.returncode} {p.stdout} {p.stderr}")
-    state = os.path.join(d, "vols", vols["Data"]["uuid"],
-                         "private/var/db/omarchy-recovery-account/state.json")
-    if not os.path.isfile(state):
-        fail("owner prepare did not preserve its account state")
-    pointer = os.path.join(system, "Aurora/Recovery/account-target.json")
-    if not os.path.isfile(pointer):
-        fail("owner prepare did not write its account pointer")
+    check_owner(owner, d, tools, request, vols, system, filled_obj)
     print("fresh-payload-test: PASS")
     print("  ESP files, signed Recovery app, Stage 1/Mach-O fill, InstallData config/manifest,")
-    print("  idempotent rerun, pin refusals, and first-owner refusal with preserved account verified.")
+    print("  idempotent rerun, pin refusals, phased first-owner account with retry, startup selection")
+    print("  put back after a refused handoff, native Preboot metadata, and gated enrollment verified.")
 
 
 if __name__ == "__main__":

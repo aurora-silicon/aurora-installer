@@ -10,10 +10,21 @@ import Foundation
   import FoundationNetworking
 #endif
 
+private func freshOpenReadOnly(_ path: String) -> Int32 {
+  open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+}
+
 /// A restore image read through bounded ranges, from a local file or Apple's
 /// update CDN. Every remote response must be a 206 for exactly the bytes
 /// asked for, of the same image size and ETag as the first answer.
 struct FreshRestoreImageSource {
+  /// Closes the image when the last reader of it goes away.
+  private final class Descriptor {
+    let descriptor: Int32
+    init(_ descriptor: Int32) { self.descriptor = descriptor }
+    deinit { close(descriptor) }
+  }
+
   struct Failure: Error, LocalizedError, Equatable {
     let message: String
     var errorDescription: String? { message }
@@ -33,13 +44,19 @@ struct FreshRestoreImageSource {
       guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
         throw refuse("can't read \(source): not a regular file")
       }
-      let handle: FileHandle
-      do { handle = try FileHandle(forReadingFrom: url) } catch {
-        throw refuse("can't read \(source): \(error.localizedDescription)")
+      // Read with pread into each caller's own buffer: FileHandle reads
+      // autorelease theirs, which a multi-gigabyte restore image would pile
+      // up in recoveryOS, where there is no swap.
+      let descriptor = freshOpenReadOnly(url.path)
+      guard descriptor >= 0 else {
+        throw refuse("can't read \(source): \(String(cString: strerror(errno)))")
       }
-      let end = try handle.seekToEnd()
-      guard end <= UInt64(Int.max) else { throw refuse("\(source) is too large") }
-      let size = Int(end)
+      let file = Descriptor(descriptor)
+      var opened = stat()
+      guard fstat(descriptor, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
+        opened.st_dev == info.st_dev, opened.st_ino == info.st_ino, opened.st_size >= 0
+      else { throw refuse("can't read \(source): not a regular file") }
+      let size = Int(opened.st_size)
       return Self(
         source: source, size: size,
         read: { offset, count in
@@ -47,9 +64,18 @@ struct FreshRestoreImageSource {
             throw RestoreImageMember.Failure.invalidArchive
           }
           if count == 0 { return Data() }
-          try handle.seek(toOffset: UInt64(offset))
-          let data = try handle.read(upToCount: count) ?? Data()
-          guard data.count == count else { throw RestoreImageMember.Failure.shortRead }
+          var data = Data(count: count)
+          try data.withUnsafeMutableBytes { raw in
+            var done = 0
+            while done < count {
+              let got = pread(
+                file.descriptor, raw.baseAddress!.advanced(by: done), count - done,
+                off_t(offset + done))
+              if got < 0, errno == EINTR { continue }
+              guard got > 0 else { throw RestoreImageMember.Failure.shortRead }
+              done += got
+            }
+          }
           return data
         })
     }

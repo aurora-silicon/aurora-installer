@@ -52,7 +52,8 @@ def run_disk_stage(disk_stage, d, disk):
     p = subprocess.run(
         [disk_stage, "--request", os.path.join(d, "request.json"),
          "--journal", os.path.join(d, "journal.json"),
-         "--test-tools", os.path.join(d, "tools"), "--test-image", disk.path],
+         "--test-tools", os.path.join(d, "tools"), "--test-image", disk.path,
+         "--test-skip-preflight"],
         input=PHRASE + "\n", capture_output=True, text=True, timeout=600)
     if p.returncode:
         fail(f"disk stage: {p.returncode}: {p.stdout}\n{p.stderr}")

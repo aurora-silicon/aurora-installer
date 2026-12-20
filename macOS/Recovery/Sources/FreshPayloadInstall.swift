@@ -128,10 +128,15 @@ enum FreshPayloadInstall {
   final class Writer {
     let root: URL
     let owner: uid_t
+    /// FAT keeps no owner, mode or link count: a mounted EFI partition
+    /// reports whatever the mount chose (often 0777), so an existing file
+    /// there is judged by its type and bytes alone.
+    let keepsOwnership: Bool
 
-    init(root: URL, owner: uid_t) throws {
+    init(root: URL, owner: uid_t, keepsOwnership: Bool = true) throws {
       self.root = root
       self.owner = owner
+      self.keepsOwnership = keepsOwnership
       var info = stat()
       guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
         throw refuse("The target volume \(root.path) isn’t a directory.")
@@ -172,8 +177,9 @@ enum FreshPayloadInstall {
       let destination = parent.appendingPathComponent(leaf)
       var info = stat()
       if lstat(destination.path, &info) == 0 {
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner,
-          info.st_mode & 0o022 == 0, info.st_nlink == 1,
+        guard info.st_mode & S_IFMT == S_IFREG,
+          !keepsOwnership
+            || (info.st_uid == owner && info.st_mode & 0o022 == 0 && info.st_nlink == 1),
           let existing = FileManager.default.contents(atPath: destination.path),
           existing == data
         else {
@@ -206,7 +212,7 @@ enum FreshPayloadInstall {
         unlink(temporary.path)
         throw refuse("The destination \(path) couldn’t be published.")
       }
-      guard chmod(destination.path, mode) == 0, fsyncDirectory(parent) else {
+      guard chmod(destination.path, mode) == 0 || !keepsOwnership, fsyncDirectory(parent) else {
         throw refuse("The destination \(path) couldn’t be finalized.")
       }
       let identity = try verify(path)
@@ -246,22 +252,36 @@ enum FreshPayloadInstall {
       FreshWholeDiskInstall.run(tools.disk.diskutil, ["info", "-plist", identifier]))
   }
 
+  /// Mounts a volume of the startup container. A `writable` volume that is
+  /// already mounted read-only (paired recoveryOS mounts its own System and
+  /// Recovery that way) is remounted with `mount -u -w`; one that isn't
+  /// written is mounted read-only and left however it is already mounted.
   private static func mount(
-    _ uuid: String, expectedName: String?, expectedGroup: String?, tools: FreshPayloadTools
+    _ uuid: String, expectedName: String?, expectedGroup: String?, writable: Bool,
+    tools: FreshPayloadTools
   ) throws -> URL {
     var value = try info(uuid, tools: tools)
     if (value["MountPoint"] as? String)?.isEmpty != false {
-      _ = try FreshWholeDiskInstall.run(tools.disk.diskutil, ["mount", uuid])
+      _ = try FreshWholeDiskInstall.run(
+        tools.disk.diskutil, writable ? ["mount", uuid] : ["mount", "readOnly", uuid])
       value = try info(uuid, tools: tools)
     }
     guard
       (value["VolumeUUID"] as? String)?.uppercased() == uuid.uppercased()
         || (value["DiskUUID"] as? String)?.uppercased() == uuid.uppercased(),
       let mount = value["MountPoint"] as? String, mount.hasPrefix("/"),
-      FileManager.default.fileExists(atPath: mount),
-      value["ReadOnlyVolume"] as? Bool != true
+      FileManager.default.fileExists(atPath: mount)
     else {
-      throw refuse("The volume \(uuid) couldn’t be mounted read-write.")
+      throw refuse("The volume \(uuid) couldn’t be mounted.")
+    }
+    if writable {
+      _ = try? FreshWholeDiskInstall.run(tools.disk.mount, ["-u", "-w", mount])
+      value = try info(uuid, tools: tools)
+      guard value["MountPoint"] as? String == mount,
+        value["ReadOnlyVolume"] as? Bool != true, value["WritableVolume"] as? Bool != false
+      else {
+        throw refuse("The volume \(uuid) couldn’t be mounted read-write.")
+      }
     }
     if let expectedName, value["VolumeName"] as? String != expectedName {
       throw refuse("The volume \(uuid) isn’t named “\(expectedName)”.")
@@ -286,23 +306,41 @@ enum FreshPayloadInstall {
       value = try info(partition.identifier, tools: tools)
     }
     guard let mount = value["MountPoint"] as? String, mount.hasPrefix("/"),
-      FileManager.default.fileExists(atPath: mount),
-      value["ReadOnlyVolume"] as? Bool != true
+      FileManager.default.fileExists(atPath: mount)
     else { throw refuse("The EFI partition couldn’t be mounted read-write.") }
+    if value["ReadOnlyVolume"] as? Bool == true || value["WritableVolume"] as? Bool == false {
+      _ = try? FreshWholeDiskInstall.run(tools.disk.mount, ["-u", "-w", mount])
+      value = try info(partition.identifier, tools: tools)
+      guard value["MountPoint"] as? String == mount,
+        value["ReadOnlyVolume"] as? Bool != true, value["WritableVolume"] as? Bool != false
+      else { throw refuse("The EFI partition couldn’t be mounted read-write.") }
+    }
     return URL(fileURLWithPath: mount, isDirectory: true)
   }
 
-  static func mountAll(
+  /// The finished startup container's volumes and the EFI partition, read
+  /// from the disk without mounting or changing anything.
+  struct Identified {
+    let state: FreshStartupContainerState
+    let container: FreshStartupContainerPlan
+    let whole: FreshWholeDiskPlan
+    let esp: WholeDiskPartition
+    let systemUUID: String
+    let dataUUID: String
+    let prebootUUID: String
+    let recoveryUUID: String
+    let groupUUID: String
+  }
+
+  static func identify(
     disk: String, wholeDisk: FreshWholeDiskRequest, tools: FreshPayloadTools
-  ) throws
-    -> (
-      FreshPayloadMounts, FreshStartupContainerState, FreshStartupContainerPlan,
-      FreshWholeDiskPlan
-    )
-  {
+  ) throws -> Identified {
     let layout = try FreshWholeDiskInstall.read(disk, tools: tools.disk)
     let whole = try FreshWholeDisk.plan(layout, request: wholeDisk)
-    guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
+    guard
+      try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
+        == .laidOut
+    else {
       throw refuse(
         "The disk stage isn’t finished; run aurora-fresh-install first. Nothing was changed.")
     }
@@ -316,24 +354,51 @@ enum FreshPayloadInstall {
         "The startup container isn’t filled yet; run aurora-fresh-startup first. Nothing was changed."
       )
     }
-    let parts = try FreshWholeDisk.verifyLaidOut(whole, after: layout)
+    let parts = try FreshWholeDisk.verifyLaidOut(
+      whole, after: layout, stubCheckedByJournal: true)
     guard let esp = parts[.esp] else {
       throw refuse("The disk stage didn’t make an EFI partition.")
     }
+    return Identified(
+      state: state, container: container, whole: whole, esp: esp, systemUUID: systemUUID,
+      dataUUID: dataUUID, prebootUUID: prebootUUID, recoveryUUID: recoveryUUID,
+      groupUUID: group)
+  }
+
+  /// Mounts System, Data, Preboot and the EFI partition read-write. The
+  /// Recovery volume is written only by the payload stage (`writesRecovery`);
+  /// the owner stages read it, and the paired recoveryOS they may run from
+  /// keeps its own Recovery volume read-only.
+  static func mountAll(
+    disk: String, wholeDisk: FreshWholeDiskRequest, tools: FreshPayloadTools,
+    writesRecovery: Bool = false
+  ) throws
+    -> (
+      FreshPayloadMounts, FreshStartupContainerState, FreshStartupContainerPlan,
+      FreshWholeDiskPlan
+    )
+  {
+    let found = try identify(disk: disk, wholeDisk: wholeDisk, tools: tools)
+    let group = found.groupUUID
     let system = try mount(
-      systemUUID, expectedName: wholeDisk.label, expectedGroup: group, tools: tools)
+      found.systemUUID, expectedName: wholeDisk.label, expectedGroup: group, writable: true,
+      tools: tools)
     let data = try mount(
-      dataUUID, expectedName: wholeDisk.label + " - Data", expectedGroup: group, tools: tools)
-    let preboot = try mount(prebootUUID, expectedName: "Preboot", expectedGroup: nil, tools: tools)
+      found.dataUUID, expectedName: wholeDisk.label + " - Data", expectedGroup: group,
+      writable: true, tools: tools)
+    let preboot = try mount(
+      found.prebootUUID, expectedName: "Preboot", expectedGroup: nil, writable: true,
+      tools: tools)
     let recovery = try mount(
-      recoveryUUID, expectedName: "Recovery", expectedGroup: nil, tools: tools)
-    let espRoot = try mountESP(esp, tools: tools)
+      found.recoveryUUID, expectedName: "Recovery", expectedGroup: nil,
+      writable: writesRecovery, tools: tools)
+    let espRoot = try mountESP(found.esp, tools: tools)
     let mounts = FreshPayloadMounts(
       system: system, data: data, preboot: preboot, recovery: recovery, esp: espRoot,
-      systemUUID: systemUUID, dataUUID: dataUUID, prebootUUID: prebootUUID,
-      recoveryUUID: recoveryUUID, espUUID: esp.uuid, groupUUID: group,
-      espIdentifier: esp.identifier)
-    return (mounts, state, container, whole)
+      systemUUID: found.systemUUID, dataUUID: found.dataUUID, prebootUUID: found.prebootUUID,
+      recoveryUUID: found.recoveryUUID, espUUID: found.esp.uuid, groupUUID: group,
+      espIdentifier: found.esp.identifier)
+    return (mounts, found.state, found.container, found.whole)
   }
 
   static func verifyStages(
@@ -414,6 +479,29 @@ enum FreshPayloadInstall {
     disk: String, request: FreshPayloadRequest, tools: FreshPayloadTools = FreshPayloadTools(),
     owner: uid_t = geteuid(), log: (String) -> Void = { _ in }
   ) throws -> FreshPayloadOutcome {
+    let checked = try preflight(request)
+    let (reader, read, directory, plan) = (
+      checked.reader, checked.reader.reader, checked.directory, checked.plan
+    )
+
+    let (mounts, state, container, whole) = try mountAll(
+      disk: disk, wholeDisk: request.wholeDisk, tools: tools, writesRecovery: true)
+    return try install(
+      disk: disk, request: request, tools: tools, owner: owner, log: log, reader: reader,
+      read: read, directory: directory, plan: plan, mounts: mounts, state: state,
+      container: container, whole: whole)
+  }
+
+  struct Preflight {
+    let reader: FileReader
+    let directory: RestoreImageDirectory
+    let plan: FreshPayloadPlan
+  }
+
+  /// Checks the release payload and metadata against their pins, this Mac's
+  /// board and firmware against the release's qualification, and every
+  /// selected member, without mounting or writing anything.
+  static func preflight(_ request: FreshPayloadRequest) throws -> Preflight {
     let metadataURL = request.metadata.source
     guard let metadataData = FileManager.default.contents(atPath: metadataURL) else {
       throw refuse("The release metadata at \(metadataURL) can’t be read.")
@@ -438,9 +526,16 @@ enum FreshPayloadInstall {
       request: request, payloadArchiveSize: reader.size, metadata: metadataData,
       directory: directory, read: read)
     try FreshPayloadPlan.verifyImages(request, directory: directory, read: read)
+    return Preflight(reader: reader, directory: directory, plan: plan)
+  }
 
-    let (mounts, state, container, whole) = try mountAll(
-      disk: disk, wholeDisk: request.wholeDisk, tools: tools)
+  private static func install(
+    disk: String, request: FreshPayloadRequest, tools: FreshPayloadTools, owner: uid_t,
+    log: (String) -> Void, reader: FileReader, read: @escaping RestoreImageDirectory.Read,
+    directory: RestoreImageDirectory, plan: FreshPayloadPlan, mounts: FreshPayloadMounts,
+    state: FreshStartupContainerState, container: FreshStartupContainerPlan,
+    whole: FreshWholeDiskPlan
+  ) throws -> FreshPayloadOutcome {
     try verifyStages(
       whole: whole, container: container, state: state, mounts: mounts,
       request: request.wholeDisk, owner: owner,
@@ -458,7 +553,7 @@ enum FreshPayloadInstall {
         disk: disk, label: request.wholeDisk.label, planDigest: plan.planDigest),
       to: journalURL)
     let systemWriter = try Writer(root: mounts.system, owner: owner)
-    let espWriter = try Writer(root: mounts.esp, owner: owner)
+    let espWriter = try Writer(root: mounts.esp, owner: owner, keepsOwnership: false)
     let entries = Dictionary(uniqueKeysWithValues: directory.entries.map { ($0.name, $0) })
     func bytes(_ member: String, maximum: Int = 64 << 20) throws -> Data {
       guard let entry = entries[member] else {
@@ -471,7 +566,11 @@ enum FreshPayloadInstall {
     log("Writing \(plan.espFiles.count) ESP payload files.")
     var writtenESP = [String: Data]()
     for file in plan.espFiles {
-      let data = try bytes(file.member)
+      // Vendor firmware archives may exceed the default member limit.
+      let data =
+        file.path.hasPrefix("vendorfw/")
+        ? try bytes(file.member, maximum: FreshPayloadPlan.vendorLimit(for: file.path))
+        : try bytes(file.member)
       writtenESP[file.path] = data
       _ = try espWriter.write(file.path, data: data, mode: 0o644)
     }

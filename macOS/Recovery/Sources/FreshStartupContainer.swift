@@ -33,6 +33,36 @@ struct FreshStartupRequest: Equatable {
     self.build = build
   }
 
+  /// The request in an aurora-fresh-startup request file: the disk stage's
+  /// fields, the restore identity and `image`. Nil when a field is missing.
+  static func parse(_ r: [String: Any]) -> (
+    disk: String, image: String, request: FreshStartupRequest
+  )? {
+    func number(_ value: Any?) -> UInt64 {
+      guard let n = value as? NSNumber, n.int64Value > 0 else { return 0 }
+      return n.uint64Value
+    }
+    func string(_ key: String) -> String? {
+      guard let value = r[key] as? String, !value.isEmpty else { return nil }
+      return value
+    }
+    guard let disk = string("disk"), let label = string("label"),
+      let version = string("productVersion"), let deviceClass = string("deviceClass"),
+      let build = string("build"), let manifest = string("manifestSHA256"),
+      let image = string("image"), manifest.count == 64
+    else { return nil }
+    let request = FreshStartupRequest(
+      wholeDisk: FreshWholeDiskRequest(
+        stubBytes: number(r["stubBytes"]), espBytes: number(r["espBytes"]),
+        bootBytes: number(r["bootBytes"]), rootMinimumBytes: number(r["rootMinimumBytes"]),
+        label: label),
+      productVersion: version, deviceClass: deviceClass,
+      boardID: number(r["boardID"]), chipID: number(r["chipID"]),
+      sourceBytes: Int(number(r["sourceBytes"])), manifestSHA256: manifest.lowercased(),
+      build: build)
+    return (disk, image, request)
+  }
+
   var pin: FreshStartupPin {
     FreshStartupPin(
       sourceBytes: sourceBytes, manifestSHA256: manifestSHA256, build: build,
@@ -207,7 +237,8 @@ enum FreshStartupContainer {
     guard layout.disk == whole.disk else {
       throw refuse("The internal disk changed identity. Nothing was changed.")
     }
-    let parts = try FreshWholeDisk.verifyLaidOut(whole, after: layout)
+    let parts = try FreshWholeDisk.verifyLaidOut(
+      whole, after: layout, stubCheckedByJournal: true)
     guard let stub = parts[.stub], stub.type == "Apple_APFS" else {
       throw refuse(
         "The disk’s startup partition isn’t the planned APFS container. Nothing was changed.")
@@ -418,9 +449,10 @@ enum FreshStartupContainer {
           throw refuse("The startup container’s volume group changed. Nothing was changed.")
         }
       } else {
+        // APFS names a group made with `-groupWith` after its Data volume.
         guard validUUID(current.groupUUID),
-          !saved.volumes.values.contains(current.groupUUID!),
-          let data = current.volumes["Data"], let system = current.volumes["System"]
+          let data = current.volumes["Data"], let system = current.volumes["System"],
+          current.groupUUID == data
         else {
           throw refuse("The startup container’s new volume group is invalid. Nothing was changed.")
         }

@@ -11,15 +11,18 @@ import Foundation
 //
 //   aurora-fresh-owner check --request REQUEST.json
 //   aurora-fresh-owner prepare --request REQUEST.json   < password
-//   aurora-fresh-owner enroll --request REQUEST.json
+//   aurora-fresh-owner enroll --request REQUEST.json    < password
 //
 // REQUEST holds disk, stubBytes, espBytes, bootBytes, rootMinimumBytes and
-// label. `prepare` (run in System Recovery after aurora-fresh-payload) also
-// needs username, deviceIdentifier and either executeWindow or chipID. It
+// label. `prepare` and `enroll` also need username and deviceIdentifier.
+// `prepare` (run as root in System Recovery after aurora-fresh-payload)
 // creates the offline recovery account and attempts the native ownership
-// handoff. `enroll` (run in the new startup container's paired Recovery) runs
-// bputil and kmutil interactively with the owner's password. Exit 0 success,
-// 1 failed, 2 refused, 64 usage.
+// handoff. `enroll` (run as root in the new startup container's paired
+// Recovery) authorizes bputil and kmutil as the owner with that password. It
+// takes the boot object, Stage 2 path and custom boot-argument policy from
+// the configuration the payload stage wrote on the installation, and refuses
+// unless this Mac's chip (from its device tree) uses that boot object; none
+// of that is read from REQUEST. Exit 0 success, 1 failed, 2 refused, 64 usage.
 
 private var savedPasswordTermios = termios()
 private var hasSavedPasswordTermios: sig_atomic_t = 0
@@ -99,6 +102,7 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       return v
     }
     let testTools = value("--test-tools")
+    let testHardware = value("--test-hardware")
     guard args.count == 3, ["check", "prepare", "enroll"].contains(args[0]),
       args[1] == "--request",
       let data = FileManager.default.contents(atPath: args[2]),
@@ -124,13 +128,30 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
         tools.dscl = dir + "/dscl"
         tools.bless = dir + "/bless"
         tools.updatePreboot = dir + "/diskutil"
+        tools.disk.systemProfiler = dir + "/system_profiler"
+        tools.disk.mount = dir + "/mount"
+        tools.kmutil = dir + "/kmutil"
+        // A disk-image test is neither root nor recoveryOS; its bputil
+        // stand-in still has to report the paired recoveryOS.
+        tools.isRoot = { true }
+        tools.inRecovery = { true }
       }
+      if let path = testHardware {
+        tools.hardware = {
+          try FreshHardware.parse(FileManager.default.contents(atPath: path) ?? Data())
+        }
+      }
+    #else
+      _ = (testTools, testHardware)
     #endif
     do {
       if command == "check" {
         let layout = try FreshWholeDiskInstall.read(disk, tools: tools.disk)
         let whole = try FreshWholeDisk.plan(layout, request: wholeDisk)
-        guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
+        guard
+          try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
+            == .laidOut
+        else {
           throw FreshStartupRefusal(
             message: "The disk stage isn’t finished, so no startup container can be inspected.")
         }
@@ -161,25 +182,10 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       guard let username = r["username"] as? String, !username.isEmpty,
         let deviceIdentifier = r["deviceIdentifier"] as? String, !deviceIdentifier.isEmpty
       else { usage() }
-      let executeWindow: Bool
-      if let value = r["executeWindow"] as? Bool {
-        executeWindow = value
-      } else if let value = r["executeWindow"] as? NSNumber {
-        executeWindow = value.boolValue
-      } else if let chip = r["chipID"] as? NSNumber, chip.int64Value > 0 {
-        executeWindow = AuraStage1Format.usesExecuteWindow(chipID: chip.uint64Value)
-      } else {
-        usage()
-      }
-      let allowCustom =
-        (r["allowCustomBootArguments"] as? Bool
-          ?? (r["allowCustomBootArguments"] as? NSNumber)?.boolValue)
-        ?? (deviceIdentifier == "apple,j700")
       let request = FreshOwnerRequest(
-        wholeDisk: wholeDisk, username: username, deviceIdentifier: deviceIdentifier,
-        executeWindow: executeWindow, allowCustomBootArguments: allowCustom)
+        wholeDisk: wholeDisk, username: username, deviceIdentifier: deviceIdentifier)
+      guard let password = readPassword() else { usage() }
       if command == "prepare" {
-        guard let password = readPassword() else { usage() }
         let outcome = try FreshOwnerEnroll.prepare(
           disk: disk, request: request, password: password, tools: tools, log: { print($0) })
         print(
@@ -187,7 +193,7 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
         )
       } else {
         try FreshOwnerEnroll.enrollBooted(
-          disk: disk, request: request, tools: tools, log: { print($0) })
+          disk: disk, request: request, password: password, tools: tools, log: { print($0) })
         print("Startup software enrollment finished.")
       }
     } catch let refusal as FreshPayloadRefusal {

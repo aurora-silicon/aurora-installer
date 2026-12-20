@@ -224,7 +224,16 @@ public struct RestoreImageStubFiles {
       self.owner = owner
       self.namespace = namespace
       guard root >= 0 else { throw Failure.unsafeFile }
-      try Self.requireDirectory(root, owner: owner)
+      // An APFS volume's root is root:admin 0775 as diskutil makes it, so
+      // group write is allowed on this one directory. Everything opened
+      // beneath it must still be writable by `owner` alone.
+      var info = stat()
+      guard fstat(root, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner,
+        info.st_mode & 0o002 == 0
+      else {
+        close(root)
+        throw Failure.unsafeFile
+      }
     }
     deinit { close(root) }
 

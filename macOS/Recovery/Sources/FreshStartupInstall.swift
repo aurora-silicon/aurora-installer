@@ -253,7 +253,10 @@ enum FreshStartupInstall {
         build: request.build), sha256: RecoveryDigest.sha256)
     let layout = try FreshWholeDiskInstall.read(disk, tools: tools)
     let whole = try FreshWholeDisk.plan(layout, request: request.wholeDisk)
-    guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
+    guard
+      try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
+        == .laidOut
+    else {
       throw refuse(
         "The disk stage isn’t finished yet; run aurora-fresh-install first. Nothing was changed.")
     }
@@ -272,17 +275,20 @@ enum FreshStartupInstall {
     log("Dry run: nothing was changed.")
   }
 
-  /// Runs the startup-container fill stage after `FreshWholeDiskInstall`
-  /// completed its disk stage. The restore plan is checked against the pin
-  /// before any volume is changed. Every volume step is journaled, checked
-  /// against a fresh disk reading and resumed only from its own exact result.
-  static func install(
-    disk: String, request: FreshStartupRequest, source: FreshRestoreImageSource,
-    archiveKey: ((RestoreImageDirectory.Entry, [String: Data]) throws -> Data?)? = nil,
-    journalURL: URL, tools: FreshWholeDiskTools = FreshWholeDiskTools(),
-    owner: uid_t = geteuid(), chunkBytes: Int = RestoreImageDirectory.streamChunk,
-    log: (String) -> Void = { _ in }
-  ) throws -> FreshStartupOutcome {
+  struct Preflight {
+    let directory: RestoreImageDirectory
+    let plan: RestoreImageStubPlan
+    let digest: String
+    let keys: [String: Data]
+  }
+
+  /// Checks, without changing anything, that the restore image is the pinned
+  /// one for this release and Mac and that every encrypted member this stage
+  /// reads has a release key that authenticates it.
+  static func preflight(
+    request: FreshStartupRequest, source: FreshRestoreImageSource,
+    archiveKey: ((RestoreImageDirectory.Entry, [String: Data]) throws -> Data?)?
+  ) throws -> Preflight {
     let directory: RestoreImageDirectory
     let restorePlan: RestoreImageStubPlan
     do {
@@ -316,10 +322,45 @@ enum FreshStartupInstall {
       throw refuse(
         "The release key couldn’t be read for the restore image (\(error)). Nothing was changed.")
     }
+    return Preflight(directory: directory, plan: restorePlan, digest: digest, keys: keys)
+  }
+
+  /// The archive key for a restore-image member: a given key, one unwrapped
+  /// with a given release key, or with the release key Apple serves for it.
+  static func keyProvider(archiveKey: Data?, releaseKey: Data?)
+    -> (RestoreImageDirectory.Entry, [String: Data]) throws -> Data?
+  {
+    { _, metadata in
+      if let archiveKey { return archiveKey }
+      if let releaseKey { return try RestoreImageKey.unwrap(metadata, releaseKey: releaseKey) }
+      let url = try RestoreImageKey.keyURL(metadata)
+      let pem = try FreshRestoreImageSource.fetchReleaseKey(url)
+      return try RestoreImageKey.unwrap(metadata, releaseKey: pem)
+    }
+  }
+
+  /// Runs the startup-container fill stage after `FreshWholeDiskInstall`
+  /// completed its disk stage. The restore plan is checked against the pin
+  /// before any volume is changed. Every volume step is journaled, checked
+  /// against a fresh disk reading and resumed only from its own exact result.
+  static func install(
+    disk: String, request: FreshStartupRequest, source: FreshRestoreImageSource,
+    archiveKey: ((RestoreImageDirectory.Entry, [String: Data]) throws -> Data?)? = nil,
+    journalURL: URL, tools: FreshWholeDiskTools = FreshWholeDiskTools(),
+    owner: uid_t = geteuid(), chunkBytes: Int = RestoreImageDirectory.streamChunk,
+    log: (String) -> Void = { _ in }
+  ) throws -> FreshStartupOutcome {
+    let checked = try preflight(request: request, source: source, archiveKey: archiveKey)
+    let (directory, restorePlan, digest, keys) = (
+      checked.directory, checked.plan, checked.digest, checked.keys
+    )
 
     var layout = try FreshWholeDiskInstall.read(disk, tools: tools)
     let whole = try FreshWholeDisk.plan(layout, request: request.wholeDisk)
-    guard try FreshWholeDisk.next(whole, now: layout) == .laidOut else {
+    guard
+      try FreshWholeDisk.next(whole, now: layout, stubCheckedByJournal: true)
+        == .laidOut
+    else {
       throw refuse(
         "The disk stage isn’t finished yet; run aurora-fresh-install first. Nothing was changed.")
     }
@@ -376,7 +417,8 @@ enum FreshStartupInstall {
       log("Startup container: diskutil \(arguments.joined(separator: " "))")
       _ = try FreshWholeDiskInstall.run(tools.diskutil, arguments)
       layout = try FreshWholeDiskInstall.read(disk, tools: tools)
-      _ = try FreshWholeDisk.verifyLaidOut(whole, after: layout)
+      _ = try FreshWholeDisk.verifyLaidOut(
+        whole, after: layout, stubCheckedByJournal: true)
       state = try FreshStartupContainer.reconcile(
         &journal, plan: containerPlan, layout: layout)
       guard state.phase == before + 1 else {

@@ -33,10 +33,23 @@ struct FreshWholeDiskTools {
   var curl = "/usr/bin/curl"
   var nvram = "/usr/sbin/nvram"
   var bputil = "/usr/bin/bputil"
+  var systemProfiler = "/usr/sbin/system_profiler"
+  var mount = "/sbin/mount"
   /// Where a partition's bytes are written: its raw device, from its start.
   var device: (WholeDiskPartition) -> (path: String, offset: UInt64) = {
     ("/dev/r" + $0.identifier, 0)
   }
+}
+
+/// Drains the objects Foundation autoreleases in one pass of a long loop.
+/// recoveryOS has no swap: without this a multi-gigabyte stream keeps every
+/// chunk alive until the loop ends.
+func freshAutoreleasePool<T>(_ body: () throws -> T) rethrows -> T {
+  #if canImport(Darwin)
+    return try autoreleasepool(invoking: body)
+  #else
+    return try body()
+  #endif
 }
 
 /// One of the OS package's images, pinned by the release: where it comes from
@@ -350,7 +363,8 @@ enum FreshWholeDiskInstall {
       $0.uuid != plan.isc.uuid && $0.uuid != plan.systemRecovery.uuid
         && $0.uuid != plan.macOSPartition?.uuid
     }
-    for (made, row) in zip(middle, plan.rows) where made.offset == row.offset {
+    for (index, (made, row)) in zip(middle, plan.rows).enumerated()
+    where FreshWholeDisk.inPlace(made, row: row, index: index) {
       let role = row.role.rawValue
       if journal.created[role] == made.uuid { continue }
       if journal.created[role] == nil, journal.intent == role, !journal.before.contains(made.uuid) {
@@ -426,7 +440,8 @@ enum FreshWholeDiskInstall {
   }
 
   /// The mount point of the startup container's one volume, mounting it if
-  /// needed, or nil while the disk has no startup container in its planned
+  /// needed (an ungrouped Update or VM volume macOS's tools add late doesn't
+  /// count), or nil while the disk has no startup container in its planned
   /// place. Only read until this installation owns the container.
   static func startupVolume(
     _ plan: FreshWholeDiskPlan, layout: WholeDiskLayout, request: FreshWholeDiskRequest,
@@ -435,13 +450,16 @@ enum FreshWholeDiskInstall {
     let row = plan.rows[0]
     guard
       let part = layout.partitions.first(where: {
-        $0.offset == row.offset && $0.size == row.size && $0.type == row.role.type
-          && $0.uuid != plan.macOSPartition?.uuid
+        FreshWholeDisk.inPlace($0, row: row, index: 0) && $0.uuid != plan.macOSPartition?.uuid
       })
     else { return nil }
     let containers = layout.containers.filter { $0.storeUUID == part.uuid }
-    let volumes = containers.first?.volumes.filter { $0.name == request.label } ?? []
-    guard containers.count == 1, containers[0].volumes.count == 1, volumes.count == 1 else {
+    let own =
+      containers.first?.volumes.filter {
+        !($0.group == nil && ($0.roles == ["Update"] || $0.roles == ["VM"]))
+      } ?? []
+    let volumes = own.filter { $0.name == request.label }
+    guard containers.count == 1, own.count == 1, volumes.count == 1 else {
       throw FreshWholeDiskRefusal(
         message:
           "\(part.identifier) isn’t a startup container holding only the volume “\(request.label)”. Nothing more was changed."
@@ -661,19 +679,25 @@ enum FreshWholeDiskInstall {
       }
     }
     var received: UInt64 = 0
-    while true {
-      let data = input.readData(ofLength: chunk)
-      if data.isEmpty { break }
-      received += UInt64(data.count)
-      guard received <= image.size else {
-        process?.terminate()
-        process?.waitUntilExit()
-        throw failure(
-          "The image is longer than the release says. \(part.identifier) is unfinished.")
+    var ended = false
+    while !ended {
+      try freshAutoreleasePool {
+        let data = input.readData(ofLength: chunk)
+        if data.isEmpty {
+          ended = true
+          return
+        }
+        received += UInt64(data.count)
+        guard received <= image.size else {
+          process?.terminate()
+          process?.waitUntilExit()
+          throw failure(
+            "The image is longer than the release says. \(part.identifier) is unfinished.")
+        }
+        digest.update(data)
+        pending.append(data)
+        try drain(final: false)
       }
-      digest.update(data)
-      pending.append(data)
-      try drain(final: false)
     }
     if let process {
       process.waitUntilExit()
@@ -699,7 +723,7 @@ enum FreshWholeDiskInstall {
     var at: UInt64 = 0
     while at < image.size {
       let count = Int(min(UInt64(chunk), image.size - at))
-      check.update(try preadAll(fd, count: count, at: base + at))
+      try freshAutoreleasePool { check.update(try preadAll(fd, count: count, at: base + at)) }
       at += UInt64(count)
     }
     guard check.finish() == image.sha256.lowercased() else {
@@ -746,8 +770,10 @@ enum FreshWholeDiskInstall {
   }
 
   /// Find My keeps Activation Lock on the Mac after macOS is gone, and then
-  /// only that Apple Account can restore it. As for Remove macOS: refuse
-  /// while it is on, and when the firmware variables can't be read.
+  /// only that Apple Account can restore it. As for Remove macOS
+  /// (`MacOSRemovalActions.findMyEnabled`): refuse while NVRAM holds a Find My
+  /// token or `system_profiler` reports Activation Lock as anything but
+  /// disabled, and when the firmware variables can't be read.
   static func refuseWithFindMy(tools: FreshWholeDiskTools) throws {
     guard let data = try? run(tools.nvram, ["-x", "-p"]),
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
@@ -758,7 +784,23 @@ enum FreshWholeDiskInstall {
           "This Mac’s firmware variables couldn’t be read, so it isn’t known whether Find My is on. Nothing was changed."
       )
     }
-    if MacOSRemoval.findMyOn(nvram: values) {
+    // Deleting macOS can't be undone, so Activation Lock has to be reported
+    // off: an unreadable or silent hardware profile is a refusal.
+    guard let data = try? run(tools.systemProfiler, ["SPHardwareDataType", "-xml"]),
+      let hardwareProfile = try? PropertyListSerialization.propertyList(from: data, format: nil)
+        as? [[String: Any]],
+      hardwareProfile.contains(where: { section in
+        (section["_items"] as? [[String: Any]] ?? []).contains {
+          ($0["activation_lock_status"] as? String)?.lowercased() == "activation_lock_disabled"
+        }
+      })
+    else {
+      throw FreshWholeDiskRefusal(
+        message:
+          "This Mac didn’t report that Activation Lock is off, so it isn’t known whether Find My is on. Nothing was changed."
+      )
+    }
+    if MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile) {
       throw FreshWholeDiskRefusal(
         message:
           "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. Nothing was changed."
@@ -766,17 +808,54 @@ enum FreshWholeDiskInstall {
     }
   }
 
+  /// The system firmware (SFR) version this Mac runs, from iSCPreboot in
+  /// Apple's system container, mounted read-only when it isn't mounted.
+  static func systemFirmwareVersion(
+    _ plan: FreshWholeDiskPlan, layout: WholeDiskLayout, tools: FreshWholeDiskTools
+  ) throws -> String {
+    let unknown = FreshWholeDiskRefusal(
+      message:
+        "This Mac’s system firmware version couldn’t be read from iSCPreboot, so the release can’t be checked against it. Nothing was changed."
+    )
+    let volumes = layout.containers.filter { $0.storeUUID == plan.isc.uuid }.flatMap(\.volumes)
+      .filter { $0.name == "iSCPreboot" }
+    guard volumes.count == 1, let volume = volumes.first?.uuid else { throw unknown }
+    func mountPoint() -> String? {
+      guard let info = try? plist(run(tools.diskutil, ["info", "-plist", volume])),
+        (info["VolumeUUID"] as? String)?.uppercased() == volume.uppercased(),
+        let path = info["MountPoint"] as? String, path.hasPrefix("/")
+      else { return nil }
+      return path
+    }
+    var root = mountPoint()
+    if root == nil {
+      _ = try? run(tools.diskutil, ["mount", "readOnly", volume])
+      root = mountPoint()
+    }
+    guard let root,
+      let data = FileManager.default.contents(
+        atPath: root + "/SFR/current/SystemVersion.plist"), data.count <= 65536,
+      let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
+        as? [String: Any],
+      let version = values["ProductVersion"] as? String, !version.isEmpty
+    else { throw unknown }
+    return version
+  }
+
   // MARK: The installation
 
   /// Everything from the first reading to a laid-out disk. `confirmed` is
   /// whether the person typed the phrase for this plan; without it a disk
-  /// that still holds macOS stops before anything changes. Returns the new
-  /// partitions by role.
+  /// that still holds macOS stops before anything changes. `preflight`
+  /// checks, without changing anything, that the later stages' inputs and
+  /// this Mac's hardware are usable; a disk that still holds macOS isn't
+  /// touched without it. Returns the new partitions by role.
   @discardableResult
   static func install(
     disk: String, request: FreshWholeDiskRequest, boot: FreshWholeDiskImage,
     root: FreshWholeDiskImage, espLabel: String, espVolumeID: String?, journalURL: URL,
     confirmed: (FreshWholeDiskPlan) -> Bool, tools: FreshWholeDiskTools = FreshWholeDiskTools(),
+    preflight: ((FreshWholeDiskPlan, WholeDiskLayout) throws -> Void)? = nil,
     log: (String) -> Void
   ) throws -> [FreshWholeDiskRole: WholeDiskPartition] {
     var layout = try read(disk, tools: tools)
@@ -793,7 +872,10 @@ enum FreshWholeDiskInstall {
       // Only this disk and these rows; a plan made after macOS went has no
       // macOS, so the macOS partition is compared only when both have one.
       // A copy on a startup container must name that container as its own.
-      let stub = layout.partitions.first { $0.offset == plan.rows[0].offset }?.uuid
+      let stub = layout.partitions.first {
+        FreshWholeDisk.inPlace($0, row: plan.rows[0], index: 0)
+          && $0.uuid != plan.macOSPartition?.uuid
+      }?.uuid
       guard saved.disk == disk, saved.rows == rows(plan),
         plan.macOSPartition == nil || saved.macOSPartitionUUID == plan.macOSPartition?.uuid,
         durable == nil || saved.created[FreshWholeDiskRole.stub.rawValue] == stub
@@ -828,18 +910,34 @@ enum FreshWholeDiskInstall {
     if places.durable != nil, journal != durable { try save(journal, to: places) }
     for role in [FreshWholeDiskRole.boot, .root] where !journal.written.contains(role.rawValue) {
       let image = role == .boot ? boot : root
-      let row = plan.rows.first { $0.role == role }!
-      try validateImage(image, partitionSize: row.size, role: role)
+      let index = plan.rows.firstIndex { $0.role == role }!
+      // Root takes the space that is left, so it may come out smaller than
+      // planned by the alignment slack of the rows before it.
+      let slack = role == .root ? FreshWholeDisk.alignmentSlack * UInt64(index + 1) : 0
+      let planned = plan.rows[index].size
+      try validateImage(
+        image, partitionSize: planned > slack ? planned - slack : 0, role: role)
     }
     if plan.macOS != nil {
       try refuseFromMacOSRecovery(plan, tools: tools)
       try refuseWithFindMy(tools: tools)
+      // Deleting macOS can't be undone here: every later stage's inputs and
+      // this Mac's identity are checked first, read-only.
+      guard let preflight else {
+        throw FreshWholeDiskRefusal(
+          message:
+            "The startup-container and payload stages’ inputs weren’t given, so they can’t be checked before macOS is deleted. Nothing was changed."
+        )
+      }
+      try preflight(plan, layout)
+      log("Preflight passed: the later stages’ inputs and this Mac’s hardware were checked.")
     }
+    var ownStub: String? { journal.created[FreshWholeDiskRole.stub.rawValue] }
     var guardSteps = 0
     while true {
       guardSteps += 1
       guard guardSteps <= 8 else { throw failure("The installation doesn’t converge. Stopped.") }
-      let step = try FreshWholeDisk.next(plan, now: layout)
+      let step = try FreshWholeDisk.next(plan, now: layout, ownStub: ownStub)
       switch step {
       case .removeMacOS:
         guard confirmed(plan) else {
@@ -862,7 +960,7 @@ enum FreshWholeDiskInstall {
         log("Creating the \(role.rawValue) partition: diskutil \(arguments.joined(separator: " "))")
         _ = try run(tools.diskutil, arguments)
       case .laidOut:
-        let parts = try FreshWholeDisk.verifyLaidOut(plan, after: layout)
+        let parts = try FreshWholeDisk.verifyLaidOut(plan, after: layout, ownStub: ownStub)
         // Contents not yet recorded as written are written now, in order.
         for role in [FreshWholeDiskRole.esp, .boot, .root]
         where !journal.written.contains(role.rawValue) {
@@ -903,7 +1001,7 @@ enum FreshWholeDiskInstall {
         }
         // The table must still be exactly as laid out after the writes.
         let final = try read(disk, tools: tools)
-        let check = try FreshWholeDisk.verifyLaidOut(plan, after: final)
+        let check = try FreshWholeDisk.verifyLaidOut(plan, after: final, ownStub: ownStub)
         guard check.mapValues(\.uuid) == parts.mapValues(\.uuid) else {
           throw failure("The partitions changed while their contents were written.")
         }
@@ -914,7 +1012,7 @@ enum FreshWholeDiskInstall {
       }
       layout = try read(disk, tools: tools)
       // Each step must have moved the disk forward exactly one step.
-      let after = try FreshWholeDisk.next(plan, now: layout)
+      let after = try FreshWholeDisk.next(plan, now: layout, ownStub: ownStub)
       guard after != step else {
         throw failure(
           "diskutil reported success but the disk didn’t change. Stopped; nothing more was changed."

@@ -55,7 +55,7 @@ def setup(workdir, name, lba):
     json.dump(state, open(os.path.join(d, "state.json"), "w"))
     tools = os.path.join(d, "tools")
     os.makedirs(tools, exist_ok=True)
-    for prog in ("diskutil", "newfs_msdos", "nvram", "bputil"):
+    for prog in ("diskutil", "newfs_msdos", "nvram", "bputil", "mount", "system_profiler"):
         p = os.path.join(tools, prog)
         with open(p, "w") as f:
             f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
@@ -97,10 +97,14 @@ def restart(d, keep_durable=True):
             os.unlink(f)
 
 
-def install(binary, d, disk, phrase="remove macos and all its data", dry=False):
+def install(binary, d, disk, phrase="remove macos and all its data", dry=False, preflight=None):
+    """Runs the disk stage. These cases carry no release, so the read-only
+    check of the later stages' inputs is skipped unless `preflight` gives the
+    arguments for it (fresh-payload-test.py covers that check)."""
     j = os.path.join(d, "journal.json")
     cmd = [binary, "--request", os.path.join(d, "request.json"), "--journal", j,
            "--test-tools", os.path.join(d, "tools"), "--test-image", disk.path]
+    cmd.extend(["--test-skip-preflight"] if preflight is None else preflight)
     if dry:
         cmd.append("--dry-run")
     return subprocess.run(cmd, input=phrase + "\n", capture_output=True, text=True, timeout=600)
@@ -336,7 +340,12 @@ def main():
             ("nvram", {"fmm-mobileme-token-FMM": "token"}, "Find My on", "Find My is on"),
             ("nvram", {"7C436110-AB2A-4BBB-A880-FE41995C9F82:fmm-mobileme-token-FMM": "token"},
              "Find My on (GUID-prefixed variable)", "Find My is on"),
-            ("nvram", "fail", "NVRAM unreadable", "isn’t known whether Find My")):
+            ("nvram", "fail", "NVRAM unreadable", "isn’t known whether Find My"),
+            ("activationLock", "activation_lock_enabled", "Activation Lock on",
+             "Activation Lock is off"),
+            ("activationLock", "", "Activation Lock status missing", "Activation Lock is off"),
+            ("activationLock", "fail", "hardware profile unreadable",
+             "Activation Lock is off")):
         d, disk = setup(workdir, "refuse-" + "".join(c if c.isalnum() else "-" for c in label), lba)
         set_state(d, key, value)
         before = disk.pread(0, 8 * SS)

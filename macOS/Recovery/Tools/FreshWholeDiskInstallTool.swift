@@ -7,7 +7,17 @@ import Foundation
 // [iSC][startup container][EFI][Boot][Root][System Recovery], writing the
 // release's pinned boot and root images.
 //
-//   aurora-fresh-install --request REQUEST.json --journal PATH [--dry-run]
+//   aurora-fresh-install --request REQUEST.json --journal PATH
+//       --startup-request STARTUP.json --payload-request PAYLOAD.json
+//       [--release-key PKCS8_PEM | --archive-key RAW_KEY] [--vendorfw-dir DIR]
+//       [--dry-run]
+//
+// STARTUP and PAYLOAD are the request files aurora-fresh-startup and
+// aurora-fresh-payload will be given. While the disk still holds macOS they
+// are required: before macOS is deleted the stage checks, read-only, the
+// restore image and its release key, the payload and metadata pins, and that
+// both are for this Mac's chip, board and system firmware (read from the
+// device tree and iSCPreboot, not from a request).
 //
 // REQUEST holds disk (the internal disk, e.g. disk0), stubBytes, espBytes,
 // bootBytes, rootMinimumBytes, label, espLabel, espVolumeID and boot/root
@@ -37,18 +47,51 @@ import Foundation
         tools.newfsMSDOS = dir + "/newfs_msdos"
         tools.nvram = dir + "/nvram"
         tools.bputil = dir + "/bputil"
+        tools.systemProfiler = dir + "/system_profiler"
+        tools.mount = dir + "/mount"
         tools.device = { (image, $0.offset) }
       }
+      let testHardware = value("--test-hardware")
+      let skipPreflight = args.contains("--test-skip-preflight")
+      args.removeAll { $0 == "--test-skip-preflight" }
     #endif
+    let startupPath = value("--startup-request")
+    let payloadPath = value("--payload-request")
+    let releaseKeyPath = value("--release-key")
+    let archiveKeyPath = value("--archive-key")
+    let vendorDirectory = value("--vendorfw-dir")
+    let usageText =
+      "usage: aurora-fresh-install --request REQUEST.json --journal PATH "
+      + "--startup-request STARTUP.json --payload-request PAYLOAD.json "
+      + "[--release-key PEM | --archive-key PATH] [--vendorfw-dir DIR] [--dry-run]\n"
     guard let requestPath = value("--request"), let journal = value("--journal"), args.isEmpty,
       let data = FileManager.default.contents(atPath: requestPath),
       let r = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else {
-      FileHandle.standardError.write(
-        Data("usage: aurora-fresh-install --request REQUEST.json --journal PATH [--dry-run]\n".utf8)
-      )
+      FileHandle.standardError.write(Data(usageText.utf8))
       exit(64)
     }
+    guard (startupPath == nil) == (payloadPath == nil),
+      releaseKeyPath == nil || archiveKeyPath == nil
+    else {
+      FileHandle.standardError.write(Data(usageText.utf8))
+      exit(64)
+    }
+    func object(_ path: String) -> [String: Any]? {
+      guard let data = FileManager.default.contents(atPath: path) else { return nil }
+      return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+    func key(_ path: String?, _ valid: (Data) -> Bool, _ what: String) -> Data? {
+      guard let path else { return nil }
+      guard let data = FileManager.default.contents(atPath: path), valid(data) else {
+        FileHandle.standardError.write(
+          Data("aurora-fresh-install: \(path) must be \(what)\n".utf8))
+        exit(1)
+      }
+      return data
+    }
+    let releaseKey = key(releaseKeyPath, { !$0.isEmpty && $0.count <= 16384 }, "a release key")
+    let archiveKey = key(archiveKeyPath, { $0.count == 32 }, "a 32-byte archive key")
     // Every value comes from the release's metadata; a missing or negative
     // one is 0, which the planner refuses.
     func n(_ v: Any?) -> UInt64 {
@@ -72,6 +115,47 @@ import Foundation
       rootMinimumBytes: n(r["rootMinimumBytes"]), label: label)
     func say(_ s: String) { print(s) }
     do {
+      // This Mac, from its own firmware. A disk-image test names it instead.
+      func hardware() throws -> FreshHardwareIdentity {
+        #if FRESH_WHOLE_DISK_TEST
+          if let path = testHardware {
+            return try FreshHardware.parse(FileManager.default.contents(atPath: path) ?? Data())
+          }
+        #endif
+        return try FreshHardware.live()
+      }
+      var preflight: ((FreshWholeDiskPlan, WholeDiskLayout) throws -> Void)?
+      if let startupPath, let payloadPath {
+        preflight = { plan, layout in
+          let identity = try hardware()
+          guard let startupObject = object(startupPath),
+            let startup = FreshStartupRequest.parse(startupObject), startup.disk == disk,
+            let payloadObject = object(payloadPath),
+            let payload = FreshPayloadRequest.parse(
+              payloadObject, vendorDirectory: vendorDirectory, chipID: identity.chipID),
+            payload.disk == disk
+          else {
+            throw FreshWholeDiskRefusal(
+              message:
+                "The startup-container or payload request is unreadable, incomplete or for another disk. Nothing was changed."
+            )
+          }
+          try FreshPreflight.check(
+            request: request, boot: image(r["boot"]), root: image(r["root"]),
+            stages: FreshLaterStages(
+              startup: startup.request, image: startup.image,
+              archiveKey: FreshStartupInstall.keyProvider(
+                archiveKey: archiveKey, releaseKey: releaseKey),
+              payload: payload.request),
+            hardware: identity,
+            systemFirmware: FreshWholeDiskInstall.systemFirmwareVersion(
+              plan, layout: layout, tools: tools))
+        }
+      }
+      #if FRESH_WHOLE_DISK_TEST
+        // Disk-image tests of the partition steps alone carry no release.
+        if skipPreflight { preflight = { _, _ in } }
+      #endif
       if dryRun {
         let plan = try FreshWholeDisk.plan(
           FreshWholeDiskInstall.read(disk, tools: tools), request: request)
@@ -87,8 +171,11 @@ import Foundation
           say(FreshWholeDisk.consequences())
           say("Type “\(FreshWholeDisk.phrase)” to continue:")
           return FreshWholeDisk.phrase == (readLine() ?? "").trimmingCharacters(in: .whitespaces)
-        }, tools: tools, log: say)
+        }, tools: tools, preflight: preflight, log: say)
       say("Disk stage finished.")
+    } catch let refusal as FreshHardwareRefusal {
+      FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
+      exit(2)
     } catch let refusal as FreshWholeDiskRefusal {
       FileHandle.standardError.write(Data(("Refused: " + refusal.message + "\n").utf8))
       exit(2)

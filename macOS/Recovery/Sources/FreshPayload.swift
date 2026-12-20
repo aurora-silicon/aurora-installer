@@ -53,6 +53,79 @@ struct FreshPayloadRequest: Equatable {
     self.payloadName = payloadName
     self.vendorFirmwareDirectory = vendorFirmwareDirectory
   }
+
+  /// The request in an aurora-fresh-payload request file. `chipID` is this
+  /// Mac's chip as its firmware reports it: a request never chooses the chip,
+  /// and one that names another is refused by the caller's hardware check.
+  /// Without it (disk-image tests) the request's chipID or executeWindow says
+  /// which kind of chip to plan for. Nil when a field is missing.
+  static func parse(
+    _ object: [String: Any], vendorDirectory: String?, chipID hardwareChip: UInt64? = nil
+  ) -> (disk: String, request: FreshPayloadRequest)? {
+    func number(_ key: String) -> UInt64 {
+      guard let value = object[key] as? NSNumber, value.int64Value > 0 else { return 0 }
+      return value.uint64Value
+    }
+    func file(_ key: String) -> FreshPayloadFile? {
+      guard let item = object[key] as? [String: Any],
+        let source = item["source"] as? String, !source.isEmpty,
+        let size = item["size"] as? NSNumber, size.int64Value > 0,
+        let sha = item["sha256"] as? String, sha.count == 64
+      else { return nil }
+      return FreshPayloadFile(source: source, size: size.uint64Value, sha256: sha.lowercased())
+    }
+    func imagePin(_ key: String) -> FreshPayloadImagePin? {
+      guard let item = object[key] as? [String: Any],
+        let size = item["size"] as? NSNumber, size.int64Value > 0,
+        let sha = item["sha256"] as? String, sha.count == 64
+      else { return nil }
+      return FreshPayloadImagePin(size: size.uint64Value, sha256: sha.lowercased())
+    }
+    guard let disk = object["disk"] as? String, !disk.isEmpty,
+      let label = object["label"] as? String, !label.isEmpty,
+      let payload = file("payload"), let metadata = file("metadata"),
+      let boot = imagePin("boot"), let root = imagePin("root"),
+      let deviceIdentifier = object["deviceIdentifier"] as? String, !deviceIdentifier.isEmpty,
+      let firmware = object["firmware"] as? String, !firmware.isEmpty
+    else { return nil }
+    let chipID: UInt64
+    if let raw = object["chipID"] as? NSNumber, raw.int64Value > 0 {
+      chipID = raw.uint64Value
+    } else if let hardwareChip {
+      chipID = hardwareChip
+    } else if let executeWindow = object["executeWindow"] as? Bool {
+      chipID = executeWindow ? 0x8132 : 0x8103
+    } else if let executeWindow = object["executeWindow"] as? NSNumber {
+      chipID = executeWindow.boolValue ? 0x8132 : 0x8103
+    } else {
+      return nil
+    }
+    let allowCustomBootArguments =
+      (object["allowCustomBootArguments"] as? Bool
+        ?? (object["allowCustomBootArguments"] as? NSNumber)?.boolValue)
+      ?? (deviceIdentifier == "apple,j700")
+    let payloadName =
+      object["payloadName"] as? String
+      ?? URL(fileURLWithPath: payload.source).lastPathComponent
+    let vendor: String?
+    if let vendorDirectory {
+      vendor = vendorDirectory
+    } else if let raw = object["vendorFirmwareDirectory"] as? String {
+      guard !raw.isEmpty else { return nil }
+      vendor = raw
+    } else {
+      vendor = nil
+    }
+    let request = FreshPayloadRequest(
+      wholeDisk: FreshWholeDiskRequest(
+        stubBytes: number("stubBytes"), espBytes: number("espBytes"),
+        bootBytes: number("bootBytes"), rootMinimumBytes: number("rootMinimumBytes"), label: label),
+      payload: payload, metadata: metadata, boot: boot, root: root,
+      deviceIdentifier: deviceIdentifier, firmware: firmware, chipID: chipID,
+      allowCustomBootArguments: allowCustomBootArguments, payloadName: payloadName,
+      vendorFirmwareDirectory: vendor)
+    return (disk, request)
+  }
 }
 
 struct FreshPayloadRefusal: Error, LocalizedError, Equatable {

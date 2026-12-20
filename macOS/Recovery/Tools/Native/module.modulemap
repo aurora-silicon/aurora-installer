@@ -1,0 +1,7 @@
+// RecoveryAuthorization for the command-line tools test-all.sh builds with
+// swiftc directly; the app gets the same headers through Package.swift.
+module RecoveryAuthorization {
+  header "../../Native/Authorization.h"
+  header "../../Native/account-command.h"
+  export *
+}

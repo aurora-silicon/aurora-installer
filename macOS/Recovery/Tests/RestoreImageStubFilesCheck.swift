@@ -606,8 +606,10 @@ import RecoveryCompression
       try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
       chmod(url.path, 0o777)
     }
+    // A volume root is root:admin 0775 as diskutil makes it; only a root
+    // anyone can write is refused.
     try fault("a root others can write", .unsafeFile) { _, roots in
-      chmod(roots["System"]!.path, 0o775)
+      chmod(roots["System"]!.path, 0o777)
     }
     try fault("a file where a directory goes", .unsafeFile) { _, roots in
       try Data().write(to: roots["Preboot"]!.appendingPathComponent(group))

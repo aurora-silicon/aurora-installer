@@ -83,7 +83,9 @@ import Foundation
       let args = FreshWholeDisk.createArguments(
         role, predecessor: predecessor, plan: try! FreshWholeDisk.plan(factory, request: request),
         request: request)
-      let size = UInt64(args.last!)!
+      // Size 0 is the rest of the free space, as diskutil reads it.
+      let asked = UInt64(args.last!)!
+      let size = asked == 0 ? sfr.offset - pred.end : asked
       n += 1
       let uuid = String(format: "00000000-0000-4000-8000-%012d", n)
       parts.append(
@@ -126,7 +128,7 @@ import Foundation
         == ["addPartition", "disk0s4", "%EFI%", "%noformat%", "524288000"], "ESP arguments")
     check(
       FreshWholeDisk.createArguments(.root, predecessor: "disk0s6", plan: plan, request: request)
-        == ["addPartition", "disk0s6", "%Linux%", "%noformat%", String(plan.rows[3].size)],
+        == ["addPartition", "disk0s6", "%Linux%", "%noformat%", "0"],
       "root arguments")
     let text = FreshWholeDisk.describe(plan)
     check(text.contains("WILL BE DELETED") && text.contains("Macintosh HD"), "describe deletion")
@@ -270,13 +272,33 @@ import Foundation
     check(
       try FreshWholeDisk.next(plan, now: afterStub) == .create(.esp, predecessor: "disk0s4"),
       "after the stub comes the ESP")
+    // diskutil may start a partition on the next 4 KiB or 1 MiB boundary and
+    // size it to match: that is still this installation's partition, and
+    // the next one goes after it. More than the bound is not.
+    func moved(_ by: UInt64) -> WholeDiskLayout {
+      var parts = afterStub.partitions
+      let i = parts.firstIndex { $0.type == "Apple_APFS" && $0.uuid != isc.uuid }!
+      let p = parts[i]
+      parts[i] = WholeDiskPartition(
+        identifier: p.identifier, uuid: p.uuid, type: p.type, offset: p.offset + by,
+        size: p.size - by)
+      return layout(parts, afterStub.containers)
+    }
+    for slack in [UInt64(4096), 1 << 20] {
+      check(
+        try FreshWholeDisk.next(plan, now: moved(slack))
+          == .create(.esp, predecessor: "disk0s4"), "alignment slack of \(slack) is accepted")
+    }
+    refuses("a partition past the alignment bound") {
+      _ = try FreshWholeDisk.next(plan, now: moved(1 << 20 + 4096))
+    }
     refuses("a partition not where planned") {
       var parts = afterStub.partitions
       let i = parts.firstIndex { $0.type == "Apple_APFS" && $0.uuid != isc.uuid }!
       let p = parts[i]
       parts[i] = WholeDiskPartition(
         identifier: p.identifier, uuid: p.uuid, type: p.type, offset: p.offset,
-        size: p.size + 1 << 20)
+        size: p.size + 2 << 20)
       _ = try FreshWholeDisk.next(plan, now: layout(parts, afterStub.containers))
     }
     refuses("System Recovery changed") {
