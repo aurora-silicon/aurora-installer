@@ -113,6 +113,8 @@
     static func checked(
       _ executable: String, _ arguments: [String], input: Data = Data(), timeout: UInt32 = 60
     ) throws -> Data {
+      let change = DiskLayoutCache.shared.starting(executable, arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin(
         executable, arguments, secrets: input.isEmpty ? [] : [input])
       let result: AccountCommandResult

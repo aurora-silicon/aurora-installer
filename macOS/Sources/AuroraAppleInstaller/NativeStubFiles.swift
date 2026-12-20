@@ -500,8 +500,10 @@
       guard
         try NativeSourceOwnerAdmission(environment: platform.environment).check(
           package: package, authorization: authorization, layout: snapshot) == sourceBootstrap,
+        // Read from diskutil: the stub's files are written next.
         NativeUpdateVolumeAdmission.matches(
-          try platform.environment.snapshot(), recorded: snapshot, stubStoreUUID: target.uuid)
+          try DiskLayoutCache.fresh { try platform.environment.snapshot() }, recorded: snapshot,
+          stubStoreUUID: target.uuid)
       else { throw NativeHandoffValidationError.invalidOwner }
       let mounts = NativeHandoffMounts(platform.environment)
       let liveVolumes = snapshot.containers.first(where: { $0.storeUUID == target.uuid })!.volumes
