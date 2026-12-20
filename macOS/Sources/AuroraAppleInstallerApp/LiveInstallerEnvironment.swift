@@ -194,14 +194,36 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// The choice made in the Release channel menu, or this launch's default
-  /// for a new installation: Edge where the profile's verified Edge catalog
-  /// admits this Mac and lists it as family-qualified, Nightly where it doesn't.
+  /// for a new installation: Beta where the profile's verified Beta catalog
+  /// admits this Mac, else Edge where the profile's verified Edge catalog
+  /// admits this Mac and lists it as family-qualified, else Nightly.
   private static func releaseChannel(
     configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
   ) async -> ReleaseChannel {
     await ReleaseChannelPreference().resolve(
       configuration: configuration, profileID: selection.profileID,
-      checkEdge: edgeCheck(configuration: configuration, selection: selection))
+      checkEdge: edgeCheck(configuration: configuration, selection: selection),
+      checkBeta: betaCheck(configuration: configuration, selection: selection))
+  }
+
+  /// The same read the channel menu's Beta entry makes, against the same
+  /// rollback floor.
+  private static func betaCheck(
+    configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
+  ) -> ReleaseChannelPreference.BetaCheck {
+    { deviceIdentifier in
+      let stateDirectory: URL
+      do {
+        stateDirectory = try installerWorkspace(
+          buildProfile: InstallerBuildProfile.current, selection: selection
+        ).state
+      } catch {
+        return ReleaseChannelAvailability(checkError: error)
+      }
+      return await availability(
+        of: .rc, configuration: configuration, stateDirectory: stateDirectory,
+        deviceIdentifier: deviceIdentifier)
+    }
   }
 
   /// The same read the channel menu's Edge entry makes, against the same
