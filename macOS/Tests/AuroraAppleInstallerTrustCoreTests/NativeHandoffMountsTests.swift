@@ -12,6 +12,11 @@
       var uuid = UUID().uuidString
       let root: URL
       var mountPoint: String?
+      enum Unmount {
+        case normal, alreadyUnmounted, busy, unchanged, unknown, replaced, conflicting
+      }
+      var unmount = Unmount.normal
+      var ignoresNoBrowse = false
       var browsable = true
       var commands: [[String]] = []
       /// How many plain unmounts diskutil refuses, as for a volume in use.
@@ -39,6 +44,15 @@
             if failInfo { throw NativeHandoffValidationError.invalidTarget }
             var info: [String: Any] = ["DiskUUID": uuid, "WritableVolume": true]
             info["MountPoint"] = mountPoint ?? ""
+            if commands.last?.first == "unmount" {
+              if unmount == .alreadyUnmounted {
+                info["MountPoint"] = nil
+                info["Mounted"] = false
+              }
+              if unmount == .conflicting { info["Mounted"] = true }
+              if unmount == .unknown { throw NativeHandoffValidationError.invalidTarget }
+              if unmount == .replaced { info["DiskUUID"] = UUID().uuidString }
+            }
             return try PropertyListSerialization.data(
               fromPropertyList: info, format: .xml, options: 0)
           }
@@ -54,9 +68,11 @@
               onBusyRefusal?(busyRefusals)
               throw NativeHandoffValidationError.invalidTarget
             }
-            mountPoint = nil
+            if unmount == .busy { throw NativeHandoffValidationError.invalidTarget }
+            if unmount != .unchanged { mountPoint = nil }
+            if unmount == .alreadyUnmounted { throw NativeHandoffValidationError.invalidTarget }
           case "mount":
-            browsable = !arguments.contains("nobrowse")
+            browsable = ignoresNoBrowse || !arguments.contains("nobrowse")
             mountPoint = root.appendingPathComponent("EFI").path
             onMount?()
           default: XCTFail("Unexpected disk command \(arguments)")
@@ -292,6 +308,83 @@
       XCTAssertEqual(
         busy.commands, [["mount", "nobrowse", "disk0s9"], ["unmount", "disk0s9"]])
       XCTAssertFalse(busy.commands.contains { $0.contains("force") })
+    }
+
+    func testVisibilityChangeChecksTheResultEvenWhenUnmountReportsAnError() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: true)
+      volume.unmount = .alreadyUnmounted
+      let buffer = InstallerLogBuffer(capacity: 10)
+      try InstallerLog.$taskBuffer.withValue(buffer) {
+        let mounts = NativeHandoffMounts(volume.environment())
+        _ = try mounts.mounted(
+          "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false)
+        XCTAssertFalse(volume.browsable)
+      }
+      XCTAssertTrue(
+        buffer.snapshot().contains {
+          $0.message.contains("ESP visibility change") && $0.message.contains("verified unmounted")
+        })
+    }
+
+    func testUnconfirmedVisibilityChangeStopsBeforeRemount() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      for result in [FakeVolume.Unmount.busy, .unchanged, .unknown, .replaced, .conflicting] {
+        let volume = FakeVolume(root: root, mountedBrowsable: true)
+        volume.unmount = result
+        let buffer = InstallerLogBuffer(capacity: 10)
+        try InstallerLog.$taskBuffer.withValue(buffer) {
+          let mounts = NativeHandoffMounts(volume.environment())
+          XCTAssertThrowsError(
+            try mounts.mounted(
+              "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false))
+        }
+        XCTAssertEqual(volume.commands, [["unmount", "disk0s9"]])
+        XCTAssertTrue(
+          buffer.snapshot().contains {
+            $0.level == .error && $0.message.contains("ESP visibility change")
+              && $0.message.contains("retry")
+          })
+      }
+    }
+
+    func testNoBrowseMustTakeEffect() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let volume = FakeVolume(root: root, mountedBrowsable: false)
+      volume.ignoresNoBrowse = true
+      let mounts = NativeHandoffMounts(volume.environment())
+      XCTAssertThrowsError(
+        try mounts.mounted(
+          "disk0s9", uuid: volume.uuid, key: "DiskUUID", writable: true, browsable: false))
+    }
+
+    func testCleanupReportsVerifiedOutcomeWithoutVolumeDetails() throws {
+      let root = try volumes()
+      defer { try? FileManager.default.removeItem(at: root) }
+      for (result, outcome) in [
+        (FakeVolume.Unmount.normal, "verified unmounted"),
+        (.alreadyUnmounted, "verified unmounted"),
+        (.busy, "still mounted"), (.unchanged, "still mounted"), (.unknown, "could not verify"),
+        (.replaced, "could not verify"), (.conflicting, "could not verify"),
+      ] {
+        let volume = FakeVolume(root: root, mountedBrowsable: false)
+        volume.unmount = result
+        let buffer = InstallerLogBuffer(capacity: 10)
+        try InstallerLog.$taskBuffer.withValue(buffer) {
+          let (mounts, _) = quickMounts(volume)
+          _ = try mounts.mounted("disk0s9", uuid: volume.uuid, key: "DiskUUID")
+        }
+        let message = try XCTUnwrap(buffer.snapshot().last?.message)
+        XCTAssertTrue(message.contains("ESP cleanup"))
+        XCTAssertTrue(message.contains(outcome))
+        XCTAssertEqual(message.contains("warning"), outcome != "verified unmounted")
+        for value in ["disk0s9", volume.uuid, root.path] {
+          XCTAssertFalse(message.contains(value))
+        }
+      }
     }
 
     func testOtherVolumesKeepTheirMountsAndOptions() throws {
