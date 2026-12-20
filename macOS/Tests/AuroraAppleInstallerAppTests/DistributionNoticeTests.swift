@@ -124,10 +124,9 @@
     }
 
     func testTheChooserNamesUpstreamsOnlyAsTheirTermsAllow() {
-      // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); Arch is
-      // named as Asahi Alarm is, with no Arch mark; the notices say "based on".
-      // Debian's marks may not be part of a product name, so its entry is Aurora
-      // with a factual description.
+      // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); the
+      // chooser names Arch as Asahi Alarm is and Debian and Ubuntu as Aurora
+      // with a factual description; the notices say "based on".
       XCTAssertEqual(AuroraDistribution.fedora.title, "Aurora Fedora Remix")
       XCTAssertEqual(AuroraDistribution.arch.title, "Aurora Alarm")
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
@@ -136,6 +135,10 @@
       XCTAssertEqual(
         DistributionRegistry.all.flatMap(\.legacyTitles),
         ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
+      // The startup disk names the distribution it holds: Ryan's decision of
+      // 2026-12-20, with Arch Linux ARM's permission for its name.
+      XCTAssertEqual(AuroraDistribution.arch.descriptor?.startupName, "Aurora Arch Linux ARM")
+      XCTAssertEqual(AuroraDistribution.debian.descriptor?.startupName, "Aurora Debian Testing")
     }
 
     func testTilesNameTheBaseWhileTheFullNameStaysForHeadersAndVoiceOver() {
