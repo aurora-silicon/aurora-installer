@@ -1158,5 +1158,118 @@
         FileManager.default.fileExists(atPath: directory.appendingPathComponent(temporary).path))
       XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("resumed")), bytes)
     }
+
+    actor OverlapGate {
+      private var recoveryRange: Range<Int>?
+      private var recoveryStarted = false
+      private var overlapped = false
+      private var waiters: [CheckedContinuation<Void, Never>] = []
+
+      func arm(recoveryRange: Range<Int>) {
+        self.recoveryRange = recoveryRange
+      }
+
+      func recordRead(offset: Int, count: Int) async {
+        guard let recoveryRange else { return }
+        let span = offset..<(offset + count)
+        if span.overlaps(recoveryRange) {
+          recoveryStarted = true
+          let pending = waiters
+          waiters.removeAll()
+          for waiter in pending { waiter.resume() }
+          return
+        }
+        if recoveryStarted {
+          overlapped = true
+          return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+          if recoveryStarted {
+            continuation.resume()
+          } else {
+            waiters.append(continuation)
+          }
+        }
+        if recoveryStarted { overlapped = true }
+      }
+
+      func didOverlap() -> Bool { overlapped }
+    }
+
+    struct OverlapSource: FirmwareRangeReading {
+      let bytes: Data
+      let gate: OverlapGate
+      var sizeBytes: Int { bytes.count }
+      func read(offset: Int, count: Int) async throws -> Data {
+        await gate.recordRead(offset: offset, count: count)
+        return bytes.subdata(in: offset..<(offset + count))
+      }
+    }
+
+    func testRecoveryMemberOverlapsWithSmallStubCopiesAndPreservesReceiptOrder() async throws {
+      let fixture = try ExecutionFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      let vector = try XCTUnwrap(vectors().vectors.first { $0.success })
+      let gate = OverlapGate()
+      let archive = try await IPSWArchive.open(OverlapSource(bytes: vector.archive, gate: gate))
+      let source = try await NativeStubFilePlan(
+        archive: archive,
+        source: NativeFirmwareSelection(
+          version: "26.6.2", sourceURL: URL(string: "https://updates.cdn-apple.com/test.ipsw")!,
+          stubBytes: 6_000_000_000),
+        deviceClass: "j700ap", boardID: 1, chipID: 2)
+      let recoveryOffset = try await source.archive.dataOffset(for: source.recoveryMember)
+      await gate.arm(
+        recoveryRange: recoveryOffset..<(recoveryOffset + source.recoveryMember.compressedSize))
+      let execution = NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved,
+        plan: source, owner: geteuid(), platform: fixture.platform, cache: nil)
+      try await execution.prepare(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.bootstrap)
+      let overlapped = await gate.didOverlap()
+      XCTAssertTrue(overlapped)
+      let recoveryIndex = source.copies.count + 2
+      let recoveryReceiptURL = URL(
+        fileURLWithPath: fixture.journal.path + ".native-stub-file-\(recoveryIndex).evidence")
+      let recoveryEntry = try JSONDecoder().decode(
+        NativeStubFilesExecution.Installed.self, from: Data(contentsOf: recoveryReceiptURL))
+      let targetGroup = try XCTUnwrap(
+        fixture.snapshot.containers[1].volumes.first { $0.roles == ["System"] }?.group)
+      XCTAssertEqual(recoveryEntry.role, "Recovery")
+      XCTAssertEqual(
+        recoveryEntry.path, targetGroup + "/usr/standalone/firmware/arm64eBaseSystem.dmg")
+      let summaryURL = URL(fileURLWithPath: fixture.journal.path + ".native-stub-files.evidence")
+      let summary = try XCTUnwrap(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: summaryURL)) as? [String: Any])
+      let files = try XCTUnwrap(summary["files"] as? [[String: Any]])
+      let regularCopies = source.copies.filter { source.linkTargets[$0.member] == nil }.count
+      XCTAssertEqual(files.count, regularCopies + 6)
+    }
+
+    func testRecoveryFailureCancelsAndCleansUpOverlappedStubCopies() async throws {
+      let fixture = try ExecutionFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      let vector = try XCTUnwrap(vectors().vectors.first { $0.name == "aea" })
+      let source = try await plan(vector)
+      var platform = fixture.platform
+      platform.decode = { _, _, _, _, _ in
+        throw NativeStubFileError.invalidImage
+      }
+      let execution = NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved,
+        plan: source, owner: geteuid(), platform: platform, cache: nil)
+      do {
+        try await execution.prepare(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.bootstrap)
+        XCTFail("decode failure should abort stub_files")
+      } catch let error as NativeStubFileError {
+        XCTAssertEqual(error, .invalidImage)
+      }
+      let decodeDir = fixture.directory.appendingPathComponent(
+        "native-stub-decode-" + fixture.approved.planDigest)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: decodeDir.path))
+    }
   }
 #endif
