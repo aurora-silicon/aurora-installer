@@ -22,6 +22,118 @@
     func requireRoom(forExpandedStage1 bytes: UInt64) throws {}
   }
 
+  /// Cryptographically anchors an app-prefetched Apple Encrypted Archive
+  /// (`AEA1`) against Apple's HTTPS CDN before the root helper passes it to
+  /// `aurora-stub-decoder`.
+  ///
+  /// The AEA1 prefix (`"AEA1"`, profile 1, auth-data length, auth-data
+  /// carrying Apple's FCS key URL & wrapped key, 32-byte salt, and 112-byte
+  /// root header carrying `cluster_0`'s expected HMAC) commits via HMAC-SHA256
+  /// to every cluster and segment in the archive. Fetching that small prefix
+  /// directly from Apple's CDN inside the root helper and requiring an exact
+  /// byte-for-byte match ensures no unprivileged process can forge, downgrade,
+  /// or tamper with a single bit of the prefetched recovery image.
+  enum NativeStubAEAAnchor {
+    static let fixedPrefixOverhead = 12 + 32 + 112
+    static let maximumAuthDataBytes = (1 << 20) - fixedPrefixOverhead
+
+    static func readAuthenticatedPrefix(
+      of member: IPSWArchiveMember, from archive: IPSWArchive
+    ) async throws -> Data? {
+      guard member.sizeBytes >= fixedPrefixOverhead else { return nil }
+      let header = try await archive.readPrefix(member, maximumBytes: 12)
+      guard header.count == 12,
+        header.prefix(4) == Data("AEA1".utf8),
+        littleUInt32(header, at: 4) == 1
+      else { return nil }
+      let authLength = Int(littleUInt32(header, at: 8))
+      guard authLength > 0, authLength <= maximumAuthDataBytes,
+        fixedPrefixOverhead + authLength <= member.sizeBytes
+      else { return nil }
+      let prefixLength = fixedPrefixOverhead + authLength
+      let prefix = try await archive.readPrefix(member, maximumBytes: prefixLength)
+      guard prefix.count == prefixLength else { return nil }
+      return prefix
+    }
+
+    static func matches(
+      prefetchedURL: URL, owner: uid_t, expectedSize: Int, authenticatedPrefix: Data
+    ) -> Bool {
+      let fd = open(prefetchedURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard fd >= 0 else { return false }
+      defer { close(fd) }
+      var info = stat()
+      guard fstat(fd, &info) == 0,
+        (info.st_mode & S_IFMT) == S_IFREG,
+        info.st_uid == owner,
+        (info.st_mode & 0o022) == 0,
+        info.st_nlink == 1,
+        info.st_size == expectedSize,
+        expectedSize >= authenticatedPrefix.count
+      else { return false }
+      var buffer = Data(count: authenticatedPrefix.count)
+      var cursor = 0
+      let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        while cursor < authenticatedPrefix.count {
+          let n = pread(
+            fd, base.advanced(by: cursor), authenticatedPrefix.count - cursor, off_t(cursor))
+          if n < 0 && errno == EINTR { continue }
+          guard n > 0 else { return false }
+          cursor += n
+        }
+        return true
+      }
+      return ok && buffer == authenticatedPrefix
+    }
+
+    static func cloneForDecode(
+      from prefetchedURL: URL, to inputURL: URL, owner: uid_t, expectedSize: Int
+    ) throws -> NativeStubFileIdentity? {
+      let source = open(prefetchedURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard source >= 0 else { return nil }
+      defer { close(source) }
+      var info = stat()
+      guard fstat(source, &info) == 0,
+        (info.st_mode & S_IFMT) == S_IFREG,
+        info.st_uid == owner,
+        (info.st_mode & 0o022) == 0,
+        info.st_nlink == 1,
+        info.st_size == expectedSize
+      else { return nil }
+      _ = unlink(inputURL.path)
+      if fclonefileat(
+        source, AT_FDCWD, inputURL.path, UInt32(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) == 0
+      {
+        let fd = open(inputURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+          _ = unlink(inputURL.path)
+          return nil
+        }
+        defer { close(fd) }
+        guard fchflags(fd, 0) == 0, fchmod(fd, 0o600) == 0 else {
+          _ = unlink(inputURL.path)
+          return nil
+        }
+        let identity = try NativeStubFileStore.identity(
+          fd, owner: owner, maximum: expectedSize)
+        guard identity.bytes == expectedSize else {
+          _ = unlink(inputURL.path)
+          return nil
+        }
+        return identity
+      }
+      return nil
+    }
+
+    private static func littleUInt32(_ data: Data, at offset: Int) -> UInt32 {
+      UInt32(data[offset])
+        | (UInt32(data[offset + 1]) << 8)
+        | (UInt32(data[offset + 2]) << 16)
+        | (UInt32(data[offset + 3]) << 24)
+    }
+  }
+
   /// Room on the stub for what Recovery adds after the restore. The padded file is
   /// sparse, but kmutil reads and compresses all of it, so its whole size counts.
   enum NativeEnrollmentSpace {
@@ -609,23 +721,21 @@
           else { throw NativeStubFileError.unsafeFile }
           try FileManager.default.removeItem(at: output)
         }
-        let identity = try await staging.member(
-          member, archive: plan.archive, at: "input.aea", mode: 0o600)
         guard let executable = package.restoreImageURL else {
           throw NativeStubFileError.invalidImage
         }
-        guard let free = freeBytes(directory) else {
-          throw NativeStubFileError.freeSpaceUnavailable
+        func requireDecodeSpace() throws {
+          guard let free = freeBytes(directory) else {
+            throw NativeStubFileError.freeSpaceUnavailable
+          }
+          let needed = NativeStubStagingRequirement.decodeFreeBytes(
+            memberBytes: UInt64(member.sizeBytes))
+          guard free >= needed else {
+            throw MacOSFreeSpaceShortfall(requiredBytes: needed, availableBytes: free)
+          }
         }
-        let needed = NativeStubStagingRequirement.decodeFreeBytes(
-          memberBytes: UInt64(member.sizeBytes))
-        guard free >= needed else {
-          throw MacOSFreeSpaceShortfall(requiredBytes: needed, availableBytes: free)
-        }
-        let lease = try file.leaseForChild()
-        defer { try? lease.close() }
-        try await platform.decode(input, identity.sha256, output, executable, lease)
-        if compressed {
+        func verifyDecodedTrailer() throws {
+          guard compressed else { return }
           let descriptor = open(output.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
           guard descriptor >= 0 else { throw NativeStubFileError.invalidImage }
           defer { close(descriptor) }
@@ -634,6 +744,58 @@
           guard fstat(descriptor, &info) == 0, info.st_size >= 512,
             pread(descriptor, &trailer, 4, info.st_size - 512) == 4, trailer == Array("koly".utf8)
           else { throw NativeStubFileError.invalidImage }
+        }
+
+        let lease = try file.leaseForChild()
+        defer { try? lease.close() }
+
+        var decodedFromPrefetch = false
+        if member == plan.recoveryMember, package.stubOverride == nil,
+          let prefetchedURL = package.stubRecoveryPrefetchURL
+        {
+          if let authenticatedPrefix = try? await NativeStubAEAAnchor.readAuthenticatedPrefix(
+            of: member, from: plan.archive),
+            NativeStubAEAAnchor.matches(
+              prefetchedURL: prefetchedURL, owner: owner, expectedSize: member.sizeBytes,
+              authenticatedPrefix: authenticatedPrefix)
+          {
+            let stagedIdentity: NativeStubFileIdentity?
+            if let cloned = try? NativeStubAEAAnchor.cloneForDecode(
+              from: prefetchedURL, to: input, owner: owner, expectedSize: member.sizeBytes)
+            {
+              stagedIdentity = cloned
+            } else {
+              stagedIdentity = try? await staging.local(
+                prefetchedURL, at: "input.aea", compressed: false)
+            }
+            if let stagedIdentity, stagedIdentity.bytes == member.sizeBytes {
+              try requireDecodeSpace()
+              do {
+                try await platform.decode(
+                  input, stagedIdentity.sha256, output, executable, lease)
+                try verifyDecodedTrailer()
+                decodedFromPrefetch = true
+              } catch is CancellationError {
+                throw CancellationError()
+              } catch let shortfall as MacOSFreeSpaceShortfall {
+                throw shortfall
+              } catch {
+                InstallerLog.progress(
+                  "Prefetched recovery image failed verification; downloading fresh copy",
+                  source: "stub")
+                try NativeStubDecoder.requireInactiveWorkspaces(directory, owner: owner)
+                _ = unlink(input.path)
+                _ = unlink(output.path)
+              }
+            }
+          }
+        }
+        if !decodedFromPrefetch {
+          let identity = try await staging.member(
+            member, archive: plan.archive, at: "input.aea", mode: 0o600)
+          try requireDecodeSpace()
+          try await platform.decode(input, identity.sha256, output, executable, lease)
+          try verifyDecodedTrailer()
         }
         try await copy(role, path, dataName: dataName) {
           try await $0.local(output, at: $1, compressed: compressed)

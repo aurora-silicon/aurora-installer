@@ -38,6 +38,11 @@
     public let developerInstallMode: DeveloperInstallMode?
     /// Developer Startup Options stub volume name (`nil` for normal installs).
     public let developerStubName: String?
+    /// Optional app-prefetched recovery AEA imported into the helper's private
+    /// package. Never trusted on faith: `NativeStubFilesExecution` re-anchors
+    /// its AEA1 header directly against Apple's CDN and verifies all segments
+    /// through Apple's FCS key, falling back to Apple's CDN on any mismatch.
+    public let stubRecoveryPrefetchURL: URL?
 
     public init(
       packageURL: URL,
@@ -57,11 +62,13 @@
       installationIntent: ImportedInstallationIntent = .fresh,
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
-      developerStubName: String? = nil
+      developerStubName: String? = nil,
+      stubRecoveryPrefetchURL: URL? = nil
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
+      self.stubRecoveryPrefetchURL = stubRecoveryPrefetchURL
       self.packageURL = packageURL
       self.manifestURL = manifestURL
       self.requestURL = requestURL
@@ -168,6 +175,10 @@
           == manifest.customStage1.map({ package.packageURL.appendingPathComponent($0.fileName) }),
         package.customStage2URL
           == manifest.customStage2.map({ package.packageURL.appendingPathComponent($0.fileName) }),
+        package.stubRecoveryPrefetchURL
+          == manifest.stubRecoveryPrefetch.map({
+            package.packageURL.appendingPathComponent($0.fileName)
+          }),
         identity.repairManifestDigest == nil
       else { throw EngineHandoffImportError.bindingMismatch }
       if intent == .reinstall {
@@ -292,6 +303,14 @@
         try copyArtifact(
           artifact, role: "custom-stage2", from: sourceDescriptor, to: customStage2URL)
       }
+      let stubRecoveryPrefetchURL = manifest.stubRecoveryPrefetch.map {
+        package.appendingPathComponent($0.fileName)
+      }
+      if let artifact = manifest.stubRecoveryPrefetch, let stubRecoveryPrefetchURL {
+        try copyArtifact(
+          artifact, role: "stub-recovery-prefetch", from: sourceDescriptor,
+          to: stubRecoveryPrefetchURL)
+      }
       keepPackage = true
       return ImportedEngineHandoffPackage(
         packageURL: package,
@@ -311,7 +330,8 @@
         installationIntent: intent(for: request),
         stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
-        developerStubName: request.developerStubName
+        developerStubName: request.developerStubName,
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL
       )
     }
 
@@ -382,7 +402,10 @@
         deviceIdentifier: request.deviceIdentifier, storeIdentifier: request.storeIdentifier,
         installationIntent: intent(for: request), stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
-        developerStubName: request.developerStubName)
+        developerStubName: request.developerStubName,
+        stubRecoveryPrefetchURL: manifest.stubRecoveryPrefetch.map {
+          package.appendingPathComponent($0.fileName)
+        })
     }
 
     private func readRetainedFile(
@@ -628,6 +651,9 @@
         if rawObject["recovery_template"] != nil { manifestKeys.insert("recovery_template") }
         if rawObject["custom_stage1"] != nil { manifestKeys.insert("custom_stage1") }
         if rawObject["custom_stage2"] != nil { manifestKeys.insert("custom_stage2") }
+        if rawObject["stub_recovery_prefetch"] != nil {
+          manifestKeys.insert("stub_recovery_prefetch")
+        }
         if rawObject["repair_manifest"] != nil {
           manifestKeys.insert("repair_manifest")
         }
@@ -638,7 +664,7 @@
         )
         for key in [
           "engine", "metadata", "payload", "restore_image", "repair_manifest",
-          "recovery_template", "custom_stage1", "custom_stage2",
+          "recovery_template", "custom_stage1", "custom_stage2", "stub_recovery_prefetch",
         ]
         where object[key] != nil {
           guard let artifact = object[key] as? [String: Any],
@@ -673,7 +699,11 @@
           manifest.customStage2 == nil
             || (manifest.customStage2?.fileName == MachOBootObject.customStage2FileName
               && manifest.customStage2!.sizeBytes > 0
-              && manifest.customStage2!.sizeBytes <= MachOBootObject.maximumCustomStage2Bytes)
+              && manifest.customStage2!.sizeBytes <= MachOBootObject.maximumCustomStage2Bytes),
+          manifest.stubRecoveryPrefetch == nil
+            || (manifest.stubRecoveryPrefetch?.fileName == StubRecoveryPrefetch.fileName
+              && manifest.stubRecoveryPrefetch!.sizeBytes > 0
+              && manifest.stubRecoveryPrefetch!.sizeBytes <= StubRecoveryPrefetch.maximumBytes)
         else {
           throw EngineHandoffImportError.invalidManifest
         }
@@ -848,6 +878,9 @@
         manifest.metadata.digest == identity.metadataDigest,
         manifest.payload.digest == identity.payloadDigest,
         manifest.repairManifest?.digest == identity.repairManifestDigest,
+        manifest.stubRecoveryPrefetch == nil
+          || (request.operation == "install" && request.stubOverride == nil
+            && ["free", "resize"].contains(request.candidateKind)),
         (request.operation == "repair-installed-system"
           && identity.repairManifestDigest != nil)
           || (["install", ImportedInstallationIntent.reinstallOperation].contains(
@@ -923,10 +956,14 @@
     let recoveryTemplate: ImportedArtifactRecord?
     let customStage1: ImportedArtifactRecord?
     let customStage2: ImportedArtifactRecord?
+    let stubRecoveryPrefetch: ImportedArtifactRecord?
 
     var artifacts: [ImportedArtifactRecord] {
       var list = [metadata, payload, restoreImage]
-      for optional in [engine, repairManifest, recoveryTemplate, customStage1, customStage2] {
+      for optional in [
+        engine, repairManifest, recoveryTemplate, customStage1, customStage2,
+        stubRecoveryPrefetch,
+      ] {
         if let record = optional { list.append(record) }
       }
       return list
@@ -945,6 +982,7 @@
       case recoveryTemplate = "recovery_template"
       case customStage1 = "custom_stage1"
       case customStage2 = "custom_stage2"
+      case stubRecoveryPrefetch = "stub_recovery_prefetch"
     }
   }
 
