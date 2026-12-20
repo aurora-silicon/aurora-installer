@@ -2,7 +2,7 @@
 
 A native macOS app for installing Aurora Linux on Apple Silicon Macs alongside macOS.
 
-Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, or **Aurora NixOS**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
+Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, **Aurora NixOS**, or **Aurora, based on Debian testing**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
 
 The app and privileged helper use a built-in Swift engine for disk planning, partitioning, image writing, firmware extraction and Recovery setup. Installation runs without a Python runtime or a downloaded engine.
 
@@ -55,7 +55,7 @@ The same codebase and step engine also build the dedicated **Omarchy Mac Install
 
 ## Downloads
 
-See [Aurora distributions](https://github.com/aurora-silicon/aurora-distributions) for current downloads, supported Macs and hardware validation. Follow the app's installation and Recovery instructions.
+Download the installer from [Aurora Installer releases](https://github.com/aurora-silicon/aurora-installer/releases). The [hardware validation board](https://github.com/aurora-silicon/hardware-validation) shows what works on each Mac. [Aurora distributions](https://github.com/aurora-silicon/aurora-distributions) publishes the signed catalogs the app installs from. Follow the app's installation and Recovery instructions.
 
 ## Development
 
