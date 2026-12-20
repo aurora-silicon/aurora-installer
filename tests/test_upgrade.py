@@ -1016,6 +1016,65 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.events)
             self.assertFalse(env.journal.exists())
 
+    def test_power_loss_during_media_check_stops_before_confirmation(self):
+        for args in ([], ["--stage-only"], ["--grow-stub", "--grow-target-mb", "4096"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                env = self.cramped_stub(tmp)[0] if "--grow-stub" in args else FakeEnv(tmp)
+                battery = env.supply("battery", "Battery", "System").parent
+                (battery / "capacity").write_text("51\n")
+                cable = env.supply("charger", "Mains", "System", "1")
+                real = env.fake_run
+
+                def unplug(cmd, **kw):
+                    reply = real(cmd, **kw)
+                    if cmd[1] == "check-firmware":
+                        cable.write_text("0\n")
+                    return reply
+
+                env.fake_run = unplug
+                with mock.patch.object(UG, "input", create=True, return_value="UPGRADE") as prompt:
+                    with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                        self._run(env, args)
+                    prompt.assert_not_called()
+                self.assertFalse(env.events or env.backup_dir.exists())
+
+    def test_power_loss_after_record_or_disarm_preserves_cancellation(self):
+        for args, step in itertools.product(([], ["--stage-only"]), ("save_state", "disarm")):
+            with self.subTest(args=args, step=step), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed: awaiting 1TR"))
+                env.supply("battery", "Battery", "System")
+                cable = env.supply("charger", "Mains", "System", "1")
+                real = env.fake_run
+                save = UG.Upgrade.save_state
+
+                def unplug_after_save(upgrade, state):
+                    save(upgrade, state)
+                    if step == "save_state":
+                        cable.write_text("0\n")
+
+                def unplug_after_disarm(cmd, **kw):
+                    reply = real(cmd, **kw)
+                    if cmd[1] == "disarm":
+                        cable.write_text("0\n")
+                    return reply
+
+                env.fake_run = unplug_after_disarm
+                with mock.patch.object(UG.Upgrade, "save_state", unplug_after_save):
+                    with self.assertRaisesRegex(UG.Stop, "power adapter.*Do not restart.*--cancel") as ctx:
+                        self._run(env, args)
+                self.assertIn(str(env.backup_dir), str(ctx.exception))
+                self.assertEqual(env.events, [("stub", "disarm")] if step == "disarm" else [])
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(env.journal.exists())
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                self.assertTrue(record.exists())
+                backups = {p: p.read_bytes() for p in env.backup_dir.glob("*.zst")}
+                self.assertEqual(len(backups), 2)
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertFalse(record.exists())
+                for path, data in backups.items():
+                    self.assertEqual(path.read_bytes(), data)
+
     def test_power_loss_before_growth_or_staging(self):
         steps = ("confirm", "backup", "grow_stub")
         for method, drop in itertools.product(steps, ("unplug", "charge")):
