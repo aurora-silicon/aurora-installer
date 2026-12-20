@@ -69,7 +69,7 @@ struct RecoveryHandoffView: View {
   /// target's size and short ID when known, so the right volume is clear.
   private var pickName: String {
     let distributionName =
-      selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+      selection.distribution.descriptor?.startupName ?? selection.distribution.title
     return Self.resolvedPickName(
       resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
       fallbackVolumeName: volumeName,
