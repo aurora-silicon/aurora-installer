@@ -51,7 +51,7 @@ After a `revert` the boot service leaves that build alone; `update`, or a
 new stub firmware version, brings the firmware back.
 
 The `aurora-wifi-firmware` service runs `boot` at every start-up, so a Mac
-follows its stub firmware.
+follows its stub firmware. It starts after `multi-user.target` and checks local state first. Only a restore image read or a pending Wi-Fi association check asks systemd to start `network-online.target`. The normal network provider and its timeout still apply. If the image cannot be reached, the next boot tries again.
 
 ## What it does
 
