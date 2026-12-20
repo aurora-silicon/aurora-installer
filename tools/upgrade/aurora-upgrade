@@ -862,29 +862,36 @@ class Upgrade:
         path = os.path.join(JOURNAL_DIR, container + ".upgrade-state.json")
         status = [self.tool, "upgrade-stub", "--status", *self.args()]
         message = (f"Cannot confirm completion of the upgrade recorded at {path}. "
-                   "Keep the records and backups. Do not restart or roll back. "
-                   f"Check with `sudo {shlex.join(status)}`.")
+                   "Keep the upgrade record, journal and backups. Do not restart or roll back. ")
+        # Older helpers can suggest a write before failing to parse the record.
+        # Never send the user back to that failed command or relay its output.
+        unreadable = (message + "Use the helper that started the upgrade or a compatible newer version "
+                      f"to check `{shlex.join(status[1:])}`.")
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
             return
         except OSError as e:
-            raise Stop(message) from e
+            raise Stop(unreadable) from e
         if not stat.S_ISREG(mode):
-            raise Stop(message)
+            raise Stop(unreadable)
         try:
             result = subprocess.run(status, capture_output=True, text=True)
         except (OSError, UnicodeError) as e:
-            raise Stop(message) from e
+            raise Stop(unreadable) from e
         lines = result.stdout.splitlines()
+        if result.returncode:
+            if any(line.startswith("journal: the last step was interrupted") for line in lines):
+                raise Stop("The journal reports an interrupted step. " + unreadable)
+            raise Stop(unreadable)
         phases = [line for line in lines if line.startswith("  upgrade state:")]
         flags = [line for line in lines if line.startswith("  saved flags:")]
-        if (result.returncode or phases != [f"  upgrade state:   finalized ({path})"]
+        if (phases != [f"  upgrade state:   finalized ({path})"]
                 or len(flags) != 1 or not re.fullmatch(
                     r"  saved flags:     retired=(?:yes|NO), commit_sent=(yes|NO), "
                     r"committed=\1, ambiguous=NO", flags[0])
                 or any(line.startswith("  ACTION REQUIRED:") for line in lines)):
-            raise Stop(message)
+            raise Stop(message + f"Check with `sudo {shlex.join(status)}`.")
 
     def args(self):
         return ["--device", self.stub, "--container-uuid", self.container, "--isc", self.isc]
