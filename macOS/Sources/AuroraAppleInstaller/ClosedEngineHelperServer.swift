@@ -320,7 +320,7 @@
         if action == "handoff" {
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
-          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target)
+          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           return try RecoveryAccountInstaller.inspect(observed.target)
         }

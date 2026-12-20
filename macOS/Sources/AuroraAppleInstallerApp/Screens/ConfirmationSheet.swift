@@ -19,6 +19,8 @@ struct ConfirmationSheet: View {
   var cancelByDefault = false
   let onConfirm: () -> Void
   let onCancel: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
 
   /// The button Return presses.
   var returnKeyChoice: Choice { destructive || cancelByDefault ? .cancel : .action }
@@ -28,10 +30,12 @@ struct ConfirmationSheet: View {
       Text(title)
         .font(InstallerTheme.sheetTitle)
         .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityFocused($titleFocused)
         .padding(.bottom, Space.m)
       Text(message)
         .font(InstallerTheme.body)
-        .foregroundStyle(InstallerTheme.secondaryText)
+        .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.bottom, Space.xxl)
       HStack(spacing: Space.l) {
@@ -71,8 +75,9 @@ struct ConfirmationSheet: View {
     .padding(Space.xxl)
     .frame(width: 520)
     .auroraTypography()
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
   }
 }
 

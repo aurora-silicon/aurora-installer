@@ -2,6 +2,7 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import RecoveryAccountCore
   import XCTest
 
   @testable import AuroraAppleInstallerTrustCore
@@ -295,6 +296,77 @@
           XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
         }
       }
+    }
+
+    func testADeveloperStage1IsImportedWithItsDigestAndFailsClosed() throws {
+      let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      for mode in ["valid", "changed", "missing", "symlink", "renamed", "oversize", "resized"] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let file = fixture.source.appendingPathComponent(MachOBootObject.customStage1FileName)
+        try writePrivate(object, to: file)
+        let manifestURL = fixture.source.appendingPathComponent("manifest.json")
+        var manifest = try XCTUnwrap(
+          JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        let size: Int
+        switch mode {
+        case "oversize": size = Int(MachOBootObject.maximumCustomStage1Bytes + 1)
+        case "resized": size = object.count - 1
+        default: size = object.count
+        }
+        manifest["custom_stage1"] = [
+          "file_name": mode == "renamed" ? "stage1.bin" : MachOBootObject.customStage1FileName,
+          "digest": digest(object),
+          "size_bytes": size,
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(
+          to: manifestURL, options: .atomic)
+        switch mode {
+        case "changed":
+          var changed = object
+          changed[0x10000] ^= 0xFF
+          try changed.write(to: file, options: .atomic)
+        case "missing": try FileManager.default.removeItem(at: file)
+        case "symlink":
+          try FileManager.default.removeItem(at: file)
+          try FileManager.default.createSymbolicLink(
+            at: file, withDestinationURL: fixture.metadataURL)
+        default: break
+        }
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        if mode == "valid" {
+          let imported = try EngineHandoffPackageImporter().prepare(
+            from: source, in: fixture.destination)
+          let url = try XCTUnwrap(imported.customStage1URL)
+          XCTAssertEqual(url.lastPathComponent, MachOBootObject.customStage1FileName)
+          XCTAssertEqual(try Data(contentsOf: url), object)
+          XCTAssertEqual(try modeOfRecovery(url), 0o400)
+          let reopened = try EngineHandoffPackageImporter().reopenRetained(
+            named: imported.packageURL.lastPathComponent, in: fixture.destination)
+          XCTAssertEqual(reopened.customStage1URL, url)
+          XCTAssertEqual(chmod(url.path, 0o600), 0)
+          try Data("tampered".utf8).write(to: url)
+          XCTAssertThrowsError(
+            try EngineHandoffPackageImporter().reopenRetained(
+              named: imported.packageURL.lastPathComponent, in: fixture.destination))
+        } else {
+          XCTAssertThrowsError(
+            try EngineHandoffPackageImporter().prepare(from: source, in: fixture.destination),
+            mode)
+          XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty, mode)
+        }
+      }
+    }
+
+    func testAPackageWithoutADeveloperStage1ImportsWithoutOne() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let imported = try EngineHandoffPackageImporter().prepare(
+        from: source, in: fixture.destination)
+      XCTAssertNil(imported.customStage1URL)
     }
 
     private func modeOfRecovery(_ url: URL) throws -> Int {

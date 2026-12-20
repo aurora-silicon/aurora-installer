@@ -1,6 +1,6 @@
 {
  "captured": "2026-11-01",
- "description": "MacBook Neo (J700, A18 Pro / T8140), 512 GB, one Aurora Fedora install next to macOS",
+ "description": "MacBook Neo (J700, A18 Pro / T8140), 512 GB, one Aurora Fedora install next to macOS. The replay simulates a host update from macOS 26.6.2 to 27.2 and keeps the captured disk and installed stub.",
  "device_identifier": "apple,j700",
  "disk": {
   "block_size": 4096,
@@ -217,8 +217,8 @@
  "firmware": {
   "stub_iboot": "mBoot-18000.161.10",
   "stub_os": "26.6.2",
-  "system_iboot": "mBoot-18000.161.10",
-  "system_os": "26.6.2"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple MacBook Neo",
  "name": "neo",

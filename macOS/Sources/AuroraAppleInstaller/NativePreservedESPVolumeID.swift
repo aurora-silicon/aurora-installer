@@ -325,6 +325,8 @@
         try check(sectors, saved)
         var expected = sectors
         expected.setSerial(serial)
+        try verify()
+        try Task.checkCancellation()
         try expected.write(over: sectors, descriptor: descriptor)
         try device.flush(descriptor)
         guard

@@ -784,7 +784,10 @@
       await session.replan(auroraBytes: 200_000_000_000)
 
       XCTAssertEqual(environment.prefetchCancelCount, cancelsBefore)
-      await waitUntil { environment.prefetchStartCount == 2 }
+      // Starting the second prefetch precedes parking it on the gate.
+      // Releasing between those steps would strand the new waiter.
+      await waitUntil { await gate.waiterCount == 2 }
+      XCTAssertEqual(environment.prefetchStartCount, 2)
       XCTAssertNotEqual(session.prefetchState, .verified)
       session.setAcknowledged(true)
       session.approve()
@@ -1889,14 +1892,14 @@
     private func waitUntil(
       file: StaticString = #filePath,
       line: UInt = #line,
-      _ predicate: @escaping @MainActor () -> Bool
+      _ predicate: @escaping @MainActor () async -> Bool
     ) async {
       let deadline = ContinuousClock.now.advanced(by: .seconds(10))
       while ContinuousClock.now < deadline {
-        if predicate() { return }
+        if await predicate() { return }
         try? await Task.sleep(for: .milliseconds(10))
       }
-      if predicate() { return }
+      if await predicate() { return }
       XCTFail("The condition did not hold within ten seconds.", file: file, line: line)
     }
 
@@ -2144,6 +2147,7 @@
   actor OperationGate {
     private var entered = false
     private var continuations: [CheckedContinuation<Void, Never>] = []
+    var waiterCount: Int { continuations.count }
     func wait() async {
       entered = true
       await withCheckedContinuation { continuations.append($0) }

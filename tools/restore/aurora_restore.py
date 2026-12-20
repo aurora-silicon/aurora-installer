@@ -8,6 +8,7 @@
     aurora-restore apply VERSION [--replace]  prepare it (asks for a typed confirmation)
     aurora-restore cancel [--regrow]          remove a prepared request (and give the space back)
     aurora-restore dfu-help                   the second-computer restore (erases everything)
+    aurora-restore media VERSION --device DEV write a bootable macOS installer USB disk
 
 A Mac only starts a macOS that Apple's own installer set up: the installer
 creates the APFS volumes, has Apple personalize the boot files for this Mac
@@ -17,7 +18,7 @@ installs, run from this installation's Recovery:
 
   * Linux checks the version against Apple's Software Update catalog for this
     Mac's board (read from the device tree, never from a model list), makes
-    room on the disk (``alongside``: shrinks the btrfs root) or plans to
+    room on the disk (``alongside``: shrinks the btrfs root, encrypted or not) or plans to
     reuse Aurora's space (``--replace``), and writes a request and a script
     with every value spelled out to Aurora's EFI partition.
   * In Recovery the script checks the disk is still as planned, creates the
@@ -48,6 +49,8 @@ import aurora_whole_disk as wd  # noqa: E402
 Refusal = wd.Refusal
 run = wd.run
 gb = wd.gb
+PRODUCT = wd.PRODUCT
+OWN_RECOVERY = f"{PRODUCT}'s Recovery"
 
 SCHEMA = 1
 USER_AGENT = "aurora-restore/1"
@@ -82,7 +85,7 @@ def read_board(dt="/proc/device-tree"):
         entries = []
     if not entries or not entries[0].startswith("apple,"):
         raise Refusal("The device tree doesn't name an Apple board; this only runs on an Apple "
-                      "silicon Mac started by Aurora.")
+                      f"silicon Mac started by {PRODUCT}.")
     target = entries[0].split(",", 1)[1]
     if not re.fullmatch(r"[a-z]\d{3}[a-z]{0,2}", target):
         raise Refusal(f"The device tree's board {entries[0]!r} isn't an Apple target type.")
@@ -278,6 +281,15 @@ def dev_id(dev, root):
     raise Refusal(f"{dev} isn't a device of the root file system.")
 
 
+def root_crypt(root):
+    """The dm-crypt mapping of an encrypted btrfs root, else None: a root the
+    disk rules can't read as one is then refused by root_devices."""
+    try:
+        return wd.root_crypt(root)
+    except (Refusal, OSError):
+        return None
+
+
 def mounts_of(node):
     # -r escapes blanks in mount points (\\x20), so one target per word.
     return sorted(set(run(["findmnt", "-rn", "-o", "TARGET", "--source", node],
@@ -314,14 +326,14 @@ def linux_parts(gpt, chosen, root_devs, mounts=mounts_of, fstab=None):
 
 
 def plan_alongside(gpt, chosen, layout, need, root="/", min_size=None, root_devs=None,
-                   mounts=mounts_of, fstab=None):
+                   mounts=mounts_of, fstab=None, crypt=None):
     """Find or make an unallocated gap of `need` bytes. Returns the plan's
     disk part: the gap, its predecessor and the Linux changes. Only free
     space before System Recovery that follows an Apple container or one of
     this installation's partitions counts (classify() has checked that
     System Recovery is the last partition)."""
     parts = gpt["parts"]
-    devs = root_devs if root_devs is not None else wd.root_devices(root)
+    devs = root_devs if root_devs is not None else wd.root_devices(root, crypt=crypt)
     recovery = parts[-1]["start"]
     roots = {os.path.realpath(d) for d in devs}
     ours = None
@@ -363,7 +375,16 @@ def plan_alongside(gpt, chosen, layout, need, root="/", min_size=None, root_devs
     gap_end = nxt["start"] // MIB * MIB
     shrink_by = -(-(end - (gap_end - need) // MIB * MIB) // MIB) * MIB
     new_size = rp["size"] - shrink_by
-    floor = (min_size if min_size is not None else btrfs_min_size(node, root)) + LINUX_MARGIN
+    # An encrypted root: the file system is on the volume, which starts after
+    # the LUKS header (`offset`) on the partition.
+    header = crypt["offset"] if crypt else 0
+    if crypt and (os.path.realpath(crypt["part"]) != node
+                  or header + crypt["length"] > rp["size"]):
+        raise Refusal(f"The encrypted root volume {crypt['name']} doesn't lie on {rp['node']} as "
+                      "expected. Use --replace, or free space by hand.")
+    fs_node = crypt["node"] if crypt else node
+    floor = ((min_size if min_size is not None else btrfs_min_size(fs_node, root)) + header
+             + LINUX_MARGIN)
     if new_size < floor:
         raise Refusal(f"Linux needs at least {gb(floor)} ({gb(floor - LINUX_MARGIN)} in use + "
                       f"{gb(LINUX_MARGIN)}); making {gb(need)} for macOS would leave it "
@@ -374,9 +395,13 @@ def plan_alongside(gpt, chosen, layout, need, root="/", min_size=None, root_devs
     if gap[1] < need:  # not reachable with the sizes above; never plan a short container
         raise Refusal(f"Shrinking {rp['node']} would leave {gb(gap[1])}; macOS {gb(need)} needs "
                       "more.")
-    return {"shrink": {"node": rp["node"], "uuid": rp["uuid"], "from": rp["size"],
-                       "to": new_size},
-            "gap": gap, "predecessor": rp}
+    change = {"node": rp["node"], "uuid": rp["uuid"], "from": rp["size"], "to": new_size}
+    if crypt:
+        # The file system ends where the smaller partition will; the open
+        # volume keeps its size until the restart and is never written past it.
+        change["crypt"] = {"node": crypt["node"], "name": crypt["name"], "offset": header,
+                           "fs": (new_size - header) // 4096 * 4096}
+    return {"shrink": change, "gap": gap, "predecessor": rp}
 
 
 def plan_replace(gpt, chosen, layout, need, root_devs, mounts=mounts_of, fstab=None):
@@ -384,13 +409,13 @@ def plan_replace(gpt, chosen, layout, need, root_devs, mounts=mounts_of, fstab=N
     next to them, give macOS one gap."""
     lp = linux_parts(gpt, chosen, root_devs, mounts, fstab)
     if not lp:
-        raise Refusal("No Aurora Linux partitions were found.")
+        raise Refusal(f"No {PRODUCT} Linux partitions were found.")
     gone = {p["uuid"] for p in lp}
     parts = gpt["parts"]
     idx = [i for i, p in enumerate(parts) if p["uuid"] in gone]
     if idx != list(range(idx[0], idx[-1] + 1)):
         between = [parts[i]["node"] for i in range(idx[0], idx[-1] + 1) if i not in idx]
-        raise Refusal("Aurora's Linux partitions aren't next to each other (in between: "
+        raise Refusal(f"{PRODUCT}'s Linux partitions aren't next to each other (in between: "
                       f"{', '.join(between)}, which isn't this installation's), so deleting them "
                       "wouldn't give one gap.")
     pred = parts[idx[0] - 1]
@@ -398,10 +423,10 @@ def plan_replace(gpt, chosen, layout, need, root_devs, mounts=mounts_of, fstab=N
     start = pred["start"] + pred["size"]
     end = nxt["start"] if nxt else gpt["last"]
     if pred["type"] not in (wd.APFS, wd.ISC):
-        raise Refusal(f"The partition before Aurora's ({pred['node']}) isn't an Apple container.")
+        raise Refusal(f"The partition before {PRODUCT}'s ({pred['node']}) isn't an Apple container.")
     gap = align_gap(start, end - start)
     if gap[1] < need:
-        raise Refusal(f"Aurora's partitions free {gb(gap[1])}; macOS {gb(need)} needs more.")
+        raise Refusal(f"{PRODUCT}'s partitions free {gb(gap[1])}; macOS {gb(need)} needs more.")
     return {"delete": lp, "gap": gap, "predecessor": pred}
 
 
@@ -418,7 +443,7 @@ def owner_of(layout, chosen, owner=None):
 
 
 def make_plan(installer, board, chosen, gpt, layout, mode, owner_state, size=None,
-              root="/", min_size=None, root_devs=None, mounts=mounts_of, fstab=None):
+              root="/", min_size=None, root_devs=None, mounts=mounts_of, fstab=None, crypt=None):
     need = needed_bytes(installer)
     if size:
         if size < need:
@@ -426,11 +451,11 @@ def make_plan(installer, board, chosen, gpt, layout, mode, owner_state, size=Non
                           f"({gb(need)}).")
         need = size
     if mode == "replace":
-        devs = root_devs if root_devs is not None else wd.root_devices(root)
+        devs = root_devs if root_devs is not None else wd.root_devices(root, crypt=crypt)
         disk = plan_replace(gpt, chosen, layout, need, devs, mounts, fstab)
     else:
         disk = plan_alongside(gpt, chosen, layout, need, root, min_size, root_devs, mounts,
-                              fstab)
+                              fstab, crypt)
     if owner_state.get("account") and owner_state.get("problem") and not layout["macos"]:
         raise Refusal(
             f"This Mac has no macOS, and this installation's recovery account can't approve a new "
@@ -439,7 +464,7 @@ def make_plan(installer, board, chosen, gpt, layout, mode, owner_state, size=Non
         raise Refusal(
             "This Mac has no macOS and this installation has no recovery account, so nobody can "
             "approve a new macOS's startup policy. Create the recovery account first (in "
-            "Aurora's Recovery: Aurora Installer -> Utilities -> Create Recovery Account...), or "
+            f"{PRODUCT}'s Recovery: {PRODUCT} Installer -> Utilities -> Create Recovery Account...), or "
             "use the second-computer restore: `aurora-restore dfu-help`.")
     container = disk["gap"][1] if mode == "replace" or not size else need
     label = f"macOS {installer['version']}"
@@ -485,8 +510,8 @@ def digest(plan):
 
 def phrase(plan):
     v = plan["installer"]["version"]
-    return (f"replace Aurora with macOS {v}" if plan["mode"] == "replace"
-            else f"install macOS {v} alongside Aurora")
+    return (f"replace {PRODUCT} with macOS {v}" if plan["mode"] == "replace"
+            else f"install macOS {v} alongside {PRODUCT}")
 
 
 def native_routes(chosen):
@@ -497,7 +522,7 @@ def native_routes(chosen):
     firmware (chosen/aurora,system-fw-version) and can't install below it."""
     out = []
     for key, name, how in (
-            ("os_fw", "Aurora's Recovery",
+            ("os_fw", OWN_RECOVERY,
              "shut down, press and hold the power button until “Loading startup options”, "
              "choose Options"),
             ("system_fw", "System Recovery",
@@ -527,24 +552,28 @@ def plan_text(plan):
     if plan["macos"]:
         L.append(f"Note: macOS “{plan['macos']}” is already on this disk; it stays.")
     L.append("")
-    L.append("IN AURORA, NOW:")
+    L.append(f"IN {PRODUCT.upper()}, NOW:")
     if plan["shrink"]:
         s = plan["shrink"]
         L.append(f"  1. Shrink the btrfs root file system and its partition {s['node']} from "
                  f"{gb(s['from'])} to {gb(s['to'])} (online; files are kept).")
+        if s.get("crypt"):
+            L.append(f"     The root is encrypted: the file system inside {s['crypt']['name']} is "
+                     "shrunk and the partition table is changed on disk. The open volume keeps "
+                     "its size until this Mac restarts; no passphrase is asked.")
         n = 2
     else:
         n = 1
         if plan["mode"] == "alongside":
             L.append("  (no change to Linux: the disk already has the free space)")
-    L.append(f"  {n}. Write {REQUEST_DIR}/request.json and restore.sh to Aurora's EFI partition "
+    L.append(f"  {n}. Write {REQUEST_DIR}/request.json and restore.sh to {PRODUCT}'s EFI partition "
              f"({plan['espUUID']}).")
     L.append("")
     L.append("IN RECOVERY, AFTER YOU RESTART INTO IT:")
     L.append("  1. Check every partition is still as planned; otherwise stop with no change.")
     k = 2
     if plan["mode"] == "replace":
-        L.append(f"  {k}. DELETE Aurora's Linux partitions, with all their data (the EFI partition, "
+        L.append(f"  {k}. DELETE {PRODUCT}'s Linux partitions, with all their data (the EFI partition, "
                  "which holds this script, last):")
         for p in plan["delete"]:
             what = ", ".join(p["mounts"]) or ("EFI" if p["uuid"] == plan["espUUID"] else "")
@@ -561,10 +590,10 @@ def plan_text(plan):
     L.append(f"  {k + 2}. Apple's installer installs macOS {i['version']}; it asks for "
              + (f"the machine owner ({plan['owner']}) " if plan["owner"] else "a machine owner ")
              + "to approve the new startup disk.")
-    aurora = next((r for r in plan.get("routes", []) if r["name"] == "Aurora's Recovery"), None)
+    aurora = next((r for r in plan.get("routes", []) if r["name"] == OWN_RECOVERY), None)
     if aurora and vkey(i["version"])[0] > vkey(aurora["version"])[0]:
         L.append("")
-        L.append(f"UNPROVEN: macOS {i['version']} is newer than Aurora's Recovery "
+        L.append(f"UNPROVEN: macOS {i['version']} is newer than {PRODUCT}'s Recovery "
                  f"({aurora['version']}), where the script runs. Apple's installer app may need a "
                  "newer Recovery to start; if it refuses, the container is left with the installer "
                  "in it: use System Recovery instead (shut down, press and release the power "
@@ -572,7 +601,7 @@ def plan_text(plan):
                  f"sh \"/Volumes/{plan['label']}/.aurora-restore/restore.sh\" (it resumes).")
     if aurora and vkey(i["version"]) < vkey(aurora["version"]):
         L.append("")
-        L.append(f"UNPROVEN: macOS {i['version']} is older than Aurora's Recovery "
+        L.append(f"UNPROVEN: macOS {i['version']} is older than {PRODUCT}'s Recovery "
                  f"({aurora['version']}), where the script runs. Apple's installer may refuse an older macOS there; if it "
                  "does, it stops before installing and the new container holds only the download "
                  "(delete it in Disk Utility).")
@@ -592,7 +621,7 @@ def plan_text(plan):
         if p["uuid"] in gone:
             continue
         if p["uuid"] == plan.get("own"):
-            what = "Aurora's startup container (its boot stub and Aurora's Recovery)"
+            what = f"{PRODUCT}'s startup container (its boot stub and {PRODUCT}'s Recovery)"
             if plan["mode"] == "replace":
                 what += (": it stays because the script runs from its Recovery. With Linux gone "
                          "it starts nothing; once the new macOS works, delete it in Disk Utility "
@@ -707,7 +736,7 @@ def recovery_script(plan):
     pred_end = plan["predecessor"]["start"] + plan["predecessor"]["size"]
     return f"""#!/bin/sh
 # aurora-restore {plan['digest']}: install macOS {i['version']} ({i['build']}).
-# Written by aurora-restore in Aurora; run in this Mac's Recovery (Terminal).
+# Written by aurora-restore in {PRODUCT}; run in this Mac's Recovery (Terminal).
 # Every value is fixed here; nothing is read from elsewhere.
 set -eu
 MODE={q(plan['mode'])}
@@ -820,7 +849,7 @@ if [ $RESUME = 0 ] && [ "$n" = $((want + 1)) ] && [ "$PRESENT" = 0 ] && [ -d "$V
     die "$VOL exists but this script didn't record it (stopped right after creating it?). If it is empty, delete it in Disk Utility, then $(rerun)"
 fi
 if [ $RESUME = 0 ] && [ -e "$VOL" ]; then
-    die "$VOL already exists (another drive or volume named “$LABEL”?): eject or rename it, then $(rerun)"
+    die "$VOL already exists (another drive or volume named “${{LABEL}}”?): eject or rename it, then $(rerun)"
 fi
 mounted_here() {{ # the volume at $VOL is mounted there and is on the internal disk
     vinfo=$(diskutil info -plist "$VOL" 2>/dev/null) || return 1
@@ -898,9 +927,19 @@ else
         sleep 5
     done
     got=$(stat -f %z "$PKG")
-    [ "$got" = "$PKG_SIZE" ] || die "downloaded $got bytes, expected $PKG_SIZE; delete “$PKG” and $(rerun)"
+    [ "$got" = "$PKG_SIZE" ] || die "downloaded $got bytes, expected $PKG_SIZE; delete “${{PKG}}” and $(rerun)"
     say "installing the installer (Apple checks its signature)"
-    installer -pkg "$PKG" -target "$VOL" || die "Apple's installer refused the package. Only $VOL was changed; to undo, delete “$LABEL” in Disk Utility"
+    if ! installer -pkg "$PKG" -target "$VOL"; then
+        # Seen with 27.2.1 in System Recovery: the package installs the app, then its script
+        # copies the package to "${{VOL}}Applications/..." (no slash), which is Recovery's RAM
+        # disk and fills up. The app only lacks the package as SharedSupport.dmg: move it in.
+        app=$(ls -d "$VOL"/Applications/Install\\ macOS*.app 2>/dev/null | head -n 1)
+        [ -n "$app" ] || die "Apple's installer refused the package. Only $VOL was changed; to undo, delete “${{LABEL}}” in Disk Utility"
+        say "Apple's package didn't finish; putting it into $app"
+        [ ! -d "${{VOL}}Applications" ] || rm -rf "${{VOL:?}}Applications"
+        mkdir -p "$app/Contents/SharedSupport"
+        mv "$PKG" "$app/Contents/SharedSupport/SharedSupport.dmg"
+    fi
     APP=$(installed_app) || die "the installer app wasn't installed completely; $(rerun)"
     rm -f "$PKG"
 fi
@@ -914,12 +953,26 @@ if [ $UNATTENDED = 1 ]; then
     exec "$APP/Contents/Resources/startosinstall" --agreetolicense --volume "$VOL" \\
         ${{OWNER:+--user "$OWNER"}} --passprompt
 fi
-say "starting $APP: choose “$LABEL” as the disk"
+say "starting $APP: choose “${{LABEL}}” as the disk"
 for bin in "$APP"/Contents/MacOS/*; do
     [ -x "$bin" ] && exec "$bin"
 done
 die "couldn't start $APP"
 """
+
+
+def enter_recovery(plan):
+    """Step 2 of what `apply` prints: which Recovery to start. With no macOS
+    on the disk, the installation's own Recovery (one hold, Options) showed
+    “no volumes to recover” and no Terminal on the one Mac tried (J700AP,
+    27.2); System Recovery gave a Terminal there."""
+    if plan.get("macos"):
+        return ("  2. Press and hold the power button until “Loading startup options” appears, "
+                "choose Options,\n     then Continue (log in if asked).")
+    return ("  2. Press and release the power button, then at once press and hold it until "
+            "“Loading startup options”\n     appears: that starts System Recovery. (With no "
+            f"macOS on the disk, {PRODUCT}'s own Recovery, one\n     long hold and Options, "
+            "offers no Terminal. Never choose Erase Mac.)")
 
 
 def recovery_line(plan):
@@ -971,7 +1024,8 @@ def build(a):
                       "build; Apple usually refuses to install those. Add --older to try anyway.")
     state = owner_of(layout, chosen, a.owner_fn)
     plan = make_plan(inst, board, chosen, gpt, layout, "replace" if a.replace else "alongside",
-                     state, size=a.size, root=a.root, fstab=fstab_targets(a.fstab))
+                     state, size=a.size, root=a.root, fstab=fstab_targets(a.fstab),
+                     crypt=root_crypt(a.root))
     if not a.no_check:
         info = check_manifest(inst, board)
         print(f"Checked the installer on Apple's server: BuildManifest has {board} "
@@ -989,15 +1043,37 @@ def cmd_plan(a):
     return 0
 
 
+def require_dynamic_luks(node):
+    try:
+        metadata = json.loads(run(["cryptsetup", "luksDump", "--dump-json-metadata", node]))
+        segments = metadata["segments"]
+        segment = segments["0"]
+        if set(segments) == {"0"} and segment["type"] == "crypt" \
+                and segment["size"] == "dynamic":
+            return
+    except (Refusal, OSError, ValueError, KeyError, TypeError):
+        pass
+    raise Refusal(f"Couldn't verify that {node} is a LUKS2 partition with a single, dynamically "
+                  "sized encrypted segment. Nothing was shrunk. Use --replace, or free space "
+                  "by hand.")
+
+
 def shrink(plan, root):
     s = plan["shrink"]
-    devid = dev_id(s["node"], root)
-    run(["btrfs", "filesystem", "resize", f"{devid}:{s['to']}", root])
+    c = s.get("crypt")
+    if c:
+        require_dynamic_luks(s["node"])
+    devid = dev_id(c["node"] if c else s["node"], root)
+    run(["btrfs", "filesystem", "resize", f"{devid}:{c['fs'] if c else s['to']}", root])
     ss = plan["sector"]
     start = next(p["start"] for p in plan["partitions"] if p["uuid"] == s["uuid"])
     number = re.search(r"(\d+)$", s["node"]).group(1)
     run(["sfdisk", "--no-reread", "--no-tell-kernel", "-N", number, plan["disk"]],
         input=f"{start // ss},{s['to'] // ss}\n")
+    if c:
+        # The kernel keeps the old partition size under the open volume until
+        # the restart; apply checks the table on disk.
+        return
     run(["partx", "--update", "--nr", number, plan["disk"]])
     run(["udevadm", "settle"], check=False)
     got = int(run(["blockdev", "--getsize64", s["node"]]).strip())
@@ -1043,8 +1119,7 @@ def cmd_apply(a):
     print(f"""
 Ready. Now:
   1. Shut down this Mac.
-  2. Press and hold the power button until “Loading startup options” appears, choose Options,
-     then Continue (log in if asked).
+{enter_recovery(plan)}
   3. Join a network (Wi-Fi menu, top right), then Utilities -> Terminal and type:
 
        {recovery_line(plan)}
@@ -1054,9 +1129,9 @@ To undo before that: sudo aurora-restore cancel""")
     return 0
 
 
-def regrow_plan(gpt, root, root_devs=None):
+def regrow_plan(gpt, root, root_devs=None, crypt=None):
     """The btrfs root partition and the free space right after it."""
-    devs = root_devs if root_devs is not None else wd.root_devices(root)
+    devs = root_devs if root_devs is not None else wd.root_devices(root, crypt=crypt)
     if len(devs) != 1:
         raise Refusal("The root file system spans several partitions; grow it by hand.")
     node = os.path.realpath(devs[0])
@@ -1084,12 +1159,17 @@ def cmd_cancel(a):
     disk = a.disk or wd.disk_of(chosen["esp"])
     gpt = wd.read_gpt(disk)
     try:
-        rp, free = regrow_plan(gpt, a.root)
+        crypt = root_crypt(a.root)
+        rp, free = regrow_plan(gpt, a.root, crypt=crypt)
     except Refusal:
         if a.regrow:
             raise
         return 0  # the request is gone; the grow hint just doesn't apply here
     if free < GIB:
+        # An encrypted root whose partition was grown before the last restart:
+        # the volume follows the partition at unlock, the file system here.
+        if crypt and a.regrow and not a.dry_run:
+            return grow_fs(rp, rp["size"], crypt, a.root)
         return 0
     if not a.regrow:
         print(f"{gb(free)} after the root partition {rp['node']} is free; `aurora-restore cancel "
@@ -1109,17 +1189,35 @@ def cmd_cancel(a):
     if got != rp["size"] + free:
         raise Refusal(f"{rp['node']} is {got} bytes, expected {rp['size'] + free}; check "
                       f"`sfdisk -l {disk}`.")
-    run(["btrfs", "filesystem", "resize", f"{dev_id(rp['node'], a.root)}:max", a.root])
+    return grow_fs(rp, rp["size"] + free, root_crypt(a.root) if crypt else None, a.root)
+
+
+def crypt_reaches(crypt, part_size):
+    """Whether the open encrypted volume ends where its partition does."""
+    return crypt["length"] >= part_size - crypt["offset"] - MIB
+
+
+def grow_fs(rp, part_size, crypt, root):
+    """Grow the btrfs root to its device. An encrypted volume opened while its
+    partition was smaller only grows at the next unlock."""
+    if crypt and not crypt_reaches(crypt, part_size):
+        print(f"The partition {rp['node']} is {gb(part_size)} again. The encrypted volume "
+              f"{crypt['name']} was opened at its smaller size and follows at the next start: "
+              "restart, then run `sudo aurora-restore cancel --regrow` once more to grow the "
+              "file system.")
+        return 0
+    node = crypt["node"] if crypt else rp["node"]
+    run(["btrfs", "filesystem", "resize", f"{dev_id(node, root)}:max", root])
     print("Done.")
     return 0
 
 
 def cmd_dfu(a):
-    print("""Repair or restore from a second computer, over USB-C in DFU mode.
+    print(f"""Repair or restore from a second computer, over USB-C in DFU mode.
 
   REVIVE keeps your data: it reinstalls the Mac's firmware and recoveryOS (including System
   Recovery) and leaves the disk's partitions alone. Use it when Recovery itself is broken.
-  RESTORE ERASES THE WHOLE DISK, Aurora included, and installs the newest macOS and firmware.
+  RESTORE ERASES THE WHOLE DISK, {PRODUCT} included, and installs the newest macOS and firmware.
 
   * Another Mac: Apple's guide, https://support.apple.com/en-us/108900 (Finder or Apple
     Configurator: "Revive" or "Restore").
@@ -1132,6 +1230,124 @@ def cmd_dfu(a):
         idevicerestore --restore-mode UniversalMac_<version>_<build>_Restore.ipsw          (revive; not yet tried from Linux)
         idevicerestore --erase --restore-mode UniversalMac_<version>_<build>_Restore.ipsw  (restore; proven 2026-11)
 """)
+    return 0
+
+
+def media_source(a, inst):
+    """The package to read: Apple's, or a local copy whose table of contents
+    is checked against Apple's (same digest = same members)."""
+    import apple_remote as R
+    import installer_media as im
+
+    remote = R.HTTPFile(inst["url"])
+    if remote.size != inst["size"]:
+        raise Refusal(f"Apple's server reports {remote.size} bytes for the installer, the catalog "
+                      f"{inst['size']}.")
+    if not a.pkg:
+        return remote, im.xar_toc(remote)
+    local = im.LocalFile(a.pkg)
+    toc = im.xar_toc(local)
+    if toc[None] != im.xar_toc(remote)[None]:
+        raise Refusal(f"{a.pkg} isn't Apple's InstallAssistant.pkg for {inst['version']} "
+                      f"({inst['build']}): its table of contents differs from the one on Apple's "
+                      "server.")
+    return local, toc
+
+
+def cmd_media(a):
+    import apple_remote as R
+    import installer_media as im
+
+    board = a.target
+    if not board:
+        try:
+            board = read_board(a.dt)
+        except Refusal:
+            raise Refusal("This computer isn't an Apple silicon Mac: name the Mac the disk is for "
+                          "with --for <board> (e.g. --for J700AP; `cat /proc/device-tree/compatible` "
+                          "on that Mac shows apple,j700 -> J700AP).") from None
+    cat = load_catalog(a.refresh, cache=a.cache)
+    inst = pick(cat["installers"], board, a.version)
+    if not inst["current"] and not a.older:
+        raise Refusal(f"{inst['version']} ({inst['build']}) is not the newest {vkey(inst['version'])[0]}.x "
+                      "build; Apple usually refuses to install those. Add --older to try anyway.")
+    try:
+        f, toc = media_source(a, inst)
+        payload = im.read_member(f, toc["Payload"], "Payload")
+    except (R.RemoteError, OSError) as e:
+        raise Refusal(f"Couldn't read the installer package: {e}") from e
+    app, entries = im.app_entries(im.cpio_odc(im.pbzx(payload)))
+    app_bytes = sum(len(e[5]) for e in entries)
+    boot = im.boot_files(f)
+    info = im.media_info(boot, board, inst["build"])
+    need = im.needed(toc, app_bytes, getattr(f, "size", 0))
+    shared = toc["SharedSupport.dmg"]
+    print(f"Installer: {inst['title']} {info['version']} ({info['build']}) for {board} "
+          f"(its BuildManifest lists {info['boards']} Macs).")
+    print(f"  {app}: {app_bytes / 1e6:.0f} MB from the package's Payload, plus SharedSupport.dmg "
+          f"{wd.gb(shared['length'])} {'from ' + a.pkg if a.pkg else 'downloaded from Apple'}.")
+    print(f"  Needs a USB disk of at least {wd.gb(need)} (a 32 GB stick).")
+    if not a.device:
+        print("\nTo write it: sudo aurora-restore media " + a.version
+              + (f" --for {board}" if a.target else "") + " --device /dev/sdX")
+        return 0
+    dev = im.check_device(a.device, need, im.system_disks())
+    (es, el), (hs, hl) = im.layout(dev["size"])
+    ident = dev["ident"]
+    print(f"\nDisk {dev['node']}: {dev['model'] or 'no model name'}"
+          f"{', serial ' + ident['serial'] if ident['serial'] else ''}, {wd.gb(dev['size'])}. "
+          "EVERYTHING ON IT IS ERASED:")
+    for p in dev["parts"] or ["(no partitions)"]:
+        print(f"    {p}")
+    print(f"  New layout: GPT; EFI System Partition FAT32 200 MiB; HFS+ \"{app[:-4]}\" "
+          f"{wd.gb(hl * 512)}.")
+    print("  On the HFS+ volume: the app with SharedSupport.dmg, .IAPhysicalMedia, the update's "
+          "SystemVersion/PlatformSupport/BuildManifest plists, blessed System/Library/CoreServices.")
+    problems = []
+    if os.geteuid() != 0:
+        problems.append("run it as root (sudo)")
+    mkfs = im.find_tool("mkfs.hfsplus")
+    if not mkfs:
+        problems.append("mkfs.hfsplus is missing: install hfsplus-tools (Fedora) or hfsprogs "
+                        "(Arch, Debian, Ubuntu)")
+    if not im.find_tool("mkfs.vfat"):
+        problems.append("mkfs.vfat is missing: install dosfstools")
+    if os.geteuid() == 0:
+        why = im.hfsplus_ready()
+        if why:
+            problems.append(why)
+    if a.dry_run:
+        for p in problems:
+            print(f"  Before writing: {p}.")
+        print("\nDry run: nothing was changed.")
+        return 0
+    if problems:
+        raise Refusal("Can't write the disk: " + "; ".join(problems) + ". Nothing was changed.")
+    want = f"erase {os.path.basename(dev['node'])}"
+    print(f"\nType \"{want}\" to continue:")
+    if input("> ").strip() != want:
+        print("Not confirmed; nothing was changed.")
+        return 1
+    again = im.check_device(a.device, need, im.system_disks())
+    if (again["node"], again["size"], again["parts"], again["ident"]) != \
+            (dev["node"], dev["size"], dev["parts"], dev["ident"]):
+        raise Refusal(f"{a.device} is not the disk that was shown (or it changed); nothing was "
+                      "changed. Run it again.")
+    t0 = time.monotonic()
+    res = im.write_media(dev, f, toc, app, entries, boot, info,
+                         verify=not a.no_verify, mkfs=mkfs)
+    print(f"""
+Done in {(time.monotonic() - t0) / 60:.0f} min: {res['volume']} is "{res['name']}". Eject it with
+  udisksctl power-off -b {dev['node']}
+Then, on the target Mac:
+  1. Plug the disk in and shut the Mac down.
+  2. Press and hold the power button until Startup Options appear, select "{res['name']}"
+     and continue.
+  3. The Mac boots into recoveryOS and launches the macOS {info['version']} installer (a full
+     macOS installer, not a firmware-only update; installing macOS requires space on the target
+     disk).
+  4. To boot back into Aurora afterwards, open Startup Options, select your Aurora system, hold
+     the Option key and choose "Always Use" so it stays the default.""")
     return 0
 
 
@@ -1161,7 +1377,7 @@ def main(argv=None, owner_fn=None):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("version", help="e.g. 27.2.1, 26 (newest 26.x) or a build like 26B131")
         s.add_argument("--replace", action="store_true",
-                       help="delete Aurora's Linux partitions in Recovery and give macOS that space")
+                       help=f"delete {PRODUCT}'s Linux partitions in Recovery and give macOS that space")
         s.add_argument("--size", type=size_arg, help="size of the macOS container (alongside)")
         s.add_argument("--older", action="store_true", help="allow an older build")
         s.add_argument("--no-check", action="store_true", help=argparse.SUPPRESS)
@@ -1175,11 +1391,20 @@ def main(argv=None, owner_fn=None):
                    help="also give the free space after the root partition back to Linux")
     s.add_argument("--dry-run", action="store_true")
     sub.add_parser("dfu-help", help="restore from a second computer (erases everything)")
+    s = sub.add_parser("media", help="write a bootable macOS installer USB disk")
+    s.add_argument("version", help="e.g. 27.2.1, 27 (newest 27.x) or a build like 26B131")
+    s.add_argument("--device", help="the USB disk to ERASE, e.g. /dev/sda (none: just check)")
+    s.add_argument("--for", dest="target", metavar="BOARD",
+                   help="the Mac it is for, e.g. J700AP (default: this Mac)")
+    s.add_argument("--pkg", help="a downloaded InstallAssistant.pkg instead of Apple's server")
+    s.add_argument("--older", action="store_true", help="allow an older build")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--no-verify", action="store_true", help="skip reading SharedSupport.dmg back")
     a = ap.parse_args(argv)
     a.owner_fn = owner_fn
     try:
         return {"list": cmd_list, "plan": cmd_plan, "apply": cmd_apply, "cancel": cmd_cancel,
-                "dfu-help": cmd_dfu}[a.cmd](a)
+                "dfu-help": cmd_dfu, "media": cmd_media}[a.cmd](a)
     except Refusal as e:
         print(f"aurora-restore: {e}", file=sys.stderr)
         return 2

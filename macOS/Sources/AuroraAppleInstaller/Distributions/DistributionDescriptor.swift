@@ -45,8 +45,6 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   public let title: String
   /// The name on the chooser's tile, which names the base distribution.
   public let shortTitle: String
-  /// One short fact under the tile's name, or nil.
-  public let tileSubtitle: String?
   /// The desktops in the order the chooser shows them.
   public let desktops: [DesktopDescriptor]
   /// The desktop preselected for a new installation.
@@ -61,7 +59,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   public let capabilities: Capabilities
   public let availability: Availability
   /// A few words under the name in the chooser's list ("Rolling, hands
-  /// on"), or nil for `tileSubtitle`.
+  /// on"), or nil.
   public let summary: String?
   /// One or two sentences when the chooser features this entry as its hero
   /// card, or nil.
@@ -80,7 +78,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   /// empty; the registry tests check every entry.
   public init(
     distribution: AuroraDistribution, title: String, shortTitle: String,
-    tileSubtitle: String? = nil, desktops: [DesktopDescriptor],
+    desktops: [DesktopDescriptor],
     defaultDesktop: AuroraDesktop? = nil, noticeMarkdown: String,
     legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
     capabilities: Capabilities = [.desktopChoice], availability: Availability,
@@ -90,7 +88,6 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     self.distribution = distribution
     self.title = title
     self.shortTitle = shortTitle
-    self.tileSubtitle = tileSubtitle
     self.desktops = desktops
     self.defaultDesktop = defaultDesktop ?? desktops[0].desktop
     self.noticeMarkdown = noticeMarkdown

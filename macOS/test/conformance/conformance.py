@@ -31,6 +31,7 @@ import subprocess
 import time
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -40,10 +41,11 @@ HERE = Path(__file__).resolve().parent
 MACOS = HERE.parents[1]
 REPO = MACOS.parent
 DISTROS = {'fedora': 'fedora-aurora', 'arch': 'alarm-aurora', 'nixos': 'nixos-aurora'}
-ALL_DISTROS = dict(DISTROS, omarchy='omarchy-aurora', debian='debian-aurora')
+ALL_DISTROS = dict(DISTROS, omarchy='omarchy-aurora', debian='debian-aurora', ubuntu='ubuntu-aurora')
 DESKTOPS = ('gnome', 'kde', 'minimal')
 DESKTOPS_BY_DISTRO = {distro: DESKTOPS for distro in DISTROS}
 DESKTOPS_BY_DISTRO['debian'] = DESKTOPS
+DESKTOPS_BY_DISTRO['ubuntu'] = ('gnome', 'minimal')
 DESKTOPS_BY_DISTRO['omarchy'] = ('hyprland',)
 MODES = ('fresh', 'side-by-side')
 
@@ -72,6 +74,19 @@ TRUST_ROOT_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
 
 # ---------------------------------------------------------------- pins
 
+def stage2_pin(workflow, gitlink):
+    """Use the gitlink for a shared checkout. An independent checkout needs a full SHA."""
+    if 'aura-stage2' not in workflow and 'repository: aurora-silicon/aura' not in workflow:
+        return gitlink
+    checkouts = re.split(r'(?m)^\s*- uses: actions/checkout@', workflow)[1:]
+    matches = [step for step in checkouts if re.search(r'(?m)^\s*path: aura-stage2\s*$', step)]
+    if len(matches) == 1 and re.search(r'(?m)^\s*repository: aurora-silicon/aura\s*$', matches[0]):
+        refs = re.findall(r'(?m)^\s*ref: (\S+)\s*$', matches[0])
+        if len(refs) == 1 and re.fullmatch('[0-9a-f]{40}', refs[0]):
+            return refs[0]
+    raise ValueError('Expected a pinned aura-stage2 checkout')
+
+
 def installer_pins():
     """The pins this installer tree ships: the aura submodule and U-Boot ref."""
     aura = subprocess.run(['git', '-C', str(REPO), 'ls-tree', 'HEAD', 'aura'], capture_output=True,
@@ -79,7 +94,8 @@ def installer_pins():
     workflow = (REPO / '.github/workflows/uefi-only-build.yaml').read_text()
     uboot = re.search(r'repository:\s*aurora-silicon/u-boot\s*\n(?:.*\n){0,3}?\s*ref:\s*([0-9a-f]{40})', workflow)
     label = re.search(r'Aurora U-Boot (\S+)', workflow)
-    return {'aura': aura[2] if len(aura) > 2 else None,
+    gitlink = aura[2] if len(aura) > 2 else None
+    return {'aura': gitlink, 'aura_stage2': stage2_pin(workflow, gitlink),
             'u_boot': uboot.group(1) if uboot else None,
             'u_boot_label': label.group(1) if label else None}
 
@@ -90,7 +106,7 @@ def aura_label(version, commit, cache):
     return aura_labels(version, commit, cache)[0]
 
 
-def aura_labels(version, commit, cache):
+def aura_labels(version, commit, cache, *, stage2=False):
     """Every version marker an aura build of `commit` may carry, preferred name
     first. A tagged commit built with AURA_VERSION_TAG says VERSION; the distro
     packages build the release tarball without it and say VERSION-g<8 hex>, so
@@ -98,9 +114,29 @@ def aura_labels(version, commit, cache):
     tags = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/tags?per_page=100', cache,
                             github_headers()))
     described = '%s-g%s' % (version, commit[:8])
-    if any(t['name'] == 'v' + version and t['commit']['sha'] == commit for t in tags):
-        return [version, described]
-    return [described]
+    names = [tag['name'] for tag in tags if tag['commit']['sha'] == commit]
+    labels = [version, described] if 'v' + version in names else [described]
+    if stage2:
+        # Stage 2 patch releases keep the base VERSION in the source tree.
+        # Accept only a numeric patch tag on the exact pinned commit.
+        patch = re.compile('v' + re.escape(version) + r'\.[0-9]+')
+        for name in names:
+            if patch.fullmatch(name):
+                # Debian appends the pinned short commit to the upstream package version.
+                labels.extend((name[1:], '%s-g%s' % (name[1:], commit[:8])))
+    return labels
+
+
+def stage2_aura_labels(version, commit, cache, base, base_labels):
+    """A full checkout, as used by ALARM, also records the distance from the release."""
+    labels = aura_labels(version, commit, cache, stage2=True)
+    if base != commit and version in base_labels:
+        comparison = json.loads(fetch('https://api.github.com/repos/aurora-silicon/aura/compare/%s...%s' %
+                                      (base, commit), cache, github_headers()))
+        count = comparison.get('ahead_by', 0)
+        if comparison['status'] == 'ahead' and comparison['behind_by'] == 0 and count > 0:
+            labels.append('%s-%d-g%s' % (version, count, commit[:8]))
+    return labels
 
 
 def is_pinned_aura(marker, labels):
@@ -109,11 +145,7 @@ def is_pinned_aura(marker, labels):
 
 
 def distro_sources(path):
-    data = json.loads((Path(path) / 'sources.json').read_text())
-    uboot = data.get('uboot-aurora') or data.get('uboot-asahi') or {}
-    return {'aura': data.get('aura', {}).get('commit'), 'aura_version': data.get('aura', {}).get('version'),
-            'u_boot': uboot.get('commit'), 'kernel': data.get('kernel-aurora', {}).get('commit'),
-            'kernel_repository': data.get('kernel-aurora', {}).get('repository')}
+    return distro_sources_from(json.loads((Path(path) / 'sources.json').read_text()))
 
 
 def published_sources(repo, sha, cache):
@@ -229,6 +261,20 @@ class RemoteZip:
 
 # ---------------------------------------------------------------- catalogs
 
+def shared_model(models, profile):
+    """A single archive and metadata file can represent only matching enabled models."""
+    enabled = [m for m in models if m['status'] == 'enabled']
+    if not enabled:
+        raise ValueError('%s: no enabled models' % profile)
+    first = enabled[0]
+    for model in enabled[1:]:
+        for key in ('payloadArtifact', 'payloadDigest', 'metadataArtifact', 'metadataDigest', 'evidenceRevision'):
+            if model.get(key) != first.get(key):
+                raise ValueError('%s: cannot share %s between %s and %s' % (
+                    profile, key, first['deviceIdentifier'], model['deviceIdentifier']))
+    return first
+
+
 def load_catalog(base, profile, cache, trust_root=None):
     """Fetch and authenticate a profile's signed catalog with the app's trust root
     (or, for a simulated catalog set, the root named by --trust-root)."""
@@ -332,22 +378,30 @@ def synthetic_disk():
 
 def stage2_contents(data):
     """The aura version marker, device trees and U-Boot carried by a Stage 2 file."""
-    end = data.rfind(b'STACKBOT') + 8
+    marker = data.rfind(b'STACKBOT')
+    if marker < 0:
+        raise ValueError('missing Stage 2 STACKBOT marker')
+    end = marker + 8
     version = set(m.decode() for m in re.findall(rb'##(?:aura|m1n1)_ver##[ -~]*', data[:end]))
     trees, uboot, position = [], None, end
     while 0 < position < len(data):
         if data[position:position + 2] == b'\x1f\x8b':
             stream = zlib.decompressobj(16 + 15)
-            blob = stream.decompress(data[position:])
+            try:
+                blob = stream.decompress(data[position:])
+            except zlib.error as error:
+                raise ValueError('invalid Stage 2 gzip member') from error
+            if not stream.eof:
+                raise ValueError('truncated Stage 2 gzip member')
             used = len(data) - position - len(stream.unused_data)
             if blob[:4] == b'\xd0\x0d\xfe\xed':
-                trees.append(fdt_root(blob))
+                trees.append(fdt_root(blob[:fdt_size(blob, 0)]))
             elif blob[0x38:0x3c] == b'ARM\x64':
                 found = re.search(rb'U-Boot (20[0-9.]+[-+a-z0-9]*)', blob)
                 uboot = found.group(1).decode() if found else 'unlabelled'
             position += used
         elif data[position:position + 4] == b'\xd0\x0d\xfe\xed':
-            size = int.from_bytes(data[position + 4:position + 8], 'big')
+            size = fdt_size(data, position)
             trees.append(fdt_root(data[position:position + size]))
             position += size
         elif data[position:position + 1] == b'\0':
@@ -357,29 +411,67 @@ def stage2_contents(data):
     return {'versions': sorted(version), 'device_trees': trees, 'u_boot': uboot}
 
 
+def check_uefi_archive(path, supported):
+    """Verify the actual ZIP member. Several device trees may serve the same board."""
+    with zipfile.ZipFile(path) as archive:
+        data = archive.read('esp/m1n1/boot.bin')
+    contents = stage2_contents(data)
+    if not contents['versions'] or not contents['u_boot']:
+        raise ValueError('UEFI archive lacks Aura or U-Boot')
+    boards = {tree.get('compatible') for tree in contents['device_trees']}
+    missing = set(supported) - boards
+    if missing:
+        raise ValueError('UEFI archive lacks device trees for ' + ', '.join(sorted(missing)))
+
+
+def fdt_size(data, offset):
+    size = int.from_bytes(data[offset + 4:offset + 8], 'big')
+    # The root parser needs at least the first four header fields.
+    if size < 16 or size > len(data) - offset:
+        raise ValueError('invalid Stage 2 device tree length')
+    return size
+
+
 def fdt_root(blob):
     structure, strings = int.from_bytes(blob[8:12], 'big'), int.from_bytes(blob[12:16], 'big')
+    # FDT v17 added size_dt_struct. Older trees end the block before strings.
+    end = strings
+    version = int.from_bytes(blob[20:24], 'big')
+    if version >= 17:
+        end = structure + int.from_bytes(blob[36:40], 'big')
+    if not structure < end <= strings <= len(blob):
+        raise ValueError('invalid device tree structure length')
+    strings_end = strings + int.from_bytes(blob[32:36], 'big') if version >= 3 else len(blob)
+    if strings_end > len(blob):
+        raise ValueError('invalid device tree strings length')
     position, depth, props = structure, 0, {}
-    while position < len(blob):
+    while position + 4 <= end:
         token = int.from_bytes(blob[position:position + 4], 'big')
         position += 4
         if token == 1:
-            position = (blob.index(b'\0', position) + 4) & ~3
+            position = (blob.index(b'\0', position, end) + 4) & ~3
             depth += 1
         elif token == 2:
             depth -= 1
             if depth == 0:
-                break
+                return props
         elif token == 3:
+            if position + 8 > end:
+                raise ValueError('truncated device tree property header')
             length, name = struct.unpack('>II', blob[position:position + 8])
+            if position + 8 + length > end:
+                raise ValueError('invalid device tree property length')
             position += 8
-            key = blob[strings + name:blob.index(b'\0', strings + name)].decode()
+            terminator = blob.find(b'\0', strings + name, strings_end)
+            if terminator < 0:
+                raise ValueError('invalid device tree property name')
+            key = blob[strings + name:terminator].decode()
             if depth == 1 and key in ('compatible', 'model'):
                 props[key] = blob[position:position + length].split(b'\0')[0].decode()
             position = (position + length + 3) & ~3
         elif token == 9:
             break
-    return props
+    raise ValueError('unterminated device tree root')
 
 
 def stage1_version(data):
@@ -430,12 +522,14 @@ def evaluate(machine, mode, distro, dry, context):
         return checks
 
     # 2. stub firmware selection
-    fw = sample.get('firmware')
-    checks.append(check('stub firmware', fw is not None,
-                        'selects macOS %s stub (%d B container) from %s' % (fw['version'], fw['stub_bytes'], fw['source_url'])
-                        if fw else 'no stub firmware: %s' % sample.get('firmware_error')))
-    if not fw:
+    missing = ['%s: no stub firmware: %s' % (d, result.get('firmware_error'))
+               for d, result in dry.items() if not result.get('firmware')]
+    if missing:
+        checks.append(check('stub firmware', False, '; '.join(missing)))
         return checks
+    fw = sample['firmware']
+    checks.append(check('stub firmware', True, 'selects macOS %s stub (%d B container) from %s' % (
+        fw['version'], fw['stub_bytes'], fw['source_url'])))
 
     # 3. Stage 1: filled by the installer, the pinned aura, and within iBoot's known limits
     problems, notes, published = [], [], []
@@ -473,6 +567,8 @@ def evaluate(machine, mode, distro, dry, context):
         checks.append(caution)
 
     # 4. Stage 2 composition for this board
+    pins = context['pins']
+    stage2_labels = pins.get('aura_stage2_labels', pins['aura_labels'])
     problems, published, notes2 = [], [], set()
     for desktop in desktops:
         chain, payload = dry[desktop].get('boot_chain'), profiles[desktop]['payload']
@@ -492,31 +588,41 @@ def evaluate(machine, mode, distro, dry, context):
             notes2.add('%s carries %d %s trees; aura boots the last' % (desktop, len(trees), machine['device_identifier']))
         if not contents['u_boot']:
             problems.append('%s: Stage 2 carries no U-Boot' % desktop)
-        if not any(is_pinned_aura(v, context['pins']['aura_labels']) for v in contents['versions']):
+        if not any(is_pinned_aura(v, stage2_labels) for v in contents['versions']):
             published.append('%s %s with U-Boot %s' % (
                 desktop, ', '.join(v.split('##')[-1] for v in contents['versions']), contents['u_boot']))
     checks.append(check('stage2', not problems, '; '.join(problems) or
                         'board Stage 2 carries only %s device trees and U-Boot' % machine['device_identifier'] +
                         ''.join('; ' + n for n in sorted(notes2))))
     checks.append(check('published stage2', not published, 'payload Stage 2 is not aura %s: %s' % (
-        context['pins']['aura_label'], '; '.join(published)) if published else 'payload Stage 2 is aura ' +
-        context['pins']['aura_label'], scope='published'))
+        stage2_labels[0], '; '.join(published)) if published else 'payload Stage 2 is aura ' +
+        stage2_labels[0], scope='published'))
     if sample.get('uses_execute_window'):
-        checks.extend(confined_stage2_checks(machine, dry, profiles, context['pins']['aura_labels']))
+        checks.extend(confined_stage2_checks(machine, dry, profiles, stage2_labels))
 
     # 5. U-Boot and aura pins: the distro branch, and the published image's sources
-    branch, built = context['branches'][distro], context['built'][distro]
-    pins = context['pins']
-    for label, sources, scope in (('branch', branch, 'distro'), ('published image', built, 'published')):
+    stage2 = pins.get('aura_stage2', pins['aura'])
+    matched = 'Stage 1 %s, Stage 2 %s and U-Boot %s' % (pins['aura'][:12], stage2[:12], pins['u_boot'][:12])
+
+    def pin_problems(sources):
         if sources is None:
-            continue
+            return ['missing image source revision']
         problems = []
         if sources['u_boot'] != pins['u_boot']:
             problems.append('U-Boot %s, pin %s' % ((sources['u_boot'] or '?')[:12], pins['u_boot'][:12]))
-        if sources['aura'] != pins['aura']:
-            problems.append('aura %s, pin %s' % ((sources['aura'] or '?')[:12], pins['aura'][:12]))
-        checks.append(check(label + ' pins', not problems, '; '.join(problems) or 'aura %s and U-Boot %s' % (
-            pins['aura'][:12], pins['u_boot'][:12]), scope=scope))
+        stage1 = sources.get('aura_stage1', sources['aura'])
+        if stage1 != pins['aura']:
+            problems.append('Stage 1 %s, pin %s' % ((stage1 or '?')[:12], pins['aura'][:12]))
+        if sources['aura'] != stage2:
+            problems.append('Stage 2 %s, pin %s' % ((sources['aura'] or '?')[:12], stage2[:12]))
+        return problems
+
+    branch = context['branches'][distro]
+    if branch is not None:
+        problems = pin_problems(branch)
+        checks.append(check('branch pins', not problems, '; '.join(problems) or matched, scope='distro'))
+    problems = ['%s: %s' % (d, problem) for d in desktops for problem in pin_problems(profiles[d]['sources'])]
+    checks.append(check('published image pins', not problems, '; '.join(problems) or matched, scope='published'))
     parity = context['parity']
     lag = parity['lagging'].get(distro)
     checks.append(check('distro parity', not lag, lag or 'kernel, aura and U-Boot match the other distributions',
@@ -551,14 +657,22 @@ def evaluate(machine, mode, distro, dry, context):
         checks.append(check('plan', None, 'no disk capture for this machine (down); run collect-machine-profile.py when it is up',
                             'capture the disk read-only, then re-run'))
     else:
-        checks.append(plan_check(machine, mode, sample, fw))
+        # Desktop image sizes differ. A valid plan for one cannot cover the others.
+        plans = {d: plan_check(machine, mode, result, result['firmware']) for d, result in dry.items()}
+        failures = {d: p.get('reason', 'invalid extent') for d, p in plans.items() if not p['ok']}
+        plan = check('plan', not failures, '; '.join('%s: %s' % (d, p['detail']) for d, p in plans.items()))
+        plan['failed_desktops'] = failures
+        checks.append(plan)
 
     # 9. One True Recovery step
     expected = ['-nca'] if machine['device_identifier'] == 'apple,j700' else ['-nc']
     selection = (MACOS / 'Recovery/Sources/BootSelection.swift').read_text()
     enrollment, how = enrollment_check(selection, sample.get('uses_execute_window', False),
                                        [dry[d].get('boot_chain') or {} for d in desktops])
-    steps = [c.get('plan', {}).get('required_human_steps') for c in sample.get('candidates', [])]
+    # Every new installation pairs Stage 1 in 1TR. Repairing or reinstalling
+    # a recognized installation keeps its enrolled Stage 1 and needs no 1TR.
+    steps = [c.get('plan', {}).get('required_human_steps') for c in sample.get('candidates', [])
+             if c.get('kind') not in ('repair', 'reinstall')]
     fresh_steps = all(s is None or 'enterOneTrueRecovery' in s for s in steps)
     ok = sample['one_true_recovery_boot_policy'] == expected and enrollment and fresh_steps
     checks.append(check('1tr', ok, 'bputil %s -v <group>, %s' % (' '.join(sample['one_true_recovery_boot_policy']), how)
@@ -682,27 +796,46 @@ def plan_check(machine, mode, result, firmware):
     kinds = ('free', 'resize')
     candidates = [c for c in result['candidates'] if c['kind'] in kinds]
     planned = [c for c in candidates if 'plan' in c]
+    if not candidates:
+        return dict(check('plan', False, 'no free or resize candidates'), reason='no candidates')
+    for candidate in candidates:
+        if 'plan' not in candidate and candidate.get('insufficient_space') is not True:
+            detail = '%s %s: %s' % (candidate['kind'], candidate['source'], candidate.get('plan_error', 'missing plan'))
+            return dict(check('plan', False, detail), reason='planner error')
     if not planned:
         refused = '; '.join('%s %s: %s' % (c['kind'], c['source'], c.get('plan_error')) for c in candidates)
         a = macos['apfs']
         floor = min((c['minimum_install_bytes'] for c in candidates), default=0)
         short = (a['capacity'] - a['free']) + 38_000_000_000 + floor - a['capacity']
-        return check('plan', False, 'no space for a new install: ' + (refused or 'no free or shrinkable space') +
-                     container_summary(macos) + ('; free about %.1f GB more in macOS to fit the smallest install' % (
-                         short / 1e9) if short > 0 else ''))
-    best = max(planned, key=lambda c: (c['kind'] == 'free', c['plan']['length_bytes']))
-    plan = best['plan']
-    start, end = plan['offset_bytes'], plan['offset_bytes'] + plan['length_bytes']
+        refusal = check('plan', False, 'no space for a new install: ' + refused +
+                        container_summary(macos) + ('; free about %.1f GB more in macOS to fit the smallest install' % (
+                            short / 1e9) if short > 0 else ''))
+        refusal['reason'] = 'no plan'
+        return refusal
+    # Every offered plan must preserve the fixture partitions, including
+    # alternatives that lose the recommendation tie-break.
     kept = [p for p in parts if mode == 'side-by-side' or TYPE_NAMES[p['type']] in (
         'Apple_APFS_ISC', 'Apple_APFS_Recovery') or p is macos]
-    for part in kept:
-        lo, hi = part['offset'], part['offset'] + part['size']
-        if part is macos and best['kind'] == 'resize':
-            if start < lo + best['minimum_container_bytes'] or end != hi:
-                return check('plan', False, 'resize plan reaches into the kept macOS data')
-            continue
-        if start < hi and lo < end:
-            return check('plan', False, 'plan overlaps kept partition %d' % part['index'])
+    for candidate in planned:
+        plan = candidate['plan']
+        start = plan['offset_bytes']
+        end = start + plan['length_bytes']
+        source = candidate['source']
+        if not 0 <= start < end <= machine['disk']['size']:
+            return check('plan', False, '%s: invalid extent for this disk' % source)
+        if candidate['kind'] == 'resize':
+            minimum = macos['offset'] + candidate['minimum_container_bytes']
+            if start < minimum or end != macos['offset'] + macos['size']:
+                return check('plan', False, '%s: resize must use the removable end of macOS' % source)
+        for part in kept:
+            if part is macos and candidate['kind'] == 'resize':
+                continue
+            if start < part['offset'] + part['size'] and part['offset'] < end:
+                return check('plan', False, '%s: plan overlaps kept partition %d' % (source, part['index']))
+
+    best = max(planned, key=lambda c: (c['kind'] == 'free', c['plan']['length_bytes']))
+    plan = best['plan']
+    start = plan['offset_bytes']
     sizes = ', '.join('%s %.1f GB' % (p['name'], p['bytes'] / 1e9) for p in plan.get('os_partitions', []))
     room = best['length_bytes'] - (best['minimum_container_bytes'] if best['kind'] == 'resize' else 0)
     return check('plan', True, '%s %s: recommended %.1f GB of %.1f GB available, at %.1f GB (stub %.1f GB, %s); '
@@ -718,10 +851,14 @@ def container_summary(macos):
     return ' (macOS container %.1f GB, %.1f GB used; a resize keeps used + 38 GB)' % (a['capacity'] / 1e9, used / 1e9)
 
 
+def at_pin_checks(checks, strict_distro):
+    ignored = {'published'} if strict_distro else {'published', 'distro'}
+    return [c for c in checks if c.get('scope') not in ignored]
+
+
 def verdict(checks, at_pin=False, strict_distro=False):
     if at_pin:
-        ignored = {'published'} if strict_distro else {'published', 'distro'}
-        checks = [c for c in checks if c.get('scope') not in ignored]
+        checks = at_pin_checks(checks, strict_distro)
     if any(c['ok'] is False for c in checks):
         return 'FAIL'
     if any(c['ok'] is None for c in checks) or any(c['hardware'] for c in checks):
@@ -785,13 +922,13 @@ def stage1_caution_list():
     return manifest.get('stage1_caution', {})
 
 
-TIP_BRANCHES = (('aura', 'aura', 'main'), ('U-Boot', 'u-boot', 'aurora-wip'), ('kernel', 'linux', 'aurora-wip'))
+TIP_BRANCHES = (('aura', 'aura', 'main'), ('U-Boot', 'u-boot', 'main'), ('kernel', 'linux', 'aurora-wip'))
 
 
 def tip_lag(branches, pins):
     """How far each pin sits behind the branch it ships from. Read live (branch
     heads move), and reported beside the matrix rather than failing a cell."""
-    pinned = {'aura': pins['aura'], 'U-Boot': pins['u_boot'],
+    pinned = {'aura': pins['aura_stage2'], 'U-Boot': pins['u_boot'],
               'kernel': next((b['kernel'] for b in branches.values() if b and b.get('kernel')), None)}
     rows = []
     for label, repo, branch in TIP_BRANCHES:
@@ -846,10 +983,14 @@ def main():
     Path(args.cache).mkdir(parents=True, exist_ok=True)
     constraints = json.loads((HERE / 'fixtures/constraints.json').read_text())
     pins = installer_pins()
-    version = fetch('https://raw.githubusercontent.com/aurora-silicon/aura/%s/VERSION' % pins['aura'],
-                    args.cache).decode().strip()
-    pins['aura_labels'] = aura_labels(version, pins['aura'], args.cache)
+    def version(commit):
+        return fetch('https://raw.githubusercontent.com/aurora-silicon/aura/%s/VERSION' % commit,
+                     args.cache).decode().strip()
+
+    pins['aura_labels'] = aura_labels(version(pins['aura']), pins['aura'], args.cache)
     pins['aura_label'] = pins['aura_labels'][0]
+    pins['aura_stage2_labels'] = stage2_aura_labels(
+        version(pins['aura_stage2']), pins['aura_stage2'], args.cache, pins['aura'], pins['aura_labels'])
     if args.stage1:
         pins['stage1_bytes'] = Path(args.stage1).stat().st_size
     else:
@@ -868,10 +1009,10 @@ def main():
             profile = '%s-%s' % (distro, desktop)
             catalog, verified = load_catalog(args.catalogs, profile, args.cache, args.trust_root)
             enabled = {m['deviceIdentifier'] for m in catalog['models'] if m['status'] == 'enabled'}
-            model = next(m for m in catalog['models'] if m['status'] == 'enabled')
+            model = shared_model(catalog['models'], profile)
             artifact = model['payloadArtifact']
-            parts = [(p['sourceURL'], p['sizeBytes']) for p in artifact.get('parts') or []] or [
-                (artifact['sourceURL'], artifact['sizeBytes'])]
+            artifacts = payload_parts(model)
+            parts = [(p['sourceURL'], p['sizeBytes']) for p in artifacts]
             remote = RemoteZip(parts, args.cache)
             members = remote.members()
             metadata = fetch(model['metadataArtifact']['sourceURL'], args.cache)
@@ -892,33 +1033,32 @@ def main():
                 confined = {name: stage2_contents(z.read(name)) for name in z.namelist()
                             if CONFINED_MEMBER.fullmatch(name)}
             public_state = {url: (lambda r: True if r[0] and r[1] in (size, -1) else r)(public(url)) for url, size in parts}
-            digest = None
             if args.verify_digests:
-                verify_parts(profile, payload_parts(model), args.digests)
-            if args.digests:
-                results = [json.loads((Path(args.digests) / (p['fileName'] + '.result')).read_text())
-                           for p in payload_parts(model) if (Path(args.digests) / (p['fileName'] + '.result')).exists()]
-                if len(results) == len(payload_parts(model)):
-                    bad = [r['file'] for r in results if not r['ok']]
-                    digest = {'ok': not bad, 'detail': 'digest mismatch: ' + ', '.join(bad) if bad else 'all part digests match'}
+                verify_parts(profile, artifacts, args.digests)
+            digest = digest_summary(artifacts, args.digests) if args.digests else None
             source = model.get('evidenceRevision', '')
             run = re.search(r'(\d+)$', source)
             image = json.loads(fetch('https://api.github.com/repos/aurora-silicon/%s/actions/runs/%s' % (repo, run.group(1)),
                                      args.cache, github_headers())) if run else {}
+            sha = image.get('head_sha')
+            sources = distro_sources_from(published_sources(repo, sha, args.cache)) if sha else None
             profiles[distro][desktop] = {
                 'enabled': enabled, 'verified': verified, 'metadata': metadata, 'digest_id': model['payloadDigest'],
                 'archive': archive, 'payload': {'stage1_versions': stage1_version(stage1), 'stage2': stage2,
                                                 'confined_stage2': confined, 'public': public_state,
                                                 'digest': digest},
-                'image_source': image.get('head_sha'), 'payload_name': artifact['fileName'],
+                'image_source': sha, 'sources': sources, 'payload_name': artifact['fileName'],
             }
-        sha = profiles[distro][DESKTOPS_BY_DISTRO[distro][0]]['image_source']
-        built[distro] = distro_sources_from(published_sources(repo, sha, args.cache)) if sha else None
+        # The distro-wide fallback is valid only when the desktops agree.
+        values = [p['sources'] for p in profiles[distro].values()]
+        built[distro] = values[0] if all(v == values[0] for v in values) else None
+        if not branches[distro] and not built[distro]:
+            raise SystemExit('%s: no common image sources for kernel and parity checks; supply --distro' % distro)
         kernels[distro] = kernel_facts(distro, branches[distro] or built[distro], args.cache)
 
     parity = distro_parity({d: branches[d] or built[d] for d in distros}, args.cache)
     context = {'parity': parity, 'pins': pins, 'constraints': constraints, 'profiles': profiles, 'branches': branches,
-               'built': built, 'kernels': kernels, 'stage1_caution': stage1_caution_list()}
+               'kernels': kernels, 'stage1_caution': stage1_caution_list()}
     cells = []
     for machine in machines:
         for mode in MODES:
@@ -944,20 +1084,35 @@ def main():
     print(text)
     if not args.expect:
         return 1 if any(c['verdict'] == 'FAIL' for c in cells) else 0
-    return compare_expected(cells, json.loads(Path(args.expect).read_text()))
+    return compare_expected(cells, json.loads(Path(args.expect).read_text()), strict_distro=args.strict_distro_pins)
 
 
 RANK = {'PASS': 0, 'UNTESTED-ON-HW': 1, 'FAIL': 2}
 
 
-def compare_expected(cells, expected):
+def compare_expected(cells, expected, strict_distro=False):
     """Fail only on regressions against the recorded at-pin verdicts."""
     worse = []
     for cell in cells:
         key = '%s/%s/%s' % (cell['machine'], cell['mode'], cell['distro'])
-        want = expected['cells'].get(key, {}).get('verdict', 'PASS')
+        baseline = expected['cells'].get(key, {})
+        want = baseline.get('verdict', 'PASS')
         if RANK[cell['at_pin']] > RANK[want]:
             worse.append('%s: %s, expected %s' % (key, cell['at_pin'], want))
+        elif cell['at_pin'] == want == 'FAIL' and 'failing' in baseline:
+            # A known plan failure must not hide a new failure in another check.
+            failures = {c['check'] for c in at_pin_checks(cell['checks'], strict_distro) if c['ok'] is False}
+            unexpected = failures.difference(baseline['failing'])
+            if unexpected:
+                worse.append('%s: new failing checks: %s' % (key, ', '.join(sorted(unexpected))))
+            if 'plan' in failures and 'no_plan' in baseline:
+                plan = next(c for c in cell['checks'] if c['check'] == 'plan')
+                desktops = plan.get('failed_desktops')
+                if not desktops:
+                    worse.append('%s: missing desktop plan failures' % key)
+                for desktop, reason in (desktops or {}).items():
+                    if reason != 'no plan' or desktop not in baseline['no_plan']:
+                        worse.append('%s: %s: %s' % (key, desktop, reason))
         elif RANK[cell['at_pin']] < RANK[want]:
             print('improved: %s: %s, was %s; update fixtures/expected.json' % (key, cell['at_pin'], want))
     for line in worse:
@@ -969,16 +1124,71 @@ def payload_parts(model):
     """The files a payload is published as, each with the digest the catalog
     gives it. An unsplit payload is one file whose digest is payloadDigest."""
     artifact = model['payloadArtifact']
-    return artifact.get('parts') or [{'sourceURL': artifact['sourceURL'], 'fileName': artifact['fileName'],
-                                      'sizeBytes': artifact['sizeBytes'], 'sha256': model['payloadDigest']}]
+    # Match SignedSupportCatalog and PinnedInstallerArtifact before any range
+    # requests or digest cache lookups. The ZIP reader only sees the part sum.
+    parts = artifact.get('parts')
+    if parts is not None and (not isinstance(parts, list) or not 2 <= len(parts) <= 16):
+        raise ValueError('invalid payload part count')
+    names = set()
+    for item in [artifact] + (parts or []):
+        name, size = item['fileName'], item['sizeBytes']
+        if (not isinstance(name, str) or name in ('', '.', '..') or len(name.encode()) > 255
+                or any(c in name for c in ('/', '\\', '\x00'))):
+            raise ValueError('invalid payload file name')
+        key = unicodedata.normalize('NFC', name)
+        if key in names:
+            raise ValueError('duplicate payload file name: ' + name)
+        names.add(key)
+        if type(size) is not int or not 0 < size < 2**64:
+            raise ValueError('invalid payload size: ' + name)
+    if parts is None:
+        return [{'sourceURL': artifact['sourceURL'], 'fileName': artifact['fileName'],
+                 'sizeBytes': artifact['sizeBytes'], 'sha256': model['payloadDigest']}]
+    if sum(p['sizeBytes'] for p in parts) != artifact['sizeBytes']:
+        raise ValueError('payload part sizes do not match the archive size')
+    return parts
+
+
+def digest_path(part, directory):
+    # A catalog file name can already occupy the entire 255-byte component.
+    # Keep short legacy names and isolate hashed keys from literal names.
+    name = part['fileName']
+    result = name + '.result'
+    if len(result.encode()) <= 255:
+        return Path(directory) / result
+    return Path(directory) / 'by-name' / (hashlib.sha256(name.encode()).hexdigest() + '.result')
+
+
+def cached_digest(part, directory):
+    """Return a measured match, mismatch, or None for missing or stale evidence."""
+    path = digest_path(part, directory)
+    try:
+        result = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(result, dict) or (
+            result.get('file') != part['fileName'] or result.get('sourceURL') != part['sourceURL']
+            or result.get('expected') != part['sha256'] or result.get('expected_bytes') != part['sizeBytes']):
+        return None
+    return result.get('sha256') == part['sha256'] and result.get('bytes') == part['sizeBytes']
+
+
+def digest_summary(parts, directory):
+    results = [(p['fileName'], cached_digest(p, directory)) for p in parts]
+    bad = [name for name, ok in results if ok is False]
+    if bad:
+        return {'ok': False, 'detail': 'digest mismatch: ' + ', '.join(bad)}
+    if not results or any(ok is None for _, ok in results):
+        return None
+    return {'ok': True, 'detail': 'all part digests match'}
 
 
 def verify_parts(profile, parts, directory):
     """Stream each payload part once and record whether it matches the catalog."""
-    Path(directory).mkdir(parents=True, exist_ok=True)
     for part in parts:
-        out = Path(directory) / (part['fileName'] + '.result')
-        if out.exists():
+        out = digest_path(part, directory)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if cached_digest(part, directory):
             continue
         digest, count = hashlib.sha256(), 0
         with urlopen(part['sourceURL'], timeout=300) as response:
@@ -990,19 +1200,22 @@ def verify_parts(profile, parts, directory):
                 count += len(block)
         got = 'sha256:' + digest.hexdigest()
         out.write_text(json.dumps({'profile': profile, 'file': part['fileName'], 'bytes': count, 'sha256': got,
+                                   'sourceURL': part['sourceURL'],
                                    'expected': part['sha256'], 'expected_bytes': part['sizeBytes'],
                                    'ok': got == part['sha256'] and count == part['sizeBytes']}))
 
 
 def distro_sources_from(data):
     uboot = data.get('uboot-aurora') or data.get('uboot-asahi') or {}
-    return {'aura': data.get('aura', {}).get('commit'), 'aura_version': data.get('aura', {}).get('version'),
+    aura = data.get('aura', {})
+    stage1 = aura.get('extra_sources', {}).get('aura-stage1', aura)
+    return {'aura': aura.get('commit'), 'aura_stage1': stage1.get('commit'), 'aura_version': aura.get('version'),
             'u_boot': uboot.get('commit'), 'kernel': data.get('kernel-aurora', {}).get('commit'),
             'kernel_repository': data.get('kernel-aurora', {}).get('repository')}
 
 
 def markdown(report):
-    titles = {'fedora': 'Fedora', 'arch': 'Arch', 'nixos': 'NixOS', 'omarchy': 'Omarchy', 'debian': 'Debian'}
+    titles = {'fedora': 'Fedora', 'arch': 'Arch', 'nixos': 'NixOS', 'omarchy': 'Omarchy', 'debian': 'Debian', 'ubuntu': 'Ubuntu'}
     columns = ['Machine', 'Mode'] + [titles[d] + ' (today / at pin)' for d in report['built']]
     lines = ['Today: the installer with the signed catalogs it downloads now and live distro branches. At the pin:',
              'the installer against its own pins (checks of today\'s images left out, and floating distro-branch',

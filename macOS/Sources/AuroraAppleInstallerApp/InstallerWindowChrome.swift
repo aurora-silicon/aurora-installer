@@ -15,10 +15,13 @@ struct InstallerWindowChrome<Content: View>: View {
   @ViewBuilder let content: Content
 
   private var turnOff: (() -> Void)? { developerMode ? onTurnOffDeveloperMode : nil }
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
     content
       .environment(\.developerModeTurnOff, turnOff)
+      // Developer mode's colour replaces the accent on every control.
+      .environment(\.installerFlavour, developerMode ? flavour.inDeveloperMode : flavour)
       .safeAreaInset(edge: .top, spacing: 0) {
         if developerMode, !showsMasthead {
           DeveloperModeBadge(onTurnOff: onTurnOffDeveloperMode)

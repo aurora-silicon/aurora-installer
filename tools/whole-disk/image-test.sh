@@ -27,6 +27,14 @@
 #     (Linux reads only the primary GPT).
 #   v2-remove-fails  btrfs device remove fails twice: the first claim stops
 #     with an error, the next ends with the root on two devices.
+#   crypt  the root is btrfs on LUKS2 on the root partition: `move` copies the
+#     encrypted partition, as it is, into the freed space and asks for a
+#     restart (simulated: volume closed, table re-read, volume opened); the
+#     next `claim` grows btrfs. Never a second device, LUKS header unchanged.
+#   crypt-big  the same with less freed space than the root partition:
+#     `claim` shrinks btrfs first, the move happens at the start after.
+#   crypt-stop:<point>  crypt, killed at copied-root or table-root.
+#   crypt-interrupted  crypt-stop at both points, each on a fresh image.
 # Every mode sets attribute bits sfdisk can't print (3-47) on Apple's and
 # Aurora's entries and checks, raw, that both GPT copies keep every byte of
 # every entry except the planned start/end.
@@ -40,26 +48,34 @@ stop=
 layout=fixture
 case $mode in
   fresh | interrupted | v2 | v2-refuse | v2-interrupted | v2-remove-fails) ;;
+  crypt | crypt-interrupted) ;;
+  crypt-big) layout=small-hole ;;
+  crypt-stop:*) stop=${mode#crypt-stop:} ;;
   gpt-cut) layout=j473 ;;
   v2-j473) layout=j473 ;;
   v2-stop:*) stop=${mode#v2-stop:} ;;
   v2-j473-stop:*) stop=${mode#v2-j473-stop:}; layout=j473 ;;
-  *) echo "mode: fresh, interrupted, v2, v2-stop:<point>, v2-interrupted, v2-refuse, v2-j473, v2-j473-stop:<point> or v2-remove-fails" >&2; exit 1 ;;
+  *) echo "mode: fresh, interrupted, v2, v2-stop:<point>, v2-interrupted, v2-refuse, v2-j473, v2-j473-stop:<point>, v2-remove-fails, crypt, crypt-big, crypt-stop:<point> or crypt-interrupted" >&2; exit 1 ;;
 esac
 # SIGKILL points, then fail-sync-*: the kernel doesn't follow a table write
 # (move exits 3 and asks for a restart).
 STOP_POINTS=(copied-stub table-stub moved-stub copied-esp table-esp moved-esp copied-boot
   table-boot moved-boot root-appended root-added root-removed root-merged grown
   fail-sync-stub fail-sync-esp fail-sync-boot)
-if [[ $mode == v2-interrupted ]]; then
+family=v2
+if [[ $mode == crypt-interrupted ]]; then
+  family=crypt
+  STOP_POINTS=(copied-root table-root)
+fi
+if [[ $mode == v2-interrupted || $mode == crypt-interrupted ]]; then
   mkdir -p "$logs"
   : > "$logs/result.txt"
   rc=0
   for point in "${STOP_POINTS[@]}"; do
-    timeout 900 "$0" "$work" "$logs/stop-$point" "v2-stop:$point" > "$logs/stop-$point.out" 2>&1 || rc=1
+    timeout 900 "$0" "$work" "$logs/stop-$point" "$family-stop:$point" > "$logs/stop-$point.out" 2>&1 || rc=1
     tail -n 1 "$logs/stop-$point.out" | tee -a "$logs/result.txt"
   done
-  echo "v2-interrupted: $( ((rc == 0)) && echo PASS || echo FAIL) (${#STOP_POINTS[@]} stop points)" |
+  echo "$mode: $( ((rc == 0)) && echo PASS || echo FAIL) (${#STOP_POINTS[@]} stop points)" |
     tee -a "$logs/result.txt"
   exit $rc
 fi
@@ -67,9 +83,15 @@ fi
 mkdir -p "$work" "$logs"
 img=$work/disk.img
 loop=
+mapper=awdtest$$
+crypt_open() {
+  printf 'image-test' | cryptsetup open --type luks2 --key-file - "$1" "$mapper"
+}
 cleanup() {
   set +e
+  mountpoint -q "$work/root" && fsfreeze --unfreeze "$work/root" 2>/dev/null
   for m in root esp boot run/esp; do mountpoint -q "$work/$m" && umount "$work/$m"; done
+  [[ -e /dev/mapper/$mapper ]] && cryptsetup close "$mapper"
   [[ -n $loop ]] && losetup -d "$loop"
 }
 trap cleanup EXIT
@@ -97,6 +119,10 @@ start=36180598, size=262144, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4
 start=36442742, size=23525888, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4
 start=59968630, size=1310709, type=52637672-7900-11AA-AA11-00306543ECAC, name="RecoveryOSContainer"
 J473
+elif [[ $layout == small-hole ]]; then
+  # macOS smaller (3 GiB) than the root partition (4 GiB).
+  python3 -I -c "import sys; sys.path.insert(0, '$repo/tests'); import whole_disk_fixtures as fx; print(fx.sfdisk_script(4096, [(n, t, 3072 if n == 'macos' else m) for n, t, m in fx.LAYOUT]), end='')" |
+    sfdisk --quiet "$loop"
 else
   python3 -I -c "import sys; sys.path.insert(0, '$repo/tests'); import whole_disk_fixtures as fx; print(fx.sfdisk_script(4096), end='')" |
     sfdisk --quiet "$loop"
@@ -208,9 +234,17 @@ for n, name in [(1, "isc"), (2, "macos"), (3, "stub"), (7, "recovery")]:
 EOF
 mkfs.vfat -F 32 -S 4096 "${loop}p4" >/dev/null
 mkfs.ext4 -q -F "${loop}p5"
-mkfs.btrfs -q -f "${loop}p6"
+if [[ $mode == crypt* ]]; then
+  printf 'image-test' | cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 \
+    --pbkdf-force-iterations 1000 --sector-size 4096 --key-file - "${loop}p6"
+  crypt_open "${loop}p6"
+  rootdev=/dev/mapper/$mapper
+else
+  rootdev=${loop}p6
+fi
+mkfs.btrfs -q -f "$rootdev"
 mkdir -p "$work/root" "$work/esp" "$work/chosen"
-mount "${loop}p6" "$work/root"
+mount "$rootdev" "$work/root"
 mount "${loop}p4" "$work/esp"
 esp_uuid=$(sfdisk --part-uuid "$loop" 4)
 printf '%s\0' "${esp_uuid,,}" > "$work/chosen/asahi,efi-system-partition"
@@ -281,6 +315,176 @@ for n in 1 3 4 5 6 7; do
 done
 root_uuid=$(sfdisk --part-uuid "$loop" 6)
 move=("${tool[@]}" --run-dir "$work/run" move --root "$work/root")
+if [[ $mode == crypt* ]]; then
+  (cd "$work/esp" && find . -path ./aurora -prune -o -type f -print0 | sort -z | xargs -0 sha256sum) \
+    > "$work/esp-sums.txt"
+  umount "$work/esp"
+  declare -A sha_before
+  for n in 3 5; do sha_before[$n]=$(timeout 300 sha256sum < "${loop}p$n"); done
+  hole=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["freeSize"])' \
+    "$work/removed.json.copy")
+  luks_offset=$(cryptsetup luksDump --dump-json-metadata "${loop}p6" | python3 -I -c '
+import json, sys
+print(json.load(sys.stdin)["segments"]["0"]["offset"])')
+  header_before=$(head -c "$luks_offset" "${loop}p6" | sha256sum)
+  root_node() {
+    sfdisk --json "$loop" | python3 -I -c '
+import json, sys
+print(next(p["node"] for p in json.load(sys.stdin)["partitiontable"]["partitions"]
+           if p["uuid"].upper() == sys.argv[1]))' "$root_uuid"
+  }
+  # A restart: the volume closes, the kernel reads the table afresh, and the
+  # volume opens from where the table has the partition.
+  crypt_restart() {
+    fsfreeze --unfreeze "$work/root" 2> /dev/null || true
+    for m in esp boot; do mountpoint -q "$work/$m" && umount "$work/$m"; done
+    umount "$work/root"
+    cryptsetup close "$mapper"
+    partx -u "$loop" || true
+    udevadm settle
+    crypt_open "$(root_node)"
+    mount "/dev/mapper/$mapper" "$work/root"
+  }
+  # One start: move, then (unless the move asked for a restart) the mounts
+  # and claim. $1: stop point or empty.
+  crypt_start() {
+    local at=$1 rc
+    echo "== move --yes --reboot-on-stale${at:+ (stop at $at)}"
+    set +e
+    AURORA_WHOLE_DISK_TEST_NO_RESTART=1 AURORA_WHOLE_DISK_TEST_STOP=$at \
+      timeout 900 "${move[@]}" --yes --reboot-on-stale
+    rc=$?
+    set -e
+    echo "rc=$rc"
+    if ((rc == 137)); then
+      echo "== thaw (the unit's ExecStopPost)"
+      AURORA_WHOLE_DISK_TEST_NO_RESTART=1 "${tool[@]}" thaw --root "$work/root"
+    fi
+    ((rc == 0)) || return $rc
+    mount "${loop}p4" "$work/esp"
+    mount -o ro,noload "${loop}p5" "$work/boot"
+    echo "== claim --dry-run"
+    timeout 300 "${tool[@]}" --esp "$work/esp" claim --root "$work/root" --dry-run
+    echo "== claim --yes"
+    set +e
+    timeout 1800 "${tool[@]}" --esp "$work/esp" claim --root "$work/root" --yes
+    rc=$?
+    set -e
+    echo "rc=$rc"
+    return $rc
+  }
+  {
+    echo "== mode $mode"
+    echo "== move --dry-run"
+    timeout 300 "${move[@]}" --dry-run
+    starts=0 restarts=0 killed=no
+    for i in 1 2 3 4 5; do
+      starts=$i
+      set +e
+      if ((i == 1)); then crypt_start "$stop"; else crypt_start ""; fi
+      rc=$?
+      set -e
+      if [[ -n $stop ]] && ((i == 1)); then
+        ((rc == 137)) && killed=yes && echo "killed at $stop (rc=$rc)"
+      elif ((rc != 0 && rc != 3)); then
+        echo "STEP FAILED: start $i rc=$rc"
+        break
+      fi
+      echo "== devices of the root after start $i"
+      btrfs filesystem show --raw "$work/root"
+      sfdisk -d "$loop"
+      if ((rc == 0)) && mountpoint -q "$work/esp" && [[ ! -f $work/esp/aurora/whole-disk/removed.json ]]; then
+        break
+      fi
+      echo "== restart"
+      crypt_restart
+      restarts=$((restarts + 1))
+    done
+    echo "starts=$starts restarts=$restarts killed=$killed"
+    echo "== claim again (idempotent)"
+    timeout 300 "${tool[@]}" --esp "$work/esp" claim --root "$work/root" --yes || echo "STEP FAILED: claim again"
+    crypt_restart
+    echo "== move at the next start (nothing to do)"
+    timeout 300 "${move[@]}" --yes --reboot-on-stale || echo "STEP FAILED: move again"
+    mount "${loop}p4" "$work/esp"
+    echo "== claimed.json"
+    cat "$work/esp/aurora/whole-disk/claimed.json"
+    echo "== btrfs filesystem show"
+    btrfs filesystem show --raw "$work/root"
+    echo "== btrfs scrub"
+    timeout 1200 btrfs scrub start -B "$work/root"
+  } > "$logs/claim.txt" 2>&1 || { echo "FAIL ($mode): see $logs/claim.txt" | tee "$logs/result.txt"; exit 1; }
+  sfdisk -d "$loop" > "$logs/gpt-after.txt"
+  result=PASS
+  roles=$(for u in "${!role_of[@]}"; do echo "$u ${role_of[$u]}"; done)
+  shape=$(sfdisk --json "$loop" | python3 -I -c '
+import json, sys
+t = json.load(sys.stdin)["partitiontable"]
+roles = dict(line.split() for line in sys.argv[1].splitlines())
+ps = sorted(t["partitions"], key=lambda p: p["start"])
+print(" ".join(roles.get(p["uuid"].upper(), "new") for p in ps))
+gaps = [b["start"] - a["start"] - a["size"] for a, b in zip(ps, ps[1:])]
+print(max(gaps) * t["sectorsize"])
+r = next(p for p in ps if roles.get(p["uuid"].upper(), "new") == "root")
+print(r["node"], r["size"] * t["sectorsize"])' "$roles")
+  order=$(sed -n 1p <<< "$shape"); maxgap=$(sed -n 2p <<< "$shape")
+  rnode=$(sed -n 3p <<< "$shape" | cut -d' ' -f1); root_size=$(sed -n 3p <<< "$shape" | cut -d' ' -f2)
+  [[ $order == "isc stub esp boot root recovery" ]] || result="FAIL order: $order"
+  (( maxgap < 1048576 )) || result="FAIL gap of $maxgap bytes"
+  gptraw compare "$work/raw-before.json" <(gptraw dump "$loop" /dev/stdout) "$root_uuid" \
+    > "$logs/gpt-raw-check.txt"
+  grep -q '^RAW OK' "$logs/gpt-raw-check.txt" || result="FAIL raw GPT entries changed"
+  umount "$work/esp"
+  for n in 3 5; do
+    [[ $(timeout 600 sha256sum < "${loop}p$n") == "${sha_before[$n]}" ]] || result="FAIL p$n bytes changed"
+  done
+  fsck.vfat -n "${loop}p4" > "$logs/fsck-esp.txt" 2>&1 || result="FAIL fsck.vfat"
+  e2fsck -fn "${loop}p5" > "$logs/fsck-boot.txt" 2>&1 || result="FAIL e2fsck /boot"
+  mount -o ro "${loop}p4" "$work/esp"
+  (cd "$work/esp" && sha256sum -c --quiet "$work/esp-sums.txt") > "$logs/esp-sums-check.txt" 2>&1 ||
+    result="FAIL ESP files"
+  [[ -f $work/esp/aurora/whole-disk/claimed.json && ! -f $work/esp/aurora/whole-disk/removed.json ]] ||
+    result="FAIL records"
+  grep -q '"layout": "one-root"' "$work/esp/aurora/whole-disk/claimed.json" || result="FAIL layout record"
+  umount "$work/esp"
+  [[ $(head -c "$luks_offset" "$rnode" | sha256sum) == "$header_before" ]] || result="FAIL LUKS header changed"
+  ndev=$(btrfs filesystem show "$work/root" | grep -c devid)
+  size_after=$(btrfs filesystem show --raw "$work/root" | awk '/devid/ {s += $4} END {print s}')
+  waste=$(( hole - (size_after - size_before) ))
+  (( waste >= 0 && waste < 3 * 1048576 )) || result="FAIL grew $((size_after - size_before)) of $hole"
+  [[ $ndev == 1 ]] || result="FAIL devices=$ndev"
+  (( size_after == root_size - luks_offset )) || result="FAIL btrfs $size_after != volume $((root_size - luks_offset))"
+  [[ $(lsblk -dn -o TYPE "$(btrfs filesystem show "$work/root" | awk '/devid/ {print $NF}')") == crypt ]] ||
+    result="FAIL root device isn't the encrypted volume"
+  ! grep -q 'STEP FAILED' "$logs/claim.txt" || result="FAIL $(grep -m1 'STEP FAILED' "$logs/claim.txt")"
+  grep -q 'already added' "$logs/claim.txt" || result="FAIL second claim not idempotent"
+  grep -q 'Nothing to move' "$logs/claim.txt" || result="FAIL move after the claim"
+  grep -q 'no errors found' "$logs/claim.txt" || result="FAIL scrub"
+  # Killed right after the table write, the move is done but not yet reported.
+  [[ $stop == table-root ]] || grep -q 'Moved the encrypted root' "$logs/claim.txt" ||
+    result="FAIL the root was not moved"
+  ! grep -q 'Aurora (from macOS)' "$logs/claim.txt" || result="FAIL a second partition appeared"
+  if [[ $mode == crypt-big ]]; then
+    grep -q 'Makes the root file system smaller' "$logs/claim.txt" || result="FAIL no shrink"
+  fi
+  if [[ -n $stop ]]; then
+    grep -q "killed at $stop" "$logs/claim.txt" || result="FAIL not killed at $stop"
+  fi
+  # A real restart: detach, attach again, open and mount from the table alone.
+  umount "$work/root"
+  cryptsetup close "$mapper"
+  losetup -d "$loop"; loop=
+  loop=$(losetup --find --show --sector-size 4096 --partscan "$img")
+  udevadm settle
+  sfdisk -d "$loop" > "$logs/gpt-reattached.txt"
+  crypt_open "$(root_node)"
+  mount "/dev/mapper/$mapper" "$work/root"
+  (cd "$work/root" && sha256sum -c --quiet "$work/root-sums.txt") > "$logs/root-sums-check.txt" 2>&1 ||
+    result="FAIL root data after reattach"
+  echo "$result ($mode): encrypted btrfs root $size_before -> $size_after bytes (+$((size_after - size_before)) of $hole freed, $waste to alignment), 1 device on the encrypted volume, layout '$order', max gap $maxgap, raw GPT entries kept, LUKS header sha256 unchanged, stub/boot sha256 unchanged, ESP files unchanged, root data sha256 OK after reattach; $(grep -m1 '^starts=' "$logs/claim.txt")" | tee "$logs/result.txt"
+  [[ $result == PASS ]]
+  exit
+fi
 if [[ $mode == v2* ]]; then
   # Before: what must survive the moves, read with nothing mounted but root.
   (cd "$work/esp" && find . -path ./aurora -prune -o -type f -print0 | sort -z | xargs -0 sha256sum) \

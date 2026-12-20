@@ -358,7 +358,8 @@ def wifi_in(manifest):
 def radio_in(manifest):
     """The entries of every radio firmware set this tool follows."""
     return {k: v for k, v in manifest.items()
-            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX) or mt7932.owned(k)}
+            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX)
+            or mt7932.owned(k) or centauri.owned(k)}
 
 
 def esp_wifi_digest(esp):
@@ -1784,6 +1785,10 @@ def failure(text, keys):
     return None
 
 
+def staged_this_boot(pending):
+    return bool(pending.get("boot_id")) and pending["boot_id"] == boot_id()
+
+
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
            unpacked_sha=unpacked, swap=exchange, state_dir=None, probe=None):
     """The first boot after a change: did the drivers come up with the new
@@ -1791,7 +1796,7 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
     pend = state.get("pending") or {}
     if not pend:
         return "ok"
-    if pend.get("boot_id") and pend.get("boot_id") == boot_id():
+    if staged_this_boot(pend):
         return "waiting"
     probe = probe or radio_probe
     expect = pend.get("expect") or {}
@@ -1892,7 +1897,7 @@ def status(esp, board, out=print):
     if board:
         out(f"Running Wi-Fi firmware: {up[1]} {up[3]} ({up[2]})" if up
             else "Running Wi-Fi firmware: not reported")
-    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie"):
+    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie", CentauriN1.NET):
         if radio_probe(x, text):
             out(f"Up: {x}")
     out(f"Source: the macOS {os_fw_version() or '(unknown)'} restore image for {mac_board() or '(unknown)'}")
@@ -1965,6 +1970,18 @@ def refusal_stands(refused, key, esp):
     return free_space(esp) < need
 
 
+def wait_for_network():
+    """Request the distribution's usual boot wait only when we need it."""
+    # Type=exec has already finished the start job. Do not displace a
+    # conflicting job (e.g. shutdown). As with Wants=, the actual probe or
+    # image read decides the outcome if the target cannot be started.
+    try:
+        subprocess.run(["systemctl", "--no-ask-password", "--job-mode=fail",
+                        "start", "network-online.target"], check=False)
+    except OSError as e:
+        log.warning("Could not request network startup: %s", e)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-wifi-firmware", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", nargs="?", default="update",
@@ -1996,7 +2013,14 @@ def main(argv=None):
             state = read_state()
             if a.cmd in ("boot", "update"):
                 state = resume_rebind(esp, state)
+            waited = False
             if a.cmd == "boot":
+                # Preserve the full association window before a rollback.
+                pending = state.get("pending") or {}
+                if any(p.startswith("link:") for p in pending.get("probes", [])) and \
+                        not staged_this_boot(pending):
+                    wait_for_network()
+                    waited = True
                 if verify(state, esp) == "waiting":
                     return 0
                 state = read_state()
@@ -2032,6 +2056,8 @@ def main(argv=None):
                 print(f"The macOS {key[1]} restore image's radio firmware {why}; keeping the current "
                       f"files (run 'aurora-wifi-firmware update' to use it).")
                 return 0
+            if a.cmd == "boot" and not waited:
+                wait_for_network()
             found = restore_image()
             try:
                 r = update(esp, found[0], board, dry_run=a.cmd == "check")

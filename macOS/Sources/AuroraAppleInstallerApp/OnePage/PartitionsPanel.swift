@@ -3,18 +3,29 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
+private struct PartitionMenuPreviewRowKey: EnvironmentKey {
+  static let defaultValue: String? = nil
+}
+
 extension EnvironmentValues {
   /// Debug renders only: the row whose ⋯ menu is drawn open.
-  @Entry var partitionMenuPreviewRow: String? = nil
+  var partitionMenuPreviewRow: String? {
+    get { self[PartitionMenuPreviewRowKey.self] }
+    set { self[PartitionMenuPreviewRowKey.self] = newValue }
+  }
 }
 
 // MARK: - The screen
 
-/// Partitions on this Mac: every installation, the disk strip, and where
-/// another installation can go. Actions only name a row or a target; the
-/// session plans it and the removal service checks it again.
+/// Partitions on this Mac: every installation, then where another
+/// installation can go. The page names the step ("Where should … go?"), so
+/// the panel adds no title of its own; its sections use the Choose screen's
+/// section labels, cards and selection cards. Actions only name a row or a
+/// target; the session plans it and the removal service checks it again.
 struct PartitionsPanel: View {
   @Environment(\.partitionMenuPreviewRow) private var menuPreviewRow
+  @Environment(\.installerFlavour) private var flavour
+  @FocusState private var focusedOption: String?
   let layout: DiskLayoutDisplay
   @Binding var selectedOption: String?
   var enabled = true
@@ -26,11 +37,13 @@ struct PartitionsPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
-      VStack(alignment: .leading, spacing: Space.xs) {
-        Text(PlainLanguage.partitionsTitle).font(InstallerTheme.title)
-        Text(PlainLanguage.partitionsSubtitle)
-          .font(InstallerTheme.body).foregroundStyle(InstallerTheme.secondaryText)
-      }
+      Text(PlainLanguage.partitionsSubtitle)
+        .font(InstallerTheme.body)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.bottom, Space.s)
+      PartitionSectionTitle(
+        text: PlainLanguage.partitionsTitle, trailing: PlainLanguage.bytes(layout.totalBytes))
       VStack(spacing: 0) {
         ForEach(Array(layout.rows.enumerated()), id: \.element.id) { index, row in
           if index > 0 { Divider().padding(.leading, 52) }
@@ -44,33 +57,42 @@ struct PartitionsPanel: View {
       .partitionCard()
       if let note = eraseNote {
         Label(note, systemImage: "info.circle")
-          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+          .font(InstallerTheme.detail)
+          .foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)
       }
-      // The rule separates the partitions from the disk overview; it gets
-      // equal extra room above and below it beyond the stack's spacing.
-      Divider().padding(.vertical, Space.s)
-      VStack(alignment: .leading, spacing: Space.xs) {
-        HStack(alignment: .firstTextBaseline) {
-          PartitionSectionTitle(text: "Disk", trailing: PlainLanguage.bytes(layout.totalBytes))
-            .fixedSize()
-          Spacer(minLength: 12)
-          PartitionLegend(kinds: Set(layout.segments.map(\.kind)))
-        }
-        CaptionedPartitionStrip(segments: layout.segments, highlighted: highlightedSegment)
-      }
-      VStack(alignment: .leading, spacing: Space.xs) {
+      VStack(alignment: .leading, spacing: Space.s) {
         PartitionSectionTitle(text: PlainLanguage.partitionsAddHeading)
+          .padding(.top, Space.l)
         if let reason = layout.noRoomReason {
           NoRoomCard(reason: reason)
         } else {
-          ForEach(layout.options) { option in
-            PartitionOptionCard(
-              option: option, selected: selectedOption == option.id,
-              onSelect: { selectedOption = option.id }
-            )
-            .disabled(!enabled)
+          VStack(alignment: .leading, spacing: Space.s) {
+            ForEach(layout.options) { option in
+              PartitionOptionCard(
+                option: option, selected: selectedOption == option.id,
+                onSelect: { selectedOption = option.id }
+              )
+              .focused($focusedOption, equals: option.id)
+              .disabled(!enabled)
+            }
           }
+          .onMoveCommand { direction in
+            let options = layout.options
+            let currentID = focusedOption ?? selectedOption
+            let current = options.firstIndex(where: { $0.id == currentID }) ?? 0
+            let next =
+              switch direction {
+              case .up, .left: current - 1
+              case .down, .right: current + 1
+              @unknown default: current
+              }
+            guard next != current, options.indices.contains(next) else { return }
+            selectedOption = options[next].id
+            focusedOption = options[next].id
+          }
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel(PlainLanguage.partitionsAddHeading)
         }
       }
     }
@@ -79,15 +101,6 @@ struct PartitionsPanel: View {
   /// One explanation under the list for every Erase that isn't available.
   private var eraseNote: String? {
     layout.rows.compactMap { $0.erase?.reason }.first
-  }
-
-  private var highlightedSegment: String? {
-    guard let selectedOption, let option = layout.options.first(where: { $0.id == selectedOption })
-    else { return nil }
-    switch option.target {
-    case .freeSpace(let offset): return "free@\(offset)"
-    case .shrink(let source): return source
-    }
   }
 }
 
@@ -153,15 +166,17 @@ struct PartitionRowView: View {
           .help(item.help ?? "")
         }
       } label: {
-        Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold))
+        Image(systemName: "ellipsis")
+          .font(InstallerTheme.detail.weight(.semibold))
+          .frame(width: 22, height: 18)
       }
-      .menuStyle(.button)
+      .menuStyle(.borderlessButton)
       .menuIndicator(.hidden)
-      .partitionRowButton()
+      .modifier(PartitionRowButtonContainer(horizontalPadding: 6))
       .fixedSize()
       .accessibilityLabel("More actions for \(row.name)")
     case .otherLinux, .other:
-      if row.kind == .otherLinux {
+      if row.kind == .otherLinux, row.hasStartupVolume {
         Text(PlainLanguage.partitionsNotByAurora)
           .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
       }
@@ -171,10 +186,14 @@ struct PartitionRowView: View {
 
   private var eraseButton: some View {
     let erase = row.erase ?? .unavailable(DiskLayoutDisplay.eraseUnavailableReason)
-    return Button("Erase…") { onErase(row) }
+    return Button(row.canReclaimSpace ? "Reclaim Space…" : "Erase…") { onErase(row) }
       .partitionRowButton()
       .disabled(!enabled || !erase.isAvailable)
-      .help(erase.reason ?? "Erase \(row.name) and leave its space free.")
+      .help(
+        erase.reason
+          ?? (!row.canReclaimSpace
+            ? "Erase \(row.name) and leave its space free."
+            : "Delete these partitions and leave their space free."))
   }
 }
 
@@ -217,61 +236,83 @@ struct PartitionOptionCard: View {
   let option: DiskLayoutDisplay.Option
   let selected: Bool
   let onSelect: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hovered = false
+  private let shape = RoundedRectangle(
+    cornerRadius: InstallerTheme.cardRadius, style: .continuous)
 
   var body: some View {
     Button(action: onSelect) {
-      HStack(alignment: .top, spacing: Space.s) {
-        Circle()
-          .strokeBorder(
-            selected ? InstallerTheme.text : InstallerTheme.secondaryText.opacity(0.5),
-            lineWidth: selected ? 4.5 : 1.2
+      // The Choose screen's selection card: the accent border and the
+      // check badge mark the choice; no radio button.
+      HStack(alignment: .center, spacing: Space.m) {
+        Image(systemName: option.kind == .shrink ? "arrow.left.and.right" : "square.dashed")
+          .font(InstallerTheme.body)
+          .foregroundStyle(
+            selected ? flavour.palette.accent.color : flavour.palette.secondaryText.color
           )
-          .frame(width: 15, height: 15)
-          .padding(.top, Space.xxs)
+          .frame(width: 28, height: 28)
+          .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          HStack(spacing: Space.xs) {
-            Image(systemName: option.kind == .shrink ? "arrow.left.and.right" : "square.dashed")
-              .font(.system(size: 11)).foregroundStyle(InstallerTheme.secondaryText)
+          HStack(alignment: .center, spacing: Space.s) {
             Text(option.title).font(InstallerTheme.label)
+              .foregroundStyle(flavour.palette.text.color)
             Spacer(minLength: 8)
-            Text(option.sizeText).font(InstallerTheme.detail.weight(.medium)).monospacedDigit()
+            Text(option.sizeText).font(InstallerTheme.numeral)
+              .foregroundStyle(flavour.palette.text.color)
+            if selected {
+              Image(systemName: "checkmark.circle.fill")
+                .imageScale(.large)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
+                .accessibilityHidden(true)
+            }
           }
-          Text(option.detail).font(InstallerTheme.caption).foregroundStyle(
-            InstallerTheme.secondaryText
-          )
-          .fixedSize(horizontal: false, vertical: true)
-          .multilineTextAlignment(.leading)
+          Text(option.detail).font(InstallerTheme.caption)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.leading)
         }
       }
-      .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+      .padding(.horizontal, Space.l).padding(.vertical, Space.m)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        InstallerTheme.card, in: RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-      )
+      .background(flavour.palette.surface.color, in: shape)
       .overlay(
-        RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-          .strokeBorder(
-            selected ? InstallerTheme.accent : InstallerTheme.separator,
-            lineWidth: selected ? 2 : 1)
+        shape.strokeBorder(
+          selected
+            ? flavour.palette.accent.color
+            : (hovered
+              ? Color.primary.opacity(0.25)
+              : (contrast == .increased
+                ? flavour.palette.strongBorder.color : flavour.palette.border.color)),
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
       )
-      .contentShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius))
+      .contentShape(shape)
     }
     .buttonStyle(.plain)
+    .contentShape(.focusEffect, shape)
+    .onHover { hovered = $0 }
+    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
 
 struct NoRoomCard: View {
   let reason: String
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
     HStack(alignment: .top, spacing: Space.s) {
       Image(systemName: "externaldrive.badge.exclamationmark")
-        .imageScale(.large).foregroundStyle(InstallerTheme.secondaryText)
+        .imageScale(.large).foregroundStyle(flavour.palette.secondaryText.color)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: Space.xxs) {
         Text(PlainLanguage.partitionsNoRoomTitle).font(InstallerTheme.label)
-        Text(reason).font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
+          .foregroundStyle(flavour.palette.text.color)
+        Text(reason).font(InstallerTheme.caption)
+          .foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 0)
@@ -279,36 +320,105 @@ struct NoRoomCard: View {
     .padding(Space.m)
     .frame(maxWidth: .infinity, alignment: .leading)
     .partitionCard()
+    .accessibilityElement(children: .combine)
   }
 }
 
 struct PartitionSectionTitle: View {
   let text: String
   var trailing: String?
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
-    HStack(spacing: Space.xs) {
-      Text(text).font(InstallerTheme.sectionLabel)
-        .foregroundStyle(InstallerTheme.secondaryText)
+    // The Choose screen's section label ("DISTRIBUTION"), with an optional
+    // figure at the right.
+    HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+      SectionLabel(text: text)
+        .accessibilityAddTraits(.isHeader)
       Spacer(minLength: 0)
       if let trailing {
-        Text(trailing).font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
+        Text(trailing).font(InstallerTheme.caption)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+          .monospacedDigit()
       }
     }
   }
 }
 
+private struct PartitionCardModifier: ViewModifier {
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  func body(content: Content) -> some View {
+    content
+      .background(
+        flavour.palette.surface.color,
+        in: RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+          .strokeBorder(
+            contrast == .increased
+              ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+            lineWidth: contrast == .increased ? 1.5 : 1))
+  }
+}
+
+/// Shared visual container for compact row actions (`Shrink…`, `Erase…`, and
+/// the `⋯` menu) so every button in a partition row has the exact same height,
+/// corner radius, fill, and border.
+private struct PartitionRowButtonContainer: ViewModifier {
+  var horizontalPadding: CGFloat = 12
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.colorSchemeContrast) private var contrast
+  @State private var hovered = false
+
+  private let shape = RoundedRectangle(
+    cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+
+  func body(content: Content) -> some View {
+    content
+      .font(InstallerTheme.detail.weight(.medium))
+      .foregroundStyle(
+        isEnabled ? flavour.palette.text.color : flavour.palette.tertiaryText.color
+      )
+      .padding(.horizontal, horizontalPadding)
+      .frame(minHeight: 28)
+      .background(
+        shape.fill(
+          isEnabled
+            ? (hovered
+              ? flavour.palette.raised.color : flavour.palette.raised.color.opacity(0.85))
+            : flavour.palette.raised.color.opacity(0.45))
+      )
+      .overlay(
+        shape.strokeBorder(
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
+      )
+      .contentShape(shape)
+      .onHover { hovered = $0 }
+  }
+}
+
+private struct PartitionRowButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .modifier(PartitionRowButtonContainer())
+      .opacity(configuration.isPressed ? 0.75 : 1)
+  }
+}
+
 extension View {
   fileprivate func partitionCard() -> some View {
-    background(InstallerTheme.card, in: RoundedRectangle(cornerRadius: InstallerTheme.cardRadius))
-      .overlay(
-        RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-          .strokeBorder(InstallerTheme.separator))
+    modifier(PartitionCardModifier())
   }
 
   /// The compact buttons inside a row.
   func partitionRowButton() -> some View {
-    controlSize(.regular).font(InstallerTheme.detail).modifier(AuroraButtonChrome())
+    buttonStyle(PartitionRowButtonStyle())
   }
 }
 
@@ -389,13 +499,14 @@ struct PartitionStrip: View {
 struct PartitionSegmentView: View {
   let segment: DiskLayoutDisplay.Segment
   let width: CGFloat
+  @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
     switch segment.kind {
     case .macOS:
       GeometryReader { geometry in
         ZStack(alignment: .leading) {
-          InstallerTheme.track
+          flavour.palette.raised.color
           PartitionColors.macOSUsed
             .frame(
               width: geometry.size.width * CGFloat(segment.usedBytes ?? 0)
@@ -403,31 +514,31 @@ struct PartitionSegmentView: View {
           label(
             segment.name,
             "\(PlainLanguage.bytes(segment.bytes)) · \(PlainLanguage.bytes(segment.bytes - min(segment.bytes, segment.usedBytes ?? 0))) free",
-            color: InstallerTheme.text)
+            color: flavour.palette.text.color)
         }
       }
     case .aurora:
       ZStack {
-        InstallerTheme.accent
-        label(segment.name, size, color: InstallerTheme.accentText)
+        flavour.palette.accent.color
+        label(segment.name, size, color: flavour.palette.onAccent.color)
       }
     case .otherLinux:
       ZStack {
         PartitionColors.otherLinux
-        label(segment.name, size, color: InstallerTheme.accentText)
+        label(segment.name, size, color: flavour.palette.onAccent.color)
       }
     case .free:
       ZStack {
-        InstallerTheme.track.opacity(0.4)
+        flavour.palette.raised.color.opacity(0.4)
         PartitionHatch()
-        label("Free", size, color: InstallerTheme.secondaryText)
+        label("Free", size, color: flavour.palette.secondaryText.color)
       }
     case .appleSystem:
       PartitionColors.appleSystem
     case .other:
       ZStack {
         PartitionColors.other
-        label(segment.name, size, color: InstallerTheme.text)
+        label(segment.name, size, color: flavour.palette.text.color)
       }
     }
   }
@@ -455,129 +566,6 @@ enum PartitionColors {
   static let other = InstallerTheme.secondaryText.opacity(0.25)
 }
 
-/// The strip with one caption row: parts too narrow for their name are
-/// named below on leader lines, laid out left to right so none overlap.
-struct CaptionedPartitionStrip: View {
-  let segments: [DiskLayoutDisplay.Segment]
-  var highlighted: String?
-
-  private struct Caption {
-    let center: CGFloat
-    let text: String
-    let muted: Bool
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      PartitionStrip(segments: segments, highlighted: highlighted)
-      GeometryReader { geometry in
-        let captions = captions(width: geometry.size.width)
-        let placed = Self.place(
-          captions.map { ($0.center, Self.textWidth($0.text)) }, width: geometry.size.width)
-        ZStack(alignment: .topLeading) {
-          Canvas { context, _ in
-            for (caption, x) in zip(captions, placed) {
-              var path = Path()
-              path.move(to: CGPoint(x: caption.center, y: 2))
-              path.addLine(to: CGPoint(x: caption.center, y: 6))
-              path.addLine(to: CGPoint(x: x, y: 11))
-              context.stroke(path, with: .color(.primary.opacity(0.3)), lineWidth: 1)
-            }
-          }
-          ForEach(Array(captions.enumerated()), id: \.offset) { index, caption in
-            Text(caption.text)
-              .font(InstallerTheme.caption)
-              .foregroundStyle(caption.muted ? InstallerTheme.secondaryText : InstallerTheme.text)
-              .fixedSize()
-              .position(x: placed[index], y: 19)
-          }
-        }
-      }
-      .frame(height: hasCaptions ? 27 : 4)
-    }
-  }
-
-  private var hasCaptions: Bool { !captions(width: 640).isEmpty }
-
-  private func captions(width: CGFloat) -> [Caption] {
-    let widths = PartitionStrip.widths(segments.map(\.bytes), width: width)
-    var x: CGFloat = 0
-    var result = [Caption]()
-    for (segment, segmentWidth) in zip(segments, widths) {
-      defer { x += segmentWidth + PartitionStrip.spacing }
-      guard segmentWidth < PartitionStrip.labelWidth, segment.kind != .appleSystem else { continue }
-      let name = segment.kind == .free ? "Free" : segment.name
-      result.append(
-        Caption(
-          center: x + segmentWidth / 2, text: "\(name) · \(PlainLanguage.bytes(segment.bytes))",
-          muted: segment.kind == .free))
-    }
-    return result
-  }
-
-  static func textWidth(_ text: String) -> CGFloat {
-    ceil((text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width)
-  }
-
-  /// Label centres as close to each part as possible, never overlapping and
-  /// never past either edge: a forward sweep, then a backward one.
-  static func place(_ items: [(center: CGFloat, width: CGFloat)], width: CGFloat) -> [CGFloat] {
-    let gap: CGFloat = 12
-    var lefts = [CGFloat]()
-    var end: CGFloat = 0
-    for item in items {
-      let left = max(item.center - item.width / 2, lefts.isEmpty ? 0 : end + gap)
-      lefts.append(left)
-      end = left + item.width
-    }
-    var bound = width
-    for index in lefts.indices.reversed() {
-      lefts[index] = min(lefts[index], bound - items[index].width)
-      bound = lefts[index] - gap
-    }
-    return zip(lefts, items).map { $0 + $1.width / 2 }
-  }
-}
-
-struct PartitionLegend: View {
-  let kinds: Set<DiskLayoutDisplay.SegmentKind>
-
-  var body: some View {
-    HStack(spacing: Space.m) {
-      if kinds.contains(.macOS) {
-        swatch(
-          AnyView(
-            InstallerTheme.track.overlay(alignment: .leading) {
-              PartitionColors.macOSUsed.frame(width: 7)
-            }), "macOS (used, free)")
-      }
-      if kinds.contains(.aurora) { swatch(AnyView(InstallerTheme.accent), "Aurora") }
-      if kinds.contains(.otherLinux) { swatch(AnyView(PartitionColors.otherLinux), "Other Linux") }
-      if kinds.contains(.free) {
-        swatch(
-          AnyView(
-            ZStack {
-              InstallerTheme.track.opacity(0.4)
-              PartitionHatch()
-            }), "Free")
-      }
-      if kinds.contains(.appleSystem) {
-        swatch(AnyView(PartitionColors.appleSystem), "Apple system")
-      }
-      if kinds.contains(.other) { swatch(AnyView(PartitionColors.other), "Other") }
-    }
-    .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
-  }
-
-  private func swatch(_ fill: AnyView, _ text: String) -> some View {
-    HStack(spacing: Space.xs) {
-      fill.frame(width: 14, height: 10).clipShape(
-        RoundedRectangle(cornerRadius: InstallerTheme.chipRadius))
-      Text(text)
-    }
-  }
-}
-
 // MARK: - Sheets
 
 /// Erase confirmation for one row, before the removal service's own review:
@@ -587,15 +575,20 @@ struct EraseInstallationSheet: View {
   let row: DiskLayoutDisplay.Row
   let onCancel: () -> Void
   let onErase: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       HStack(alignment: .top, spacing: Space.m) {
         InstallationIcon(icon: row.icon, size: 44)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          Text("Erase \(row.name)?").font(InstallerTheme.sheetTitle)
+          Text(row.canReclaimSpace ? "Delete the unused Linux partitions?" : "Erase \(row.name)?")
+            .font(InstallerTheme.sheetTitle)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityFocused($titleFocused)
           Text("Everything in it is deleted. This can’t be undone.")
-            .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+            .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -617,7 +610,7 @@ struct EraseInstallationSheet: View {
           "Next, the removal service checks the disk again, shows exactly what it erases, and asks for your password.",
           systemImage: "lock")
       }
-      .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+      .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
       .fixedSize(horizontal: false, vertical: true)
       HStack(spacing: Space.m) {
         Spacer()
@@ -630,8 +623,9 @@ struct EraseInstallationSheet: View {
     }
     .padding(Space.xl)
     .frame(width: 560)
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
   }
 
   /// Every other row, macOS included: nothing else changes.
@@ -651,17 +645,22 @@ struct ResetInstallationSheet: View {
   let selection: AuroraInstallationSelection
   let onCancel: () -> Void
   let onReset: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       HStack(alignment: .top, spacing: Space.m) {
         InstallationIcon(icon: row.icon, size: 44)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          Text("Reset \(row.name)?").font(InstallerTheme.sheetTitle)
+          Text("Reset \(row.name)?")
+            .font(InstallerTheme.sheetTitle)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityFocused($titleFocused)
           Text(
             "Installs a fresh system in the same \(PlainLanguage.bytes(row.bytes)). The startup volume stays, so you don’t need Recovery again."
           )
-          .font(InstallerTheme.detail).foregroundStyle(InstallerTheme.secondaryText)
+          .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -669,7 +668,7 @@ struct ResetInstallationSheet: View {
         PartitionSectionTitle(text: "Installs")
         Text(systemName).font(InstallerTheme.label)
         Text("To install a different system, use Choose a system first.")
-          .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
+          .font(InstallerTheme.caption).foregroundStyle(flavour.palette.secondaryText.color)
       }
       CautionCallout(
         text: "Everything on this installation is erased, including home folders. Back up first.")
@@ -684,8 +683,9 @@ struct ResetInstallationSheet: View {
     }
     .padding(Space.xl)
     .frame(width: 560)
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
   }
 
   private var systemName: String {

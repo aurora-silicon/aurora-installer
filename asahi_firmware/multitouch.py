@@ -176,7 +176,7 @@ DEVICE_KIND_TOUCHBAR = "touchbar"
 DEVICE_KIND_UNKNOWN = "unknown"
 
 def device_key_to_kind(key):
-    if key.startswith("C1FD"):
+    if key.startswith(("C1FD", "C1FE")):
         return DEVICE_KIND_TRACKPAD
     if key.startswith("C1FB"):
         return DEVICE_KIND_TOUCHBAR

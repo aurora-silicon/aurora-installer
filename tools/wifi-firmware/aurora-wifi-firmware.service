@@ -12,15 +12,12 @@ Documentation=https://github.com/aurora-silicon/aurora-installer/blob/main/tools
 # LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,.
 ConditionPathExists=|/proc/device-tree/chosen/aurora,efi-system-partition
 ConditionPathExists=|/proc/device-tree/chosen/asahi,efi-system-partition
-# A boot whose board, stub version, ESP package and tool were checked before
-# finishes without the network. Any other boot reads the restore image by
-# HTTP ranges, so it runs once the network is up; without one it ends "not
-# now" (2) and the next boot tries again.
-Wants=network-online.target
+# The helper requests network-online.target only for a restore image
+# read or a pending association check. A cache hit needs no network.
 # The boot does not wait for it: after multi-user.target (a wanted unit is
 # otherwise ordered before its target), and Type=exec, so the job ends when
 # the check starts instead of when it ends.
-After=local-fs.target network-online.target multi-user.target
+After=local-fs.target network.target multi-user.target
 
 [Service]
 Type=exec
