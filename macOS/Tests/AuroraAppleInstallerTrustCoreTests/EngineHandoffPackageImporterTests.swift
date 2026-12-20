@@ -678,10 +678,10 @@
       XCTAssertEqual(deferred.parts.count, 2)
       XCTAssertFalse(FileManager.default.fileExists(atPath: imported.payloadURL.path))
 
-      let stagedPart0 = imported.packageURL
-        .appendingPathComponent(
-          ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName, isDirectory: true)
-        .appendingPathComponent("aurora.img.zst.part00")
+      let stagingDirectoryName = ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName
+      let stagedPartsDirectory = imported.packageURL.appendingPathComponent(
+        stagingDirectoryName, isDirectory: true)
+      let stagedPart0 = stagedPartsDirectory.appendingPathComponent("aurora.img.zst.part00")
       XCTAssertEqual(try Data(contentsOf: stagedPart0), part0)
       XCTAssertEqual(try mode(stagedPart0), 0o400)
 
@@ -693,10 +693,7 @@
       let reopenedAfter = try importer.reopenRetained(
         named: imported.packageURL.lastPathComponent, in: fixture.destination)
       XCTAssertNil(reopenedAfter.deferredPayload)
-      XCTAssertFalse(
-        FileManager.default.fileExists(
-          atPath: imported.packageURL.appendingPathComponent(
-            ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName).path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: stagedPartsDirectory.path))
     }
 
     func testPrepareDeferredPayloadRejectsTamperedPartNonHTTPSAndReinstall() throws {
