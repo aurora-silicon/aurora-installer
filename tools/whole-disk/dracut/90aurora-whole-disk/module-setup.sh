@@ -62,6 +62,7 @@ install() {
       awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u)
   fi
   inst_simple @PREFIX@/bin/aurora-whole-disk /usr/bin/aurora-whole-disk || return 1
+  inst_simple "$libdir/initramfs-runner" /usr/lib/aurora-whole-disk/initramfs-runner || return 1
   inst_simple "$libdir/aurora_whole_disk.py" || return 1
   inst_simple "$libdir/apfs_ro.py" || return 1
   if [[ -f $libdir/product ]]; then

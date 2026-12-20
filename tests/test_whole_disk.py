@@ -1378,8 +1378,7 @@ echo 'hook line two' >&2
 exit "${FAKE_RC:-0}"
 """)
         os.chmod(fake, 0o755)
-        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
-                              "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "initramfs-runner.sh")
         with open(module) as f:
             script = f.read()
         script = script.replace("/usr/bin/aurora-whole-disk", fake)
@@ -1475,17 +1474,231 @@ exit "${FAKE_RC:-0}"
         with open(counter) as f:
             self.assertEqual(f.read().strip(), "2")
 
-    def test_hook_halts_for_stale_geometry_or_post_switch_mismatch(self):
+    def test_runner_waits_for_the_firmware_esp_without_polling_when_systemd_asks(self):
+        for chosen_name in ("aurora,efi-system-partition", "asahi,efi-system-partition"):
+            with self.subTest(chosen=chosen_name):
+                hook, run_dir, _, env, script = self.hook_fixture()
+                root = os.path.dirname(run_dir)
+                chosen = os.path.join(root, "chosen")
+                os.mkdir(chosen)
+                uuid = "11111111-0000-4000-8000-00000ABCDEF4"
+                with open(os.path.join(chosen, chosen_name), "wb") as f:
+                    f.write(uuid.encode() + b"\0")
+                bin_dir = os.path.join(root, "bin")
+                os.mkdir(bin_dir)
+                udev_log = os.path.join(root, "udevadm.log")
+                with open(os.path.join(bin_dir, "udevadm"), "w") as f:
+                    f.write("#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$UDEV_LOG\"\n")
+                with open(os.path.join(bin_dir, "tr"), "w") as f:
+                    f.write("#!/bin/bash\nexec /usr/bin/tr \"$@\"\n")
+                with open(os.path.join(bin_dir, "modprobe"), "w") as f:
+                    f.write("#!/bin/bash\nexit 0\n")
+                for name in ("udevadm", "tr", "modprobe"):
+                    os.chmod(os.path.join(bin_dir, name), 0o755)
+                env = dict(env, PATH=bin_dir + os.pathsep + env["PATH"],
+                           AURORA_WHOLE_DISK_WAIT_FOR_ESP="1", UDEV_LOG=udev_log)
+                result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("udevadm wait --initialized=yes --settle --timeout=90", script)
+                with open(udev_log) as f:
+                    wait = f.read()
+                self.assertIn("--initialized=yes --settle --timeout=90", wait)
+                self.assertIn("/dev/disk/by-partuuid/" + uuid.lower(), wait)
+
+    def test_runner_fails_for_stale_geometry_or_post_switch_mismatch(self):
         for code in ("3", "4"):
             with self.subTest(rc=code):
                 hook, _, counter, env, _ = self.hook_fixture()
                 env["FAKE_RC"] = code
                 result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("HOOK_DIED", result.stdout + result.stderr)
+                self.assertEqual(result.returncode, int(code), result.stdout + result.stderr)
                 self.assertIn("hook line one", result.stdout + result.stderr)
                 with open(counter) as f:
                     self.assertEqual(f.read().strip(), "1")
+
+    def test_dracut_hook_delegates_to_the_shared_runner_and_dies_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            runner = os.path.join(d, "runner")
+            with open(runner, "w") as f:
+                f.write("#!/bin/bash\nexit 4\n")
+            os.chmod(runner, 0o755)
+            source = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                                  "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+            with open(source) as f:
+                script = f.read()
+            self.assertIn("/usr/lib/aurora-whole-disk/initramfs-runner", script)
+            script = script.replace("/usr/lib/aurora-whole-disk/initramfs-runner", runner)
+            hook = os.path.join(d, "dracut-hook")
+            with open(hook, "w") as f:
+                f.write("die() { echo HOOK_DIED >&2; exit 1; }\n" + script)
+            result = subprocess.run(["bash", hook], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HOOK_DIED", result.stdout + result.stderr)
+
+
+class MkinitcpioInitramfs(unittest.TestCase):
+    def mkinitcpio_path(self, *parts):
+        return os.path.join(HERE, "..", "tools", "whole-disk", "mkinitcpio", *parts)
+
+    def hooks_after_dropin(self, hooks):
+        conf = self.mkinitcpio_path("96-aurora-whole-disk.conf")
+        script = 'HOOKS=({}); source "$1"; printf "%s\\n" "${{HOOKS[@]}}"'.format(hooks)
+        result = subprocess.run(["bash", "-c", script, "hooks", conf],
+                                check=True, capture_output=True, text=True)
+        return result.stdout.split()
+
+    def test_dropin_inserts_before_encryption_or_filesystems_once(self):
+        self.assertEqual(
+            self.hooks_after_dropin("base systemd modconf block sd-encrypt aurora-root filesystems fsck"),
+            ["base", "systemd", "modconf", "block", "aurora-whole-disk", "sd-encrypt",
+             "aurora-root", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base udev block encrypt filesystems fsck"),
+            ["base", "udev", "block", "aurora-whole-disk", "encrypt", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base systemd block filesystems fsck"),
+            ["base", "systemd", "block", "aurora-whole-disk", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base filesystems aurora-whole-disk fsck aurora-whole-disk"),
+            ["base", "aurora-whole-disk", "filesystems", "fsck"])
+
+    def test_systemd_unit_is_required_before_cryptsetup_and_sysroot(self):
+        with open(self.mkinitcpio_path("aurora-whole-disk-initramfs.service")) as f:
+            service = f.read()
+        with open(self.mkinitcpio_path("aurora-whole-disk-sysroot.conf")) as f:
+            sysroot = f.read()
+        self.assertIn("Before=cryptsetup-pre.target sysroot.mount initrd-root-device.target", service)
+        self.assertIn("Before=aurora-initrd-root.service", service)
+        self.assertIn("After=systemd-udevd.service systemd-udev-trigger.service", service)
+        self.assertIn(
+            "After=aurora-vendor-firmware.service aurora-vendorfw-initrd.service "
+            "omarchy-vendorfw-initrd.service", service)
+        self.assertIn("Environment=AURORA_WHOLE_DISK_WAIT_FOR_ESP=1", service)
+        self.assertIn("ExecStart=/usr/lib/aurora-whole-disk/initramfs-runner", service)
+        self.assertIn("Requires=aurora-whole-disk-initramfs.service", sysroot)
+        self.assertIn("After=aurora-whole-disk-initramfs.service", sysroot)
+
+    def test_busybox_hook_retries_in_hook_passes_and_stops_closed_on_fatal_rc(self):
+        with tempfile.TemporaryDirectory() as d:
+            runner = os.path.join(d, "runner")
+            with open(runner, "w") as f:
+                f.write("#!/bin/bash\nexit \"${FAKE_RC:-0}\"\n")
+            os.chmod(runner, 0o755)
+            with open(self.mkinitcpio_path("aurora-whole-disk.hook")) as f:
+                hook_text = f.read().replace(
+                    "/usr/lib/aurora-whole-disk/initramfs-runner", runner)
+            hook = os.path.join(d, "hook")
+            with open(hook, "w") as f:
+                f.write(hook_text)
+            prefix = ("err() { printf '%s\\n' \"$*\" >&2; }\n"
+                      "launch_interactive_shell() { echo HOOK_FATAL; }\n")
+            for code, fatal in (("0", False), ("3", True), ("4", True)):
+                with self.subTest(rc=code):
+                    script = prefix + "source \"$1\"\nrun_earlyhook\n"
+                    result = subprocess.run(["bash", "-c", script, "hook", hook],
+                                            env=dict(os.environ, FAKE_RC=code),
+                                            capture_output=True, text=True)
+                    if fatal:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("HOOK_FATAL", result.stdout)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertNotIn("HOOK_FATAL", result.stdout)
+
+    def test_install_hook_packs_python_systemd_units_and_runscript(self):
+        source = self.mkinitcpio_path("aurora-whole-disk.install")
+        with tempfile.TemporaryDirectory() as d:
+            python = os.path.join(d, "python")
+            with open(python, "w") as f:
+                f.write("""#!/bin/bash
+if [[ $* == *platstdlib* ]]; then
+  printf '%s\n' "$PLATSTDLIB"
+else
+  printf '%s\n' "$STDLIB"
+fi
+""")
+            os.chmod(python, 0o755)
+            stdlib = os.path.join(d, "stdlib")
+            platstdlib = os.path.join(d, "platstdlib")
+            libdir = os.path.join(d, "lib")
+            prefix = os.path.join(d, "prefix")
+            for path in (stdlib, platstdlib, os.path.join(libdir, "initcpio"), prefix):
+                os.makedirs(path)
+            for name in ("site.py", "os.py"):
+                with open(os.path.join(stdlib, name), "w") as f:
+                    f.write("# stdlib\n")
+            with open(os.path.join(platstdlib, "archive.so"), "w") as f:
+                f.write("native\n")
+            for name in ("aurora_whole_disk.py", "apfs_ro.py", "initramfs-runner"):
+                with open(os.path.join(libdir, name), "w") as f:
+                    f.write("# tool\n")
+            for name in ("aurora-whole-disk-initramfs.service", "aurora-whole-disk-sysroot.conf"):
+                with open(os.path.join(libdir, "initcpio", name), "w") as f:
+                    f.write("# initrd integration\n")
+            with open(source) as f:
+                script = f.read()
+            script = script.replace("@PYTHON@", python)
+            script = script.replace("@LIBDIR@", libdir).replace("@PREFIX@", prefix)
+            install = os.path.join(d, "aurora-whole-disk.install")
+            with open(install, "w") as f:
+                f.write(script)
+            log = os.path.join(d, "added.txt")
+            wrapper = """set -eu
+add_binary() { printf 'binary:%s\n' "$1" >> "$ADDED"; }
+add_module() { printf 'module:%s\n' "$1" >> "$ADDED"; }
+add_file() { printf 'file:%s>%s\n' "$1" "${2:-$1}" >> "$ADDED"; }
+add_symlink() { printf 'symlink:%s>%s\n' "$1" "$2" >> "$ADDED"; }
+add_runscript() { printf 'runscript\n' >> "$ADDED"; }
+source "$INSTALL_HOOK"
+build
+"""
+            env = dict(os.environ, STDLIB=stdlib, PLATSTDLIB=platstdlib,
+                       ADDED=log, INSTALL_HOOK=install, BUILDROOT=os.path.join(d, "root"))
+            result = subprocess.run(["bash", "-c", wrapper], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with open(log) as f:
+                added = f.read().splitlines()
+        self.assertIn("binary:bash", added)
+        self.assertIn("binary:udevadm", added)
+        self.assertIn("runscript", added)
+        self.assertIn(f"file:{os.path.join(stdlib, 'site.py')}>{os.path.join(stdlib, 'site.py')}", added)
+        self.assertIn(
+            f"file:{os.path.join(platstdlib, 'archive.so')}>{os.path.join(platstdlib, 'archive.so')}", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-initramfs.service')}>"
+            "/usr/lib/systemd/system/aurora-whole-disk-initramfs.service", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-sysroot.conf')}>"
+            "/usr/lib/systemd/system/sysroot.mount.d/aurora-whole-disk.conf", added)
+        self.assertIn(
+            "symlink:/usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service>"
+            "../aurora-whole-disk-initramfs.service", added)
+
+    def test_make_install_wires_mkinitcpio_and_the_shared_runner(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = subprocess.run(
+                ["make", "install", f"DESTDIR={d}"],
+                cwd=os.path.join(HERE, "..", "tools", "whole-disk"),
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected = [
+                "usr/lib/aurora-whole-disk/initramfs-runner",
+                "usr/lib/aurora-whole-disk/initcpio/aurora-whole-disk-initramfs.service",
+                "usr/lib/aurora-whole-disk/initcpio/aurora-whole-disk-sysroot.conf",
+                "usr/lib/initcpio/install/aurora-whole-disk",
+                "usr/lib/initcpio/hooks/aurora-whole-disk",
+                "etc/mkinitcpio.conf.d/96-aurora-whole-disk.conf",
+                "usr/lib/dracut/modules.d/90aurora-whole-disk/aurora-whole-disk-initramfs.sh",
+            ]
+            for rel in expected:
+                self.assertTrue(os.path.exists(os.path.join(d, rel)), rel)
+            with open(os.path.join(d, "usr/lib/initcpio/install/aurora-whole-disk")) as f:
+                install_hook = f.read()
+            self.assertNotIn("@PYTHON@", install_hook)
+            self.assertNotIn("@LIBDIR@", install_hook)
+            self.assertNotIn("@PREFIX@", install_hook)
+            self.assertIn("/usr/lib/aurora-whole-disk", install_hook)
 
 
 class InitramfsHelpers(unittest.TestCase):
