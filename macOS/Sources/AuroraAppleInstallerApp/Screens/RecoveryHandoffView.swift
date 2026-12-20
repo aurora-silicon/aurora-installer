@@ -9,6 +9,9 @@ struct RecoveryHandoffView: View {
   var selection = AuroraInstallationSelection()
   var device: MacHeaderDisplay = .unknown
   var onReinstall: (() -> Void)? = nil
+  /// Reports the steps', the dialog's and the footer note's frames in the
+  /// window, for layout tests.
+  var onLayoutFrame: ((String, CGRect) -> Void)? = nil
   @State private var busy = false
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
@@ -95,13 +98,19 @@ struct RecoveryHandoffView: View {
     InstallerPage(
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
-      HStack(alignment: .center, spacing: Space.xxl) {
+      // The steps start level with the art, and the block keeps a gap
+      // under it: step 3 stays clear of the dialog and the footer at every
+      // window size.
+      HStack(alignment: .top, spacing: Space.xxl) {
         art
         instructions
+          .reportingFrame("handoff-steps", to: onLayoutFrame)
       }
       .frame(maxWidth: .infinity)
+      .padding(.bottom, Space.xl)
     } note: {
       Text(shutdownNote ?? Copy.notReady)
+        .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
         Button("Reset or Erase…", action: onReinstall)
@@ -121,6 +130,7 @@ struct RecoveryHandoffView: View {
     .overlay(alignment: .bottom) {
       if showingShutdownConfirmation {
         shutdownDialog
+          .reportingFrame("handoff-dialog", to: onLayoutFrame)
           // Low over the page, above the footer: it covers part of the art
           // on purpose, as mocked.
           .padding(.bottom, Space.xxl * 3)
@@ -297,6 +307,19 @@ struct RecoveryHandoffView: View {
         failure = error.localizedDescription
         showingFailure = true
       }
+    }
+  }
+}
+
+extension View {
+  /// Reports this view's frame in the window to `report`, when given.
+  fileprivate func reportingFrame(_ id: String, to report: ((String, CGRect) -> Void)?)
+    -> some View
+  {
+    onGeometryChange(for: CGRect.self) {
+      $0.frame(in: .global)
+    } action: {
+      report?(id, $0)
     }
   }
 }
