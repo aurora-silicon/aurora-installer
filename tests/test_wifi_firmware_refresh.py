@@ -977,6 +977,36 @@ class SecureBootTest(Case):
                       self.out)
 
 
+class BootNetworkTest(unittest.TestCase):
+    def test_unit_starts_without_pulling_in_network_startup(self):
+        unit = ROOT / "tools/wifi-firmware/aurora-wifi-firmware.service"
+        lines = unit.read_text().splitlines()
+        after = set()
+        for line in lines:
+            key, _, value = line.partition("=")
+            if key == "After":
+                after.update(value.split())
+            if key in ("After", "Wants", "Requires", "BindsTo"):
+                self.assertNotIn("network-online.target", value.split())
+                self.assertNotIn("NetworkManager-wait-online.service", value.split())
+        self.assertTrue({"multi-user.target", "local-fs.target", "network.target"} <= after)
+        self.assertIn("WantedBy=multi-user.target", lines)
+        self.assertIn("Type=exec", lines)
+        self.assertIn("ExecStart=/usr/bin/aurora-wifi-firmware boot", lines)
+        self.assertIn("SuccessExitStatus=1 2", lines)
+
+    def test_uses_distribution_wait_and_tolerates_a_failed_job(self):
+        with mock.patch.object(awf.subprocess, "run", return_value=types.SimpleNamespace(returncode=1)) as run:
+            awf.wait_for_network()
+        run.assert_called_once_with(["systemctl", "--no-ask-password", "--job-mode=fail",
+                                     "start", "network-online.target"], check=False)
+
+    def test_missing_systemctl_does_not_prevent_the_read(self):
+        with mock.patch.object(awf.subprocess, "run", side_effect=FileNotFoundError()), \
+                self.assertLogs(awf.log, level="WARNING"):
+            awf.wait_for_network()
+
+
 class MainTest(Case):
     """The commands as the boot unit and a person run them."""
 
@@ -984,6 +1014,9 @@ class MainTest(Case):
         super().setUp()
         self.esp = make_esp(self.root, wifi_tree("old"))
         self.mac = self.macos(wifi_tree("new"))
+        wait = mock.patch.object(awf, "wait_for_network")
+        self.wait = wait.start()
+        self.addCleanup(wait.stop)
         self.saved = {k: getattr(awf, k) for k in ("STATE_DIR", "BACKUP_ROOT", "wifi_board",
                                                    "restore_image", "exchange", "verify",
                                                    "mac_board", "os_fw_version")}
@@ -1068,17 +1101,42 @@ class MainTest(Case):
 
     def test_a_checked_boot_needs_no_network(self):
         self.checked()
+        self.wait.reset_mock()
         with mock.patch.object(awf, "restore_image", side_effect=AssertionError("network read")):
             self.assertEqual(self.run_main("boot"), 0)
+        self.wait.assert_not_called()
         # A new stub firmware version is another restore image: read it once.
         calls = []
         with mock.patch.object(awf, "os_fw_version", return_value="26.3"), \
                 mock.patch.object(awf, "restore_image", side_effect=lambda **kw: calls.append(1) or [self.mac]):
             self.run_main("boot")
         self.assertEqual(calls, [1])
+        self.wait.assert_called_once_with()
+
+    def test_pending_link_check_waits_before_verification_only_on_the_next_boot(self):
+        self.assertEqual(self.run_main("update"), 0)
+        st = awf.read_state()
+        st["pending"].update(probes=["link:brcmfmac"], boot_id="current")
+        awf.write_state(st)
+        with mock.patch.object(awf, "boot_id", return_value="current"):
+            self.assertEqual(self.run_main("boot"), 0)
+        self.wait.assert_not_called()
+
+        def verify(state, esp):
+            self.wait.assert_called_once_with()
+            return "waiting"
+
+        with mock.patch.object(awf, "boot_id", return_value="next"), \
+                mock.patch.object(awf, "verify", side_effect=verify) as check:
+            self.assertEqual(self.run_main("boot"), 0)
+        check.assert_called_once()
 
     def test_unreachable_at_boot_is_not_now(self):
-        with mock.patch.object(awf, "restore_image", side_effect=awf.NotNow("offline")):
+        def offline():
+            self.wait.assert_called_once_with()
+            raise awf.NotNow("offline")
+
+        with mock.patch.object(awf, "restore_image", side_effect=offline):
             self.assertEqual(self.run_main("boot"), 2)
         self.assertIsNone(awf.read_state().get("refused"))
 
@@ -1121,6 +1179,7 @@ class MainTest(Case):
                 self.assertEqual(self.run_main("boot"), 1)
             # A person asking for it still gets a full try.
             self.assertEqual(self.run_main("update"), 1)
+            self.wait.assert_called_once_with()
         # Space freed on the ESP: the boot tries again and the change goes in.
         self.assertEqual(self.run_main("boot"), 0)
         st = awf.read_state()
@@ -1210,6 +1269,7 @@ class MainTest(Case):
         self.assertNotEqual(reverted, changed)
         self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.tree_hashes(self.esp), reverted)
+        self.wait.assert_not_called()
         # update brings it back, and the boot unit follows again.
         self.assertEqual(self.run_main("update"), 0)
         manifest = awf.radio_in(awf.parse_manifest(

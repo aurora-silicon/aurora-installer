@@ -107,6 +107,7 @@ delete_loop
 cp --sparse=always "$single" "$dual"
 cp --sparse=always "$single" "$luks"
 cp --sparse=always "$single" "$interrupted"
+luks_systemd=$work/luks-systemd.raw
 attach_fixture() {
   loop=$(losetup --find --show --sector-size 4096 --partscan "$1")
   if [[ ! -e /sys/class/block/${loop##*/}/${loop##*/}p3 ]]; then
@@ -127,7 +128,9 @@ cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-ite
 cryptsetup open --key-file "$work/guest/luks.key" "${loop}p5" "$mapper"
 make_root "/dev/mapper/$mapper"
 cryptsetup close "$mapper"
+luks_uuid=$(cryptsetup luksUUID "${loop}p5")
 delete_loop
+cp --sparse=always "$luks" "$luks_systemd"
 
 # x86 QEMU has no Apple device tree. Supply only the synthetic /chosen path;
 # the installed hooks still choose the disk, ESP and root themselves.
@@ -145,7 +148,7 @@ fi
 if grep -q " /sysroot " /proc/mounts || [[ -e /dev/mapper/aurora-vm-root ]]; then
   exit 2
 fi
-printf 'VM: migration hook entered before root mount\n'
+printf 'VM: migration hook entered before root mount\n' >/dev/console
 if grep -qw 'aurora.vm.case=interrupt-cut' /proc/cmdline; then
   export AURORA_WHOLE_DISK_TEST_STOP=table-esp
   result=0
@@ -187,7 +190,7 @@ if case != "dual":
         p["start"] = start * 1024**2
     expected[4]["size"] = end - expected[4]["start"]
 root = gpt["parts"][4]
-rootdev = "/dev/mapper/aurora-vm-root" if case == "luks" else root["node"]
+rootdev = "/dev/mapper/aurora-vm-root" if case in ("luks", "luks-systemd") else root["node"]
 with open("/proc/mounts") as f:
     assert any(fields[1:3] == ["/sysroot", "btrfs"]
                and Path(fields[0]).resolve() == Path(rootdev).resolve()
@@ -201,7 +204,7 @@ def btrfs_size():
     return int(re.search(r"^total_bytes\s+(\d+)$", superblock, re.MULTILINE)[1])
 
 room = expected[4]["size"]
-if case == "luks":
+if case in ("luks", "luks-systemd"):
     header = json.loads(wd.run(["cryptsetup", "luksDump", "--dump-json-metadata", root["node"]]))
     offset = int(header["segments"]["0"]["offset"])
     assert btrfs_size() == original[4]["size"] - offset
@@ -273,11 +276,25 @@ env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --
   --include "$work/99-aurora-vm-verify.sh" /lib/dracut/hooks/pre-pivot/99-aurora-vm-verify.sh \
   "$work/initramfs.img" "$kver" > "$work/dracut.log" 2>&1 || { tail -30 "$work/dracut.log"; exit 1; }
 
+env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --force --nostrip --no-hostonly \
+  --modules "systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules dm crypt aurora-whole-disk" \
+  --add-drivers "${drivers[*]}" --install "poweroff sync grep cryptsetup findmnt" \
+  --include "$work/guest" /etc/aurora-vm-test \
+  --include "$work/guest/chosen" /etc/aurora-vm-test/chosen \
+  --include "$work/99-aurora-vm-verify.sh" /lib/dracut/hooks/pre-pivot/99-aurora-vm-verify.sh \
+  "$work/initramfs-systemd.img" "$kver" > "$work/dracut-systemd.log" 2>&1 || { tail -30 "$work/dracut-systemd.log"; exit 1; }
+lsinitrd "$work/initramfs-systemd.img" > "$work/initramfs-systemd.list" 2>/dev/null
+grep -q '/systemd$' "$work/initramfs-systemd.list"
+
 boot_vm() {
-  local case=$1 disk=$2 log=$work/$1.log
+  local case=$1 disk=$2 log=$work/$1.log initrd=${3:-$work/initramfs.img}
+  local append="console=ttyS0 root=/dev/sda5 rootfstype=btrfs ro rd.shell=0 panic=1 quiet aurora.vm.case=$case aurora.vm.lib=$prefix/lib/aurora-whole-disk"
+  if [[ $case == luks-systemd ]]; then
+    append="console=ttyS0 root=/dev/mapper/aurora-vm-root rootfstype=btrfs ro rd.shell=0 panic=1 quiet aurora.vm.case=$case aurora.vm.lib=$prefix/lib/aurora-whole-disk rd.luks.uuid=$luks_uuid rd.luks.name=$luks_uuid=aurora-vm-root rd.luks.key=$luks_uuid=/etc/aurora-vm-test/luks.key"
+  fi
   timeout 180 qemu-system-x86_64 -accel kvm -cpu host -m 1024 -nodefaults -no-reboot \
-    -display none -serial stdio -kernel "$kernel" -initrd "$work/initramfs.img" \
-    -append "console=ttyS0 root=/dev/sda5 rootfstype=btrfs ro rd.shell=0 panic=1 quiet aurora.vm.case=$case aurora.vm.lib=$prefix/lib/aurora-whole-disk" \
+    -display none -serial stdio -kernel "$kernel" -initrd "$initrd" \
+    -append "$append" \
     -drive "file=$disk,if=none,id=disk,format=raw" -device virtio-scsi-pci \
     -device scsi-hd,drive=disk,logical_block_size=4096,physical_block_size=4096 \
     > "$log" 2>&1 || { tail -45 "$log"; return 1; }
@@ -293,12 +310,12 @@ boot_vm() {
     return 1
   fi
   case "$case" in
-    single-first|luks)
+    single-first|luks|luks-systemd)
       for part in 'startup container' 'EFI partition' '/boot partition' 'root partition'; do
         grep -Fq "Moved the $part to byte" "$log" || return 1
       done
       grep -Fq 'Single Boot root migration complete; removal marker cleared.' "$log" || return 1
-      if [[ $case == luks ]]; then
+      if [[ $case == luks || $case == luks-systemd ]]; then
         grep -Fq 'growing its inner file system is deferred' "$log" || return 1
         grep -Fq 'Grew the encrypted root file system after unlock.' "$log" || return 1
       fi
@@ -318,6 +335,7 @@ boot_vm single-first "$single"
 boot_vm single-second "$single"
 boot_vm dual "$dual"
 boot_vm luks "$luks"
+boot_vm luks-systemd "$luks_systemd" "$work/initramfs-systemd.img"
 boot_vm interrupt-cut "$interrupted"
 boot_vm interrupted "$interrupted"
-echo "PASS: all five QEMU/KVM scenarios (six boots, including the interrupted boot)"
+echo "PASS: all six QEMU/KVM scenarios (seven boots, including the interrupted boot and systemd-in-initrd LUKS)"

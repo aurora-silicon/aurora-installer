@@ -4,11 +4,19 @@
   import Foundation
 
   protocol NativeInstallationFinishing: Sendable {
+    func startRemotePrefetch(journal: URL) -> NativeVendorFirmware.RemotePrefetch?
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
-      bootMode: BootMode
+      bootMode: BootMode,
+      remotePrefetch: NativeVendorFirmware.RemotePrefetch?
     ) async throws
+  }
+
+  extension NativeInstallationFinishing {
+    func startRemotePrefetch(journal _: URL) -> NativeVendorFirmware.RemotePrefetch? {
+      nil
+    }
   }
 
   protocol NativeInstallationFinishingPreparing: Sendable {
@@ -63,16 +71,27 @@
     let disks: NativeAPFSPlatform
     let ambientLight: Data?
 
+    private func vendorFirmware() -> NativeVendorFirmware {
+      NativeVendorFirmware(
+        package: package, approved: approved, plan: stub, peripherals: peripherals,
+        owner: owner, environment: environment, disks: disks, ambientLight: { self.ambientLight }
+      )
+    }
+
+    func startRemotePrefetch(journal: URL) -> NativeVendorFirmware.RemotePrefetch? {
+      vendorFirmware().startRemotePrefetch(journal: journal)
+    }
+
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
-      bootMode: BootMode
+      bootMode: BootMode,
+      remotePrefetch: NativeVendorFirmware.RemotePrefetch?
     ) async throws {
       _ = try await InstallerPerformance.measuring("vendor_firmware") {
-        try await NativeVendorFirmware(
-          package: package, approved: approved, plan: stub, peripherals: peripherals,
-          owner: owner, environment: environment, disks: disks, ambientLight: { self.ambientLight }
-        ).prepare(journal: journal, authorization: authorization, bootstrap: sourceBootstrap)
+        try await vendorFirmware().prepare(
+          journal: journal, authorization: authorization, bootstrap: sourceBootstrap,
+          remotePrefetch: remotePrefetch)
       }
       try await InstallerPerformance.measuring("recovery_installation") {
         try await NativeRecoveryInstallation(

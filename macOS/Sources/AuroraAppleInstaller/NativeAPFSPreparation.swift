@@ -390,6 +390,12 @@
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, onProgress: (@Sendable (String) -> Void)?
     ) throws
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress: (@Sendable (String) -> Void)?,
+      onResizeComplete: (@Sendable () -> Void)?
+    ) throws
   }
 
   extension NativeAPFSExecuting {
@@ -399,6 +405,16 @@
     ) throws {
       try prepareTarget(
         journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+    }
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap, onProgress: (@Sendable (String) -> Void)?,
+      onResizeComplete _: (@Sendable () -> Void)?
+    ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+        onProgress: onProgress)
     }
   }
 
@@ -544,13 +560,24 @@
     ) throws {
       try prepareTarget(
         journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
-        onProgress: nil)
+        onProgress: nil, onResizeComplete: nil)
     }
 
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap,
       onProgress: (@Sendable (String) -> Void)?
+    ) throws {
+      try prepareTarget(
+        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+        onProgress: onProgress, onResizeComplete: nil)
+    }
+
+    func prepareTarget(
+      journal: URL, authorization: MachineOwnerAuthorization,
+      sourceBootstrap: NativeSourceBootstrap,
+      onProgress: (@Sendable (String) -> Void)?,
+      onResizeComplete: (@Sendable () -> Void)?
     ) throws {
       let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
       try file.transaction {
@@ -597,7 +624,9 @@
         }
         // A changed or partially written disk intent cannot match this header.
         let before = facts.disk.snapshot
-        let requestedLabel = try package.developerStubName ?? metadata.target().name
+        let requestedLabel =
+          try package.developerStubName
+          ?? DistributionRegistry.startupVolumeName(forPayloadName: metadata.target().name)
         guard (1...80).contains(requestedLabel.unicodeScalars.count),
           !requestedLabel.utf8.contains(UInt8(ascii: "/")),
           !requestedLabel.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
@@ -623,7 +652,10 @@
         try requireSourceOwner(
           file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: false,
           layout: before)
-        guard try platform.snapshot() == before else { throw NativeAPFSError.changedLayout }
+        // Read from diskutil: the container is resized from this layout.
+        guard try DiskLayoutCache.fresh({ try platform.snapshot() }) == before else {
+          throw NativeAPFSError.changedLayout
+        }
         try file.append(
           type: "event",
           payload: [
@@ -673,6 +705,9 @@
           expected.partitions[index].size = size
           guard available == expected else { throw NativeAPFSError.changedLayout }
         }
+        // Any macOS container shrink has finished; safe to warm restore ranges
+        // into the host cache while the new stub container and volumes are built.
+        onResizeComplete?()
         let free = try freeExtent(available)
         guard let predecessor = available.partitions.first(where: { $0.identifier == free.source })
         else {

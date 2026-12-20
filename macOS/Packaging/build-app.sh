@@ -128,6 +128,28 @@ sealed_catalog_signature="$release_directory/catalog.json.sig"
   || fail "release.json is missing or unsafe"
 [[ -f $trust_root && ! -L $trust_root ]] \
   || fail "trust-root.ed25519.pub is missing or unsafe"
+# Keep structural test builds usable, but explain what opening the raw app
+# cannot do. Scripts consuming the final app path depend on stdout staying clean.
+if [[ ${AURORA_PRIVATE_PLAIN_TEST:-0} != "1" && ${AURORA_PRIVATE_LIMINE_TEST:-0} != "1" ]]; then
+  has_profiles=false
+  for descriptor in "$release_directory"/Profiles/*/release.json; do
+    if [[ -f $descriptor ]]; then
+      has_profiles=true
+      break
+    fi
+  done
+  if [[ $has_profiles == false ]]; then
+    echo "build-app: No distribution profiles found. All release channels will be unavailable." >&2
+    echo "Prepare the release directory with scripts/prepare-distribution-release.py (see Release/README.md)." >&2
+  fi
+  if [[ $signing_identity == "-" ]]; then
+    echo "build-app: Opening this ad-hoc app alone cannot start the helper for installs or bootloader updates." >&2
+    if [[ ${AURORA_DEVELOPER_BUILD:-0} != "1" ]]; then
+      echo "For local installation, prepare profiles with --sealed and rebuild with AURORA_DEVELOPER_BUILD=1." >&2
+    fi
+    echo "Run Packaging/build-developer-pkg.sh and install the resulting package (see Packaging/README.md)." >&2
+  fi
+fi
 (( $(stat -f %z "$release_descriptor") <= 65536 )) \
   || fail "release.json exceeds 65536 bytes"
 (( $(stat -f %z "$trust_root") == 32 )) \

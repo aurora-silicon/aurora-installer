@@ -175,10 +175,11 @@
     }
 
     static func boardPolicy(
-      for deviceIdentifier: String, hardware liveHardware: NativeInspectionHardware?
+      for deviceIdentifier: String, hardware liveHardware: NativeInspectionHardware?,
+      policy injectedPolicy: NativeInspectionPolicy? = nil
     ) -> BoardStubPolicy? {
       guard deviceIdentifier.hasPrefix("apple,"),
-        let policy = try? NativeInspectionPolicy.sealed()
+        let policy = injectedPolicy ?? (try? NativeInspectionPolicy.sealed())
       else { return nil }
       let model = String(deviceIdentifier.dropFirst(6))
       guard let device = policy.devices[model], !device.expert else { return nil }
@@ -187,6 +188,8 @@
         let minimum = try? policy.hardwareMinimum(chip: chipMin, device: device),
         let defaultFloor = try? policy.defaultMinimum(chip: chipMin, device: device)
       else { return nil }
+      let qualifiedCap = try? policy.qualifiedDefaultTargetVersion(
+        for: model, chip: chipMin, device: device)
       let candidates = policy.firmware.filter { entry in
         guard !entry.expert,
           (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
@@ -209,17 +212,34 @@
       let qualifiedChoices = boardEntries.map {
         StubOverrideChoice(version: $0.version, build: $0.build)
       }.filter { seen.insert($0).inserted }
+      let requiredDefaultBuild: String? = {
+        guard let required = device.requiredDefaultBuild,
+          candidates.contains(where: {
+            $0.pin?.build == required && ($0.models?.contains(model) ?? true)
+          })
+        else { return nil }
+        return required
+      }()
       // A host shortfall can leave older choices available for an explicit
       // override. Selecting Default sends no override, so never promise one
       // of those versions when the board's usual default is unavailable.
       let preferred =
-        candidates.last {
-          ($0.models?.contains(model) ?? true)
-            && (try? NativeInspectionPolicy.Version.atLeast($0.version, defaultFloor)) == true
+        candidates.last { entry in
+          guard entry.models?.contains(model) ?? true,
+            requiredDefaultBuild == nil || entry.pin?.build == requiredDefaultBuild,
+            (try? NativeInspectionPolicy.Version.atLeast(entry.version, defaultFloor)) == true
+          else { return false }
+          if let qualifiedCap {
+            return (try? NativeInspectionPolicy.Version.atLeast(qualifiedCap, entry.version))
+              == true
+          }
+          return true
         }?.stubChoice
       let defaultChoice = preferred.flatMap { qualifiedChoices.contains($0) ? $0 : nil }
+      let latestQualified = policy.highestQualifiedFirmwareVersion
       let edgeEntry = eligible.last { entry in
-        entry.version == "27.2"
+        guard let latestQualified else { return false }
+        return entry.version == latestQualified
           && (defaultChoice.map { $0.version != entry.version } ?? true)
       }
       let edgeChoice = edgeEntry.map {

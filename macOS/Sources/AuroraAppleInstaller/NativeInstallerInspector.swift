@@ -102,6 +102,7 @@
       var disks = MacRemovalDiskOperator()
       disks.commands = { try NativeInspectionCommands.run($0) }
       disks.cleanupCommands = { try NativeInspectionCommands.run($0, cleanup: true) }
+      disks.layoutCache = .shared
       self.disks = disks
     }
 
