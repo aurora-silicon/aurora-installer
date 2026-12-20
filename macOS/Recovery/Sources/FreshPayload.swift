@@ -1,6 +1,12 @@
 import Foundation
 import zlib
 
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
 /// A release payload and the metadata that names it. The finalize stage reads
 /// both from local files (or a drive attached in recoveryOS), verifies their
 /// release pins, then writes the ESP payload, the signed Recovery app, its
@@ -27,6 +33,26 @@ struct FreshPayloadRequest: Equatable {
   let chipID: UInt64
   let allowCustomBootArguments: Bool
   let payloadName: String
+  let vendorFirmwareDirectory: String?
+
+  init(
+    wholeDisk: FreshWholeDiskRequest, payload: FreshPayloadFile, metadata: FreshPayloadFile,
+    boot: FreshPayloadImagePin, root: FreshPayloadImagePin, deviceIdentifier: String,
+    firmware: String, chipID: UInt64, allowCustomBootArguments: Bool, payloadName: String,
+    vendorFirmwareDirectory: String? = nil
+  ) {
+    self.wholeDisk = wholeDisk
+    self.payload = payload
+    self.metadata = metadata
+    self.boot = boot
+    self.root = root
+    self.deviceIdentifier = deviceIdentifier
+    self.firmware = firmware
+    self.chipID = chipID
+    self.allowCustomBootArguments = allowCustomBootArguments
+    self.payloadName = payloadName
+    self.vendorFirmwareDirectory = vendorFirmwareDirectory
+  }
 }
 
 struct FreshPayloadRefusal: Error, LocalizedError, Equatable {
@@ -236,6 +262,14 @@ struct FreshRecoveryAppFile: Equatable {
   let path: String
 }
 
+struct FreshVendorFile: Equatable {
+  let path: String
+  let member: String?
+  let sourcePath: String?
+  let size: Int
+  let sha256: String
+}
+
 struct FreshPayloadPlan {
   let template: FreshPayloadTemplate
   let directory: RestoreImageDirectory
@@ -244,7 +278,7 @@ struct FreshPayloadPlan {
   let appFiles: [FreshRecoveryAppFile]
   let manifestMember: String
   let icon: String
-  let vendorFiles: [String]
+  let vendorFiles: [FreshVendorFile]
   let stage1Member: String
   let stage1MachOMember: String
   let secureStage1Member: String?
@@ -257,10 +291,17 @@ struct FreshPayloadPlan {
   static let appBundleName = "Aurora Installer.app"
   static let manifestName = "omarchy-recovery-app.json"
   static let recoveryExecutablePath = "Contents/MacOS/OmarchyRecovery"
-  static let requiredVendorFiles = [
-    "esp/vendorfw/firmware.tar", "esp/vendorfw/firmware.cpio", "esp/vendorfw/manifest.txt",
+  static let requiredVendorPaths = [
+    "vendorfw/firmware.tar", "vendorfw/firmware.cpio", "vendorfw/manifest.txt",
   ]
-  static let optionalVendorFile = "esp/vendorfw/u-boot/asmedia/asm2214a-apple.bin"
+  static let optionalVendorPath = "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
+  static let requiredVendorFiles = requiredVendorPaths.map { "esp/" + $0 }
+  static let optionalVendorFile = "esp/" + optionalVendorPath
+
+  static func vendorLimit(for path: String) -> Int {
+    if path == "vendorfw/manifest.txt" { return 1 << 20 }
+    return path == optionalVendorPath ? 16 << 20 : 256 << 20
+  }
 
   /// Reads and validates the payload's central directory and every selected
   /// member's metadata. File bodies are checked when copied.
@@ -346,6 +387,8 @@ struct FreshPayloadPlan {
         || ["esp/aurora/stage1-j700.bin", "esp/aurora/stage1-j613.bin"].contains(member)
       {
         continue
+      } else if request.vendorFirmwareDirectory != nil && member.hasPrefix("esp/vendorfw/") {
+        continue
       } else {
         layout[member] = String(member.dropFirst(4))
       }
@@ -420,16 +463,61 @@ struct FreshPayloadPlan {
     guard let iconEntry = entries[template.icon], !iconEntry.isDirectory else {
       throw FreshPayloadRefusal.refuse("The payload has no startup volume icon.")
     }
-    for required in requiredVendorFiles {
-      guard let entry = entries[required], !entry.isDirectory else {
-        throw FreshPayloadRefusal.refuse("The payload has no vendor firmware file \(required).")
+    var vendorFiles = [FreshVendorFile]()
+    if let vendorDir = request.vendorFirmwareDirectory {
+      for path in requiredVendorPaths {
+        let relative = String(path.dropFirst("vendorfw/".count))
+        guard
+          let loaded = try readVendorFile(
+            relative: relative, in: vendorDir, maximum: vendorLimit(for: path), required: true)
+        else {
+          throw FreshPayloadRefusal.refuse(
+            "The vendor firmware directory is missing \(relative).")
+        }
+        vendorFiles.append(
+          FreshVendorFile(
+            path: path, member: nil, sourcePath: loaded.path, size: loaded.data.count,
+            sha256: RecoveryDigest.sha256(loaded.data)))
       }
-    }
-    var vendorFiles = requiredVendorFiles
-    if let entry = entries[optionalVendorFile], !entry.isDirectory,
-      try readMember(entry, directory: directory, read: read, maximum: 16 << 20).count > 0
-    {
-      vendorFiles.append(optionalVendorFile)
+      let optionalRelative = String(optionalVendorPath.dropFirst("vendorfw/".count))
+      if let loaded = try readVendorFile(
+        relative: optionalRelative, in: vendorDir,
+        maximum: vendorLimit(for: optionalVendorPath), required: false)
+      {
+        vendorFiles.append(
+          FreshVendorFile(
+            path: optionalVendorPath, member: nil, sourcePath: loaded.path,
+            size: loaded.data.count, sha256: RecoveryDigest.sha256(loaded.data)))
+      }
+    } else {
+      for path in requiredVendorPaths {
+        let member = "esp/" + path
+        guard let entry = entries[member], !entry.isDirectory else {
+          throw FreshPayloadRefusal.refuse(
+            "No vendor firmware directory was provided (--vendorfw-dir) and the payload has no vendor firmware file \(member)."
+          )
+        }
+        let data = try readMember(
+          entry, directory: directory, read: read, maximum: vendorLimit(for: path))
+        guard !data.isEmpty else {
+          throw FreshPayloadRefusal.refuse("The payload’s vendor firmware file \(member) is empty.")
+        }
+        vendorFiles.append(
+          FreshVendorFile(
+            path: path, member: member, sourcePath: nil, size: data.count,
+            sha256: RecoveryDigest.sha256(data)))
+      }
+      if let entry = entries[optionalVendorFile], !entry.isDirectory {
+        let data = try readMember(
+          entry, directory: directory, read: read,
+          maximum: vendorLimit(for: optionalVendorPath))
+        if !data.isEmpty {
+          vendorFiles.append(
+            FreshVendorFile(
+              path: optionalVendorPath, member: optionalVendorFile, sourcePath: nil,
+              size: data.count, sha256: RecoveryDigest.sha256(data)))
+        }
+      }
     }
     let secure =
       entries[FreshPayloadTemplate.secureStage1MachOMember] == nil
@@ -447,7 +535,8 @@ struct FreshPayloadPlan {
       ],
       "package": template.package, "board": template.board, "firmware": request.firmware,
       "chipID": request.chipID, "bootMode": bootMode, "stage2Path": stage2Path,
-      "espLayout": layout, "app": appFiles.map(\.path), "vendor": vendorFiles,
+      "espLayout": layout, "app": appFiles.map(\.path),
+      "vendor": vendorFiles.map { ["path": $0.path, "size": $0.size, "sha256": $0.sha256] },
     ]
     let digestData =
       (try? JSONSerialization.data(withJSONObject: digestObject, options: [.sortedKeys])) ?? Data()
@@ -460,6 +549,73 @@ struct FreshPayloadPlan {
       stage1MachOMember: FreshPayloadTemplate.commonStage1MachOMember,
       secureStage1Member: secure, selectedStage2Member: template.stage2,
       stage2Path: stage2Path, bootMode: bootMode, planDigest: digest)
+  }
+
+  /// Reads one vendor firmware file beneath `directory`, rejecting symlinks,
+  /// non-regular files, empty files, and files over `maximum` bytes.
+  static func readVendorFile(
+    relative: String, in directory: String, maximum: Int, required: Bool
+  ) throws -> (path: String, data: Data)? {
+    let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+      throw FreshPayloadRefusal.refuse("Invalid vendor firmware path \(relative).")
+    }
+    var dirFD = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard dirFD >= 0 else {
+      throw FreshPayloadRefusal.refuse(
+        "The vendor firmware directory \(directory) can’t be opened.")
+    }
+    defer { close(dirFD) }
+    for component in parts.dropLast() {
+      let nextFD = openat(dirFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      if nextFD < 0 {
+        if !required && errno == ENOENT { return nil }
+        throw FreshPayloadRefusal.refuse(
+          "The vendor firmware directory is missing or cannot traverse \(relative).")
+      }
+      close(dirFD)
+      dirFD = nextFD
+    }
+    let leaf = parts.last!
+    let fd = openat(dirFD, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    if fd < 0 {
+      if !required && errno == ENOENT { return nil }
+      throw FreshPayloadRefusal.refuse("The vendor firmware file \(relative) can’t be read.")
+    }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+      info.st_size <= Int64(maximum)
+    else {
+      throw FreshPayloadRefusal.refuse(
+        "The vendor firmware file \(relative) isn’t a valid non-empty regular file within size limits."
+      )
+    }
+    let expected = Int(info.st_size)
+    var data = Data()
+    data.reserveCapacity(expected)
+    var buffer = [UInt8](repeating: 0, count: min(1 << 20, expected))
+    while true {
+      let count = buffer.withUnsafeMutableBytes { ptr -> Int in
+        read(fd, ptr.baseAddress!, ptr.count)
+      }
+      if count < 0 {
+        if errno == EINTR { continue }
+        throw FreshPayloadRefusal.refuse("The vendor firmware file \(relative) couldn’t be read.")
+      }
+      if count == 0 { break }
+      guard data.count + count <= maximum else {
+        throw FreshPayloadRefusal.refuse(
+          "The vendor firmware file \(relative) is larger than allowed.")
+      }
+      data.append(contentsOf: buffer[0..<count])
+    }
+    guard data.count == expected else {
+      throw FreshPayloadRefusal.refuse(
+        "The vendor firmware file \(relative) changed while reading.")
+    }
+    let fullPath = URL(fileURLWithPath: directory).appendingPathComponent(relative).path
+    return (fullPath, data)
   }
 
   /// Reads one selected member with a bounded output and verifies its ZIP CRC.

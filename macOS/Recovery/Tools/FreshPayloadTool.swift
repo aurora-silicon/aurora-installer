@@ -6,17 +6,18 @@ import Foundation
 // writes the mapped ESP payload, the signed native Recovery app and its
 // InstallData, and the owner-independent install configuration.
 //
-//   aurora-fresh-payload --request REQUEST.json
+//   aurora-fresh-payload --request REQUEST.json [--vendorfw-dir DIR]
 //
 // REQUEST carries the disk-stage request fields (disk, stubBytes, espBytes,
 // bootBytes, rootMinimumBytes, label, boot/root pins), payload {source,size,
-// sha256}, metadata {source,size,sha256}, deviceIdentifier, firmware and
-// either chipID or executeWindow. Exit 0 installed, 1 failed, 2 refused.
+// sha256}, metadata {source,size,sha256}, deviceIdentifier, firmware,
+// optional vendorFirmwareDirectory and either chipID or executeWindow.
+// Exit 0 installed, 1 failed, 2 refused.
 
 @main struct FreshPayloadTool {
   static func usage() -> Never {
     FileHandle.standardError.write(
-      Data("usage: aurora-fresh-payload --request REQUEST.json\n".utf8))
+      Data("usage: aurora-fresh-payload --request REQUEST.json [--vendorfw-dir DIR]\n".utf8))
     exit(64)
   }
 
@@ -38,6 +39,8 @@ import Foundation
         tools.codesign = dir + "/codesign"
       }
     #endif
+    let cliVendorDir = value("--vendorfw-dir")
+    if let cliVendorDir, cliVendorDir.isEmpty { usage() }
     guard let requestPath = value("--request"), args.isEmpty,
       let data = FileManager.default.contents(atPath: requestPath),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -85,13 +88,23 @@ import Foundation
     let payloadName =
       object["payloadName"] as? String
       ?? URL(fileURLWithPath: payload.source).lastPathComponent
+    let requestVendorDir: String?
+    if let cliVendorDir {
+      requestVendorDir = cliVendorDir
+    } else if let raw = object["vendorFirmwareDirectory"] as? String {
+      guard !raw.isEmpty else { usage() }
+      requestVendorDir = raw
+    } else {
+      requestVendorDir = nil
+    }
     let request = FreshPayloadRequest(
       wholeDisk: FreshWholeDiskRequest(
         stubBytes: number("stubBytes"), espBytes: number("espBytes"),
         bootBytes: number("bootBytes"), rootMinimumBytes: number("rootMinimumBytes"), label: label),
       payload: payload, metadata: metadata, boot: boot, root: root,
       deviceIdentifier: deviceIdentifier, firmware: firmware, chipID: chipID,
-      allowCustomBootArguments: allowCustomBootArguments, payloadName: payloadName)
+      allowCustomBootArguments: allowCustomBootArguments, payloadName: payloadName,
+      vendorFirmwareDirectory: requestVendorDir)
     do {
       let outcome = try FreshPayloadInstall.install(
         disk: disk, request: request, tools: tools, log: { print($0) })

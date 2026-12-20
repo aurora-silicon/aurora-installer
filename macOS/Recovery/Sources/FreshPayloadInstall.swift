@@ -541,8 +541,27 @@ enum FreshPayloadInstall {
     if let secure = plan.secureStage1Member {
       payloadFiles["macho/aura-secure-boot.macho"] = try bytes(secure)
     }
-    for member in plan.vendorFiles {
-      payloadFiles[String(member.dropFirst(4))] = try bytes(member)
+    for vendor in plan.vendorFiles {
+      let data: Data
+      if let vendorDir = request.vendorFirmwareDirectory {
+        let relative = String(vendor.path.dropFirst("vendorfw/".count))
+        guard
+          let loaded = try FreshPayloadPlan.readVendorFile(
+            relative: relative, in: vendorDir,
+            maximum: FreshPayloadPlan.vendorLimit(for: vendor.path), required: true),
+          loaded.data.count == vendor.size,
+          RecoveryDigest.sha256(loaded.data) == vendor.sha256
+        else {
+          throw refuse("The vendor firmware file \(vendor.path) changed during installation.")
+        }
+        data = loaded.data
+        _ = try espWriter.write(vendor.path, data: data, mode: 0o644)
+      } else if let member = vendor.member {
+        data = try bytes(member, maximum: FreshPayloadPlan.vendorLimit(for: vendor.path))
+      } else {
+        throw refuse("The vendor firmware source for \(vendor.path) is missing.")
+      }
+      payloadFiles[vendor.path] = data
     }
     let installDataPrefix = "Aurora/Recovery/InstallData/"
     log("Writing Recovery InstallData (\(payloadFiles.count) payload files).")

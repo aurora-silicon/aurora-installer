@@ -134,10 +134,6 @@ def make_payload(d, boot_bytes, root_bytes):
         "esp/m1n1/boot.bin": b"standard-stage2",
         "esp/m1n1/boot-j700.bin": b"j700-stage2",
         "esp/EFI/BOOT/BOOTAA64.EFI": b"MZ" + b"efi",
-        "esp/vendorfw/firmware.tar": b"tar",
-        "esp/vendorfw/firmware.cpio": b"cpio",
-        "esp/vendorfw/manifest.txt": b"manifest\n",
-        "esp/vendorfw/u-boot/asmedia/asm2214a-apple.bin": b"uboot",
         "esp/aurora/recovery/omarchy-recovery-app.json": json.dumps(
             manifest, sort_keys=True, separators=(",", ":")).encode(),
     }
@@ -190,13 +186,14 @@ def pin(path):
     return {"source": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def run_payload(tool, d, request):
+def run_payload(tool, d, request, vendorfw_dir=None):
     path = os.path.join(d, "payload-request.json")
     with open(path, "w") as f:
         json.dump(request, f)
-    return subprocess.run(
-        [tool, "--request", path, "--test-tools", os.path.join(d, "tools")],
-        capture_output=True, text=True, timeout=600)
+    cmd = [tool, "--request", path, "--test-tools", os.path.join(d, "tools")]
+    if vendorfw_dir is not None:
+        cmd.extend(["--vendorfw-dir", vendorfw_dir])
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
 
 
 def main():
@@ -235,7 +232,16 @@ def main():
         "executeWindow": False,
         "allowCustomBootArguments": True,
     }
+    vendorfw_dir = os.path.join(d, "vendorfw")
+    os.makedirs(os.path.join(vendorfw_dir, "u-boot/asmedia"), exist_ok=True)
+    open(os.path.join(vendorfw_dir, "firmware.tar"), "wb").write(b"tar")
+    open(os.path.join(vendorfw_dir, "firmware.cpio"), "wb").write(b"cpio")
+    open(os.path.join(vendorfw_dir, "manifest.txt"), "wb").write(b"manifest\n")
+    open(os.path.join(vendorfw_dir, "u-boot/asmedia/asm2214a-apple.bin"), "wb").write(b"uboot")
     p = run_payload(payload_tool, d, request)
+    if p.returncode != 2 or "--vendorfw-dir" not in p.stderr:
+        fail(f"missing vendorfw-dir refusal: {p.returncode} {p.stdout}\n{p.stderr}")
+    p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
     if p.returncode:
         fail(f"payload stage: {p.returncode}\n{p.stdout}\n{p.stderr}")
     state = fst.state(d)
@@ -253,6 +259,8 @@ def main():
         fail("selected board Stage 2 wasn't written to ESP m1n1/boot.bin")
     if read_esp("EFI/BOOT/BOOTAA64.EFI") != b"MZefi":
         fail("EFI payload missing")
+    if read_esp("vendorfw/firmware.tar") != b"tar" or read_esp("vendorfw/manifest.txt") != b"manifest\n":
+        fail("ESP vendor firmware missing")
     system = os.path.join(d, "vols", vols["System"]["uuid"])
 
     def read_sys(rel):
@@ -299,15 +307,15 @@ def main():
     if journal.get("complete") is not True:
         fail("payload journal not complete")
     before = state["log"]
-    p = run_payload(payload_tool, d, request)
+    p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
     if p.returncode or state["log"] != before:
         fail(f"second payload run: {p.returncode} {p.stdout}\n{p.stderr}")
     bad = dict(request, payload=dict(payload_pin, sha256="0" * 64))
-    p = run_payload(payload_tool, d, bad)
+    p = run_payload(payload_tool, d, bad, vendorfw_dir=vendorfw_dir)
     if p.returncode != 2 or "pinned SHA-256" not in p.stderr:
         fail(f"wrong payload pin: {p.returncode} {p.stderr}")
     bad = dict(request, metadata=dict(meta_pin, sha256="0" * 64))
-    p = run_payload(payload_tool, d, bad)
+    p = run_payload(payload_tool, d, bad, vendorfw_dir=vendorfw_dir)
     if p.returncode != 2 or "metadata" not in p.stderr:
         fail(f"wrong metadata pin: {p.returncode} {p.stderr}")
     # Owner prepare with no pre-existing native owner: creates the offline
