@@ -250,9 +250,9 @@
         return false
       }
       switch prefetchState {
-      case .failed, .cancelled:
+      case .failed, .cancelled, .waitingForUnmeteredNetwork, .paused:
         return false
-      case .idle, .waitingForUnmeteredNetwork, .downloading, .paused, .verifying, .verified:
+      case .idle, .downloading, .verifying, .verified:
         return true
       }
     }

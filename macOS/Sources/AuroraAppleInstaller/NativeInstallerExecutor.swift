@@ -475,7 +475,11 @@
                 payloadProgress.setListener(nil)
                 recorder?.detail(nil)
               }
-              try await payloadTask.value
+              try await withTaskCancellationHandler {
+                try await payloadTask.value
+              } onCancel: {
+                payloadTask.cancel()
+              }
             }
             do {
               try await InstallerPerformance.measuring("payload_preflight_full") {
@@ -506,7 +510,8 @@
                 try preparedStubFiles.requireRoom(forExpandedStage1: expanded)
               }
             } catch {
-              let (reason, summary) = Self.preflightFailure(stage: joinStage, error: error)
+              let (reason, summary) = Self.preflightFailure(
+                stage: joinStage, error: error, diskUnchanged: false)
               throw preparationFailure(
                 error, reason: reason, operation: operation, journal: journal,
                 package: package, password: authorization.password, summary: summary)
@@ -609,9 +614,10 @@
 
     /// How a refused disk-preparation preflight is reported: the reason that
     /// matches its cause, and a summary naming the stage and the cause.
-    static func preflightFailure(stage: NativePreflightStage, error: any Error)
-      -> (EngineFailureReason, String)
-    {
+    static func preflightFailure(
+      stage: NativePreflightStage, error: any Error, diskUnchanged: Bool = true
+    ) -> (EngineFailureReason, String) {
+      let diskNote = diskUnchanged ? " Nothing on the disk changed." : ""
       if TransientTransport.isTransient(error) { return (.networkUnavailable, networkSummary) }
       if let shortfall = error as? MacOSFreeSpaceShortfall {
         return (.macOSSpaceRequired, shortfall.summary)
@@ -631,8 +637,7 @@
       case NativeFirmwareSelectionError.pinnedSourceMismatch(let build):
         return (
           .firmwarePreparation,
-          "Apple's server returned a different macOS restore image than build \(build). "
-            + "Nothing on the disk changed."
+          "Apple's server returned a different macOS restore image than build \(build)." + diskNote
         )
       case is NativeFirmwareSelectionError:
         return (.firmwarePreparation, "Compatible boot firmware could not be selected (\(name)).")
@@ -650,7 +655,7 @@
         return (
           .planIntegrity,
           "The startup container for this macOS version is too small for this Mac's startup "
-            + "software. Nothing on the disk changed."
+            + "software." + diskNote
         )
       case is RestoreFailure:
         return (.firmwarePreparation, "The macOS restore image could not be read (\(name)).")
