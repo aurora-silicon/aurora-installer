@@ -466,6 +466,42 @@ enum FreshWholeDiskInstall {
     guard fsync(fd) == 0 else { throw failure("The write didn’t reach the disk (errno \(errno)).") }
   }
 
+  /// Validates an image's release metadata and local source before any
+  /// destructive disk change runs.
+  static func validateImage(
+    _ image: FreshWholeDiskImage, partitionSize: UInt64, role: FreshWholeDiskRole
+  ) throws {
+    let block = FreshWholeDiskRequest.block
+    guard image.size > 0, image.size % block == 0, image.size <= partitionSize,
+      image.sha256.count == 64,
+      image.sha256.utf8.allSatisfy({
+        ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) || ($0 >= 0x41 && $0 <= 0x46)
+      })
+    else {
+      throw failure(
+        "The release’s \(role.rawValue) image (\(image.size) bytes) doesn’t fit the planned \(role.rawValue) partition (\(partitionSize) bytes) in whole 4 KiB blocks."
+      )
+    }
+    if !image.source.hasPrefix("https://") {
+      let fd = open(image.source, O_RDONLY | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw failure("\(image.source) can’t be read.")
+      }
+      defer { close(fd) }
+      var info = stat()
+      guard fstat(fd, &info) == 0 else {
+        throw failure("\(image.source) can’t be examined.")
+      }
+      if info.st_mode & S_IFMT == S_IFREG {
+        guard info.st_size >= 0, UInt64(info.st_size) == image.size else {
+          throw failure(
+            "The \(role.rawValue) image at \(image.source) doesn’t match its release size (\(image.size) bytes)."
+          )
+        }
+      }
+    }
+  }
+
   /// Streams `image` onto `part` in whole blocks, counting and hashing what
   /// it writes, flushes, then reads it back and hashes it again. Any
   /// difference fails; the journal isn't marked, so the next attempt writes
@@ -693,6 +729,11 @@ enum FreshWholeDiskInstall {
     // The startup container is this installation's own now: keep the
     // journal on it before anything else changes.
     if places.durable != nil, journal != durable { try save(journal, to: places) }
+    for role in [FreshWholeDiskRole.boot, .root] where !journal.written.contains(role.rawValue) {
+      let image = role == .boot ? boot : root
+      let row = plan.rows.first { $0.role == role }!
+      try validateImage(image, partitionSize: row.size, role: role)
+    }
     if plan.macOS != nil {
       try refuseFromMacOSRecovery(plan, tools: tools)
       try refuseWithFindMy(tools: tools)
