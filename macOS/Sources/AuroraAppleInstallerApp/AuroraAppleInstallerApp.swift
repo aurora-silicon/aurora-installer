@@ -748,6 +748,7 @@ struct AuroraAppleInstallerApp: App {
                   await session.refreshChannelAvailability()
                   return session.edgeCheck
                 },
+                beta: { session.channelAvailability[.rc] },
                 isCurrent: { selection.profileID == profileID && liveSession === session })
               if let decided { channel = decided }
             }

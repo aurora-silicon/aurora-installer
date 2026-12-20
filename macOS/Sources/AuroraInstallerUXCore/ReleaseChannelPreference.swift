@@ -6,10 +6,11 @@
   ///
   /// A choice from the Release channel menu wins. Otherwise, each distribution
   /// profile's default for a new installation is decided once per launch from
-  /// that profile's verified Edge catalog: Edge where it admits this Mac and
-  /// lists it as family-qualified (its chip family passed the Edge rows on a
-  /// named machine), the bundled default (Nightly) where it doesn't. A plan
-  /// for an existing installation reads the channel it came from instead. The
+  /// that profile's verified catalogs: Beta where the Beta catalog admits this
+  /// Mac; otherwise Edge where the Edge catalog admits this Mac and lists it as
+  /// family-qualified (its chip family passed the Edge rows on a named
+  /// machine); otherwise the bundled default (Nightly). A plan for an existing
+  /// installation reads the channel it came from instead. The
   /// choice and the decisions live in memory only, and one app process can
   /// never change another's channel. It only chooses between the channel URLs
   /// already baked into the signed app bundle, so it can never introduce a
@@ -17,6 +18,9 @@
   public struct ReleaseChannelPreference: Sendable {
     /// Reads one profile's Edge catalog and says what it offers this Mac.
     public typealias EdgeCheck = @Sendable (_ deviceIdentifier: String) async -> EdgeCatalogCheck
+    /// Reads one profile's Beta catalog and says what it offers this Mac.
+    public typealias BetaCheck =
+      @Sendable (_ deviceIdentifier: String) async -> ReleaseChannelAvailability
 
     public final class Store: @unchecked Sendable {
       private let lock = NSLock()
@@ -51,12 +55,17 @@
         }
       }
 
-      /// Decides a default that came from a failed Edge check again, from
-      /// this fresh read. A verified decision holds for the launch.
-      func redecide(_ profileID: String, edge: EdgeCatalogCheck) -> LaunchDefault? {
+      /// Decides a default that came from a failed Beta or Edge check again,
+      /// from this fresh read. A verified decision holds for the launch.
+      func redecide(
+        _ profileID: String, edge: EdgeCatalogCheck, beta: ReleaseChannelAvailability? = nil
+      ) -> LaunchDefault? {
         lock.withLock {
-          guard let previous = decided[profileID], previous.edgeCheckFailed else { return nil }
-          let decision = LaunchDefault(descriptorDefault: previous.descriptorDefault, edge: edge)
+          guard let previous = decided[profileID],
+            previous.edgeCheckFailed || previous.betaCheckFailed
+          else { return nil }
+          let decision = LaunchDefault(
+            descriptorDefault: previous.descriptorDefault, edge: edge, beta: beta ?? previous.beta)
           decided[profileID] = decision
           checks[profileID] = Task { decision }
           return decision
@@ -67,15 +76,30 @@
     struct LaunchDefault: Equatable, Sendable {
       let channel: ReleaseChannel
       let descriptorDefault: ReleaseChannel
-      /// Edge's catalog couldn't be fetched or verified, so this Mac's
-      /// support is unknown and Check Channels Again may decide it.
+      /// What Beta's catalog offered this Mac, when it was read.
+      let beta: ReleaseChannelAvailability?
+      /// Edge's catalog couldn't be fetched or verified and Beta didn't
+      /// decide, so this Mac's support is unknown and Check Channels Again
+      /// may decide it.
       let edgeCheckFailed: Bool
+      /// Beta's catalog couldn't be fetched or verified, so Check Channels
+      /// Again may still move this default to Beta.
+      let betaCheckFailed: Bool
 
-      init(descriptorDefault: ReleaseChannel, edge: EdgeCatalogCheck) {
+      init(
+        descriptorDefault: ReleaseChannel, edge: EdgeCatalogCheck,
+        beta: ReleaseChannelAvailability? = nil
+      ) {
         channel = ReleaseChannelPreference.launchDefault(
-          descriptorDefault: descriptorDefault, edge: edge)
+          descriptorDefault: descriptorDefault, edge: edge, beta: beta)
         self.descriptorDefault = descriptorDefault
-        if case .checkFailed = edge.availability {
+        self.beta = beta
+        if case .checkFailed? = beta {
+          betaCheckFailed = true
+        } else {
+          betaCheckFailed = false
+        }
+        if beta != .available, case .checkFailed = edge.availability {
           edgeCheckFailed = true
         } else {
           edgeCheckFailed = false
@@ -120,14 +144,17 @@
       stored ?? descriptorDefault
     }
 
-    /// Edge wherever the profile's verified Edge catalog admits this Mac and
-    /// lists it as family-qualified, and the bundled default wherever it
-    /// doesn't — including when Edge's catalog couldn't be fetched or verified.
-    /// A Mac that isn't auto-selected onto Edge can still choose Edge
+    /// Beta wherever the profile's verified Beta catalog admits this Mac.
+    /// Otherwise Edge wherever the profile's verified Edge catalog admits this
+    /// Mac and lists it as family-qualified, and the bundled default wherever
+    /// it doesn't — including when a catalog couldn't be fetched or verified.
+    /// A Mac that isn't auto-selected onto a channel can still choose it
     /// explicitly from the Release channel menu.
     public static func launchDefault(
-      descriptorDefault: ReleaseChannel, edge: EdgeCatalogCheck
+      descriptorDefault: ReleaseChannel, edge: EdgeCatalogCheck,
+      beta: ReleaseChannelAvailability? = nil
     ) -> ReleaseChannel {
+      if beta == .available { return .rc }
       switch edge.availability {
       case .available: edge.qualifiesThisMac ? .edge : descriptorDefault
       case .checkFailed, .noRelease, .notPublished, .modelUnavailable: descriptorDefault
@@ -150,7 +177,7 @@
     /// cannot disagree.
     public func resolve(
       configuration: InstallerReleaseConfiguration, profileID: String,
-      checkEdge: @escaping EdgeCheck
+      checkEdge: @escaping EdgeCheck, checkBeta: BetaCheck? = nil
     ) async -> ReleaseChannel {
       if let stored { return stored }
       guard let deviceIdentifier = decidesFromEdge(configuration) else {
@@ -158,8 +185,15 @@
       }
       let descriptorDefault = configuration.defaultChannel
       let decision = await store.decide(profileID) {
+        let beta = await checkBeta?(deviceIdentifier)
+        if beta == .available {
+          // Beta decides; Edge's answer cannot change it.
+          return LaunchDefault(
+            descriptorDefault: descriptorDefault,
+            edge: EdgeCatalogCheck(availability: .notPublished), beta: beta)
+        }
         let edge = await checkEdge(deviceIdentifier)
-        return LaunchDefault(descriptorDefault: descriptorDefault, edge: edge)
+        return LaunchDefault(descriptorDefault: descriptorDefault, edge: edge, beta: beta)
       }.value
       return stored ?? decision.channel
     }
@@ -176,8 +210,9 @@
     }
 
     /// Check Channels Again. `read` re-reads every channel once for the menu
-    /// and returns Edge's part of that same read; a default decided while Edge
-    /// couldn't be checked is decided again from it. Returns the channel the
+    /// and returns Edge's part of that same read, and `beta` Beta's part; a
+    /// default decided while Beta or Edge couldn't be checked is decided
+    /// again from it. Returns the channel the
     /// window now shows, or `nil` to keep it: nothing was decided again, there
     /// was no answer, or `isCurrent` says another profile or session is on
     /// screen by the time the read finishes, so its channel stands.
@@ -185,10 +220,12 @@
     public func checkAgain(
       profileID: String,
       read: () async -> EdgeCatalogCheck?,
+      beta: () -> ReleaseChannelAvailability? = { nil },
       isCurrent: () -> Bool
     ) async -> ReleaseChannel? {
       let edge = await read()
-      guard isCurrent(), let edge, let decision = store.redecide(profileID, edge: edge)
+      guard isCurrent(), let edge,
+        let decision = store.redecide(profileID, edge: edge, beta: beta())
       else { return nil }
       return stored ?? decision.channel
     }
