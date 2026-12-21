@@ -136,7 +136,7 @@
       let choice = try InstallerAllocationRecommendation(
         inventory: inventory, targetBytes: 0,
         reservedBytes: assets.planningReserveBytes(payloadBytesOnDisk: size),
-        target: .shrink(source))
+        target: .shrink(sourceIdentifier: source))
       let prepared = try await InstallerPlanPreparationCoordinator().prepareExecution(
         InstallerPlanPreparationRequest(
           host: host, release: release, configuration: configuration,
