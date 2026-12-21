@@ -43,7 +43,9 @@ import Foundation
       "a failed phase is recorded as not completed: \(timing.sessionLines[3])")
 
     timing.begin("wait_for_install")
-    now += 10
+    now += 4
+    timing.begin("wait_for_install", keepOpen: true)
+    now += 6
     timing.end("wait_for_install")
     timing.end("never_started")
     precondition(timing.sessionLines.count == 5, "an unopened phase adds nothing")
@@ -53,6 +55,15 @@ import Foundation
     precondition(
       sunk.count == 5 && sunk.allSatisfy { $0.hasPrefix("performance: ") },
       "every line reaches the Installer Log: \(sunk)")
+
+    timing.begin("again", keepOpen: true)
+    now += 1
+    timing.begin("again")
+    now += 2
+    timing.end("again")
+    precondition(
+      timing.sessionLines[5].contains("phase=again wall_ns=2000000000 completed=true"),
+      "a plain begin starts over: \(timing.sessionLines[5])")
 
     // Saving keeps earlier sessions, replaces this session's earlier save,
     // and stays within the size limit at a line boundary.
@@ -69,9 +80,9 @@ import Foundation
     precondition(timing.save(to: file), "second save")
     let saved = try String(contentsOf: file, encoding: .utf8)
       .split(separator: "\n").map(String.init)
-    precondition(saved.count == 7, "one earlier line and six of this session: \(saved)")
+    precondition(saved.count == 8, "one earlier line and seven of this session: \(saved)")
     precondition(saved[0] == "old session=00000000 event=launch", "earlier session kept")
-    precondition(saved[6].contains("event=restart_requested"), "latest line last")
+    precondition(saved[7].contains("event=restart_requested"), "latest line last")
 
     let long = (0..<100).map { "line \($0) " + String(repeating: "x", count: 40) }
     let cut = RecoveryTiming.merged(existing: "", session: long, limit: 1000)

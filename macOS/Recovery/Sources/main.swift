@@ -316,7 +316,7 @@ final class InstallerModel {
           self.authorizationOwner = owner
           self.authorizationUsesSourceOwner = sourceOwner
           self.environmentVerified = true
-          RecoveryTiming.shared.begin("wait_for_install")
+          RecoveryTiming.shared.begin("wait_for_install", keepOpen: true)
           finished(true)
         }
       } catch {
@@ -452,7 +452,9 @@ final class InstallerModel {
               self.operations.append(operation)
             }
           }
-          let account = try RecoveryActions.recoveryAccount()
+          let account = try RecoveryTiming.shared.measure("account_check") {
+            try RecoveryActions.recoveryAccount()
+          }
           RecoveryTiming.shared.begin("wait_for_restart")
           RecoveryActions.saveTiming()
           DispatchQueue.main.async { self.showAccountStep(account) }

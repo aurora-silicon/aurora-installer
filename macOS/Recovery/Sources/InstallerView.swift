@@ -708,6 +708,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     if offersAccount {
       model.showRecoveryAccountSetup()
     } else {
+      RecoveryTiming.shared.mark("restart_pressed")
       model.finishSetup()
     }
   }
@@ -731,6 +732,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       return
     }
     LaunchTrace.mark("ui.authorization.open")
+    RecoveryTiming.shared.mark("password_prompt")
     authorizationRepair = repair
     let owner =
       model.authorizationOwner?.username
@@ -781,6 +783,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       authorizationField?.window?.makeFirstResponder(authorizationField)
       return
     }
+    RecoveryTiming.shared.mark("password_entered")
     if !authorizationRepair && model.checkingEnvironment {
       // This Mac is still being checked again: keep the password in its
       // field and install as soon as the check passes. End editing first so
