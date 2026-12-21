@@ -1,6 +1,6 @@
 #if os(macOS)
-  
   import Foundation
+  import RecoveryAccountCore
 
   public enum InstallerPlanPreparationError:
     Error, Equatable, Sendable
