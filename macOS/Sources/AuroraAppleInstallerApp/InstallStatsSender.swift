@@ -3,7 +3,7 @@ import Foundation
 /// Sends one install report. It never affects the installation: every failure
 /// is silent, and no cookie, credential, cache or redirect is used.
 enum InstallStatsSender {
-  static let endpoint = URL(string: "https://stats.aurorasilicon.org/api/report")!
+  static let endpoint = URL(string: "https://telemetry.aurorasilicon.org/api/report")!
 
   static func request(_ body: Data) -> URLRequest {
     var request = URLRequest(url: endpoint, timeoutInterval: 5)

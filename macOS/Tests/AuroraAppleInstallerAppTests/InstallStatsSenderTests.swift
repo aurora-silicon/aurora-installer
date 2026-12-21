@@ -17,7 +17,7 @@ final class InstallStatsSenderTests: XCTestCase {
   func testTheRequestCarriesOnlyTheReportAndFixedHeaders() {
     let request = InstallStatsSender.request(Data("{}".utf8))
     XCTAssertEqual(
-      request.url?.absoluteString, "https://stats.aurorasilicon.org/api/report")
+      request.url?.absoluteString, "https://telemetry.aurorasilicon.org/api/report")
     XCTAssertEqual(request.httpMethod, "POST")
     XCTAssertEqual(request.httpBody, Data("{}".utf8))
     XCTAssertEqual(
