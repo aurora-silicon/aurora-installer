@@ -360,6 +360,8 @@ def scan_tree(root, max_file=1 << 20, max_entries=20000, max_total=128 << 20, ma
         st = os.lstat(root)
     except FileNotFoundError:
         return None, 0
+    except OSError:
+        return None, 1
     if not stat.S_ISDIR(st.st_mode):
         return None, 0
     dev = st.st_dev
@@ -394,11 +396,20 @@ def scan_tree(root, max_file=1 << 20, max_entries=20000, max_total=128 << 20, ma
                 except OSError:
                     counts["unreadable"] += 1
                     continue
-                with os.fdopen(fd, "rb") as f:
-                    fst = os.fstat(f.fileno())
-                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != dev:
-                        continue
-                    data = f.read(max_file + 1)
+                try:
+                    try:
+                        f = os.fdopen(fd, "rb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with f:
+                        fst = os.fstat(f.fileno())
+                        if not stat.S_ISREG(fst.st_mode) or fst.st_dev != dev:
+                            continue
+                        data = f.read(max_file + 1)
+                except OSError:
+                    counts["unreadable"] += 1
+                    continue
                 if len(data) > max_file:
                     continue
                 if len(data) > max_total - counts["total"]:
@@ -450,7 +461,7 @@ class TouchIDHostChainFWCollection(object):
             return
         try:
             chain, unreadable = scan_tree(root)
-        except ChainError as e:
+        except (ChainError, OSError) as e:
             log.warning(f"Touch ID keyboard host certificate chain not collected: {e}")
             return
         if chain is None:
