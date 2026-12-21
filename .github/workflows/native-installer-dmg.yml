@@ -173,7 +173,7 @@ jobs:
           omarchy=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
           assert omarchy or os.environ['AURORA_FLAVOUR']!='omarchy','the Omarchy flavour needs omarchy-hyprland at this profiles revision'
           # Ubuntu ships the same way, both profiles or none: an app without
-          # them hides Ubuntu, even in Developer mode.
+          # them hides Ubuntu.
           ubuntu_profiles={f'ubuntu-{s}' for s in ('gnome','minimal')}
           ubuntu=any((source/p).exists() or (source/p).is_symlink() for p in ubuntu_profiles)
           for profile in sorted(expected|({'omarchy-hyprland'} if omarchy else set())|(ubuntu_profiles if ubuntu else set())):
@@ -544,7 +544,7 @@ jobs:
           if os.environ.get('OMARCHY') == 'true':
               profiles = 'twelve distribution profiles and Omarchy'
           if os.environ.get('UBUNTU') == 'true':
-              profiles += ', plus two Ubuntu profiles in Developer mode'
+              profiles += ', plus two Ubuntu profiles'
           footer = '\n'.join([
               '---',
               '',

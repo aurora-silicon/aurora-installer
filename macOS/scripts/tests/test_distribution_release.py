@@ -932,7 +932,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 self.assertIn(f"- **DMG SHA-256 (`Aurora-Installer-0.2.0.dmg`):** `{expected_sha}`", notes)
                 self.assertIn("for twelve distribution profiles", notes)
                 self.assertEqual("and Omarchy" in notes, mentioned)
-                self.assertEqual("two Ubuntu profiles in Developer mode" in notes, ubuntu == "true")
+                self.assertEqual("plus two Ubuntu profiles" in notes, ubuntu == "true")
 
     def test_publish_step_rejects_missing_empty_or_escaping_notes_path(self):
         outside = self.root / "outside-pub.md"
