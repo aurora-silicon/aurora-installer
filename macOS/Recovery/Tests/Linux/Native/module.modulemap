@@ -2,5 +2,6 @@
 // named in the app. Authorization.c is macOS only and stays out.
 module RecoveryAuthorization {
   header "../../../Native/account-command.h"
+  header "../../../Native/account-token.h"
   export *
 }

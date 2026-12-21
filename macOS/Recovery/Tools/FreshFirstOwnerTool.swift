@@ -15,10 +15,11 @@ import Foundation
 //
 // REQUEST holds disk, stubBytes, espBytes, bootBytes, rootMinimumBytes and
 // label. `prepare` and `enroll` also need username and deviceIdentifier.
-// `prepare` (run as root in System Recovery after aurora-fresh-payload)
-// creates the offline recovery account and attempts the native ownership
-// handoff. `enroll` (run as root in the new startup container's paired
-// Recovery) authorizes bputil and kmutil as the owner with that password. It
+// `prepare` (run as root in the new startup container's paired Recovery
+// after aurora-fresh-payload) creates the offline recovery account, the first
+// native Secure Access Token and local boot policy, and attempts the native
+// ownership handoff. `enroll` (run as root in the same paired Recovery)
+// authorizes bputil and kmutil as the owner with that password. It
 // takes the boot object, Stage 2 path and custom boot-argument policy from
 // the configuration the payload stage wrote on the installation, and refuses
 // unless this Mac's chip (from its device tree) uses that boot object; none
@@ -134,6 +135,18 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
         tools.disk.systemProfiler = dir + "/system_profiler"
         tools.disk.mount = dir + "/mount"
         tools.kmutil = dir + "/kmutil"
+        tools.grantFirstSEP = { nodePath, uid, password in
+          let result = try FreshCommand.captured(
+            dir + "/sep-credential", [nodePath, uid], input: password)
+          guard result.status == 0 else {
+            let detail = String(decoding: result.output, as: UTF8.self)
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw FreshPayloadRefusal(
+              message: "The first Secure Access Token and local boot policy couldn’t be created"
+                + (detail.isEmpty ? "." : ": \(detail).")
+                + " The account and journal were preserved.")
+          }
+        }
         // A disk-image test is neither root nor recoveryOS; its bputil
         // stand-in still has to report the paired recoveryOS.
         tools.isRoot = { true }

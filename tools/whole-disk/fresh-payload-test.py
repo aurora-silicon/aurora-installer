@@ -394,15 +394,40 @@ if os.path.exists(os.path.join(here, "bless-grants")):
     json.dump(state, open("@STATE@", "w"))
 """
 
+FAKE_SEP = r"""#!/usr/bin/env python3
+# sep-credential: the native first Secure Access Token stand-in. Writes the
+# token into the target node and a local policy marker for bputil -d -v.
+import os, plistlib, sys
+here = os.path.dirname(sys.argv[0])
+node, uid = sys.argv[1], sys.argv[2]
+secret = sys.stdin.buffer.read()
+if os.path.exists(os.path.join(here, "sep-fails")):
+    print("SEP stand-in failed")
+    sys.exit(1)
+with open(os.path.join(here, "sep-log"), "a") as log:
+    log.write(node + " " + uid + "\n")
+plistlib.dump({"SecureAccessToken": b"native-token"},
+              open(os.path.join(node, "secureaccesstoken.plist"), "wb"))
+open(os.path.join(here, "local-policy"), "w").write(
+    "Current local policy:\nOS Type                                       : macOS\n")
+"""
+
 FAKE_POLICY = r"""#!/usr/bin/env python3
-# bputil and kmutil for enrollment. `policy` is what bputil -d -v reports.
+# bputil and kmutil for enrollment. `policy` (or `local-policy` after the
+# first owner) is what bputil -d -v reports.
 import os, struct, sys
 here = os.path.dirname(sys.argv[0])
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 if name == "bputil" and args[:2] == ["-d", "-v"]:
-    sys.stdout.write(open(os.path.join(here, "policy")).read())
-    sys.exit(0)
+    for name2 in ("policy", "local-policy"):
+        path = os.path.join(here, name2)
+        if os.path.exists(path):
+            sys.stdout.write(open(path).read())
+            sys.exit(0)
+    print("Can't get local policy for Volume Group UUID %s" %
+          (args[2] if len(args) > 2 else ""))
+    sys.exit(1)
 if name == "kmutil" and args[:2] == ["configure-boot", "--help"]:
     print("usage: kmutil configure-boot [--compress]")
     sys.exit(0)
@@ -447,7 +472,7 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     db = os.path.join(data, "private/var/db/dslocal/nodes/Default")
     state_path = os.path.join(d, "state.json")
     for name, text in (("dscl", FAKE_DSCL), ("bless", FAKE_BLESS), ("bputil", FAKE_POLICY),
-                       ("kmutil", FAKE_POLICY)):
+                       ("kmutil", FAKE_POLICY), ("sep-credential", FAKE_SEP)):
         path = os.path.join(tools, name)
         if os.path.lexists(path):
             os.unlink(path)
@@ -463,6 +488,16 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     def log(name):
         path = os.path.join(tools, name)
         return open(path).read().splitlines() if os.path.exists(path) else []
+
+    for name in ("sep-log", "sep-fails", "local-policy", "policy"):
+        path = os.path.join(tools, name)
+        if os.path.exists(path):
+            os.unlink(path)
+    local_owner_policy = (
+        "Current local policy:\n"
+        "OS Type                                       : macOS\n"
+        "Current OS environment: one true recoveryOS\n"
+        "OS Pairing Status                             : Paired\n")
 
     listing = plistlib.loads(subprocess.run(
         [os.path.join(tools, "diskutil"), "apfs", "list", "-plist"],
@@ -492,11 +527,32 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             data, "private/var/db/omarchy-recovery-account/state.json")))
 
     hardware()
+    # The first owner must be prepared in the new startup container's paired
+    # Recovery: in System Recovery the booted group is not the target, so the
+    # first-owner policy would be written for the wrong group.
+    p = run("prepare")
+    if p.returncode != 2 or "paired Recovery" not in p.stderr \
+            or "could not confirm" not in p.stderr \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")):
+        fail(f"owner prepare without a target policy: {p.returncode} {p.stderr}")
+    put("policy", "Current OS environment: ordinary recoveryOS\n"
+                  "OS Pairing Status                             : Paired\n")
+    p = run("prepare")
+    if p.returncode != 2 or "paired Recovery" not in p.stderr \
+            or "power button" not in p.stderr \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")):
+        fail(f"owner prepare outside the paired Recovery: {p.returncode} {p.stderr}")
+    put("policy", local_owner_policy)
     # On a real Mac the account left Recovery with no Terminal, so prepare
     # does nothing unless that risk is accepted.
     p = run("prepare", accept=False)
     if p.returncode != 2 or "--accept-recovery-lockout" not in p.stderr \
             or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
             or os.path.exists(os.path.join(tools, "bless-log")):
         fail(f"owner prepare without accepting the lockout: {p.returncode} {p.stderr}")
     # A first attempt that stops before the password is set leaves a user
@@ -513,13 +569,28 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             fail(f"System {link} doesn't lead to the Data volume's private/var")
     user = os.path.join(db, "users/aurora_owner.plist")
     if p.returncode != 2 or not os.path.isfile(user) or record()["phase"] != "creating" \
-            or "ShadowHashData" in plistlib.load(open(user, "rb")):
+            or "ShadowHashData" in plistlib.load(open(user, "rb")) \
+            or os.path.exists(os.path.join(tools, "sep-log")):
         fail(f"owner prepare stopped early: {p.returncode} {p.stdout} {p.stderr}")
     os.unlink(os.path.join(tools, "dscl-stops"))
+    # A failed first-owner token handoff refuses before any ownership change.
+    put("sep-fails", "")
+    p = run("prepare")
+    if p.returncode != 2 or "Secure Access Token" not in p.stderr \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")) \
+            or os.path.exists(os.path.join(db, "secureaccesstoken.plist")) \
+            or record()["phase"] != "prepared":
+        fail(f"owner prepare without a first token: {p.returncode} {p.stdout} {p.stderr}")
+    os.unlink(os.path.join(tools, "sep-fails"))
     p = run("prepare")
     if p.returncode != 2 or "no existing APFS volume owner" not in p.stderr \
             or "earlier startup selection was put back" not in p.stderr:
         fail(f"owner prepare refusal: {p.returncode} {p.stdout} {p.stderr}")
+    if len(log("sep-log")) != 1 or not os.path.isfile(
+            os.path.join(db, "secureaccesstoken.plist")) \
+            or not os.path.isfile(os.path.join(tools, "local-policy")):
+        fail(f"owner prepare didn't create the first token and policy: {log('sep-log')}")
     made = plistlib.load(open(user, "rb"))
     saved = record()
     if saved["phase"] != "awaiting-ownership" or saved["generatedUID"] != made["generateduid"][0] \
@@ -536,7 +607,8 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     if not os.path.isfile(os.path.join(system, "Aurora/Recovery/account-target.json")):
         fail("owner prepare did not write its account pointer")
     p = run("prepare", secret="another password")
-    if p.returncode != 2 or "did not verify" not in p.stderr:
+    if p.returncode != 2 or "did not verify" not in p.stderr \
+            or len(log("sep-log")) != 1:
         fail(f"owner prepare with another password: {p.returncode} {p.stderr}")
     p = run("enroll")
     if p.returncode != 2 or log("policy-log"):
@@ -549,7 +621,8 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     p = run("prepare")
     if p.returncode != 2 or "has not been generated" not in p.stderr \
             or os.path.exists(os.path.join(metadata, "AdminUserRecoveryInfo.plist")) \
-            or record()["phase"] == "finalized":
+            or record()["phase"] == "finalized" \
+            or len(log("sep-log")) != 1:
         fail(f"owner prepare without Preboot metadata: {p.returncode} {p.stdout} {p.stderr}")
     uid = made["generateduid"][0]
     if ";SecureToken;" not in plistlib.load(open(user, "rb"))["authentication_authority"] \
@@ -560,24 +633,31 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
                         ("AllUsersInfo.plist", {uid: {"name": "aurora_owner"}}),
                         ("CryptoUserInfo.plist", {"users": [uid]})):
         plistlib.dump(value, open(os.path.join(metadata, name), "wb"))
+    # Without a LocalPolicy the firmware boots recoveryOS, not this install.
+    # The pairing report alone is not a LocalPolicy.
+    put("policy", "Current OS environment: one true recoveryOS\n"
+                  "OS Pairing Status                             : Paired\n")
+    os.unlink(os.path.join(tools, "local-policy"))
     p = run("prepare")
-    if p.returncode != 2 or "disk token" not in p.stderr:
-        fail(f"owner prepare without the native token: {p.returncode} {p.stderr}")
-    token = {"SecureAccessToken": b"native-token"}
-    plistlib.dump(token, open(os.path.join(db, "secureaccesstoken.plist"), "wb"))
+    if p.returncode != 2 or "no local boot policy" not in p.stderr \
+            or record()["phase"] == "finalized":
+        fail(f"owner prepare without a local policy: {p.returncode} {p.stdout} {p.stderr}")
+    put("policy", local_owner_policy)
     # Another startup disk is selected when the owner is finalized: the
     # installation is selected with the owner's authorization, then read back.
     put("boot-volume", previous)
     os.unlink(os.path.join(tools, "bless-log"))
+    token = {"SecureAccessToken": b"native-token"}
     p = run("prepare")
     if p.returncode or record()["phase"] != "finalized" or plistlib.load(open(
-            os.path.join(metadata, "secureaccesstoken.plist"), "rb")) != token:
+            os.path.join(metadata, "secureaccesstoken.plist"), "rb")) != token \
+            or len(log("sep-log")) != 1:
         fail(f"owner prepare: {p.returncode} {p.stdout} {p.stderr}")
     if open(os.path.join(tools, "boot-volume")).read() != vols["System"]["uuid"] \
             or log("bless-log") != [f"--mount {system} --setBoot --user aurora_owner --stdinpass"]:
         fail(f"owner prepare left another startup disk selected: {log('bless-log')}")
     p = run("prepare")
-    if p.returncode:
+    if p.returncode or len(log("sep-log")) != 1:
         fail(f"owner prepare rerun: {p.returncode} {p.stdout} {p.stderr}")
 
     # Enrollment. Each refusal runs neither bputil -nc nor kmutil configure-boot.
@@ -687,6 +767,7 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     # The installation as it was before it was enrolled.
     os.unlink(receipt)
     os.rename(os.path.join(system, "IAPhysicalMedia-disabled.plist"), marker)
+    put("policy", local_owner_policy)
     mounted_as({"Data": "Aurora", "System": "Aurora 1"})
     p = run("prepare")
     if p.returncode or links() != ["../Aurora/private/var", "../../Aurora/private/var"]:

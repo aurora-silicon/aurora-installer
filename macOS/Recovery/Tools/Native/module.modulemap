@@ -3,5 +3,6 @@
 module RecoveryAuthorization {
   header "../../Native/Authorization.h"
   header "../../Native/account-command.h"
+  header "../../Native/account-token.h"
   export *
 }

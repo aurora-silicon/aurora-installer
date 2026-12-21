@@ -20,6 +20,35 @@ struct FreshOwnerTools {
   var isRoot: () -> Bool = { geteuid() == 0 }
   /// This Mac's chip and board, from its device tree.
   var hardware: () throws -> FreshHardwareIdentity = { try FreshHardware.live() }
+  /// Creates the first Secure Access Token and local boot policy for the
+  /// owner on the target Data volume's local node.
+  var grantFirstSEP: (String, String, Data) throws -> Void = { nodePath, uid, password in
+    #if canImport(Darwin)
+      var error = [CChar](repeating: 0, count: 512)
+      let status = password.withUnsafeBytes { raw in
+        nodePath.withCString { path in
+          uid.withCString { identity in
+            aurora_create_first_sep_credential(
+              path, identity, raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+              &error, error.count)
+          }
+        }
+      }
+      guard status == 0 else {
+        let detail = String(cString: error)
+        throw FreshPayloadRefusal(
+          message: "The first Secure Access Token and local boot policy couldn’t be created"
+            + (detail.isEmpty ? "." : ": \(detail).")
+            + " The account and journal were preserved.")
+      }
+    #else
+      _ = (nodePath, uid, password)
+      throw FreshPayloadRefusal(
+        message:
+          "Creating the first Secure Access Token requires macOS. The account and journal were preserved."
+      )
+    #endif
+  }
   var dsclRetryInterval: TimeInterval = 0.2
 }
 
@@ -207,6 +236,73 @@ enum FreshOwnerEnroll {
 
   private static func hasAnyOwner(_ dataUUID: String, tools: FreshOwnerTools) throws -> Bool {
     try users(dataUUID, tools: tools).contains(where: \.isOwner)
+  }
+
+  private static func secureAccessToken(_ database: URL) throws -> Data? {
+    let url = database.appendingPathComponent("secureaccesstoken.plist")
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else {
+      guard errno == ENOENT else {
+        throw refuse("The Secure Access Token file couldn’t be inspected.")
+      }
+      return nil
+    }
+    guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_size <= 1 << 20,
+      geteuid() != 0 || info.st_uid == 0, info.st_mode & 0o022 == 0,
+      let data = FileManager.default.contents(atPath: url.path),
+      let values = try? plist(data),
+      let token = values["SecureAccessToken"] as? Data, !token.isEmpty
+    else {
+      throw refuse("The Secure Access Token file on the startup container is unsuitable.")
+    }
+    return data
+  }
+
+  /// Creates the first Secure Access Token and LocalPolicy unlock record when
+  /// the account has none. `dscl` against an offline node only adds an APFS
+  /// crypto user; the OpenDirectory PlistFile module's first-owner handoff
+  /// writes the token and, in the startup container's own paired Recovery,
+  /// updates the booted group's LocalPolicy with the first unlock verifier.
+  private static func ensureFirstSEP(
+    mounts: FreshPayloadMounts, username: String, uid: String, password: Data,
+    tools: FreshOwnerTools, log: (String) -> Void
+  ) throws {
+    let database = mounts.data.appendingPathComponent("private/var/db/dslocal/nodes/Default")
+    if try secureAccessToken(database) != nil {
+      log("The recovery account already has a native Secure Access Token.")
+      return
+    }
+    log("Creating the first Secure Access Token and local boot policy for \(username).")
+    try tools.grantFirstSEP(database.path, uid, password)
+    guard try secureAccessToken(database) != nil else {
+      throw refuse(
+        "The first Secure Access Token wasn’t written to the startup container. The account and journal were preserved."
+      )
+    }
+    log("The native Secure Access Token was created.")
+  }
+
+  /// The startup container's boot policy must exist after the first owner:
+  /// without a LocalPolicy the firmware boots recoveryOS (Recovery
+  /// Assistant), not this installation.
+  private static func requireLocalPolicy(
+    mounts: FreshPayloadMounts, tools: FreshOwnerTools, log: (String) -> Void
+  ) throws {
+    let group = mounts.groupUUID.uppercased()
+    let result = try? FreshCommand.captured(tools.disk.bputil, ["-d", "-v", group])
+    let text = result.map { String(decoding: $0.output, as: UTF8.self) } ?? ""
+    guard let result, result.status == 0,
+      text.contains("Current local policy"), text.contains("OS Type"),
+      !text.contains("Can't get local policy"),
+      !text.lowercased().contains("no local policy")
+    else {
+      throw refuse(
+        "The startup container has no local boot policy after the first owner was created"
+          + (text.isEmpty
+            ? "." : " (bputil: \(text.trimmingCharacters(in: .whitespacesAndNewlines))).")
+          + " The account and journal were preserved.")
+    }
+    log("Local boot policy verified for \(group).")
   }
 
   private static func readPlistFile(_ path: String) throws -> [String: Any] {
@@ -897,10 +993,11 @@ enum FreshOwnerEnroll {
 
   /// What `prepare` says when the lockout it can cause wasn't accepted.
   static let lockoutWarning =
-    "Preparing the first owner is unproven and has left a Mac with no usable Recovery: after it, paired Recovery and System Recovery opened only Recovery Assistant (Activate Mac failed, no Terminal), leaving Erase Mac or a DFU restore. To test it anyway, add --accept-recovery-lockout. Nothing was changed."
+    "Preparing the first owner is unproven on hardware and can leave a Mac with no usable Recovery: after it, paired Recovery and System Recovery opened only Recovery Assistant (Activate Mac failed, no Terminal), leaving Erase Mac or a DFU restore. It now runs only in the new startup container’s paired Recovery and creates the native Secure Access Token and local boot policy, but that path hasn’t been tested on a Mac yet. To test it anyway, add --accept-recovery-lockout. Nothing was changed."
 
   /// Creates the recovery account and attempts the first ownership grant in
-  /// System Recovery. `password` is consumed in memory only.
+  /// the new startup container's paired Recovery. `password` is consumed in
+  /// memory only.
   static func prepare(
     disk: String, request: FreshOwnerRequest, password: Data,
     tools: FreshOwnerTools = FreshOwnerTools(), owner: uid_t = geteuid(),
@@ -919,6 +1016,19 @@ enum FreshOwnerEnroll {
         of: #"\A[a-z][a-z0-9_-]{0,30}\z"#, options: .regularExpression) != nil,
       !["root", "daemon", "nobody"].contains(request.username)
     else { throw refuse("Use a lowercase recovery username.") }
+    let found = try FreshPayloadInstall.identify(
+      disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
+    let group = found.groupUUID.uppercased()
+    let policy = try? FreshCommand.captured(tools.disk.bputil, ["-d", "-v", group])
+    let policyText = policy.map { String(decoding: $0.output, as: UTF8.self) }
+    if let issue = EnrollmentGate.issue(
+      isRecovery: tools.inRecovery(), isRoot: true, policy: policyText)
+    {
+      if let policyText { log(EnrollmentGate.diagnosticSummary(policy: policyText)) }
+      throw refuse(
+        "The first owner must be prepared in the new startup container’s paired Recovery (restart, hold the power button, choose “\(request.wholeDisk.label)”), not in System Recovery. "
+          + issue.message(for: request.wholeDisk.label) + " Nothing was changed.")
+    }
     let (mounts, state, container, whole) = try FreshPayloadInstall.mountAll(
       disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
     try FreshPayloadInstall.verifyStages(
@@ -962,10 +1072,16 @@ enum FreshOwnerEnroll {
     let updatePreboot = ["apfs", "updatePreboot", mounts.dataUUID, "-od", database.path]
     if try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) {
       log("The recovery account is already an APFS volume owner.")
+      try ensureFirstSEP(
+        mounts: mounts, username: request.username, uid: account.uid, password: password,
+        tools: tools, log: log)
     } else if try hasAnyOwner(mounts.dataUUID, tools: tools) {
       throw refuse(
         "The startup container already has another APFS volume owner; use the existing-owner flow.")
     } else {
+      try ensureFirstSEP(
+        mounts: mounts, username: request.username, uid: account.uid, password: password,
+        tools: tools, log: log)
       log("Attempting the first ownership handoff for \(request.username).")
       _ = try? FreshWholeDiskInstall.run(tools.updatePreboot, updatePreboot)
       // bless may select this installation and still grant nothing; the
@@ -1002,6 +1118,7 @@ enum FreshOwnerEnroll {
     guard try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) else {
       throw refuse("Recovery ownership changed during finalization.")
     }
+    try requireLocalPolicy(mounts: mounts, tools: tools, log: log)
     try selectStartup(
       mounts: mounts, username: request.username, password: password, tools: tools, log: log)
     try save("finalized")
