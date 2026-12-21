@@ -36,8 +36,8 @@ struct CredentialSheet: View {
         .accessibilityAddTraits(.isHeader)
 
       Text(sheetDescription)
-      .font(InstallerTheme.body)
-      .fixedSize(horizontal: false, vertical: true)
+        .font(InstallerTheme.body)
+        .fixedSize(horizontal: false, vertical: true)
 
       if context.helperSwitchedOff && !isSimulation {
         CautionCallout(
@@ -145,11 +145,14 @@ struct CredentialSheet: View {
     }
     switch context.kind {
     case .updateBootLoader:
-      return "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
+      return
+        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
     case .startHelperToResume:
-      return "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
+      return
+        "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
     case .install, .retryRecoveryAuthorization:
-      return "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+      return
+        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
     }
   }
 

@@ -845,8 +845,8 @@
       if name == sourcePrebootIdentifier {
         let prebootUUID =
           diskSnapshot.containers
-            .first(where: { $0.storeUUID == diskSnapshot.macOSStoreUUID })?
-            .volumes.first(where: { $0.roles == ["Preboot"] })?.uuid
+          .first(where: { $0.storeUUID == diskSnapshot.macOSStoreUUID })?
+          .volumes.first(where: { $0.roles == ["Preboot"] })?.uuid
           ?? diskSnapshot.containers[0].volumes[2].uuid
         return try plist([
           "VolumeUUID": prebootUUID,
