@@ -232,7 +232,7 @@ struct RecoveryHandoffView: View {
   static let dialogBottom = Space.xxl * 3
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
-  static let dialogRoom: CGFloat = 176
+  static let dialogRoom: CGFloat = 152
   /// The dialog's width. The window is never narrower than 800.
   static let dialogWidth: CGFloat = 460
   /// The room inside the dialog's edge, all round.
