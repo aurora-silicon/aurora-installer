@@ -746,7 +746,7 @@ enum RecoveryActions {
         },
         authorizePolicy: {
           try transaction.clearImmutableFlags()
-          progress(0.3, "Authorizing the boot environment")
+          progress(0.3, slowAuthorization)
           try RecoveryTiming.shared.measure("authorize_policy") {
             try authorizeBootPolicy(
               groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
@@ -868,8 +868,12 @@ enum RecoveryActions {
     }
     progress(1, "Installation complete")
   }
+  /// The window adds "…" to both. macOS signs the startup policy of every
+  /// system on the Mac again in each of these steps, so they take longer the
+  /// more systems it has.
+  static let slowAuthorization = "Authorizing the boot environment. This can take a minute"
   static let slowEnrollment =
-    "Installing the startup software. This can take several minutes."
+    "Installing the startup software. This can take several minutes"
 
   private static func replaceISC(
     _ journal: RecoveryInstallationJournal, source: URL, at target: URL
@@ -1327,7 +1331,7 @@ extension RecoveryActions {
         try stageStage1(enrolledStage1, mode: mode, at: stage1Path)
       },
       authorizePolicy: {
-        progress(0.3, "Authorizing the boot environment")
+        progress(0.3, slowAuthorization)
         try authorizeBootPolicy(
           groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
           owner: owner, password: password)

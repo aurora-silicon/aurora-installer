@@ -40,6 +40,8 @@ struct RecoveryPrimaryAction: Equatable {
     var accountAlreadyStarted = false
     var accountFormValid = false
     var offersAccount = false
+    /// The done page restarts by itself soon.
+    var countingDown = false
   }
 
   /// nil for the installing step, which shows progress instead of a button.
@@ -70,7 +72,8 @@ struct RecoveryPrimaryAction: Equatable {
         isEnabled: wait == nil && inputs.accountFormValid, wait: wait)
     case .complete:
       return RecoveryPrimaryAction(
-        title: inputs.offersAccount ? "Create Recovery Account" : "Restart",
+        title: inputs.offersAccount
+          ? "Create Recovery Account" : inputs.countingDown ? "Restart Now" : "Restart",
         isEnabled: wait == nil, wait: wait)
     }
   }
