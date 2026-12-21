@@ -18,9 +18,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var countdownTimer: Timer?
   private var countdownLabel: NSTextField?
   private var countdownCancel: NSButton?
-  private var resignObserver: NSObjectProtocol?
-  /// Tests replace these to count down without waiting and to record speech.
+  /// Tests replace these to count down without waiting, to switch apps and to
+  /// record speech.
   var countdownClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+  var appIsActive: () -> Bool = { NSApp.isActive }
   var announce: (String) -> Void = RecoveryBusyIndicator.postAnnouncement
   /// Continue or Restore, Create Account, or Restart, with its spinner slot.
   private var primaryAction: RecoveryBusyAction?
@@ -70,7 +71,6 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     model.onChange = nil
     log.onChange = nil
     if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
-    if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     countdownTimer?.invalidate()
   }
 
@@ -148,17 +148,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       [weak self] event in
       let held = event.modifierFlags.contains(.shift)
       if let self, self.shiftHeld != held {
-        // Shift offers the recovery account, so the person isn't done yet.
+        // At once: a short press can end before the countdown's next step.
         if held { self.cancelCountdown() }
         self.shiftHeld = held
         self.refresh()
       }
       return event
     }
-    // Opening Terminal or another app means the person isn't done either.
-    resignObserver = NotificationCenter.default.addObserver(
-      forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
-    ) { [weak self] _ in self?.cancelCountdown() }
     refresh()
   }
 
@@ -259,7 +255,9 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     stopCountdown()
     countdownLabel = nil
     countdownCancel = nil
-    if model.stage == .complete && model.restartsWhenDone && !model.accountNeedsAuthorization {
+    if model.stage == .complete && model.restartsWhenDone && !model.accountNeedsAuthorization
+      && !personIsBusy
+    {
       countdown = RecoveryRestartCountdown(now: countdownClock())
     }
     if model.stage == .complete { model.restartsWhenDone = false }
@@ -306,6 +304,16 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     if countdown != nil { startCountdown() }
   }
 
+  /// The person is doing something a restart would interrupt: another app such
+  /// as Terminal is in front, the Installer Log is open, Shift offers the
+  /// recovery account, or a sheet or an alert waits for an answer. Read when
+  /// the countdown would start and at every step, since any of these can have
+  /// begun while setup was still running.
+  private var personIsBusy: Bool {
+    !appIsActive() || logWindow?.isShowing == true || shiftHeld
+      || view.window?.attachedSheet != nil || NSApp.modalWindow != nil
+  }
+
   private func startCountdown() {
     RecoveryTiming.shared.mark("restart_countdown")
     advanceCountdown()
@@ -319,8 +327,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   func advanceCountdown() {
     guard var current = countdown else { return }
-    // A sheet or an alert needs the person's answer first.
-    if view.window?.attachedSheet != nil || NSApp.modalWindow != nil {
+    if personIsBusy {
       cancelCountdown()
       return
     }
@@ -924,7 +931,6 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   func showInstallerLog() {
-    cancelCountdown()
     let controller = logWindow ?? InstallerLogWindowController(log: log)
     logWindow = controller
     controller.show()

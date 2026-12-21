@@ -886,6 +886,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     case "account": model.stage = .account
     case "complete": model.stage = .complete
     case "countdown":
+      // A build machine may keep the preview behind another app.
+      (window.contentViewController as? InstallerView)?.appIsActive = { true }
       model.restartsWhenDone = true
       model.stage = .complete
     case "error": model.stage = .welcome

@@ -60,6 +60,8 @@ final class InstallerViewStateTests: XCTestCase {
   private func show(_ model: InstallerModel) -> (InstallerWindow, InstallerView) {
     let window = InstallerWindow()
     let controller = InstallerView(model: model)
+    // The test process may not be the active app.
+    controller.appIsActive = { true }
     window.contentViewController = controller
     window.setFrame(InstallerWindow.frame, display: false)
     window.alphaValue = 0
@@ -229,13 +231,14 @@ final class InstallerViewStateTests: XCTestCase {
 
   /// A finished setup on the done page, with a clock the test moves.
   private func finishedSetup(
-    now: @escaping () -> TimeInterval
+    now: @escaping () -> TimeInterval, during: (InstallerView) -> Void = { _ in }
   ) -> (InstallerModel, InstallerView, () -> [String]) {
     let model = InstallerModel()
     let (_, controller) = show(model)
     var announced: [String] = []
     controller.countdownClock = now
     controller.announce = { announced.append($0) }
+    during(controller)
     model.accountOptional = true
     model.restartsWhenDone = true
     model.stage = .complete
@@ -244,7 +247,7 @@ final class InstallerViewStateTests: XCTestCase {
 
   func testAFinishedSetupRestartsAfterACountdown() throws {
     var now: TimeInterval = 100
-    let (model, controller, announced) = finishedSetup { now }
+    let (model, controller, announced) = finishedSetup(now: { now })
     XCTAssertTrue(labels(in: controller.view).contains("Restarting in 15 seconds…"))
     XCTAssertEqual(try primary(controller).button.title, "Restart Now")
     XCTAssertNotNil(button("Cancel", in: controller.view))
@@ -261,7 +264,7 @@ final class InstallerViewStateTests: XCTestCase {
 
   func testCancelStopsTheCountdownAndKeepsThePage() throws {
     var now: TimeInterval = 100
-    let (model, controller, _) = finishedSetup { now }
+    let (model, controller, _) = finishedSetup(now: { now })
     let cancel = try XCTUnwrap(button("Cancel", in: controller.view))
     XCTAssertEqual(cancel.keyEquivalent, "\u{1b}")
     cancel.performClick(nil)
@@ -276,19 +279,45 @@ final class InstallerViewStateTests: XCTestCase {
 
   func testSwitchingAppsOrReachingThePageLaterDoesNotRestart() throws {
     var now: TimeInterval = 100
-    let (model, controller, _) = finishedSetup { now }
-    NotificationCenter.default.post(
-      name: NSApplication.didResignActiveNotification, object: NSApp)
-    wait("the countdown to stop") {
-      self.labels(in: controller.view).contains(RecoveryRestartCountdown.cancelled)
-    }
+    let (model, controller, _) = finishedSetup(now: { now })
+    controller.appIsActive = { false }
+    controller.advanceCountdown()
+    XCTAssertTrue(labels(in: controller.view).contains(RecoveryRestartCountdown.cancelled))
+    controller.appIsActive = { true }
     model.stage = .account
     model.stage = .complete
+    try assertWaitsForRestart(model, controller, later: { now = 200 })
+  }
+
+  /// Terminal opened while setup was still running, so nothing changes once
+  /// the done page is up.
+  func testSetupThatFinishesBehindAnotherAppDoesNotRestart() throws {
+    var now: TimeInterval = 100
+    let (model, controller, announced) = finishedSetup(
+      now: { now }, during: { $0.appIsActive = { false } })
+    XCTAssertTrue(announced().isEmpty)
+    // Coming back later doesn't start it either.
+    controller.appIsActive = { true }
+    try assertWaitsForRestart(model, controller, later: { now = 200 })
+  }
+
+  func testSetupThatFinishesWithTheLogOpenDoesNotRestart() throws {
+    var now: TimeInterval = 100
+    let (model, controller, _) = finishedSetup(
+      now: { now }, during: { $0.showInstallerLog() })
+    defer { controller.logWindow?.close() }
+    try assertWaitsForRestart(model, controller, later: { now = 200 })
+  }
+
+  private func assertWaitsForRestart(
+    _ model: InstallerModel, _ controller: InstallerView, later: () -> Void
+  ) throws {
     XCTAssertNil(button("Cancel", in: controller.view))
     XCTAssertEqual(try primary(controller).button.title, "Restart")
-    now = 200
+    later()
     controller.advanceCountdown()
-    XCTAssertNil(model.previewNotice)
+    XCTAssertNil(model.previewNotice, "nothing restarts")
+    XCTAssertEqual(model.stage, .complete)
   }
 
   private func startupKeyChoices(_ sheet: NSWindow) -> [NSButton] {
