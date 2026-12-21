@@ -30,17 +30,17 @@ compile_run sheet-presenter Sources/SheetPresenter.swift Tests/SheetPresenterChe
 compile_run primary-action Sources/RecoveryPrimaryAction.swift Sources/RecoveryAccountForm.swift Tests/RecoveryPrimaryActionCheck.swift
 compile_run busy-action Sources/Design/AuroraDesign.swift Sources/Design/AuroraStyle.swift Sources/InstallerTheme.swift Sources/RecoveryTheme.swift Sources/RecoveryPrimaryAction.swift Sources/RecoveryBusyAction.swift Sources/RecoverySheet.swift Tests/RecoveryBusyActionCheck.swift
 compile_run log-menu Sources/RecoveryLogMenu.swift Tests/RecoveryLogMenuCheck.swift
-compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/Account/Ed25519.swift Sources/Account/StartupKeys.swift Sources/BootSelection.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
+compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/Account/Ed25519.swift Sources/Account/StartupKeys.swift Sources/BootSelection.swift Sources/InstallBootMode.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
 compile_run file-transaction Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Tests/RecoveryFileTransactionCheck.swift
 compile_run installation-journal Sources/RecoveryInstallationJournal.swift Tests/RecoveryInstallationJournalCheck.swift
 compile_run account-restart Sources/RecoveryAccountRestart.swift Tests/RecoveryAccountRestartCheck.swift
 compile_run stage2-check Sources/RecoveryStage2Check.swift Tests/RecoveryStage2CheckRun.swift
 compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Sources/RecoveryDirectorySwap.swift Tests/RecoveryDirectorySwapCheck.swift
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
-compile_run macos-removal Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
-compile_run fresh-whole-disk Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Tests/FreshWholeDiskCheck.swift
-compile_run fresh-first-owner Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tests/FreshFirstOwnerCheck.swift
-xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/MacOSRemoval.swift \
+compile_run macos-removal Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
+compile_run fresh-whole-disk Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Tests/FreshWholeDiskCheck.swift
+compile_run fresh-first-owner Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tests/FreshFirstOwnerCheck.swift
+xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift \
   Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift \
   Sources/Account/RecoveryDigest.swift Sources/Account/AuraStage1.swift \
   Sources/RestoreImageMember.swift Sources/RestoreImageDirectory.swift \
@@ -61,7 +61,7 @@ compile_run restore-image-archive -target "$(uname -m)-apple-macos13.0" "${archi
 compile_run restore-image-stub-files -target "$(uname -m)-apple-macos13.0" "${archive[@]}" Tests/RestoreImageStubFilesCheck.swift
 ./Tools/require-macos13.sh "$out/restore-image-archive" "$out/restore-image-stub-files"
 compile_run fresh-startup -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
-  Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift \
+  Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift \
   Sources/FreshStartupFiles.swift Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift \
   Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift \
   Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
@@ -70,7 +70,7 @@ compile_run fresh-startup -target "$(uname -m)-apple-macos13.0" -parse-as-librar
 # The fresh whole-disk stages, each for the app's oldest recoveryOS (macOS 13)
 # from the sources its Linux test build links (tools/whole-disk/fresh-test.sh).
 fresh=(-target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include
-  Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift
+  Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/EnrollmentGate.swift Sources/FreshWholeDisk.swift
   Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift
   Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift
   Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift

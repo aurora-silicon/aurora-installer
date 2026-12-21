@@ -15,6 +15,8 @@ struct InstallConfiguration: Decodable {
   let prebootUUID: String
   let espUUID: String
   let bootMode: String
+  private let installBootMode: BootMode?
+  var installationBootMode: BootMode { installBootMode ?? .dualBoot }
   let stage2Path: String
   let bootstrap: BootstrapAuthorization?
   let allowCustomBootArguments: Bool?
@@ -51,13 +53,14 @@ struct InstallConfiguration: Decodable {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       Set(object.keys).subtracting([
         "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey", "measuredBoot",
-        "secureBootEnforce",
+        "secureBootEnforce", "installBootMode",
       ]).subtracting(presentationKeys) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
         && (object["secureBootLabKey"] == nil || object["secureBootLabKey"] is Bool)
         && (object["measuredBoot"] == nil || object["measuredBoot"] is Bool)
         && (object["secureBootEnforce"] == nil || object["secureBootEnforce"] is Bool)
+        && (object["installBootMode"] == nil || object["installBootMode"] is String)
         && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)
@@ -82,6 +85,21 @@ struct InstallConfiguration: Decodable {
       try bootstrap.validate()
     }
     return config
+  }
+
+  /// The installed system's name for the pages' words. A chooser title in
+  /// the "Aurora, based on …" form reads as its startup name, the same name
+  /// a new startup volume gets ("Aurora Debian Testing"); every other name
+  /// reads as given. A volume made before the startup names, or kept by a
+  /// reset, still carries the chooser title, and the done page would say
+  /// "Aurora, based on Debian testing is ready". Keep this table in step
+  /// with each `DistributionDescriptor`'s `title` and `startupName`.
+  static func systemDisplayName(_ name: String) -> String {
+    let startupNames = [
+      "Aurora, based on Debian testing": "Aurora Debian Testing",
+      "Aurora, based on Ubuntu 26.04": "Aurora Ubuntu 26.04",
+    ]
+    return startupNames[name] ?? name
   }
 
   /// A short single-line name with no control characters, for the

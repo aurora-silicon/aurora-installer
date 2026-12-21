@@ -539,6 +539,21 @@ struct OnePageInstallerView: View {
           onEditingChange: { session.setSizeEditing($0) }
         )
         .onAppear(perform: applyEncryptionDefault)
+        if MacOSRemovalFeature.isEnabled {
+          Picker(
+            "Boot mode",
+            selection: Binding(get: { session.bootMode }, set: { session.setBootMode($0) })
+          ) {
+            Text("Dual Boot").tag(BootMode.dualBoot)
+            Text("Single Boot").tag(BootMode.singleBoot)
+          }
+          .pickerStyle(.segmented)
+          .disabled(session.isBusy)
+          if session.bootMode == .singleBoot {
+            Text("macOS stays in place until you finish Recovery setup and choose Remove macOS.")
+              .foregroundStyle(InstallerTheme.secondaryText)
+          }
+        }
         if let notice = session.allocationNotice {
           CautionCallout(text: notice)
         }
@@ -906,7 +921,14 @@ struct OnePageInstallerView: View {
           encryptionEnabled: !locked && !session.isBusy && !session.isEditingSize,
           developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
           onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
-          onChangeSpace: locked ? nil : { showsReview = false }
+          onChangeSpace: locked ? nil : { showsReview = false },
+          installStats: session.installStatsPreview(for: plan).map { preview in
+            InstallStatsChoice(
+              isOn: Binding(
+                get: { session.sharesInstallStats }, set: { session.setSharesInstallStats($0) }),
+              enabled: !locked && !session.isBusy, preview: preview,
+              system: plan.preservesStage1 ? nil : descriptor.shortTitle)
+          }
         ) {
           EmptyView()
         }
@@ -1515,8 +1537,8 @@ struct InstallPanel: View {
         }
 
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-          if progress.showsResizeSlowReassurance(at: context.date) {
-            Text(PlainLanguage.installResizeSlowReassurance)
+          if let note = progress.resizeNote(at: context.date) {
+            Text(note)
               .auroraHelpText()
               .frame(maxWidth: .infinity, alignment: .leading)
           }

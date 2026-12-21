@@ -33,9 +33,9 @@ fresh_python() {
   docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$root":/src:ro -v "$out":/out "${gpt_mount[@]}" -w /src "$runner" python3 -I "$@"
 }
-docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$rec":/src:ro -v "$out":/out -w /src swift:6.2 bash -c '
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$rec":/src:ro -v "$root/macOS/Sources":/Sources:ro -v "$out":/out -w /src swift:6.2 bash -c '
 set -e
-s="Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
+s="Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
 e=Sources/EnrollmentGate.swift
 swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check && /out/fresh-check
 swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check && /out/removal-check
