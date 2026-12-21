@@ -14,6 +14,14 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private let content = NSView()
   private let footer = NSView()
   private var renderedStage: Stage?
+  private var countdown: RecoveryRestartCountdown?
+  private var countdownTimer: Timer?
+  private var countdownLabel: NSTextField?
+  private var countdownCancel: NSButton?
+  private var resignObserver: NSObjectProtocol?
+  /// Tests replace these to count down without waiting and to record speech.
+  var countdownClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+  var announce: (String) -> Void = RecoveryBusyIndicator.postAnnouncement
   /// Continue or Restore, Create Account, or Restart, with its spinner slot.
   private var primaryAction: RecoveryBusyAction?
   private var shiftHeld = false
@@ -62,6 +70,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     model.onChange = nil
     log.onChange = nil
     if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
+    if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+    countdownTimer?.invalidate()
   }
 
   override func loadView() {
@@ -138,11 +148,17 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       [weak self] event in
       let held = event.modifierFlags.contains(.shift)
       if let self, self.shiftHeld != held {
+        // Shift offers the recovery account, so the person isn't done yet.
+        if held { self.cancelCountdown() }
         self.shiftHeld = held
         self.refresh()
       }
       return event
     }
+    // Opening Terminal or another app means the person isn't done either.
+    resignObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in self?.cancelCountdown() }
     refresh()
   }
 
@@ -233,12 +249,20 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       restartingWithoutAccount: model.restartingWithoutAccount,
       restartingCompletedSetup: model.restartingCompletedSetup,
       accountAlreadyStarted: model.accountAlreadyStarted,
-      accountFormValid: model.canCreateAccount, offersAccount: offersAccount)
+      accountFormValid: model.canCreateAccount, offersAccount: offersAccount,
+      countingDown: countdown != nil)
   }
 
   private func buildStage() {
     for child in content.subviews { child.removeFromSuperview() }
     for child in footer.subviews { child.removeFromSuperview() }
+    stopCountdown()
+    countdownLabel = nil
+    countdownCancel = nil
+    if model.stage == .complete && model.restartsWhenDone && !model.accountNeedsAuthorization {
+      countdown = RecoveryRestartCountdown(now: countdownClock())
+    }
+    if model.stage == .complete { model.restartsWhenDone = false }
     primaryAction = nil
     debugButton = nil
     proxyButton = nil
@@ -279,7 +303,60 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     case .complete: buildComplete()
     }
     buildFooter()
+    if countdown != nil { startCountdown() }
   }
+
+  private func startCountdown() {
+    RecoveryTiming.shared.mark("restart_countdown")
+    advanceCountdown()
+    let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+      self?.advanceCountdown()
+    }
+    // Common modes, so an open menu or alert doesn't hold it at its last second.
+    RunLoop.main.add(timer, forMode: .common)
+    countdownTimer = timer
+  }
+
+  func advanceCountdown() {
+    guard var current = countdown else { return }
+    // A sheet or an alert needs the person's answer first.
+    if view.window?.attachedSheet != nil || NSApp.modalWindow != nil {
+      cancelCountdown()
+      return
+    }
+    let step = current.step(now: countdownClock())
+    countdown = current
+    switch step {
+    case .none: break
+    case .show(let text, let announcement):
+      countdownLabel?.stringValue = text
+      if let announcement { announce(announcement) }
+    case .restart:
+      stopCountdown()
+      refresh()
+      model.finishSetup()
+    }
+  }
+
+  private func stopCountdown() {
+    countdownTimer?.invalidate()
+    countdownTimer = nil
+    countdown = nil
+    countdownCancel?.isHidden = true
+    countdownLabel?.stringValue = " "
+  }
+
+  /// Leaves the done page as it is, waiting for Restart.
+  private func cancelCountdown() {
+    guard countdown != nil else { return }
+    stopCountdown()
+    countdownLabel?.stringValue = RecoveryRestartCountdown.cancelled
+    announce(RecoveryRestartCountdown.cancelled)
+    RecoveryTiming.shared.mark("restart_countdown_cancelled")
+    refresh()
+  }
+
+  @objc private func cancelCountdownPressed() { cancelCountdown() }
 
   /// What is being installed, as Stage 1 named it.
   private var systemName: String { RecoveryBranding.systemName }
@@ -491,6 +568,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       AuroraStyle.label(
         message, AuroraDesign.Typography.lede, color: AuroraTheme.ledeText, alignment: .center,
         width: AuroraDesign.Size.textWidth))
+    if countdown != nil {
+      // Keeps its line when the countdown stops, so nothing above it moves.
+      let restarting = AuroraStyle.label(
+        " ", AuroraDesign.Typography.body, color: AuroraTheme.secondaryText, alignment: .center,
+        width: AuroraDesign.Size.textWidth)
+      restarting.identifier = NSUserInterfaceItemIdentifier("restartCountdown")
+      stack.addArrangedSubview(restarting)
+      countdownLabel = restarting
+    }
     content.addSubview(stack)
     NSLayoutConstraint.activate([
       stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
@@ -541,6 +627,13 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       row.addArrangedSubview(action)
       primaryAction = action
     case .complete:
+      if countdown != nil {
+        let cancel = RecoverySecondaryButton(
+          title: "Cancel", target: self, action: #selector(cancelCountdownPressed))
+        cancel.keyEquivalent = "\u{1b}"
+        row.addArrangedSubview(cancel)
+        countdownCancel = cancel
+      }
       let restart = RecoveryPrimaryButton(
         title: "Restart", target: self, action: #selector(restartPressed))
       let action = RecoveryBusyAction(button: restart)
@@ -708,6 +801,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     if offersAccount {
       model.showRecoveryAccountSetup()
     } else {
+      stopCountdown()
+      refresh()
       RecoveryTiming.shared.mark("restart_pressed")
       model.finishSetup()
     }
@@ -829,6 +924,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   func showInstallerLog() {
+    cancelCountdown()
     let controller = logWindow ?? InstallerLogWindowController(log: log)
     logWindow = controller
     controller.show()

@@ -224,7 +224,71 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertTrue(model.stage1Updated)
     XCTAssertFalse(model.accountOptional, "an update offers no recovery account")
     XCTAssertTrue(labels(in: controller.view).contains("Update complete"))
+    XCTAssertEqual(try primary(controller).button.title, "Restart Now", "an update restarts soon")
+  }
+
+  /// A finished setup on the done page, with a clock the test moves.
+  private func finishedSetup(
+    now: @escaping () -> TimeInterval
+  ) -> (InstallerModel, InstallerView, () -> [String]) {
+    let model = InstallerModel()
+    let (_, controller) = show(model)
+    var announced: [String] = []
+    controller.countdownClock = now
+    controller.announce = { announced.append($0) }
+    model.accountOptional = true
+    model.restartsWhenDone = true
+    model.stage = .complete
+    return (model, controller, { announced })
+  }
+
+  func testAFinishedSetupRestartsAfterACountdown() throws {
+    var now: TimeInterval = 100
+    let (model, controller, announced) = finishedSetup { now }
+    XCTAssertTrue(labels(in: controller.view).contains("Restarting in 15 seconds…"))
+    XCTAssertEqual(try primary(controller).button.title, "Restart Now")
+    XCTAssertNotNil(button("Cancel", in: controller.view))
+    XCTAssertEqual(announced().count, 1, "VoiceOver hears it start")
+    now = 110
+    controller.advanceCountdown()
+    XCTAssertTrue(labels(in: controller.view).contains("Restarting in 5 seconds…"))
+    XCTAssertEqual(announced().count, 2, "and once more near the end")
+    XCTAssertNil(model.previewNotice)
+    now = 115
+    controller.advanceCountdown()
+    XCTAssertEqual(model.previewNotice?.title, "Restart simulated")
+  }
+
+  func testCancelStopsTheCountdownAndKeepsThePage() throws {
+    var now: TimeInterval = 100
+    let (model, controller, _) = finishedSetup { now }
+    let cancel = try XCTUnwrap(button("Cancel", in: controller.view))
+    XCTAssertEqual(cancel.keyEquivalent, "\u{1b}")
+    cancel.performClick(nil)
+    XCTAssertTrue(cancel.isHidden)
     XCTAssertEqual(try primary(controller).button.title, "Restart")
+    XCTAssertTrue(labels(in: controller.view).contains(RecoveryRestartCountdown.cancelled))
+    now = 200
+    controller.advanceCountdown()
+    XCTAssertNil(model.previewNotice, "a cancelled countdown never restarts")
+    XCTAssertEqual(model.stage, .complete)
+  }
+
+  func testSwitchingAppsOrReachingThePageLaterDoesNotRestart() throws {
+    var now: TimeInterval = 100
+    let (model, controller, _) = finishedSetup { now }
+    NotificationCenter.default.post(
+      name: NSApplication.didResignActiveNotification, object: NSApp)
+    wait("the countdown to stop") {
+      self.labels(in: controller.view).contains(RecoveryRestartCountdown.cancelled)
+    }
+    model.stage = .account
+    model.stage = .complete
+    XCTAssertNil(button("Cancel", in: controller.view))
+    XCTAssertEqual(try primary(controller).button.title, "Restart")
+    now = 200
+    controller.advanceCountdown()
+    XCTAssertNil(model.previewNotice)
   }
 
   private func startupKeyChoices(_ sheet: NSWindow) -> [NSButton] {

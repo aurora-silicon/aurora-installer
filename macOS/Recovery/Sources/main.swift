@@ -69,6 +69,10 @@ final class InstallerModel {
   /// Restart or Utilities → Create Recovery Account… opens its setup.
   var accountOptional = false { didSet { changed() } }
   var previewNotice: (title: String, message: String)? { didSet { changed() } }
+  /// Setup or an update finished just now, so the done page restarts by
+  /// itself unless the person stops it. The page clears this when it starts
+  /// counting; a page reached any other way waits for Restart.
+  var restartsWhenDone = false
   private(set) var checkingAccount = false
   private var awaitingStartupDiskReturn = false
   private var previewChecks = 0
@@ -457,7 +461,10 @@ final class InstallerModel {
           }
           RecoveryTiming.shared.begin("wait_for_restart")
           RecoveryActions.saveTiming()
-          DispatchQueue.main.async { self.showAccountStep(account) }
+          DispatchQueue.main.async {
+            self.restartsWhenDone = true
+            self.showAccountStep(account)
+          }
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription, level: .error)
           RecoveryTiming.shared.mark("install_failed")
@@ -508,6 +515,7 @@ final class InstallerModel {
       } else if !self.recoveryInterface {
         self.accountOptional = true
       }
+      self.restartsWhenDone = self.stage1Update != nil || !self.recoveryInterface
       self.stage = .complete
     }
   }
@@ -528,6 +536,7 @@ final class InstallerModel {
           self.accountOptional = false
           self.accountNeedsAuthorization = false
           self.stage1Updated = true
+          self.restartsWhenDone = true
           self.stage = .complete
         }
       } catch {
@@ -876,6 +885,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       model.operations = ["Checking the selected volume", "Preparing startup software"]
     case "account": model.stage = .account
     case "complete": model.stage = .complete
+    case "countdown":
+      model.restartsWhenDone = true
+      model.stage = .complete
     case "error": model.stage = .welcome
     default: model.stage = .welcome
     }
