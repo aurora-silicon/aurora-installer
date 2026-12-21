@@ -399,13 +399,13 @@ FAKE_SEP = r"""#!/usr/bin/env python3
 # token into the target node and a local policy marker for bputil -d -v.
 import os, plistlib, sys
 here = os.path.dirname(sys.argv[0])
-node, uid = sys.argv[1], sys.argv[2]
+node, username, uid = sys.argv[1], sys.argv[2], sys.argv[3]
 secret = sys.stdin.buffer.read()
 if os.path.exists(os.path.join(here, "sep-fails")):
     print("SEP stand-in failed")
     sys.exit(1)
 with open(os.path.join(here, "sep-log"), "a") as log:
-    log.write(node + " " + uid + "\n")
+    log.write(node + " " + username + " " + uid + "\n")
 plistlib.dump({"SecureAccessToken": b"native-token"},
               open(os.path.join(node, "secureaccesstoken.plist"), "wb"))
 open(os.path.join(here, "local-policy"), "w").write(

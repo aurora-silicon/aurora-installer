@@ -22,15 +22,18 @@ struct FreshOwnerTools {
   var hardware: () throws -> FreshHardwareIdentity = { try FreshHardware.live() }
   /// Creates the first Secure Access Token and local boot policy for the
   /// owner on the target Data volume's local node.
-  var grantFirstSEP: (String, String, Data) throws -> Void = { nodePath, uid, password in
+  var grantFirstSEP: (String, String, String, Data) throws -> Void = {
+    nodePath, username, uid, password in
     #if canImport(Darwin)
       var error = [CChar](repeating: 0, count: 512)
       let status = password.withUnsafeBytes { raw in
         nodePath.withCString { path in
-          uid.withCString { identity in
-            aurora_create_first_sep_credential(
-              path, identity, raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
-              &error, error.count)
+          username.withCString { name in
+            uid.withCString { identity in
+              aurora_create_first_sep_credential(
+                path, name, identity, raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                &error, error.count)
+            }
           }
         }
       }
@@ -44,7 +47,7 @@ struct FreshOwnerTools {
             + " The account and journal were preserved.")
       }
     #else
-      _ = (nodePath, uid, password)
+      _ = (nodePath, username, uid, password)
       throw FreshPayloadRefusal(
         message:
           "Creating the first Secure Access Token requires macOS. The account and journal were preserved."
@@ -275,7 +278,7 @@ enum FreshOwnerEnroll {
       return
     }
     log("Creating the first Secure Access Token and local boot policy for \(username).")
-    try tools.grantFirstSEP(database.path, uid, password)
+    try tools.grantFirstSEP(database.path, username, uid, password)
     guard try secureAccessToken(database) != nil else {
       throw refuse(
         "The first Secure Access Token wasn’t written to the startup container. The account and journal were preserved."

@@ -5,11 +5,9 @@
 #include <string.h>
 #include <uuid/uuid.h>
 
-typedef CFTypeRef (*ODPasswordCreateFn)(CFAllocatorRef, CFTypeRef, uint32_t, CFTypeRef);
-typedef void *(*CreateContextFn)(CFStringRef, int);
-typedef int (*ContextValidFn)(void *);
-typedef int (*CreateFirstFn)(const unsigned char *, CFTypeRef, void *);
-typedef void (*DestroyContextFn)(void *);
+typedef CFTypeRef (*ODSessionCreateFn)(CFAllocatorRef, CFDictionaryRef, CFErrorRef *);
+typedef CFTypeRef (*ODNodeCreateWithNameFn)(CFAllocatorRef, CFTypeRef, CFStringRef, CFErrorRef *);
+typedef CFTypeRef (*ODNodeCustomFunctionFn)(CFTypeRef, CFStringRef, CFTypeRef, CFErrorRef *);
 
 static void set_error(char *error, long capacity, const char *message)
 {
@@ -24,18 +22,70 @@ static void set_error(char *error, long capacity, const char *message)
     error[length] = '\0';
 }
 
+static void set_dlopen_error(char *error, long capacity, const char *prefix)
+{
+    const char *detail = dlerror();
+    char message[512];
+    if (detail && detail[0])
+        snprintf(message, sizeof(message), "%s: %s", prefix, detail);
+    else
+        snprintf(message, sizeof(message), "%s.", prefix);
+    set_error(error, capacity, message);
+}
+
+static void set_cf_error(char *error, long capacity, const char *prefix, CFErrorRef failure)
+{
+    char description[256] = {0};
+    char domain[128] = {0};
+    long code = 0;
+    if (failure) {
+        code = (long)CFErrorGetCode(failure);
+        CFStringRef text = CFErrorCopyDescription(failure);
+        if (text) {
+            CFStringGetCString(text, description, sizeof(description), kCFStringEncodingUTF8);
+            CFRelease(text);
+        }
+        CFStringRef name = CFErrorGetDomain(failure);
+        if (name)
+            CFStringGetCString(name, domain, sizeof(domain), kCFStringEncodingUTF8);
+    }
+    char message[512];
+    if (failure && description[0])
+        snprintf(message, sizeof(message), "%s: %s [%s %ld]", prefix, description,
+                 domain[0] ? domain : "OpenDirectory", code);
+    else if (failure)
+        snprintf(message, sizeof(message), "%s: OpenDirectory error %ld [%s]", prefix, code,
+                 domain[0] ? domain : "OpenDirectory");
+    else
+        snprintf(message, sizeof(message), "%s.", prefix);
+    set_error(error, capacity, message);
+}
+
+static void *load_od_symbol(void *framework, const char *name, const char **missing)
+{
+    dlerror();
+    void *symbol = dlsym(framework, name);
+    if (!symbol && missing && !*missing)
+        *missing = name;
+    return symbol;
+}
+
 /* The OpenDirectory PlistFile module owns the native first-owner handoff:
  * it creates the Secure Access Token, the APFS unlock record, and, when the
  * volume has no AKS owner yet, a LocalPolicy carrying the first unlock
- * verifier. Its context is the target Data volume's local node, so the token
- * is written there and the boot-policy update names the booted group. */
-int aurora_create_first_sep_credential(const char *node_path, const char *uuid_text,
-                                       const unsigned char *password, long password_size,
-                                       char *error, long error_capacity)
+ * verifier. The module depends on host symbols exported only by
+ * opendirectoryd, so loading its bundle directly fails dyld symbol lookup.
+ * Open a session against the target account database instead and invoke the
+ * module's SecureTokenSupport custom function inside opendirectoryd; its
+ * node configuration gets the target path as Secure-Access-Verifier-Path. */
+int aurora_create_first_sep_credential(const char *node_path, const char *username,
+                                       const char *uuid_text, const unsigned char *password,
+                                       long password_size, char *error, long error_capacity)
 {
     if (error && error_capacity > 0)
         error[0] = '\0';
-    if (!node_path || !uuid_text || !password || password_size <= 0 || password_size > 8192) {
+    if (!node_path || !node_path[0] || !username || !username[0] || !uuid_text || !password ||
+        password_size <= 0 || password_size > 8192) {
         set_error(error, error_capacity, "The first owner credential input is invalid.");
         return -1;
     }
@@ -44,79 +94,126 @@ int aurora_create_first_sep_credential(const char *node_path, const char *uuid_t
         set_error(error, error_capacity, "The first owner identity isn't a UUID.");
         return -1;
     }
-    char first_load_error[384] = {0};
-    void *library = dlopen(
-        "/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile",
-        RTLD_NOW | RTLD_LOCAL);
-    if (!library) {
-        const char *message = dlerror();
-        if (message)
-            snprintf(first_load_error, sizeof(first_load_error), "%s", message);
-        library = dlopen("/System/Library/OpenDirectory/Modules/PlistFile.bundle/PlistFile",
-                         RTLD_NOW | RTLD_LOCAL);
-    }
-    if (!library) {
-        const char *message = dlerror();
-        const char *detail = first_load_error[0] ? first_load_error : message;
-        if (!detail)
-            detail = "";
-        char explanation[512];
-        snprintf(explanation, sizeof(explanation),
-                 "The native Secure Token library isn't available in this recoveryOS%s%s",
-                 detail[0] ? ": " : ".", detail);
-        set_error(error, error_capacity, explanation);
-        return -1;
-    }
-    ODPasswordCreateFn create_password = (ODPasswordCreateFn)dlsym(library, "ODPasswordCreate");
-    CreateContextFn create_context = (CreateContextFn)dlsym(library, "sepCredential_create_context");
-    ContextValidFn context_valid = (ContextValidFn)dlsym(library, "sepCredential_context_is_valid");
-    CreateFirstFn create_first =
-        (CreateFirstFn)dlsym(library, "sepCredential_create_first_user_credential");
-    DestroyContextFn destroy_context =
-        (DestroyContextFn)dlsym(library, "sepCredential_destroy_context");
-    int result = -1;
-    CFStringRef path = NULL;
-    CFDataRef password_data = NULL;
-    CFTypeRef password_object = NULL;
-    void *context = NULL;
-    if (!create_password || !create_context || !context_valid || !create_first ||
-        !destroy_context) {
-        set_error(error, error_capacity, "The native Secure Token library is incomplete.");
+    int status = -1;
+    void *framework = NULL;
+    CFStringRef node_path_string = NULL;
+    CFStringRef username_string = NULL;
+    CFStringRef uuid_string = NULL;
+    CFStringRef password_string = NULL;
+    CFMutableDictionaryRef options = NULL;
+    CFMutableDictionaryRef payload = NULL;
+    CFTypeRef session = NULL;
+    CFTypeRef node = NULL;
+    CFTypeRef result = NULL;
+    CFErrorRef failure = NULL;
+
+    framework = dlopen("/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory",
+                       RTLD_NOW | RTLD_LOCAL);
+    if (!framework) {
+        set_dlopen_error(error, error_capacity,
+                         "The OpenDirectory framework isn't available in this recoveryOS");
         goto done;
     }
-    path = CFStringCreateWithCString(kCFAllocatorDefault, node_path, kCFStringEncodingUTF8);
-    password_data = CFDataCreate(kCFAllocatorDefault, password, (CFIndex)password_size);
-    if (!path || !password_data) {
+    const char *missing = NULL;
+    ODSessionCreateFn create_session =
+        (ODSessionCreateFn)load_od_symbol(framework, "ODSessionCreate", &missing);
+    ODNodeCreateWithNameFn create_node =
+        (ODNodeCreateWithNameFn)load_od_symbol(framework, "ODNodeCreateWithName", &missing);
+    ODNodeCustomFunctionFn custom_function =
+        (ODNodeCustomFunctionFn)load_od_symbol(framework, "ODNodeCustomFunction", &missing);
+    CFStringRef *local_path_symbol =
+        (CFStringRef *)load_od_symbol(framework, "kODSessionLocalPath", &missing);
+    if (missing || !create_session || !create_node || !custom_function || !local_path_symbol ||
+        !*local_path_symbol) {
+        char message[512];
+        if (missing)
+            snprintf(message, sizeof(message), "The OpenDirectory framework is missing %s.", missing);
+        else
+            snprintf(message, sizeof(message),
+                     "The OpenDirectory framework doesn't expose the local account database session options.");
+        set_error(error, error_capacity, message);
+        goto done;
+    }
+    CFStringRef local_path_key = *local_path_symbol;
+
+    node_path_string =
+        CFStringCreateWithCString(kCFAllocatorDefault, node_path, kCFStringEncodingUTF8);
+    username_string =
+        CFStringCreateWithCString(kCFAllocatorDefault, username, kCFStringEncodingUTF8);
+    uuid_string = CFStringCreateWithCString(kCFAllocatorDefault, uuid_text, kCFStringEncodingUTF8);
+    password_string =
+        CFStringCreateWithBytes(kCFAllocatorDefault, password, (CFIndex)password_size,
+                                kCFStringEncodingUTF8, false);
+    if (!node_path_string || !username_string || !uuid_string || !password_string) {
         set_error(error, error_capacity, "The first owner credential couldn't be prepared.");
         goto done;
     }
-    context = create_context(path, 1);
-    if (!context || !context_valid(context)) {
-        set_error(error, error_capacity,
-                  "The target Data volume's local node isn't usable for a Secure Access Token.");
+    options = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+    payload = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+    if (!options || !payload) {
+        set_error(error, error_capacity, "The first owner credential couldn't be prepared.");
         goto done;
     }
-    password_object = create_password(kCFAllocatorDefault, password_data, 0, NULL);
-    if (!password_object) {
-        set_error(error, error_capacity,
-                  "The owner password couldn't be prepared for the Secure Access Token.");
+    CFDictionarySetValue(options, local_path_key, node_path_string);
+    CFDictionarySetValue(payload, CFSTR("Enabled"), kCFBooleanTrue);
+    CFDictionarySetValue(payload, CFSTR("Recordname"), username_string);
+    CFDictionarySetValue(payload, CFSTR("Password"), password_string);
+    CFDictionarySetValue(payload, CFSTR("UUID"), uuid_string);
+
+    session = create_session(kCFAllocatorDefault, options, &failure);
+    if (!session || failure) {
+        set_cf_error(error, error_capacity,
+                     "OpenDirectory couldn't open the target account database", failure);
+        if (failure) {
+            CFRelease(failure);
+            failure = NULL;
+        }
         goto done;
     }
-    if (!create_first(user, password_object, context)) {
-        set_error(error, error_capacity,
-                  "The native Secure Access Token and local boot policy couldn't be created.");
+    node = create_node(kCFAllocatorDefault, session, CFSTR("/Local/Default"), &failure);
+    if (!node || failure) {
+        set_cf_error(error, error_capacity, "OpenDirectory couldn't open the target local node",
+                     failure);
+        if (failure) {
+            CFRelease(failure);
+            failure = NULL;
+        }
         goto done;
     }
-    result = 0;
+    result = custom_function(node, CFSTR("SecureTokenSupport"), payload, &failure);
+    if (failure) {
+        set_cf_error(error, error_capacity,
+                     "OpenDirectory refused the first Secure Access Token handoff", failure);
+        CFRelease(failure);
+        failure = NULL;
+        goto done;
+    }
+    status = 0;
+
 done:
-    if (password_object)
-        CFRelease(password_object);
-    if (password_data)
-        CFRelease(password_data);
-    if (path)
-        CFRelease(path);
-    if (context && destroy_context)
-        destroy_context(context);
-    dlclose(library);
-    return result;
+    if (failure)
+        CFRelease(failure);
+    if (result)
+        CFRelease(result);
+    if (node)
+        CFRelease(node);
+    if (session)
+        CFRelease(session);
+    if (payload)
+        CFRelease(payload);
+    if (options)
+        CFRelease(options);
+    if (password_string)
+        CFRelease(password_string);
+    if (uuid_string)
+        CFRelease(uuid_string);
+    if (username_string)
+        CFRelease(username_string);
+    if (node_path_string)
+        CFRelease(node_path_string);
+    if (framework)
+        dlclose(framework);
+    return status;
 }

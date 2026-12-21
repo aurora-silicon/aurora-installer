@@ -135,9 +135,9 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
         tools.disk.systemProfiler = dir + "/system_profiler"
         tools.disk.mount = dir + "/mount"
         tools.kmutil = dir + "/kmutil"
-        tools.grantFirstSEP = { nodePath, uid, password in
+        tools.grantFirstSEP = { nodePath, username, uid, password in
           let result = try FreshCommand.captured(
-            dir + "/sep-credential", [nodePath, uid], input: password)
+            dir + "/sep-credential", [nodePath, username, uid], input: password)
           guard result.status == 0 else {
             let detail = String(decoding: result.output, as: UTF8.self)
               .trimmingCharacters(in: .whitespacesAndNewlines)
