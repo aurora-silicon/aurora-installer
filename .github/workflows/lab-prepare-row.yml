@@ -1,0 +1,32 @@
+name: Lab Prepare row build
+on:
+  push:
+    branches: ['row/install-prepare-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: macOS
+        run: |
+          set -euo pipefail
+          xcrun swift build -c release --product AuroraInstallerCLI
+          bin=$(xcrun swift build -c release --show-bin-path)
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$bin/AuroraInstallerCLI" "$RUNNER_TEMP/out/"
+          cp -R "$bin"/*.bundle "$RUNNER_TEMP/out/" || true
+          git rev-parse HEAD > "$RUNNER_TEMP/out/REVISION"
+          ls -la "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prepare-row
+          path: ${{ runner.temp }}/out/
+          retention-days: 3

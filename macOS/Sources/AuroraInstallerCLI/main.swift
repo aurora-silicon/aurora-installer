@@ -5,6 +5,10 @@ import Foundation
 @main struct AuroraInstallerCLI {
   static func main() async {
     do {
+      if CommandLine.arguments.dropFirst().first == "row" {
+        try await LabPrepareRow.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
+        return
+      }
       let output = try await NativeInstallerCLI.run(
         arguments: Array(CommandLine.arguments.dropFirst()))
       FileHandle.standardOutput.write(output)
