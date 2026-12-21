@@ -10,6 +10,7 @@
   @MainActor
   enum FlowRenderer {
     static let windowSize = NSSize(width: 840, height: 680)
+    static let minimumWindowSize = NSSize(width: 800, height: 580)
 
     static func run(directory: URL) async {
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -57,6 +58,23 @@
             save(
               await composite(page: review, sheet: render(sheet, size: nil, dark: dark)),
               dark ? "install-statistics-dark" : "install-statistics")
+            // The smallest window, then larger text in it.
+            let small = await render(
+              OnePageInstallerView(
+                renderingSession: session, selection: selection, showsReview: true),
+              size: minimumWindowSize, dark: dark)
+            save(
+              await composite(
+                page: small, sheet: render(sheet, size: nil, dark: dark),
+                pageWidth: minimumWindowSize.width),
+              dark ? "install-statistics-minimum-dark" : "install-statistics-minimum")
+            var large = sheet
+            large.textFont = .system(size: 20)
+            save(
+              await composite(
+                page: small, sheet: render(large, size: nil, dark: dark),
+                pageWidth: minimumWindowSize.width),
+              dark ? "install-statistics-large-text-dark" : "install-statistics-large-text")
           }
         }
         session.setAcknowledged(true)
@@ -321,9 +339,9 @@
 
     /// The sheet over its page, as macOS presents it: centred near the top
     /// edge with a shadow, the page dimmed slightly.
-    static func composite(page: NSBitmapImageRep?, sheet: NSBitmapImageRep?) async
-      -> NSBitmapImageRep?
-    {
+    static func composite(
+      page: NSBitmapImageRep?, sheet: NSBitmapImageRep?, pageWidth: CGFloat = windowSize.width
+    ) async -> NSBitmapImageRep? {
       guard let page, let sheet,
         let output = NSBitmapImageRep(
           bitmapDataPlanes: nil, pixelsWide: page.pixelsWide, pixelsHigh: page.pixelsHigh,
@@ -331,7 +349,7 @@
           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
         let context = NSGraphicsContext(bitmapImageRep: output)
       else { return nil }
-      let scale = CGFloat(page.pixelsWide) / windowSize.width
+      let scale = CGFloat(page.pixelsWide) / pageWidth
       NSGraphicsContext.saveGraphicsState()
       NSGraphicsContext.current = context
       let full = NSRect(x: 0, y: 0, width: page.pixelsWide, height: page.pixelsHigh)
