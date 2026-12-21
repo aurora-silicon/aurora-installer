@@ -585,6 +585,20 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             or os.path.exists(os.path.join(tools, "sep-log")) \
             or os.path.exists(os.path.join(tools, "bless-log")):
         fail(f"owner prepare without accepting the lockout: {p.returncode} {p.stderr}")
+    # A failed encryption request refuses before creating the account or
+    # attempting the first token.
+    disk_state = json.load(open(state_path))
+    disk_state["encryptVolumeFails"] = True
+    json.dump(disk_state, open(state_path, "w"))
+    p = run("prepare")
+    if p.returncode != 2 or "couldn’t be encrypted" not in p.stderr \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")):
+        fail(f"owner prepare after a failed Data encryption: {p.returncode} {p.stderr}")
+    disk_state = json.load(open(state_path))
+    disk_state.pop("encryptVolumeFails", None)
+    json.dump(disk_state, open(state_path, "w"))
     # A first attempt that stops before the password is set leaves a user
     # record; the retry completes it instead of taking it as an account.
     put("dscl-stops", "")
@@ -612,6 +626,11 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             or os.path.exists(os.path.join(db, "secureaccesstoken.plist")) \
             or record()["phase"] != "prepared":
         fail(f"owner prepare without a first token: {p.returncode} {p.stdout} {p.stderr}")
+    disk_state = json.load(open(state_path))
+    data_volume = next(v for vs in disk_state["stubVolumes"].values() for v in vs
+                       if v["uuid"] == vols["Data"]["uuid"])
+    if not data_volume.get("encryption"):
+        fail("owner prepare didn't enable a Data volume keybag before the first token")
     os.unlink(os.path.join(tools, "sep-fails"))
     p = run("prepare")
     if p.returncode != 2 or "no existing APFS volume owner" not in p.stderr \
@@ -693,6 +712,26 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     p = run("prepare")
     if p.returncode or len(log("sep-log")) != 1:
         fail(f"owner prepare rerun: {p.returncode} {p.stdout} {p.stderr}")
+    # A restart leaves the encrypted Data volume locked; the right password
+    # unlocks it before mounting, and a wrong one refuses without mounting.
+    disk_state = json.load(open(state_path))
+    data_volume = next(v for vs in disk_state["stubVolumes"].values() for v in vs
+                       if v["uuid"] == vols["Data"]["uuid"])
+    data_volume["locked"] = True
+    disk_state["mounted"] = []
+    json.dump(disk_state, open(state_path, "w"))
+    p = run("prepare", secret="another password")
+    if p.returncode != 2 or "didn’t unlock" not in p.stderr \
+            or record()["phase"] != "finalized" \
+            or json.load(open(state_path))["mounted"]:
+        fail(f"owner prepare with a locked Data volume and another password: {p.returncode} {p.stderr}")
+    p = run("prepare")
+    disk_state = json.load(open(state_path))
+    if p.returncode or "Unlocked the startup container’s encrypted Data volume" not in p.stdout \
+            or next(v for vs in disk_state["stubVolumes"].values() for v in vs
+                    if v["uuid"] == vols["Data"]["uuid"]).get("locked") \
+            or len(log("sep-log")) != 1:
+        fail(f"owner prepare didn't unlock the encrypted Data volume: {p.returncode} {p.stdout} {p.stderr}")
 
     # Enrollment. Each refusal runs neither bputil -nc nor kmutil configure-boot.
     paired = ("Current OS environment: one true recoveryOS\n"

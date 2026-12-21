@@ -243,6 +243,100 @@ enum FreshOwnerEnroll {
     try users(dataUUID, tools: tools).contains(where: \.isOwner)
   }
 
+  private struct DataVolumeState {
+    let device: String
+    let encrypted: Bool
+    let locked: Bool
+  }
+
+  private static func dataVolumeState(_ uuid: String, tools: FreshOwnerTools) throws
+    -> DataVolumeState
+  {
+    let listing = try plist(
+      FreshWholeDiskInstall.run(tools.updatePreboot, ["apfs", "list", "-plist"]))
+    guard let containers = listing["Containers"] as? [[String: Any]] else {
+      throw refuse("The startup container’s APFS volume state couldn’t be read.")
+    }
+    let matches = containers.flatMap { $0["Volumes"] as? [[String: Any]] ?? [] }
+      .filter { ($0["APFSVolumeUUID"] as? String)?.uppercased() == uuid.uppercased() }
+    guard matches.count == 1,
+      let device = matches[0]["DeviceIdentifier"] as? String,
+      device.range(of: #"\Adisk[0-9]+s[0-9]+\z"#, options: .regularExpression) != nil
+    else {
+      throw refuse("The startup container’s Data volume state couldn’t be read.")
+    }
+    let volume = matches[0]
+    func flag(_ key: String) -> Bool {
+      if let value = volume[key] as? Bool { return value }
+      if let value = volume[key] as? NSNumber { return value.boolValue }
+      return false
+    }
+    return DataVolumeState(
+      device: device, encrypted: flag("Encryption"), locked: flag("Locked"))
+  }
+
+  private static func unlockDataIfNeeded(
+    dataUUID: String, password: Data, tools: FreshOwnerTools, log: (String) -> Void
+  ) throws {
+    let state = try dataVolumeState(dataUUID, tools: tools)
+    guard state.locked else { return }
+    var input = password
+    input.append(10)
+    let result = try FreshCommand.captured(
+      tools.updatePreboot,
+      ["apfs", "unlockVolume", dataUUID, "-user", "disk", "-stdinpassphrase"], input: input)
+    guard result.status == 0 else {
+      let detail = String(decoding: result.output, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      throw refuse(
+        "The startup container’s encrypted Data volume didn’t unlock with this account’s password"
+          + (detail.isEmpty ? "." : ": \(detail).") + " Nothing was changed.")
+    }
+    log("Unlocked the startup container’s encrypted Data volume for this account.")
+  }
+
+  /// A first Secure Access Token needs the Data volume's APFS keybag. A
+  /// volume created without a passphrase has none, which makes AppleSEPKeyStore
+  /// refuse the first verifier with `kIOReturnNotReady`. The temporary Disk
+  /// user uses the recovery account's password so a retry after a restart can
+  /// unlock the Data volume before mounting it.
+  private static func ensureDataVolumeKeybag(
+    mounts: FreshPayloadMounts, password: Data, tools: FreshOwnerTools,
+    log: (String) -> Void
+  ) throws {
+    let initial = try dataVolumeState(mounts.dataUUID, tools: tools)
+    guard !initial.encrypted else { return }
+    var input = password
+    input.append(10)
+    let result = try FreshCommand.captured(
+      tools.updatePreboot,
+      ["apfs", "encryptVolume", initial.device, "-user", "disk", "-stdinpassphrase"],
+      input: input)
+    let detail = String(decoding: result.output, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard result.status == 0 else {
+      throw refuse(
+        "The startup container’s Data volume couldn’t be encrypted for the first Secure Access Token"
+          + (detail.isEmpty ? "." : ": \(detail).")
+          + " No account or ownership change was made.")
+    }
+    var state = try dataVolumeState(mounts.dataUUID, tools: tools)
+    var remaining = 25
+    while !state.encrypted, remaining > 0 {
+      remaining -= 1
+      Thread.sleep(forTimeInterval: 0.2)
+      state = try dataVolumeState(mounts.dataUUID, tools: tools)
+    }
+    guard state.encrypted else {
+      throw refuse(
+        "The startup container’s Data volume didn’t report encryption after the request. No account or ownership change was made."
+      )
+    }
+    log(
+      "Enabled APFS encryption on the startup container’s Data volume with the recovery account password."
+    )
+  }
+
   private static func secureAccessToken(_ database: URL) throws -> Data? {
     let url = database.appendingPathComponent("secureaccesstoken.plist")
     var info = stat()
@@ -268,6 +362,8 @@ enum FreshOwnerEnroll {
   /// crypto user; the OpenDirectory PlistFile module's first-owner handoff
   /// writes the token and, in the startup container's own paired Recovery,
   /// updates the booted group's LocalPolicy with the first unlock verifier.
+  /// The Data volume must already have an APFS keybag (`ensureDataVolumeKeybag`)
+  /// or AppleSEPKeyStore refuses to create the verifier.
   private static func ensureFirstSEP(
     mounts: FreshPayloadMounts, username: String, uid: String, password: Data,
     tools: FreshOwnerTools, log: (String) -> Void
@@ -1034,6 +1130,8 @@ enum FreshOwnerEnroll {
         "The first owner must be prepared in the new startup container’s paired Recovery (restart, hold the power button, choose “\(request.wholeDisk.label)”), not in System Recovery. "
           + issue.message(for: request.wholeDisk.label) + " Nothing was changed.")
     }
+    try unlockDataIfNeeded(
+      dataUUID: found.dataUUID, password: password, tools: tools, log: log)
     let (mounts, state, container, whole) = try FreshPayloadInstall.mountAll(
       disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
     try FreshPayloadInstall.verifyStages(
@@ -1056,6 +1154,13 @@ enum FreshOwnerEnroll {
         )
       }
     }
+    let database = mounts.data.appendingPathComponent("private/var/db/dslocal/nodes/Default")
+    if try secureAccessToken(database) == nil,
+      !(try hasAnyOwner(mounts.dataUUID, tools: tools))
+    {
+      try ensureDataVolumeKeybag(
+        mounts: mounts, password: password, tools: tools, log: log)
+    }
     var account = try createAccount(
       mounts: mounts, label: request.wholeDisk.label, username: request.username,
       password: password, tools: tools, log: log)
@@ -1073,7 +1178,6 @@ enum FreshOwnerEnroll {
     }
     try FreshWholeDiskInstall.writeDurable(
       JSONEncoder().encode(journal), to: journalPath, label: "The owner journal")
-    let database = mounts.data.appendingPathComponent("private/var/db/dslocal/nodes/Default")
     let updatePreboot = ["apfs", "updatePreboot", mounts.dataUUID, "-od", database.path]
     if try hasOwner(account.uid, dataUUID: mounts.dataUUID, tools: tools) {
       log("The recovery account is already an APFS volume owner.")
@@ -1167,6 +1271,8 @@ enum FreshOwnerEnroll {
     } catch let refusal as FreshHardwareRefusal {
       throw refuse(refusal.message)
     }
+    try unlockDataIfNeeded(
+      dataUUID: found.dataUUID, password: password, tools: tools, log: log)
     let (mounts, state, container, whole) = try FreshPayloadInstall.mountAll(
       disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
     // A finished enrollment renamed the autolaunch marker the startup stage

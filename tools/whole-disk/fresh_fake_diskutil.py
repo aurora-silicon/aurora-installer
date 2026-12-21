@@ -186,6 +186,8 @@ def main():
                 "group": None, "device": container_ref(ident) + "s1"}]
         for i, v in enumerate(stub_vols[x["uuid"]]):
             v.setdefault("device", container_ref(ident) + "s" + str(i + 1))
+            v.setdefault("encryption", False)
+            v.setdefault("locked", False)
         return stub_vols[x["uuid"]]
 
     def volumes(ident, x):
@@ -193,7 +195,9 @@ def main():
         if kind == "stub":
             return [
                 {"APFSVolumeUUID": v["uuid"], "Name": v["name"], "Roles": list(v["roles"]),
-                 "DeviceIdentifier": v["device"]}
+                 "DeviceIdentifier": v["device"],
+                 "Encryption": bool(v.get("encryption", False)),
+                 "Locked": bool(v.get("locked", False))}
                 for v in stub_volume_list(ident, x)]
         return [{"APFSVolumeUUID": u5("data", x["uuid"]) if role == "Data" else u5(name, x["uuid"]),
                  "Name": name, "Roles": [role]} for name, role in VOLS[kind]]
@@ -302,6 +306,52 @@ def main():
         if state.get("passphrase") is None or given != state["passphrase"]:
             die("Passphrase incorrect or user does not exist")
         print("Passphrase valid")
+    elif args[:2] == ["apfs", "unlockVolume"] and "-stdinpassphrase" in args:
+        if len(args) < 3 or args[2] not in all_volumes:
+            die(f"unlockVolume: unknown volume {args[2] if len(args) > 2 else ''}")
+        if "-user" not in args or args[args.index("-user") + 1] != "disk":
+            die("unlockVolume: the stand-in only unlocks the Disk user")
+        vol = args[2]
+        given = sys.stdin.readline().rstrip("\n")
+        hit = find_stub_volume(vol)
+        if not hit or not hit[2].get("encryption", False):
+            die("unlockVolume: the volume is not encrypted")
+        if state.get("diskPassphrase") is None or given != state["diskPassphrase"]:
+            die("Passphrase incorrect or user does not exist")
+        hit[2]["locked"] = False
+        if vol not in mounted:
+            ensure_volume_root(vol)
+            mounted.append(vol)
+        print("Unlocked and mounted APFS Volume")
+        state.setdefault("log", []).append("unlockVolume " + vol)
+        json.dump(state, open(state_path, "w"))
+        crash("unlockVolume")
+        return
+    elif args[:2] == ["apfs", "encryptVolume"]:
+        if state.get("encryptVolumeFails"):
+            die("encryptVolume: stand-in failed")
+        if len(args) < 3:
+            die("encryptVolume: missing volume")
+        hit = find_stub_volume(args[2], by_device=True) or find_stub_volume(args[2])
+        if not hit:
+            die(f"encryptVolume: unknown volume {args[2]}")
+        if "-user" not in args or args[args.index("-user") + 1] != "disk":
+            die("encryptVolume: the stand-in only creates the Disk user")
+        if "-stdinpassphrase" not in args:
+            die("encryptVolume: a passphrase is required")
+        if hit[2].get("encryption", False):
+            die("encryptVolume: the volume is already encrypted")
+        secret = sys.stdin.readline().rstrip("\n")
+        if not secret:
+            die("encryptVolume: an empty passphrase")
+        hit[2]["encryption"] = True
+        hit[2]["locked"] = False
+        state["diskPassphrase"] = secret
+        print("Background encryption is ongoing; the Disk user is available.")
+        state.setdefault("log", []).append("encryptVolume " + args[2])
+        json.dump(state, open(state_path, "w"))
+        crash("encryptVolume")
+        return
     elif args[:2] == ["apfs", "listUsers"] and len(args) == 4 and "-plist" in (args[2], args[3]):
         vol = args[3] if args[2] == "-plist" else args[2]
         if vol not in all_volumes:
@@ -370,6 +420,9 @@ def main():
             mounted.append(args[2])
     elif args[:1] == ["mount"] and len(args) == 2:
         if args[1] in all_volumes:
+            if any(v["uuid"] == args[1] and v.get("locked")
+                   for vs in stub_vols.values() for v in vs):
+                die(f"mount: {args[1]} is locked")
             if args[1] not in mounted:
                 ensure_volume_root(args[1])
                 mounted.append(args[1])
