@@ -1,4 +1,5 @@
 #if os(macOS)
+  
   import Foundation
 
   public enum InstallerPlanPreparationError:
