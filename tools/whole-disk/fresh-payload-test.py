@@ -498,6 +498,25 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
         "OS Type                                       : macOS\n"
         "Current OS environment: one true recoveryOS\n"
         "OS Pairing Status                             : Paired\n")
+    group = vols["System"]["group"].upper()
+    lpnh = "5B03" * 24
+    rpnh = "077E" * 24
+    pre_owner_policy = (
+        "Current local policy:\n"
+        "OS environment:\n"
+        "OS Type                                       : one true recoveryOS\n"
+        "OS Pairing Status                             : Not Paired\n"
+        "Local Policy Nonce Hash                 (lpnh): " + lpnh + "\n"
+        "Remote Policy Nonce Hash                (rpnh): " + rpnh + "\n"
+        "Recovery OS Policy Nonce Hash           (ronh): " + "43D4" * 24 + "\n"
+        "\n"
+        "Local policy:\n"
+        "Pairing Integrity                             : Valid\n"
+        "Signature Type                                : BAA\n"
+        "Volume Group UUID                       (vuid): " + group + "\n"
+        "KEK Group UUID                          (kuid): 00000000-0000-0000-0000-000000000000\n"
+        "Local Policy Nonce Hash                 (lpnh): " + lpnh + "\n"
+        "Remote Policy Nonce Hash                (rpnh): " + rpnh + "\n")
 
     listing = plistlib.loads(subprocess.run(
         [os.path.join(tools, "diskutil"), "apfs", "list", "-plist"],
@@ -546,7 +565,18 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             or os.path.exists(os.path.join(tools, "sep-log")) \
             or os.path.exists(os.path.join(tools, "bless-log")):
         fail(f"owner prepare outside the paired Recovery: {p.returncode} {p.stderr}")
-    put("policy", local_owner_policy)
+    # Before any KEK group exists, bputil in the target's own 1TR still says
+    # Not Paired; the pre-owner proof must name this group, match both
+    # nonces, carry a valid Local policy and have no KEK group yet.
+    put("policy", pre_owner_policy.replace(
+        group, "11111111-2222-4333-8444-555555555555", 1))
+    p = run("prepare")
+    if p.returncode != 2 or "paired Recovery" not in p.stderr \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")):
+        fail(f"owner prepare with a policy for another group: {p.returncode} {p.stderr}")
+    put("policy", pre_owner_policy)
     # On a real Mac the account left Recovery with no Terminal, so prepare
     # does nothing unless that risk is accepted.
     p = run("prepare", accept=False)
@@ -610,12 +640,15 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     if p.returncode != 2 or "did not verify" not in p.stderr \
             or len(log("sep-log")) != 1:
         fail(f"owner prepare with another password: {p.returncode} {p.stderr}")
+    put("policy", local_owner_policy)
     p = run("enroll")
     if p.returncode != 2 or log("policy-log"):
         fail(f"enroll without an owner: {p.returncode} {p.stderr}")
 
-    # bless grants ownership, but Preboot has no native metadata for the
-    # owner: nothing is made up, and the run refuses.
+    # Own 1TR before ownership still reports Not Paired; bless grants
+    # ownership, but Preboot has no native metadata for the owner: nothing
+    # is made up, and the run refuses.
+    put("policy", pre_owner_policy)
     put("bless-grants", "")
     metadata = os.path.join(preboot, vols["System"]["group"], "var/db")
     p = run("prepare")
@@ -624,6 +657,7 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
             or record()["phase"] == "finalized" \
             or len(log("sep-log")) != 1:
         fail(f"owner prepare without Preboot metadata: {p.returncode} {p.stdout} {p.stderr}")
+    put("policy", local_owner_policy)
     uid = made["generateduid"][0]
     if ";SecureToken;" not in plistlib.load(open(user, "rb"))["authentication_authority"] \
             or not record()["tokenReconciled"]:

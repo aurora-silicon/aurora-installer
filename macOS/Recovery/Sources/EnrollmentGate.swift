@@ -76,6 +76,105 @@ enum EnrollmentGate {
     return environment == "one true recoveryos" ? nil : .powerButtonRequired
   }
 
+  /// Gate for `aurora-fresh-owner prepare`. Before any owner or KEK group
+  /// exists, `bputil` in the target's own 1TR still reports
+  /// `OS Pairing Status: Not Paired`; accept that state only when the report
+  /// proves the booted 1TR has a valid Local policy for `groupUUID` with
+  /// matching nonces and no KEK group. A paired 1TR keeps the normal gate.
+  static func firstOwnerIssue(
+    isRecovery: Bool, isRoot: Bool, policy: String?, groupUUID: String
+  ) -> EnrollmentGateIssue? {
+    let issue = self.issue(isRecovery: isRecovery, isRoot: isRoot, policy: policy)
+    guard let issue else { return nil }
+    guard isRecovery, isRoot, issue == .wrongPair, let policy,
+      allowsPreOwnerPrepare(policy, groupUUID: groupUUID)
+    else { return issue }
+    return nil
+  }
+
+  /// True only for a `bputil -d -v` report from the target volume group's
+  /// own one true recoveryOS before a KEK group exists. Unknown or
+  /// contradictory output refuses.
+  static func allowsPreOwnerPrepare(_ policy: String, groupUUID: String) -> Bool {
+    guard let report = parsePolicyReport(policy) else { return false }
+    let current = report.fields.filter { $0.name == "Current OS environment" }.map {
+      $0.value.lowercased()
+    }
+    let environments =
+      current.isEmpty
+      ? report.fields.filter { $0.name == "OS Type" }.map { $0.value.lowercased() } : current
+    guard let environment = environments.first, Set(environments).count == 1,
+      environment == "one true recoveryos",
+      report.current["OS Pairing Status"] == "Not Paired",
+      !report.fields.contains(where: { ["Paired", "Unpaired"].contains($0.value) }),
+      report.local["Pairing Integrity"] == "Valid",
+      let target = canonicalUUID(groupUUID),
+      let vuid = report.local["Volume Group UUID (vuid)"].flatMap(canonicalUUID), vuid == target,
+      let kuid = report.local["KEK Group UUID (kuid)"].flatMap(canonicalUUID),
+      kuid == "00000000-0000-0000-0000-000000000000",
+      let currentLocal = report.current["Local Policy Nonce Hash (lpnh)"],
+      let policyLocal = report.local["Local Policy Nonce Hash (lpnh)"],
+      !currentLocal.isEmpty, currentLocal.caseInsensitiveCompare(policyLocal) == .orderedSame,
+      let currentRemote = report.current["Remote Policy Nonce Hash (rpnh)"],
+      let policyRemote = report.local["Remote Policy Nonce Hash (rpnh)"],
+      !currentRemote.isEmpty, currentRemote.caseInsensitiveCompare(policyRemote) == .orderedSame
+    else { return false }
+    return true
+  }
+
+  private struct PolicyReport {
+    var current: [String: String] = [:]
+    var local: [String: String] = [:]
+    var fields: [(name: String, value: String)] = []
+  }
+
+  private static func normalizedFieldName(_ name: String) -> String {
+    name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  }
+
+  private static func canonicalUUID(_ text: String) -> String? {
+    UUID(uuidString: text.trimmingCharacters(in: .whitespaces))?.uuidString.uppercased()
+  }
+
+  private static func parsePolicyReport(_ policy: String) -> PolicyReport? {
+    enum Section { case none, current, local, other }
+    var report = PolicyReport()
+    var section = Section.none
+    for rawLine in policy.split(whereSeparator: { $0.isNewline }) {
+      let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+      if line.isEmpty { continue }
+      if line == "Current local policy:" {
+        section = .current
+        continue
+      }
+      if line == "Local policy:" {
+        section = .local
+        continue
+      }
+      if line == "OS environment:" { continue }
+      guard let colon = line.firstIndex(of: ":") else { continue }
+      let name = normalizedFieldName(String(line[..<colon]))
+      let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name.isEmpty { continue }
+      guard !value.isEmpty else {
+        section = .other
+        continue
+      }
+      report.fields.append((name, value))
+      switch section {
+      case .current:
+        if let existing = report.current[name], existing != value { return nil }
+        report.current[name] = value
+      case .local:
+        if let existing = report.local[name], existing != value { return nil }
+        report.local[name] = value
+      case .none, .other:
+        break
+      }
+    }
+    return report
+  }
+
   /// Non-secret summary of environment and pairing fields from `bputil -d -v`
   /// for diagnosing Recovery pairing rejections in the installer log.
   static func diagnosticSummary(policy: String) -> String {

@@ -31,6 +31,70 @@ import Foundation
       .cannotVerify)
     check("OS Type: one true recoveryOS\nPairing: Paired eventually", .cannotVerify)
 
+    let group = "6B5564C4-E829-4111-9257-8C880410F5E4"
+    let zeroKEK = "00000000-0000-0000-0000-000000000000"
+    let localNonce = String(repeating: "5B03", count: 24)
+    let remoteNonce = String(repeating: "077E", count: 24)
+    func firstOwnerPolicy(
+      environment: String = "one true recoveryOS", pairing: String = "Not Paired",
+      integrity: String = "Valid", vuid: String = group, kuid: String = zeroKEK,
+      currentLocalNonce: String = localNonce, policyLocalNonce: String = localNonce,
+      currentRemoteNonce: String = remoteNonce, policyRemoteNonce: String = remoteNonce
+    ) -> String {
+      """
+      Current local policy:
+      OS environment:
+      OS Type                                       : \(environment)
+      OS Pairing Status                             : \(pairing)
+      Local Policy Nonce Hash                 (lpnh): \(currentLocalNonce)
+      Remote Policy Nonce Hash                (rpnh): \(currentRemoteNonce)
+      Recovery OS Policy Nonce Hash           (ronh): \(String(repeating: "43D4", count: 24))
+
+      Local policy:
+      Pairing Integrity                             : \(integrity)
+      Signature Type                                : BAA
+      Volume Group UUID                       (vuid): \(vuid)
+      KEK Group UUID                          (kuid): \(kuid)
+      Local Policy Nonce Hash                 (lpnh): \(policyLocalNonce)
+      Remote Policy Nonce Hash                (rpnh): \(policyRemoteNonce)
+      """
+    }
+    func firstOwner(
+      _ policy: String?, _ expected: EnrollmentGateIssue?, groupUUID: String = group,
+      recovery: Bool = true, root: Bool = true
+    ) {
+      precondition(
+        EnrollmentGate.firstOwnerIssue(
+          isRecovery: recovery, isRoot: root, policy: policy, groupUUID: groupUUID) == expected)
+    }
+    firstOwner(firstOwnerPolicy(), nil)
+    firstOwner(firstOwnerPolicy(), nil, groupUUID: group.lowercased())
+    firstOwner(firstOwnerPolicy(pairing: "Paired"), nil)
+    firstOwner(nil, .cannotVerify)
+    firstOwner(firstOwnerPolicy(), .notRecovery, recovery: false)
+    firstOwner(firstOwnerPolicy(), .rootRequired, root: false)
+    firstOwner(firstOwnerPolicy(environment: "ordinary recoveryOS"), .wrongPair)
+    firstOwner(firstOwnerPolicy(pairing: "Unpaired"), .wrongPair)
+    firstOwner(firstOwnerPolicy(integrity: "Invalid"), .wrongPair)
+    firstOwner(firstOwnerPolicy(vuid: "11111111-2222-4333-8444-555555555555"), .wrongPair)
+    firstOwner(firstOwnerPolicy(kuid: "11111111-2222-4333-8444-555555555555"), .wrongPair)
+    firstOwner(firstOwnerPolicy(currentLocalNonce: String(repeating: "AA", count: 48)), .wrongPair)
+    firstOwner(firstOwnerPolicy(policyLocalNonce: String(repeating: "AA", count: 48)), .wrongPair)
+    firstOwner(firstOwnerPolicy(currentRemoteNonce: String(repeating: "BB", count: 48)), .wrongPair)
+    firstOwner(firstOwnerPolicy(policyRemoteNonce: String(repeating: "BB", count: 48)), .wrongPair)
+    firstOwner(
+      "Current local policy:\nOS Type: one true recoveryOS\nOS Pairing Status: Not Paired\n",
+      .wrongPair)
+    firstOwner(
+      firstOwnerPolicy(
+        environment: "one true recoveryOS",
+        pairing: "Not Paired"
+      ).replacingOccurrences(
+        of: "Current local policy:\nOS environment:",
+        with:
+          "Current local policy:\nOS environment:\nCurrent OS environment: ordinary recoveryOS"
+      ), .wrongPair)
+
     for issue in [EnrollmentGateIssue.notRecovery, .wrongPair, .powerButtonRequired, .cannotVerify]
     {
       precondition(!issue.message.contains("Omarchy"))

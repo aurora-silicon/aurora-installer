@@ -1021,8 +1021,8 @@ enum FreshOwnerEnroll {
     let group = found.groupUUID.uppercased()
     let policy = try? FreshCommand.captured(tools.disk.bputil, ["-d", "-v", group])
     let policyText = policy.map { String(decoding: $0.output, as: UTF8.self) }
-    if let issue = EnrollmentGate.issue(
-      isRecovery: tools.inRecovery(), isRoot: true, policy: policyText)
+    if let issue = EnrollmentGate.firstOwnerIssue(
+      isRecovery: tools.inRecovery(), isRoot: true, policy: policyText, groupUUID: group)
     {
       if let policyText { log(EnrollmentGate.diagnosticSummary(policy: policyText)) }
       throw refuse(
