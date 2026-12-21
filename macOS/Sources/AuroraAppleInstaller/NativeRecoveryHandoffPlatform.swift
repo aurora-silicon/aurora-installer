@@ -641,14 +641,6 @@
         return .authorizationFailed
       }
       let text = (refusal.output + "\n" + refusal.reason).lowercased()
-      let bootPolicyIndicators = [
-        "byerrordomain", "bootpolicy", "localpolicy", "local policy",
-        "sep command", "image4", "personalization", "bootability",
-        "apticket", "paired recovery", "manifest",
-      ]
-      if bootPolicyIndicators.contains(where: { text.contains($0) }) {
-        return .startupSelectionFailed(refusal.reason)
-      }
       let credentialIndicators = [
         "password", "credential", "authenticat", "secure token", "securetoken",
         "not an admin", "not authorized", "permission denied", "volume owner",
@@ -658,7 +650,15 @@
       if credentialIndicators.contains(where: { text.contains($0) }) {
         return .authorizationFailed
       }
-      return .startupSelectionFailed(refusal.reason)
+      let bootPolicyIndicators = [
+        "byerrordomain", "bootpolicy", "localpolicy", "local policy",
+        "sep command", "image4", "personalization", "bootability",
+        "apticket", "paired recovery", "manifest",
+      ]
+      if bootPolicyIndicators.contains(where: { text.contains($0) }) {
+        return .startupSelectionFailed(refusal.reason)
+      }
+      return .authorizationFailed
     }
 
     private func uuid(_ value: String) throws -> String {

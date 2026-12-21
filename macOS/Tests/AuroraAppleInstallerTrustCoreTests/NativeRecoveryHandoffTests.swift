@@ -291,6 +291,18 @@
       } catch {
         XCTAssertEqual(error as? NativeInstallerExecutionError, .recoveryAuthorizationFailed)
       }
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(
+          RemovalStartupRefusal(
+            reason: "BootPolicy: user is not a volume owner; authentication denied")),
+        .authorizationFailed)
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(
+          RemovalStartupRefusal(reason: "bless stopped with code 1")),
+        .authorizationFailed)
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(RemovalStartupRefusal(reason: "")),
+        .authorizationFailed)
     }
 
     func testFailedAuthorizationPreservesAnEightRecordRetryAndRetryRechecksAllImages() async throws
@@ -545,7 +557,7 @@
     let package: ImportedEngineHandoffPackage
     let journalURL: URL
     let vector: [String: Any]
-    let diskSnapshot: RemovalSnapshot
+    var diskSnapshot: RemovalSnapshot
     var rawReads = [String]()
     var blessCalls = 0
     var rejectBless = false
@@ -557,7 +569,8 @@
     var sourceSystemIdentifier = "disk4s1"
     var sourcePrebootIdentifier = "disk4s3"
     var espNameAfterFirstSnapshot: String?
-    private var snapshotCalls = 0, rejectRoot = false, rejectOwner = false, rejectSignature = false
+    private var snapshotCalls = 0
+    var rejectRoot = false, rejectOwner = false, rejectSignature = false
     var rejectStartup = false, rejectMount = false, rejectLayout = false
     var observedDevice: String?
     var activeVersion: URL {
