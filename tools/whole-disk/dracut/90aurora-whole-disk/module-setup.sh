@@ -45,6 +45,7 @@ install() {
     udevadm modprobe btrfs e2fsck resize2fs || return 1
   for tree in "${trees[@]}"; do
     [[ -d $tree ]] || continue
+    # tkinter is unused here, and its native libraries are optional on the host.
     while IFS= read -r -d '' path; do
       inst_simple "$path" || return 1
       if [[ $path == *.so ]]; then
@@ -53,7 +54,8 @@ install() {
         chmod a-x "$initdir$path" || return 1
       fi
     done < <(find "$tree" \( -name __pycache__ -o -name site-packages -o -name dist-packages \
-      -o -name test -o -name tests \) -prune -o \( -type f -o -type l \) -print0)
+      -o -name test -o -name tests -o -name tkinter -o -name '_tkinter*' \) -prune \
+      -o \( -type f -o -type l \) -print0)
   done
   if (( ${#extensions[@]} )); then
     while IFS= read -r dep; do
@@ -62,6 +64,7 @@ install() {
       awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u)
   fi
   inst_simple @PREFIX@/bin/aurora-whole-disk /usr/bin/aurora-whole-disk || return 1
+  inst_simple "$libdir/initramfs-runner" /usr/lib/aurora-whole-disk/initramfs-runner || return 1
   inst_simple "$libdir/aurora_whole_disk.py" || return 1
   inst_simple "$libdir/apfs_ro.py" || return 1
   if [[ -f $libdir/product ]]; then

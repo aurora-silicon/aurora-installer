@@ -135,7 +135,8 @@ cp --sparse=always "$luks" "$luks_systemd"
 # x86 QEMU has no Apple device tree. Supply only the synthetic /chosen path;
 # the installed hooks still choose the disk, ESP and root themselves.
 prefix=$work/runtime
-make -s -C "$here" install PREFIX="$prefix" PYTHON="$(command -v python3)"
+make -s -C "$here" install PREFIX="$prefix" SYSCONFDIR="$work/sysconfig" \
+  PYTHON="$(command -v python3)"
 # The disposable integration fixture exercises the feature as it behaves once
 # the production Remove macOS gate is enabled.
 sed -i 's/^REMOVE_MACOS_ENABLED = False$/REMOVE_MACOS_ENABLED = True/' \
@@ -277,7 +278,7 @@ env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --
   "$work/initramfs.img" "$kver" > "$work/dracut.log" 2>&1 || { tail -30 "$work/dracut.log"; exit 1; }
 
 env AURORA_WHOLE_DISK_INCLUDE_INITRAMFS=1 dracutbasedir="$work/dracut" dracut --force --nostrip --no-hostonly \
-  --modules "systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules dm crypt aurora-whole-disk" \
+  --modules "systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules dm crypt systemd-cryptsetup aurora-whole-disk" \
   --add-drivers "${drivers[*]}" --install "poweroff sync grep cryptsetup findmnt" \
   --include "$work/guest" /etc/aurora-vm-test \
   --include "$work/guest/chosen" /etc/aurora-vm-test/chosen \
