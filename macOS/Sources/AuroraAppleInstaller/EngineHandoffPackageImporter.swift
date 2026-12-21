@@ -1031,7 +1031,12 @@
         lengthBytes: request.lengthBytes,
         engineDigest: identity.engineDigest,
         metadataDigest: identity.metadataDigest,
-        payloadDigest: identity.payloadDigest)
+        payloadDigest: identity.payloadDigest,
+        developerInputs: DeveloperInputsBinding(
+          installMode: request.developerInstallMode, stubName: request.developerStubName,
+          stubOverride: request.stubOverride,
+          customStage1Digest: manifest.customStage1?.digest,
+          customStage2Digest: manifest.customStage2?.digest))
       guard manifest.bindingDigest == identity.bindingDigest,
         identity.bindingDigest == bindingDigest,
         request.planDigest == identity.planDigest,

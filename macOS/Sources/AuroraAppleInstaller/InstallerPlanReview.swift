@@ -17,6 +17,7 @@
     public let planningTranscript: Data
     public let validationTime: Date
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
+    public let developerInputs: DeveloperInputsBinding
 
     public init(
       host: AppleSiliconHostInspection,
@@ -24,8 +25,10 @@
       configuration: InstallerReleaseConfiguration,
       planningTranscript: Data,
       validationTime: Date,
-      previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil
+      previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
+      developerInputs: DeveloperInputsBinding = DeveloperInputsBinding()
     ) {
+      self.developerInputs = developerInputs
       self.host = host
       self.release = release
       self.configuration = configuration
@@ -65,7 +68,8 @@
         trustRoot: request.configuration.trustRoot,
         validationTime: request.validationTime,
         previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
-        minimumCatalogSequence: request.release.minimumCatalogSequence
+        minimumCatalogSequence: request.release.minimumCatalogSequence,
+        developerInputs: request.developerInputs
       )
       let identity = try processAdapter.candidateIdentity(
         for: candidateRequest
