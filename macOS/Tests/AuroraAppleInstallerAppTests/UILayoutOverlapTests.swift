@@ -229,8 +229,11 @@
                     encryptionEnabled: true, developerMode: dev,
                     onChangeSystem: flavour.allowsDistributionPicker ? {} : nil,
                     onChangeSpace: {},
-                    installStats: InstallStatsChoice(
-                      isOn: .constant(false), enabled: true, preview: "{}", system: nil)
+                    // A developer installation has no report to offer.
+                    installStats: dev
+                      ? nil
+                      : InstallStatsChoice(
+                        isOn: .constant(false), enabled: true, preview: "{}", system: nil)
                   ) {
                     EmptyView()
                   }
