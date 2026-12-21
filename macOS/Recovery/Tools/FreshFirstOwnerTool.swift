@@ -141,9 +141,11 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
           guard result.status == 0 else {
             let detail = String(decoding: result.output, as: UTF8.self)
               .trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason =
+              detail.isEmpty ? "." : ": \(detail)\(detail.hasSuffix(".") ? "" : ".")"
             throw FreshPayloadRefusal(
               message: "The first Secure Access Token and local boot policy couldn’t be created"
-                + (detail.isEmpty ? "." : ": \(detail).")
+                + reason
                 + " The account and journal were preserved.")
           }
         }

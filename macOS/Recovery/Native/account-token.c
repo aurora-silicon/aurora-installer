@@ -1,6 +1,7 @@
 #include "account-token.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <stdio.h>
 #include <string.h>
 #include <uuid/uuid.h>
 
@@ -43,15 +44,27 @@ int aurora_create_first_sep_credential(const char *node_path, const char *uuid_t
         set_error(error, error_capacity, "The first owner identity isn't a UUID.");
         return -1;
     }
+    char first_load_error[384] = {0};
     void *library = dlopen(
         "/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile",
         RTLD_NOW | RTLD_LOCAL);
-    if (!library)
+    if (!library) {
+        const char *message = dlerror();
+        if (message)
+            snprintf(first_load_error, sizeof(first_load_error), "%s", message);
         library = dlopen("/System/Library/OpenDirectory/Modules/PlistFile.bundle/PlistFile",
                          RTLD_NOW | RTLD_LOCAL);
+    }
     if (!library) {
-        set_error(error, error_capacity,
-                  "The native Secure Token library isn't available in this recoveryOS.");
+        const char *message = dlerror();
+        const char *detail = first_load_error[0] ? first_load_error : message;
+        if (!detail)
+            detail = "";
+        char explanation[512];
+        snprintf(explanation, sizeof(explanation),
+                 "The native Secure Token library isn't available in this recoveryOS%s%s",
+                 detail[0] ? ": " : ".", detail);
+        set_error(error, error_capacity, explanation);
         return -1;
     }
     ODPasswordCreateFn create_password = (ODPasswordCreateFn)dlsym(library, "ODPasswordCreate");
