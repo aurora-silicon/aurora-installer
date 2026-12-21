@@ -442,6 +442,7 @@
           guard case .done = session.phase else { return XCTFail(scenario.title) }
         default:
           guard case .awaitingRecovery = session.phase else { return XCTFail(scenario.title) }
+          XCTAssertFalse(session.canShareInstallStats)
           if scenario == .success { XCTAssertEqual(session.journal.checkpoints.count, 3) }
           XCTAssertEqual(session.shutDown(), scenario != .shutdownFailure)
           XCTAssertTrue(

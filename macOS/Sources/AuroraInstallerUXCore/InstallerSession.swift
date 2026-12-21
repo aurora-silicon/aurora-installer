@@ -1271,6 +1271,12 @@
 
     public func openStartupDisk() -> Bool { environment.openStartupDisk() }
 
+    /// A resumed job can have a different profile from the current chooser.
+    public var canShareInstallStats: Bool {
+      guard case .awaitingRecovery = phase else { return false }
+      return lastHost != nil && hasExecutionStarted && !isSimulation && !updatingBootLoader
+    }
+
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
     public func prepareRecoveryHandoffAndShutdown() async throws -> Bool {

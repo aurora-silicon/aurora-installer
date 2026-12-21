@@ -122,6 +122,13 @@ struct RecoveryHandoffView: View {
       Text(shutdownNote ?? Copy.notReady)
         .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
+      if let session, session.canShareInstallStats,
+        let report = InstallerTelemetry(
+          profile: selection.profileID,
+          allowedProfiles: AuroraInstallationSelection.allProfileIDs)
+      {
+        ShareInstallerStats(report: report).disabled(busy)
+      }
       if let onReinstall {
         Button("Reset or Erase…", action: onReinstall)
           .auroraSecondaryButton()

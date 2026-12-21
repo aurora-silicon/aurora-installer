@@ -59,6 +59,12 @@ The same codebase and step engine also build the dedicated **Omarchy Mac Install
 
 Download the installer from [Aurora Installer releases](https://github.com/aurora-silicon/aurora-installer/releases). The [hardware validation board](https://github.com/aurora-silicon/hardware-validation) shows what works on each Mac. [Aurora distributions](https://github.com/aurora-silicon/aurora-distributions) publishes the signed catalogs the app installs from. Follow the app's installation and Recovery instructions.
 
+## Optional installation stats
+
+When you reach Recovery setup, choose **Share stats…** to review a one-time report. Only **Send once** sends it. Cancel or continue setup to skip sharing. The report tells Aurora Silicon which distribution and desktop profile reached this step. It does not indicate whether Recovery finished.
+
+The [collector](https://github.com/aurora-silicon/telemetry) receives the profile ID, the stage `recovery_handoff`, event type `installer` and schema version `1`. It adds a receipt time and random event ID and stores the report privately. Cloudflare processes your connection, including your IP address. The installer sends no device ID, account information, volume name or logs. The choice is never saved and the installer does not retry failed submissions.
+
 ## Development
 
 The app requires macOS 15+, Swift 6.2+ and XcodeBuildMCP. Build a simulation preview:
