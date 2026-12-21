@@ -409,14 +409,59 @@
       }
     }
 
-    /// The snapshot for this Mac, or nil on a Mac without an audio node.
-    /// The model's files are extracted from the pinned restore image that
-    /// carries this Mac's board into `workingDirectory` (authenticated
-    /// ranges, kept for a retry like other sealed recipes); only this
-    /// unit's values come from the machine. Every failure is an error:
-    /// there is no other source.
+    /// The outcome of `collect(_:owner:)`. Whenever `package` is empty,
+    /// `skippedReason` explains why so no skip is ever silent.
+    struct CollectionResult: Equatable, Sendable {
+      let package: [String: Data]
+      let fallback: [String: Data]
+      let skippedReason: String?
+    }
+
+    enum SkipFailure: Error, Equatable, Sendable {
+      case noAudioNode
+      case missingTuningFolder(String)
+
+      var reason: String {
+        switch self {
+        case .noAudioNode:
+          "this Mac's device tree reported no audio acoustic-id"
+        case .missingTuningFolder(let aid):
+          "the restore image did not contain \(aid)"
+        }
+      }
+    }
+
+    static func failureReason(_ error: any Error) -> String {
+      if let skip = error as? SkipFailure { return skip.reason }
+      if let restore = error as? RestoreFailure { return restore.message }
+      if let lattice = error as? NativeLSM2Lattice.Failure {
+        return "the lsm2 masker lattice: \(lattice)"
+      }
+      if let posix = error as? POSIXError {
+        let message = strerror(posix.code.rawValue).map { String(cString: $0) } ?? "POSIX error"
+        return "\(message) (errno \(posix.code.rawValue))"
+      }
+      return String(describing: error)
+    }
+
+    /// User-visible warning surfaced in the installer summary whenever
+    /// speaker tuning was not packaged into the vendor firmware archive.
+    static func summaryWarning(reason: String) -> String {
+      "Speaker tuning was not collected (\(reason)). Linux will keep the built-in speakers "
+        + "muted until speaker tuning is installed. Check the Installer Log for details, or "
+        + "run `sudo aurora-speaker-upgrade` after booting Linux to populate "
+        + "/lib/firmware/vendor/apple/audio-tuning/."
+    }
+
+    /// The snapshot for this Mac. The model's files are extracted from the
+    /// pinned restore image that carries this Mac's board into
+    /// `workingDirectory` (authenticated ranges, kept for a retry like other
+    /// sealed recipes); only this unit's values come from the machine. Every
+    /// missing input or failure throws so callers never skip silently.
     static func live(owner: uid_t, workingDirectory: URL) async throws -> Snapshot? {
-      guard var device = try NativeMachineUnitInputs.audio() else { return nil }
+      guard var device = try NativeMachineUnitInputs.audio() else {
+        throw SkipFailure.noAudioNode
+      }
       guard let board = device.board else {
         throw NativeFirmwareInputFailure.invalidSource
       }
@@ -432,7 +477,8 @@
     /// The snapshot for `device` from the restore image's files at `root`
     /// (the System volume layout), read through `tree`: the `AID<n>` folder
     /// under `tuningsPrefix`, the selection data and the lsm2 masker lattice
-    /// from the AudioDSP component. Nil when the folder is absent. The same
+    /// from the AudioDSP component. Throws `SkipFailure.missingTuningFolder`
+    /// when the folder is absent so callers never skip silently. The same
     /// steps, in the same order, as the Python collector's
     /// `AudioTuningFWCollection.load`.
     ///
@@ -443,8 +489,11 @@
       root: URL, tree: NativeHandoffFileTree, owner: uid_t, device: Device
     ) throws -> Snapshot? {
       let acousticID = device.acousticID
-      let prefix = tuningsPrefix + "/" + folder(acousticID)
-      guard try !tree.isAbsent(prefix) else { return nil }
+      let aid = folder(acousticID)
+      let prefix = tuningsPrefix + "/" + aid
+      guard try !tree.isAbsent(prefix) else {
+        throw SkipFailure.missingTuningFolder(aid)
+      }
       let snapshot = try NativeFirmwareInputFiles.snapshot(
         root: root, prefix: prefix, tree: tree, owner: owner, admit: admitted)
       let (files, count) = try admittedFiles(snapshot)
@@ -651,26 +700,32 @@
     }
 
     /// Collection never stops an installation: without a bundle Linux keeps
-    /// the speakers muted. A cancellation still ends the step. A
-    /// failure is recorded in the Installer Log, as an error when the lsm2
-    /// masker lattice is what failed.
+    /// the speakers muted. A cancellation still ends the step. Every skip or
+    /// failure is recorded in the Installer Log at error level and returned in
+    /// `skippedReason` so the installer summary surfaces a visible warning.
     static func collect(
       _ source: @Sendable (uid_t) throws -> Snapshot?, owner: uid_t
-    ) throws -> (package: [String: Data], fallback: [String: Data]) {
+    ) throws -> CollectionResult {
       do {
-        let snapshot = try source(owner)
-        return (
-          try files(snapshot, prefix: packagePrefix), try files(snapshot, prefix: fallbackPrefix)
-        )
+        guard let snapshot = try source(owner) else {
+          let reason = "no speaker tuning found for this Mac"
+          InstallerLog.record(.error, "Speaker tuning not collected: \(reason).")
+          return CollectionResult(package: [:], fallback: [:], skippedReason: reason)
+        }
+        let package = try files(snapshot, prefix: packagePrefix)
+        let fallback = try files(snapshot, prefix: fallbackPrefix)
+        guard !package.isEmpty else {
+          let reason = "no speaker tuning files were packaged"
+          InstallerLog.record(.error, "Speaker tuning not collected: \(reason).")
+          return CollectionResult(package: [:], fallback: [:], skippedReason: reason)
+        }
+        return CollectionResult(package: package, fallback: fallback, skippedReason: nil)
       } catch is CancellationError {
         throw CancellationError()
-      } catch let failure as NativeLSM2Lattice.Failure {
-        InstallerLog.record(
-          .error, "Speaker tuning not collected: the lsm2 masker lattice: \(failure)")
-        return ([:], [:])
       } catch {
-        InstallerLog.record(.progress, "Speaker tuning not collected: \(error)")
-        return ([:], [:])
+        let reason = failureReason(error)
+        InstallerLog.record(.error, "Speaker tuning not collected: \(reason)")
+        return CollectionResult(package: [:], fallback: [:], skippedReason: reason)
       }
     }
   }

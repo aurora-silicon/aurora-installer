@@ -18,6 +18,8 @@ struct ConfirmationSheet: View {
   var destructive = false
   let onConfirm: () -> Void
   let onCancel: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
 
   /// The button Return presses.
   var returnKeyChoice: Choice { destructive ? .cancel : .action }
@@ -27,10 +29,12 @@ struct ConfirmationSheet: View {
       Text(title)
         .font(InstallerTheme.sheetTitle)
         .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityFocused($titleFocused)
         .padding(.bottom, Space.m)
       Text(message)
         .font(InstallerTheme.body)
-        .foregroundStyle(InstallerTheme.secondaryText)
+        .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.bottom, Space.xxl)
       HStack(spacing: Space.l) {
@@ -67,17 +71,20 @@ struct ConfirmationSheet: View {
     .padding(Space.xxl)
     .frame(width: 520)
     .auroraTypography()
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
   }
 }
 
 extension ConfirmationSheet {
   /// The one Shut Down confirmation, for an installation's Recovery hand-off
   /// and for a boot loader update alike. Shutting down isn't destructive, so
-  /// Shut Down stays the Return default.
+  /// the action stays the Return default. A caller that does more than shut
+  /// down names it in `action`.
   static func shutDown(
     volumeName: String = "Aurora", targetDetail: String? = nil, updatingBootLoader: Bool = false,
+    action: String = PlainLanguage.shutdownConfirmationAction,
     onConfirm: @escaping () -> Void, onCancel: @escaping () -> Void
   ) -> ConfirmationSheet {
     ConfirmationSheet(
@@ -86,7 +93,7 @@ extension ConfirmationSheet {
         ? PlainLanguage.bootLoaderShutdownBody
         : PlainLanguage.shutdownConfirmationBody(
           volumeName: volumeName, targetDetail: targetDetail),
-      action: PlainLanguage.shutdownConfirmationAction,
+      action: action,
       onConfirm: onConfirm, onCancel: onCancel)
   }
 

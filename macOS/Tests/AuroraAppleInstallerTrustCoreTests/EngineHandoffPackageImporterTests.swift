@@ -2,6 +2,7 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import RecoveryAccountCore
   import XCTest
 
   @testable import AuroraAppleInstallerTrustCore
@@ -297,6 +298,78 @@
       }
     }
 
+    func testADeveloperStage1IsImportedWithItsDigestAndFailsClosed() throws {
+      let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      for mode in ["valid", "changed", "missing", "symlink", "renamed", "oversize", "resized"] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let file = fixture.source.appendingPathComponent(MachOBootObject.customStage1FileName)
+        try writePrivate(object, to: file)
+        let manifestURL = fixture.source.appendingPathComponent("manifest.json")
+        var manifest = try XCTUnwrap(
+          JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        let size: Int
+        switch mode {
+        case "oversize": size = Int(MachOBootObject.maximumCustomStage1Bytes + 1)
+        case "resized": size = object.count - 1
+        default: size = object.count
+        }
+        manifest["custom_stage1"] = [
+          "file_name": mode == "renamed" ? "stage1.bin" : MachOBootObject.customStage1FileName,
+          "digest": digest(object),
+          "size_bytes": size,
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(
+          to: manifestURL, options: .atomic)
+        try rebind(fixture, developer: ["custom_stage1", digest(object)])
+        switch mode {
+        case "changed":
+          var changed = object
+          changed[0x10000] ^= 0xFF
+          try changed.write(to: file, options: .atomic)
+        case "missing": try FileManager.default.removeItem(at: file)
+        case "symlink":
+          try FileManager.default.removeItem(at: file)
+          try FileManager.default.createSymbolicLink(
+            at: file, withDestinationURL: fixture.metadataURL)
+        default: break
+        }
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        if mode == "valid" {
+          let imported = try EngineHandoffPackageImporter().prepare(
+            from: source, in: fixture.destination)
+          let url = try XCTUnwrap(imported.customStage1URL)
+          XCTAssertEqual(url.lastPathComponent, MachOBootObject.customStage1FileName)
+          XCTAssertEqual(try Data(contentsOf: url), object)
+          XCTAssertEqual(try modeOfRecovery(url), 0o400)
+          let reopened = try EngineHandoffPackageImporter().reopenRetained(
+            named: imported.packageURL.lastPathComponent, in: fixture.destination)
+          XCTAssertEqual(reopened.customStage1URL, url)
+          XCTAssertEqual(chmod(url.path, 0o600), 0)
+          try Data("tampered".utf8).write(to: url)
+          XCTAssertThrowsError(
+            try EngineHandoffPackageImporter().reopenRetained(
+              named: imported.packageURL.lastPathComponent, in: fixture.destination))
+        } else {
+          XCTAssertThrowsError(
+            try EngineHandoffPackageImporter().prepare(from: source, in: fixture.destination),
+            mode)
+          XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty, mode)
+        }
+      }
+    }
+
+    func testAPackageWithoutADeveloperStage1ImportsWithoutOne() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let imported = try EngineHandoffPackageImporter().prepare(
+        from: source, in: fixture.destination)
+      XCTAssertNil(imported.customStage1URL)
+    }
+
     private func modeOfRecovery(_ url: URL) throws -> Int {
       let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
       return (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
@@ -543,6 +616,12 @@
             + "\"developer_stub_name\":\"Aurora Developer\",")
       try FileManager.default.removeItem(at: okFixture.requestURL)
       try writePrivate(Data(okRequest.utf8), to: okFixture.requestURL)
+      try rebind(
+        okFixture,
+        developer: [
+          "developer_install_mode", "install-proxy-marker",
+          "developer_stub_name", "Aurora Developer",
+        ])
       let okSource = try openDirectory(okFixture.source)
       defer { try? okSource.close() }
       let imported = try EngineHandoffPackageImporter().prepare(
@@ -700,6 +779,173 @@
       }
     }
 
+    func testPrepareDeferredPayloadImportsStagedPartsAndReopensBeforeAndAfterPromotion() throws {
+      let part0 = Data("part-zero-".utf8)
+      let part1 = Data("part-one!!".utf8)
+      let fullPayload = part0 + part1
+      let fixture = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: part0)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let importer = EngineHandoffPackageImporter()
+      let sourceHandle = try openDirectory(fixture.source)
+      let imported = try importer.prepare(from: sourceHandle, in: fixture.destination)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+      XCTAssertEqual(deferred.expectedDigest, digest(fullPayload))
+      XCTAssertEqual(deferred.expectedSizeBytes, UInt64(fullPayload.count))
+      XCTAssertEqual(deferred.parts.count, 2)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: imported.payloadURL.path))
+
+      let stagingDirectoryName = ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName
+      let stagedPartsDirectory = imported.packageURL.appendingPathComponent(
+        stagingDirectoryName, isDirectory: true)
+      let stagedPart0 = stagedPartsDirectory.appendingPathComponent("aurora.img.zst.part00")
+      XCTAssertEqual(try Data(contentsOf: stagedPart0), part0)
+      XCTAssertEqual(try mode(stagedPart0), 0o400)
+
+      let reopenedBefore = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertEqual(reopenedBefore.deferredPayload, deferred)
+
+      try writePrivate(fullPayload, to: imported.payloadURL)
+      let reopenedAfter = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertNil(reopenedAfter.deferredPayload)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: stagedPartsDirectory.path))
+    }
+
+    func testPrepareDeferredPayloadRejectsTamperedPartNonHTTPSAndReinstall() throws {
+      let part0 = Data("part-zero-".utf8)
+      let part1 = Data("part-one!!".utf8)
+
+      let tampered = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: Data("tampered!!".utf8))
+      defer { try? FileManager.default.removeItem(at: tampered.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(tampered.source), in: tampered.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .digestMismatch("payload-part"))
+      }
+      XCTAssertTrue(try importedEntries(in: tampered.destination).isEmpty)
+
+      let insecure = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: nil,
+        sourceScheme: "http")
+      defer { try? FileManager.default.removeItem(at: insecure.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(insecure.source), in: insecure.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .invalidManifest)
+      }
+
+      let reinstall = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: nil, reinstall: true)
+      defer { try? FileManager.default.removeItem(at: reinstall.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(reinstall.source), in: reinstall.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .bindingMismatch)
+      }
+    }
+
+    private func makeDeferredFixture(
+      part0: Data,
+      part1: Data,
+      stagedPart0Bytes: Data?,
+      sourceScheme: String = "https",
+      reinstall: Bool = false
+    ) throws -> ImportFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-helper-deferred-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      let source = root.appendingPathComponent("source", isDirectory: true)
+      let destination = root.appendingPathComponent("destination", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: source, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.createDirectory(
+        at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+      let metadata = Data("metadata".utf8)
+      let payload = part0 + part1
+      let decoder = Data("decoder".utf8)
+      let metadataURL = source.appendingPathComponent("installer-data.json")
+      try writePrivate(metadata, to: metadataURL)
+      try writePrivate(decoder, to: source.appendingPathComponent(RestoreImageHelper.fileName))
+
+      var stagedNames: [String] = []
+      if let stagedPart0Bytes {
+        let partsDir = source.appendingPathComponent("parts", isDirectory: true)
+        try FileManager.default.createDirectory(
+          at: partsDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try writePrivate(
+          stagedPart0Bytes, to: partsDir.appendingPathComponent("aurora.img.zst.part00"))
+        stagedNames.append("aurora.img.zst.part00")
+      }
+
+      let engineDigest = NativeExecutionIdentity.digest
+      let metadataDigest = digest(metadata)
+      let payloadDigest = digest(payload)
+      let layoutDigest = digest(Data("layout".utf8))
+      let candidateKind = reinstall ? "reinstall" : "free"
+      let operation = reinstall ? ImportedInstallationIntent.reinstallOperation : "install"
+      let humanSteps =
+        reinstall ? "authenticateMachineOwner" : "enterOneTrueRecovery,authenticateMachineOwner"
+      let planDigest = lengthPrefixedDigest([
+        "apple,j314s", "disk0", layoutDigest, candidateKind, "disk0s3",
+        "2000", "1000", NativeExecutionIdentity.version, engineDigest, metadataDigest,
+        payloadDigest, humanSteps,
+      ])
+      let bindingFields = [
+        "omarchy.apple.candidate-bound-plan", "1", digest(Data("root".utf8)), "40",
+        digest(Data("catalog".utf8)), planDigest, "apple,j314s", "disk0", layoutDigest,
+        candidateKind, "disk0s3", "2000", "1000", engineDigest, metadataDigest, payloadDigest,
+      ]
+      let bindingDigest = "sha256:" + lengthPrefixedDigest(bindingFields)
+      let stagedJSON = stagedNames.map { "\"\($0)\"" }.joined(separator: ",")
+      let baseURL = "\(sourceScheme)://downloads.aurorasilicon.org/releases/aurora.img.zst"
+      let payloadSource = """
+        {"source_url":"\(baseURL)","parts":[{"source_url":"\(baseURL).part00","file_name":"aurora.img.zst.part00","digest":"\(digest(part0))","size_bytes":\(part0.count)},{"source_url":"\(baseURL).part01","file_name":"aurora.img.zst.part01","digest":"\(digest(part1))","size_bytes":\(part1.count)}],"staged_parts":[\(stagedJSON)]}
+        """
+      let manifest = Data(
+        """
+        {"format":2,"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json","metadata":{"file_name":"installer-data.json","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"aurora.img.zst","digest":"\(payloadDigest)","size_bytes":\(payload.count)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(digest(decoder))","size_bytes":\(decoder.count)},"payload_source":\(payloadSource)}
+        """.utf8
+      )
+      let humanStepsJSON =
+        reinstall
+        ? "[\"authenticateMachineOwner\"]"
+        : "[\"enterOneTrueRecovery\",\"authenticateMachineOwner\"]"
+      let request = Data(
+        """
+        {"format":1,"operation":"\(operation)","plan_digest":"\(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"\(candidateKind)","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"\(NativeExecutionIdentity.version)","required_human_steps":\(humanStepsJSON)}
+        """.utf8
+      )
+      let identity = Data(
+        """
+        {"format":1,"binding_digest":"\(bindingDigest)","trust_root_fingerprint":"\(digest(Data("root".utf8)))","catalog_sequence":40,"catalog_payload_digest":"\(digest(Data("catalog".utf8)))","plan_digest":"\(planDigest)","engine_digest":"\(engineDigest)","metadata_digest":"\(metadataDigest)","payload_digest":"\(payloadDigest)"}
+        """.utf8
+      )
+      try writePrivate(manifest, to: source.appendingPathComponent("manifest.json"))
+      try writePrivate(request, to: source.appendingPathComponent("request.json"))
+      try writePrivate(identity, to: source.appendingPathComponent("identity.json"))
+      return ImportFixture(
+        root: root,
+        source: source,
+        destination: destination,
+        metadataURL: metadataURL,
+        requestURL: source.appendingPathComponent("request.json"),
+        identityURL: source.appendingPathComponent("identity.json"),
+        metadata: metadata,
+        payload: payload,
+        bindingFields: bindingFields,
+        bindingDigest: bindingDigest
+      )
+    }
+
     private func makeFixture(
       extraManifestField: Bool = false,
       corruptPayload: Bool = false,
@@ -788,14 +1034,13 @@
       let planDigest = lengthPrefixedDigest(planFields)
       // Written out here, not taken from the code under test: this is the
       // digest the app computes for the plan it approves.
-      let ownBindingDigest =
-        "sha256:"
-        + lengthPrefixedDigest([
-          "omarchy.apple.candidate-bound-plan", "1", digest(Data("root".utf8)), "40",
-          digest(Data("catalog".utf8)), planDigest, "apple,j314s", "disk0", layoutDigest,
-          candidateKind, "disk0s3", String(offsetBytes), "1000", engineDigest, metadataDigest,
-          payloadDigest,
-        ])
+      let bindingFields = [
+        "omarchy.apple.candidate-bound-plan", "1", digest(Data("root".utf8)), "40",
+        digest(Data("catalog".utf8)), planDigest, "apple,j314s", "disk0", layoutDigest,
+        candidateKind, "disk0s3", String(offsetBytes), "1000", engineDigest, metadataDigest,
+        payloadDigest,
+      ]
+      let ownBindingDigest = "sha256:" + lengthPrefixedDigest(bindingFields)
       let bindingDigest = carriedBindingDigest ?? ownBindingDigest
       let extraField = extraManifestField ? #","unexpected":true"# : ""
       let metadataFileName =
@@ -861,8 +1106,77 @@
         identityURL: source.appendingPathComponent("identity.json"),
         metadata: metadata,
         payload: payload,
+        bindingFields: bindingFields,
         bindingDigest: ownBindingDigest
       )
+    }
+
+    /// Gives the package the binding digest of its plan and `developer`
+    /// inputs, as the app does for an approved developer installation.
+    private func rebind(_ fixture: ImportFixture, developer: [String]) throws {
+      let bound = "sha256:" + lengthPrefixedDigest(fixture.bindingFields + developer)
+      for file in [
+        fixture.source.appendingPathComponent("manifest.json"), fixture.identityURL,
+      ] {
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(text.contains(fixture.bindingDigest))
+        try FileManager.default.removeItem(at: file)
+        try writePrivate(
+          Data(text.replacingOccurrences(of: fixture.bindingDigest, with: bound).utf8), to: file)
+      }
+    }
+
+    /// A same-user process that adds developer inputs to an approved package
+    /// changes what the Mac boots, so the approved digest must no longer match.
+    func testDeveloperInputsAddedAfterApprovalAreRejectedBeforeImport() throws {
+      let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      let stage: (String, String) -> (inout [String: Any]) -> Void = { key, name in
+        {
+          $0[key] = [
+            "file_name": name, "digest": self.digest(object), "size_bytes": object.count,
+          ]
+        }
+      }
+      let changes: [(String, String, (inout [String: Any]) -> Void)] = [
+        (
+          "manifest.json", "custom_stage1",
+          stage("custom_stage1", MachOBootObject.customStage1FileName)
+        ),
+        (
+          "manifest.json", "custom_stage2",
+          stage("custom_stage2", MachOBootObject.customStage2FileName)
+        ),
+        (
+          "request.json", "developer_install_mode",
+          { $0["developer_install_mode"] = "install-proxy-marker" }
+        ),
+        ("request.json", "developer_stub_name", { $0["developer_stub_name"] = "Aurora Developer" }),
+        (
+          "request.json", "stub_override",
+          { $0["stub_override"] = ["version": "26.6", "build": "25G83"] }
+        ),
+      ]
+      for (name, label, change) in changes {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for file in [MachOBootObject.customStage1FileName, MachOBootObject.customStage2FileName] {
+          try writePrivate(object, to: fixture.source.appendingPathComponent(file))
+        }
+        let url = fixture.source.appendingPathComponent(name)
+        var json = try XCTUnwrap(
+          JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        change(&json)
+        try FileManager.default.removeItem(at: url)
+        try writePrivate(JSONSerialization.data(withJSONObject: json), to: url)
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        XCTAssertThrowsError(
+          try EngineHandoffPackageImporter().prepare(from: source, in: fixture.destination), label
+        ) {
+          XCTAssertEqual($0 as? EngineHandoffImportError, .bindingMismatch, label)
+        }
+        XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty, label)
+      }
     }
 
     /// Places the fixture's source files where an older helper kept a
@@ -945,7 +1259,9 @@
     let identityURL: URL
     let metadata: Data
     let payload: Data
-    /// The binding digest of the fields this package was written with.
+    /// The fields under the binding digest, and the digest of the fields this
+    /// package was written with.
+    let bindingFields: [String]
     let bindingDigest: String
   }
 #endif

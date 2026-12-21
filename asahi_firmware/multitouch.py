@@ -176,7 +176,7 @@ DEVICE_KIND_TOUCHBAR = "touchbar"
 DEVICE_KIND_UNKNOWN = "unknown"
 
 def device_key_to_kind(key):
-    if key.startswith("C1FD"):
+    if key.startswith(("C1FD", "C1FE")):
         return DEVICE_KIND_TRACKPAD
     if key.startswith("C1FB"):
         return DEVICE_KIND_TOUCHBAR
@@ -199,7 +199,6 @@ class MultitouchFWCollection(object):
 
     def load(self, source_path):
         if not os.path.exists(source_path):
-            #log.warning("fud_firmware is missing. You may need to update your stub with the Asahi Linux installer for Touch Bar functionality.")
             return
 
         for fname in os.listdir(source_path):

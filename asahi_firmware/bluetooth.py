@@ -36,6 +36,8 @@ class BluetoothFWCollection(object):
 
     def load(self, source_path):
         for fname in os.listdir(source_path):
+            if fname.startswith("._") or fname == ".DS_Store":
+                continue
             root, ext = os.path.splitext(fname)
 
             # index for bin and ptb inside self.fwfiles
@@ -56,12 +58,12 @@ class BluetoothFWCollection(object):
                 continue
 
             if self.fwfiles[chip][idx] is not None:
-                log.warning(f"duplicate entry for {chip}: {self.fwfiles[chip][idx].name} and now {fname}")
+                log.warning("Skipping a duplicate Bluetooth archive entry.")
                 continue
 
             path = os.path.join(source_path, fname)
             if not os.path.isfile(path):
-                log.warning(f"Skipping {fname}: not a file")
+                log.warning("Skipping a Bluetooth archive entry that is not a regular file.")
                 continue
             with open(path, "rb") as f:
                 data = f.read()
@@ -73,7 +75,7 @@ class BluetoothFWCollection(object):
 
         match = re.fullmatch("bcm(43[0-9]{2})([a-z][0-9])", fname[0].lower())
         if not match:
-            log.warning(f"Unexpected firmware file: {fname}")
+            log.warning("Skipping an unrecognized Bluetooth archive entry. The converter cannot check requirements for this Mac.")
             return None
         chip, stepping = match.groups()
 
@@ -81,7 +83,7 @@ class BluetoothFWCollection(object):
         try:
             pcie_offset = fname.index("PCIE")
         except:
-            log.warning(f"Can't find board type in {fname}")
+            log.warning("Skipping a Bluetooth archive entry with no board type.")
             return None
 
         bt_offset = pcie_offset + 1
@@ -93,7 +95,7 @@ class BluetoothFWCollection(object):
             bt_offset += 1
 
         if bt_offset >= len(fname) or not fname[bt_offset]:
-            log.warning(f"Can't find board type in {fname}")
+            log.warning("Skipping a Bluetooth archive entry with no board type.")
             return None
 
         board_type = fname[bt_offset]
@@ -111,7 +113,7 @@ class BluetoothFWCollection(object):
             if vendor in fname:
                 otp_values.add(otp_value)
         if len(otp_values) != 1:
-            log.warning(f"Unable to determine vendor ({otp_values}) in {fname}")
+            log.warning("Skipping a Bluetooth archive entry with an unknown or ambiguous vendor.")
             return None
         vendor = otp_values.pop()
 
@@ -126,14 +128,14 @@ class BluetoothFWCollection(object):
                 fname_base += f"-{chip.vendor}"
 
             if bin is None:
-                log.warning(f"no bin for {chip}")
+                log.warning("A Bluetooth variant in the archive lacks a firmware image.")
                 continue
             else:
                 yield fname_base + ".bin", bin
 
             if ptb is None:
                 if (chip.chip, chip.stepping, chip.board_type) not in INCOMPLETE_CHIPS:
-                    log.warning(f"no ptb for {chip}")
+                    log.warning("A Bluetooth variant in the archive lacks a PTB file.")
                 continue
             else:
                 yield fname_base + ".ptb", ptb

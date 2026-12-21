@@ -52,7 +52,7 @@
     public private(set) var stagingProgress = [String: ArtifactStagingProgress]()
     public private(set) var journal = LiveInstallJournalModel()
     public private(set) var isBusy = false
-    private var isExecuting = false
+    public private(set) var isExecuting = false
     private var preservingStage1 = false
     /// The space chosen on the Partitions screen; kept across size changes.
     private var planTarget: InstallerPlanTarget?
@@ -60,7 +60,8 @@
     private var preservedSource: String?
     /// Reset's plan, used only to update that installation's boot loader.
     public private(set) var updatingBootLoader = false
-    private var operationID = UUID()
+    private(set) var operationID = UUID()
+    private(set) var latestStatusDetailSequence: UInt64 = 0
     public private(set) var planRevision = 0
     public private(set) var isEditingSize = false
     public private(set) var planNeedsCheck = false
@@ -175,18 +176,20 @@
       return "Aurora"
     }
 
-    /// Size and short volume group ID for the target installation so the user
-    /// can confirm the exact Startup Options volume before shutting down.
+    /// The target's size for "Pick …", plus its short volume group ID only
+    /// when another startup disk on this Mac shows the same name and size.
     public var recoveryTargetDetail: String? {
-      var parts: [String] = []
-      if let bytes = installedAuroraBytes, bytes > 0 {
-        parts.append(PlainLanguage.bytes(bytes))
-      }
-      if let uuid = recoveryAccount?.target?.groupUUID, !uuid.isEmpty {
-        parts.append("ID \(String(uuid.prefix(8)))")
-      }
-      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+      let disks = (lastHost?.diskLayout?.rows ?? [])
+        .filter { $0.hasStartupVolume && $0.id != preservedSource }
+        .map { PlainLanguage.StartupDiskName(name: $0.name, bytes: $0.bytes) }
+      return PlainLanguage.recoveryTargetDetail(
+        volumeName: recoveryTargetVolumeName, bytes: installedAuroraBytes,
+        groupUUID: recoveryAccount?.target?.groupUUID, startupDisks: disks,
+        listsTarget: layoutListsRecoveryTarget && preservedSource == nil)
     }
+    /// The inspected disk layout was read after the Recovery target was
+    /// made (a reopened installer resuming the hand-off), so it lists it.
+    private var layoutListsRecoveryTarget = false
     /// Identifies the running payload download watcher. A size change re-plans
     /// the same payload, so the download keeps going across it.
     private var prefetchID = UUID()
@@ -234,11 +237,33 @@
       return retrySheet
     }
 
+    /// Whether the current prefetch state allows starting `plan`. Fresh
+    /// installs in environments that support parallel helper-side downloads
+    /// can start while the OS image is still downloading so disk preparation
+    /// and firmware staging overlap the download.
+    public func canStartWithCurrentPrefetch(for plan: PlanDisplay) -> Bool {
+      if prefetchState == .verified {
+        return true
+      }
+      guard environment.supportsParallelPayloadDownload,
+        !plan.preservesStage1,
+        !plan.updatesBootLoader
+      else {
+        return false
+      }
+      switch prefetchState {
+      case .failed, .cancelled, .waitingForUnmeteredNetwork, .paused:
+        return false
+      case .idle, .downloading, .verifying, .verified:
+        return true
+      }
+    }
+
     /// Preserved verbatim from `canStartInstallation`: every conjunct still has
     /// to hold, even though the phase machine already makes some of them
     /// structurally impossible to violate.
     public var canStartInstallation: Bool {
-      guard case .awaitingInstall(_, let helper, _) = phase else {
+      guard case .awaitingInstall(let plan, let helper, _) = phase else {
         return false
       }
       return !environment.installationBlocked
@@ -247,7 +272,7 @@
         && environment.engineSupported
         && environment.hasApprovedPlan
         && helper.isReady
-        && prefetchState == .verified
+        && canStartWithCurrentPrefetch(for: plan)
     }
 
     /// Preserved verbatim from `canRetryRecoveryAuthorization`.
@@ -313,17 +338,40 @@
 
       do {
         if try environment.hasPendingInstallation() {
+          let currentOperation = operationID
           hasExecutionStarted = true
           isExecuting = true
           defer { isExecuting = false }
           installStartedAt = Date()
           phase = .installing(journal.display(startedAt: installStartedAt))
           let received = SessionJournalBuffer()
-          let restoration = try await environment.resumeInstallation { [weak self] chunk in
-            received.append(chunk)
-            Task { @MainActor in self?.drainJournal(received) }
-          }
+          let restoration = try await environment.resumeInstallation(
+            journal: { [weak self] chunk in
+              received.append(chunk)
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.drainJournal(received)
+              }
+            },
+            preparation: { [weak self] step in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.journal.prepare(helperStep: step)
+                self.showPreparation()
+              }
+            },
+            startedAt: { [weak self] started in
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.installStartedAt = started
+                self.showPreparation()
+              }
+            },
+            statusDetail: makeStatusDetailHandler(operation: currentOperation)
+          )
+          guard operationID == currentOperation else { return }
           drainJournal(received)
+          operationID = UUID()
           switch restoration {
           case .completed(let completion):
             await route(completion)
@@ -352,10 +400,12 @@
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
           // Nothing is fetched until the person chooses what to do.
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = partitions
         } else if recoveryAccount?.target != nil || !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
+          layoutListsRecoveryTarget = recoveryAccount?.target != nil
           phase = .existingInstallRefused(host: host)
         } else if host.supported, !environment.installationBlocked,
           let shortfall = host.spaceShortfall
@@ -364,6 +414,7 @@
           phase = .unsupported(PlainLanguage.failure(for: shortfall).on(host))
         } else if host.supported, !environment.installationBlocked {
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = .welcome(host)
         } else if let model = host.unsupportedModel {
           phase = .unsupported(PlainLanguage.unsupportedModel(model).on(host))
@@ -956,6 +1007,7 @@
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
+      latestStatusDetailSequence = 0
       journal.preservesStage1 = plan?.preservesStage1 ?? preservingStage1
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
@@ -975,7 +1027,17 @@
         beginInstallingIfNeeded()
         // Recovery retry revalidates the original helper-owned package. A
         // reopened app has no download to wait for and must not start one.
-        if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
+        // Fresh installs with parallel helper download hand off any verified
+        // parts so disk preparation overlaps the remaining download.
+        let defersPayloadToHelper =
+          context.kind == .install
+          && plan.map({ canStartWithCurrentPrefetch(for: $0) && prefetchState != .verified })
+            == true
+        if defersPayloadToHelper {
+          // Stop watching before handing off to the helper, so pausing the
+          // app-side prefetch does not mark the UI download state as failed.
+          forgetPrefetchWatcher()
+        } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
           try await environment.waitUntilPayloadVerified()
           prefetchState = .verified
         }
@@ -996,7 +1058,8 @@
               self.journal.prepare(helperStep: step)
               self.showPreparation()
             }
-          }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
         )
         guard operationID == currentOperation else { return }
         drainJournal(receivedJournal)
@@ -1010,6 +1073,29 @@
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         await refreshPendingOptions(after: error)
       }
+    }
+
+    /// Builds a thread-safe `statusDetail` callback bound to `operation` that
+    /// assigns a strictly increasing sequence number before hopping to the main actor.
+    private func makeStatusDetailHandler(operation: UUID) -> @Sendable (String?) -> Void {
+      latestStatusDetailSequence = 0
+      let sequencer = SessionStatusDetailSequencer()
+      return { [weak self] detail in
+        let sequence = sequencer.next()
+        Task { @MainActor in
+          guard let self else { return }
+          self.applyStatusDetail(detail, sequence: sequence, operation: operation)
+        }
+      }
+    }
+
+    /// Applies a sequenced `statusDetail` update when it belongs to the active
+    /// operation and is newer than the last applied update.
+    func applyStatusDetail(_ detail: String?, sequence: UInt64, operation: UUID) {
+      guard operationID == operation, sequence > latestStatusDetailSequence else { return }
+      latestStatusDetailSequence = sequence
+      journal.updateStatusDetail(detail)
+      showPreparation()
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -1063,6 +1149,9 @@
             helper: helper,
             sheet: .presented(rejected)
           )
+          if prefetchState != .verified {
+            startPrefetchIfNeeded()
+          }
         } else {
           retrySheet = .presented(rejected)
           phase = .failed(
@@ -1428,6 +1517,7 @@
       allocationNotice = nil
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1435,6 +1525,7 @@
       startOverMessage = nil
       isExecuting = false
       lastHost = nil
+      layoutListsRecoveryTarget = false
       preservingStage1 = false
       planTarget = nil
       preservedSource = nil
@@ -1454,6 +1545,7 @@
       environment.discardApproval()
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
@@ -1476,6 +1568,19 @@
       lock.withLock {
         defer { chunks.removeAll(keepingCapacity: true) }
         return chunks
+      }
+    }
+  }
+  /// Assigns strictly increasing per-operation sequence numbers synchronously on
+  /// callback threads so out-of-order main-actor tasks drop stale status details.
+  final class SessionStatusDetailSequencer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+
+    func next() -> UInt64 {
+      lock.withLock {
+        sequence += 1
+        return sequence
       }
     }
   }

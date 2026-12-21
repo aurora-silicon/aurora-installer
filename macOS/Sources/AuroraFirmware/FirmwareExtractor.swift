@@ -52,7 +52,7 @@ public struct FirmwareExtractionPlan: Sendable {
   }
 
   /// The Mac the sealed recipe compiled into this build was made for
-  /// (Resources/j700-25G83-ranges.json): its restore image, pinned by size
+  /// (Resources/j700-26B123-ranges.json): its restore image, pinned by size
   /// and digest, is the only one this build extracts firmware from.
   static let bundledDeviceIdentifier = "apple,j700"
 

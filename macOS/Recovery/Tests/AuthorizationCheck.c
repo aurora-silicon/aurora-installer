@@ -1,6 +1,22 @@
 #define AUTHORIZATION_TIMEOUT_SECONDS 2
 #define AUTHORIZATION_COMPRESS_TIMEOUT_SECONDS 5
+#include <stdbool.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static bool deadline_fixture, deadline_elapsed;
+static time_t fixture_time(time_t *);
+static ssize_t fixture_read(int, void *, size_t);
+static pid_t fixture_waitpid(pid_t, int *, int);
+
+#define time fixture_time
+#define read fixture_read
+#define waitpid fixture_waitpid
 #include "../Native/Authorization.c"
+#undef waitpid
+#undef read
+#undef time
 #include <assert.h>
 #include <stdio.h>
 #ifdef __linux__
@@ -18,6 +34,27 @@ static void capture(const char *text, void *context) {
     assert(!strstr(text,"fixture-password"));
     assert(!strstr(text,"fixture-pass"));
     snprintf(latest,sizeof(latest),"%s",text);
+}
+/* Keep this short diagnostic below the PTY's buffer size. Deliver it in
+ * two reads and advance the clock between them, after allowing the child
+ * to exit. The other cases use the real system calls. */
+static time_t fixture_time(time_t *out) {
+    if (!deadline_fixture) return time(out);
+    time_t now = deadline_elapsed ? AUTHORIZATION_TIMEOUT_SECONDS : 0;
+    if (out) *out = now;
+    return now;
+}
+static ssize_t fixture_read(int fd, void *bytes, size_t size) {
+    if (deadline_fixture && size > 24) size = 24;
+    return read(fd,bytes,size);
+}
+static pid_t fixture_waitpid(pid_t child, int *status, int options) {
+    if (deadline_fixture && deadline_elapsed) options &= ~WNOHANG;
+    return waitpid(child,status,options);
+}
+static void capture_past_deadline(const char *text, void *context) {
+    capture(text,context);
+    if (strstr(text,"start of diagnostic")) deadline_elapsed = true;
 }
 int main(int argc, char **argv)
 {
@@ -92,6 +129,10 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "--failure-output")) {
             fprintf(stderr,"final command diagnostic\n"); return 42;
         }
+        if (!strcmp(argv[1], "--deadline-output")) {
+            puts("start of diagnostic\nend of diagnostic");
+            return 23;
+        }
         if (!strcmp(argv[1], "--secret-output")) {
             printf("echo: fixture-pass"); fflush(stdout); usleep(20000);
             printf("word\n"); fflush(stdout); return 0;
@@ -134,6 +175,14 @@ int main(int argc, char **argv)
     child[1] = "--failure-output";
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,capture,NULL) == 42);
     assert(strstr(latest,"final command diagnostic"));
+    child[1] = "--deadline-output";
+    deadline_fixture = true;
+    assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,
+                                    capture_past_deadline,NULL) == 23);
+    deadline_fixture = false;
+    assert(deadline_elapsed);
+    assert(strstr(latest,"start of diagnostic"));
+    assert(!strstr(latest,"end of diagnostic"));
     child[1] = "--secret-output";
     assert(authorization_run_logged(argv[0],child,"fixture-user","fixture-password",false,capture,NULL) == 0);
     assert(strstr(latest,"[redacted]"));
@@ -156,8 +205,12 @@ int main(int argc, char **argv)
     char *stuck_args[]={argv[0],"configure-boot","--stuck","--compress",NULL};
     assert(authorization_run_logged(argv[0],stuck_args,"fixture-user","fixture-password",true,capture,NULL)==TIMED_OUT);
     authorization_kmutil="/usr/bin/kmutil";
+    int inherited_fd=open("/dev/null",O_RDONLY);
+    assert(inherited_fd>=3);
     char *fd_args[]={argv[0],"--fd-check",NULL};
-    assert(authorization_run_logged(argv[0],fd_args,"fixture-user","fixture-password",false,capture,NULL)==0);
+    int fd_rc=authorization_run_logged(argv[0],fd_args,"fixture-user","fixture-password",false,capture,NULL);
+    close(inherited_fd);
+    if(fd_rc!=0) { fprintf(stderr,"FAIL inherited fd check: status=%d\n",fd_rc); return 1; }
     char *child_args[]={argv[0],"--grandchild-holds-terminal",NULL};
     assert(authorization_run_logged(argv[0],child_args,"fixture-user","fixture-password",false,capture,NULL)==0);
     assert(strstr(latest,"helper-pid:")!=NULL);

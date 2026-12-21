@@ -9,6 +9,10 @@
     /// A startup container's only: the EFI partitions (UUIDs) its bootloader
     /// chainloads, nil when it has no readable boot object.
     var bootPartitions: [String]? = nil
+    /// True when an unprivileged scan got EACCES reading this stub's `boot.bin`
+    /// (for example a 0600 root-owned file). The helper scans as root and never
+    /// defers this check.
+    var bootPartitionsPermissionDenied: Bool? = nil
   }
 
   struct NativeContainerFacts: Decodable, Sendable {
@@ -154,7 +158,7 @@
     {
       // The runtime retains exhausted real macOS containers for exact
       // shortfalls, while avoiding new probes of unrelated stubs or data.
-      let hasOS = systems.contains { $0.version?.isEmpty == false }
+      let hasOS = systems.contains { $0.stub || $0.version?.isEmpty == false }
       if systems.contains(where: { !$0.stub && $0.version?.isEmpty == false }) { return true }
       let threshold: UInt64 =
         hasOS && diskSize >= 150 * 1024 * 1024 * 1024

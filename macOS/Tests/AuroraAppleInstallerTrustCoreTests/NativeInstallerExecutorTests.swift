@@ -35,6 +35,16 @@
       }
     }
 
+    private struct MultiDeviceRootPreservedReinstall: NativePreservedReinstallExecuting {
+      func execute(
+        _ package: ImportedEngineHandoffPackage, journal: URL,
+        authorization: MachineOwnerAuthorization, installConf: InstallConf
+      ) async throws -> Data {
+        throw NativePreservedInstallError.multiDeviceRoot(
+          rootIdentifier: "disk0s7", deviceCount: 2, peerIdentifiers: ["disk0s3"])
+      }
+    }
+
     private struct MarkerPreservedReinstall: NativePreservedReinstallExecuting {
       let marker: URL
       func execute(
@@ -93,6 +103,31 @@
         XCTAssertEqual(report.notice.reason, .macOSUpdateRequired)
         XCTAssertTrue(report.notice.diskUnchanged)
         XCTAssertEqual(report.notice.summary, "This Mac needs macOS 14.8.3 or later.")
+      }
+    }
+
+    func testPreservedReinstallRefusesMultiDeviceBtrfsRootWithDiskUnchanged() async throws {
+      let fixture = try makeFixture(installationIntent: .reinstall)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, preservedReinstall: MultiDeviceRootPreservedReinstall())
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization(),
+          operation: .install, installConf: try InstallConf(encrypt: true, lane: "stable"))
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          XCTFail("Expected typed multi-device Btrfs refusal")
+          return
+        }
+        XCTAssertEqual(report.notice.reason, .unclassified)
+        XCTAssertTrue(report.notice.diskUnchanged)
+        XCTAssertTrue(report.notice.summary.contains("disk0s7"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("2-device Btrfs"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("disk0s3"), report.notice.summary)
+        XCTAssertTrue(report.notice.summary.contains("Partitions"), report.notice.summary)
+        XCTAssertLessThanOrEqual(
+          report.notice.summary.count, EngineFailureNotice.maximumSummaryCharacters)
       }
     }
 
@@ -390,9 +425,23 @@
     private struct NativeAPFSFixture: NativeAPFSPreparing, NativeAPFSExecuting {
       let marker: URL
       var recordMutation = false
+      var retireCompleted = false
       func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
         any NativeAPFSExecuting
       )? { self }
+      func retireCompletedJournalIfRemoved(_ package: ImportedEngineHandoffPackage, journal: URL)
+        -> Bool
+      {
+        guard retireCompleted else { return false }
+        do {
+          let file = try NativeInstallJournalFile(
+            url: journal, package: package, owner: geteuid())
+          try file.transaction { try file.retire() }
+          return true
+        } catch {
+          return false
+        }
+      }
       func prepareTarget(
         journal: URL, authorization: MachineOwnerAuthorization,
         sourceBootstrap: NativeSourceBootstrap
@@ -557,7 +606,23 @@
         ),
         (
           NativeOSPartitionError.commandFailed, .unclassified,
-          "Disk preparation stopped (NativeOSPartitionError.commandFailed)."
+          "Disk preparation stopped: macOS didn't finish changing the partitions within five "
+            + "minutes."
+        ),
+        (
+          NativeToolFailure(
+            action: "A new partition couldn't be created", tool: "diskutil", status: 1,
+            detail: "Error: -69825: Wrapper unable to create partition"),
+          .unclassified,
+          "A new partition couldn't be created: diskutil stopped with code 1: "
+            + "Error: -69825: Wrapper unable to create partition"
+        ),
+        (
+          RemovalFailure(
+            message: "macOS could not complete the disk operation (code 1): disk3s2 is busy"),
+          .unclassified,
+          "Disk preparation stopped: macOS could not complete the disk operation (code 1): "
+            + "[disk] is busy"
         ),
         (
           NativeAPFSError.changedLayout, .diskLayoutChanged,
@@ -580,6 +645,183 @@
           XCTAssertEqual(report.notice.summary, summary)
         }
       }
+    }
+
+    func testAPFSResizeVerificationFailurePreservesJournalBackedDiskState() async throws {
+      for layoutUnchanged in [true, false] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = closureExecutor(
+          fixture,
+          files: ShortOfSpaceFilesFixture(
+            prepareError: APFSResizeVerificationFailure(layoutUnchanged: layoutUnchanged)),
+          recordMutation: true)
+        await assertThrowsErrorAsync(
+          try await executor.execute(
+            fixture.package, authorization: try machineOwnerAuthorization())
+        ) {
+          guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+            return XCTFail("Expected a typed APFS verification failure")
+          }
+          XCTAssertEqual(report.notice.reason, .apfsVerificationFailed)
+          XCTAssertFalse(report.notice.diskUnchanged)
+          XCTAssertTrue(report.notice.summary.contains("-69716"), report.notice.summary)
+          XCTAssertEqual(
+            report.notice.summary.contains("partition layout still matches"),
+            layoutUnchanged)
+        }
+      }
+    }
+
+    func testAPFSResizeContainerFailurePreservesJournalBackedDiskState() async throws {
+      for layoutUnchanged in [true, false] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = closureExecutor(
+          fixture,
+          files: ShortOfSpaceFilesFixture(
+            prepareError: APFSResizeContainerFailure(layoutUnchanged: layoutUnchanged)),
+          recordMutation: true)
+        await assertThrowsErrorAsync(
+          try await executor.execute(
+            fixture.package, authorization: try machineOwnerAuthorization())
+        ) {
+          guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+            return XCTFail("Expected a typed APFS resize container failure")
+          }
+          XCTAssertEqual(report.notice.reason, .apfsResizeFailed)
+          XCTAssertFalse(report.notice.diskUnchanged)
+          XCTAssertTrue(report.notice.summary.contains("-69606"), report.notice.summary)
+          XCTAssertEqual(
+            report.notice.summary.contains("Partition sizes match the pre-resize layout"),
+            layoutUnchanged)
+          XCTAssertEqual(
+            report.notice.summary.contains(
+              "internal APFS structures could not be confirmed unchanged"),
+            layoutUnchanged)
+        }
+      }
+    }
+
+    func testExecutorInvokesAbandonedAPFSStartRetirementOnlyOnFreshInstall() async throws {
+      final class CallRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var calls: Int { lock.withLock { count } }
+        func record() { lock.withLock { count += 1 } }
+      }
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(pendingDisk: true), evidence: [:],
+        for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: fixture.root, bindingDigest: fixture.package.bindingDigest))
+      let recorder = CallRecorder()
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        firmwarePreparer: FirmwareMarker(url: fixture.root.appendingPathComponent("fw")),
+        apfsPreparer: NativeAPFSFixture(marker: apfs),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")),
+        retireAbandonedAPFSStartJournal: { _ in
+          recorder.record()
+          try? FileManager.default.removeItem(at: journal)
+          return true
+        })
+
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertEqual(recorder.calls, 1)
+
+      // Recovery retry never invokes abandoned APFS-start retirement.
+      _ = try? await executor.execute(
+        fixture.package, authorization: try machineOwnerAuthorization(),
+        operation: .retryRecoveryAuthorization)
+      XCTAssertEqual(recorder.calls, 1)
+    }
+
+    func testExecutorRetiresRemovedCompletedJournalBeforePreflightSoPreDiskFailureReportsUnchanged()
+      async throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      try writeRetainedJournal(
+        try NativeAdmissionTestData.journal(stages: 3, completion: true),
+        evidence: [
+          "apfs-target-prepared": NativeAdmissionTestData.evidence,
+          "stub-and-esp-installed": NativeAdmissionTestData.evidence,
+          "recovery-handoff-prepared": NativeAdmissionTestData.evidence,
+        ],
+        for: fixture.package)
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: NativeAPFSFixture(marker: apfs, retireCompleted: true),
+        stubFilesPreparer: ShortOfSpaceFilesFixture(stagingError: Self.lowSpaceShortfall),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(
+          esp: esp, marker: fixture.root.appendingPathComponent("finished")))
+      await assertThrowsErrorAsync(
+        try await executor.execute(
+          fixture.package, authorization: try machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected a typed staging space failure")
+        }
+        XCTAssertEqual(report.notice.reason, .macOSSpaceRequired)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      let retired = fixture.root.appendingPathComponent("retired-execution-journals")
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: retired.path).count, 1)
+    }
+
+    func testAnEarlierCopyOfThisReleaseStopsBeforeTheDownloadAndAnyDiskChange() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let firmware = fixture.root.appendingPathComponent("fw")
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let refusal = NativeSharedImageIDRefusal(matches: [
+        .init(identifier: "disk0s4", bytes: 524_288_000, role: .efi, id: "F4E4-C475")
+      ])
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, firmwarePreparer: FirmwareMarker(url: firmware),
+        apfsPreparer: NativeAPFSFixture(marker: apfs),
+        refuseLeftovers: { _ in throw refusal })
+      await assertThrowsErrorAsync(
+        try await executor.execute(fixture.package, authorization: machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected the earlier installation to be refused")
+        }
+        XCTAssertEqual(report.notice.reason, .earlierInstallationPresent)
+        XCTAssertEqual(report.notice.summary, refusal.summary)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: firmware.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: apfs.path))
     }
 
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
@@ -797,6 +1039,45 @@
       XCTAssertFalse(
         executor.canResumeInterruptedRecoveryAuthorization(
           identity, in: fixture.package.packageURL.deletingLastPathComponent()))
+    }
+
+    func testZeroByteAndPreMutationJournalsCanBeAbandonedOnlyWhenUnlocked() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let workingDirectory = fixture.package.packageURL.deletingLastPathComponent()
+      let identity = InstallerJobPlanIdentity(package: fixture.package)
+      let executor = fixtureExecutor(effectiveUserID: { 0 })
+
+      // 0-byte journal: provably unmutated once flock confirms no live writer.
+      try writeRetainedJournal(Data(), evidence: [:], for: fixture.package)
+      let journal = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory, bindingDigest: fixture.package.bindingDigest))
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      let descriptor = open(journal.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(descriptor, 0)
+      defer { close(descriptor) }
+      XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(identity, in: workingDirectory),
+        "held journal lease must refuse abandon even when 0 bytes")
+      XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+
+      // Pre-mutation journal (inspection/inventory/plan only) verifies identity and flock.
+      let preMutation = try NativeAdmissionTestData.journal()
+      try preMutation.write(to: journal)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+      XCTAssertTrue(executor.canAbandonFailedJob(identity, in: workingDirectory))
+      XCTAssertFalse(
+        executor.canAbandonFailedJob(
+          InstallerJobPlanIdentity(
+            bindingDigest: identity.bindingDigest,
+            planDigest: String(repeating: "c", count: 64),
+            deviceIdentifier: identity.deviceIdentifier,
+            storeIdentifier: identity.storeIdentifier),
+          in: workingDirectory))
     }
 
     func testUnsafeExistingJournalDirectoryIsRejected() async throws {
@@ -1077,6 +1358,118 @@
       }
     }
 
+    func testDeferredPayloadDownloadOverlapsDiskPreparationAndJoinsBeforePayloadWrites()
+      async throws
+    {
+      let fixture = try makeFixture(deferredPayload: true)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let events = DeferredEventLog()
+      let downloadStarted = DispatchSemaphore(value: 0)
+      let diskStarted = DispatchSemaphore(value: 0)
+      let allowDownloadFinish = DispatchSemaphore(value: 0)
+
+      let stager = OverlapDeferredPayloadStager(
+        events: events,
+        onStart: {
+          downloadStarted.signal()
+          _ = diskStarted.wait(timeout: .now() + .seconds(5))
+          _ = allowDownloadFinish.wait(timeout: .now() + .seconds(5))
+        }
+      )
+      let apfs = OverlapAPFSFixture(events: events) {
+        _ = downloadStarted.wait(timeout: .now() + .seconds(5))
+        diskStarted.signal()
+      }
+      let stub = OverlapStubFixture(events: events) {
+        allowDownloadFinish.signal()
+      }
+      let osParts = OverlapOSPartitionsFixture(events: events)
+      let images = OverlapImagesFixture(events: events)
+      let esp = OverlapESPFixture(events: events)
+      let finishing = OverlapFinishingFixture(events: events)
+
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: apfs,
+        stubFilesPreparer: stub,
+        osPartitionsPreparer: osParts,
+        payloadImagesPreparer: images,
+        espFilesPreparer: esp,
+        installationFinisher: finishing,
+        deferredPayloadStager: stager,
+        validatePayload: { _ in events.record("validate_payload_full") },
+        validateMetadataOnly: { _ in
+          events.record("validate_metadata_only")
+          return NativeFirmwareSelection.Facts(
+            deviceIdentifier: "apple,j314s",
+            hardware: NativeInspectionHardware(
+              chipID: 0x6000, bootVersion: "13822.1.1", macOSVersion: "27.2",
+              recoveryVersion: "27.2"))
+        },
+        refuseLeftovers: { _ in events.record("refuse_leftovers_full") },
+        refuseMetadataLeftovers: { _ in events.record("refuse_metadata_leftovers") }
+      )
+      let result = try await executor.execute(
+        fixture.package, authorization: try machineOwnerAuthorization())
+      XCTAssertEqual(result, fixture.transcript)
+
+      let log = events.snapshot()
+      let metaIndex = try XCTUnwrap(log.firstIndex(of: "validate_metadata_only"))
+      let apfsIndex = try XCTUnwrap(log.firstIndex(of: "apfs_preparation"))
+      let downloadStartIndex = try XCTUnwrap(log.firstIndex(of: "payload_download_start"))
+      let downloadDoneIndex = try XCTUnwrap(log.firstIndex(of: "payload_download_done"))
+      let osPartsIndex = try XCTUnwrap(log.firstIndex(of: "os_partitions"))
+      let fullValidateIndex = try XCTUnwrap(log.firstIndex(of: "validate_payload_full"))
+      let fullLeftoversIndex = try XCTUnwrap(log.firstIndex(of: "refuse_leftovers_full"))
+      let imagesPreflightIndex = try XCTUnwrap(log.firstIndex(of: "payload_images_preflight"))
+      let espPreflightIndex = try XCTUnwrap(log.firstIndex(of: "esp_files_preflight"))
+      let imagesPrepareIndex = try XCTUnwrap(log.firstIndex(of: "payload_images_prepare"))
+      let espPrepareIndex = try XCTUnwrap(log.firstIndex(of: "esp_files_prepare"))
+
+      // Metadata validation happens before any disk mutation.
+      XCTAssertLessThan(metaIndex, apfsIndex)
+      // Download started concurrently with disk preparation (before APFS finished).
+      XCTAssertLessThan(downloadStartIndex, osPartsIndex)
+      // Full payload validation & preflights happen AFTER download finishes and BEFORE writes.
+      XCTAssertLessThan(downloadDoneIndex, fullValidateIndex)
+      XCTAssertLessThan(fullValidateIndex, imagesPreflightIndex)
+      XCTAssertLessThan(fullLeftoversIndex, imagesPreflightIndex)
+      XCTAssertLessThan(imagesPreflightIndex, imagesPrepareIndex)
+      XCTAssertLessThan(espPreflightIndex, espPrepareIndex)
+    }
+
+    func testDeferredPayloadDownloadIsCancelledAndDrainedWhenDiskPreparationFails() async throws {
+      let fixture = try makeFixture(deferredPayload: true)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let events = DeferredEventLog()
+      let stager = CancellableDeferredPayloadStager()
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: FailingOverlapAPFSFixture(),
+        stubFilesPreparer: OverlapStubFixture(events: events, onPrepare: {}),
+        osPartitionsPreparer: OverlapOSPartitionsFixture(events: events),
+        installationFinisher: OverlapFinishingFixture(events: events),
+        deferredPayloadStager: stager,
+        validateMetadataOnly: { _ in
+          NativeFirmwareSelection.Facts(
+            deviceIdentifier: "apple,j314s",
+            hardware: NativeInspectionHardware(
+              chipID: 0x6000, bootVersion: "13822.1.1", macOSVersion: "27.2",
+              recoveryVersion: "27.2"))
+        },
+        refuseMetadataLeftovers: { _ in }
+      )
+      await assertThrowsErrorAsync(
+        try await executor.execute(fixture.package, authorization: try machineOwnerAuthorization())
+      ) { error in
+        guard case .engineFailed = error as? NativeInstallerExecutionError else {
+          XCTFail("Expected engineFailed, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(stager.wasCancelled)
+    }
+
     private func fixtureExecutor(
       effectiveUserID: @escaping @Sendable () -> uid_t,
       expectedFileOwnerID: @escaping @Sendable () -> uid_t = { geteuid() },
@@ -1090,6 +1483,7 @@
       installationFinisher: any NativeInstallationFinishingPreparing = NativeInstallationFinisher(
         enabled: false),
       preservedReinstall: any NativePreservedReinstallExecuting = RefusingPreservedReinstall(),
+      deferredPayloadStager: any NativeDeferredPayloadStaging = NativeDeferredPayloadStager(),
       rejectRecovery: Bool = false,
       restoreImageRequirement: String? = RestoreImageHelper.adHocRequirement(
         codeHash: String(repeating: "a", count: 40)),
@@ -1097,7 +1491,20 @@
       rejectPayload: Bool = false,
       rejectFirmwareSelection: NativeFirmwareSelectionError? = nil,
       rejectSourceOwner: Bool = false,
-      sourceOwnerError: (any Error & Sendable)? = nil
+      sourceOwnerError: (any Error & Sendable)? = nil,
+      validatePayload: (@Sendable (ImportedEngineHandoffPackage) async throws -> Void)? = nil,
+      validateMetadataOnly:
+        (@Sendable (ImportedEngineHandoffPackage) throws -> NativeFirmwareSelection.Facts)? = nil,
+      refuseLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void =
+        {
+          _ in
+        },
+      refuseMetadataLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) throws -> Void =
+        {
+          _ in
+        },
+      retireAbandonedAPFSStartJournal:
+        (@Sendable (ImportedEngineHandoffPackage) -> Bool)? = nil
     ) -> NativeInstallerExecutor {
       NativeInstallerExecutor(
         effectiveUserID: effectiveUserID, expectedFileOwnerID: expectedFileOwnerID,
@@ -1112,10 +1519,16 @@
         espFilesPreparer: espFilesPreparer, installationFinisher: installationFinisher,
         preservedReinstall: preservedReinstall,
         nativeHandoff: FixtureNativeHandoff(),
-        validatePayload: { _ in
-          if let rejectFirmwareSelection { throw rejectFirmwareSelection }
-          if rejectPayload { throw NativePayloadPreflightError.invalidFilesystem }
-        },
+        deferredPayloadStager: deferredPayloadStager,
+        validatePayload: validatePayload
+          ?? { _ in
+            if let rejectFirmwareSelection { throw rejectFirmwareSelection }
+            if rejectPayload { throw NativePayloadPreflightError.invalidFilesystem }
+          },
+        validateMetadataOnly: validateMetadataOnly
+          ?? { try NativePayloadPreflight.checkMetadataOnly($0) },
+        refuseLeftovers: refuseLeftovers,
+        refuseMetadataLeftovers: refuseMetadataLeftovers,
         validateSourceOwner: { _, _ in
           if rejectSourceOwner { throw NativeHandoffValidationError.invalidOwner }
           if let sourceOwnerError { throw sourceOwnerError }
@@ -1137,14 +1550,16 @@
           try Data("{}".utf8).write(to: manifest)
           return PreparedNativeRecoveryTemplate(
             directory: directory, app: app, manifest: manifest, requirement: "fixture")
-        })
+        },
+        retireAbandonedAPFSStartJournal: retireAbandonedAPFSStartJournal)
     }
 
     private func makeFixture(
       transcript: Data = Data("validated-transcript\n".utf8),
       includeDecoder: Bool = true,
       installationIntent: ImportedInstallationIntent = .fresh,
-      planDigest: String = NativeAdmissionTestData.plan.planDigest
+      planDigest: String = NativeAdmissionTestData.plan.planDigest,
+      deferredPayload: Bool = false
     ) throws -> PinnedExecutorFixture {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "aurora-pinned-executor-\(UUID().uuidString.lowercased())",
@@ -1170,8 +1585,21 @@
         "installer-data.json"
       )
       let payloadURL = packageURL.appendingPathComponent("aurora.img.zst")
-      for url in [manifestURL, requestURL, identityURL, metadataURL, payloadURL] {
+      for url in [manifestURL, requestURL, identityURL, metadataURL] {
         try writePrivate(Data("fixture".utf8), to: url)
+      }
+      let deferred: PinnedInstallerArtifact?
+      if deferredPayload {
+        deferred = try PinnedInstallerArtifact(
+          role: "payload",
+          sourceURL: URL(string: "https://downloads.aurorasilicon.org/releases/aurora.img.zst")!,
+          fileName: "aurora.img.zst",
+          expectedDigest: digest(Data("fixture".utf8)),
+          expectedSizeBytes: 7
+        )
+      } else {
+        try writePrivate(Data("fixture".utf8), to: payloadURL)
+        deferred = nil
       }
 
       return PinnedExecutorFixture(
@@ -1184,6 +1612,7 @@
           metadataURL: metadataURL,
           payloadURL: payloadURL,
           restoreImageURL: includeDecoder ? decoderURL : nil,
+          deferredPayload: deferred,
           bindingDigest: "sha256:" + String(repeating: "b", count: 64),
           planDigest: planDigest,
           deviceIdentifier: "apple,j314s",
@@ -1269,12 +1698,455 @@
         password: Data("owner-password".utf8)
       )
     }
+
+    func testOverlapPipelineWarmsStubCacheAfterResizeAndPrefetchesVendorFirmwareAcrossPartitions()
+      async throws
+    {
+      final class EventRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [String] = []
+        let warmStarted = DispatchSemaphore(value: 0)
+        let vendorStarted = DispatchSemaphore(value: 0)
+
+        func record(_ event: String) {
+          lock.withLock { events.append(event) }
+        }
+
+        var snapshot: [String] { lock.withLock { events } }
+      }
+
+      struct OverlapAPFS: NativeAPFSPreparing, NativeAPFSExecuting {
+        let log: EventRecorder
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
+          any NativeAPFSExecuting
+        )? { self }
+        func prepareTarget(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) throws {}
+        func prepareTarget(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap, onProgress _: (@Sendable (String) -> Void)?,
+          onResizeComplete: (@Sendable () -> Void)?
+        ) throws {
+          log.record("apfs_resize")
+          onResizeComplete?()
+          XCTAssertEqual(log.warmStarted.wait(timeout: .now() + 5), .success)
+          log.record("apfs_volumes_done")
+        }
+      }
+
+      struct OverlapStubFiles: NativeStubFilesPreparing, NativeStubFilesExecuting {
+        let log: EventRecorder
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
+          any NativeStubFilesExecuting
+        )? { self }
+        func warmCache(journal _: URL) async {
+          log.record("stub_warm_started")
+          log.warmStarted.signal()
+        }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) async throws {
+          log.record("stub_prepare")
+        }
+      }
+
+      struct OverlapImages: NativePayloadImagesPreparing, NativePayloadImagesExecuting {
+        let log: EventRecorder
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws
+          -> any NativePayloadImagesExecuting
+        { self }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) async throws {
+          XCTAssertEqual(log.vendorStarted.wait(timeout: .now() + 5), .success)
+          log.record("payload_images_after_vendor_prefetch_started")
+        }
+      }
+
+      struct OverlapFinishing: NativeInstallationFinishingPreparing, NativeInstallationFinishing {
+        let log: EventRecorder
+        func preflight(
+          package _: ImportedEngineHandoffPackage, stub _: NativeStubFilePlan?,
+          peripherals _: PreparedNativePeripheralInputs?
+        ) throws -> (any NativeInstallationFinishing)? { self }
+        func startRemotePrefetch(journal _: URL) -> NativeVendorFirmware.RemotePrefetch? {
+          log.record("vendor_prefetch_started")
+          log.vendorStarted.signal()
+          return NativeVendorFirmware.RemotePrefetch(
+            board: "fixture",
+            stubWiFi: Task { nil },
+            ispANE: Task { nil },
+            displayCal: Task { nil },
+            audioTuning: Task {
+              (
+                NativeAudioTuningInputs.CollectionResult(
+                  package: [:], fallback: [:], skippedReason: nil),
+                nil
+              )
+            })
+        }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
+        ) async throws {
+          XCTFail("Expected remotePrefetch overload to be called")
+        }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate,
+          remotePrefetch: NativeVendorFirmware.RemotePrefetch?
+        ) async throws {
+          XCTAssertNotNil(remotePrefetch)
+          _ = try await remotePrefetch?.stubWiFi.value
+          _ = try await remotePrefetch?.ispANE.value
+          _ = try await remotePrefetch?.displayCal.value
+          _ = try await remotePrefetch?.audioTuning.value
+          log.record("finishing_used_prefetch")
+        }
+      }
+
+      let fixture = try makeFixture(transcript: NativeAdmissionTestData.journal(stages: 2))
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let log = EventRecorder()
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let esp = fixture.root.appendingPathComponent("esp")
+      try Data("ready".utf8).write(to: apfs)
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: OverlapAPFS(log: log),
+        stubFilesPreparer: OverlapStubFiles(log: log),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: apfs),
+        payloadImagesPreparer: OverlapImages(log: log),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: partitions),
+        installationFinisher: OverlapFinishing(log: log))
+      _ = try await executor.execute(
+        fixture.package, authorization: try machineOwnerAuthorization())
+      let events = log.snapshot
+      XCTAssertEqual(
+        events,
+        [
+          "apfs_resize",
+          "stub_warm_started",
+          "apfs_volumes_done",
+          "stub_prepare",
+          "vendor_prefetch_started",
+          "payload_images_after_vendor_prefetch_started",
+          "finishing_used_prefetch",
+        ])
+    }
+
+    func testOverlapPipelineCancelsAndDrainsBackgroundPrefetchesOnStageFailure() async throws {
+      final class DrainState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        let started = DispatchSemaphore(value: 0)
+        func markCancelled() { lock.withLock { cancelled = true } }
+        var wasCancelled: Bool { lock.withLock { cancelled } }
+      }
+
+      struct FailingAPFS: NativeAPFSPreparing, NativeAPFSExecuting {
+        let state: DrainState
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
+          any NativeAPFSExecuting
+        )? { self }
+        func prepareTarget(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) throws {}
+        func prepareTarget(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap, onProgress _: (@Sendable (String) -> Void)?,
+          onResizeComplete: (@Sendable () -> Void)?
+        ) throws {
+          onResizeComplete?()
+          XCTAssertEqual(state.started.wait(timeout: .now() + 5), .success)
+          throw NativeAPFSError.changedTarget
+        }
+      }
+
+      struct BlockingStubWarm: NativeStubFilesPreparing, NativeStubFilesExecuting {
+        let state: DrainState
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws -> (
+          any NativeStubFilesExecuting
+        )? { self }
+        func warmCache(journal _: URL) async {
+          state.started.signal()
+          do {
+            try await Task.sleep(for: .seconds(30))
+          } catch {
+            state.markCancelled()
+          }
+        }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) async throws {}
+      }
+
+      struct FailingImages: NativePayloadImagesPreparing, NativePayloadImagesExecuting {
+        let state: DrainState
+        func preflight(_ package: ImportedEngineHandoffPackage) async throws
+          -> any NativePayloadImagesExecuting
+        { self }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap
+        ) async throws {
+          XCTAssertEqual(state.started.wait(timeout: .now() + 5), .success)
+          throw NativeRawImageError.writeFailed
+        }
+      }
+
+      struct BlockingVendorPrefetch: NativeInstallationFinishingPreparing,
+        NativeInstallationFinishing
+      {
+        let state: DrainState
+        func preflight(
+          package _: ImportedEngineHandoffPackage, stub _: NativeStubFilePlan?,
+          peripherals _: PreparedNativePeripheralInputs?
+        ) throws -> (any NativeInstallationFinishing)? { self }
+        func startRemotePrefetch(journal _: URL) -> NativeVendorFirmware.RemotePrefetch? {
+          let task = Task<NativeSystemWiFiFirmware.Extracted?, any Error> {
+            state.started.signal()
+            do {
+              try await Task.sleep(for: .seconds(30))
+            } catch {
+              state.markCancelled()
+              throw error
+            }
+            return nil
+          }
+          return NativeVendorFirmware.RemotePrefetch(
+            board: "fixture", stubWiFi: task, ispANE: Task { nil }, displayCal: Task { nil },
+            audioTuning: Task {
+              (
+                NativeAudioTuningInputs.CollectionResult(
+                  package: [:], fallback: [:], skippedReason: nil),
+                nil
+              )
+            })
+        }
+        func prepare(
+          journal _: URL, authorization _: MachineOwnerAuthorization,
+          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
+        ) async throws {}
+      }
+
+      // Case 1: APFS failure after onResizeComplete cancels and drains stub cache warming.
+      let apfsFixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: apfsFixture.root) }
+      let stubDrain = DrainState()
+      let apfsExecutor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: FailingAPFS(state: stubDrain),
+        stubFilesPreparer: BlockingStubWarm(state: stubDrain),
+        osPartitionsPreparer: NativePartitionsFixture(
+          marker: apfsFixture.root.appendingPathComponent("p"),
+          files: apfsFixture.root.appendingPathComponent("a")),
+        payloadImagesPreparer: NativeImagesFixture(
+          marker: apfsFixture.root.appendingPathComponent("i"),
+          partitions: apfsFixture.root.appendingPathComponent("p")),
+        espFilesPreparer: NativeESPFixture(
+          marker: apfsFixture.root.appendingPathComponent("e"),
+          images: apfsFixture.root.appendingPathComponent("i")),
+        installationFinisher: NativeFinishingFixture(
+          esp: apfsFixture.root.appendingPathComponent("e"),
+          marker: apfsFixture.root.appendingPathComponent("f")))
+      await assertThrowsErrorAsync(
+        try await apfsExecutor.execute(
+          apfsFixture.package, authorization: try machineOwnerAuthorization()))
+      XCTAssertTrue(stubDrain.wasCancelled)
+
+      // Case 2: payload_images failure cancels and drains vendor firmware remote prefetch.
+      let vendorFixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: vendorFixture.root) }
+      let vendorDrain = DrainState()
+      let apfsMarker = vendorFixture.root.appendingPathComponent("apfs")
+      let filesMarker = vendorFixture.root.appendingPathComponent("files")
+      let partsMarker = vendorFixture.root.appendingPathComponent("parts")
+      let vendorExecutor = fixtureExecutor(
+        effectiveUserID: { 0 },
+        apfsPreparer: NativeAPFSFixture(marker: apfsMarker),
+        stubFilesPreparer: NativeFilesFixture(marker: filesMarker, apfs: apfsMarker),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partsMarker, files: filesMarker),
+        payloadImagesPreparer: FailingImages(state: vendorDrain),
+        espFilesPreparer: NativeESPFixture(
+          marker: vendorFixture.root.appendingPathComponent("esp"), images: partsMarker),
+        installationFinisher: BlockingVendorPrefetch(state: vendorDrain))
+      await assertThrowsErrorAsync(
+        try await vendorExecutor.execute(
+          vendorFixture.package, authorization: try machineOwnerAuthorization()))
+      XCTAssertTrue(vendorDrain.wasCancelled)
+    }
   }
 
   private struct PinnedExecutorFixture {
     let root: URL
     let package: ImportedEngineHandoffPackage
     let transcript: Data
+  }
+
+  private final class DeferredEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func record(_ event: String) { lock.withLock { entries.append(event) } }
+    func snapshot() -> [String] { lock.withLock { entries } }
+  }
+
+  private struct OverlapDeferredPayloadStager: NativeDeferredPayloadStaging {
+    let events: DeferredEventLog
+    let onStart: @Sendable () -> Void
+
+    func stage(
+      _ artifact: PinnedInstallerArtifact,
+      in package: ImportedEngineHandoffPackage,
+      owner _: uid_t,
+      onProgress: (@Sendable (ArtifactStagingProgress) -> Void)?
+    ) async throws {
+      events.record("payload_download_start")
+      onProgress?(
+        ArtifactStagingProgress(
+          role: artifact.role, fileName: artifact.fileName, phase: .downloading,
+          bytesCompleted: 3, totalBytes: artifact.expectedSizeBytes))
+      onStart()
+      try Data("fixture".utf8).write(to: package.payloadURL, options: .withoutOverwriting)
+      events.record("payload_download_done")
+    }
+  }
+
+  private final class CancellableDeferredPayloadStager: NativeDeferredPayloadStaging,
+    @unchecked Sendable
+  {
+    private let lock = NSLock()
+    private var cancelled = false
+    var wasCancelled: Bool { lock.withLock { cancelled } }
+
+    func stage(
+      _: PinnedInstallerArtifact,
+      in _: ImportedEngineHandoffPackage,
+      owner _: uid_t,
+      onProgress _: (@Sendable (ArtifactStagingProgress) -> Void)?
+    ) async throws {
+      do {
+        try await Task.sleep(for: .seconds(10))
+      } catch is CancellationError {
+        lock.withLock { cancelled = true }
+        throw CancellationError()
+      }
+    }
+  }
+
+  private struct OverlapAPFSFixture: NativeAPFSPreparing, NativeAPFSExecuting {
+    let events: DeferredEventLog
+    let onRun: @Sendable () -> Void
+    func preflight(_: ImportedEngineHandoffPackage) async throws -> (any NativeAPFSExecuting)? {
+      self
+    }
+    func prepareTarget(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) throws {
+      onRun()
+      events.record("apfs_preparation")
+    }
+  }
+
+  private struct FailingOverlapAPFSFixture: NativeAPFSPreparing, NativeAPFSExecuting {
+    func preflight(_: ImportedEngineHandoffPackage) async throws -> (any NativeAPFSExecuting)? {
+      self
+    }
+    func prepareTarget(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) throws {
+      Thread.sleep(forTimeInterval: 0.05)
+      throw NativeAPFSError.invalidPlan
+    }
+  }
+
+  private struct OverlapStubFixture: NativeStubFilesPreparing, NativeStubFilesExecuting {
+    let events: DeferredEventLog
+    let onPrepare: @Sendable () -> Void
+    func preflight(_: ImportedEngineHandoffPackage) async throws -> (
+      any NativeStubFilesExecuting
+    )? {
+      self
+    }
+    func prepare(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) async throws {
+      events.record("stub_files")
+      onPrepare()
+    }
+  }
+
+  private struct OverlapOSPartitionsFixture: NativeOSPartitionsPreparing,
+    NativeOSPartitionsExecuting
+  {
+    let events: DeferredEventLog
+    func preflight(_: ImportedEngineHandoffPackage) throws -> any NativeOSPartitionsExecuting {
+      self
+    }
+    func prepare(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) throws {
+      events.record("os_partitions")
+    }
+  }
+
+  private struct OverlapImagesFixture: NativePayloadImagesPreparing, NativePayloadImagesExecuting {
+    let events: DeferredEventLog
+    func preflight(_: ImportedEngineHandoffPackage) async throws
+      -> any NativePayloadImagesExecuting
+    {
+      events.record("payload_images_preflight")
+      return self
+    }
+    func prepare(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) async throws {
+      events.record("payload_images_prepare")
+    }
+  }
+
+  private struct OverlapESPFixture: NativeESPFilesPreparing, NativeESPFilesExecuting {
+    let events: DeferredEventLog
+    func preflight(_: ImportedEngineHandoffPackage) async throws -> (any NativeESPFilesExecuting)? {
+      events.record("esp_files_preflight")
+      return self
+    }
+    func prepare(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap
+    ) async throws {
+      events.record("esp_files_prepare")
+    }
+  }
+
+  private struct OverlapFinishingFixture: NativeInstallationFinishingPreparing,
+    NativeInstallationFinishing
+  {
+    let events: DeferredEventLog
+    func preflight(
+      package _: ImportedEngineHandoffPackage, stub _: NativeStubFilePlan?,
+      peripherals _: PreparedNativePeripheralInputs?
+    ) throws -> (any NativeInstallationFinishing)? {
+      self
+    }
+    func prepare(
+      journal _: URL, authorization _: MachineOwnerAuthorization,
+      sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
+    ) async throws {
+      events.record("finishing")
+    }
   }
 
   private func assertThrowsErrorAsync<T>(

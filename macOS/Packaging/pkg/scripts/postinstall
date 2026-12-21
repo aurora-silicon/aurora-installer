@@ -3,7 +3,7 @@
 # as a system LaunchDaemon so the app can reach it immediately — no Login Items,
 # no reboot, no per-user approval.
 set -u
-# build-pkg.sh ships Packaging/identity.conf beside this script.
+# build-developer-pkg.sh ships Packaging/identity.conf beside this script.
 source "$(dirname "$0")/identity.conf" || exit 1
 PLIST="/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 LABEL="$INSTALLER_HELPER_IDENTIFIER"
@@ -66,25 +66,43 @@ secure_helper() {
 }
 
 if [[ -f "$PLIST" ]]; then
-  /usr/sbin/chown root:wheel "$PLIST"
-  /bin/chmod 0644 "$PLIST"
+  # Keep the existing registration until the installed job names the
+  # expected helper and both files are ready for launchd.
+  if [[ -L "$PLIST" ]]; then
+    echo "postinstall: daemon plist is a symbolic link: $PLIST" >&2
+    exit 1
+  fi
+  "$CHOWN" -h root:wheel "$PLIST" && "$CHMOD" 0644 "$PLIST" || {
+    echo "postinstall: could not set root:wheel 0644 on $PLIST" >&2
+    exit 1
+  }
+  if ! installed_label=$("$PLIST_BUDDY" -c 'Print :Label' "$PLIST") ||
+    ! installed_program=$("$PLIST_BUDDY" -c 'Print :Program' "$PLIST") ||
+    [[ $installed_label != "$LABEL" || $installed_program != "$HELPER" ]]; then
+    echo "postinstall: $PLIST must register $LABEL with Program $HELPER" >&2
+    exit 1
+  fi
   secure_helper "$HELPER" || exit 1
   # Replace any stale registration, then load fresh. A daemon that fails to
   # load leaves the app unable to reach its privileged helper, so surface the
   # failure through the installer instead of hiding it: PackageKit records
   # this script's output in /var/log/install.log and fails the package.
   /bin/launchctl bootout system/"$LABEL" 2>/dev/null || true
-  bootstrap_succeeded=false
-  for bootstrap_attempt in {1..10}; do
-    if bootstrap_error="$(/bin/launchctl bootstrap system "$PLIST" 2>&1)"; then
-      bootstrap_succeeded=true
-      break
-    fi
-    # Transient EIO has occurred while replacing the registration. Retry
-    # this same verified plist for at most 1.8 seconds, then report failure.
-    if (( bootstrap_attempt < 10 )); then /bin/sleep 0.2; fi
+  # launchd can still be tearing the old service down when bootout returns,
+  # and a bootstrap that lands then fails with EIO. Wait until launchd no
+  # longer knows the label, then bootstrap once. The helper's job sets no
+  # ExitTimeOut, so launchd gives it 20 seconds after SIGTERM before SIGKILL;
+  # wait 25 seconds so a helper still finishing a job is not cut short.
+  for bootout_check in {1..250}; do
+    /bin/launchctl print system/"$LABEL" >/dev/null 2>&1 || break
+    /bin/sleep 0.1
   done
-  if [[ "$bootstrap_succeeded" != true ]]; then
+  if /bin/launchctl print system/"$LABEL" >/dev/null 2>&1; then
+    echo "postinstall: the previous $LABEL is still registered after bootout" >&2
+    /usr/bin/logger -t aurora-installer-pkg "previous $LABEL still registered after bootout" || true
+    exit 1
+  fi
+  if ! bootstrap_error="$(/bin/launchctl bootstrap system "$PLIST" 2>&1)"; then
     echo "postinstall: failed to load $LABEL from $PLIST: $bootstrap_error" >&2
     /usr/bin/logger -t aurora-installer-pkg "failed to load $LABEL: $bootstrap_error" || true
     exit 1

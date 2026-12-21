@@ -207,6 +207,49 @@
       XCTAssertNoThrow(try work.beginJob())
     }
 
+    func testStartupRemovesOrphanedNativeRecoveryStagingOnlyWhenWorkIsIdle() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString, isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let orphan = root.appendingPathComponent(
+        "native-recovery-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: orphan, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try Data("staged".utf8).write(to: orphan.appendingPathComponent("manifest.json"))
+
+      let request = InstallerJobStartRequest(
+        ticket: try InstallerJobTicket(
+          bindingDigest: "sha256:" + String(repeating: "a", count: 64),
+          selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)),
+        operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable").serializedData)
+      let priorJobs = InstallerJobRegistry(
+        workingDirectory: root, work: HelperWorkState(),
+        currentBootSessionUUID: { "boot-session-1" })
+      XCTAssertTrue(try priorJobs.begin(request, initiatingUID: 501))
+
+      // Same-boot interrupted job holds work: orphaned staging stays untouched.
+      let sameBootServer = ClosedEngineHelperServer(
+        workingDirectory: root, executor: NativeInstallerExecutor(),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
+        currentBootSessionUUID: { "boot-session-1" })
+      sameBootServer.removeOrphanedRecoveryStaging()
+      XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+
+      // After a reboot, work is idle and orphaned native-recovery-* staging is removed.
+      let nextBootServer = ClosedEngineHelperServer(
+        workingDirectory: root, executor: NativeInstallerExecutor(),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
+        currentBootSessionUUID: { "boot-session-2" })
+      nextBootServer.removeOrphanedRecoveryStaging()
+      XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
     func testEndpointRetiresPackageInstalledAppsAndSummarizes() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

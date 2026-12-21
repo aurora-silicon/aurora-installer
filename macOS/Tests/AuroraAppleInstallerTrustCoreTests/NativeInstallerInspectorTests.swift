@@ -203,6 +203,22 @@
       XCTAssertTrue(NativeInspectionCommands.permitted(["info", "-plist", "disk4s1s1"]))
     }
 
+    func testStubWithUnreadableVersionMatchesReadableStubResizeEligibility() {
+      let diskSize: UInt64 = 1_000_000_000_000
+      let free: UInt64 = 3_400_000_000
+      let unreadableStub = NativeSystemVolumeFacts(
+        group: "00000000-0000-0000-0000-000000000003", label: "Stub", stub: true, version: nil)
+      let readableStub = NativeSystemVolumeFacts(
+        group: "00000000-0000-0000-0000-000000000003", label: "Stub", stub: true, version: "27.2")
+      XCTAssertFalse(
+        NativeDiskInventory.resizeEligible(
+          diskSize: diskSize, free: free, systems: [unreadableStub]))
+      XCTAssertFalse(
+        NativeDiskInventory.resizeEligible(
+          diskSize: diskSize, free: free, systems: [readableStub]))
+      XCTAssertTrue(NativeDiskInventory.resizeEligible(diskSize: diskSize, free: free, systems: []))
+    }
+
     func testCancellationDuringMountOrReadStillUsesTheCleanupCommandChannel() throws {
       for duringMount in [false, true] {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(

@@ -132,30 +132,27 @@
         .testing)
       XCTAssertEqual(InstallerSimulationEnvironment.launchChannel, .testing)
 
-      let expected: [(EdgeCatalogCheck, ReleaseChannel, String, Bool)] = [
-        (EdgeCatalogCheck(availability: .available, qualifiesThisMac: true), .edge, "Edge", true),
+      let expected: [(EdgeCatalogCheck, ReleaseChannel, String)] = [
+        (EdgeCatalogCheck(availability: .available, qualifiesThisMac: true), .edge, "Edge"),
         // Listed but not family-qualified: selectable, not the default.
-        (EdgeCatalogCheck(availability: .available), .testing, "Edge", true),
-        (
-          EdgeCatalogCheck(availability: .noRelease), .testing, "Edge (No release)",
-          false
-        ),
+        (EdgeCatalogCheck(availability: .available), .testing, "Edge"),
+        (EdgeCatalogCheck(availability: .noRelease), .testing, "Edge (No release)"),
         (
           EdgeCatalogCheck(
             availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j700"])),
-          .testing, "Edge (Not available for this Mac)", false
+          .testing, "Edge (Not available for this Mac)"
         ),
-        // A failed check is not "unsupported": Edge stays chosen and selectable.
+        // A failed check keeps the descriptor default while Edge stays selectable.
         (
-          EdgeCatalogCheck(availability: .checkFailed(.network)), .edge, "Edge (Couldn’t load)",
-          true
+          EdgeCatalogCheck(availability: .checkFailed(.network)), .testing,
+          "Edge (Couldn’t load)"
         ),
         (
-          EdgeCatalogCheck(availability: .checkFailed(.verification)), .edge,
-          "Edge (Couldn’t verify)", true
+          EdgeCatalogCheck(availability: .checkFailed(.verification)), .testing,
+          "Edge (Couldn’t verify)"
         ),
       ]
-      for (edge, channel, menuItem, edgeSelectable) in expected {
+      for (edge, channel, menuItem) in expected {
         let session = InstallerSession(
           environment: InstallerSimulationEnvironment(scenario: .success, edge: edge, delay: .zero))
         await session.inspect()
@@ -169,10 +166,10 @@
         XCTAssertEqual(decided, channel, menuItem)
         XCTAssertEqual(
           PlainLanguage.channelMenuItem(.edge, availability: edge.availability), menuItem)
-        XCTAssertEqual(
+        XCTAssertTrue(
           PlainLanguage.channelMenuItemEnabled(
             .edge, selected: decided, availability: edge.availability),
-          edgeSelectable, menuItem)
+          menuItem)
       }
 
       // The window's channel is the one the simulated preparation reads.
@@ -185,6 +182,40 @@
       session.continueToPlanReview()
       guard case .planReview = session.phase else { return XCTFail("Expected disk review") }
       XCTAssertEqual(environment.channel, .edge)
+    }
+
+    func testChannelPickerIsEnabledWhenSignedEdgeCatalogExists() async throws {
+      for qualifies in [false, true] {
+        let edge = EdgeCatalogCheck(availability: .available, qualifiesThisMac: qualifies)
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(
+            scenario: .success, edge: edge, delay: .zero))
+        await session.inspect()
+        await session.refreshChannelAvailability()
+
+        XCTAssertTrue(session.canChangeChannel)
+        let decided = ReleaseChannelPreference.launchDefault(
+          descriptorDefault: .testing, edge: try XCTUnwrap(session.edgeCheck))
+        XCTAssertEqual(decided, qualifies ? .edge : .testing)
+        XCTAssertNil(
+          PlainLanguage.channelMenuLockReason(
+            choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+            isSimulation: false, channelResolved: true,
+            sessionCanChangeChannel: session.canChangeChannel,
+            installationStarted: session.hasExecutionStarted || session.isExecuting,
+            recoveryActive: session.recoveryAccount != nil,
+            editingOrPromptActive: session.isEditingSize || session.credentialSheet.context != nil))
+
+        let visible = DeveloperMode.menuChannels(isOn: false, inUse: decided)
+        XCTAssertEqual(visible, [.stable, .rc, .testing, .edge])
+        XCTAssertEqual(
+          visible.map(PlainLanguage.badge(for:)), ["Stable", "Beta", "Nightly", "Edge"])
+        for option in visible {
+          XCTAssertTrue(
+            PlainLanguage.channelMenuItemEnabled(
+              option, selected: decided, availability: session.channelAvailability[option]))
+        }
+      }
     }
 
     func testAnExistingInstallationsPlanReadsTheChannelItCameFrom() async throws {
@@ -454,6 +485,71 @@
         encryptLinuxDisk: true,
         journal: { _ in XCTFail("Recovery retry must not simulate another disk write") })
       XCTAssertEqual(result.nextAction, .enterRecovery)
+    }
+
+    func testEmptyChannelsSwitchBackToNightlyAndLockedStates() async throws {
+      // Locked menu states explain why changing channels is paused.
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
+        "Choose a distribution first to pick a channel")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: true),
+        "Finish or close Erase Linux to change channels")
+      XCTAssertEqual(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: true),
+        "Checking this Mac and available channels…")
+
+      // Picking an empty channel (Stable, Beta, or Edge) stays selectable and
+      // explains why nothing is available instead of silently disabling it.
+      let store = ReleaseChannelPreference.Store()
+      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j700")
+      for emptyChannel in [ReleaseChannel.stable, .rc, .edge] {
+        preference.select(emptyChannel)
+        XCTAssertEqual(preference.resolve(descriptorDefault: .testing), emptyChannel)
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(
+            scenario: .noMacRelease, channel: emptyChannel, delay: .zero))
+        await session.inspect()
+        await session.refreshChannelAvailability()
+        XCTAssertTrue(session.canChangeChannel)
+        XCTAssertTrue(
+          PlainLanguage.channelMenuItemEnabled(
+            emptyChannel, selected: emptyChannel,
+            availability: session.channelAvailability[emptyChannel]))
+        await session.continueToPlan()
+        guard case .failed(let failure) = session.phase else {
+          return XCTFail("Expected plain explanation for \(emptyChannel)")
+        }
+        XCTAssertEqual(failure.headline, "No Mac release on this channel yet")
+      }
+
+      // Switching back to Nightly clears the refusal and produces a plan.
+      preference.select(.testing)
+      XCTAssertEqual(preference.resolve(descriptorDefault: .testing), .testing)
+      let nightly = InstallerSession(
+        environment: InstallerSimulationEnvironment(
+          scenario: .success, channel: .testing, delay: .zero))
+      await nightly.inspect()
+      await nightly.continueToPlan()
+      nightly.continueToPlanReview()
+      guard case .planReview = nightly.phase else {
+        return XCTFail("Expected plan review after switching back to Nightly")
+      }
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true,
+          sessionCanChangeChannel: nightly.canChangeChannel,
+          installationStarted: nightly.hasExecutionStarted || nightly.isExecuting,
+          recoveryActive: nightly.recoveryAccount != nil,
+          editingOrPromptActive: nightly.isEditingSize
+            || nightly.credentialSheet.context != nil))
     }
   }
 #endif

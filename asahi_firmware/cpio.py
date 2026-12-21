@@ -6,7 +6,7 @@ class CPIO:
     FILE = 0o100644
 
     def __init__(self, filename):
-        self.fd = open(filename, "wb")
+        self.fd = open(filename, "wb", buffering=1 << 20)
         self.closed = False
         self.dirs = set()
         self.inode = 1

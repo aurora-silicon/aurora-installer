@@ -38,6 +38,19 @@
     var openFAT:
       @Sendable (_ device: String, _ blockSize: Int, _ size: UInt64) throws ->
         any RemovalFileReading = { try RemovalFATVolume.rawDevice($0, blockSize: $1, size: $2) }
+    /// Reads a Linux partition's primary Btrfs superblock from its raw device.
+    var readBtrfsSuperblock: @Sendable (RemovalPartition) -> NativeBtrfsSuperblock? = {
+      NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
+    }
+
+    /// Keeps the last snapshot while nothing could have changed the disk
+    /// (see `DiskLayoutCache`). Nil reads the layout every time, as removal
+    /// does.
+    var layoutCache: DiskLayoutCache?
+
+    func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? {
+      readBtrfsSuperblock(partition)
+    }
 
     func snapshot() throws -> RemovalSnapshot {
       try snapshot(maximumPartitions: 32)
@@ -46,51 +59,116 @@
     /// Native installation inspection uses the same neutral disk graph without
     /// imposing the removal workflow's small, deliberately bounded layout.
     func snapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
-      let target = try targetType().lowercased()
-      let root = try plist(["info", "-plist", "/"])
-      guard root["Internal"] as? Bool == true,
+      if let layoutCache,
+        let kept = layoutCache.snapshot(maximumPartitions: maximumPartitions)
+      {
+        InstallerLog.record(
+          .debug, source: "diskutil",
+          "Disk layout unchanged since it was read "
+            + InstallerLog.duration(nanoseconds: kept.age) + " ago; no disk changed since")
+        return kept.snapshot
+      }
+      let token = layoutCache?.begin()
+      let snapshot: RemovalSnapshot
+      do {
+        snapshot = try readSnapshot(maximumPartitions: maximumPartitions)
+      } catch {
+        // A read that fails, fresh or not, says the kept layout can no longer
+        // be trusted: forget it, and keep no read that started before.
+        layoutCache?.invalidate()
+        throw error
+      }
+      layoutCache?.keep(snapshot, maximumPartitions: maximumPartitions, since: token)
+      return snapshot
+    }
+
+    private func readSnapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
+      _ = try targetType().lowercased()
+      // The queries below run on other threads, which don't inherit the
+      // task's log; each takes it along so every query is recorded.
+      let log = InstallerLog.carried()
+      // Wave 1: root volume info, internal physical disk listing, and both
+      // APFS listings are independent read-only queries.
+      let initial = ParallelReads(count: 4)
+      DispatchQueue.concurrentPerform(iterations: 4) { index in
+        initial.set(
+          index,
+          Result { () throws -> Any in
+            try log.run { () throws -> Any in
+              switch index {
+              case 0: return try plist(["info", "-plist", "/"])
+              case 1: return try plist(["list", "-plist", "internal", "physical"])
+              case 2: return try volumeGroups()
+              default: return try plist(["apfs", "list", "-plist"])
+              }
+            }
+          })
+      }
+      guard let root = try initial.value(0) as? [String: Any],
+        root["Internal"] as? Bool == true,
         let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
         let store = stores.first?["APFSPhysicalStore"] as? String,
         let rootReference = root["APFSContainerReference"] as? String
       else { throw invalid() }
-      let physical = try plist(["info", "-plist", store])
-      let disk = try string(physical, "ParentWholeDisk")
-      let diskInfo = try plist(["info", "-plist", disk])
-      guard diskInfo["Internal"] as? Bool == true,
+      // Apple NVMe disks can report VirtualOrPhysical=Unknown in `info`.
+      // Require membership in diskutil's independent internal/physical listing;
+      // never infer that Unknown alone means a physical disk.
+      guard let list = try initial.value(1) as? [String: Any],
+        let whole = list["AllDisksAndPartitions"] as? [[String: Any]]
+      else { throw invalid() }
+      let matchingEntries = whole.filter { candidate in
+        (candidate["Partitions"] as? [[String: Any]] ?? []).contains {
+          $0["DeviceIdentifier"] as? String == store
+        }
+      }
+      guard matchingEntries.count == 1, let entry = matchingEntries.first else { throw invalid() }
+      let disk = try string(entry, "DeviceIdentifier")
+      guard whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
+        entry["Content"] as? String == "GUID_partition_scheme",
+        let records = entry["Partitions"] as? [[String: Any]], records.count <= maximumPartitions
+      else { throw invalid() }
+      let identifiers = try records.map { try string($0, "DeviceIdentifier") }
+      let storeMatches = identifiers.indices.filter { identifiers[$0] == store }
+      guard Set(identifiers).count == identifiers.count,
+        storeMatches.count == 1, let storeIndex = storeMatches.first
+      else { throw invalid() }
+      // Wave 2: whole-disk info and each partition's info (including the root
+      // APFS physical store, queried once instead of twice) are independent.
+      let diskIndex = identifiers.count
+      let reads = ParallelReads(count: identifiers.count + 1)
+      DispatchQueue.concurrentPerform(iterations: identifiers.count + 1) { index in
+        reads.set(
+          index,
+          Result { () throws -> Any in
+            try log.run { () throws -> Any in
+              if index == diskIndex {
+                return try plist(["info", "-plist", disk])
+              }
+              return try plist(["info", "-plist", identifiers[index]])
+            }
+          })
+      }
+      guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
+        try string(diskInfo, "DeviceIdentifier") == disk,
+        try number(diskInfo, "Size") == number(entry, "Size"),
+        diskInfo["Internal"] as? Bool == true,
         diskInfo["WholeDisk"] as? Bool == true,
         ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
         diskInfo["Content"] as? String == "GUID_partition_scheme"
       else { throw invalid() }
-      // Apple NVMe disks can report VirtualOrPhysical=Unknown in `info`.
-      // Require membership in diskutil's independent internal/physical listing;
-      // never infer that Unknown alone means a physical disk.
-      let list = try plist(["list", "-plist", "internal", "physical"])
-      guard let whole = list["AllDisksAndPartitions"] as? [[String: Any]],
-        whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
-        let entry = whole.first(where: { $0["DeviceIdentifier"] as? String == disk }),
-        entry["Content"] as? String == "GUID_partition_scheme",
-        let records = entry["Partitions"] as? [[String: Any]], records.count <= maximumPartitions
+      guard let physical = try reads.value(storeIndex) as? [String: Any],
+        try string(physical, "ParentWholeDisk") == disk
       else { throw invalid() }
-      // Each partition's record and the two APFS listings are independent
-      // reads, so they run in parallel instead of one by one.
-      let identifiers = try records.map { try string($0, "DeviceIdentifier") }
-      let groupsIndex = identifiers.count
-      let apfsIndex = identifiers.count + 1
-      let reads = ParallelReads(count: identifiers.count + 2)
-      DispatchQueue.concurrentPerform(iterations: identifiers.count + 2) { index in
-        reads.set(
-          index,
-          Result { () throws -> Any in
-            switch index {
-            case groupsIndex: return try volumeGroups()
-            case apfsIndex: return try plist(["apfs", "list", "-plist"])
-            default: return try plist(["info", "-plist", identifiers[index]])
-            }
-          })
-      }
       let parts = try records.indices.map { index -> RemovalPartition in
         guard let info = try reads.value(index) as? [String: Any] else { throw invalid() }
-        guard try string(info, "ParentWholeDisk") == disk else { throw invalid() }
+        // A BSD name may have been reassigned between list and info.
+        let listed = records[index]
+        guard try string(info, "ParentWholeDisk") == disk,
+          try string(info, "DeviceIdentifier") == identifiers[index],
+          try uuid(info, "DiskUUID") == uuid(listed, "DiskUUID"),
+          try string(info, "Content") == string(listed, "Content"),
+          try number(info, "Size") == number(listed, "Size")
+        else { throw invalid() }
         let offset = try number(info, "PartitionMapPartitionOffset")
         let size = try number(info, "Size")
         guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
@@ -99,8 +177,12 @@
           type: try string(info, "Content"), offset: offset, size: size,
           name: info["VolumeName"] as? String ?? "")
       }.sorted { $0.offset < $1.offset }
-      guard let groups = try reads.value(groupsIndex) as? [String: String],
-        let apfs = try reads.value(apfsIndex) as? [String: Any],
+      guard Set(parts.map(\.uuid)).count == parts.count,
+        try parts.last?.end ?? 0 <= number(diskInfo, "Size"),
+        zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset })
+      else { throw invalid() }
+      guard let groups = try initial.value(2) as? [String: String],
+        let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
       else { throw invalid() }
       var containers = [RemovalContainer]()
@@ -177,7 +259,8 @@
         (
           try tree.exists("Library"),
           try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20)
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+            limit: RemovalEvidence.maximumStubBootObjectBytes)
         )
       }
       return RemovalEvidence(
@@ -404,6 +487,8 @@
       defer { output.cancel() }
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
+      let change = DiskLayoutCache.shared.starting(executable, arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin(executable, arguments, secrets: [secret, input])
       do { try process.run() } catch {
         log?.failed("Couldn't start")
@@ -458,12 +543,16 @@
       let info = try plist(["info", "-plist", part.identifier])
       guard try string(info, "DeviceIdentifier") == part.identifier,
         try uuid(info, "DiskUUID") == part.uuid, try string(info, "ParentWholeDisk") == disk,
+        try string(info, "Content") == part.type,
         try number(info, "PartitionMapPartitionOffset") == part.offset,
         try number(info, "Size") == part.size
       else { throw RemovalFailure(message: "The disk identity changed. Removal stopped.") }
     }
 
-    private func mutate(_ arguments: [String]) throws { _ = try run(arguments) }
+    private func mutate(_ arguments: [String]) throws {
+      try Task.checkCancellation()
+      _ = try run(arguments)
+    }
     private func plist(_ arguments: [String]) throws -> [String: Any] {
       guard
         let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)
@@ -492,8 +581,13 @@
     /// Runs a fixed tool. With `timeout`, a tool that hasn't finished in that
     /// many seconds is stopped and removal refuses, rather than waiting on a
     /// disk service that stopped answering. A failure quotes the tool's last
-    /// line of standard error.
-    static func systemRun(_ executable: String, _ arguments: [String], timeout: Int? = nil)
+    /// line of standard error. When `onOutputLine` is provided, each non-empty
+    /// trimmed line of standard output (split on `\n` and `\r`) is delivered
+    /// incrementally while the tool runs.
+    static func systemRun(
+      _ executable: String, _ arguments: [String], timeout: Int? = nil,
+      onOutputLine: (@Sendable (String) -> Void)? = nil
+    )
       throws -> Data
     {
       let limit = 8 * 1_024 * 1_024
@@ -506,7 +600,7 @@
       process.standardOutput = outputPipe
       process.standardError = errorPipe
       process.standardInput = FileHandle.nullDevice
-      let output = BoundedStandardErrorCollector(limit: limit)
+      let output = BoundedStandardErrorCollector(limit: limit, onLine: onOutputLine)
       let errors = BoundedStandardErrorCollector(limit: 16_384)
       do {
         try output.start(reading: outputPipe.fileHandleForReading)
@@ -520,6 +614,8 @@
       }
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
+      let change = DiskLayoutCache.shared.starting(executable, arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin(executable, arguments)
       do { try process.run() } catch {
         log?.failed("Couldn't start")
@@ -558,11 +654,15 @@
       var template = Array(
         FileManager.default.temporaryDirectory.appendingPathComponent("aurora-removal-XXXXXX")
           .path.utf8CString)
-      guard let created = mkdtemp(&template) else {
+      let path: String? = template.withUnsafeMutableBufferPointer { buffer in
+        guard let base = buffer.baseAddress, let created = mkdtemp(base) else { return nil }
+        return String(cString: created)
+      }
+      guard let path, !path.isEmpty else {
         throw RemovalFailure(
           message: "A private folder for checking the installation couldn’t be made.")
       }
-      return URL(fileURLWithPath: String(cString: created), isDirectory: true)
+      return URL(fileURLWithPath: path, isDirectory: true)
     }
     private func string(_ value: [String: Any], _ key: String) throws -> String {
       guard let result = value[key] as? String, !result.isEmpty else { throw invalid() }
@@ -631,6 +731,10 @@
     }
 
     func read(_ components: [String], limit: Int) throws -> Data? {
+      try read(components, limit: limit, allowPermissionDenied: false)
+    }
+
+    func read(_ components: [String], limit: Int, allowPermissionDenied: Bool) throws -> Data? {
       let path = components.joined(separator: "/")
       var directory = dup(root)
       guard directory >= 0 else { throw Self.failure(path) }
@@ -640,7 +744,11 @@
         let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? 0 : O_DIRECTORY)
         let next = openat(directory, component, flags)
         if next < 0 {
-          if errno == ENOENT { return nil }
+          if errno == ENOENT || (allowPermissionDenied && errno == EACCES) { return nil }
+          if errno == EACCES {
+            throw RemovalFailure(
+              message: "\(path) couldn’t be read safely.", permissionDenied: true)
+          }
           throw Self.failure(path)
         }
         var info = stat()
@@ -658,6 +766,7 @@
         defer { close(next) }
         guard info.st_size >= 0, info.st_size <= off_t(limit) else { throw Self.failure(path) }
         var data = Data()
+        if info.st_size > 0 { data.reserveCapacity(Int(info.st_size)) }
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while true {
           let count = Darwin.read(next, &buffer, buffer.count)
