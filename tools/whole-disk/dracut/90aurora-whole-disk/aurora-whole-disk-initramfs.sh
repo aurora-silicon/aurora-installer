@@ -6,9 +6,9 @@
 aurora_whole_disk_initramfs() {
   local rc line
   [[ ! -e /run/aurora-whole-disk/initramfs-ran ]] || return 0
-  # A real attempt is not repeated at pre-mount. A non-fatal failure clears
-  # the active attempt marker so the booted fallback can count it; rc 5 means
-  # the ESP was not visible yet, so pre-mount gets one retry.
+  # A real attempt is not repeated at pre-mount. A clean failure clears the
+  # active attempt marker so the booted fallback can count it; rc 5 means the
+  # ESP was not visible yet, so pre-mount gets one retry.
   [[ ! -e /run/aurora-whole-disk/initramfs-attempted ]] || return 0
   [[ ! -e /run/aurora-whole-disk/initramfs-hook-ran ]] || return 0
   # The pre-mount hook is too late for LUKS: cryptsetup can start at coldplug.
@@ -21,7 +21,11 @@ aurora_whole_disk_initramfs() {
   : > /run/aurora-whole-disk/initramfs-hook-ran
   LC_ALL=C PYTHONUNBUFFERED=1 /usr/bin/aurora-whole-disk initramfs --yes 2>&1 |
     while IFS= read -r line || [[ -n $line ]]; do
-      printf '%s\n' "$line"
+      if [[ -w /dev/console ]]; then
+        printf '%s\n' "$line" >/dev/console
+      else
+        printf '%s\n' "$line"
+      fi
       if [[ -w /dev/kmsg ]]; then
         printf '<6>aurora-whole-disk: %s\n' "$line" 2>/dev/null >/dev/kmsg || :
       fi
