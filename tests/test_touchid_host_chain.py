@@ -6,6 +6,7 @@ chain's subject and issuer names. No Apple-issued certificate is used.
 """
 import base64
 import importlib.util
+import json
 import os
 import pathlib
 import plistlib
@@ -377,6 +378,41 @@ class ToolTest(unittest.TestCase):
         for chosen in (str(self.esp).upper().encode() + b"\0", self.esp.bytes):
             self.assertEqual(tool.internal_isc(rows, chosen),
                              (self.isc["name"], self.isc["partuuid"]))
+
+    def test_boot_partition_name_prefers_aurora_and_keeps_the_legacy_alias(self):
+        legacy = uuid.uuid4()
+        rows = {"blockdevices": [self.boot, self.isc]}
+        with tempfile.TemporaryDirectory() as d:
+            chosen = pathlib.Path(d)
+            aurora = chosen / "aurora,efi-system-partition"
+            asahi = chosen / "asahi,efi-system-partition"
+            with mock.patch.object(tool, "CHOSEN", chosen), \
+                    mock.patch.object(tool, "read_command",
+                                      return_value=json.dumps(rows).encode()), \
+                    mock.patch.object(tool, "verify_internal"):
+                # Neither name: a refusal with a reason, not a missing file.
+                with self.assertRaises(tool.Refused):
+                    tool.live_partition()
+                # The current name alone is enough.
+                aurora.write_bytes(str(self.esp).encode() + b"\0")
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # It wins over the alias when both are there.
+                asahi.write_bytes(str(legacy).encode() + b"\0")
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # A malformed current name does not hide a usable alias.
+                aurora.write_bytes(b"not-a-uuid\0")
+                asahi.write_bytes(self.esp.bytes)
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # The alias alone still works.
+                aurora.unlink()
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                asahi.write_bytes(b"not-a-uuid\0")
+                with self.assertRaises(tool.Refused):
+                    tool.live_partition()
 
     def test_internal_controller_and_device_number(self):
         with tempfile.TemporaryDirectory() as directory:
