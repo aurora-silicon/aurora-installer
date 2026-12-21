@@ -45,6 +45,20 @@
         await session.install(into: shrink.target)
         session.continueToPlanReview()
         save(await page(session, selection), "shrink-macos-size")
+        for dark in [false, true] {
+          let review = await render(
+            OnePageInstallerView(
+              renderingSession: session, selection: selection, showsReview: true), dark: dark)
+          save(review, dark ? "ready-to-install-dark" : "ready-to-install")
+          if case .planReview(let plan, _) = session.phase,
+            let preview = session.installStatsPreview(for: plan)
+          {
+            let sheet = InstallStatsSheet(preview: preview, system: "Fedora", onDone: {})
+            save(
+              await composite(page: review, sheet: render(sheet, size: nil, dark: dark)),
+              dark ? "install-statistics-dark" : "install-statistics")
+          }
+        }
         session.setAcknowledged(true)
         session.approve()
         if case .awaitingInstall(let plan, _, _) = session.phase {

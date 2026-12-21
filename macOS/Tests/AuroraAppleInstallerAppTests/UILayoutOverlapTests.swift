@@ -228,7 +228,9 @@
                     encryption: .constant(target.encryptsByDefault),
                     encryptionEnabled: true, developerMode: dev,
                     onChangeSystem: flavour.allowsDistributionPicker ? {} : nil,
-                    onChangeSpace: {}
+                    onChangeSpace: {},
+                    installStats: InstallStatsChoice(
+                      isOn: .constant(false), enabled: true, preview: "{}", system: nil)
                   ) {
                     EmptyView()
                   }
