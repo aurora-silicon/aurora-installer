@@ -79,6 +79,7 @@
     private var generation: UInt64 = 0
     private var changesRunning = 0
     private var entry: Entry?
+    private var guess: (disk: String, partitions: [String])?
     private(set) var hits = 0
     private(set) var reads = 0
 
@@ -131,6 +132,22 @@
           snapshot: snapshot, maximumPartitions: maximumPartitions,
           generation: generation, readAt: token.startedAt)
       }
+    }
+
+    /// The whole disk and the partitions the last complete read listed, in
+    /// listing order. A read asks for each of their details at the same time
+    /// as it lists the disk, instead of after; it uses those answers only when
+    /// its own listing names exactly this disk and these partitions, and asks
+    /// again otherwise. So this is only a guess about which queries to start
+    /// early: it never stands in for a query, and nothing changes it but a
+    /// read that completed.
+    func layoutGuess() -> (disk: String, partitions: [String])? {
+      lock.withLock { guess }
+    }
+
+    /// Records what a complete read listed, for `layoutGuess`.
+    func remember(disk: String, partitions: [String]) {
+      lock.withLock { guess = (disk, partitions) }
     }
 
     /// Forgets the kept snapshot.
