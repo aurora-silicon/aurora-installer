@@ -170,9 +170,9 @@
 
       // Combined with post-reboot ESP FAT label discovery.
       var renumberedWithLabel = renumbered
-      renumberedWithLabel.partitions[1] = RemovalPartition(
-        identifier: renumbered.partitions[1].identifier, uuid: espUUID, type: "EFI",
-        offset: renumbered.partitions[1].offset, size: renumbered.partitions[1].size,
+      renumberedWithLabel.partitions[2] = RemovalPartition(
+        identifier: renumbered.partitions[2].identifier, uuid: espUUID, type: "EFI",
+        offset: renumbered.partitions[2].offset, size: renumbered.partitions[2].size,
         name: "EFI - ARCH")
       XCTAssertTrue(
         NativeESPLabelAdmission.matches(

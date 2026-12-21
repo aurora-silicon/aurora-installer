@@ -195,19 +195,26 @@
     {
       let fixture = try NativeRecoveryHandoffFixture()
       defer { fixture.remove() }
-      // Give metadata a default_os_name so NativeHandoffEvidence computes espLabel ("EFI - FEDOR").
-      var metadataObject =
-        try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.package.metadataURL))
-        as! [String: Any]
+      // Give metadata a default_os_name so NativeHandoffEvidence computes espLabel
+      // ("EFI - FEDOR"), and update the journal's metadata_digest to match.
+      let oldMetadata = try Data(contentsOf: fixture.package.metadataURL)
+      var metadataObject = try JSONSerialization.jsonObject(with: oldMetadata) as! [String: Any]
       var osList = metadataObject["os_list"] as! [[String: Any]]
       osList[0]["default_os_name"] = "Fedora"
       metadataObject["os_list"] = osList
+      let updatedMetadata = try JSONSerialization.data(
+        withJSONObject: metadataObject, options: [.sortedKeys])
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o600], ofItemAtPath: fixture.package.metadataURL.path)
-      try JSONSerialization.data(withJSONObject: metadataObject, options: [.sortedKeys]).write(
-        to: fixture.package.metadataURL)
+      try updatedMetadata.write(to: fixture.package.metadataURL)
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o400], ofItemAtPath: fixture.package.metadataURL.path)
+      let oldMetaDigest = SHA256Digest(hashing: oldMetadata).rawValue
+      let newMetaDigest = SHA256Digest(hashing: updatedMetadata).rawValue
+      let journal = try String(contentsOf: fixture.journalURL, encoding: .utf8)
+      XCTAssertTrue(journal.contains(oldMetaDigest))
+      try journal.replacingOccurrences(of: oldMetaDigest, with: newMetaDigest).write(
+        to: fixture.journalURL, atomically: false, encoding: .utf8)
 
       // Simulate reboot renumbering synthesized APFS containers (disk4/disk8 -> disk5/disk2)
       // while the recorded journal evidence still carries disk8s1, and ESP FAT label appearing
@@ -238,6 +245,14 @@
               uuid: vol.uuid, name: vol.name, roles: vol.roles, group: vol.group, identifier: id)
           }),
       ]
+      if let espIndex = fixture.diskSnapshot.partitions.firstIndex(where: {
+        $0.type == "EFI" && $0.identifier == "disk0s5"
+      }) {
+        let esp = fixture.diskSnapshot.partitions[espIndex]
+        fixture.diskSnapshot.partitions[espIndex] = RemovalPartition(
+          identifier: esp.identifier, uuid: esp.uuid, type: esp.type,
+          offset: esp.offset, size: esp.size, name: "")
+      }
       fixture.espNameAfterFirstSnapshot = "EFI - FEDOR"
 
       let transcript = try await fixture.executor().execute(
