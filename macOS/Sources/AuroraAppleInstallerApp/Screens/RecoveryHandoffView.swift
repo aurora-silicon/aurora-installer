@@ -107,6 +107,8 @@ struct RecoveryHandoffView: View {
         HStack(alignment: .top, spacing: Space.xxl) {
           art
             .reportingFrame("handoff-art", to: onLayoutFrame)
+            // Outermost, or the row splits its width evenly.
+            .layoutPriority(1)
           instructions
             .reportingFrame("handoff-steps", to: onLayoutFrame)
         }
@@ -190,7 +192,6 @@ struct RecoveryHandoffView: View {
               ? flavour.palette.strongBorder.color : flavour.palette.border.color,
             lineWidth: contrast == .increased ? 1.5 : 1)
       )
-      .layoutPriority(1)
   }
 
   private var instructions: some View {
@@ -232,7 +233,7 @@ struct RecoveryHandoffView: View {
   static let dialogBottom = Space.xxl * 3
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
-  static let dialogRoom: CGFloat = 152
+  static let dialogRoom: CGFloat = 172
   /// The dialog's width. The window is never narrower than 800.
   static let dialogWidth: CGFloat = 460
   /// The room inside the dialog's edge, all round.

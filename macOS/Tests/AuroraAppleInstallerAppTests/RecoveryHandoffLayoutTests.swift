@@ -74,6 +74,9 @@
             dialog.maxY + Space.l, note.minY, "the dialog meets the footer: \(label)")
           // The picture keeps a useful size and the steps stay on the page.
           XCTAssertGreaterThanOrEqual(art.width, 220, "the art is too small: \(label)")
+          if size.height >= 680 {
+            XCTAssertGreaterThanOrEqual(art.width, 400, "the art shrank: \(label)")
+          }
           XCTAssertGreaterThan(art.minY, 100, "the art meets the step bar: \(label)")
           XCTAssertGreaterThan(steps.minY, 100, "the steps meet the step bar: \(label)")
           // The dialog's words keep their padding inside it.
