@@ -113,6 +113,10 @@ xcrun swiftc Sources/Account/AuraStage1.swift Tools/ExecuteWindowTool.swift -o a
 ./aura-execute-window macho/aura-boot.macho
 ```
 
+## Timing log
+
+Recovery records where its step spends time, in the macOS installer's `performance: phase=<name> wall_ns=<ns> completed=<bool>` form: how long recoveryOS ran before the app started (`event=launch since_boot_s=`), the launch checks, the wait for Install, each setup phase (`environment_check`, `owner_check`, `verify_files`, `expand_stage1`, `kmutil_inspect`, `stage_stage1`, `authorize_policy`, `install_bundle`, `verify_bundle`, `enroll_kmutil`, `finalize`), the wait for Restart and the restart request. The lines go into the Installer Log at debug level, into `Aurora/Recovery/State/timing.log` on the stub, and into `aurora/logs/recovery-timing.log` on the startup partition, which Linux can read without APFS. They hold phase names, durations and UTC times only, never command output, names or identifiers. The file keeps earlier sessions up to 64 KiB. Saving is best effort and never stops setup.
+
 ## Validation and limits
 
 The strict configuration fixture, original enrollment/owner/boot-selection fixtures, native prompt fixture, Python staging/checksum/target-identity fixtures and source formatting are tested. `swift test` runs window-level state tests against the preview build's simulated flow: waiting buttons, the password prompt with a passing, failing or owner-changing repeated check, tool-preparation failures and the Installer Log window. The Recovery CI workflow runs these, the builds and strict lint on pull requests and pushes to main that touch Recovery. Both real and preview builds compile and pass signing and localized-name checks. The normal-macOS CLI rejection is tested. These are build and fixture results, not a completed fresh-install or Recovery boot qualification.

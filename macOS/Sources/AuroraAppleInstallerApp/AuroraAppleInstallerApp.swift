@@ -167,22 +167,34 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
   /// The one instance logs into the shared store, and the live installer
   /// also appends to the person's log file. Simulations stay in memory, so a
   /// rehearsal never reads as a real installation.
-  private func startInstallerLog() {
-    let store = InstallerLogStore.shared
-    InstallerLog.setProcessBuffer(store.buffer)
-    let simulated =
-      ProcessInfo.processInfo.arguments.contains("--simulate")
-      || ProcessInfo.processInfo.arguments.contains(where: {
+  private static var isSimulatedLaunch: Bool {
+    let args = ProcessInfo.processInfo.arguments
+    return args.contains("--simulate")
+      || args.contains(where: {
         $0.hasPrefix("--preview-screen=") || $0.hasPrefix("--render-flow=")
+          || $0.hasPrefix("--snapshot=")
       })
       || Bundle.main.object(forInfoDictionaryKey: "AuroraPreviewOnly") as? Bool == true
       || Playground.isSimulating
+      || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+  }
+
+  private func startInstallerLog() {
+    let store = InstallerLogStore.shared
+    InstallerLog.setProcessBuffer(store.buffer)
+    let simulated = Self.isSimulatedLaunch
     if !simulated, let directory = InstallerLogFile.defaultDirectory() {
       store.persist(to: InstallerLogFile(directory: directory))
     }
     InstallerLog.progress(
       "\(InstallerProductIdentity.appName) \(InstallerVersion.current().map { "\($0)" } ?? "") "
         + "started" + (simulated ? " (simulation; nothing is saved to disk)" : ""))
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    if !Self.isSimulatedLaunch {
+      StubPrefetchOrchestrator.shared.cancelForQuit()
+    }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -207,6 +219,10 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     // next login, so someone rebooting from Aurora into macOS met the
     // installer again. Opt out for good.
     NSApp.disableRelaunchOnLogin()
+    if !Self.isSimulatedLaunch {
+      StubPrefetchOrchestrator.shared.beginForHost(
+        hasDevOverride: DeveloperMode.shared.requestedStubVersion != nil)
+    }
     #if DEBUG
       if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--render-flow=") }) {
         // Offscreen only: no installer window is shown while it renders.
@@ -454,6 +470,9 @@ struct AuroraAppleInstallerApp: App {
         backend: developerBackend,
         onContinue: { request in
           stubOverride = DeveloperMode.shared.stubOverride
+          if stubOverride != nil {
+            StubPrefetchOrchestrator.shared.cancelAndDiscard()
+          }
           if request.mode.choosesDistribution && InstallerFlavour.current.allowsDistributionPicker {
             developerChoosesDistribution = true
           } else {
@@ -473,6 +492,7 @@ struct AuroraAppleInstallerApp: App {
       AuroraWelcomeView(
         selection: $selection, device: .inspect(isSimulation: isSimulation),
         channel: selectedChannel,
+        availability: isSimulation ? nil : selectedChannel.flatMap { menuAvailability[$0] },
         distributions: InstallerFlavour.current.offered(
           from: Self.installable(DeveloperMode.distributions(isOn: developerMode)))
       ) {
@@ -536,6 +556,9 @@ struct AuroraAppleInstallerApp: App {
   /// catalog. `nil` while that catalog is read, or when the bundle has no
   /// release descriptor for the profile.
   @State private var channel: ReleaseChannel?
+  /// What each channel offers the selected profile on this Mac while the
+  /// person is still choosing; a session reads its own. `nil` while it is read.
+  @State private var chooserReport: ReleaseChannelReport?
 
   var body: some Scene {
     WindowGroup(PlainLanguage.windowTitle) {
@@ -562,10 +585,15 @@ struct AuroraAppleInstallerApp: App {
         guard !isSimulation else { return }
         // Another profile's channel says nothing about this one.
         channel = nil
+        chooserReport = nil
         let decided = await LiveInstallerEnvironment.releaseChannel(for: selection)
         // A newer selection's check replaces this one.
         guard !Task.isCancelled else { return }
         channel = decided
+        // Read even if the person has gone on, so Back finds it.
+        let report = await LiveInstallerEnvironment.channelReport(for: selection)
+        guard !Task.isCancelled else { return }
+        chooserReport = report
       }
       .task {
         guard !isSimulation, !checkedPendingInstallation else { return }
@@ -705,7 +733,7 @@ struct AuroraAppleInstallerApp: App {
           ForEach(
             DeveloperMode.menuChannels(isOn: developerMode, inUse: shownChannel), id: \.self
           ) { option in
-            let availability = liveSession?.channelAvailability[option]
+            let availability = menuAvailability[option]
             Toggle(
               PlainLanguage.channelMenuItem(option, availability: availability),
               isOn: channelBinding(option)
@@ -717,6 +745,10 @@ struct AuroraAppleInstallerApp: App {
           .disabled(channelMenuLockReason != nil)
           Divider()
           Button(PlainLanguage.channelMenuCheckAgain) {
+            if choosingSystem {
+              checkChooserChannelsAgain()
+              return
+            }
             guard let session = liveSession else { return }
             let profileID = selection.profileID
             Task {
@@ -729,6 +761,7 @@ struct AuroraAppleInstallerApp: App {
                   await session.refreshChannelAvailability()
                   return session.edgeCheck
                 },
+                beta: { session.channelAvailability[.rc] },
                 isCurrent: { selection.profileID == profileID && liveSession === session })
               if let decided { channel = decided }
             }
@@ -789,6 +822,31 @@ struct AuroraAppleInstallerApp: App {
     liveSession?.existingInstallationChannel ?? channel
   }
 
+  /// What the menu says each channel offers: the chooser's own read before a
+  /// session exists, then the session's.
+  private var menuAvailability: [ReleaseChannel: ReleaseChannelAvailability] {
+    choosingSystem
+      ? chooserReport?.availability ?? [:] : liveSession?.channelAvailability ?? [:]
+  }
+
+  /// Check Channels Again on the Choose page, where there is no session yet.
+  private func checkChooserChannelsAgain() {
+    let choice = selection
+    Task {
+      let decided = await ReleaseChannelPreference().checkAgain(
+        profileID: choice.profileID,
+        read: {
+          let report = await LiveInstallerEnvironment.channelReport(for: choice)
+          guard selection.profileID == choice.profileID else { return nil }
+          chooserReport = report
+          return report.edge
+        },
+        beta: { chooserReport?.availability[.rc] },
+        isCurrent: { selection.profileID == choice.profileID && choosingSystem })
+      if let decided { channel = decided }
+    }
+  }
+
   /// Plain-English explanation whenever the Release channel menu is locked,
   /// or `nil` when channels can be chosen.
   private var channelMenuLockReason: String? {
@@ -845,6 +903,9 @@ struct AuroraAppleInstallerApp: App {
     guard !on else { return }
     let usedStubOverride = stubOverride != nil
     stubOverride = nil
+    if usedStubOverride && !isSimulation {
+      StubPrefetchOrchestrator.shared.beginForHost(hasDevOverride: false)
+    }
     let preference = ReleaseChannelPreference()
     let usedDeveloperChannel = channel.map(DeveloperMode.isDeveloperChannel) ?? false
     preference.select(DeveloperMode.choiceAfterLeaving(preference.stored))
@@ -866,10 +927,9 @@ struct AuroraAppleInstallerApp: App {
       get: { shownChannel == option },
       set: { isOn in
         guard isOn, option != shownChannel,
-          liveSession?.canChangeChannel == true && !isSimulation,
+          channelMenuLockReason == nil,
           PlainLanguage.channelMenuItemEnabled(
-            option, selected: shownChannel,
-            availability: liveSession?.channelAvailability[option])
+            option, selected: shownChannel, availability: menuAvailability[option])
         else {
           return
         }

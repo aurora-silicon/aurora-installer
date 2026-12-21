@@ -378,11 +378,16 @@
     }
 
     func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      // The Choose page has no session yet and needs none.
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil))
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
-          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
-        "Choose a distribution first to pick a channel")
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: nil),
+        "Checking this Mac and available channels…")
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
@@ -430,6 +435,27 @@
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
           isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testTheChoosePageSaysWhenAChannelHasNoBuild() {
+      func line(_ availability: ReleaseChannelAvailability?) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          .edge, of: "Debian Testing", desktop: "GNOME", availability: availability)
+      }
+      XCTAssertEqual(
+        line(.notPublished),
+        "Edge has no build of Debian Testing with GNOME yet. Choose another channel from the Release channel menu."
+      )
+      XCTAssertEqual(line(.noRelease), line(.notPublished))
+      XCTAssertEqual(
+        line(.modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
+        "Edge has no build of Debian Testing with GNOME for this Mac yet. Choose another channel from the Release channel menu."
+      )
+      // Unknown is not "no build".
+      XCTAssertNil(line(nil))
+      XCTAssertNil(line(.available))
+      XCTAssertNil(line(.checkFailed(.network)))
+      XCTAssertNil(line(.checkFailed(.verification)))
     }
 
     func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
@@ -1102,6 +1128,74 @@
       )
     }
 
+    func testRecoveryTargetDetailIsTheSizeAloneWhenTheNameIsUnique() {
+      let gb: UInt64 = 1_000_000_000
+      let disks = [
+        PlainLanguage.StartupDiskName(name: "Macintosh HD", bytes: 500 * gb),
+        PlainLanguage.StartupDiskName(name: "Aurora Fedora Remix", bytes: 80 * gb),
+      ]
+      let detail = PlainLanguage.recoveryTargetDetail(
+        volumeName: "Aurora, based on Debian testing", bytes: 236 * gb,
+        groupUUID: "1b7dc7df-0000-4000-8000-000000000000", startupDisks: disks)
+      XCTAssertEqual(detail, "236 GB")
+      let name = PlainLanguage.recoveryTargetLabel(
+        volumeName: "Aurora, based on Debian testing", targetDetail: detail)
+      XCTAssertEqual(name, "Aurora, based on Debian testing (236 GB)")
+      XCTAssertEqual(
+        PlainLanguage.recoverySteps(
+          for: ["authenticateMachineOwner"], volumeName: "Aurora, based on Debian testing",
+          targetDetail: detail
+        ).last?.detail,
+        "Choose Aurora, based on Debian testing (236 GB), then Finish Installation, and sign in with your macOS account."
+      )
+      // The same name at another size is told apart by its size.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 120 * gb, groupUUID: "791572EA-1",
+          startupDisks: disks),
+        "120 GB")
+      // A disk read after the target was made lists the target itself once.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: "791572EA-1",
+          startupDisks: disks, listsTarget: true),
+        "80 GB")
+      XCTAssertNil(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora", bytes: nil, groupUUID: "791572EA-1", startupDisks: disks))
+    }
+
+    func testRecoveryTargetDetailAddsTheShortIDOnlyForATwinNameAndSize() {
+      let gb: UInt64 = 1_000_000_000
+      let twin = [
+        PlainLanguage.StartupDiskName(name: "Macintosh HD", bytes: 500 * gb),
+        PlainLanguage.StartupDiskName(name: "aurora fedora remix ", bytes: 80 * gb),
+      ]
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb,
+          groupUUID: "791572ea-aaaa-4000-8000-000000000000", startupDisks: twin),
+        "80 GB · ID 791572EA")
+      // Read after the target was made: the target and its twin.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: "791572EA-1",
+          startupDisks: twin + [.init(name: "Aurora Fedora Remix", bytes: 80 * gb)],
+          listsTarget: true),
+        "80 GB · ID 791572EA")
+      // Without a known size, a twin name alone is ambiguous.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: nil, groupUUID: "791572EA-1",
+          startupDisks: twin),
+        "ID 791572EA")
+      // No ID is known: the size is all there is to say.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: nil, startupDisks: twin),
+        "80 GB")
+    }
+
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {
       let errors: [any Error] = [
         EngineXPCSubmissionError.machineOwnerCredentialsRejected,
@@ -1267,6 +1361,20 @@
       XCTAssertEqual(PlainLanguage.bytes(137_438_953_472), "137 GB")
       XCTAssertEqual(PlainLanguage.bytes(18_400_000), "18 MB")
       XCTAssertEqual(PlainLanguage.bytes(512), "512 bytes")
+    }
+
+    func testDownloadProgressKeepsOneDecimalAndNeverReachesTheTotalEarly() {
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 120_000_000, total: 5_300_000_000),
+        "120 MB of 5.3 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 4_960_000_000, total: 5_000_000_000),
+        "4.9 GB of 5.0 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 5_000_000_000, total: 5_000_000_000),
+        "5.0 GB of 5.0 GB")
+      // Space amounts elsewhere stay whole numbers.
+      XCTAssertEqual(PlainLanguage.bytes(4_960_000_000), "5 GB")
     }
 
     func testPlanAcknowledgementOnlyMentionsAResizeWhenMacOSShrinks() {

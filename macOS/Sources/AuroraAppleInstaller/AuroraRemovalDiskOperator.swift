@@ -43,6 +43,11 @@
       NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
     }
 
+    /// Keeps the last snapshot while nothing could have changed the disk
+    /// (see `DiskLayoutCache`). Nil reads the layout every time, as removal
+    /// does.
+    var layoutCache: DiskLayoutCache?
+
     func btrfsSuperblock(of partition: RemovalPartition) -> NativeBtrfsSuperblock? {
       readBtrfsSuperblock(partition)
     }
@@ -54,7 +59,34 @@
     /// Native installation inspection uses the same neutral disk graph without
     /// imposing the removal workflow's small, deliberately bounded layout.
     func snapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
+      if let layoutCache,
+        let kept = layoutCache.snapshot(maximumPartitions: maximumPartitions)
+      {
+        InstallerLog.record(
+          .debug, source: "diskutil",
+          "Disk layout unchanged since it was read "
+            + InstallerLog.duration(nanoseconds: kept.age) + " ago; no disk changed since")
+        return kept.snapshot
+      }
+      let token = layoutCache?.begin()
+      let snapshot: RemovalSnapshot
+      do {
+        snapshot = try readSnapshot(maximumPartitions: maximumPartitions)
+      } catch {
+        // A read that fails, fresh or not, says the kept layout can no longer
+        // be trusted: forget it, and keep no read that started before.
+        layoutCache?.invalidate()
+        throw error
+      }
+      layoutCache?.keep(snapshot, maximumPartitions: maximumPartitions, since: token)
+      return snapshot
+    }
+
+    private func readSnapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
       _ = try targetType().lowercased()
+      // The queries below run on other threads, which don't inherit the
+      // task's log; each takes it along so every query is recorded.
+      let log = InstallerLog.carried()
       // Wave 1: root volume info, internal physical disk listing, and both
       // APFS listings are independent read-only queries.
       let initial = ParallelReads(count: 4)
@@ -62,11 +94,13 @@
         initial.set(
           index,
           Result { () throws -> Any in
-            switch index {
-            case 0: return try plist(["info", "-plist", "/"])
-            case 1: return try plist(["list", "-plist", "internal", "physical"])
-            case 2: return try volumeGroups()
-            default: return try plist(["apfs", "list", "-plist"])
+            try log.run { () throws -> Any in
+              switch index {
+              case 0: return try plist(["info", "-plist", "/"])
+              case 1: return try plist(["list", "-plist", "internal", "physical"])
+              case 2: return try volumeGroups()
+              default: return try plist(["apfs", "list", "-plist"])
+              }
             }
           })
       }
@@ -106,10 +140,12 @@
         reads.set(
           index,
           Result { () throws -> Any in
-            if index == diskIndex {
-              return try plist(["info", "-plist", disk])
+            try log.run { () throws -> Any in
+              if index == diskIndex {
+                return try plist(["info", "-plist", disk])
+              }
+              return try plist(["info", "-plist", identifiers[index]])
             }
-            return try plist(["info", "-plist", identifiers[index]])
           })
       }
       guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
@@ -223,7 +259,8 @@
         (
           try tree.exists("Library"),
           try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20)
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+            limit: RemovalEvidence.maximumStubBootObjectBytes)
         )
       }
       return RemovalEvidence(
@@ -450,6 +487,8 @@
       defer { output.cancel() }
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
+      let change = DiskLayoutCache.shared.starting(executable, arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin(executable, arguments, secrets: [secret, input])
       do { try process.run() } catch {
         log?.failed("Couldn't start")
@@ -575,6 +614,8 @@
       }
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
+      let change = DiskLayoutCache.shared.starting(executable, arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin(executable, arguments)
       do { try process.run() } catch {
         log?.failed("Couldn't start")
@@ -704,6 +745,10 @@
         let next = openat(directory, component, flags)
         if next < 0 {
           if errno == ENOENT || (allowPermissionDenied && errno == EACCES) { return nil }
+          if errno == EACCES {
+            throw RemovalFailure(
+              message: "\(path) couldn’t be read safely.", permissionDenied: true)
+          }
           throw Self.failure(path)
         }
         var info = stat()
@@ -721,6 +766,7 @@
         defer { close(next) }
         guard info.st_size >= 0, info.st_size <= off_t(limit) else { throw Self.failure(path) }
         var data = Data()
+        if info.st_size > 0 { data.reserveCapacity(Int(info.st_size)) }
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while true {
           let count = Darwin.read(next, &buffer, buffer.count)

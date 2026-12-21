@@ -57,6 +57,32 @@
       @Sendable (ImportedEngineHandoffPackage) throws -> PreparedNativeRecoveryTemplate
     private let retireAbandonedAPFSStartJournal: @Sendable (ImportedEngineHandoffPackage) -> Bool
 
+    private final class StubCacheWarmSlot: @unchecked Sendable {
+      private let lock = NSLock()
+      private var task: Task<Void, Never>?
+      private var closed = false
+
+      func start(_ operation: @escaping @Sendable () async -> Void) {
+        let shouldLaunch = lock.withLock { () -> Bool in
+          guard !closed, task == nil else { return false }
+          task = Task { await operation() }
+          return true
+        }
+        _ = shouldLaunch
+      }
+
+      func cancelAndDrain() async {
+        let running = lock.withLock { () -> Task<Void, Never>? in
+          closed = true
+          let existing = task
+          task = nil
+          return existing
+        }
+        running?.cancel()
+        await running?.value
+      }
+    }
+
     public init(
       restoreImageRequirement: String? = RestoreImageHelper.requirement(
         environment: ProcessInfo.processInfo.environment)
@@ -67,7 +93,10 @@
       expectedFileOwnerID = { geteuid() }
       firmwarePreparer = NativeFirmwarePreparer()
       peripheralPreparer = NativeNeoPeripheralPreparer()
-      apfsPreparer = NativeAPFSPreparer()
+      // `stub_files_preflight` immediately opens and validates the exact same
+      // restore archive through `NativeStubRestoreCache` before any disk write,
+      // so `apfs_preflight` skips a redundant uncached remote ZIP open.
+      apfsPreparer = NativeAPFSPreparer(admitRestore: { _ in })
       stubFilesPreparer = NativeStubFilesPreparer()
       osPartitionsPreparer = NativeOSPartitionsPreparer()
       payloadImagesPreparer = NativePayloadImagesPreparer()
@@ -424,6 +453,8 @@
             journal: journal, package: package, password: authorization.password,
             summary: summary)
         }
+        let stubWarm = StubCacheWarmSlot()
+        var remoteFirmwarePrefetch: NativeVendorFirmware.RemotePrefetch?
 
         // Overlap deferred OS payload download/assembly with APFS resize, stub
         // restore-image staging, and OS partition creation. Every payload
@@ -449,17 +480,26 @@
               defer { recorder?.detail(nil) }
               try preparedAPFS.prepareTarget(
                 journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
-                onProgress: { recorder?.detail($0) })
+                onProgress: { recorder?.detail($0) },
+                onResizeComplete: {
+                  stubWarm.start {
+                    await preparedStubFiles.warmCache(journal: journal)
+                  }
+                })
             }
             try await InstallerPerformance.measuring("stub_files") {
               try await preparedStubFiles.prepare(
                 journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
             }
+            await stubWarm.cancelAndDrain()
+            remoteFirmwarePrefetch = preparedFinishing.startRemotePrefetch(journal: journal)
             try InstallerPerformance.measure("os_partitions") {
               try preparedOSPartitions.prepare(
                 journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
             }
           } catch {
+            await stubWarm.cancelAndDrain()
+            await remoteFirmwarePrefetch?.cancelAndDrain()
             if let payloadTask {
               payloadTask.cancel()
               _ = try? await payloadTask.value
@@ -532,8 +572,12 @@
               journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
           }
         } catch let error as NativeInstallerExecutionError {
+          await stubWarm.cancelAndDrain()
+          await remoteFirmwarePrefetch?.cancelAndDrain()
           throw error
         } catch {
+          await stubWarm.cancelAndDrain()
+          await remoteFirmwarePrefetch?.cancelAndDrain()
           let network =
             TransientTransport.isTransient(error) || PayloadPrefetchFailure.isTransient(error)
           let (reason, summary) = Self.executionFailure(error)
@@ -553,9 +597,12 @@
           try await InstallerPerformance.measuring("finishing") {
             try await preparedFinishing.prepare(
               journal: journal, authorization: authorization,
-              sourceBootstrap: sourceBootstrap, recovery: recovery)
+              sourceBootstrap: sourceBootstrap, recovery: recovery,
+              bootMode: installConf?.bootMode ?? .dualBoot,
+              remotePrefetch: remoteFirmwarePrefetch)
           }
         } catch {
+          await remoteFirmwarePrefetch?.cancelAndDrain()
           let space = error as? MacOSFreeSpaceShortfall
           throw preparationFailure(
             error, reason: space == nil ? .recoveryPreparation : .macOSSpaceRequired,

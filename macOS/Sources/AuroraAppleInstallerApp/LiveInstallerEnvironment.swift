@@ -55,6 +55,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let resolution = Self.resolveStubOverride(stubVersion)
     stubOverride = resolution.choice
     stubOverrideRefusal = resolution.refusal
+    if stubVersion != nil {
+      StubPrefetchOrchestrator.shared.cancelAndDiscard()
+    }
     customStub = resolution.custom.map { request in
       CustomStubResolution(request: request) { request in
         let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
@@ -191,14 +194,36 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// The choice made in the Release channel menu, or this launch's default
-  /// for a new installation: Edge where the profile's verified Edge catalog
-  /// admits this Mac and lists it as family-qualified, Nightly where it doesn't.
+  /// for a new installation: Beta where the profile's verified Beta catalog
+  /// admits this Mac, else Edge where the profile's verified Edge catalog
+  /// admits this Mac and lists it as family-qualified, else Nightly.
   private static func releaseChannel(
     configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
   ) async -> ReleaseChannel {
     await ReleaseChannelPreference().resolve(
       configuration: configuration, profileID: selection.profileID,
-      checkEdge: edgeCheck(configuration: configuration, selection: selection))
+      checkEdge: edgeCheck(configuration: configuration, selection: selection),
+      checkBeta: betaCheck(configuration: configuration, selection: selection))
+  }
+
+  /// The same read the channel menu's Beta entry makes, against the same
+  /// rollback floor.
+  private static func betaCheck(
+    configuration: InstallerReleaseConfiguration, selection: AuroraInstallationSelection
+  ) -> ReleaseChannelPreference.BetaCheck {
+    { deviceIdentifier in
+      let stateDirectory: URL
+      do {
+        stateDirectory = try installerWorkspace(
+          buildProfile: InstallerBuildProfile.current, selection: selection
+        ).state
+      } catch {
+        return ReleaseChannelAvailability(checkError: error)
+      }
+      return await availability(
+        of: .rc, configuration: configuration, stateDirectory: stateDirectory,
+        deviceIdentifier: deviceIdentifier)
+    }
   }
 
   /// The same read the channel menu's Edge entry makes, against the same
@@ -278,6 +303,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
+  private var installStatsChoice: Bool?
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
@@ -302,6 +328,31 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     try lock.withLock {
       guard preparationGeneration == generation else { throw CancellationError() }
     }
+  }
+
+  func installStatsFacts() -> InstallStatsFacts? {
+    let (host, release, channel) = lock.withLock {
+      (hostInspection, reusableAssets?.catalogIdentity.sequence, selectedLane)
+    }
+    guard let host, let release, let installer = InstallerVersion.current() else { return nil }
+    let system = ProcessInfo.processInfo.operatingSystemVersion
+    let macOS =
+      "\(system.majorVersion).\(system.minorVersion)"
+      + (system.patchVersion > 0 ? ".\(system.patchVersion)" : "")
+    return InstallStatsFacts(
+      installer: installer.description, channel: channel, release: release,
+      profile: selection.profileID, model: host.identity.model, chip: host.identity.chip,
+      macOS: macOS)
+  }
+
+  func handOverInstallStatsChoice(_ shares: Bool?) {
+    lock.withLock { installStatsChoice = shares }
+  }
+
+  func sendInstallStats(_ body: Data) async {
+    InstallerLog.progress("Sharing install statistics: \(String(decoding: body, as: UTF8.self))")
+    let sent = await InstallStatsSender.send(body)
+    InstallerLog.progress(sent ? "Install statistics sent" : "Install statistics weren’t sent")
   }
 
   func cancelPlanPreparation() {
@@ -512,7 +563,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let host = lock.withLock({ hostInspection }) else {
       return ReleaseChannelReport(availability: [:])
     }
-    let deviceIdentifier = host.identity.deviceIdentifier
+    return await Self.channelReport(
+      for: selection, deviceIdentifier: host.identity.deviceIdentifier, buildProfile: buildProfile)
+  }
+
+  /// The same report before any session exists, for the Release channel menu
+  /// while the person is still choosing a distribution.
+  static func channelReport(for selection: AuroraInstallationSelection) async
+    -> ReleaseChannelReport
+  {
+    guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else {
+      return ReleaseChannelReport(availability: [:])
+    }
+    return await channelReport(
+      for: selection, deviceIdentifier: identity.deviceIdentifier,
+      buildProfile: InstallerBuildProfile.current)
+  }
+
+  private static func channelReport(
+    for selection: AuroraInstallationSelection, deviceIdentifier: String,
+    buildProfile: InstallerBuildProfile
+  ) async -> ReleaseChannelReport {
     let everyChannelFailed = { (error: any Error) in
       ReleaseChannelReport(
         availability: Dictionary(
@@ -522,13 +593,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     let configuration: InstallerReleaseConfiguration
     do {
-      configuration = try loadConfiguration()
+      configuration = try releaseConfiguration(for: selection)
     } catch {
       return everyChannelFailed(error)
     }
     let stateDirectory: URL
     do {
-      stateDirectory = try installerWorkspace().state
+      stateDirectory = try installerWorkspace(
+        buildProfile: buildProfile, selection: selection
+      ).state
     } catch {
       return everyChannelFailed(error)
     }
@@ -1052,7 +1125,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   func cancelPayloadPrefetch() {
-    lock.withLock { plannedPayload = nil }
+    let payload = lock.withLock {
+      defer { plannedPayload = nil }
+      return plannedPayload
+    }
+    // A download still running is stopped because the choices it served
+    // changed (a different release channel or distribution, or the Mac was
+    // inspected again): say so once, as information, before the transfer
+    // reports that it was cancelled.
+    switch prefetch.currentState() {
+    case .downloading, .paused, .waitingForUnmeteredNetwork, .verifying:
+      if let payload {
+        InstallerLog.progress(
+          "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",
+          source: "download")
+      }
+    default: break
+    }
     prefetch.cancel()
   }
 
@@ -1293,6 +1382,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     preparation: @escaping @Sendable (String) -> Void,
     statusDetail: @escaping @Sendable (String?) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      bootMode: .dualBoot, journal: journal, preparation: preparation, statusDetail: statusDetail)
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    bootMode: BootMode,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
@@ -1330,16 +1433,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let lane = lock.withLock { selectedLane }
+    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
     let conf: InstallConf
     do {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
+        bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
-      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
+        bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
@@ -1371,7 +1477,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try await InstallerLog.redacting(authorization, failure: failure) {
           switch operation {
           case .install:
-            try await coordinator.execute(
+            let prefetchedRecovery =
+              prepared.stubOverride == nil && prepared.review.plan.candidateKind != "reinstall"
+              ? StubPrefetchOrchestrator.shared.readyRecoveryForHost(
+                deviceIdentifier: host.identity.deviceIdentifier,
+                metadata: prepared.review.assets.metadata)?.fileURL
+              : nil
+            if prefetchedRecovery == nil {
+              await StubPrefetchOrchestrator.shared.pauseForInstall()
+            }
+            return try await coordinator.execute(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1379,12 +1494,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               machineOwnerAuthorization: authorization,
               journalProgress: journal,
               jobContext: jobContext,
+              stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
           case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
-            try await coordinator.retryRecoveryAuthorization(
+            return try await coordinator.retryRecoveryAuthorization(
               prepared,
               approval: approval,
               configuration: configuration,
@@ -1502,6 +1618,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       ).first
     else { return }
     lock.withLock { reusableAssets = nil }
+    StubPrefetchOrchestrator.shared.cancelAndDiscard()
     Self.discardDownloads(
       productBase: support.appendingPathComponent(buildProfile.workspaceName, isDirectory: true))
   }

@@ -269,6 +269,43 @@ public struct IPSWArchive: Sendable {
     return try await recordOffset(for: member)
   }
 
+  /// Pre-reads a regular member's local header and body into the backing
+  /// `source` in the exact `rangeBytes` slices that `stream` and
+  /// `streamPipelined` request, without decoding or publishing output.
+  public func prefetch(_ member: IPSWArchiveMember) async throws {
+    guard !member.isDirectory, !member.isSymbolicLink else { return }
+    let offset = try await recordOffset(for: member)
+    let end = offset + member.compressedSize
+    let reader = self.source
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      var nextOffset = offset
+      var inFlight = 0
+      var window = 1
+      do {
+        while true {
+          while inFlight < window, nextOffset < end {
+            try Task.checkCancellation()
+            let start = nextOffset
+            let count = min(Self.rangeBytes, end - start)
+            nextOffset += count
+            inFlight += 1
+            group.addTask {
+              try Task.checkCancellation()
+              _ = try await Self.exact(reader, offset: start, count: count)
+            }
+          }
+          guard try await group.next() != nil else { break }
+          inFlight -= 1
+          try Task.checkCancellation()
+          window = min(window * 2, Self.rangesInFlight)
+        }
+      } catch {
+        group.cancelAll()
+        throw error
+      }
+    }
+  }
+
   /// Admit every local record, including unused files, before a payload can
   /// influence disk preparation. Bodies remain subject to their own read budget.
   public func validateEntries() async throws {

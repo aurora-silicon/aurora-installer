@@ -204,8 +204,13 @@
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
     public static let installMakingRoomStep = "Making room on the disk"
-    /// Shown on the Install screen when making room on the disk has been
-    /// running for over a minute.
+    /// Shown as soon as making room on the disk starts. macOS can stop
+    /// responding while it shrinks its own container: the pointer and every
+    /// app, not only this one.
+    public static let installResizePauseNote =
+      "Your Mac may stop responding for up to a minute while macOS makes room. This is normal."
+    /// Replaces that note when making room on the disk has been running for
+    /// over a minute.
     public static let installResizeSlowReassurance =
       "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
     public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
@@ -316,6 +321,48 @@
     /// Opens the Shut Down confirmation, hence the ellipsis.
     public static let recoveryShutDown = "Shut Down…"
     public static let shutdownConfirmationTitle = "Shut down now?"
+    /// A startup disk as Startup Options lists it: its name, and its size
+    /// when known.
+    public struct StartupDiskName: Equatable, Sendable {
+      public let name: String
+      public let bytes: UInt64?
+      public init(name: String, bytes: UInt64?) {
+        self.name = name
+        self.bytes = bytes
+      }
+    }
+
+    /// The words after the target's name in "Pick …": its size, in plain
+    /// words. The volume group's short ID is added only when another startup
+    /// disk would read the same, that is it has the same name and, when both
+    /// sizes are known, the same size; nothing friendlier tells them apart,
+    /// because Startup Options shows neither size nor a stable order.
+    ///
+    /// `startupDisks` are the Mac's startup disks. `listsTarget` says the
+    /// list was read after the target was made, so one of them is the target
+    /// itself and a second is needed before the name is ambiguous.
+    public static func recoveryTargetDetail(
+      volumeName: String, bytes: UInt64?, groupUUID: String?,
+      startupDisks: [StartupDiskName], listsTarget: Bool = false
+    ) -> String? {
+      let size = bytes.flatMap { $0 > 0 ? PlainLanguage.bytes($0) : nil }
+      func key(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      }
+      let readsTheSame = startupDisks.filter { disk in
+        guard key(disk.name) == key(volumeName) else { return false }
+        guard let size, let other = disk.bytes, other > 0 else { return true }
+        return PlainLanguage.bytes(other) == size
+      }
+      var parts = size.map { [$0] } ?? []
+      if readsTheSame.count >= (listsTarget ? 2 : 1),
+        let uuid = groupUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty
+      {
+        parts.append("ID \(String(uuid.prefix(8)).uppercased())")
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     /// Formats the Startup Options volume name with optional size/ID details.
     public static func recoveryTargetLabel(
       volumeName: String = "Aurora", targetDetail: String? = nil
@@ -522,6 +569,25 @@
       return "\(name) (\(state))"
     }
 
+    /// The Choose page's line when the channel in use has nothing to install
+    /// for the selection on this Mac. `nil` when it does, or when that isn't
+    /// known: a failed check says nothing about the build.
+    public static func channelHasNoBuild(
+      _ channel: ReleaseChannel, of distribution: String, desktop: String?,
+      availability: ReleaseChannelAvailability?
+    ) -> String? {
+      let system = desktop.map { "\(distribution) with \($0)" } ?? distribution
+      switch availability {
+      case .none, .available, .checkFailed: return nil
+      case .noRelease, .notPublished:
+        return
+          "\(badge(for: channel)) has no build of \(system) yet. Choose another channel from the Release channel menu."
+      case .modelUnavailable:
+        return
+          "\(badge(for: channel)) has no build of \(system) for this Mac yet. Choose another channel from the Release channel menu."
+      }
+    }
+
     /// Whether the channel menu lets this item be chosen. Every channel shown
     /// in the menu stays selectable; if a channel has no payload for this Mac,
     /// selecting it explains why in plain words on screen.
@@ -554,7 +620,9 @@
         return "Finish or close Erase Linux to change channels"
       }
       if choosingSystem {
-        return "Choose a distribution first to pick a channel"
+        // No session yet, and none is needed: the choice only picks which
+        // catalog the next page reads.
+        return channelResolved ? nil : "Checking this Mac and available channels…"
       }
       if installationStarted {
         return "Channel can’t be changed after installation starts"
@@ -1584,6 +1652,13 @@
       if count >= mb { return "\(Int((count / mb).rounded())) MB" }
       if count >= kb { return "\(Int((count / kb).rounded())) KB" }
       return "\(value) bytes"
+    }
+
+    /// Download progress: "4.1 GB of 5.3 GB", "850 MB of 5.3 GB". Unlike
+    /// `bytes`, gigabytes keep one decimal so the readout moves with the bar,
+    /// and the part done never reads as the total before it is complete.
+    public static func progressBytes(completed: UInt64, total: UInt64) -> String {
+      ProgressBytes.text(completed: completed, total: total)
     }
 
     /// Whole gigabytes, rounded up: for amounts the person must free, where

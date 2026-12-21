@@ -630,10 +630,14 @@
       }
     }
 
-    /// Every attempt that reached its execution journal reports where its
-    /// time went, whether it finished or stopped.
+    /// Every attempt reports where its time went in the Installer Log, and
+    /// writes the detailed timing file once it reached its execution journal.
     private func writeTiming(_ timing: InstallerTimingRecorder?, outcome: String) {
-      guard let timing, timing.persisted else { return }
+      guard let timing else { return }
+      if let line = timing.phaseSummaryLine(end: InstallerTimingRecorder.now()) {
+        InstallerLog.record(.progress, source: "timing", line)
+      }
+      guard timing.persisted else { return }
       EngineFailureDiagnosticsStore.writeTiming(timing, outcome: outcome, in: workingDirectory)
     }
 
@@ -1041,7 +1045,7 @@
         else {
           throw InstallerJobError.invalidRequest
         }
-        let conf = try InstallConf.parse(request.installConf)
+        let conf = try request.configuration()
         let server = server
         let jobs = server.jobs
         let isNew = try jobs.begin(request, initiatingUID: initiatingUID)

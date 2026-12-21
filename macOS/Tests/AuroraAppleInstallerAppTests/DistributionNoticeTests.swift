@@ -58,11 +58,15 @@
       let brand = try FileManager.default.contentsOfDirectory(
         atPath: resources.appendingPathComponent("BrandSources").path)
       XCTAssertEqual(brand, ["manifest.json"])
-      // Startup volumes are Aurora's product branding: no project's mark.
+      // A startup volume shows the logo of the distribution it holds, as the
+      // Asahi Linux installer does (Ryan, 2026-12-20): one icon per entry
+      // with a logo, and the Aurora mark for the rest.
       let icons = try FileManager.default.contentsOfDirectory(
         atPath: Self.packageRoot.appendingPathComponent("Packaging/DistributionIcons").path
       ).filter { $0.hasSuffix(".icns") }
-      XCTAssertEqual(icons, ["aurora.icns"])
+      XCTAssertEqual(
+        Set(icons),
+        Set(["aurora.icns"] + DistributionRegistry.all.compactMap { $0.logo.map { $0 + ".icns" } }))
     }
 
     func testEveryDistributionLogoHasARecordedSourceLicenceAndCondition() throws {
@@ -113,6 +117,25 @@
     private static let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
 
+    /// Recovery's pages say "<name> is ready" with the startup name, never a
+    /// chooser title in the "based on" form. Recovery is its own package, so
+    /// its table is checked against the registry here.
+    func testRecoveryNamesEveryBasedOnTitleByItsStartupName() throws {
+      let source = try String(
+        contentsOf: Self.packageRoot.appendingPathComponent(
+          "Recovery/Sources/InstallConfiguration.swift"),
+        encoding: .utf8)
+      let basedOn = DistributionRegistry.all.filter { $0.title.contains(", based on ") }
+      XCTAssertFalse(basedOn.isEmpty)
+      for entry in basedOn {
+        XCTAssertFalse(entry.startupName.contains("based on"), entry.id)
+        XCTAssertTrue(
+          source.contains("\"\(entry.title)\": \"\(entry.startupName)\""),
+          "Recovery/Sources/InstallConfiguration.swift lacks \(entry.title) -> \(entry.startupName)"
+        )
+      }
+    }
+
     private static func brandManifest() throws -> [String: [String: String]] {
       let url = packageRoot.appendingPathComponent("Resources/BrandSources/manifest.json")
       return try XCTUnwrap(
@@ -124,10 +147,9 @@
     }
 
     func testTheChooserNamesUpstreamsOnlyAsTheirTermsAllow() {
-      // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); Arch is
-      // named as Asahi Alarm is, with no Arch mark; the notices say "based on".
-      // Debian's marks may not be part of a product name, so its entry is Aurora
-      // with a factual description.
+      // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); the
+      // chooser names Arch as Asahi Alarm is and Debian and Ubuntu as Aurora
+      // with a factual description; the notices say "based on".
       XCTAssertEqual(AuroraDistribution.fedora.title, "Aurora Fedora Remix")
       XCTAssertEqual(AuroraDistribution.arch.title, "Aurora Alarm")
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
@@ -136,6 +158,10 @@
       XCTAssertEqual(
         DistributionRegistry.all.flatMap(\.legacyTitles),
         ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
+      // The startup disk names the distribution it holds: Ryan's decision of
+      // 2026-12-20, with Arch Linux ARM's permission for its name.
+      XCTAssertEqual(AuroraDistribution.arch.descriptor?.startupName, "Aurora Arch Linux ARM")
+      XCTAssertEqual(AuroraDistribution.debian.descriptor?.startupName, "Aurora Debian Testing")
     }
 
     func testTilesNameTheBaseWhileTheFullNameStaysForHeadersAndVoiceOver() {

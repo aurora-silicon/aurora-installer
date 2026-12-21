@@ -42,9 +42,20 @@
   @Observable
   public final class InstallerSession {
     public private(set) var phase: InstallerSessionPhase = .inspecting {
-      didSet { phaseLog.entered(phase) }
+      didSet {
+        phaseLog.entered(phase)
+        if case .installing(let progress) = phase {
+          statsClock?.entered(step: progress.stepIndex)
+        }
+      }
     }
     @ObservationIgnored private var phaseLog = InstallerSessionLog()
+    /// The person's choice to share one report about this installation. Off
+    /// until they turn it on, and never saved.
+    public private(set) var sharesInstallStats = false
+    /// Runs only for an installation whose report is shared.
+    @ObservationIgnored private var statsClock: InstallStatsClock?
+    @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
     public private(set) var recoveryAccount: RecoveryAccountReply?
 
     /// Live per-artifact download progress keyed by role, published from the
@@ -91,6 +102,7 @@
     public private(set) var shutdownMessage: String?
     public private(set) var restartMessage: String?
     public private(set) var encryptLinuxDisk = true
+    public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
@@ -176,18 +188,20 @@
       return "Aurora"
     }
 
-    /// Size and short volume group ID for the target installation so the user
-    /// can confirm the exact Startup Options volume before shutting down.
+    /// The target's size for "Pick …", plus its short volume group ID only
+    /// when another startup disk on this Mac shows the same name and size.
     public var recoveryTargetDetail: String? {
-      var parts: [String] = []
-      if let bytes = installedAuroraBytes, bytes > 0 {
-        parts.append(PlainLanguage.bytes(bytes))
-      }
-      if let uuid = recoveryAccount?.target?.groupUUID, !uuid.isEmpty {
-        parts.append("ID \(String(uuid.prefix(8)))")
-      }
-      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+      let disks = (lastHost?.diskLayout?.rows ?? [])
+        .filter { $0.hasStartupVolume && $0.id != preservedSource }
+        .map { PlainLanguage.StartupDiskName(name: $0.name, bytes: $0.bytes) }
+      return PlainLanguage.recoveryTargetDetail(
+        volumeName: recoveryTargetVolumeName, bytes: installedAuroraBytes,
+        groupUUID: recoveryAccount?.target?.groupUUID, startupDisks: disks,
+        listsTarget: layoutListsRecoveryTarget && preservedSource == nil)
     }
+    /// The inspected disk layout was read after the Recovery target was
+    /// made (a reopened installer resuming the hand-off), so it lists it.
+    private var layoutListsRecoveryTarget = false
     /// Identifies the running payload download watcher. A size change re-plans
     /// the same payload, so the download keeps going across it.
     private var prefetchID = UUID()
@@ -398,10 +412,12 @@
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
           // Nothing is fetched until the person chooses what to do.
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = partitions
         } else if recoveryAccount?.target != nil || !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
+          layoutListsRecoveryTarget = recoveryAccount?.target != nil
           phase = .existingInstallRefused(host: host)
         } else if host.supported, !environment.installationBlocked,
           let shortfall = host.spaceShortfall
@@ -410,6 +426,7 @@
           phase = .unsupported(PlainLanguage.failure(for: shortfall).on(host))
         } else if host.supported, !environment.installationBlocked {
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = .welcome(host)
         } else if let model = host.unsupportedModel {
           phase = .unsupported(PlainLanguage.unsupportedModel(model).on(host))
@@ -842,6 +859,13 @@
       }
     }
 
+    public func setBootMode(_ value: BootMode) {
+      guard !isBusy, !isExecuting, case .planReview(let plan, _) = phase,
+        !plan.preservesStage1, !plan.updatesBootLoader
+      else { return }
+      bootMode = value
+    }
+
     public func approve() {
       guard !isBusy && !isExecuting && !isEditingSize && !planNeedsCheck,
         case .planReview(let plan, let acknowledged) = phase,
@@ -951,6 +975,78 @@
       phase = .planReview(plan, acknowledged: true)
     }
 
+    // MARK: Install statistics
+
+    public func setSharesInstallStats(_ shares: Bool) {
+      guard !isExecuting, !hasExecutionStarted else { return }
+      sharesInstallStats = shares
+    }
+
+    /// The report this plan would send, for the person to read; `nil` when
+    /// the plan has none to offer: a developer's build says nothing about the
+    /// published release.
+    public func installStatsPreview(for plan: PlanDisplay) -> String? {
+      guard Self.countsInInstallStats(plan), let facts = environment.installStatsFacts() else {
+        return nil
+      }
+      return InstallStatsReport.preview(
+        facts: facts, mode: Self.installStatsMode(plan), encrypted: encryptLinuxDisk,
+        linuxBytes: draftAllocationBytes ?? plan.auroraBytes)
+    }
+
+    private static func countsInInstallStats(_ plan: PlanDisplay) -> Bool {
+      plan.stubOverrideNote == nil && !plan.permitsHostProxy
+    }
+
+    private static func installStatsMode(_ plan: PlanDisplay) -> InstallStatsMode {
+      if plan.updatesBootLoader { return .bootUpdate }
+      return switch plan.allocationSource {
+      case .macOSResize, .otherContainerResize: .alongside
+      case .freeExtent: .freeSpace
+      case .preservedInstall: .reinstall
+      }
+    }
+
+    /// The facts to report about an installation starting now, if it is
+    /// shared. Also hands the choice over to the installed system.
+    private func sharedStatsFacts(
+      _ kind: InstallOperationKind, plan: PlanDisplay?
+    ) -> InstallStatsFacts? {
+      guard !isSimulation, kind != .retryRecoveryAuthorization, let plan,
+        Self.countsInInstallStats(plan), let facts = environment.installStatsFacts()
+      else {
+        environment.handOverInstallStatsChoice(nil)
+        return nil
+      }
+      // An interrupted Reset resumes only with the install.conf it began
+      // with, and this choice must never stop it: that system asks instead.
+      environment.handOverInstallStatsChoice(plan.preservesStage1 ? nil : sharesInstallStats)
+      return sharesInstallStats ? facts : nil
+    }
+
+    /// Sends the report without holding anything up.
+    private func shareStats(_ facts: InstallStatsFacts?, plan: PlanDisplay?, endedAt: Date) {
+      defer { statsClock = nil }
+      guard let facts, let plan, let clock = statsClock else { return }
+      var failedPhase: InstallStatsPhase?
+      if case .failed = phase { failedPhase = clock.current }
+      let report = InstallStatsReport(
+        facts: facts, mode: Self.installStatsMode(plan), encrypted: encryptLinuxDisk,
+        linuxBytes: plan.auroraBytes, failedPhase: failedPhase, clock: clock, endedAt: endedAt)
+      guard let body = try? report.body() else { return }
+      let environment = environment
+      installStatsDelivery = Task { await environment.sendInstallStats(body) }
+    }
+
+    /// The helper went quiet, so the installation may still finish: neither
+    /// result is known, and none is reported.
+    private static func leavesResultUnknown(_ error: any Error) -> Bool {
+      switch error as? EngineXPCSubmissionError {
+      case .connectionFailed, .helperUnresponsive, .emptyResponse: true
+      default: error is CancellationError
+      }
+    }
+
     // MARK: Execution
 
     public func submit(_ authorization: MachineOwnerAuthorization) async {
@@ -1006,6 +1102,8 @@
       journal.preservesStage1 = plan?.preservesStage1 ?? preservingStage1
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
+      let statsFacts = sharedStatsFacts(context.kind, plan: plan)
+      statsClock = statsFacts == nil ? nil : InstallStatsClock(startedAt: installStartedAt)
       isExecuting = true
       defer { isExecuting = false }
 
@@ -1040,6 +1138,8 @@
           operation: context.kind,
           authorization: authorization,
           encryptLinuxDisk: encryptLinuxDisk,
+          bootMode: plan.map { $0.preservesStage1 || $0.updatesBootLoader ? .dualBoot : bootMode }
+            ?? .dualBoot,
           journal: { [weak self] chunk in
             receivedJournal.append(chunk)
             Task { @MainActor in
@@ -1061,11 +1161,19 @@
         operationID = UUID()
         recoveryRetryAvailable = false
         beginInstallingIfNeeded()
+        let endedAt = Date()
         await route(completion)
+        shareStats(statsFacts, plan: plan, endedAt: endedAt)
       } catch {
         drainJournal(receivedJournal)
         operationID = UUID()
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
+        // Anything but `.failed` reopened the password sheet: nothing ran.
+        if case .failed = phase, !Self.leavesResultUnknown(error) {
+          shareStats(statsFacts, plan: plan, endedAt: Date())
+        } else {
+          statsClock = nil
+        }
         await refreshPendingOptions(after: error)
       }
     }
@@ -1520,6 +1628,7 @@
       startOverMessage = nil
       isExecuting = false
       lastHost = nil
+      layoutListsRecoveryTarget = false
       preservingStage1 = false
       planTarget = nil
       preservedSource = nil
@@ -1528,6 +1637,7 @@
       refusedPlan = nil
       encryptLinuxDisk = allowsEncryption
       environment.setEncryptLinuxDisk(allowsEncryption)
+      bootMode = .dualBoot
       stopPrefetch()
     }
 

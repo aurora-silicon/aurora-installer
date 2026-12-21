@@ -63,7 +63,7 @@
         notice:
           "Aurora, based on Ubuntu 26.04, is not provided or endorsed by Canonical. "
           + "Ubuntu is a registered trademark of Canonical Ltd.",
-        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .developerOnly),
+        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .everyone),
       Expected(
         id: "omarchy", title: "Omarchy Aurora", shortTitle: "Omarchy",
         desktops: ["hyprland"], defaultDesktop: "hyprland",
@@ -162,11 +162,34 @@
       XCTAssertEqual(AuroraInstallationSelection().summary, "Aurora Fedora Remix · GNOME")
     }
 
+    func testStartupVolumesAreNamedAuroraAndTheDistribution() {
+      XCTAssertEqual(
+        DistributionRegistry.all.map(\.startupName),
+        [
+          "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
+          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+        ])
+      for entry in DistributionRegistry.all {
+        // A payload that names the entry by its full name gets the startup name.
+        XCTAssertEqual(
+          DistributionRegistry.startupVolumeName(forPayloadName: entry.title), entry.startupName)
+        // No desktop in the name.
+        for desktop in entry.desktops {
+          XCTAssertFalse(entry.startupName.contains(desktop.title), entry.id)
+        }
+      }
+      for earlier in DistributionRegistry.all.flatMap(\.legacyTitles) + ["Fixture"] {
+        XCTAssertEqual(DistributionRegistry.startupVolumeName(forPayloadName: earlier), earlier)
+      }
+    }
+
     func testRecognizedTitlesAndESPLabelsAreUnchanged() {
       let titles: Set<String> = [
         "Aurora Fedora Remix", "Aurora Alarm", "Aurora NixOS", "Omarchy Aurora",
         "Aurora, based on Debian testing", "Aurora, based on Ubuntu 26.04",
         "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
+        // Startup volume names.
+        "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
       ]
       XCTAssertEqual(NativeKnownInstallations.recognizedTitles, titles)
       // InstallConfESPLocator adds "EFI - OMARC" itself; "Omarchy" maps to it.

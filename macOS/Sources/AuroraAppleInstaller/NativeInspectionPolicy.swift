@@ -268,6 +268,59 @@
       return try Version.atLeast(floor, required) ? floor : required
     }
 
+    /// The qualified default macOS stub version for `model`, derived strictly
+    /// from the signed qualification table (`requiredDefaultBuild` or
+    /// explicitly board-listed `models` entries at or above `defaultMinimum`),
+    /// or `nil` when the policy carries no board-specific qualification entry
+    /// for `model`.
+    ///
+    /// Generic entries (`models == nil`) do not raise a board's qualified
+    /// default unless the board is explicitly listed, so a future
+    /// qualification bump updates both the default picker and background stub
+    /// prefetch automatically with zero code edits.
+    func qualifiedDefaultTargetVersion(
+      for model: String, chip: String, device: Device, supportedFirmware: [String]? = nil
+    ) throws -> String? {
+      let defaultFloor = try defaultMinimum(chip: chip, device: device)
+      if let required = device.requiredDefaultBuild,
+        let entry = firmware.last(where: {
+          $0.pin?.build == required && !$0.expert && ($0.models?.contains(model) ?? true)
+            && (supportedFirmware?.contains($0.version) ?? true)
+        })
+      {
+        return entry.version
+      }
+      var highest: String?
+      for entry in firmware {
+        guard !entry.expert, let models = entry.models, models.contains(model),
+          supportedFirmware?.contains(entry.version) ?? true,
+          try Version.atLeast(entry.version, defaultFloor)
+        else { continue }
+        if let current = highest {
+          if try Version.atLeast(entry.version, current) { highest = entry.version }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
+    /// Highest non-expert macOS stub version explicitly qualified for any
+    /// board in the signed policy table.
+    var highestQualifiedFirmwareVersion: String? {
+      var highest: String?
+      for entry in firmware where !entry.expert && entry.models != nil {
+        if let current = highest {
+          if (try? Version.atLeast(entry.version, current)) == true {
+            highest = entry.version
+          }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
     func stubBytes(
       _ identifier: String, hardware: NativeInspectionHardware,
       metadata: NativeInstallationMetadata, stubOverride: StubOverrideChoice? = nil
