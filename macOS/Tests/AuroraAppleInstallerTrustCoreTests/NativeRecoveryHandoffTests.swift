@@ -195,30 +195,24 @@
     {
       let fixture = try NativeRecoveryHandoffFixture()
       defer { fixture.remove() }
-      // Give metadata a default_os_name so NativeHandoffEvidence computes espLabel
-      // ("EFI - FEDOR"), and update the journal's metadata_digest to match.
-      let oldMetadata = try Data(contentsOf: fixture.package.metadataURL)
-      var metadataObject = try JSONSerialization.jsonObject(with: oldMetadata) as! [String: Any]
-      var osList = metadataObject["os_list"] as! [[String: Any]]
-      osList[0]["default_os_name"] = "Fedora"
-      metadataObject["os_list"] = osList
-      let updatedMetadata = try JSONSerialization.data(
-        withJSONObject: metadataObject, options: [.sortedKeys])
-      try FileManager.default.setAttributes(
-        [.posixPermissions: 0o600], ofItemAtPath: fixture.package.metadataURL.path)
-      try updatedMetadata.write(to: fixture.package.metadataURL)
-      try FileManager.default.setAttributes(
-        [.posixPermissions: 0o400], ofItemAtPath: fixture.package.metadataURL.path)
-      let oldMetaDigest = SHA256Digest(hashing: oldMetadata).rawValue
-      let newMetaDigest = SHA256Digest(hashing: updatedMetadata).rawValue
-      let journal = try String(contentsOf: fixture.journalURL, encoding: .utf8)
-      XCTAssertTrue(journal.contains(oldMetaDigest))
-      try journal.replacingOccurrences(of: oldMetaDigest, with: newMetaDigest).write(
-        to: fixture.journalURL, atomically: false, encoding: .utf8)
+      try fixture.writeMetadataWithDefaultOSName("Fedora")
 
-      // Simulate reboot renumbering synthesized APFS containers (disk4/disk8 -> disk5/disk2)
-      // while the recorded journal evidence still carries disk8s1, and ESP FAT label appearing
-      // only after the ESP is mounted during prepare().
+      // Simulate reboot renumbering both GPT slices (disk0s4..disk0s7 -> disk0s14..disk0s17)
+      // and synthesized APFS containers (disk4/disk8 -> disk5/disk2) while the recorded journal
+      // evidence still carries the pre-reboot names, plus ESP FAT label discovery on mount.
+      let sliceRenumber = [
+        "disk0s4": "disk0s14", "disk0s5": "disk0s15",
+        "disk0s6": "disk0s16", "disk0s7": "disk0s17",
+      ]
+      fixture.espPartitionIdentifier = "disk0s15"
+      fixture.partitionRenumberMap = ["disk0s16": "disk0s6", "disk0s17": "disk0s7"]
+      fixture.diskSnapshot.partitions = fixture.diskSnapshot.partitions.map { part in
+        let identifier = sliceRenumber[part.identifier] ?? part.identifier
+        let name = part.identifier == "disk0s5" ? "" : part.name
+        return RemovalPartition(
+          identifier: identifier, uuid: part.uuid, type: part.type,
+          offset: part.offset, size: part.size, name: name)
+      }
       fixture.macOSContainerRef = "disk5"
       fixture.stubContainerRef = "disk2"
       fixture.systemVolumeIdentifier = "disk2s2"
@@ -245,20 +239,13 @@
               uuid: vol.uuid, name: vol.name, roles: vol.roles, group: vol.group, identifier: id)
           }),
       ]
-      if let espIndex = fixture.diskSnapshot.partitions.firstIndex(where: {
-        $0.type == "EFI" && $0.identifier == "disk0s5"
-      }) {
-        let esp = fixture.diskSnapshot.partitions[espIndex]
-        fixture.diskSnapshot.partitions[espIndex] = RemovalPartition(
-          identifier: esp.identifier, uuid: esp.uuid, type: esp.type,
-          offset: esp.offset, size: esp.size, name: "")
-      }
       fixture.espNameAfterFirstSnapshot = "EFI - FEDOR"
 
       let transcript = try await fixture.executor().execute(
         package: fixture.package, journal: fixture.journalURL,
         authorization: fixture.authorization(), requirement: "fixture", fullReadback: true)
       XCTAssertFalse(transcript.isEmpty)
+      XCTAssertEqual(fixture.rawReads, ["disk0s16", "disk0s17"])
       XCTAssertEqual(fixture.blessCalls, 1)
       XCTAssertEqual(fixture.lastBlessDevice, "/dev/disk2s2")
       XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
@@ -569,7 +556,7 @@
     let system: URL
     let esp: URL
     let sourcePreboot: URL
-    let package: ImportedEngineHandoffPackage
+    var package: ImportedEngineHandoffPackage
     let journalURL: URL
     let vector: [String: Any]
     var diskSnapshot: RemovalSnapshot
@@ -583,6 +570,8 @@
     var systemVolumeIdentifier = "disk8s1"
     var sourceSystemIdentifier = "disk4s1"
     var sourcePrebootIdentifier = "disk4s3"
+    var espPartitionIdentifier = "disk0s5"
+    var partitionRenumberMap = [String: String]()
     var espNameAfterFirstSnapshot: String?
     private var snapshotCalls = 0
     var rejectRoot = false, rejectOwner = false, rejectSignature = false
@@ -745,6 +734,67 @@
         to: journalURL, atomically: false, encoding: .utf8)
     }
 
+    func writeMetadataWithDefaultOSName(_ name: String) throws {
+      let oldMetadata = try Data(contentsOf: package.metadataURL)
+      var metadataObject = try JSONSerialization.jsonObject(with: oldMetadata) as! [String: Any]
+      var osList = metadataObject["os_list"] as! [[String: Any]]
+      osList[0]["default_os_name"] = name
+      metadataObject["os_list"] = osList
+      let updatedMetadata = try JSONSerialization.data(
+        withJSONObject: metadataObject, options: [.sortedKeys])
+      XCTAssertEqual(chmod(package.metadataURL.path, 0o600), 0)
+      try updatedMetadata.write(to: package.metadataURL)
+      XCTAssertEqual(chmod(package.metadataURL.path, 0o400), 0)
+
+      let oldMetaDigest = SHA256Digest(hashing: oldMetadata).rawValue
+      let newMetaDigest = SHA256Digest(hashing: updatedMetadata).rawValue
+      let records = try EngineTranscriptDecoder().decode(Data(contentsOf: journalURL))
+      guard case .plan(let plan) = records[2].message else {
+        XCTFail("Expected plan record at sequence 3")
+        return
+      }
+      let updatedPlan = EnginePlanMessage(
+        planDigest: plan.planDigest, deviceIdentifier: plan.deviceIdentifier,
+        storeIdentifier: plan.storeIdentifier, layoutDigest: plan.layoutDigest,
+        candidateKind: plan.candidateKind, sourceIdentifier: plan.sourceIdentifier,
+        offsetBytes: plan.offsetBytes, lengthBytes: plan.lengthBytes,
+        engineVersion: plan.engineVersion, engineDigest: plan.engineDigest,
+        metadataDigest: newMetaDigest, payloadDigest: plan.payloadDigest,
+        repairManifestDigest: plan.repairManifestDigest,
+        requiredHumanSteps: plan.requiredHumanSteps)
+      let oldPlanDigest = plan.planDigest
+      let newPlanDigest = updatedPlan.computedPlanDigest
+
+      var journal = try String(contentsOf: journalURL, encoding: .utf8)
+      XCTAssertTrue(journal.contains(oldMetaDigest))
+      XCTAssertTrue(journal.contains(oldPlanDigest))
+      journal = journal.replacingOccurrences(of: oldMetaDigest, with: newMetaDigest)
+      journal = journal.replacingOccurrences(of: oldPlanDigest, with: newPlanDigest)
+
+      for evidenceName in ["apfs-target-prepared", "stub-and-esp-installed"] {
+        let evidenceURL = URL(fileURLWithPath: journalURL.path + "." + evidenceName + ".evidence")
+        let oldBytes = try Data(contentsOf: evidenceURL)
+        let oldText = String(decoding: oldBytes, as: UTF8.self)
+        XCTAssertTrue(oldText.contains(oldPlanDigest))
+        let newBytes = Data(
+          oldText.replacingOccurrences(of: oldPlanDigest, with: newPlanDigest).utf8)
+        XCTAssertEqual(chmod(evidenceURL.path, 0o600), 0)
+        try newBytes.write(to: evidenceURL)
+        let oldEvDigest = SHA256Digest(hashing: oldBytes).rawValue
+        let newEvDigest = SHA256Digest(hashing: newBytes).rawValue
+        XCTAssertTrue(journal.contains(oldEvDigest))
+        journal = journal.replacingOccurrences(of: oldEvDigest, with: newEvDigest)
+      }
+      try journal.write(to: journalURL, atomically: false, encoding: .utf8)
+      package = ImportedEngineHandoffPackage(
+        packageURL: package.packageURL, manifestURL: package.manifestURL,
+        requestURL: package.requestURL, identityURL: package.identityURL,
+        metadataURL: package.metadataURL, payloadURL: package.payloadURL,
+        bindingDigest: package.bindingDigest, planDigest: newPlanDigest,
+        deviceIdentifier: package.deviceIdentifier, storeIdentifier: package.storeIdentifier,
+        installationIntent: package.installationIntent)
+    }
+
     func remove() { try? FileManager.default.removeItem(at: root) }
     func authorization() throws -> MachineOwnerAuthorization {
       try MachineOwnerAuthorization(username: "mina", password: Data("owner-password".utf8))
@@ -762,7 +812,7 @@
           var result = self.diskSnapshot
           if self.snapshotCalls >= 2, let espName = self.espNameAfterFirstSnapshot,
             let espIndex = result.partitions.firstIndex(where: {
-              $0.type == "EFI" && $0.identifier == "disk0s5"
+              $0.type == "EFI" && $0.identifier == self.espPartitionIdentifier
             })
           {
             let esp = result.partitions[espIndex]
@@ -778,9 +828,10 @@
         },
         rawDigest: { identifier, _ in
           self.rawReads.append(identifier)
-          return self.rejectRoot && identifier == "disk0s7"
+          let lookup = self.partitionRenumberMap[identifier] ?? identifier
+          return self.rejectRoot && lookup == "disk0s7"
             ? String(repeating: "d", count: 64)
-            : (self.vector["rawDigests"] as! [String: String])[identifier]!
+            : (self.vector["rawDigests"] as! [String: String])[lookup]!
         },
         verifyRecovery: { _, requirement in
           XCTAssertEqual(requirement, "fixture")
@@ -789,7 +840,7 @@
         sourcePrebootMount: sourcePreboot,
         verifyMount: { fd, url, device in
           let paths = [
-            self.systemVolumeIdentifier: self.system, "disk0s5": self.esp,
+            self.systemVolumeIdentifier: self.system, self.espPartitionIdentifier: self.esp,
             self.sourcePrebootIdentifier: self.sourcePreboot,
           ]
           var opened = stat()
@@ -881,7 +932,7 @@
           "MountPoint": sourcePreboot.path,
         ])
       }
-      if name == "disk0s5" {
+      if name == espPartitionIdentifier {
         return try plist(["DiskUUID": config["espUUID"]!, "MountPoint": esp.path])
       }
       throw NativeHandoffValidationError.invalidTarget

@@ -514,7 +514,7 @@
         throw RemovalStartupRefusal(
           reason: String(
             (last ?? "bless stopped with code \(process.terminationStatus)").prefix(300)),
-          output: String(text.prefix(4_096)))
+          output: String(text.suffix(4_096)))
       }
     }
 

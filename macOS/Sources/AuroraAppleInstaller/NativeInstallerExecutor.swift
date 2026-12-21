@@ -935,6 +935,10 @@
     }
 
     static func preservedSummary(for error: any Error) -> String? {
+      let underlying = (error as? NativePreservedBootSelectionFailure)?.operation ?? error
+      if case NativeHandoffValidationError.startupSelectionFailed(let detail) = underlying {
+        return Self.startupSelectionSummary(detail)
+      }
       if let chain = error as? NativeBootChainError, chain.releaseLacksMachO {
         return NativeBootChainError.releaseLacksMachOSummary
       }
@@ -984,10 +988,6 @@
       }
     }
 
-    /// Whether a shown summary is a refusal about macOS's Preboot list of
-    /// Recovery administrators: absent, unreadable or without the account.
-    /// macOS rebuilds that list from its accounts with `diskutil apfs
-    /// updatePreboot`, so the person can be told how before trying again.
     private static let startupSelectionSummaryPrefix =
       "macOS couldn't set Aurora as the startup disk"
 
@@ -1002,6 +1002,10 @@
         || summary.hasPrefix("\(startupSelectionSummaryPrefix): ")
     }
 
+    /// Whether a shown summary is a refusal about macOS's Preboot list of
+    /// Recovery administrators: absent, unreadable or without the account.
+    /// macOS rebuilds that list from its accounts with `diskutil apfs
+    /// updatePreboot`, so the person can be told how before trying again.
     public static func isPrebootAdminListSummary(_ summary: String) -> Bool {
       let refusals: [NativeSourceOwnerRefusal] = [
         .adminListMissing, .adminListUnreadable(detail: ""), .notInAdminList,
