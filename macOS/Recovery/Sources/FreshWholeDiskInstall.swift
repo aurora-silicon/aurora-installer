@@ -615,12 +615,13 @@ enum FreshWholeDiskInstall {
       guard fstat(fd, &info) == 0 else {
         throw failure("\(image.source) can’t be examined.")
       }
-      if info.st_mode & S_IFMT == S_IFREG {
-        guard info.st_size >= 0, UInt64(info.st_size) == image.size else {
-          throw failure(
-            "The \(role.rawValue) image at \(image.source) doesn’t match its release size (\(image.size) bytes)."
-          )
-        }
+      guard (info.st_mode & S_IFMT) == S_IFREG else {
+        throw failure("\(image.source) isn’t a regular file.")
+      }
+      guard info.st_size >= 0, UInt64(info.st_size) == image.size else {
+        throw failure(
+          "The \(role.rawValue) image at \(image.source) doesn’t match its release size (\(image.size) bytes)."
+        )
       }
     }
   }
@@ -641,6 +642,13 @@ enum FreshWholeDiskInstall {
       p.standardInput = FileHandle.nullDevice
       try p.run()
       return (pipe.fileHandleForReading, p)
+    }
+    var info = stat()
+    guard stat(image.source, &info) == 0 else {
+      throw failure("\(image.source) can’t be read.")
+    }
+    guard (info.st_mode & S_IFMT) == S_IFREG else {
+      throw failure("\(image.source) isn’t a regular file.")
     }
     guard let file = FileHandle(forReadingAtPath: image.source) else {
       throw failure("\(image.source) can’t be read.")

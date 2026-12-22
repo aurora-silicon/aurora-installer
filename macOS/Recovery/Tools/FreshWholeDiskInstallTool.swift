@@ -58,6 +58,18 @@ import Foundation
     #endif
     let startupPath = value("--startup-request")
     let payloadPath = value("--payload-request")
+    let executable: String
+    if CommandLine.arguments[0].hasPrefix("/") {
+      executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    } else {
+      let base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      executable = URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: base)
+        .standardizedFileURL.path
+    }
+    var executablePaths = [executable]
+    if let bundleExecutable = Bundle.main.executablePath {
+      executablePaths.append(bundleExecutable)
+    }
     let releaseKeyPath = value("--release-key")
     let archiveKeyPath = value("--archive-key")
     let vendorDirectory = value("--vendorfw-dir")
@@ -145,6 +157,7 @@ import Foundation
             requestPath, journal, tools.diskutil, tools.newfsMSDOS, tools.curl, tools.nvram,
             tools.bputil, tools.systemProfiler, tools.mount,
           ]
+          paths.append(contentsOf: executablePaths)
           paths.append(contentsOf: [startupPath, payloadPath])
           if let releaseKeyPath { paths.append(releaseKeyPath) }
           if let archiveKeyPath { paths.append(archiveKeyPath) }

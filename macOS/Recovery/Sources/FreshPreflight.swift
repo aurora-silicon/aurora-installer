@@ -13,8 +13,22 @@ struct FreshLaterStages {
 }
 
 enum FreshPreflight {
+  /// FAT32 needs at least 65,525 clusters. On 4 KiB sectors the smallest
+  /// usable cluster size needs 257 MiB; leave a proportional reserve below
+  /// for the reserved sectors and the two FAT tables.
+  static let minimumESPBytes: UInt64 = 257 * 1024 * 1024
+  private static let espFilesystemReserveDivisor: UInt64 = 128
+
   private static func refuse(_ message: String) -> FreshWholeDiskRefusal {
     FreshWholeDiskRefusal(message: message)
+  }
+
+  private static func requireESPForFAT32(_ bytes: UInt64) throws {
+    guard bytes >= minimumESPBytes else {
+      throw refuse(
+        "The EFI partition (\(bytes) bytes) is too small for FAT32 (needs at least 257 MiB). Nothing was changed."
+      )
+    }
   }
 
   private static func path(_ path: String, isOn mount: String) -> Bool {
@@ -172,10 +186,11 @@ enum FreshPreflight {
     espParts += plan.vendorFiles.filter { $0.sourcePath != nil }.map {
       UInt64(max(0, $0.size))
     }
-    let espNeed = try sum(espParts, "EFI partition")
-    guard espNeed <= request.espBytes else {
+    try requireESPForFAT32(request.espBytes)
+    let espReserve = max(UInt64(1) << 20, request.espBytes / espFilesystemReserveDivisor)
+    guard request.espBytes >= espReserve, espNeed <= request.espBytes - espReserve else {
       throw refuse(
-        "The EFI partition (\(request.espBytes) bytes) is too small for the ESP payload files (\(espNeed) bytes). Nothing was changed."
+        "The EFI partition (\(request.espBytes) bytes) is too small for the ESP payload files (\(espNeed) bytes) and the FAT tables. Nothing was changed."
       )
     }
   }
@@ -197,6 +212,7 @@ enum FreshPreflight {
         "The startup-container or payload request plans a different disk layout than this one. Nothing was changed."
       )
     }
+    try requireESPForFAT32(request.espBytes)
     for (image, pin, name) in [
       (boot, stages.payload.boot, "boot"), (root, stages.payload.root, "root"),
     ] {
@@ -215,12 +231,6 @@ enum FreshPreflight {
     }
     if let vendor = stages.payload.vendorFirmwareDirectory { protectedPaths.append(vendor) }
     try refusePathsOnMacOS(protectedPaths, plan: plan, tools: tools)
-    do {
-      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
-      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
-    } catch let failure as FreshWholeDiskInstallFailure {
-      throw refuse(failure.message)
-    }
     do {
       try FreshHardware.require(
         hardware, chipID: stages.startup.chipID, boardID: stages.startup.boardID)
@@ -243,6 +253,12 @@ enum FreshPreflight {
       throw refuse(
         "The payload request is for system firmware \(stages.payload.firmware), but this Mac runs \(systemFirmware). Nothing was changed."
       )
+    }
+    do {
+      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
+      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
+    } catch let failure as FreshWholeDiskInstallFailure {
+      throw refuse(failure.message)
     }
     let startup: FreshStartupInstall.Preflight
     let payload: FreshPayloadInstall.Preflight

@@ -229,7 +229,7 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
 
     def run(label, needle, startup=startup_req, payload=payload_req, hw=hardware,
             sfr_version="27.2", give=True, vendor=True, disk_request=None,
-            vendor_dir=None, request_dir=None, extra_args=()):
+            vendor_dir=None, request_dir=None, extra_args=(), binary=None):
         firmware(sfr_version)
         paths = {}
         for name, value in (("startup", startup), ("payload", payload), ("hardware", hw)):
@@ -250,7 +250,7 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
             json.dump(disk_request, open(req_path, "w"))
         try:
             before = disk.pread(0, 8 * fsi.SS)
-            p = fsi.install(disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
+            p = fsi.install(binary or disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
             if needle is None:
                 if p.returncode or "Preflight passed" not in p.stdout:
                     fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
@@ -287,6 +287,10 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     open(bad_root, "wb").write(root_bytes)
     run("local root image with the wrong bytes", "SHA-256",
         disk_request=dict(req, root=dict(req["root"], source=bad_root)))
+    fifo_root = os.path.join(d, "root.fifo")
+    os.mkfifo(fifo_root)
+    run("local root image from a FIFO", "regular file",
+        disk_request=dict(req, root=dict(req["root"], source=fifo_root)))
     dead_root = dict(req["root"], source="https://updates.cdn-apple.com/example/root.img")
     run("dead https root image", "download", disk_request=dict(req, root=dead_root))
 
@@ -317,6 +321,13 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     run("release key on the macOS Data volume", "macOS container",
         extra_args=["--release-key", data_key])
     run("requests on the macOS Data volume", "macOS container", request_dir=data_root)
+    data_tool = os.path.join(data_root, "aurora-fresh-install-test")
+    try:
+        os.link(disk_stage, data_tool)
+    except OSError:
+        shutil.copyfile(disk_stage, data_tool)
+        os.chmod(data_tool, 0o700)
+    run("running tool on the macOS Data volume", "macOS container", binary=data_tool)
     state = fsi.state(d)
     state["mounted"] = [v for v in state.get("mounted", []) if v != data_uuid]
     json.dump(state, open(os.path.join(d, "state.json"), "w"))
@@ -330,6 +341,10 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     run("1 MiB EFI partition", "EFI partition", disk_request=small_esp,
         startup=dict(startup_req, espBytes=1 << 20),
         payload=dict(payload_req, espBytes=1 << 20))
+    small_fat_esp = dict(req, espBytes=256 * 1024 * 1024)
+    run("256 MiB EFI partition", "257 MiB", disk_request=small_fat_esp,
+        startup=dict(startup_req, espBytes=small_fat_esp["espBytes"]),
+        payload=dict(payload_req, espBytes=small_fat_esp["espBytes"]))
 
     run("another chip", "chip", hw=dict(hardware, chipID=hardware["chipID"] + 1))
     run("another board", "board", hw=dict(hardware, boardID=hardware["boardID"] + 1))
