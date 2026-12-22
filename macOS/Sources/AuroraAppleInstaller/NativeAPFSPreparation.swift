@@ -864,10 +864,11 @@
       } catch { throw NativeAPFSError.ambiguousMutation }
       let evidence = try NativeAPFSTargetEvidence.read(file.readEvidence("apfs-target-prepared"))
       let snapshot = try platform.snapshot()
+      // macOS can number the partitions anew at a restart: the UUID and extent
+      // are the target's identity, its disk0sN name isn't.
       let matching = snapshot.partitions.filter {
-        $0.identifier == evidence.partitionIdentifier && $0.uuid == evidence.uuid
-          && $0.type == "Apple_APFS" && $0.offset == approved.offsetBytes
-          && $0.size == firmware.stubBytes
+        $0.uuid == evidence.uuid && $0.type == "Apple_APFS"
+          && $0.offset == approved.offsetBytes && $0.size == firmware.stubBytes
       }
       guard snapshot.disk == approved.storeIdentifier, evidence.planDigest == approved.planDigest,
         evidence.offsetBytes == approved.offsetBytes, evidence.sizeBytes == firmware.stubBytes,

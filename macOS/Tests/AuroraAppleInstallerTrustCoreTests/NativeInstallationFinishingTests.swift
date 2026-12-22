@@ -566,6 +566,25 @@
           atPath: fixture.system.appendingPathComponent("Aurora Installer.app").path))
     }
 
+    func testARestartThatSwapsPartitionNamesStillFinishesWithTheLiveOnes() async throws {
+      let fixture = try await Fixture()
+      _ = try await fixture.prepareVendor()
+      try await fixture.prepareRecovery()
+      // Boot and Root trade names: the saved one now opens the wrong partition.
+      fixture.esp.images.renumbered = ["disk0s6": "disk0s7", "disk0s7": "disk0s6"]
+      try await fixture.completion.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap)
+      let file = try NativeInstallJournalFile(
+        url: fixture.base.journal, package: fixture.base.package, owner: geteuid())
+      let installed = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: file.readEvidence("stub-and-esp-installed"))
+          as? [String: Any])
+      let parts = try XCTUnwrap(installed["populated_partitions"] as? [[String: Any]])
+      XCTAssertEqual(
+        parts.map { $0["partition_identifier"] as? String }, ["disk0s5", "disk0s7", "disk0s6"])
+    }
+
     func testSingleBootIsPublishedInRecoveryConfiguration() async throws {
       let fixture = try await Fixture()
       _ = try await fixture.prepareVendor()

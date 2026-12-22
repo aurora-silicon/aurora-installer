@@ -487,8 +487,7 @@
       guard target.planDigest == approved.planDigest, target.offsetBytes == approved.offsetBytes,
         target.sizeBytes <= approved.lengthBytes, snapshot.disk == approved.storeIdentifier,
         let partition = snapshot.partitions.first(where: {
-          $0.uuid == target.uuid && $0.identifier == target.partitionIdentifier
-            && $0.offset == target.offsetBytes
+          $0.uuid == target.uuid && $0.offset == target.offsetBytes
             && $0.size == target.sizeBytes && $0.type == "Apple_APFS"
         })
       else { throw NativeStubFileError.invalidPlan }

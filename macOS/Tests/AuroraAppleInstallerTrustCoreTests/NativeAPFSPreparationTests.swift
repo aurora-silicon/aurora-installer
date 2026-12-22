@@ -637,6 +637,28 @@
       XCTAssertEqual(completed.commands.count, 6)
     }
 
+    /// `diskutil` leaves new partitions the free disk0sN names and writes the
+    /// table in disk order, so the next start gives them other names.
+    func testACompletedTargetIsResumedAfterARestartRenumberedIt() throws {
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      try fixture.prepare()
+      let commands = fixture.commands.count
+      let index = try XCTUnwrap(
+        fixture.snapshot.partitions.firstIndex { $0.identifier == "disk0s9" })
+      let target = fixture.snapshot.partitions[index]
+      func rename(offset: UInt64) {
+        fixture.snapshot.partitions[index] = RemovalPartition(
+          identifier: "disk0s23", uuid: target.uuid, type: target.type, offset: offset,
+          size: target.size, name: target.name)
+      }
+      rename(offset: target.offset)
+      XCTAssertNoThrow(try fixture.prepare())
+      rename(offset: target.offset + 4096)
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.count, commands)
+    }
+
     func testSourceControlsAndRestoreArchiveMustBeAdmittedBeforeDiskWork() async throws {
       let fixture = try InputFixture(kind: "free")
       defer { fixture.remove() }
