@@ -62,6 +62,9 @@
     let stubBytes: UInt64
     /// Set when the policy names one exact build for this version.
     var pin: NativeFirmwarePin? = nil
+    /// The digest the policy records for this source's BuildManifest when it
+    /// names no pin.
+    var manifestSHA256: String? = nil
     /// A Custom stub's build: the source's BuildManifest must name it.
     var expectedBuild: String? = nil
     /// Why this override may not start this Mac, for the plan's amber
@@ -82,6 +85,11 @@
       if let expectedBuild {
         guard buildNumber.caseInsensitiveCompare(expectedBuild) == .orderedSame else {
           throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: expectedBuild)
+        }
+      }
+      if let manifestSHA256 {
+        guard SHA256Digest(hashing: manifest).rawValue == manifestSHA256 else {
+          throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: stubChoice.build)
         }
       }
       guard let pin else { return }
@@ -294,11 +302,14 @@
         !components.path.isEmpty, let url = components.url
       else { throw NativeFirmwareSelectionError.invalidSource }
       try selected.pin?.validate(sourceURL: url)
+      guard selected.manifestSHA256.map({ SHA256Digest(rawValue: $0) != nil }) ?? true else {
+        throw NativeFirmwareSelectionError.invalidSource
+      }
       return Self(
         version: selected.version, sourceURL: url,
         stubBytes: try NativeInspectionPolicy.Version.atLeast(selected.version, "26.0")
           ? 5_999_951_872 : 2_499_805_184,
-        pin: selected.pin, cautions: cautions)
+        pin: selected.pin, manifestSHA256: selected.manifestSHA256, cautions: cautions)
     }
 
     /// Firmware context for Reset, which preserves the existing stub rather
