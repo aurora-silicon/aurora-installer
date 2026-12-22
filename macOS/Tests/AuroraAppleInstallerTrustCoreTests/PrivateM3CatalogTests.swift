@@ -41,7 +41,9 @@
         try data.write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
       }
-      let configuration = try InstallerReleaseConfigurationLocator().load(from: directory)
+      let configuration = try InstallerReleaseConfigurationLocator(
+        trustRootFingerprint: SHA256Digest(hashing: publicKey).rawValue
+      ).load(from: directory)
       let documents = try await InstallerReleaseCatalogFetcher().fetch(
         configuration: configuration, channel: .rc)
       XCTAssertEqual(documents.payload, payload)

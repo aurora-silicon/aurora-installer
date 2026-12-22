@@ -44,3 +44,21 @@ grep -Fq "build-developer-pkg.sh" "$work/err" || fail "developer build still nee
 check_guidance AURORA_APP_SIGNING_IDENTITY=Local AURORA_TEAM_ID=ABCDEFGHIJ
 ! grep -Fq "build-developer-pkg.sh" "$work/err" || fail "named identity advised to install developer package"
 pass "source builds explain missing profiles and ad-hoc helper requirements independently"
+
+# A 32-byte key that isn't the root compiled into the app stops the build; the
+# repository's own passes on to the next check, two exclusive profiles.
+root_check() {
+  if env -i PATH="$work/bin:$PATH" AURORA_PRIVATE_PLAIN_TEST=1 AURORA_PRIVATE_LIMINE_TEST=1 \
+    bash "$ROOT/Packaging/build-app.sh" "$release" "$work/output" > "$work/out" 2> "$work/err"; then
+    fail "the build stopped before assembling an app"
+  fi
+  [[ ! -s $work/out && ! -e $work/output ]] || fail "the refusal stays on stderr and leaves no app"
+}
+head -c 32 /dev/zero > "$release/trust-root.ed25519.pub"
+root_check
+grep -Fq "is not the trust root identity.conf names" "$work/err" ||
+  fail "another trust root stops the build" "$(cat "$work/err")"
+cp "$ROOT/Release/trust-root.ed25519.pub" "$release/trust-root.ed25519.pub"
+root_check
+grep -Fq "mutually exclusive" "$work/err" || fail "the configured trust root is accepted" "$(cat "$work/err")"
+pass "only the trust root compiled into the app can be bundled"

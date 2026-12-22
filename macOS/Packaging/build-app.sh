@@ -154,6 +154,12 @@ fi
   || fail "release.json exceeds 65536 bytes"
 (( $(stat -f %z "$trust_root") == 32 )) \
   || fail "trust-root.ed25519.pub must contain exactly 32 bytes"
+# The app accepts only the root compiled in from identity.conf, so a release
+# directory signed under another one would build an app that refuses it.
+actual_fingerprint="sha256:$(python3 -c 'import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$trust_root")"
+[[ $actual_fingerprint == "$INSTALLER_TRUST_ROOT_FINGERPRINT" ]] \
+  || fail "trust-root.ed25519.pub is not the trust root identity.conf names"
 
 [[ ${AURORA_PRIVATE_PLAIN_TEST:-0} != "1" || ${AURORA_PRIVATE_LIMINE_TEST:-0} != "1" ]] \
   || fail "private plain and Limine profiles are mutually exclusive"
@@ -260,7 +266,6 @@ fi
 if [[ $descriptor_requirement != "$helper_requirement" ]]; then
   fail "release.json helper signing requirement does not match this build"
 fi
-actual_fingerprint="sha256:$(/usr/bin/shasum -a 256 "$trust_root" | awk '{print $1}')"
 if [[ $descriptor_fingerprint != "$actual_fingerprint" ]]; then
   fail "release.json trust root fingerprint does not match the public key"
 fi
