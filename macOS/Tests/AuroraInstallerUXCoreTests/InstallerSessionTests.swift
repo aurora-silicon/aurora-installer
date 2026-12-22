@@ -2347,7 +2347,7 @@
       submitEnv.payloadPrefetchRequired = true
       submitEnv.supportsParallelPayloadDownload = true
       submitEnv.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
-      submitEnv.releasePrefetchOnApprove = true
+      submitEnv.waitUntilVerifiedBlocksOnGate = false
       let submitGate = OperationGate()
       submitEnv.prefetchGate = submitGate
       let submitSession = InstallerSession(environment: submitEnv)
@@ -2366,7 +2366,9 @@
       await submitSession.submit(try authorization())
       XCTAssertEqual(submitEnv.prefetchApproveMeteredCount, 1)
       XCTAssertEqual(submitEnv.prefetchWaitCount, 1)
+      XCTAssertTrue(submitEnv.approvedBeforeWait)
       XCTAssertEqual(submitEnv.executeCount, 1)
+      await submitGate.release()
     }
   }
 
@@ -2692,10 +2694,15 @@
       progress(.verified)
     }
 
+    var waitUntilVerifiedBlocksOnGate = true
     private(set) var prefetchWaitCount = 0
+    private(set) var approvedBeforeWait = false
     func waitUntilPayloadVerified() async throws {
       prefetchWaitCount += 1
-      await prefetchGate?.wait()
+      approvedBeforeWait = prefetchApproveMeteredCount > 0
+      if waitUntilVerifiedBlocksOnGate {
+        await prefetchGate?.wait()
+      }
     }
 
     func cancelPayloadPrefetch() {
@@ -2707,14 +2714,9 @@
       prefetchRestartCount += 1
     }
 
-    var releasePrefetchOnApprove = false
     private(set) var prefetchApproveMeteredCount = 0
     func approveMeteredPayloadPrefetch() {
       prefetchApproveMeteredCount += 1
-      if releasePrefetchOnApprove {
-        let gate = prefetchGate
-        Task { await gate?.release() }
-      }
     }
 
     var preparationSteps: [String] = []
