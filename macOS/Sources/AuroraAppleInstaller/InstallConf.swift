@@ -45,8 +45,13 @@ public enum InstallConfError: Error, Equatable, Sendable {
 /// as `Europe/Brussels`), for a first boot that sets it without asking. It
 /// follows `hostname` when both are present.
 ///
+/// `macos_wireless`, when present, is `1`: the owner chose to use macOS's
+/// Wi-Fi networks and Bluetooth devices, which the first boot then reads from
+/// the Mac's NVRAM. This file never holds a password or key. It follows
+/// `timezone` when both are present.
+///
 /// `boot_mode`, when present, is `single-boot` or `dual-boot`, choosing the
-/// install's boot mode. It follows `timezone` when both are present.
+/// install's boot mode. It follows `macos_wireless` when both are present.
 ///
 /// `stats`, when present, is whether the owner chose to share anonymous
 /// statistics (`1` or `0`), so the first boot doesn't ask again. Without it
@@ -81,13 +86,14 @@ public struct InstallConf: Equatable, Sendable {
   public let keymap: String?
   public let hostname: String?
   public let timeZone: String?
+  public let usesMacWireless: Bool
   public let bootMode: BootMode
   public let sharesStats: Bool?
 
   public init(
     encrypt: Bool, lane: String, authorizedKey: String? = nil, keyboard: String? = nil,
     keymap: String? = nil, hostname: String? = nil, timeZone: String? = nil,
-    bootMode: BootMode = .dualBoot, sharesStats: Bool? = nil
+    usesMacWireless: Bool = false, bootMode: BootMode = .dualBoot, sharesStats: Bool? = nil
   ) throws {
     guard Self.allowedLanes.contains(lane) else {
       throw InstallConfError.invalidLane
@@ -114,6 +120,7 @@ public struct InstallConf: Equatable, Sendable {
     self.keymap = keymap
     self.hostname = hostname
     self.timeZone = timeZone
+    self.usesMacWireless = usesMacWireless
     self.bootMode = bootMode
     self.sharesStats = sharesStats
     guard serialized.utf8.count <= Self.maximumBytes else {
@@ -203,6 +210,9 @@ public struct InstallConf: Equatable, Sendable {
     if let timeZone {
       lines.append("timezone=\(timeZone)")
     }
+    if usesMacWireless {
+      lines.append("macos_wireless=1")
+    }
     if bootMode != .dualBoot {
       lines.append("boot_mode=\(bootMode.rawValue)")
     }
@@ -248,9 +258,10 @@ public struct InstallConf: Equatable, Sendable {
     let keymap = optional("keymap")
     let hostname = optional("hostname")
     let timeZone = optional("timezone")
+    let macWireless = optional("macos_wireless")
     let recordedMode = optional("boot_mode") ?? BootMode.dualBoot.rawValue
     let stats = optional("stats")
-    guard rest.isEmpty, [nil, "0", "1"].contains(stats),
+    guard rest.isEmpty, [nil, "0", "1"].contains(stats), [nil, "1"].contains(macWireless),
       let bootMode = BootMode(rawValue: recordedMode)
     else {
       throw InstallConfError.invalidDocument
@@ -258,7 +269,8 @@ public struct InstallConf: Equatable, Sendable {
     do {
       return try InstallConf(
         encrypt: encrypt, lane: lane, authorizedKey: authorizedKey, keyboard: keyboard,
-        keymap: keymap, hostname: hostname, timeZone: timeZone, bootMode: bootMode,
+        keymap: keymap, hostname: hostname, timeZone: timeZone,
+        usesMacWireless: macWireless == "1", bootMode: bootMode,
         sharesStats: stats.map { $0 == "1" })
     } catch let error as InstallConfError where error != .invalidLane {
       throw InstallConfError.invalidDocument

@@ -2318,8 +2318,10 @@
     var statsFacts: InstallStatsFacts?
     private(set) var sentStats = [Data]()
     private(set) var statsChoices = [Bool?]()
+    private(set) var macWirelessChoices = [Bool]()
     func installStatsFacts() -> InstallStatsFacts? { statsFacts }
     func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
+    func handOverMacWirelessChoice(_ uses: Bool) { macWirelessChoices.append(uses) }
     func sendInstallStats(_ body: Data) async { sentStats.append(body) }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",

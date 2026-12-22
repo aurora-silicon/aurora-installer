@@ -104,6 +104,7 @@
         XCTAssertEqual(descriptor.capabilities.contains(.requiresPortableGRUB), id == "nixos", id)
         // SteamOS's own A/B system partitions are not encrypted.
         XCTAssertEqual(descriptor.supportsEncryption, id != "steamos", id)
+        XCTAssertEqual(descriptor.offersMacWireless, id == "steamos", id)
         // The id type's lookups give the same values.
         XCTAssertEqual(descriptor.distribution.title, expected.title)
         XCTAssertEqual(descriptor.distribution.shortTitle, expected.shortTitle)

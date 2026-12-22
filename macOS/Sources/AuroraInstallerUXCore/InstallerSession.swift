@@ -53,6 +53,9 @@
     /// The person's choice to share one report about this installation. Off
     /// until they turn it on, and never saved.
     public private(set) var sharesInstallStats = false
+    /// The person's choice to use macOS's Wi-Fi networks and Bluetooth devices
+    /// in the installed system. Off until they turn it on, and never saved.
+    public private(set) var usesMacWireless = false
     /// Runs only for an installation whose report is shared.
     @ObservationIgnored private var statsClock: InstallStatsClock?
     @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
@@ -1056,6 +1059,11 @@
       phase = .planReview(plan, acknowledged: true)
     }
 
+    public func setUsesMacWireless(_ uses: Bool) {
+      guard !isExecuting, !hasExecutionStarted else { return }
+      usesMacWireless = uses
+    }
+
     // MARK: Install statistics
 
     public func setSharesInstallStats(_ shares: Bool) {
@@ -1222,6 +1230,9 @@
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
       let statsFacts = sharedStatsFacts(context.kind, plan: plan)
+      // Not for a Reset, which keeps the install.conf it began with.
+      environment.handOverMacWirelessChoice(
+        usesMacWireless && context.kind == .install && plan?.preservesStage1 == false)
       statsClock = statsFacts == nil ? nil : InstallStatsClock(startedAt: installStartedAt)
       isExecuting = true
       defer { isExecuting = false }

@@ -25,6 +25,9 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var developerMode = false
   var onChangeSystem: (() -> Void)?
   var onChangeSpace: (() -> Void)?
+  /// Nil hides the Wi-Fi and Bluetooth row (a system or plan without it).
+  var macWireless: Binding<Bool>?
+  var macWirelessEnabled = true
   /// Nil hides the statistics row (a plan or build with no report to share).
   var installStats: InstallStatsChoice?
   var strings: OmarchyStrings = .current
@@ -39,7 +42,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       summaryTable
-      if visibleEncryption != nil || installStats != nil {
+      if visibleEncryption != nil || macWireless != nil || installStats != nil {
         InstallerCard(padding: 0) {
           VStack(alignment: .leading, spacing: 0) {
             if let visibleEncryption {
@@ -51,7 +54,22 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
               .padding(.horizontal, Space.l)
               .padding(.vertical, Space.s)
             }
-            if visibleEncryption != nil, installStats != nil {
+            if visibleEncryption != nil, macWireless != nil {
+              Divider().padding(.leading, Space.l)
+            }
+            if let macWireless {
+              VStack(alignment: .leading, spacing: Space.xs) {
+                OptionToggleRow(title: PlainLanguage.macWirelessTitle, isOn: macWireless)
+                  .disabled(!macWirelessEnabled)
+                Text(PlainLanguage.macWirelessDetail(target.shortTitle))
+                  .font(InstallerTheme.caption)
+                  .foregroundStyle(flavour.palette.secondaryText.color)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .padding(.horizontal, Space.l)
+              .padding(.vertical, Space.s)
+            }
+            if visibleEncryption != nil || macWireless != nil, installStats != nil {
               Divider().padding(.leading, Space.l)
             }
             if let installStats {

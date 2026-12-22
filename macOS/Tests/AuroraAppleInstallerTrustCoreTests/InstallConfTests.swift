@@ -174,9 +174,29 @@
         encrypt: true, lane: "testing", keyboard: String(repeating: "a", count: 128),
         keymap: (1...129).map { "\($0 < 24 ? 10 + $0 : 100 + $0):efff,efff,efff,efff" }
           .joined(separator: " "),
-        hostname: String(repeating: "a", count: 63), timeZone: zone, bootMode: .singleBoot,
-        sharesStats: true)
+        hostname: String(repeating: "a", count: 63), timeZone: zone, usesMacWireless: true,
+        bootMode: .singleBoot, sharesStats: true)
       XCTAssertLessThanOrEqual(largest.serializedData.count, InstallConf.maximumBytes)
+    }
+
+    func testCarriesOnlyAYesToMacOSWirelessAfterTheTimeZone() throws {
+      let yes = try InstallConf(
+        encrypt: false, lane: "rc", timeZone: "UTC", usesMacWireless: true, bootMode: .singleBoot)
+      XCTAssertEqual(
+        yes.serialized,
+        "format=1\nencrypt=0\nlane=rc\ntimezone=UTC\nmacos_wireless=1\nboot_mode=single-boot\n")
+      XCTAssertEqual(try InstallConf.parse(yes.serialized), yes)
+      let no = try InstallConf(encrypt: false, lane: "rc")
+      XCTAssertFalse(no.usesMacWireless)
+      XCTAssertFalse(no.serialized.contains("macos_wireless"))
+      for tail in [
+        "macos_wireless=0\n", "macos_wireless=\n", "macos_wireless=1\nmacos_wireless=1\n",
+        "macos_wireless=1\ntimezone=UTC\n", "boot_mode=single-boot\nmacos_wireless=1\n",
+      ] {
+        XCTAssertThrowsError(try InstallConf.parse("format=1\nencrypt=0\nlane=rc\n" + tail)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidDocument)
+        }
+      }
     }
 
     func testRejectsNamesAndTimeZonesAFirstBootCouldMisread() {

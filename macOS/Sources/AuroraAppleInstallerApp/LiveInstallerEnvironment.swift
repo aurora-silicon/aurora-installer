@@ -306,6 +306,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
   private var installStatsChoice: Bool?
+  private var usesMacWireless = false
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
@@ -349,6 +350,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func handOverInstallStatsChoice(_ shares: Bool?) {
     lock.withLock { installStatsChoice = shares }
+  }
+
+  func handOverMacWirelessChoice(_ uses: Bool) {
+    lock.withLock { usesMacWireless = uses }
   }
 
   func sendInstallStats(_ body: Data) async {
@@ -1447,24 +1452,28 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
+    let (lane, sharesStats, wantsMacWireless) = lock.withLock {
+      (selectedLane, installStatsChoice, usesMacWireless)
+    }
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
     let names = MacNames.handedOver(
       to: selection.distribution.descriptor,
       isReset: prepared.review.plan.candidateKind == "reinstall")
+    let macWireless =
+      wantsMacWireless && selection.distribution.descriptor?.offersMacWireless == true
     let conf: InstallConf
     do {
       conf = try InstallConf(
         encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
-        hostname: names.hostname, timeZone: names.timeZone, bootMode: bootMode,
-        sharesStats: sharesStats)
+        hostname: names.hostname, timeZone: names.timeZone, usesMacWireless: macWireless,
+        bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
       conf = try InstallConf(
         encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
-        hostname: names.hostname, timeZone: names.timeZone, bootMode: bootMode,
-        sharesStats: sharesStats)
+        hostname: names.hostname, timeZone: names.timeZone, usesMacWireless: macWireless,
+        bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
