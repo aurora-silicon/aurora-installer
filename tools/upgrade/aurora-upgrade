@@ -45,6 +45,8 @@ import aurora_owner
 
 TARGET = "27.2"
 MIN_FREE_MB = 2048
+# Room for APFS's own bookkeeping of the added space and for rounding to MiB.
+GROW_MARGIN_MB = 64
 # 6 GB, the size the installer gives new stubs; same default as aurora-stub.
 GROW_TARGET_MB = 5722
 APFS_BLOCK_SIZE = 4096
@@ -1247,6 +1249,15 @@ class Upgrade:
             raise Stop(f"{self.stub} already spans at least {self.grow_target_mb} MiB but its container "
                        f"has only {free_mb} MiB free. Check the partition and APFS sizes before choosing "
                        "a larger --grow-target-mb. Nothing was changed.")
+        # Growth adds only the difference to the free space. Check that it is
+        # enough now: after the resize the partition has already changed.
+        free_after = free_mb + self.grow_target_mb - total_mb
+        if free_after < MIN_FREE_MB + GROW_MARGIN_MB:
+            needed = total_mb - free_mb + MIN_FREE_MB + GROW_MARGIN_MB
+            raise Stop(f'"{self.name}" ({self.stub}) is {total_mb} MiB with {free_mb} MiB free. '
+                       f"Growing it to {self.grow_target_mb} MiB would leave only {free_after} MiB free, "
+                       f"and macOS {TARGET} staging needs at least {MIN_FREE_MB} MiB. "
+                       f"Use --grow-stub --grow-target-mb {needed} or more. Nothing was changed.")
         if plan["mode"] == "none":
             extra = self.grow_target_mb - ((plan["old_size"] * plan["sector_size"]) >> 20)
             raise Stop(
