@@ -23,7 +23,9 @@ A Mac starts only a macOS that Apple's installer set up. The installer creates t
 
 The tool never writes APFS, the startup security policy, NVRAM or the boot loader. `list`, `plan` and `apply --dry-run` write nothing.
 
-A gap on the disk can still belong to a whole-disk migration. `apply` (including `--dry-run`) and `cancel --regrow` check the mounted EFI partition first. They stop if `removed.json` or `grow-luks.json` is present under `aurora/whole-disk/`, or if `claimed.json` is present and a completed claim cannot be confirmed. Leave the migration records intact. You can still inspect the layout with `plan` and withdraw the restore request with plain `cancel`.
+A gap on the disk can still belong to a whole-disk migration. Before reusing space, `apply` (including `--dry-run`) and `cancel --regrow` check both the mounted EFI partition and this installation’s startup System volume. Recovery writes its removal journal before deleting macOS. A power loss can leave that journal pending even when Linux has no record yet.
+
+An unfinished or unreadable removal journal, a pending `removed.json` or `grow-luks.json` under `aurora/whole-disk/`, or an ambiguous `claimed.json` stops the request. Leave the migration records intact. You can still inspect the layout with `plan` and withdraw the restore request with plain `cancel`.
 
 Space: the installer package size twice (package and installed app) plus 35 GB for macOS, about 66 GiB for 27.2.1. With `--replace`, Aurora's small startup container stays until macOS is installed, because its recovery account is the owner that approves the new macOS. Remove it afterwards from macOS with Aurora Installer.
 

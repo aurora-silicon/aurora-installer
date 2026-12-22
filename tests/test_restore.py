@@ -9,6 +9,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1080,12 +1081,18 @@ class WholeDiskReservations(unittest.TestCase):
     def setUp(self):
         self.esp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.esp)
-        self.chosen = {"esp": self.ESP}
-        self.plan = {"digest": "example", "disk": "test-disk", "partitions": [],
+        self.chosen = {"esp": self.ESP, "group": fx.STUB_GROUP.upper()}
+        self.own = {"uuid": self.CLAIM["installationStoreUUID"], "node": os.path.join(self.esp, "stub"),
+                    "start": GIB, "size": GIB}
+        with open(self.own["node"], "wb") as f:
+            f.write(fx.container(fx.STUB_VOLUMES, empty_system_tree=True))
+        self.plan = {"digest": "example", "disk": "test-disk", "partitions": [self.own],
+                     "own": self.own["uuid"],
                      "shrink": {"node": "test-disk6"}, "installer": SMALL}
         self.enterContext(mock.patch.object(ar, "build", return_value=(self.chosen, self.plan)))
         self.enterContext(mock.patch.object(wd, "read_chosen", return_value=self.chosen))
-        self.enterContext(mock.patch.object(wd, "read_gpt", return_value={"parts": [], "sector": 4096}))
+        self.enterContext(mock.patch.object(wd, "read_gpt", return_value={"parts": [self.own], "sector": 4096}))
+        self.enterContext(mock.patch.object(wd, "classify", return_value={"own": self.own}))
         self.enterContext(mock.patch.object(ar, "root_crypt", return_value=None))
         root = {"node": "test-disk6", "start": GIB, "size": GIB}
         self.enterContext(mock.patch.object(ar, "regrow_plan", return_value=(root, GIB)))
@@ -1205,6 +1212,80 @@ class WholeDiskReservations(unittest.TestCase):
         self.assertTrue(os.path.isfile(path))
         self.assertFalse(os.path.exists(request))
         self.assertNotIn("--regrow", self.out.getvalue())
+
+    @contextlib.contextmanager
+    def journal(self, raw):
+        info = {"mode": 0o100600, "size": len(raw)}
+        with mock.patch.object(apfs_ro.Volume, "resolve", return_value=(42, 8)) as lookup, \
+                mock.patch.object(apfs_ro.Volume, "inode", return_value=info), \
+                mock.patch.object(apfs_ro.Volume, "read_file", return_value=raw) as read:
+            yield read
+            lookup.assert_called_with("/Aurora/Recovery/State/whole-disk-removal.json")
+
+    def test_recovery_can_be_pending_before_the_efi_record_exists(self):
+        request = self.write(os.path.join(ar.REQUEST_DIR, "request.json"), "keep")
+        with self.journal(json.dumps(dict(self.CLAIM, phase="deleting")).encode()):
+            for args in (("apply", "27", "--yes"), ("apply", "27", "--dry-run"),
+                         ("apply", "27", "--replace", "--yes"), ("cancel", "--regrow")):
+                with self.subTest(args=args):
+                    self.assertEqual(self.cli(*args), 2)
+                    self.assertIn("unfinished macOS removal", self.err.getvalue())
+                    self.assertTrue(os.path.exists(request))
+            self.assertEqual(self.cli("cancel"), 0)
+            self.assertFalse(os.path.exists(request))
+            self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_only_completed_local_journal_allows_a_restore(self):
+        record = dict(self.CLAIM, phase="complete")
+        with self.journal(json.dumps(record).encode()):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+            self.assertEqual(self.cli("cancel", "--regrow", "--dry-run"), 0)
+        for change in ({"espUUID": self.own["uuid"]}, {"installationStoreUUID": self.ESP},
+                       {"phase": "unknown"}, {"schema": True}):
+            with self.subTest(change=change), self.journal(json.dumps(dict(record, **change)).encode()):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        for raw in (b'{}', b'{"phase":"deleting",' + json.dumps(record).encode()[1:], b'\xff'):
+            with self.journal(raw):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        with self.journal(b" " * 65537) as read:
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+            read.assert_not_called()
+
+    def test_unreadable_checkpoint_cannot_establish_absence(self):
+        # The block-zero tree has no journal. A later checkpoint may have one.
+        image = fx.container(fx.STUB_VOLUMES, empty_system_tree=True)
+        base = len(image) // fx.BS
+        nx = bytearray(image[:fx.BS])
+        struct.pack_into("<Q", nx, 40, base + 1)
+        struct.pack_into("<I", nx, 104, 1)
+        struct.pack_into("<Q", nx, 112, base)
+        with open(self.own["node"], "wb") as f:
+            f.write(fx._seal(nx) + image[fx.BS:] + bytes(fx.BS))
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+        pread = os.pread
+        for short in (True, False):
+            def read(fd, length, offset):
+                if offset == base * fx.BS:
+                    if short:
+                        return b""
+                    raise OSError("checkpoint read failed")
+                return pread(fd, length, offset)
+
+            with self.subTest(short=short), mock.patch.object(os, "pread", read):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+                self.assertEqual(self.cli("cancel", "--regrow"), 2)
+                self.assertEqual(self.cli("cancel"), 0)
+                self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_only_missing_paths_mean_no_journal(self):
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+        with mock.patch.object(apfs_ro.Volume, "resolve", side_effect=apfs_ro.ApfsError("read failed")):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        with self.journal(b"{}") as read:
+            read.side_effect = OSError
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        self.chosen["group"] = self.ESP
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
 
 
 class ServerErrors(unittest.TestCase):
