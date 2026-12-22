@@ -539,6 +539,21 @@ struct OnePageInstallerView: View {
           onEditingChange: { session.setSizeEditing($0) }
         )
         .onAppear(perform: applyEncryptionDefault)
+        if MacOSRemovalFeature.isEnabled {
+          Picker(
+            "Boot mode",
+            selection: Binding(get: { session.bootMode }, set: { session.setBootMode($0) })
+          ) {
+            Text("Dual Boot").tag(BootMode.dualBoot)
+            Text("Single Boot").tag(BootMode.singleBoot)
+          }
+          .pickerStyle(.segmented)
+          .disabled(session.isBusy)
+          if session.bootMode == .singleBoot {
+            Text("macOS stays in place until you finish Recovery setup and choose Remove macOS.")
+              .foregroundStyle(InstallerTheme.secondaryText)
+          }
+        }
         if let notice = session.allocationNotice {
           CautionCallout(text: notice)
         }
@@ -806,7 +821,14 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if failure.retryRecoveryAvailable {
+      if session.helperResumeAvailable {
+        Button(PlainLanguage.startHelperToResumeAction) {
+          session.presentResumeHelperCredentials()
+        }
+        .auroraPrimaryButton()
+        .disabled(!session.canStartHelperToResume)
+        .keyboardShortcut(.defaultAction)
+      } else if failure.retryRecoveryAvailable {
         Button(PlainLanguage.retry) { showsRecoveryRetryConfirmation = true }
           .auroraPrimaryButton()
           .disabled(!session.canRetryRecoveryAuthorization)
@@ -952,7 +974,7 @@ struct OnePageInstallerView: View {
       if let technical {
         InstallerDetailsButton(title: "Details", text: technical)
       }
-      if session.hasExecutionStarted && !retryAvailable {
+      if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
           text:
             "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
