@@ -55,11 +55,17 @@ def setup(workdir, name, lba):
     json.dump(state, open(os.path.join(d, "state.json"), "w"))
     tools = os.path.join(d, "tools")
     os.makedirs(tools, exist_ok=True)
-    for prog in ("diskutil", "newfs_msdos", "nvram", "bputil", "mount", "system_profiler"):
+    for prog in ("diskutil", "newfs_msdos", "nvram", "bputil", "mount", "system_profiler",
+                 "curl"):
         p = os.path.join(tools, prog)
         with open(p, "w") as f:
-            f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
-                    f"{disk.path} {d}/state.json {prog} \"$@\"\n")
+            if prog == "curl":
+                # Disk-image runs use local images; an https image must fail
+                # before macOS is deleted rather than reaching the network.
+                f.write("#!/bin/sh\nexit 7\n")
+            else:
+                f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
+                        f"{disk.path} {d}/state.json {prog} \"$@\"\n")
         os.chmod(p, stat.S_IRWXU)
     images = {}
     for role in ("boot", "root"):

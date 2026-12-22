@@ -625,6 +625,80 @@ enum FreshWholeDiskInstall {
     }
   }
 
+  /// Opens the local file or https curl stream an image comes from.
+  private static func openImageInput(
+    _ image: FreshWholeDiskImage, tools: FreshWholeDiskTools
+  ) throws -> (FileHandle, Process?) {
+    if image.source.hasPrefix("https://") {
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: tools.curl)
+      p.arguments = [
+        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir",
+        "=https", image.source,
+      ]
+      let pipe = Pipe()
+      p.standardOutput = pipe
+      p.standardInput = FileHandle.nullDevice
+      try p.run()
+      return (pipe.fileHandleForReading, p)
+    }
+    guard let file = FileHandle(forReadingAtPath: image.source) else {
+      throw failure("\(image.source) can’t be read.")
+    }
+    return (file, nil)
+  }
+
+  private static func closeImageInput(_ input: FileHandle, process: Process?) {
+    if let process, process.isRunning {
+      process.terminate()
+      process.waitUntilExit()
+    }
+    if process == nil { input.closeFile() }
+  }
+
+  /// Streams a boot/root image from its local file or https source without
+  /// writing, checking it is exactly the pinned size and SHA-256. Runs before
+  /// macOS is deleted so a dead URL or wrong local bytes cannot cost the
+  /// owner their macOS installation.
+  static func verifyImageSource(
+    _ image: FreshWholeDiskImage, role: FreshWholeDiskRole, tools: FreshWholeDiskTools
+  ) throws {
+    guard image.size > 0, image.sha256.count == 64 else {
+      throw failure("The release’s \(role.rawValue) image metadata is incomplete.")
+    }
+    let (input, process) = try openImageInput(image, tools: tools)
+    defer { closeImageInput(input, process: process) }
+    var digest = FreshWholeDiskSHA256()
+    var received: UInt64 = 0
+    while true {
+      let data = try freshAutoreleasePool { input.readData(ofLength: chunk) }
+      if data.isEmpty { break }
+      received += UInt64(data.count)
+      guard received <= image.size else {
+        throw failure(
+          "The \(role.rawValue) image is longer than the release says. Nothing was changed.")
+      }
+      digest.update(data)
+    }
+    if let process {
+      process.waitUntilExit()
+      guard process.terminationStatus == 0 else {
+        throw failure(
+          "The download of the \(role.rawValue) image stopped (curl \(process.terminationStatus)). Nothing was changed."
+        )
+      }
+    }
+    guard received == image.size else {
+      throw failure(
+        "The \(role.rawValue) image ended after \(received) of \(image.size) bytes. Nothing was changed."
+      )
+    }
+    guard digest.finish() == image.sha256.lowercased() else {
+      throw failure(
+        "The \(role.rawValue) image’s SHA-256 doesn’t match the release. Nothing was changed.")
+    }
+  }
+
   /// Streams `image` onto `part` in whole blocks, counting and hashing what
   /// it writes, flushes, then reads it back and hashes it again. Any
   /// difference fails; the journal isn't marked, so the next attempt writes
@@ -643,35 +717,8 @@ enum FreshWholeDiskInstall {
     }
     let (fd, base) = try openTarget(part, tools: tools)
     defer { close(fd) }
-    var process: Process?
-    let input: FileHandle
-    if image.source.hasPrefix("https://") {
-      let p = Process()
-      p.executableURL = URL(fileURLWithPath: tools.curl)
-      p.arguments = [
-        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir",
-        "=https", image.source,
-      ]
-      let pipe = Pipe()
-      p.standardOutput = pipe
-      p.standardInput = FileHandle.nullDevice
-      try p.run()
-      process = p
-      input = pipe.fileHandleForReading
-    } else {
-      guard let file = FileHandle(forReadingAtPath: image.source) else {
-        throw failure("\(image.source) can’t be read.")
-      }
-      input = file
-    }
-    defer {
-      if let process, process.isRunning {
-        // A failed write leaves the download running; stop it.
-        process.terminate()
-        process.waitUntilExit()
-      }
-      if process == nil { input.closeFile() }
-    }
+    let (input, process) = try openImageInput(image, tools: tools)
+    defer { closeImageInput(input, process: process) }
     var digest = FreshWholeDiskSHA256()
     var done: UInt64 = 0
     var pending = Data()
@@ -697,8 +744,6 @@ enum FreshWholeDiskInstall {
         }
         received += UInt64(data.count)
         guard received <= image.size else {
-          process?.terminate()
-          process?.waitUntilExit()
           throw failure(
             "The image is longer than the release says. \(part.identifier) is unfinished.")
         }

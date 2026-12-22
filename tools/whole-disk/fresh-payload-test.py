@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -117,6 +118,7 @@ def make_payload(d, boot_bytes, root_bytes):
     app_files = {
         "Contents/Info.plist": app_info,
         "Contents/MacOS/OmarchyRecovery": executable,
+        "Contents/Resources/large.bin": b"L" * (1 << 20) + b"x" * 4096,
     }
     manifest = {
         "schema": 1,
@@ -137,6 +139,7 @@ def make_payload(d, boot_bytes, root_bytes):
         "esp/EFI/BOOT/BOOTAA64.EFI": b"MZ" + b"efi",
         "esp/aurora/recovery/omarchy-recovery-app.json": json.dumps(
             manifest, sort_keys=True, separators=(",", ":")).encode(),
+        "esp/large-esp.bin": b"E" * (1 << 20) + b"y" * 4096,
     }
     for name, data in app_files.items():
         members["esp/aurora/recovery/Aurora Installer.app/" + name] = data
@@ -225,27 +228,40 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
                    "firmware": "27.2", "allowCustomBootArguments": True}
 
     def run(label, needle, startup=startup_req, payload=payload_req, hw=hardware,
-            sfr_version="27.2", give=True, vendor=True):
+            sfr_version="27.2", give=True, vendor=True, disk_request=None,
+            vendor_dir=None, request_dir=None, extra_args=()):
         firmware(sfr_version)
         paths = {}
         for name, value in (("startup", startup), ("payload", payload), ("hardware", hw)):
-            paths[name] = os.path.join(d, f"preflight-{name}.json")
+            parent = request_dir or d
+            os.makedirs(parent, exist_ok=True)
+            paths[name] = os.path.join(parent, f"preflight-{name}.json")
             json.dump(value, open(paths[name], "w"))
         extra = ["--test-hardware", paths["hardware"]]
         if vendor:
-            extra += ["--vendorfw-dir", vendorfw_dir]
+            extra += ["--vendorfw-dir", vendor_dir or vendorfw_dir]
         if give:
             extra += ["--startup-request", paths["startup"],
                       "--payload-request", paths["payload"]]
-        before = disk.pread(0, 8 * fsi.SS)
-        p = fsi.install(disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
-        if needle is None:
-            if p.returncode or "Preflight passed" not in p.stdout:
+        extra += list(extra_args)
+        req_path = os.path.join(d, "request.json")
+        saved_request = open(req_path).read() if disk_request is not None else None
+        if disk_request is not None:
+            json.dump(disk_request, open(req_path, "w"))
+        try:
+            before = disk.pread(0, 8 * fsi.SS)
+            p = fsi.install(disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
+            if needle is None:
+                if p.returncode or "Preflight passed" not in p.stdout:
+                    fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
+                return
+            if p.returncode != 2 or needle not in p.stderr or fst.state(d).get("log") \
+                    or disk.pread(0, 8 * fsi.SS) != before \
+                    or "Nothing was changed" not in p.stderr:
                 fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
-            return
-        if p.returncode != 2 or needle not in p.stderr or fst.state(d).get("log") \
-                or disk.pread(0, 8 * fsi.SS) != before or "Nothing was changed" not in p.stderr:
-            fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
+        finally:
+            if saved_request is not None:
+                open(req_path, "w").write(saved_request)
 
     vendorfw_dir = os.path.join(d, "vendorfw")
     os.makedirs(vendorfw_dir, exist_ok=True)
@@ -264,6 +280,57 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
         startup=dict(startup_req, image=os.path.join(d, "missing.ipsw")))
     run("restore identity for another build", "",
         startup=dict(startup_req, manifestSHA256="0" * 64))
+    # The boot/root images are checked against their pins before macOS goes.
+    bad_root = os.path.join(d, "bad-root.img")
+    root_bytes = bytearray(open(req["root"]["source"], "rb").read())
+    root_bytes[0] ^= 1
+    open(bad_root, "wb").write(root_bytes)
+    run("local root image with the wrong bytes", "SHA-256",
+        disk_request=dict(req, root=dict(req["root"], source=bad_root)))
+    dead_root = dict(req["root"], source="https://updates.cdn-apple.com/example/root.img")
+    run("dead https root image", "download", disk_request=dict(req, root=dead_root))
+
+    # Inputs, requests and keys on the macOS container would be deleted with it.
+    apfs = plistlib.loads(subprocess.run(
+        [os.path.join(tools, "diskutil"), "apfs", "list", "-plist"],
+        capture_output=True, check=True).stdout)
+    macos = next(c for c in apfs["Containers"] if any(v.get("Name") == "Data" for v in c["Volumes"]))
+    data_uuid = next(v["APFSVolumeUUID"] for v in macos["Volumes"] if v.get("Name") == "Data")
+    data_root = os.path.join(d, "vols", data_uuid)
+    os.makedirs(data_root, exist_ok=True)
+    state = fsi.state(d)
+    state.setdefault("mounted", []).append(data_uuid)
+    json.dump(state, open(os.path.join(d, "state.json"), "w"))
+    data_root_image = os.path.join(data_root, "root.img")
+    shutil.copyfile(req["root"]["source"], data_root_image)
+    run("root image on the macOS Data volume", "macOS container",
+        disk_request=dict(req, root=dict(req["root"], source=data_root_image)))
+    data_payload = os.path.join(data_root, "payload.zip")
+    shutil.copyfile(payload_path, data_payload)
+    run("payload on the macOS Data volume", "macOS container",
+        payload=dict(payload_req, payload=pin(data_payload)))
+    data_vendor = os.path.join(data_root, "vendorfw")
+    shutil.copytree(vendorfw_dir, data_vendor)
+    run("vendor firmware on the macOS Data volume", "macOS container", vendor_dir=data_vendor)
+    data_key = os.path.join(data_root, "release-key.pem")
+    open(data_key, "wb").write(b"key")
+    run("release key on the macOS Data volume", "macOS container",
+        extra_args=["--release-key", data_key])
+    run("requests on the macOS Data volume", "macOS container", request_dir=data_root)
+    state = fsi.state(d)
+    state["mounted"] = [v for v in state.get("mounted", []) if v != data_uuid]
+    json.dump(state, open(os.path.join(d, "state.json"), "w"))
+
+    # The restore image, app and InstallData must fit the planned partitions.
+    small_stub = dict(req, stubBytes=1 << 20)
+    run("1 MiB startup container", "startup container", disk_request=small_stub,
+        startup=dict(startup_req, stubBytes=1 << 20),
+        payload=dict(payload_req, stubBytes=1 << 20))
+    small_esp = dict(req, espBytes=1 << 20)
+    run("1 MiB EFI partition", "EFI partition", disk_request=small_esp,
+        startup=dict(startup_req, espBytes=1 << 20),
+        payload=dict(payload_req, espBytes=1 << 20))
+
     run("another chip", "chip", hw=dict(hardware, chipID=hardware["chipID"] + 1))
     run("another board", "board", hw=dict(hardware, boardID=hardware["boardID"] + 1))
     run("another device", "apple,j700",

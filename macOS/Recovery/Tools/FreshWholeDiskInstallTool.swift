@@ -45,6 +45,7 @@ import Foundation
       if let dir = value("--test-tools"), let image = value("--test-image") {
         tools.diskutil = dir + "/diskutil"
         tools.newfsMSDOS = dir + "/newfs_msdos"
+        tools.curl = dir + "/curl"
         tools.nvram = dir + "/nvram"
         tools.bputil = dir + "/bputil"
         tools.systemProfiler = dir + "/system_profiler"
@@ -140,6 +141,18 @@ import Foundation
                 "The startup-container or payload request is unreadable, incomplete or for another disk. Nothing was changed."
             )
           }
+          var paths = [
+            requestPath, journal, tools.diskutil, tools.newfsMSDOS, tools.curl, tools.nvram,
+            tools.bputil, tools.systemProfiler, tools.mount,
+          ]
+          if let startupPath { paths.append(startupPath) }
+          if let payloadPath { paths.append(payloadPath) }
+          if let releaseKeyPath { paths.append(releaseKeyPath) }
+          if let archiveKeyPath { paths.append(archiveKeyPath) }
+          if let vendorDirectory { paths.append(vendorDirectory) }
+          #if FRESH_WHOLE_DISK_TEST
+            if let testHardware { paths.append(testHardware) }
+          #endif
           try FreshPreflight.check(
             request: request, boot: image(r["boot"]), root: image(r["root"]),
             stages: FreshLaterStages(
@@ -149,7 +162,8 @@ import Foundation
               payload: payload.request),
             hardware: identity,
             systemFirmware: FreshWholeDiskInstall.systemFirmwareVersion(
-              plan, layout: layout, tools: tools))
+              plan, layout: layout, tools: tools),
+            plan: plan, tools: tools, paths: paths)
         }
       }
       #if FRESH_WHOLE_DISK_TEST
