@@ -142,6 +142,10 @@ class TooBig(Refusal):
     """An encrypted root whose file system doesn't fit the freed space yet."""
 
 
+class AllocationExcess(Refusal):
+    """A validated single-device mapping exceeds the encrypted allocation limit."""
+
+
 def run(argv, input=None, check=True):
     p = subprocess.run(argv, input=input, capture_output=True, text=True)
     if check and p.returncode:
@@ -223,7 +227,8 @@ def _apfs_exists(vol, path):
     try:
         vol.resolve(path)
         return True
-    except (apfs_ro.ApfsError, OSError, KeyError):
+    # A failed lookup cannot prove this isn't another Aurora startup volume.
+    except apfs_ro.ApfsPathNotFound:
         return False
 
 
@@ -257,8 +262,10 @@ def container_info(node):
         src = type("_Fd", (), {"pread": staticmethod(lambda n, off: os.pread(fd, n, off))})
         c = apfs_ro.Container(src)
         out = []
-        for v in c.volumes():
-            stub = (v.role == apfs_ro.ROLE_SYSTEM
+        volumes = c.volumes()
+        has_update = any(v.role == ROLE_UPDATE for v in volumes)
+        for v in volumes:
+            stub = (has_update and v.role == apfs_ro.ROLE_SYSTEM
                     and any(_apfs_exists(v, marker) for marker in STUB_MARKERS))
             out.append({"name": v.name, "role": v.role, "group": v.group.upper(),
                         "encrypted": v.encrypted, "aurora_stub": stub})
@@ -323,7 +330,7 @@ def classify(gpt, chosen, inspect=None):
             continue
         try:
             vols = inspect(p["node"])
-        except (apfs_ro.ApfsError, OSError) as e:
+        except (apfs_ro.ApfsError, OSError, KeyError) as e:
             raise Refusal(f"{p['node']} couldn't be read as an APFS container ({e}); "
                           "its contents can't be reviewed.")
         p = dict(p, volumes=vols)
@@ -376,7 +383,7 @@ OWNER_PHASES = {
 
 def _missing_preboot_files(container, group, username, generated_uid):
     """Verify the four Preboot recovery metadata plists for this owner."""
-    if not group or not username or not generated_uid:
+    if not all(isinstance(s, str) and s for s in (group, username, generated_uid)):
         return list(REQUIRED_PREBOOT_FILES)
     try:
         preboot = container.volume(role=ROLE_PREBOOT)
@@ -419,16 +426,16 @@ def owner_state(node, group=None):
     try:
         c = apfs_ro.Container(node)
         vol = c.volume(role=apfs_ro.ROLE_SYSTEM)
-    except (apfs_ro.ApfsError, OSError) as e:
+        promoted = (
+            not _apfs_exists(vol, "/.IAPhysicalMedia")
+            and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
+            and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
+        )
+    except (apfs_ro.ApfsError, OSError, KeyError) as e:
         return {"recovery": False, "account": None, "phase": None, "problem": f"unreadable ({e})"}
     receipt = _apfs_read(vol, "/Aurora/Recovery/State/installation.json")
     pointer = _apfs_read(vol, "/Aurora/Recovery/account-target.json")
     recovery = receipt is not None and _apfs_read(vol, "/aura") is not None
-    promoted = (
-        not _apfs_exists(vol, "/.IAPhysicalMedia")
-        and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
-        and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
-    )
     rec = None
     if pointer:
         try:
@@ -439,7 +446,8 @@ def owner_state(node, group=None):
             pass
     preboot_missing = None
     if recovery and rec and rec.get("phase") == "finalized":
-        target_group = group or ((rec.get("target") or {}).get("groupUUID"))
+        target = rec.get("target")
+        target_group = group or (target.get("groupUUID") if isinstance(target, dict) else None)
         preboot_missing = _missing_preboot_files(
             c, target_group, rec.get("username"), rec.get("generatedUID"))
     return owner_problem(recovery, pointer, group, promoted=promoted,
@@ -453,6 +461,8 @@ def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missi
         try:
             rec = json.loads(pointer)
             if not isinstance(rec, dict):
+                raise ValueError
+            if any(key in rec and not isinstance(rec[key], str) for key in ("username", "phase")):
                 raise ValueError
             state["account"], state["phase"] = rec.get("username"), rec.get("phase")
         except ValueError:
@@ -1677,11 +1687,75 @@ def crypt_copy_space(crypt, part, hole, devs):
     if not root_fits(fs["used"], room):
         limit = room - MIN_CLAIM
         excess = fs["used"] - limit
-        raise Refusal(f"btrfs has {fs['used']:,} allocated bytes. The maximum after allowing "
-                      f"for the encrypted data offset, alignment and 1 GiB reserve is {limit:,}. "
-                      f"Allocation exceeds this by {excess:,} {'byte' if excess == 1 else 'bytes'}. "
-                      "Free space reported by df does not measure allocated chunks.")
+        raise AllocationExcess(
+            f"btrfs has {fs['used']:,} allocated bytes. The maximum after allowing "
+            f"for the encrypted data offset, alignment and 1 GiB reserve is {limit:,}. "
+            f"Allocation exceeds this by {excess:,} {'byte' if excess == 1 else 'bytes'}. "
+            "Free space reported by df does not measure allocated chunks.")
     return room
+
+
+def btrfs_physical_used(text, allocated):
+    """Estimate occupied bytes only for a matching, single-device allocation.
+
+    filesystem df reports logical block groups. Account for DUP on disk and
+    never add GlobalReserve a second time since it is part of Metadata.
+    """
+    seen = set()
+    total = used = 0
+    try:
+        rows = json.loads(text)["filesystem-df"]
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            kind, profile = row["bg-type"], row["bg-profile"]
+            size, occupied = row["total"], row["used"]
+            if (kind in seen or type(size) is not int or type(occupied) is not int
+                    or not 0 <= occupied <= size):
+                return None
+            seen.add(kind)
+            if kind == "GlobalReserve" and profile == "single":
+                continue
+            if kind not in ("Data", "Metadata", "System") or not size:
+                return None
+            copies = {"single": 1, "DUP": 2}[profile]
+            total += copies * size
+            used += copies * occupied
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    if not {"Data", "Metadata", "System"} <= seen or total != allocated or not used:
+        return None
+    return used
+
+
+def allocation_diagnostics(root, fs, target):
+    """Explain an existing refusal. These observations can never authorize a move."""
+    used = None
+    try:
+        result = subprocess.run(["btrfs", "--format", "json", "filesystem", "df", "--raw", root],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env=dict(os.environ, LC_ALL="C"), timeout=15)
+        if not result.returncode and not result.stderr.strip():
+            used = btrfs_physical_used(result.stdout, fs["used"])
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    limit = target - MIN_CLAIM
+    if used is None:
+        note = "The occupied physical space could not be confirmed."
+    elif used > limit:
+        note = (f"Even packed tightly with the same copy counts, the {used:,} occupied bytes "
+                f"exceed the allocation limit by {used - limit:,} bytes.")
+    else:
+        note = (f"Occupied blocks use {used:,} physical bytes. Unused space inside allocated "
+                "chunks may be spread across the device.")
+    if fs["size"] > target:
+        try:
+            minimum = check_btrfs_shrink(root, fs, target)
+        except Refusal as error:
+            note += f" The shrink check reported “{error}”."
+        else:
+            note += f" The estimated minimum device size is {minimum:,} bytes."
+    return note + " These limits overlap. File deletion may leave whole chunks allocated."
 
 
 def check_btrfs_shrink(root, fs, target):
@@ -1705,6 +1779,7 @@ def check_btrfs_shrink(root, fs, target):
     if minimum > target:
         raise Refusal(f"the btrfs minimum device size of {minimum:,} bytes exceeds "
                       f"the temporary shrink target of {target:,} bytes")
+    return minimum
 
 
 def check_removal_space(gpt, chosen, layout, root="/"):
@@ -1731,7 +1806,11 @@ def check_removal_space(gpt, chosen, layout, root="/"):
     print(f"Encrypted data offset: {crypt['offset']:,} bytes. "
           f"Aligned filesystem capacity: {crypt_fs_room(crypt, hole):,} bytes.")
     devices = btrfs_devs(root)
-    room = crypt_copy_space(crypt, part, hole, devices)
+    try:
+        room = crypt_copy_space(crypt, part, hole, devices)
+    except AllocationExcess as error:
+        note = allocation_diagnostics(root, devices[0], crypt_fs_room(crypt, hole))
+        raise Refusal(f"{error} {note}") from error
     fs = devices[0]
     print(f"Btrfs has {fs['used']:,} allocated bytes. The limit with 1 GiB reserved "
           f"is {room - MIN_CLAIM:,} bytes.")
