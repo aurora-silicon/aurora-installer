@@ -623,6 +623,8 @@
     /// Erase to free space: a fresh scan with container facts, to recheck
     /// the row before anything is deleted.
     var collect: (@Sendable () throws -> NativeCollectedDisk)? = nil
+    /// Moves aside the install journals of an extent whose partitions are gone.
+    var retireJournals: (@Sendable (Range<UInt64>) throws -> Void)? = nil
 
     func execute(
       _ plan: AuroraRemovalPlan, authorization: MachineOwnerAuthorization? = nil,
@@ -741,57 +743,80 @@
       _ plan: AuroraRemovalPlan, record: (String) throws -> Void
     ) throws {
       var removed = Set<String>()
-      // Delete the startup container first: if a volume is busy, diskutil refuses
-      // before the Linux partitions are touched. No force-unmount or -force fallback.
-      for (index, member) in plan.members.enumerated() {
-        let current = try disks.snapshot()
-        try plan.validate(current, removed: removed)
-        let target = try plan.live(member, in: current)
-        try record("removing-\(member.uuid)")
-        do {
+      var began = false
+      func note(_ phase: String) throws {
+        try record(phase)
+        began = true
+      }
+      do {
+        // Delete the startup container first: if a volume is busy, diskutil refuses
+        // before the Linux partitions are touched. No force-unmount or -force fallback.
+        for (index, member) in plan.members.enumerated() {
+          let current = try disks.snapshot()
+          try plan.validate(current, removed: removed)
+          let target = try plan.live(member, in: current)
+          try note("removing-\(member.uuid)")
           if plan.kind == .eraseToFreeSpace ? member.type == "Apple_APFS" : index == 0 {
             // Without a new name, current macOS deletes the physical store too.
             try disks.deleteContainer(target, disk: current.disk)
           } else {
             try disks.erasePartition(target, disk: current.disk)
           }
-        } catch {
-          // A disk that is the reviewed layout minus what went is safe to plan
-          // again from a fresh scan, so the record doesn't block what follows.
-          guard plan.kind == .eraseToFreeSpace || removed.isEmpty,
-            let after = try? disks.snapshot(), (try? plan.validate(after, removed: removed)) != nil
-          else { throw error }
-          try record("stopped")
-          throw RemovalStopped(
-            removed: removed, total: plan.members.count,
-            detail: (error as? RemovalFailure)?.message ?? error.localizedDescription)
+          removed.insert(member.uuid)
+          try plan.validate(disks.snapshot(), removed: removed)
         }
-        removed.insert(member.uuid)
-        try plan.validate(disks.snapshot(), removed: removed)
+        // Erase leaves the extent unallocated: nothing grows into it.
+        if plan.kind == .eraseToFreeSpace {
+          try plan.validate(disks.snapshot(), removed: removed)
+          try note("complete")
+          return
+        }
+        // With nothing deleted yet (free space only), a refused preflight must
+        // not leave a journal behind that blocks later installs.
+        if !plan.members.isEmpty { try note("returning-space-to-macos") }
+        let current = try disks.snapshot()
+        try plan.validate(current, removed: removed)
+        let macOS = try plan.live(plan.macOS, in: current)
+        let limit = try disks.growLimit(macOS, disk: current.disk)
+        guard limit.addingReportingOverflow(1_048_576).partialValue >= plan.targetMacOSBytes else {
+          throw RemovalFailure(
+            message:
+              "macOS reports it can only grow to \(RemovalText.size(limit)), not \(RemovalText.size(plan.targetMacOSBytes))."
+          )
+        }
+        if plan.members.isEmpty { try note("returning-space-to-macos") }
+        try disks.growContainer(macOS, disk: current.disk)
+        try plan.validate(disks.snapshot(), removed: removed, expanded: true)
+        try note("complete")
+      } catch where began {
+        try stop(plan, removed: removed, after: error, record: record)
       }
-      // Erase leaves the extent unallocated: nothing grows into it.
-      if plan.kind == .eraseToFreeSpace {
-        try plan.validate(disks.snapshot(), removed: removed)
-        try record("complete")
-        return
+    }
+
+    /// Ends a run after a failed step. The tool has exited, so a disk that is
+    /// exactly the reviewed layout minus what went is safe to plan again from a
+    /// fresh scan, and the record doesn't block what follows. Any other disk
+    /// keeps the unfinished record.
+    private func stop(
+      _ plan: AuroraRemovalPlan, removed: Set<String>, after error: any Error,
+      record: (String) throws -> Void
+    ) throws -> Never {
+      guard let after = try? disks.snapshot(), (try? plan.validate(after, removed: removed)) != nil
+      else { throw error }
+      let gone = plan.members.filter { removed.contains($0.uuid) }
+      if let start = gone.map(\.offset).min(), let end = gone.map(\.end).max() {
+        // A later install at the same size must not find the removed
+        // installation's journal and take its own work for done.
+        do {
+          try retireJournals?(start..<end)
+        } catch _ {
+          throw error
+        }
       }
-      // With nothing deleted yet (free space only), a refused preflight must
-      // not leave a journal behind that blocks later installs.
-      if !plan.members.isEmpty { try record("returning-space-to-macos") }
-      let current = try disks.snapshot()
-      try plan.validate(current, removed: removed)
-      let macOS = try plan.live(plan.macOS, in: current)
-      let limit = try disks.growLimit(macOS, disk: current.disk)
-      guard limit.addingReportingOverflow(1_048_576).partialValue >= plan.targetMacOSBytes else {
-        throw RemovalFailure(
-          message:
-            "macOS reports it can only grow to \(RemovalText.size(limit)), not \(RemovalText.size(plan.targetMacOSBytes))."
-        )
-      }
-      if plan.members.isEmpty { try record("returning-space-to-macos") }
-      try disks.growContainer(macOS, disk: current.disk)
-      try plan.validate(disks.snapshot(), removed: removed, expanded: true)
-      try record("complete")
+      try record("stopped")
+      throw RemovalStopped(
+        removed: removed, total: plan.members.count,
+        detail: (error as? RemovalFailure)?.message ?? error.localizedDescription)
     }
 
     /// Nothing is deleted unless macOS then reports the running macOS as both
