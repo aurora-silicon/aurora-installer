@@ -441,7 +441,11 @@
         PlainLanguage.savedInstallationHelperStopped(switchedOff: helper.canTurnBackOn))
     }
 
-    private func resumePendingInstallation() async {
+    /// Loads the saved job. With `continuing`, the person has just typed the
+    /// password: a job that waits only for it is reported by returning true,
+    /// without stopping on the paused screen.
+    @discardableResult
+    private func resumePendingInstallation(continuing: Bool = false) async -> Bool {
       operationID = UUID()
       let currentOperation = operationID
       hasExecutionStarted = true
@@ -479,7 +483,7 @@
           },
           statusDetail: makeStatusDetailHandler(operation: currentOperation)
         )
-        guard operationID == currentOperation else { return }
+        guard operationID == currentOperation else { return false }
         drainJournal(received)
         operationID = UUID()
         switch restoration {
@@ -491,11 +495,8 @@
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
-          phase = .failed(
-            PlainLanguage.failure(
-              for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
-              retryRecoveryAvailable: true))
-          await refreshPendingOptions()
+          if continuing { return true }
+          await pauseForRecoveryAuthorization()
         case .requiresRecoveryRetry(let failure):
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
@@ -510,7 +511,7 @@
           let helper = await environment.probeHelperStatus()
           if Self.helperCanBeStartedToResume(helper) {
             presentStoppedHelperForPendingInstallation(helper)
-            return
+            return false
           }
         }
         if error as? EngineXPCSubmissionError == .machineOwnerCredentialsRejected {
@@ -523,6 +524,16 @@
           phase = .unsupported(PlainLanguage.failure(for: error))
         }
       }
+      return false
+    }
+
+    /// The saved job needs the macOS password, and the person must type it.
+    private func pauseForRecoveryAuthorization() async {
+      phase = .failed(
+        PlainLanguage.failure(
+          for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
+          retryRecoveryAvailable: true))
+      await refreshPendingOptions()
     }
 
     // MARK: Plan preparation
@@ -1134,6 +1145,15 @@
       guard !isExecuting, let context = credentialSheet.context else {
         return
       }
+      await run(context, authorization: authorization)
+    }
+
+    /// With `continuing`, the saved job goes on with the password that just
+    /// started the helper, so there is no sheet to show as verifying.
+    private func run(
+      _ context: CredentialSheetContext, authorization: MachineOwnerAuthorization,
+      continuing: Bool = false
+    ) async {
       switch context.kind {
       case .install, .updateBootLoader:
         guard canStartInstallation else {
@@ -1195,8 +1215,16 @@
         helperResumeSwitchedOff = false
         isExecuting = false
         isBusy = true
-        defer { isBusy = false }
-        await resumePendingInstallation()
+        let needsOnlyPassword = await resumePendingInstallation(continuing: true)
+        isBusy = false
+        guard needsOnlyPassword else { return }
+        guard canRetryRecoveryAuthorization else {
+          await pauseForRecoveryAuthorization()
+          return
+        }
+        await run(
+          CredentialSheetContext(kind: .retryRecoveryAuthorization, bindingDigest: ""),
+          authorization: authorization, continuing: true)
         return
       }
 
@@ -1213,7 +1241,7 @@
       // journal chunk) or the run ends without one.
       if context.kind != .retryRecoveryAuthorization, let plan {
         phase = .awaitingInstall(plan, helper: helper, sheet: .presented(context.verifying()))
-      } else {
+      } else if !continuing {
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
@@ -1329,10 +1357,10 @@
     /// Leaves the credential sheet behind and shows the Install screen. Safe
     /// to call more than once.
     private func beginInstallingIfNeeded() {
+      retrySheet = .hidden
       if case .installing = phase {
         return
       }
-      retrySheet = .hidden
       phase = .installing(journal.display(startedAt: installStartedAt))
     }
 
@@ -1411,6 +1439,13 @@
           phase = .awaitingInstall(plan, helper: helper, sheet: .presented(reopened))
         } else {
           retrySheet = .presented(reopened)
+          // A job that went on without a sheet already shows as installing.
+          if case .installing = phase {
+            phase = .failed(
+              PlainLanguage.failure(
+                for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
+                retryRecoveryAvailable: recoveryRetryAvailable))
+          }
         }
         return
       }
