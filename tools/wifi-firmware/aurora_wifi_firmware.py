@@ -93,7 +93,9 @@ STAGE_BUDGET = 512 << 20
 # counts as down. Wi-Fi association (link:) can depend on NetworkManager
 # reaching a known network, which is the slowest of the probes.
 VERIFY_WAIT = 150
-# brcmfmac's own words for a firmware that did not come up.
+# brcmfmac's own words for a firmware that did not come up. It logs as itself
+# or, once its wiphy exists, as "ieee80211 phy0".
+BRCMFMAC_LOG = r"brcmfmac|ieee80211 phy\d+"
 FAILED = ("Dongle setup failed", "brcmf_fw_crashed", "firmware: failed to load brcm/brcmfmac",
           "brcmf_pcie_download_fw_nvram: FW failed to initialize", "brcmf_pcie_setup: Dongle setup")
 UP = re.compile(r"brcmf_c_preinit_dcmds: Firmware: (\S+) wl0: (.*?) version (\S+)")
@@ -449,7 +451,8 @@ class Part:
 
     @staticmethod
     def failures():
-        """(driver name or None, words): kernel log lines meaning it did not come up."""
+        """(log prefix, words): kernel log lines meaning it did not come up. The
+        prefix is what the driver's own lines start with (logged_by)."""
         return ()
 
 
@@ -479,7 +482,7 @@ class BroadcomWiFi(Part):
 
     @staticmethod
     def failures():
-        return tuple((None, f) for f in FAILED)
+        return tuple((BRCMFMAC_LOG, f) for f in FAILED)
 
 
 class BroadcomBluetooth(Part):
@@ -682,8 +685,8 @@ class CentauriN1(Part):
 
     @staticmethod
     def failures():
-        return ((None, "Direct firmware load for apple/centauri/"),
-                (None, "required firmware apple/centauri/"))
+        return ((r"\w*centauri\w*", "Direct firmware load for apple/centauri/"),
+                (r"\w*centauri\w*", "required firmware apple/centauri/"))
 
 
 def radio_parts(current, board, model=None, n1=None):
@@ -1710,14 +1713,35 @@ def boot_id():
     return None
 
 
+def journal_messages(text):
+    """The messages of `journalctl -o json`, one line each: a line break
+    inside a message must not start a line of its own."""
+    out = []
+    for line in text.splitlines():
+        try:
+            message = json.loads(line).get("MESSAGE")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(message, list):   # bytes, when they aren't printable text
+            try:
+                message = bytes(message).decode(errors="replace")
+            except (TypeError, ValueError):
+                continue
+        if isinstance(message, str):
+            out.append(" ".join(message.splitlines()))
+    return "".join(m + "\n" for m in out)
+
+
 def kernel_log(run=subprocess.run):
-    for cmd in (["journalctl", "-k", "-b", "0", "--no-pager", "-o", "cat"], ["dmesg"]):
+    for cmd, read in ((["journalctl", "-k", "-b", "0", "--no-pager", "-o", "json",
+                        "--output-fields=MESSAGE"], journal_messages),
+                      (["dmesg"], str)):
         try:
             p = run(cmd, capture_output=True, text=True, errors="replace")
         except OSError:
             continue
-        if p.returncode == 0 and p.stdout:
-            return p.stdout
+        if p.returncode == 0 and (text := read(p.stdout)):
+            return text
     return ""
 
 
@@ -1782,13 +1806,21 @@ def radio_probe(name, text, sys_root=None, up=hci_up):
 PART_TYPES = {cls.key: cls for cls in (BroadcomWiFi, BroadcomBluetooth, MediaTekMT7932, CentauriN1)}
 
 
+def logged_by(prefix, line):
+    """Whether the driver wrote this kernel log line: it starts with its name,
+    and its device's if any ("brcmfmac 0000:01:00.0: ", "brcmfmac: "), after
+    dmesg's time. Text another line quotes, such as a USB device's name, is
+    not the driver's."""
+    return re.match(rf"(?:\[[^\]]*\] )?(?:{prefix})(?: [^ ]+)*?: ", line) is not None
+
+
 def failure(text, keys):
     """The first kernel log words that say one of these parts did not come up."""
     lines = text.splitlines()
     for key in keys:
-        for driver, words in PART_TYPES[key].failures():
+        for prefix, words in PART_TYPES[key].failures():
             for line in lines:
-                if words in line and (driver is None or driver in line):
+                if words in line and logged_by(prefix, line):
                     return words
     return None
 
