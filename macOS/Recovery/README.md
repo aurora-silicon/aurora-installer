@@ -16,6 +16,8 @@ open "build/Aurora Installer.app" --args --preview
 
 Use `--recovery-preview` to preview repair. This build always defines `AURORA_STEP2_PREVIEW` and cannot enroll or modify startup software even when launched in Recovery. Keep only one review app instance open. Previewing does not implement the main installer's proposed new Recovery-account creation flow. Preview builds can simulate the environment check and tool preparation, so their waits and failures can be reviewed; Recovery builds ignore these options. `--preview-check-seconds=N` (0 to 30) sets how long each step takes, `--preview-recheck=owner-changed|fail` sets how checks after the first end, and `--preview-tools=pass|fail` simulates preparing the Recovery tools.
 
+Recovery looks like Stage 1: the same masthead (mark, product name, channel pill; this Mac's name and chip), the four-step bar on Finish, type, buttons, sheets and error badge, in the 840 x 680 window. Design tokens live in `Sources/Design/` (`AuroraDesign.swift` is plain Swift that Stage 1 can share; `AuroraStyle.swift` adapts it to AppKit with dynamic `NSColor`s). Four optional install-config strings change only the look: `appearance` (`dark` or `light`; absent keeps dark), `flavour` (`aurora` or `omarchy`; absent is `aurora`), `distributionName` (the system's name, such as `Fedora Remix`; absent uses the volume name) and `channel` (shown as a pill unless `stable`). An unknown value is ignored; a non-string value is refused like any malformed key. Recovery sets `NSApp.appearance` once at launch and never forces an appearance on a view or sheet. Preview builds take `--preview-flavour=`, `--preview-appearance=`, `--preview-channel=` and `--preview-machine=NAME|CHIP` for the same values. `./snapshots.sh [app] [dir]` renders every screen (welcome, installing, account, complete, error; repair welcome and installing) for both flavours and both appearances from a preview build, for example `./build-preview.sh && ./snapshots.sh "build/Aurora Installer.app" build/snapshots`.
+
 ## Actual Recovery build
 
 ```sh
@@ -56,6 +58,10 @@ Before any change, Recovery checks the object's layout, rejecting any non-empty 
 
 Setup's Startup Security Keys… choice decides which Ed25519 keys Stage 1 accepts for Stage 2: Aurora-managed (the default), My own key, or Both. A Stage 1 can hold keys only when aura built it with signature checks, which adds the `AURORA-S1-KEY01` key block. The common object (`macho/aura-boot.macho`) has none, so for My own key and Both Recovery enrolls the secure-flavour object `macho/aura-secure-boot.macho` instead. It copies the common object's configuration (startup partition, Stage 2 path) into it, fills the keys and enrolls it as it would the common one. The native installer puts that object in the payload from the distribution's `esp/aurora/stage1-secure.macho`; a distribution that doesn't ship one offers only Aurora-managed, and the other two choices are shown disabled. Setup writes the owner key to `aurora/secboot/` on the startup partition and Linux's `aurora-secboot-adopt.service` moves it into the encrypted root at first boot. The keys are checked and recorded, not enforced. Update Boot Loader enrolls the same object kind with the recorded keys.
 
+## Startup security policy
+
+Setup writes `aurora/secboot/policy` on the startup partition when `install-config.json` sets `measuredBoot` or `secureBootEnforce` (both optional booleans): one line `MEASURED_BOOT=on|off` and one line `ENFORCE=on|off`. The setup receipt records the same choice as `measuredBoot` and `secureBootEnforce` (`on` or `off`). Linux's first boot reads the file in every distribution. A missing file means measured boot and enforcing are both off, so a setup that sets neither key removes any earlier file and behaves as before. Measured boot and attestation never stop a Mac from starting. Enforcing is an explicit opt-in that this build refuses before any startup change, because the Stage 1 key block is still written check-only.
+
 ## Updating Stage 1
 
 An existing installation can get a newer Stage 1 without being erased: M1 to M3 the unpadded Mach-O object (also for installations an earlier installer enrolled raw), M4 and later the padded one, including installations an earlier installer enrolled unpadded and loading `m1n1/boot.bin`. Stage 2 on the ESP is left to the distributions, and Linux and its partitions are not touched.
@@ -68,15 +74,21 @@ Recovery then opens on Update startup software instead of Restore. Update runs s
 
 Before shutting down into paired 1TR, the macOS installer selects the new Aurora stub volume as the default startup disk so that holding Touch ID / Power opens the stub's paired Recovery environment. If the Mac is restarted normally instead of shut down, or if another volume was left selected as the default startup disk, `bputil -nc -v <volume-group>` can fail with a pairing error (`pairing (17)` / `Not Paired`).
 
-Both initial setup and `Update Boot Loader…` handle that automatically: if the first `bputil` call fails with a pairing error, Recovery runs `bless --setBoot --mount <stub>` to select the target stub volume and retries `bputil` once. If you ever need to enroll Stage 1 manually from paired 1TR Terminal (for example, after an interrupted handoff), select the stub volume first and then apply permissive security and enroll the staged Mach-O boot object:
+Both initial setup and `Update Boot Loader…` handle that automatically: if the first `bputil` call fails with a pairing error, Recovery records the current startup disk (`bless --getBoot`), runs `bless --setBoot --mount <stub>` to select the target stub volume and retries `bputil` once. If the retry fails for any reason, Recovery selects the recorded startup disk again and reads it back; if it can't, the error says so and asks you to choose your macOS disk in Startup Disk before restarting. Until you do, the Mac will try to start the unfinished installation.
+
+The 1TR that Startup Options opens belongs to the default startup disk. Picking a stub that isn't the default in Startup Options, or a one-shot (`bless --nextonly`), still opens the default's 1TR, where `bputil` reports `Not Paired` for the stub. The stub's own 1TR is reachable only while the stub is the default. Apple's Startup Disk app refuses a stub that is still awaiting installation ("this version of macOS needs to be reinstalled"), so select it with `bless` from Terminal, not the app (seen on a J616s with a macOS 27.2 stub, 2026-12-07).
+
+If you ever need to enroll Stage 1 manually from paired 1TR Terminal (for example, after an interrupted handoff), note the current default, select the stub volume, apply permissive security, enroll the staged Mach-O boot object, and then select the previous default again (also if any step fails):
 
 ```sh
+bless --getBoot                       # note the current default
 bless --setBoot --mount "/Volumes/<stub>"
 bputil -nc -v <stub-volume-group-uuid>
 kmutil configure-boot -c <stage1.macho> -v "/Volumes/<stub>"
+bless --setBoot --mount "<previous default's mount point>"
 ```
 
-On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, shut down completely and re-enter 1TR via Startup Options by holding the power button and selecting the Aurora stub's Options icon so iBoot pairs 1TR with the stub.
+On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, the running 1TR belongs to another volume: with the stub still selected, shut down completely and hold the power button until Startup Options appears, then choose Options. That 1TR is the default's, which is now the stub. Select the previous default again once enrollment ends.
 
 ## Removing macOS
 
@@ -100,6 +112,10 @@ The kernel reserves the window, so its 128 MiB isn't available to the rest of Li
 xcrun swiftc Sources/Account/AuraStage1.swift Tools/ExecuteWindowTool.swift -o aura-execute-window
 ./aura-execute-window macho/aura-boot.macho
 ```
+
+## Timing log
+
+Recovery records where its step spends time, in the macOS installer's `performance: phase=<name> wall_ns=<ns> completed=<bool>` form: how long recoveryOS ran before the app started (`event=launch since_boot_s=`), the launch checks, the wait for Install, each setup phase (`environment_check`, `owner_check`, `verify_files`, `expand_stage1`, `kmutil_inspect`, `stage_stage1`, `authorize_policy`, `install_bundle`, `verify_bundle`, `enroll_kmutil`, `finalize`), the wait for Restart and the restart request. The lines go into the Installer Log at debug level, into `Aurora/Recovery/State/timing.log` on the stub, and into `aurora/logs/recovery-timing.log` on the startup partition, which Linux can read without APFS. They hold phase names, durations and UTC times only, never command output, names or identifiers. The file keeps earlier sessions up to 64 KiB. Saving is best effort and never stops setup.
 
 ## Validation and limits
 

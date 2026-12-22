@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
-import struct, os, logging
+import struct, os, re, stat, logging
 from collections import namedtuple
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 SetFile = namedtuple('SetFile', ['sensor', 'magic', 'name', 'size', 'file_size'], defaults=[None])
 
 ISP_PREFIX = "apple/isp_"
+ISP_ANE_BOARD_RE = re.compile(r"\A[a-z][a-z0-9]{0,31}\Z")
+ISP_ANE_FILENAME = "ispane.afpp"
+ISP_ANE_MAX_BYTES = 64 << 20
 ISP_SETFILE_ALIGNMENT = 0x1000
 ISP_SETFILES = [
     SetFile(0x248, 0x18200103, "1820_01XX", 0x442c),
@@ -80,15 +83,17 @@ def isp_setfile_header_check(hdr):
         (hdr[7] == 0x3c00000)
     )
 
+def isp_ane_firmware_name(board):
+    return f"apple/ispane-{board}.afpp"
+
 class ISPFWCollection(object):
     def __init__(self, source_path):
         self.fwfiles = []
         self.sources = {}
+        self.ane_sources = {}
         self.load(source_path)
 
     def extract_isp(self, data):
-        files = []
-        found = 0
         for offset in range(0, len(data), ISP_SETFILE_ALIGNMENT):
             hdrdata = data[offset:offset + 8*4]
             if len(hdrdata) < 8*4:
@@ -111,15 +116,8 @@ class ISPFWCollection(object):
             dat += bytes(round_up(setfile.size, 64) - length)
             sensor_name = f"{setfile.sensor:x}_{setfile.name}"
 
-            log.info(f"isp-extract: {found + 1}/{ISP_SETFILE_COUNT}: Found sensor {sensor_name} data at offset {offset:#x}")
+            log.info(f"isp-extract: Found sensor {sensor_name} data at offset {offset:#x}")
             yield FWFile(f"apple/isp_{setfile.name}.dat", dat)
-
-            found += 1
-
-        if found != ISP_SETFILE_COUNT:
-            log.warning(f"isp-extract: Found {found}/{ISP_SETFILE_COUNT} calibration files.")
-        else:
-            log.info(f"isp-extract: Found all {found}/{ISP_SETFILE_COUNT} sensor calibration files!")
 
     def load(self, source_path):
         if os.path.isdir(source_path):
@@ -134,7 +132,7 @@ class ISPFWCollection(object):
             if not os.path.isfile(bin_path):
                 continue
 
-            log.info(f"Extracting firmware from camera daemon at {bin_path}")
+            log.debug("Extracting firmware from camera daemon at %s", bin_path)
             with open(bin_path, "rb") as fd:
                 data = fd.read()
             name = os.path.basename(bin_path)
@@ -146,9 +144,68 @@ class ISPFWCollection(object):
                     raise ValueError("Conflicting camera sensor tuning")
                 files[fwf.name] = fwf
 
+        # The daemons may contain overlapping sets. Count the distinct outputs
+        # before adding camera network files, which are separate from tuning.
         if not self.sources:
-            log.warning("Camera daemon not found, cannot extract ISP sensor tuning. Webcam output will be low quality.")
+            log.warning("Camera source missing. Could not check sensor tuning for this Mac.")
+        elif len(files) < ISP_SETFILE_COUNT:
+            log.warning(
+                "The archive provided %d/%d known camera tuning files across all models. "
+                "This count cannot tell whether this Mac's sensor needs a missing file.",
+                len(files), ISP_SETFILE_COUNT,
+            )
+
+        if os.path.isdir(source_path):
+            self._load_ane(source_path, files)
+
         self.fwfiles = sorted(files.items())
+
+    def _load_ane(self, source_path, files):
+        isp_dir = os.path.join(source_path, "isp")
+        afpp_dir = os.path.join(isp_dir, "afpp")
+        try:
+            if not stat.S_ISDIR(os.lstat(isp_dir).st_mode):
+                return
+            if not stat.S_ISDIR(os.lstat(afpp_dir).st_mode):
+                return
+        except OSError:
+            return
+
+        for board in sorted(os.listdir(afpp_dir)):
+            if is_macos_sidecar(board):
+                continue
+            if not ISP_ANE_BOARD_RE.match(board):
+                log.warning("isp-ane: Skipping an invalid board directory.")
+                continue
+            board_dir = os.path.join(afpp_dir, board)
+            try:
+                if not stat.S_ISDIR(os.lstat(board_dir).st_mode):
+                    continue
+            except OSError:
+                continue
+            afpp_path = os.path.join(board_dir, ISP_ANE_FILENAME)
+            try:
+                st = os.lstat(afpp_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                log.warning("isp-ane: Skipping a non-regular file.")
+                continue
+            if st.st_size <= 0 or st.st_size > ISP_ANE_MAX_BYTES:
+                log.warning("isp-ane: Skipping a file with invalid size %d", st.st_size)
+                continue
+            with open(afpp_path, "rb") as fd:
+                data = fd.read(ISP_ANE_MAX_BYTES + 1)
+            if not data or len(data) > ISP_ANE_MAX_BYTES:
+                log.warning("isp-ane: Skipping a file with invalid length %d", len(data))
+                continue
+            fw_name = isp_ane_firmware_name(board)
+            fwf = FWFile(fw_name, data)
+            if fw_name in files and files[fw_name] != fwf:
+                raise ValueError("Conflicting camera ANE network firmware")
+            self.ane_sources[board] = data
+            files[fw_name] = fwf
+            log.info("isp-ane: Collected %s (%d bytes)", fw_name, len(data))
 
     def files(self):
         return self.fwfiles

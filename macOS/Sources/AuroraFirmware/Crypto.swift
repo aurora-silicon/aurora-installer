@@ -56,11 +56,11 @@ func indexedInfo(_ name: String, _ index: Int) -> Data {
   Data(name.utf8) + littleBytes(index, count: 4)
 }
 func authenticate(_ material: Data, data: Data, salt: Data = Data(), expected: Data) throws {
-  let message = salt + data + littleBytes(salt.count, count: 8)
-  try require(
-    HMAC<SHA256>.isValidAuthenticationCode(
-      expected, authenticating: message, using: SymmetricKey(data: material.prefix(32))),
-    "AEA range authentication failed.")
+  var mac = HMAC<SHA256>(key: SymmetricKey(data: material.prefix(32)))
+  if !salt.isEmpty { mac.update(data: salt) }
+  mac.update(data: data)
+  mac.update(data: littleBytes(salt.count, count: 8))
+  try require(mac.finalize() == expected, "AEA range authentication failed.")
 }
 func ctr(_ material: Data, data: Data) throws -> Data {
   try require(material.count == 80, "Invalid AEA key material.")
@@ -86,5 +86,6 @@ func ctr(_ material: Data, data: Data) throws -> Data {
     }
   }
   try require(update == kCCSuccess && used == data.count, "Cannot decode AEA ciphertext.")
-  return Data(output.prefix(used))
+  output.count = used
+  return output
 }

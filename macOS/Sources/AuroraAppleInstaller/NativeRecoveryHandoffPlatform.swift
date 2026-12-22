@@ -20,6 +20,10 @@
     /// Whether a volume mounted at this directory is one Finder, Spotlight
     /// and the Trash can reach. Fixtures mount nothing, so they say no.
     var mountIsBrowsable: @Sendable (URL) -> Bool = { _ in false }
+    /// Whether `disk("/")` answers from the first read in this process
+    /// (`RunningSystemInfo`). Its readers use only the running system's
+    /// volume group and container, which can't change while macOS runs.
+    var keepsRunningSystem = false
     /// The account's own short name for the name the person typed.
     /// OpenDirectory matches names without regard to case and accepts an
     /// account's aliases, so "Mina" signs in as "mina"; macOS keys its
@@ -31,10 +35,18 @@
     /// do, so a line diskutil writes to standard error can't make a valid
     /// reply unreadable. Without it, queries go through `command`.
     var query: (@Sendable ([String]) throws -> Data)?
+    /// Runs a fixed tool whose failure the caller handles itself, such as an
+    /// unmount it tries again. Its failure and what the tool said are logged
+    /// as detail; the caller logs the outcome. Without it, `command` runs it.
+    var tolerantCommand: (@Sendable (String, [String]) throws -> Data)?
 
     static var live: Self {
       Self(
-        snapshot: { try MacRemovalDiskOperator().snapshot(maximumPartitions: 4096) },
+        snapshot: {
+          var disks = MacRemovalDiskOperator()
+          disks.layoutCache = .shared
+          return try disks.snapshot(maximumPartitions: 4096)
+        },
         device: { try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier },
         command: { try InstallerLoggedCommand.checked($0, $1) },
         ownerUUID: { name in
@@ -51,6 +63,7 @@
         sourcePrebootMount: URL(fileURLWithPath: "/System/Volumes/Preboot"),
         verifyMount: NativeHandoffFileTree.verifyVolumeRoot,
         mountIsBrowsable: NativeHandoffMounts.isBrowsable,
+        keepsRunningSystem: true,
         ownerName: { name in
           guard let recordName = try localUser(name, attributes: []).recordName,
             !recordName.isEmpty
@@ -59,7 +72,8 @@
         },
         query: {
           try MacRemovalDiskOperator.systemRun("/usr/sbin/diskutil", $0, timeout: 120)
-        })
+        },
+        tolerantCommand: { try InstallerLoggedCommand.checked($0, $1, failureLevel: .debug) })
     }
 
     private static func localUser(_ name: String, attributes: [String]) throws -> ODRecord {
@@ -70,7 +84,14 @@
     }
 
     func plist(_ arguments: [String]) throws -> [String: Any] {
-      let output = try query?(arguments) ?? command("/usr/sbin/diskutil", arguments)
+      try Self.dictionary(try query?(arguments) ?? command("/usr/sbin/diskutil", arguments))
+    }
+    func disk(_ identifier: String) throws -> [String: Any] {
+      let arguments = ["info", "-plist", identifier]
+      guard keepsRunningSystem, identifier == "/" else { return try plist(arguments) }
+      return try RunningSystemInfo.read { try plist(arguments) }
+    }
+    private static func dictionary(_ output: Data) throws -> [String: Any] {
       guard
         let value = try PropertyListSerialization.propertyList(from: output, format: nil)
           as? [String: Any]
@@ -79,19 +100,194 @@
       }
       return value
     }
-    func disk(_ identifier: String) throws -> [String: Any] {
-      try plist(["info", "-plist", identifier])
+  }
+
+  /// The running system's volume group and APFS container, from the first
+  /// `diskutil info -plist /` in this process that names both validly, for
+  /// `NativeHandoffEnvironment.keepsRunningSystem`. Neither can change while
+  /// macOS runs; the owner check used to read them three times a step. Only
+  /// that validated identity is kept: a reply without it is handed back as
+  /// it came, for the caller to refuse, and the next call reads again.
+  enum RunningSystemInfo {
+    struct Identity: Equatable, Sendable {
+      let volumeGroup: String
+      let containerReference: String
+
+      init?(_ info: [String: Any]) {
+        guard let group = info["APFSVolumeGroupID"] as? String,
+          let uuid = UUID(uuidString: group),
+          let reference = info["APFSContainerReference"] as? String,
+          NativeInspectionCommands.identifier(reference)
+        else { return nil }
+        volumeGroup = uuid.uuidString
+        containerReference = reference
+      }
+
+      var info: [String: Any] {
+        ["APFSVolumeGroupID": volumeGroup, "APFSContainerReference": containerReference]
+      }
     }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kept: Identity?
+
+    static func read(_ query: () throws -> [String: Any]) throws -> [String: Any] {
+      if let kept = lock.withLock({ kept }) { return kept.info }
+      let info = try query()
+      guard let identity = Identity(info) else { return info }
+      lock.withLock { kept = kept ?? identity }
+      return identity.info
+    }
+
+    /// For tests.
+    static func forget() { lock.withLock { kept = nil } }
   }
 
   final class NativeHandoffMounts: @unchecked Sendable {
+    private struct Owned {
+      let identifier: String
+      let uuidKey: String
+      let uuid: String
+      let mountPath: String
+      /// Mounted out of sight (`nobrowse`), as only the installation's own
+      /// Linux ESP is: nothing of the person's can be open on it, so a
+      /// forced unmount is the last resort when diskutil refuses.
+      let forceable: Bool
+    }
+    private enum MountIdentity {
+      case unmounted
+      case matching(URL)
+      case changed(String)
+      case unknown
+    }
     let environment: NativeHandoffEnvironment
-    private var owned = [String]()
+    private let lock = NSLock()
+    private var owned = [Owned]()
+    /// Pauses before each further unmount attempt. A volume that was just
+    /// written can stay busy for a moment (macOS's file system service still
+    /// flushing it, fseventsd), and diskutil refuses to unmount it then.
+    var retryDelays: [TimeInterval] = [0.2, 0.5, 1.0]
+    var pause: @Sendable (TimeInterval) -> Void = { usleep(useconds_t($0 * 1_000_000)) }
     init(_ environment: NativeHandoffEnvironment) { self.environment = environment }
-    deinit {
-      for identifier in owned.reversed() {
-        _ = try? environment.command("/usr/sbin/diskutil", ["unmount", identifier])
+    deinit { unmountOwned() }
+
+    /// Unmounts every volume these mounts mounted, newest first. A caller
+    /// calls this once nothing it opened on them is open any more; otherwise
+    /// it runs when the mounts are released. diskutil's refusal is logged with
+    /// its reason; a refused unmount is tried again after a short pause, and
+    /// an out-of-sight ESP is finally unmounted with `force`.
+    func unmountOwned() {
+      let volumes = lock.withLock {
+        defer { owned.removeAll() }
+        return owned
       }
+      for volume in volumes.reversed() { unmount(volume) }
+    }
+
+    private func mountIdentity(of volume: Owned) -> MountIdentity {
+      guard let info = try? environment.disk(volume.identifier) else { return .unknown }
+      guard let mount = info["MountPoint"] as? String, !mount.isEmpty else { return .unmounted }
+      guard (info[volume.uuidKey] as? String)?.uppercased() == volume.uuid else {
+        return .changed("its \(volume.uuidKey) changed")
+      }
+      let url = URL(fileURLWithPath: mount, isDirectory: true)
+      guard url.standardizedFileURL.path == volume.mountPath else {
+        return .changed("it moved to another mount point")
+      }
+      return .matching(url)
+    }
+
+    private func unmount(_ volume: Owned) {
+      let identifier = volume.identifier
+      let run = environment.tolerantCommand ?? environment.command
+      let plainAttempts = 1 + retryDelays.count
+      for attempt in 0..<plainAttempts {
+        if attempt > 0 {
+          switch mountIdentity(of: volume) {
+          case .unmounted:
+            InstallerLog.record(
+              .debug, source: "diskutil", "\(identifier) is no longer mounted")
+            return
+          case .changed(let reason):
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Stopped unmounting \(identifier): \(reason)")
+            return
+          case .matching, .unknown:
+            break
+          }
+          pause(retryDelays[attempt - 1])
+        }
+        switch mountIdentity(of: volume) {
+        case .unmounted:
+          InstallerLog.record(
+            .debug, source: "diskutil", "\(identifier) is no longer mounted")
+          return
+        case .changed(let reason):
+          InstallerLog.record(
+            .progress, source: "diskutil",
+            "Stopped unmounting \(identifier): \(reason)")
+          return
+        case .unknown:
+          InstallerLog.record(
+            .debug, source: "diskutil",
+            "Skipped unmounting \(identifier) on attempt \(attempt + 1): "
+              + "couldn't verify its identity")
+          continue
+        case .matching:
+          break
+        }
+        do {
+          _ = try run("/usr/sbin/diskutil", ["unmount", identifier])
+          if attempt > 0 {
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Unmounted \(identifier) on attempt \(attempt + 1)")
+          }
+          return
+        } catch {
+          continue
+        }
+      }
+      if volume.forceable {
+        switch mountIdentity(of: volume) {
+        case .unmounted:
+          InstallerLog.record(
+            .debug, source: "diskutil", "\(identifier) is no longer mounted")
+          return
+        case .changed(let reason):
+          InstallerLog.record(
+            .progress, source: "diskutil",
+            "Skipped forced unmount of \(identifier): \(reason)")
+          return
+        case .unknown:
+          InstallerLog.record(
+            .error, source: "diskutil",
+            "Skipped forced unmount of \(identifier): couldn't verify its identity")
+          return
+        case .matching(let mountPoint):
+          if environment.mountIsBrowsable(mountPoint) {
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Skipped forced unmount of \(identifier): it is now mounted browsably")
+            return
+          }
+          do {
+            _ = try run("/usr/sbin/diskutil", ["unmount", "force", identifier])
+            InstallerLog.record(
+              .progress, source: "diskutil",
+              "Unmounted \(identifier) on attempt \(plainAttempts + 1) (forced: it stayed busy)")
+            return
+          } catch {
+            break
+          }
+        }
+      }
+      let totalAttempts = plainAttempts + (volume.forceable ? 1 : 0)
+      InstallerLog.record(
+        .error, source: "diskutil",
+        "Couldn't unmount \(identifier) after \(totalAttempts) attempts; it stays mounted "
+          + "until it is unmounted or the Mac restarts")
     }
     /// `browsable: false` mounts the volume out of sight of Finder,
     /// Spotlight, the Trash and fseventsd, so none of them writes its own
@@ -113,13 +309,20 @@
         _ = try? environment.command("/usr/sbin/diskutil", ["unmount", identifier])
         info = try environment.disk(identifier)
       }
+      var didMount = false
       if (info["MountPoint"] as? String)?.isEmpty != false {
         var arguments = ["mount"]
         if !writable { arguments.append("readOnly") }
         if !browsable { arguments.append("nobrowse") }
         _ = try environment.command("/usr/sbin/diskutil", arguments + [identifier])
-        owned.append(identifier)
-        info = try environment.disk(identifier)
+        didMount = true
+        do {
+          info = try environment.disk(identifier)
+        } catch {
+          _ = try? (environment.tolerantCommand ?? environment.command)(
+            "/usr/sbin/diskutil", ["unmount", identifier])
+          throw error
+        }
       }
       guard (info[key] as? String)?.uppercased() == uuid.uppercased(),
         let mount = info["MountPoint"] as? String,
@@ -127,15 +330,36 @@
           || (sourcePreboot && mount == environment.sourcePrebootMount.path),
         URL(fileURLWithPath: mount).standardizedFileURL.path == mount
       else {
+        if didMount {
+          let actualMount = (info["MountPoint"] as? String).map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+          }
+          if let actualMount, !actualMount.isEmpty, actualMount != "/" {
+            _ = try? (environment.tolerantCommand ?? environment.command)(
+              "/usr/sbin/diskutil", ["unmount", identifier])
+          }
+        }
         throw NativeHandoffValidationError.invalidTarget
       }
+      let mountURL = URL(fileURLWithPath: mount, isDirectory: true)
+      let isWritable =
+        info["WritableVolume"] as? Bool == true || info["ReadOnlyVolume"] as? Bool == false
+      if didMount {
+        let actualBrowsable = environment.mountIsBrowsable(mountURL)
+        lock.withLock {
+          owned.append(
+            Owned(
+              identifier: identifier, uuidKey: key, uuid: uuid.uppercased(),
+              mountPath: mountURL.standardizedFileURL.path,
+              forceable: !browsable && writable && isWritable && !actualBrowsable))
+        }
+      }
       if writable {
-        guard info["WritableVolume"] as? Bool == true || info["ReadOnlyVolume"] as? Bool == false
-        else {
+        guard isWritable else {
           throw NativeHandoffValidationError.invalidTarget
         }
       }
-      return URL(fileURLWithPath: mount, isDirectory: true)
+      return mountURL
     }
 
     /// Whether the volume at `mountPoint` was mounted without `nobrowse`.
@@ -192,7 +416,7 @@
       let metadata = try privateBytes(package.metadataURL, maximum: 65_536)
       let evidence = try NativeHandoffEvidence(snapshot: snapshot, metadata: metadata)
       let before = try environment.snapshot()
-      _ = try evidence.requireLayout(before)
+      let liveParts = try evidence.requireLayout(before)
       guard
         let container = before.containers.first(where: {
           $0.storeUUID.lowercased() == evidence.target.uuid.lowercased()
@@ -203,8 +427,7 @@
       let data = container.volumes.filter { $0.roles == ["Data"] && $0.group == group }
       let preboot = container.volumes.filter { $0.roles == ["Preboot"] }
       guard systems.count == 1, data.count == 1, preboot.count == 1,
-        container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1,
-        systems[0].identifier == evidence.installed.systemVolume
+        container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1
       else {
         throw NativeHandoffValidationError.invalidTarget
       }
@@ -268,11 +491,12 @@
         throw NativeHandoffValidationError.changedContent
       }
       let esp = evidence.installed.populatedPartitions[0]
+      let liveESP = liveParts[0]
       let espURL = try mounts.mounted(
-        esp.partitionIdentifier, uuid: esp.partitionUuid, key: "DiskUUID")
+        liveESP.identifier, uuid: esp.partitionUuid, key: "DiskUUID", browsable: false)
       let espTree = try NativeHandoffFileTree(
         espURL, protected: false, owner: environment.owner,
-        volumeRoot: true, volumeDevice: esp.partitionIdentifier,
+        volumeRoot: true, volumeDevice: liveESP.identifier,
         verifyMount: environment.verifyMount)
       let espMembers = archive.members.filter {
         $0.name.hasPrefix("esp/") && !$0.name.hasSuffix("/")
@@ -281,8 +505,62 @@
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
+      try await Self.verifyESP(
+        archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
+        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) })
+      for (part, livePart) in zip(
+        evidence.installed.populatedPartitions.dropFirst(), liveParts.dropFirst())
+      {
+        guard let member = archive.members.first(where: { $0.name == part.population }),
+          UInt64(member.sizeBytes) == part.installedBytes
+        else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        // A fresh root write already has a flushed source-hash receipt. Retry
+        // always reads back all images, including that fast initial-write path.
+        if fullReadback || part.verification == "raw-prefix-sha256" {
+          guard
+            try environment.rawDigest(livePart.identifier, part.installedBytes)
+              == part.contentSha256
+          else {
+            throw NativeHandoffValidationError.changedContent
+          }
+        }
+      }
+      let after = try environment.snapshot()
+      // Mounting the ESP on a post-reboot retry can let Disk Arbitration
+      // populate its FAT volume label between `before` and `after`.
+      let layoutMatches: Bool
+      if let espLabel = evidence.espLabel {
+        layoutMatches = NativeESPLabelAdmission.matches(
+          after, recorded: before, espUUID: liveESP.uuid, label: espLabel,
+          stubStoreUUID: container.storeUUID)
+      } else {
+        layoutMatches = NativeUpdateVolumeAdmission.matches(
+          after, recorded: before, stubStoreUUID: container.storeUUID)
+      }
+      guard layoutMatches else {
+        throw NativeHandoffValidationError.changedLayout
+      }
+      return NativePreparedRecoveryHandoff(
+        target: target, systemIdentifier: systems[0].identifier,
+        systemURL: systemURL, evidence: evidence, mounts: mounts)
+    }
+
+    static func verifyESP(
+      archive: IPSWArchive, espMembers: [IPSWArchiveMember], layout: [String: String],
+      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?
+    ) async throws {
       var treeHash = SHA256()
       var installedBytes: UInt64 = 0
+      func include(_ member: String, _ expected: Data) {
+        let name = Data(member.utf8)
+        var length = UInt64(name.count).bigEndian
+        treeHash.update(data: withUnsafeBytes(of: &length) { Data($0) })
+        treeHash.update(data: name)
+        treeHash.update(data: Data(SHA256.hash(data: expected)))
+        installedBytes += UInt64(expected.count)
+      }
       for member in espMembers.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) })
       {
         guard let relative = layout[member.name] else {
@@ -297,47 +575,29 @@
         guard try espTree.read(relative, maximum: 64 << 20) == expected else {
           throw NativeHandoffValidationError.changedContent
         }
-        let name = Data(member.name.utf8)
-        var length = UInt64(name.count).bigEndian
-        treeHash.update(data: withUnsafeBytes(of: &length) { Data($0) })
-        treeHash.update(data: name)
-        treeHash.update(data: Data(SHA256.hash(data: expected)))
-        installedBytes += UInt64(expected.count)
+        include(member.name, expected)
+      }
+      // Completion hashes receipt members in UTF-8 order. The generated
+      // "install-ids" member sorts after every "esp/" archive member.
+      if let installIDs {
+        guard try espTree.read(NativeInstallIDs.path, maximum: installIDs.count) == installIDs
+        else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        include(NativeInstallIDs.member, installIDs)
       }
       guard installedBytes == esp.installedBytes,
         treeHash.finalize().map({ String(format: "%02x", $0) }).joined() == esp.contentSha256
       else {
         throw NativeHandoffValidationError.changedContent
       }
-      for part in evidence.installed.populatedPartitions.dropFirst() {
-        guard let member = archive.members.first(where: { $0.name == part.population }),
-          UInt64(member.sizeBytes) == part.installedBytes
-        else {
-          throw NativeHandoffValidationError.changedContent
-        }
-        // A fresh root write already has a flushed source-hash receipt. Retry
-        // always reads back all images, including that fast initial-write path.
-        if fullReadback || part.verification == "raw-prefix-sha256" {
-          guard
-            try environment.rawDigest(part.partitionIdentifier, part.installedBytes)
-              == part.contentSha256
-          else {
-            throw NativeHandoffValidationError.changedContent
-          }
-        }
-      }
-      guard try environment.snapshot() == before else {
-        throw NativeHandoffValidationError.changedLayout
-      }
-      return NativePreparedRecoveryHandoff(
-        target: target, systemIdentifier: systems[0].identifier,
-        systemURL: systemURL, evidence: evidence, mounts: mounts)
     }
 
     func select(_ prepared: NativePreparedRecoveryHandoff, authorization: MachineOwnerAuthorization)
       throws
     {
-      _ = try prepared.evidence.requireLayout(environment.snapshot())
+      // Read from diskutil: the startup disk is chosen from this layout.
+      _ = try prepared.evidence.requireLayout(DiskLayoutCache.fresh { try environment.snapshot() })
       let info = try environment.disk(prepared.systemIdentifier)
       guard (info["VolumeUUID"] as? String)?.uppercased() == prepared.target.systemUUID,
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == prepared.target.groupUUID,
@@ -357,7 +617,7 @@
             "--setBoot", "--device", "/dev/" + prepared.systemIdentifier,
             "--user", authorization.username, "--stdinpass",
           ], authorization.password + Data([10]), authorization.password)
-      } catch { throw NativeHandoffValidationError.authorizationFailed }
+      } catch { throw Self.classifyBlessFailure(error) }
       let selectedBytes = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
       guard
         let selection = try PropertyListSerialization.propertyList(from: selectedBytes, format: nil)
@@ -368,6 +628,37 @@
       try RecoveryAccountHandoff.requireStartupSelection(
         prepared.target, info: environment.disk(volume))
       try system.prepareForRecovery()
+    }
+
+    /// Distinguishes a rejected administrator password from a non-credential
+    /// `bless` / `BootabilityService` refusal (such as `BYErrorDomain Code=410`
+    /// / `SEP command 82 returned 6 (image4)`).
+    static func classifyBlessFailure(_ error: any Error) -> NativeHandoffValidationError {
+      if let validation = error as? NativeHandoffValidationError {
+        return validation
+      }
+      guard let refusal = error as? RemovalStartupRefusal else {
+        return .authorizationFailed
+      }
+      let text = (refusal.output + "\n" + refusal.reason).lowercased()
+      let credentialIndicators = [
+        "password", "credential", "authenticat", "secure token", "securetoken",
+        "not an admin", "not authorized", "permission denied", "volume owner",
+        "odnode", "bad user", "unknown user", "user not found", "no such user",
+        "invalid user", "account", "login failed", "incorrect",
+      ]
+      if credentialIndicators.contains(where: { text.contains($0) }) {
+        return .authorizationFailed
+      }
+      let bootPolicyIndicators = [
+        "byerrordomain", "bootpolicy", "localpolicy", "local policy",
+        "sep command", "image4", "personalization", "bootability",
+        "apticket", "paired recovery", "manifest",
+      ]
+      if bootPolicyIndicators.contains(where: { text.contains($0) }) {
+        return .startupSelectionFailed(refusal.reason)
+      }
+      return .authorizationFailed
     }
 
     private func uuid(_ value: String) throws -> String {

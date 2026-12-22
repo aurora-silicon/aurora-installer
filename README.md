@@ -1,14 +1,71 @@
 # Aurora Installer
 
-A native macOS app for installing Aurora Linux on Apple Silicon Macs.
+A native macOS app for installing Aurora Linux on Apple Silicon Macs alongside macOS.
 
-Choose **Aurora Fedora Remix** (defaulting to **GNOME**), **Aurora ALARM** or **Aurora NixOS**, with **KDE Plasma**, **GNOME** or a **minimal shell** system.
+Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, **Aurora NixOS**, or **Aurora, based on Debian testing**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
+
+**Aurora Fedora Remix** defaults to GNOME. If you switch from another distribution, the installer keeps your selected desktop when Fedora offers it. You can change the desktop before installation.
 
 The app and privileged helper use a built-in Swift engine for disk planning, partitioning, image writing, firmware extraction and Recovery setup. Installation runs without a Python runtime or a downloaded engine.
 
+## Screenshots
+
+Screenshots automatically adapt to your GitHub light or dark theme.
+
+### Start
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-start-dark.png">
+  <img alt="Aurora Installer start screen featuring Omarchy with Fedora Remix, Arch Linux ARM, and NixOS chips" src="docs/images/aurora-start-light.png" width="760">
+</picture>
+
+### Distribution and desktop choice
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-distributions-dark.png">
+  <img alt="Aurora Installer distribution and desktop chooser showing Arch Linux ARM with KDE Plasma, GNOME, and Minimal options" src="docs/images/aurora-distributions-light.png" width="760">
+</picture>
+
+### Disk space
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-space-dark.png">
+  <img alt="Aurora Installer disk space split between macOS and Linux" src="docs/images/aurora-space-light.png" width="760">
+</picture>
+
+### Installing
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-install-dark.png">
+  <img alt="Aurora Installer live installation progress" src="docs/images/aurora-install-light.png" width="760">
+</picture>
+
+### Done
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-done-dark.png">
+  <img alt="Aurora Installer finish screen confirming Linux starts by default with macOS untouched" src="docs/images/aurora-done-light.png" width="760">
+</picture>
+
+## Omarchy Mac flavour
+
+The same codebase and step engine also build the dedicated **Omarchy Mac Installer** (`AURORA_FLAVOUR=omarchy`, see [making a flavour](macOS/docs/making-a-flavour.md)) — a single-target installer with no distribution picker and Omarchy's own Osaka Jade visual theme and progress trace.
+
+| Welcome | Installing | Done |
+| :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-welcome-dark.png"><img alt="Omarchy Mac Installer welcome screen" src="docs/images/omarchy-welcome-light.png" width="260"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-install-dark.png"><img alt="Omarchy Mac Installer progress screen" src="docs/images/omarchy-install-light.png" width="260"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/omarchy-done-dark.png"><img alt="Omarchy Mac Installer finish screen" src="docs/images/omarchy-done-light.png" width="260"></picture> |
+
 ## Downloads
 
-See [Aurora distributions](https://github.com/aurora-silicon/aurora-distributions) for current downloads, supported Macs and hardware validation. Follow the app's installation and Recovery instructions.
+Download the installer from [Aurora Installer releases](https://github.com/aurora-silicon/aurora-installer/releases). The [hardware validation board](https://github.com/aurora-silicon/hardware-validation) shows what works on each Mac. [Aurora distributions](https://github.com/aurora-silicon/aurora-distributions) publishes the signed catalogs the app installs from. Follow the app's installation and Recovery instructions.
+
+## Install statistics
+
+**Share anonymous install statistics** on the Ready to install page is off unless you turn it on. **Show what will be sent** shows the report first. If you share, the app sends one report when the installation finishes or fails: installer version, channel and release, distribution, desktop, encryption, how the space was made, Mac model and chip, macOS version, Linux space rounded to 10 GB, times rounded to 10 seconds, and the step that stopped if it failed. It never sends serial numbers, names, error messages or logs.
+
+The choice applies to that installation only. It goes to Linux in `install.conf` (`stats=1` or `stats=0`), which then sends its [first-boot report](https://github.com/aurora-silicon/aurora-platform#first-boot-report), plus a short one for each setup step that fails, or sends nothing, without asking again. A Reset leaves it out, because an interrupted Reset resumes only with an identical `install.conf`; Linux asks instead.
+
+The [collector](https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md) adds each report to its totals and discards it. The totals are public at [aurorasilicon.org/stats](https://aurorasilicon.org/stats/).
 
 ## Development
 
@@ -34,6 +91,8 @@ Licensed under [MIT](LICENSE); third-party notices remain with their sources.
 
 ## Release channels
 
-A new installation opens on Edge when the selected distribution profile's signed, qualified Edge catalog (built from both Linux and Mesa `aurora-edge` sources) admits the Mac and lists it as family-qualified (its chip family passed the Edge rows on a named machine), and on Testing, shown as Nightly, otherwise. An Edge catalog that cannot be fetched or verified never falls back to Testing, Reset and Update Boot Loader keep the channel an installation came from, and a choice in the Release channel menu always wins.
+For a new installation, the standard app checks the signed catalogs for your selected profile. It selects **Beta** if the Beta catalog offers an image for your Mac. Otherwise it selects **Edge** if the Edge catalog offers an image for your Mac and qualifies its chip family. If neither check qualifies your Mac, the app keeps **Nightly** (Testing). Use **Check Channels Again** to retry a failed check.
+
+Your choice in the Release channel menu takes priority. Reset and Update Boot Loader use the existing installation’s recorded channel when you haven’t made a choice, or Nightly if there’s no record.
 
 New Edge catalogs use a separate endpoint from the legacy development URL. Signed channel identity, packaged source revisions/trees and detached qualification evidence separate Edge from Testing. Existing development rollback state is retained for Testing; Edge uses its own rollback floor. No existing Testing set is promoted to Edge by these changes.

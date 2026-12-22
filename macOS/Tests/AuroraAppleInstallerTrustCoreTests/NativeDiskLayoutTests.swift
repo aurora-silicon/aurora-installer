@@ -76,6 +76,59 @@
       return NativeCollectedDisk(snapshot: snapshot, containers: disk.containers + [facts])
     }
 
+    /// Adds an EFI partition and two Linux partitions ending at `end`, with
+    /// no startup container in front of them: what a test or an older
+    /// installer can leave behind (J616s: p7 "EFI - EDGE", p8, p9).
+    private func addingOrphan(
+      espName: String, ending end: UInt64, number: Int, to disk: NativeCollectedDisk
+    ) -> NativeCollectedDisk {
+      var snapshot = disk.snapshot
+      let sizes: [UInt64] = [524_288_000, 1 << 30, 4 << 30]
+      var offset = end - sizes.reduce(0, +)
+      let types = ["EFI", "Linux Filesystem", "Linux Filesystem"]
+      for index in sizes.indices {
+        snapshot.partitions.append(
+          RemovalPartition(
+            identifier: "disk0s\(number + index)",
+            uuid: "00000000-0000-0000-0000-000000000\(number)\(index)0", type: types[index],
+            offset: offset, size: sizes[index], name: index == 0 ? espName : ""))
+        offset += sizes[index]
+      }
+      snapshot.partitions.sort { $0.offset < $1.offset }
+      return NativeCollectedDisk(snapshot: snapshot, containers: disk.containers)
+    }
+
+    func testAnOrphanEFIPartitionIsNeverAnInstallation() throws {
+      let base = try vectorDisk()
+      let recovery = try XCTUnwrap(
+        base.snapshot.partitions.first { $0.type == "Apple_APFS_Recovery" })
+      var disk = addingOrphan(
+        espName: "EFI - EDGE", ending: recovery.offset, number: 8, to: base)
+      disk = adding(
+        "Aurora Fedora Remix", espName: "EFI - AUROR", ending: recovery.offset - 9_000_000_000,
+        number: 4, to: disk)
+      let layout = try NativeDiskLayout(disk)
+      XCTAssertEqual(
+        layout.regions.map(\.kind),
+        [.appleSystem, .macOS, .free, .linux, .free, .linux, .appleSystem])
+      let aurora = layout.regions[3]
+      XCTAssertEqual(aurora.name, "Aurora Fedora Remix")
+      XCTAssertTrue(aurora.recognized)
+      XCTAssertTrue(aurora.hasStartupVolume)
+      let orphan = layout.regions[5]
+      XCTAssertFalse(orphan.hasStartupVolume)
+      XCTAssertTrue(orphan.startsWithEFI)
+      XCTAssertFalse(orphan.recognized)
+      XCTAssertFalse(orphan.partial)
+      XCTAssertNil(orphan.systemVolumeUUID)
+      // All three partitions are one region, ending at Recovery.
+      XCTAssertEqual(orphan.identifier, "disk0s8")
+      XCTAssertEqual(orphan.endBytes, recovery.offset)
+      XCTAssertEqual(orphan.memberUUIDs.count, 3)
+      // Removal still targets only the Aurora installation.
+      XCTAssertNotEqual(layout.removableStartupContainerUUID, orphan.uuid)
+    }
+
     func testOneInstallationIsDescribedInDiskOrderAndIsWhatRemovalWouldErase() throws {
       let base = try vectorDisk()
       let recovery = try XCTUnwrap(

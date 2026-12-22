@@ -79,7 +79,10 @@
       }
       let stage1 = try esp.admitPreservedStage1(
         installedStage1, espUUID: target.esp.uuid,
-        allowDifferentStage1Code: target.title != selected.name,
+        // The volume may carry the payload's name or the startup name this
+        // installer gives it; either is the same installation.
+        allowDifferentStage1Code: target.title != selected.name
+          && target.title != DistributionRegistry.startupVolumeName(forPayloadName: selected.name),
         enrolledExecuteWindow: enrolledExecuteWindow)
       let transcript = try approvedTranscript(
         approved: approved, metadata: metadata, disk: disk, stubBytes: stubBytes,

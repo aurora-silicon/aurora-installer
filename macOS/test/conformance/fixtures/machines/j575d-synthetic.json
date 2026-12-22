@@ -1,6 +1,6 @@
 {
  "captured": "2026-10-30",
- "description": "Synthetic: a Mac Studio with M3 Ultra (J575d, T6032), supported with a Stage 1 caution: aura runs this chip CPU-only and neither its Stage 1 nor this iBoot has been tried. Identity is the J575d's public board name on macOS 26.6.2 firmware; the disk is borrowed from the Neo capture. The installer must warn, with the recovery steps, and go ahead.",
+ "description": "Synthetic Mac Studio with M3 Ultra (J575d, T6032), a simulated macOS 27.2 host and the Neo disk layout. Verify the experimental warning and installation plan. Stage 1 and iBoot still need hardware validation.",
  "device_identifier": "apple,j575d",
  "disk": {
   "block_size": 4096,
@@ -217,8 +217,8 @@
  "firmware": {
   "stub_iboot": "mBoot-18000.161.10",
   "stub_os": "26.6.2",
-  "system_iboot": "mBoot-18000.161.10",
-  "system_os": "26.6.2"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple Mac Studio (M3 Ultra, 2025)",
  "name": "j575d-synthetic",

@@ -22,6 +22,9 @@
     /// The release list could not be downloaded: the network request itself
     /// failed (its `URLError` code).
     case catalogUnreachable(Int)
+    /// The release list's TLS certificate failed a date validity check,
+    /// typically because this Mac's clock is wrong (carries its `URLError` code).
+    case catalogCertificateDateInvalid(Int)
   }
 
   /// The release channels a build can read: the same four Aurora offers,
@@ -485,6 +488,11 @@
         // Named apart from a failed payload download, so the failure can
         // point at the Release channel menu. Cancellation stays itself.
         if let urlError = error as? URLError, urlError.code != .cancelled {
+          if SystemClockCheck.isCertificateDateError(urlError) {
+            throw InstallerReleaseConfigurationError.catalogCertificateDateInvalid(
+              urlError.code.rawValue
+            )
+          }
           throw InstallerReleaseConfigurationError.catalogUnreachable(urlError.code.rawValue)
         }
         throw error

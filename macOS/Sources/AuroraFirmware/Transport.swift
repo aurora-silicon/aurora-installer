@@ -71,41 +71,180 @@ let transportSession: URLSession = {
   let config = URLSessionConfiguration.ephemeral
   config.httpCookieStorage = nil
   config.urlCache = nil
-  config.httpMaximumConnectionsPerHost = IPSWArchive.rangesInFlight
+  config.httpMaximumConnectionsPerHost = max(IPSWArchive.rangesInFlight, 12)
   config.timeoutIntervalForResource = 600
   return URLSession(configuration: config)
 }()
 
+#if os(macOS)
+  private enum HTTPStreamEvent: @unchecked Sendable {
+    case head(URLResponse)
+    case chunk(Data)
+  }
+
+  /// Delivers response headers and raw `Data` chunks from `URLSessionDataTask`
+  /// directly to `httpStream` without byte-by-byte `AsyncBytes` iteration,
+  /// applying `RedirectPolicy` and bounding buffered body memory via task
+  /// suspend/resume backpressure.
+  private final class ChunkedStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let highWaterBytes = 2 << 20
+    private static let lowWaterBytes = 1 << 20
+
+    private let redirectPolicy: RedirectPolicy
+    private let continuation: AsyncThrowingStream<HTTPStreamEvent, any Error>.Continuation
+    private let lock = NSLock()
+    private var bufferedBytes = 0
+    private var suspendedTask: URLSessionDataTask?
+    private var finished = false
+
+    init(
+      keyPath: String?,
+      continuation: AsyncThrowingStream<HTTPStreamEvent, any Error>.Continuation
+    ) {
+      redirectPolicy = RedirectPolicy(keyPath: keyPath)
+      self.continuation = continuation
+    }
+
+    func consumed(_ count: Int) {
+      lock.withLock {
+        bufferedBytes = max(0, bufferedBytes - count)
+        if let task = suspendedTask, bufferedBytes <= Self.lowWaterBytes {
+          suspendedTask = nil
+          task.resume()
+        }
+      }
+    }
+
+    func finish() {
+      let toCancel: URLSessionDataTask? = lock.withLock {
+        finished = true
+        let task = suspendedTask
+        suspendedTask = nil
+        return task
+      }
+      toCancel?.cancel()
+      continuation.finish()
+    }
+
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+      completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+      redirectPolicy.urlSession(
+        session, task: task, willPerformHTTPRedirection: response, newRequest: request,
+        completionHandler: completionHandler)
+    }
+
+    func urlSession(
+      _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+      completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+      let active = lock.withLock { !finished }
+      guard active else {
+        completionHandler(.cancel)
+        return
+      }
+      continuation.yield(.head(response))
+      completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+      guard !data.isEmpty else { return }
+      let active: Bool = lock.withLock {
+        guard !finished else { return false }
+        bufferedBytes += data.count
+        if bufferedBytes >= Self.highWaterBytes, suspendedTask == nil {
+          suspendedTask = dataTask
+          dataTask.suspend()
+        }
+        return true
+      }
+      if active {
+        continuation.yield(.chunk(data))
+      }
+    }
+
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?
+    ) {
+      lock.withLock {
+        finished = true
+        suspendedTask = nil
+      }
+      if let error {
+        continuation.finish(throwing: error)
+      } else {
+        continuation.finish()
+      }
+    }
+  }
+#endif
+
 /// Validates the response head before handing on any body byte. The body
-/// arrives in chunks of up to 64 KiB; what arrived before a failure is
-/// handed on first, so a resumed request continues after it.
+/// arrives in raw chunks; what arrived before a failure is handed on first,
+/// so a resumed request continues after it.
 func httpStream(
   _ request: URLRequest, keyPath: String? = nil,
   validate: (HTTPURLResponse) throws -> Void, receive: (Data) throws -> Void
 ) async throws {
-  let (bytes, response) = try await transportSession.bytes(
-    for: request, delegate: RedirectPolicy(keyPath: keyPath))
-  guard let response = response as? HTTPURLResponse else {
-    throw RestoreFailure("Invalid HTTP response.")
-  }
-  try validate(response)
-  let chunkBytes = 65_536
-  var buffer = [UInt8]()
-  buffer.reserveCapacity(chunkBytes)
-  do {
-    for try await byte in bytes {
-      buffer.append(byte)
-      if buffer.count == chunkBytes {
-        try Task.checkCancellation()
-        try receive(Data(buffer))
-        buffer.removeAll(keepingCapacity: true)
-      }
+  #if os(macOS)
+    let (stream, continuation) = AsyncThrowingStream<HTTPStreamEvent, any Error>.makeStream()
+    let delegate = ChunkedStreamDelegate(keyPath: keyPath, continuation: continuation)
+    let task = transportSession.dataTask(with: request)
+    task.delegate = delegate
+    defer {
+      task.cancel()
+      delegate.finish()
     }
-  } catch {
-    if !buffer.isEmpty, !(error is CancellationError) { try receive(Data(buffer)) }
-    throw error
-  }
-  if !buffer.isEmpty { try receive(Data(buffer)) }
+    try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      task.resume()
+      var validated = false
+      for try await event in stream {
+        switch event {
+        case .head(let response):
+          guard let httpResponse = response as? HTTPURLResponse else {
+            throw RestoreFailure("Invalid HTTP response.")
+          }
+          try validate(httpResponse)
+          validated = true
+        case .chunk(let chunk):
+          delegate.consumed(chunk.count)
+          try Task.checkCancellation()
+          try receive(chunk)
+        }
+      }
+      guard validated else { throw RestoreFailure("Invalid HTTP response.") }
+    } onCancel: {
+      task.cancel()
+      continuation.finish(throwing: CancellationError())
+    }
+  #else
+    let (bytes, response) = try await transportSession.bytes(
+      for: request, delegate: RedirectPolicy(keyPath: keyPath))
+    guard let response = response as? HTTPURLResponse else {
+      throw RestoreFailure("Invalid HTTP response.")
+    }
+    try validate(response)
+    let chunkBytes = 65_536
+    var buffer = [UInt8]()
+    buffer.reserveCapacity(chunkBytes)
+    do {
+      for try await byte in bytes {
+        buffer.append(byte)
+        if buffer.count == chunkBytes {
+          try Task.checkCancellation()
+          try receive(Data(buffer))
+          buffer.removeAll(keepingCapacity: true)
+        }
+      }
+    } catch {
+      if !buffer.isEmpty, !(error is CancellationError) { try receive(Data(buffer)) }
+      throw error
+    }
+    if !buffer.isEmpty { try receive(Data(buffer)) }
+  #endif
 }
 
 /// Told about firmware transfers, for the installer's log. Display only: a
@@ -198,11 +337,18 @@ func fetchKey(_ raw: String) async throws -> Data {
   return key
 }
 
-func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async throws -> Data {
+/// One recipe range, retried like every other restore-image range: a lost
+/// connection, a timeout or a server error waits out `TransientTransport`'s
+/// backoff; any other failure (a wrong answer or a hash mismatch) gets two
+/// quick further tries. The last failure is thrown as it is, so a transient
+/// one still reads as a network problem.
+func fetchRange(
+  _ source: SourceRecord, record: RangeRecord, base: Int, exchange: HTTPExchange = .live
+) async throws -> Data {
   let start = base + record.offset
   let end = start + record.size - 1
-  var last: any Error = RestoreFailure("Firmware range could not be fetched.")
-  for attempt in 0..<3 {
+  var attempt = 0
+  while true {
     try Task.checkCancellation()
     do {
       guard let url = URL(string: source.url) else { throw RestoreFailure("Invalid range URL.") }
@@ -210,16 +356,28 @@ func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async th
       request.timeoutInterval = 45
       request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let data = try await httpBytes(request, maximum: record.size) { response in
-        let encoding = response.value(forHTTPHeaderField: "Content-Encoding") ?? ""
-        try require(
-          response.statusCode == 206
-            && response.value(forHTTPHeaderField: "Content-Range")
-              == "bytes \(start)-\(end)/\(source.sizeBytes)"
-            && response.value(forHTTPHeaderField: "Content-Length") == String(record.size)
-            && (encoding.isEmpty || encoding == "identity"),
-          "Apple did not return the exact requested firmware range.")
-      }
+      var data = Data()
+      data.reserveCapacity(record.size)
+      try await exchange.perform(
+        request,
+        { response in
+          try IPSWHTTPRangeReader.serverError(response)
+          let encoding = response.value(forHTTPHeaderField: "Content-Encoding") ?? ""
+          try require(
+            response.statusCode == 206
+              && response.value(forHTTPHeaderField: "Content-Range")
+                == "bytes \(start)-\(end)/\(source.sizeBytes)"
+              && response.value(forHTTPHeaderField: "Content-Length") == String(record.size)
+              && (encoding.isEmpty || encoding == "identity"),
+            "Apple did not return the exact requested firmware range.")
+        },
+        { chunk in
+          try require(
+            chunk.count <= record.size - data.count, "HTTP response exceeds its admitted length.")
+          data.append(chunk)
+        })
+      // A connection that closed early without an error is a lost connection.
+      if data.count < record.size { throw URLError(.networkConnectionLost) }
       try require(
         data.count == record.size && data.sha256 == record.sha256,
         "Firmware range size or SHA-256 mismatch.")
@@ -231,15 +389,19 @@ func fetchRange(_ source: SourceRecord, record: RangeRecord, base: Int) async th
       return data
     } catch {
       try Task.checkCancellation()
-      last = error
+      let transient = TransientTransport.isTransient(error)
+      let retries = transient ? TransientTransport.delays.count : 2
+      let retrying = attempt < retries
       FirmwareTransferLog.note(
-        attempt < 2 ? .progress : .error,
+        retrying ? .progress : .error,
         "Firmware range of \(URL(string: source.url).map(FirmwareTransferLog.name) ?? "a source") "
-          + "failed (\(error))" + (attempt < 2 ? "; retrying" : ""))
-      if attempt < 2 { try await Task.sleep(for: .milliseconds(250 * (attempt + 1))) }
+          + "failed (\(error))" + (retrying ? "; retrying" : ""))
+      guard retrying else { throw error }
+      try await exchange.sleep(
+        transient ? TransientTransport.delays[attempt] : .milliseconds(250 * (attempt + 1)))
+      attempt += 1
     }
   }
-  throw last
 }
 
 public func withDeadline<T: Sendable>(

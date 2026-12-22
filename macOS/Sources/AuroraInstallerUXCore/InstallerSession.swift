@@ -42,9 +42,20 @@
   @Observable
   public final class InstallerSession {
     public private(set) var phase: InstallerSessionPhase = .inspecting {
-      didSet { phaseLog.entered(phase) }
+      didSet {
+        phaseLog.entered(phase)
+        if case .installing(let progress) = phase {
+          statsClock?.entered(step: progress.stepIndex)
+        }
+      }
     }
     @ObservationIgnored private var phaseLog = InstallerSessionLog()
+    /// The person's choice to share one report about this installation. Off
+    /// until they turn it on, and never saved.
+    public private(set) var sharesInstallStats = false
+    /// Runs only for an installation whose report is shared.
+    @ObservationIgnored private var statsClock: InstallStatsClock?
+    @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
     public private(set) var recoveryAccount: RecoveryAccountReply?
 
     /// Live per-artifact download progress keyed by role, published from the
@@ -52,7 +63,7 @@
     public private(set) var stagingProgress = [String: ArtifactStagingProgress]()
     public private(set) var journal = LiveInstallJournalModel()
     public private(set) var isBusy = false
-    private var isExecuting = false
+    public private(set) var isExecuting = false
     private var preservingStage1 = false
     /// The space chosen on the Partitions screen; kept across size changes.
     private var planTarget: InstallerPlanTarget?
@@ -60,7 +71,8 @@
     private var preservedSource: String?
     /// Reset's plan, used only to update that installation's boot loader.
     public private(set) var updatingBootLoader = false
-    private var operationID = UUID()
+    private(set) var operationID = UUID()
+    private(set) var latestStatusDetailSequence: UInt64 = 0
     public private(set) var planRevision = 0
     public private(set) var isEditingSize = false
     public private(set) var planNeedsCheck = false
@@ -90,6 +102,7 @@
     public private(set) var shutdownMessage: String?
     public private(set) var restartMessage: String?
     public private(set) var encryptLinuxDisk = true
+    public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
@@ -148,6 +161,10 @@
     /// Only the person's confirmed Start over acts on it.
     public private(set) var startOverAvailable = false
     public private(set) var startOverMessage: String?
+    /// True when a saved installation exists, the session helper is not
+    /// running (for example after a reboot), and this build can start it.
+    public private(set) var helperResumeAvailable = false
+    private var helperResumeSwitchedOff = false
 
     private let environment: any InstallerEnvironment
     private var retrySheet = CredentialSheetState.hidden
@@ -175,18 +192,20 @@
       return "Aurora"
     }
 
-    /// Size and short volume group ID for the target installation so the user
-    /// can confirm the exact Startup Options volume before shutting down.
+    /// The target's size for "Pick …", plus its short volume group ID only
+    /// when another startup disk on this Mac shows the same name and size.
     public var recoveryTargetDetail: String? {
-      var parts: [String] = []
-      if let bytes = installedAuroraBytes, bytes > 0 {
-        parts.append(PlainLanguage.bytes(bytes))
-      }
-      if let uuid = recoveryAccount?.target?.groupUUID, !uuid.isEmpty {
-        parts.append("ID \(String(uuid.prefix(8)))")
-      }
-      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+      let disks = (lastHost?.diskLayout?.rows ?? [])
+        .filter { $0.hasStartupVolume && $0.id != preservedSource }
+        .map { PlainLanguage.StartupDiskName(name: $0.name, bytes: $0.bytes) }
+      return PlainLanguage.recoveryTargetDetail(
+        volumeName: recoveryTargetVolumeName, bytes: installedAuroraBytes,
+        groupUUID: recoveryAccount?.target?.groupUUID, startupDisks: disks,
+        listsTarget: layoutListsRecoveryTarget && preservedSource == nil)
     }
+    /// The inspected disk layout was read after the Recovery target was
+    /// made (a reopened installer resuming the hand-off), so it lists it.
+    private var layoutListsRecoveryTarget = false
     /// Identifies the running payload download watcher. A size change re-plans
     /// the same payload, so the download keeps going across it.
     private var prefetchID = UUID()
@@ -234,11 +253,33 @@
       return retrySheet
     }
 
+    /// Whether the current prefetch state allows starting `plan`. Fresh
+    /// installs in environments that support parallel helper-side downloads
+    /// can start while the OS image is still downloading so disk preparation
+    /// and firmware staging overlap the download.
+    public func canStartWithCurrentPrefetch(for plan: PlanDisplay) -> Bool {
+      if prefetchState == .verified {
+        return true
+      }
+      guard environment.supportsParallelPayloadDownload,
+        !plan.preservesStage1,
+        !plan.updatesBootLoader
+      else {
+        return false
+      }
+      switch prefetchState {
+      case .failed, .cancelled, .waitingForUnmeteredNetwork, .paused:
+        return false
+      case .idle, .downloading, .verifying, .verified:
+        return true
+      }
+    }
+
     /// Preserved verbatim from `canStartInstallation`: every conjunct still has
     /// to hold, even though the phase machine already makes some of them
     /// structurally impossible to violate.
     public var canStartInstallation: Bool {
-      guard case .awaitingInstall(_, let helper, _) = phase else {
+      guard case .awaitingInstall(let plan, let helper, _) = phase else {
         return false
       }
       return !environment.installationBlocked
@@ -247,7 +288,7 @@
         && environment.engineSupported
         && environment.hasApprovedPlan
         && helper.isReady
-        && prefetchState == .verified
+        && canStartWithCurrentPrefetch(for: plan)
     }
 
     /// Preserved verbatim from `canRetryRecoveryAuthorization`.
@@ -257,6 +298,14 @@
         && !isExecuting
         && (restoredRecoveryRetry || (environment.engineSupported && environment.hasApprovedPlan))
         && environment.helperStatus.isReady
+    }
+
+    /// Doesn't ask whether this Mac may install: after a restart it hasn't been
+    /// inspected yet, which counts as blocked. A saved job exists only on a Mac
+    /// that passed that check, and resuming it checks the Mac again.
+    public var canStartHelperToResume: Bool {
+      guard case .failed = phase else { return false }
+      return helperResumeAvailable && !isBusy && !isExecuting && credentialSheet.context == nil
     }
 
     public var canStartOver: Bool {
@@ -313,32 +362,12 @@
 
       do {
         if try environment.hasPendingInstallation() {
-          hasExecutionStarted = true
-          isExecuting = true
-          defer { isExecuting = false }
-          installStartedAt = Date()
-          phase = .installing(journal.display(startedAt: installStartedAt))
-          let received = SessionJournalBuffer()
-          let restoration = try await environment.resumeInstallation { [weak self] chunk in
-            received.append(chunk)
-            Task { @MainActor in self?.drainJournal(received) }
+          let helper = await environment.probeHelperStatus()
+          if Self.helperCanBeStartedToResume(helper) {
+            presentStoppedHelperForPendingInstallation(helper)
+            return
           }
-          drainJournal(received)
-          switch restoration {
-          case .completed(let completion):
-            await route(completion)
-          case .failedBeforeDiskChanges(let failure):
-            hasExecutionStarted = false
-            phase = .failed(PlainLanguage.failure(for: failure))
-          case .requiresRecoveryAuthorization:
-            restoredRecoveryRetry = true
-            recoveryRetryAvailable = true
-            phase = .failed(
-              PlainLanguage.failure(
-                for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
-                retryRecoveryAvailable: true))
-            await refreshPendingOptions()
-          }
+          await resumePendingInstallation()
           return
         }
         let host = try await environment.inspect()
@@ -352,10 +381,12 @@
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
           // Nothing is fetched until the person chooses what to do.
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = partitions
         } else if recoveryAccount?.target != nil || !host.existingInstalls.isEmpty {
           // Refuse before anything is fetched: no catalog, no download.
           lastHost = host
+          layoutListsRecoveryTarget = recoveryAccount?.target != nil
           phase = .existingInstallRefused(host: host)
         } else if host.supported, !environment.installationBlocked,
           let shortfall = host.spaceShortfall
@@ -364,6 +395,7 @@
           phase = .unsupported(PlainLanguage.failure(for: shortfall).on(host))
         } else if host.supported, !environment.installationBlocked {
           lastHost = host
+          layoutListsRecoveryTarget = false
           phase = .welcome(host)
         } else if let model = host.unsupportedModel {
           phase = .unsupported(PlainLanguage.unsupportedModel(model).on(host))
@@ -384,6 +416,103 @@
           )
         }
       } catch {
+        if error as? EngineXPCSubmissionError == .machineOwnerCredentialsRejected {
+          hasExecutionStarted = false
+        }
+        if hasExecutionStarted {
+          phase = .failed(PlainLanguage.failure(for: error))
+          await refreshPendingOptions(after: error)
+        } else {
+          phase = .unsupported(PlainLanguage.failure(for: error))
+        }
+      }
+    }
+
+    private static func helperCanBeStartedToResume(_ helper: HelperDisplay) -> Bool {
+      helper.canInstall && (helper.status == .missing || helper.status == .disabled)
+    }
+
+    private func presentStoppedHelperForPendingInstallation(_ helper: HelperDisplay) {
+      hasExecutionStarted = true
+      helperResumeAvailable = true
+      helperResumeSwitchedOff = helper.canTurnBackOn
+      startOverAvailable = false
+      phase = .failed(
+        PlainLanguage.savedInstallationHelperStopped(switchedOff: helper.canTurnBackOn))
+    }
+
+    private func resumePendingInstallation() async {
+      operationID = UUID()
+      let currentOperation = operationID
+      hasExecutionStarted = true
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
+      isExecuting = true
+      defer { isExecuting = false }
+      journal.reset()
+      latestStatusDetailSequence = 0
+      installStartedAt = Date()
+      phase = .installing(journal.display(startedAt: installStartedAt))
+      let received = SessionJournalBuffer()
+      do {
+        let restoration = try await environment.resumeInstallation(
+          journal: { [weak self] chunk in
+            received.append(chunk)
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.drainJournal(received)
+            }
+          },
+          preparation: { [weak self] step in
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.journal.prepare(helperStep: step)
+              self.showPreparation()
+            }
+          },
+          startedAt: { [weak self] started in
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.installStartedAt = started
+              self.showPreparation()
+            }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
+        )
+        guard operationID == currentOperation else { return }
+        drainJournal(received)
+        operationID = UUID()
+        switch restoration {
+        case .completed(let completion):
+          await route(completion)
+        case .failedBeforeDiskChanges(let failure):
+          hasExecutionStarted = false
+          phase = .failed(PlainLanguage.failure(for: failure))
+        case .requiresRecoveryAuthorization:
+          restoredRecoveryRetry = true
+          recoveryRetryAvailable = true
+          phase = .failed(
+            PlainLanguage.failure(
+              for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
+              retryRecoveryAvailable: true))
+          await refreshPendingOptions()
+        case .requiresRecoveryRetry(let failure):
+          restoredRecoveryRetry = true
+          recoveryRetryAvailable = true
+          phase = .failed(
+            PlainLanguage.failure(for: failure, retryRecoveryAvailable: true))
+          await refreshPendingOptions()
+        }
+      } catch {
+        drainJournal(received)
+        operationID = UUID()
+        if error as? InstallerJobError == .unavailable {
+          let helper = await environment.probeHelperStatus()
+          if Self.helperCanBeStartedToResume(helper) {
+            presentStoppedHelperForPendingInstallation(helper)
+            return
+          }
+        }
         if error as? EngineXPCSubmissionError == .machineOwnerCredentialsRejected {
           hasExecutionStarted = false
         }
@@ -796,6 +925,13 @@
       }
     }
 
+    public func setBootMode(_ value: BootMode) {
+      guard !isBusy, !isExecuting, case .planReview(let plan, _) = phase,
+        !plan.preservesStage1, !plan.updatesBootLoader
+      else { return }
+      bootMode = value
+    }
+
     public func approve() {
       guard !isBusy && !isExecuting && !isEditingSize && !planNeedsCheck,
         case .planReview(let plan, let acknowledged) = phase,
@@ -872,6 +1008,21 @@
       )
     }
 
+    /// Presents the administrator password sheet to start the session helper
+    /// so a saved installation can be loaded after a reboot.
+    public func presentResumeHelperCredentials() {
+      guard canStartHelperToResume else {
+        return
+      }
+      retrySheet = .presented(
+        CredentialSheetContext(
+          kind: .startHelperToResume,
+          bindingDigest: "",
+          helperSwitchedOff: helperResumeSwitchedOff
+        )
+      )
+    }
+
     /// Run by the credential sheet as it appears: asks the helper itself and,
     /// when the person switched it off in Login Items, tells the sheet so it
     /// can offer to turn it back on before the password is typed.
@@ -903,6 +1054,78 @@
       // for the password again.
       environment.discardApproval()
       phase = .planReview(plan, acknowledged: true)
+    }
+
+    // MARK: Install statistics
+
+    public func setSharesInstallStats(_ shares: Bool) {
+      guard !isExecuting, !hasExecutionStarted else { return }
+      sharesInstallStats = shares
+    }
+
+    /// The report this plan would send, for the person to read; `nil` when
+    /// the plan has none to offer: a developer's build says nothing about the
+    /// published release.
+    public func installStatsPreview(for plan: PlanDisplay) -> String? {
+      guard Self.countsInInstallStats(plan), let facts = environment.installStatsFacts() else {
+        return nil
+      }
+      return InstallStatsReport.preview(
+        facts: facts, mode: Self.installStatsMode(plan), encrypted: encryptLinuxDisk,
+        linuxBytes: draftAllocationBytes ?? plan.auroraBytes)
+    }
+
+    private static func countsInInstallStats(_ plan: PlanDisplay) -> Bool {
+      plan.stubOverrideNote == nil && !plan.permitsHostProxy
+    }
+
+    private static func installStatsMode(_ plan: PlanDisplay) -> InstallStatsMode {
+      if plan.updatesBootLoader { return .bootUpdate }
+      return switch plan.allocationSource {
+      case .macOSResize, .otherContainerResize: .alongside
+      case .freeExtent: .freeSpace
+      case .preservedInstall: .reinstall
+      }
+    }
+
+    /// The facts to report about an installation starting now, if it is
+    /// shared. Also hands the choice over to the installed system.
+    private func sharedStatsFacts(
+      _ kind: InstallOperationKind, plan: PlanDisplay?
+    ) -> InstallStatsFacts? {
+      guard !isSimulation, kind != .retryRecoveryAuthorization, let plan,
+        Self.countsInInstallStats(plan), let facts = environment.installStatsFacts()
+      else {
+        environment.handOverInstallStatsChoice(nil)
+        return nil
+      }
+      // An interrupted Reset resumes only with the install.conf it began
+      // with, and this choice must never stop it: that system asks instead.
+      environment.handOverInstallStatsChoice(plan.preservesStage1 ? nil : sharesInstallStats)
+      return sharesInstallStats ? facts : nil
+    }
+
+    /// Sends the report without holding anything up.
+    private func shareStats(_ facts: InstallStatsFacts?, plan: PlanDisplay?, endedAt: Date) {
+      defer { statsClock = nil }
+      guard let facts, let plan, let clock = statsClock else { return }
+      var failedPhase: InstallStatsPhase?
+      if case .failed = phase { failedPhase = clock.current }
+      let report = InstallStatsReport(
+        facts: facts, mode: Self.installStatsMode(plan), encrypted: encryptLinuxDisk,
+        linuxBytes: plan.auroraBytes, failedPhase: failedPhase, clock: clock, endedAt: endedAt)
+      guard let body = try? report.body() else { return }
+      let environment = environment
+      installStatsDelivery = Task { await environment.sendInstallStats(body) }
+    }
+
+    /// The helper went quiet, so the installation may still finish: neither
+    /// result is known, and none is reported.
+    private static func leavesResultUnknown(_ error: any Error) -> Bool {
+      switch error as? EngineXPCSubmissionError {
+      case .connectionFailed, .helperUnresponsive, .emptyResponse: true
+      default: error is CancellationError
+      }
     }
 
     // MARK: Execution
@@ -937,6 +1160,44 @@
           )
           return
         }
+      case .startHelperToResume:
+        guard helperResumeAvailable, !isBusy else {
+          dismissCredentials()
+          return
+        }
+        retrySheet = .presented(context.verifying())
+        isExecuting = true
+        do {
+          try await environment.ensureHelper(
+            authorization, reenablingSwitchedOff: context.helperSwitchedOff)
+        } catch {
+          isExecuting = false
+          if let submission = error as? EngineXPCSubmissionError,
+            submission == .machineOwnerCredentialsRejected
+          {
+            retrySheet = .presented(context.failed(.credentialsRejected))
+            return
+          }
+          if let setup = error as? InstallerHelperSetupError {
+            let sheetError = Self.credentialSheetError(for: setup)
+            if sheetError == .helperSwitchedOff {
+              helperResumeSwitchedOff = true
+            }
+            retrySheet = .presented(context.failed(sheetError))
+            return
+          }
+          retrySheet = .hidden
+          phase = .failed(PlainLanguage.failure(for: error))
+          return
+        }
+        retrySheet = .hidden
+        helperResumeAvailable = false
+        helperResumeSwitchedOff = false
+        isExecuting = false
+        isBusy = true
+        defer { isBusy = false }
+        await resumePendingInstallation()
+        return
       }
 
       operationID = UUID()
@@ -956,9 +1217,12 @@
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
+      latestStatusDetailSequence = 0
       journal.preservesStage1 = plan?.preservesStage1 ?? preservingStage1
       journal.updatesBootLoader = context.kind == .updateBootLoader
       installStartedAt = Date()
+      let statsFacts = sharedStatsFacts(context.kind, plan: plan)
+      statsClock = statsFacts == nil ? nil : InstallStatsClock(startedAt: installStartedAt)
       isExecuting = true
       defer { isExecuting = false }
 
@@ -975,7 +1239,17 @@
         beginInstallingIfNeeded()
         // Recovery retry revalidates the original helper-owned package. A
         // reopened app has no download to wait for and must not start one.
-        if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
+        // Fresh installs with parallel helper download hand off any verified
+        // parts so disk preparation overlaps the remaining download.
+        let defersPayloadToHelper =
+          context.kind == .install
+          && plan.map({ canStartWithCurrentPrefetch(for: $0) && prefetchState != .verified })
+            == true
+        if defersPayloadToHelper {
+          // Stop watching before handing off to the helper, so pausing the
+          // app-side prefetch does not mark the UI download state as failed.
+          forgetPrefetchWatcher()
+        } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
           try await environment.waitUntilPayloadVerified()
           prefetchState = .verified
         }
@@ -983,6 +1257,8 @@
           operation: context.kind,
           authorization: authorization,
           encryptLinuxDisk: encryptLinuxDisk,
+          bootMode: plan.map { $0.preservesStage1 || $0.updatesBootLoader ? .dualBoot : bootMode }
+            ?? .dualBoot,
           journal: { [weak self] chunk in
             receivedJournal.append(chunk)
             Task { @MainActor in
@@ -996,20 +1272,52 @@
               self.journal.prepare(helperStep: step)
               self.showPreparation()
             }
-          }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
         )
         guard operationID == currentOperation else { return }
         drainJournal(receivedJournal)
         operationID = UUID()
         recoveryRetryAvailable = false
         beginInstallingIfNeeded()
+        let endedAt = Date()
         await route(completion)
+        shareStats(statsFacts, plan: plan, endedAt: endedAt)
       } catch {
         drainJournal(receivedJournal)
         operationID = UUID()
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
+        // Anything but `.failed` reopened the password sheet: nothing ran.
+        if case .failed = phase, !Self.leavesResultUnknown(error) {
+          shareStats(statsFacts, plan: plan, endedAt: Date())
+        } else {
+          statsClock = nil
+        }
         await refreshPendingOptions(after: error)
       }
+    }
+
+    /// Builds a thread-safe `statusDetail` callback bound to `operation` that
+    /// assigns a strictly increasing sequence number before hopping to the main actor.
+    private func makeStatusDetailHandler(operation: UUID) -> @Sendable (String?) -> Void {
+      latestStatusDetailSequence = 0
+      let sequencer = SessionStatusDetailSequencer()
+      return { [weak self] detail in
+        let sequence = sequencer.next()
+        Task { @MainActor in
+          guard let self else { return }
+          self.applyStatusDetail(detail, sequence: sequence, operation: operation)
+        }
+      }
+    }
+
+    /// Applies a sequenced `statusDetail` update when it belongs to the active
+    /// operation and is newer than the last applied update.
+    func applyStatusDetail(_ detail: String?, sequence: UInt64, operation: UUID) {
+      guard operationID == operation, sequence > latestStatusDetailSequence else { return }
+      latestStatusDetailSequence = sequence
+      journal.updateStatusDetail(detail)
+      showPreparation()
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -1026,6 +1334,18 @@
       }
       retrySheet = .hidden
       phase = .installing(journal.display(startedAt: installStartedAt))
+    }
+
+    private static func credentialSheetError(
+      for setup: InstallerHelperSetupError
+    ) -> CredentialSheetError {
+      switch setup {
+      case .cancelled: .helperSetupCancelled
+      case .switchedOff: .helperSwitchedOff
+      case .busy: .helperBusy
+      case .notAdministrator: .notAdministrator
+      case .unavailable, .failed: .helperSetupFailed
+      }
     }
 
     private func handleExecutionFailure(
@@ -1063,6 +1383,9 @@
             helper: helper,
             sheet: .presented(rejected)
           )
+          if prefetchState != .verified {
+            startPrefetchIfNeeded()
+          }
         } else {
           retrySheet = .presented(rejected)
           phase = .failed(
@@ -1082,14 +1405,7 @@
         if context.kind != .retryRecoveryAuthorization {
           hasExecutionStarted = false
         }
-        let sheetError: CredentialSheetError =
-          switch setup {
-          case .cancelled: .helperSetupCancelled
-          case .switchedOff: .helperSwitchedOff
-          case .busy: .helperBusy
-          case .notAdministrator: .notAdministrator
-          case .unavailable, .failed: .helperSetupFailed
-          }
+        let sheetError = Self.credentialSheetError(for: setup)
         let reopened = context.failed(sheetError)
         if context.kind != .retryRecoveryAuthorization, let plan {
           phase = .awaitingInstall(plan, helper: helper, sheet: .presented(reopened))
@@ -1428,13 +1744,17 @@
       allocationNotice = nil
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
       startOverAvailable = false
       startOverMessage = nil
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
       isExecuting = false
       lastHost = nil
+      layoutListsRecoveryTarget = false
       preservingStage1 = false
       planTarget = nil
       preservedSource = nil
@@ -1443,6 +1763,7 @@
       refusedPlan = nil
       encryptLinuxDisk = allowsEncryption
       environment.setEncryptLinuxDisk(allowsEncryption)
+      bootMode = .dualBoot
       stopPrefetch()
     }
 
@@ -1454,11 +1775,14 @@
       environment.discardApproval()
       stagingProgress = [:]
       journal.reset()
+      latestStatusDetailSequence = 0
       retrySheet = .hidden
       hasExecutionStarted = false
       recoveryRetryAvailable = false
       startOverAvailable = false
       startOverMessage = nil
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
       isExecuting = false
       refusedPlan = nil
       if !keepingPrefetch {
@@ -1476,6 +1800,19 @@
       lock.withLock {
         defer { chunks.removeAll(keepingCapacity: true) }
         return chunks
+      }
+    }
+  }
+  /// Assigns strictly increasing per-operation sequence numbers synchronously on
+  /// callback threads so out-of-order main-actor tasks drop stale status details.
+  final class SessionStatusDetailSequencer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+
+    func next() -> UInt64 {
+      lock.withLock {
+        sequence += 1
+        return sequence
       }
     }
   }

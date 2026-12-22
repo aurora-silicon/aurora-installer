@@ -11,11 +11,14 @@
       let inputs: NativeNeoPeripheralInputTests.InputFixture
       let peripherals: PreparedNativePeripheralInputs?
       let machine: String
+      let touchCalibration: Data
       let plan: NativeStubFilePlan
       let template: PreparedNativeRecoveryTemplate
+      var recoveryCamera: Data?
       var imageOpens = 0
       var rejectDetach = false
       var attachment: URL?
+      var cameraCalibration: Data?
       /// The ADT Wi-Fi board, and the board's files from the stub restore
       /// image's System volume, a tree with a `wifi` directory. Without a
       /// tree the stub's image is one the recipes do not cover; with
@@ -24,23 +27,31 @@
       var systemFirmware: URL?
       var stubLacksBoard = false
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
-      init(machine: String = "j700", machO: Bool = false) async throws {
+      init(
+        machine: String = "j700", machO: Bool = false, secureStage1StandIn: Bool = false,
+        customStage1: Data? = nil, installIDs: Bool = false,
+        preparedSource: URL = URL(string: "https://example.test/restore.ipsw")!
+      ) async throws {
         self.machine = machine
         let esp = try await NativeESPFileTests.Fixture(
-          deviceIdentifier: "apple," + machine, machO: machO)
+          deviceIdentifier: "apple," + machine, machO: machO,
+          secureStage1StandIn: secureStage1StandIn, customStage1: customStage1,
+          installIDs: installIDs)
         self.esp = esp
         try await esp.prepare()
         let inputs = try NativeNeoPeripheralInputTests.InputFixture()
         self.inputs = inputs
         let peripherals =
           machine == "j700"
-          ? try await inputs.preparer().prepare(package: inputs.package, rawDirectory: inputs.raw)
+          ? try await inputs.preparer(sourceURL: preparedSource).prepare(
+            package: inputs.package, rawDirectory: inputs.raw)
           : nil
         self.peripherals = peripherals
         let url = try XCTUnwrap(
           Bundle.module.url(
             forResource: "native-finishing", withExtension: "json", subdirectory: "Fixtures"))
         let document = try JSONDecoder().decode([String: Data].self, from: Data(contentsOf: url))
+        touchCalibration = try XCTUnwrap(document["touch-calibration"])
         let archive = try await IPSWArchive.open(
           NativeStubFileTests.Source(
             bytes: XCTUnwrap(document[machine == "j700" ? "archive" : "archive-" + machine])))
@@ -140,7 +151,7 @@
             }
             let camera =
               self.machine == "j700"
-              ? Data("raw camera fallback".utf8)
+              ? (self.recoveryCamera ?? Data("raw camera fallback".utf8))
               : try XCTUnwrap(
                 self.inputs.value.rawFiles.first { $0.key.hasPrefix("camera/") }?.value)
             try camera.write(to: root.appendingPathComponent("usr/sbin/appleh13camerad"))
@@ -175,10 +186,31 @@
               })
           },
           factoryFiles: { _ in
-            [
+            var records = [
               "BWC2-synthetic": self.inputs.value.local["factory"]!,
               "HmCA-synthetic": Data("synthetic factory ALS".utf8),
+              "trustobject-current": Data("synthetic trust record".utf8),
             ]
+            records["iCCl-synthetic"] = self.cameraCalibration
+            if self.machine == "j314s" {
+              func der(_ tag: UInt8, _ body: Data) -> Data {
+                Data([tag, UInt8(body.count)]) + body
+              }
+              func img4(_ kind: String, _ payload: Data) -> Data {
+                let im4p = der(
+                  0x30,
+                  der(0x16, Data("IM4P".utf8)) + der(0x16, Data(kind.utf8))
+                    + der(0x16, Data("1.0".utf8)) + der(0x04, payload))
+                return der(0x30, der(0x16, Data("IMG4".utf8)) + im4p)
+              }
+              let adcl =
+                Data("LCDA".utf8) + Data([0, 0, 3, 0, 4, 0, 0, 0])
+                + Data("synthetic-adcl".utf8)
+              let dcfg = der(0x30, der(0x04, Data("synthetic-dcfg".utf8)))
+              records["ADCL-synthetic"] = img4("ADCL", adcl)
+              records["dCfg-synthetic"] = img4("dCfg", dcfg)
+            }
+            return records
           },
           admitESPFilesystem: { _ in },
           wifiBoard: { self.wifiBoard },
@@ -189,6 +221,20 @@
               root: root, prefix: "wifi",
               tree: NativeHandoffFileTree(root, protected: true, owner: owner), owner: owner)
             return NativeSystemWiFiFirmware.Extracted(build: "26B123", snapshot: snapshot)
+          },
+          stubISPANE: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeISPANEInputs.Extracted(
+              build: "26B123", board: machine, data: Data("synthetic ispane".utf8))
+          },
+          stubDisplayCalibration: { _, _, machine, _ in
+            guard machine == "j314s" else { return nil }
+            return NativeDisplayCalibrationInputs.Extracted(
+              build: "26B123", machine: machine,
+              files: [
+                "238-od.bin": Data("LCDA".utf8) + Data([0, 0, 3, 0, 4, 0, 0, 0])
+                  + Data("synthetic display od".utf8)
+              ])
           },
           audioTuning: { _, _ in
             // Synthetic tuning: a laptop with speaker calibration, and a
@@ -232,6 +278,45 @@
       var system: URL { base.mounts.appendingPathComponent("disk8s1") }
     }
 
+    func testPreparedCameraFollowsTheSelectedRestoreImage() async throws {
+      let matched = try await Fixture()
+      _ = try await matched.prepareVendor()
+      let original = try vendorOutputs(matched).manifest
+      XCTAssertTrue(
+        original.split(separator: "\n").contains {
+          $0.contains("apple/isp_1921_01XX.dat") && $0.hasSuffix(" SOURCE peripherals:neo-v1")
+        })
+
+      let different = try XCTUnwrap(URL(string: "https://example.test/other.ipsw"))
+      let fixture = try await Fixture(preparedSource: different)
+      fixture.recoveryCamera = try XCTUnwrap(
+        fixture.inputs.value.rawFiles.first { $0.key.hasPrefix("camera/") }?.value)
+      _ = try await fixture.prepareVendor()
+      let lines = try vendorOutputs(fixture).manifest.split(separator: "\n")
+      let camera = lines.filter { $0.contains("apple/isp_") }
+      XCTAssertTrue(camera.contains { $0.contains("apple/isp_1921_01XX.dat") })
+      XCTAssertTrue(camera.contains { $0.contains("apple/isp_2224_01XX.dat") })
+      XCTAssertTrue(camera.allSatisfy { $0.hasSuffix(" SOURCE stub:recovery") })
+      XCTAssertTrue(
+        lines.contains {
+          $0.contains("mediatek/") && $0.hasSuffix(" SOURCE peripherals:neo-v1")
+        })
+    }
+
+    func testIncompleteRecoveryCameraCannotBorrowFromAnotherImage() async throws {
+      let different = try XCTUnwrap(URL(string: "https://example.test/other.ipsw"))
+      let fixture = try await Fixture(preparedSource: different)
+      do {
+        _ = try await fixture.prepareVendor()
+        XCTFail("A required camera setfile came from another image")
+      } catch NativeFirmwareInputFailure.invalidSource {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
+        XCTAssertFalse(
+          FileManager.default.fileExists(
+            atPath: fixture.esp.esp.appendingPathComponent("vendorfw/firmware.tar").path))
+      }
+    }
+
     func testGenericLaptopAndSensorlessDesktopFinishWithoutNeoInputs() async throws {
       for machine in ["j314s", "j274"] {
         let fixture = try await Fixture(machine: machine)
@@ -242,12 +327,19 @@
           encoding: .utf8)
         XCTAssertTrue(manifest.contains("apple/isp_1921_01XX.dat"))
         XCTAssertTrue(manifest.contains("apple/isp_2224_01XX.dat"))
+        XCTAssertEqual(manifest.contains("apple/ispane-j314s.afpp"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/ispane-j274.afpp"))
+        XCTAssertEqual(manifest.contains("apple/display/j314s/238-od.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/display/adcl.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/display/dcfg.bin"), machine == "j314s")
+        XCTAssertFalse(manifest.contains("apple/display/j274/"))
         XCTAssertTrue(manifest.contains("asmedia/asm2214a-apple.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmfmac4355c1-pcie.apple,j314s.bin"))
         XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"))
         XCTAssertFalse(manifest.contains("mediatek/"))
         XCTAssertFalse(manifest.contains("j700"))
         XCTAssertEqual(manifest.contains("apple/tpmtfw-j314s.bin"), machine == "j314s")
+        XCTAssertEqual(manifest.contains("apple/tpkiwifw-"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/aop-als-cal.bin"), machine == "j314s")
         XCTAssertEqual(manifest.contains("apple/HmCA-synthetic"), machine == "j314s")
         XCTAssertFalse(manifest.contains("apple/tpmtfw-j274.bin"))
@@ -258,6 +350,12 @@
         XCTAssertEqual(
           manifest.contains("apple/audio-tuning/speaker-thiele-small.bin"), machine == "j314s")
         let outputs = try vendorOutputs(fixture)
+        XCTAssertEqual(
+          outputs.fallback.contains("isp/afpp/j314s/ispane.afpp"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("isp/afpp/j274/ispane.afpp"))
+        XCTAssertEqual(
+          outputs.fallback.contains("display/j314s/238-od.bin"), machine == "j314s")
+        XCTAssertFalse(outputs.fallback.contains("display/j274/"))
         XCTAssertTrue(outputs.fallback.contains("audio-tuning/manifest.json"))
         XCTAssertTrue(
           outputs.fallback.contains(
@@ -300,20 +398,60 @@
       let manifest = try String(
         contentsOf: fixture.esp.esp.appendingPathComponent("vendorfw/manifest.txt"),
         encoding: .utf8)
-      let tar = Process()
-      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-      tar.arguments = [
-        "-tzf", fixture.esp.esp.appendingPathComponent("asahi/all_firmware.tar.gz").path,
-      ]
-      let pipe = Pipe()
-      tar.standardOutput = pipe
-      try tar.run()
-      let listing = pipe.fileHandleForReading.readDataToEndOfFile()
-      tar.waitUntilExit()
-      XCTAssertEqual(tar.terminationStatus, 0)
+      let listing = try tarOutput(fixture, ["-tzf", "asahi/all_firmware.tar.gz"])
       return (
         manifest, String(decoding: listing, as: UTF8.self).split(separator: "\n").map(String.init)
       )
+    }
+
+    private func tarOutput(_ fixture: Fixture, _ arguments: [String]) throws -> Data {
+      let tar = Process()
+      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+      tar.currentDirectoryURL = fixture.esp.esp
+      tar.arguments = arguments
+      let pipe = Pipe()
+      tar.standardOutput = pipe
+      try tar.run()
+      let output = pipe.fileHandleForReading.readDataToEndOfFile()
+      tar.waitUntilExit()
+      XCTAssertEqual(tar.terminationStatus, 0)
+      return output
+    }
+
+    func testTouchscreenPublicationWithAndWithoutFactoryCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        let name = "GpCD-synthetic"
+        let record = hasRecord ? fixture.touchCalibration : nil
+        var vendor = fixture.vendor
+        let snapshot = vendor.factoryFiles
+        vendor.factoryFiles = { store in
+          var files = try snapshot(store)
+          files[name] = record
+          return files
+        }
+        let base = fixture.base
+        _ = try await vendor.prepare(
+          journal: base.journal, authorization: base.authorization, bootstrap: base.bootstrap)
+
+        let raw = "asahi/all_firmware.tar.gz"
+        let factory = "com.apple.factorydata/" + name
+        let outputs = try vendorOutputs(fixture)
+        XCTAssertTrue(outputs.fallback.contains("fud_firmware/j314s/Ap,TouchASICFW.im4p"))
+        XCTAssertEqual(outputs.fallback.contains(factory), hasRecord)
+        if let record {
+          XCTAssertEqual(try tarOutput(fixture, ["-xzOf", raw, factory]), record)
+        }
+        let image = try tarOutput(fixture, ["-xzOf", raw, "fud_firmware/Firmware/touch.im4p"])
+        let expected = try KiwiFirmware.convert(
+          image, machine: fixture.machine, factory: record.map { [name: $0] } ?? [:])
+        XCTAssertEqual(expected.unitTags, hasRecord ? ["TEST"] : [])
+        XCTAssertEqual(expected.defaultTags, hasRecord ? [] : ["TEST"])
+        let path = "apple/tpkiwifw-j314s.bin"
+        XCTAssertTrue(outputs.manifest.contains(path))
+        let published = try tarOutput(fixture, ["-xOf", "vendorfw/firmware.tar", path])
+        XCTAssertEqual(published, try XCTUnwrap(expected.files[path]))
+      }
     }
 
     func testStubSystemWiFiReplacesTheBoardAndIsKeptInTheFallbackArchive() async throws {
@@ -371,6 +509,24 @@
       } catch {}
     }
 
+    func testFactoryArchivePreservesThisUnitsRecordsWithOrWithoutCameraCalibration() async throws {
+      for hasRecord in [true, false] {
+        let fixture = try await Fixture(machine: "j314s")
+        if hasRecord { fixture.cameraCalibration = Data("synthetic camera record".utf8) }
+        _ = try await fixture.prepareVendor()
+        let outputs = try vendorOutputs(fixture)
+        var expected = [
+          "ADCL-synthetic", "BWC2-synthetic", "HmCA-synthetic", "dCfg-synthetic",
+          "trustobject-current",
+        ]
+        if hasRecord { expected.append("iCCl-synthetic") }
+        XCTAssertEqual(
+          outputs.fallback.filter { $0.hasPrefix("com.apple.factorydata/") }.sorted(),
+          expected.map { "com.apple.factorydata/" + $0 }.sorted())
+        XCTAssertTrue(outputs.manifest.contains("apple/isp_1921_01XX.dat"))
+      }
+    }
+
     func testAmbientLightAbsenceAndCalibrationPublicationHaveSeparateContracts() throws {
       let factory = ["HmCA-local": Data([1, 2, 3]), "BWC2-local": Data([4, 5, 6])]
       XCTAssertEqual(try NativeAmbientLightInputs.files(calibration: nil, factory: factory), [:])
@@ -408,6 +564,62 @@
       XCTAssertTrue(
         FileManager.default.fileExists(
           atPath: fixture.system.appendingPathComponent("Aurora Installer.app").path))
+    }
+
+    func testSingleBootIsPublishedInRecoveryConfiguration() async throws {
+      let fixture = try await Fixture()
+      _ = try await fixture.prepareVendor()
+      try await fixture.recovery.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap, bootMode: .singleBoot)
+      let url = fixture.system.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let object = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+      XCTAssertEqual(object["installBootMode"] as? String, "single-boot")
+    }
+
+    func testRecoveryReadsBackTheGeneratedInstallIDsInTheCompletedTree() async throws {
+      let fixture = try await Fixture(installIDs: true)
+      _ = try await fixture.prepareVendor()
+      try await fixture.prepareRecovery()
+      try await fixture.completion.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap)
+      let file = try NativeInstallJournalFile(
+        url: fixture.base.journal, package: fixture.base.package, owner: geteuid())
+      let snapshot = try NativeRecoveryJournalSnapshot.decode(
+        file.readJournal(), package: fixture.base.package, evidence: file.readEvidence)
+      let evidence = try NativeHandoffEvidence(
+        snapshot: snapshot, metadata: Data(contentsOf: fixture.base.package.metadataURL))
+      // The finishing vector pins its original metadata digest. Supply the
+      // same opt-in partition metadata the ESP fixture used.
+      let image = try XCTUnwrap(
+        NativeOSPartitionPlan.imageIDs(NativeOSPartitionTests.imageIDs, volumeID: "1234ABCD"))
+      let document = try evidence.installIDsDocument(for: image)
+      let plan = fixture.esp.plan
+      let tree = try NativeHandoffFileTree(fixture.esp.esp, protected: false, owner: geteuid())
+      func verify(_ ids: Data?) async throws {
+        try await NativeRecoveryHandoffPlatform.verifyESP(
+          archive: plan.archive,
+          espMembers: plan.archive.members.filter { $0.name.hasPrefix("esp/") && !$0.isDirectory },
+          layout: Dictionary(uniqueKeysWithValues: plan.entries.map { ($0.member.name, $0.path) }),
+          espTree: tree, esp: evidence.installed.populatedPartitions[0], installIDs: ids)
+      }
+      try await verify(document)
+      try await verify(document)
+      do {
+        try await verify(nil)
+        XCTFail("An incomplete tree matched the completion receipt")
+      } catch NativeHandoffValidationError.changedContent {}
+      var changed = document
+      changed[0] ^= 1
+      try changed.write(
+        to: fixture.esp.esp.appendingPathComponent(NativeInstallIDs.path), options: .atomic)
+      do {
+        try await verify(document)
+        XCTFail("Changed install IDs passed Recovery readback")
+      } catch NativeHandoffValidationError.changedContent {}
     }
 
     func testFATLabelReportedAfterPartitioningStillFinishes() async throws {
@@ -494,6 +706,44 @@
           $0.hasPrefix("vendor-firmware-")
         })
       XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.vendorEvidence.path))
+    }
+
+    func testSkippedSpeakerTuningRecordsWarningInReceiptAndInstallerLog() async throws {
+      let okFixture = try await Fixture()
+      let okLog = InstallerLogBuffer(capacity: 64)
+      let okReceipt = try await InstallerLog.logging(into: okLog) {
+        try await okFixture.prepareVendor()
+      }
+      XCTAssertNil(okReceipt.audioTuningWarning)
+      XCTAssertTrue(
+        okLog.snapshot().contains {
+          $0.level == .progress && $0.message.contains("Speaker tuning collected:")
+        })
+
+      let skippedFixture = try await Fixture()
+      var skippedVendor = skippedFixture.vendor
+      skippedVendor.audioTuning = { _, _ in
+        throw NativeAudioTuningInputs.SkipFailure.noAudioNode
+      }
+      let skipLog = InstallerLogBuffer(capacity: 64)
+      let skippedReceipt = try await InstallerLog.logging(into: skipLog) {
+        try await skippedVendor.prepare(
+          journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+          bootstrap: skippedFixture.base.bootstrap)
+      }
+      let warning = try XCTUnwrap(skippedReceipt.audioTuningWarning)
+      XCTAssertTrue(warning.contains("no audio acoustic-id"))
+      XCTAssertTrue(warning.contains("aurora-speaker-upgrade"))
+      XCTAssertTrue(warning.contains("/lib/firmware/vendor/apple/audio-tuning/"))
+      XCTAssertTrue(
+        skipLog.snapshot().contains {
+          $0.level == .error && $0.message.contains("Speaker tuning not collected:")
+        })
+      // Resuming reads the persisted receipt with the same warning intact.
+      let resumed = try await skippedVendor.prepare(
+        journal: skippedFixture.base.journal, authorization: skippedFixture.base.authorization,
+        bootstrap: skippedFixture.base.bootstrap)
+      XCTAssertEqual(resumed, skippedReceipt)
     }
   }
 #endif

@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG || AURORA_PLAYGROUND
   import AppKit
   import AuroraAppleInstallerTrustCore
   import AuroraInstallerUXCore
@@ -6,10 +6,26 @@
 
   @MainActor @Observable
   final class SimulationControls {
+    enum AppearanceOverride: String, CaseIterable, Identifiable {
+      case system = "System"
+      case light = "Light"
+      case dark = "Dark"
+      var id: String { rawValue }
+      var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+      }
+    }
+
     var scenario = launchScenario
     var channel = InstallerSimulationEnvironment.launchChannel
     var slow = false
-    var dark = true
+    /// Follows macOS system appearance live by default; testers may override
+    /// from the Simulation menu.
+    var appearance: AppearanceOverride = .system
     var generation = UUID()
     var environment = InstallerSimulationEnvironment(scenario: launchScenario)
     var canChangeChannel = false
@@ -59,6 +75,7 @@
     var onSessionAvailable: ((InstallerSession) -> Void)? = nil
     var onRemoveLinux: () -> Void = {}
     var onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void = { _ in }
+    var onChooseSystem: (() -> Void)? = nil
 
     var body: some View {
       Group {
@@ -74,13 +91,14 @@
               onSessionAvailable?($0)
             },
             onRemoveLinux: onRemoveLinux,
-            onEraseInstallation: onEraseInstallation
+            onEraseInstallation: onEraseInstallation,
+            onChooseSystem: onChooseSystem
           )
           .id(controls.generation)
           .task { await continueAtLaunch() }
         }
       }
-      .preferredColorScheme(controls.dark ? .dark : .light)
+      .preferredColorScheme(controls.appearance.colorScheme)
       .onChange(of: controls.scenario) { _, _ in controls.reset() }
       .onChange(of: controls.slow) { _, _ in controls.reset() }
       .onChange(of: controls.channel) { _, _ in controls.reset() }

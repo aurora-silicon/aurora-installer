@@ -94,11 +94,12 @@
       let sha256: String
     }
     let recipeSHA256: String
+    let sourceURL: URL
     let files: [File]
     static func sealed() throws -> Self {
       let plan = try FirmwareExtractionPlan.bundled(for: "apple,j700")
       return Self(
-        recipeSHA256: plan.recipeSHA256,
+        recipeSHA256: plan.recipeSHA256, sourceURL: plan.sourceURL,
         files: plan.outputs.map {
           File(name: $0.name, bytes: $0.sizeBytes, sha256: $0.sha256)
         })
@@ -108,17 +109,20 @@
   struct PreparedNativePeripheralInputs: Sendable {
     let directory: URL
     let recipeSHA256: String
+    /// From the sealed extraction plan. Cleanup-only directories have no source.
+    let sourceURL: URL?
     private let owner: uid_t
     private let device: dev_t
     private let inode: ino_t
 
-    init(directory: URL, recipeSHA256: String, owner: uid_t = 0) throws {
+    init(directory: URL, recipeSHA256: String, sourceURL: URL? = nil, owner: uid_t = 0) throws {
       var info = stat()
       guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
         info.st_uid == owner, info.st_mode & 0o077 == 0
       else { throw NativePeripheralInputError.unsafeSnapshot }
       self.directory = directory
       self.recipeSHA256 = recipeSHA256
+      self.sourceURL = sourceURL
       self.owner = owner
       device = info.st_dev
       inode = info.st_ino
@@ -320,7 +324,8 @@
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       let prepared = try PreparedNativePeripheralInputs(
-        directory: directory, recipeSHA256: source.recipeSHA256, owner: owner)
+        directory: directory, recipeSHA256: source.recipeSHA256, sourceURL: source.sourceURL,
+        owner: owner)
       do {
         for name in outputs.keys.sorted() {
           try Task.checkCancellation()

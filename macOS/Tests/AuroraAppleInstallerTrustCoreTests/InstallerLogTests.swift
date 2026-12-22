@@ -178,13 +178,16 @@
       let buffer = InstallerLogBuffer(capacity: 100)
       await InstallerLog.logging(into: buffer) {
         InstallerPerformance.measure("apfs_preflight") {
-          InstallerPerformance.measure("apfs_collect") {}
+          InstallerPerformance.measure("apfs_collect", bytes: 4096) {}
         }
         _ = try? await InstallerPerformance.measuring("stub_files") { () async throws -> Void in
           throw Refusal()
         }
       }
-      let lines = buffer.snapshot().map { "\($0.level.label) \($0.message)" }
+      let entries = buffer.snapshot()
+      let lines = entries.filter { $0.source != "performance" }.map {
+        "\($0.level.label) \($0.message)"
+      }
       XCTAssertEqual(lines[0], "info Started apfs_preflight (preflight: APFS container)")
       XCTAssertEqual(lines[1], "debug Started apfs_collect")
       XCTAssertTrue(lines[2].hasPrefix("debug Finished apfs_collect in "))
@@ -192,6 +195,13 @@
       XCTAssertEqual(lines[4], "info Started stub_files (changing the disk: stub files)")
       XCTAssertTrue(lines[5].hasPrefix("error Stopped stub_files after "))
       XCTAssertTrue(lines[5].contains("Refusal"))
+      let metrics = entries.filter { $0.source == "performance" }
+      XCTAssertEqual(metrics.count, 3)
+      XCTAssertTrue(metrics.allSatisfy { $0.level == .debug && $0.message.contains("wall_ns=") })
+      XCTAssertTrue(metrics[0].message.contains("phase=apfs_collect"))
+      XCTAssertTrue(metrics[0].message.contains("process_cpu_ns="))
+      XCTAssertTrue(metrics[0].message.contains("expected_bytes=4096"))
+      XCTAssertTrue(metrics[2].message.contains("completed=false"))
     }
 
     func testStoppedStepLogsFailureReason() async {
@@ -205,12 +215,86 @@
           throw CancellationError()
         }
       }
-      let errors = buffer.snapshot().filter { $0.level == .error }.map(\.message)
-      XCTAssertEqual(errors.count, 2)
+      let entries = buffer.snapshot()
+      let errors = entries.filter { $0.level == .error }.map(\.message)
+      XCTAssertEqual(errors.count, 1)
       XCTAssertTrue(errors[0].hasPrefix("Stopped vendor_stub_wifi after "))
       XCTAssertTrue(errors[0].hasSuffix(": no Wi-Fi recipe for j413"))
-      XCTAssertTrue(errors[1].hasPrefix("Stopped vendor_firmware after "))
-      XCTAssertTrue(errors[1].hasSuffix(": cancelled"))
+      // Stopped on request: information at the level its start had.
+      let cancelled = entries.filter { $0.message.hasPrefix("Stopped vendor_firmware after ") }
+      XCTAssertEqual(cancelled.map(\.level), [.progress])
+      XCTAssertTrue(cancelled[0].message.hasSuffix(": cancelled"))
+    }
+
+    func testRequestedStopsAreNotErrors() async {
+      let buffer = InstallerLogBuffer(capacity: 100)
+      let requested: [any Error] = [
+        CancellationError(), URLError(.cancelled), PayloadPrefetchError.cancelled,
+      ]
+      await InstallerLog.logging(into: buffer) {
+        for error in requested {
+          _ = try? await InstallerPerformance.measuring("artifact_transfer") {
+            () async throws -> Void in
+            try await InstallerPerformance.measuring("artifact_part") {
+              () async throws -> Void in throw error
+            }
+          }
+        }
+      }
+      let stops = buffer.snapshot().filter { $0.message.hasPrefix("Stopped ") }
+      XCTAssertEqual(stops.count, 6)
+      XCTAssertFalse(stops.contains { $0.level == .error })
+      XCTAssertTrue(stops.allSatisfy { $0.message.hasSuffix(": cancelled") })
+      XCTAssertFalse(InstallerPerformance.isCancellation(URLError(.timedOut)))
+      XCTAssertFalse(InstallerPerformance.isCancellation(PayloadPrefetchError.meteredNetwork))
+    }
+
+    func testACancelledDownloadIsInformationAndAFailedOneAnError() throws {
+      let artifact = try PinnedInstallerArtifact(
+        role: "payload",
+        sourceURL: URL(string: "https://cdn.example.com/releases/aurora.img.zst")!,
+        fileName: "aurora.img.zst",
+        expectedDigest: "sha256:" + String(repeating: "ab", count: 32),
+        expectedSizeBytes: 1_000)
+      let cases: [(any Error, InstallerLogLevel, String)] = [
+        (CancellationError(), .progress, "aurora.img.zst: download cancelled"),
+        (URLError(.timedOut), .error, "aurora.img.zst failed: "),
+      ]
+      for (error, level, message) in cases {
+        let buffer = InstallerLogBuffer(capacity: 100)
+        try InstallerLog.$taskBuffer.withValue(buffer) {
+          try XCTUnwrap(InstallerDownloadLog.begin(artifact)).failed(error)
+        }
+        let last = try XCTUnwrap(buffer.snapshot().last)
+        XCTAssertEqual(last.level, level)
+        XCTAssertTrue(last.message.hasPrefix(message), last.message)
+        XCTAssertTrue(last.closesActivity)
+      }
+    }
+
+    func testALoggedCommandThatFailsQuotesWhatItSaid() async throws {
+      let script =
+        "echo 'Unmount of disk9s1 failed' >&2; "
+        + "echo 'Unmount was dissented by PID 1 (launchd)' >&2; exit 1"
+      for level in [InstallerLogLevel.error, .debug] {
+        let buffer = InstallerLogBuffer(capacity: 100)
+        try await InstallerLog.logging(into: buffer) {
+          XCTAssertThrowsError(
+            try InstallerLoggedCommand.checked("/bin/sh", ["-c", script], failureLevel: level))
+        }
+        let failed = buffer.snapshot().filter { $0.level == level }.map(\.message)
+        XCTAssertTrue(failed.contains { $0.hasPrefix("Exited with status 1 after ") }, "\(failed)")
+        XCTAssertTrue(failed.contains("stderr: Unmount was dissented by PID 1 (launchd)"))
+        if level == .debug {
+          XCTAssertFalse(buffer.snapshot().contains { $0.level == .error })
+        }
+      }
+      let quiet = InstallerLogBuffer(capacity: 100)
+      try await InstallerLog.logging(into: quiet) {
+        XCTAssertNoThrow(try InstallerLoggedCommand.checked("/bin/sh", ["-c", "echo fine"]))
+      }
+      // A tool that succeeds has nothing it said quoted.
+      XCTAssertFalse(quiet.snapshot().contains { $0.message.hasPrefix("stderr:") })
     }
 
     func testDownloadLinesShowHostSizeRateAndVerification() throws {

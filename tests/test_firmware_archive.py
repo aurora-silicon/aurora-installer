@@ -92,6 +92,48 @@ class UpdateFirmwareLinks(Workdir):
         self.assertTrue(any("maui" in n for n in wifi), wifi)
         self.assertTrue(any("fiji" in n for n in wifi), wifi)
 
+    def test_macos_appledouble_and_pax_headers_are_packaged_cleanly(self):
+        def add_pax(tar, name, data=None):
+            ti = tarfile.TarInfo(name)
+            ti.pax_headers = {
+                "LIBARCHIVE.xattr.com.apple.provenance": "0100",
+                "SCHILY.fflags": "0",
+            }
+            if data is None:
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o755
+                tar.addfile(ti)
+            else:
+                ti.size = len(data)
+                tar.addfile(ti, io.BytesIO(data))
+
+        with tarfile.open(self.archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            add_pax(tar, "._firmware", b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, ".DS_Store", b"finder")
+            add_pax(tar, "firmware/._wifi", b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "firmware/bluetooth/" + BT, b"bluetooth")
+            add_pax(tar, "firmware/bluetooth/" + BT.replace(".bin", ".ptb"), b"bt-ptb")
+            add_pax(tar, "firmware/bluetooth/._" + BT, b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "firmware/wifi/C-4387__s-C2/._C-4387__s-C2", b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "firmware/wifi/C-4387__s-C2/maui.trx", b"wifi")
+            add_pax(tar, "firmware/wifi/C-4387__s-C2/._maui.trx", b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "firmware/wifi/C-4387__s-C2/P-maui-X3_M-XXXX_V-u__m-3.1.txt",
+                    b"boardrev=0x1\nmacaddr=00:00\n")
+            add_pax(tar, "firmware/wifi/C-4387__s-C2/._P-maui-X3_M-XXXX_V-u__m-3.1.txt",
+                    b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "isp/afpp/._j616s/ispane.afpp", b"\x00\x05\x16\x07sidecar")
+            add_pax(tar, "isp/afpp/.DS_Store", b"finder")
+        with (self.assertNoLogs("asahi_firmware.archive", "WARNING"),
+              self.assertNoLogs("asahi_firmware.wifi", "WARNING"),
+              self.assertNoLogs("asahi_firmware.bluetooth", "WARNING")):
+            files = self.package()
+        self.assertEqual(sorted(files), [
+            "brcm/brcmbt4387c2-apple,maldives-u.bin",
+            "brcm/brcmbt4387c2-apple,maldives-u.ptb",
+            "brcm/brcmfmac4387c2-pcie.apple,maui.bin",
+            "brcm/brcmfmac4387c2-pcie.apple,maui.txt",
+        ])
+
 
 class ExtractArchive(Workdir):
     def extract(self, fill):
@@ -226,6 +268,32 @@ class ExtractArchive(Workdir):
         self.assertEqual(extract_archive(self.archive, self.dest), [])
         self.assertEqual(self.tree(), {"firmware/ok.bin": b"ok"})
 
+    def test_sidecars_match_whole_components_after_path_validation(self):
+        kept = ["firmware/.DS_Store.bin", "firmware/a._b", "firmware/.ds_store"]
+
+        def fill(tar):
+            for name in kept:
+                member(tar, name, b"ok")
+            member(tar, "firmware/.DS_Store/ignored.bin", b"finder")
+            member(tar, "../._outside.bin", b"invalid")
+
+        self.assertEqual(self.extract(fill), ["../._outside.bin"])
+        self.assertEqual(self.tree(), {name: b"ok" for name in kept})
+        self.assert_nothing_escaped()
+
+    def test_appledouble_and_ds_store_are_ignored_silently(self):
+        def fill(tar):
+            member(tar, "._firmware", b"\x00\x05\x16\x07sidecar")
+            member(tar, ".DS_Store", b"finder")
+            member(tar, "firmware/._ok.bin", b"\x00\x05\x16\x07sidecar")
+            member(tar, "firmware/._dir/sub.bin", b"ignored")
+            member(tar, "firmware/.DS_Store", b"finder")
+            member(tar, "firmware/ok.bin", b"ok")
+        with self.assertNoLogs("asahi_firmware.archive", "WARNING"):
+            skipped = self.extract(fill)
+        self.assertEqual(skipped, [])
+        self.assertEqual(self.tree(), {"firmware/ok.bin": b"ok"})
+
 
 class Limits(ExtractArchive):
     """An archive larger than a firmware archive is refused (ArchiveError,
@@ -269,6 +337,17 @@ class Limits(ExtractArchive):
             for i in range(6):
                 member(tar, f"firmware/l{i}", link="absent")
         with self.assertRaises(ValueError):
+            self.extract(fill)
+
+    def test_sidecars_count_toward_member_limit(self):
+        self.limit("MAX_MEMBERS", 2)
+
+        def fill(tar):
+            member(tar, "._firmware", b"sidecar")
+            member(tar, ".DS_Store", b"finder")
+            member(tar, "firmware/ok.bin", b"ok")
+
+        with self.assertRaisesRegex(ValueError, "more than 2 members"):
             self.extract(fill)
 
     def test_member_too_large(self):

@@ -405,5 +405,33 @@
             HelperClientRequirement.developerIDRequirement(team: "ABCDE12345")
         ]), requirement)
     }
+
+    func testRemoveOrphanedStagingDirectoriesDeletesOnlyStagingDirs() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString, isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let orphan = root.appendingPathComponent(
+        "native-recovery-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: orphan, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try Data("staged".utf8).write(to: orphan.appendingPathComponent("manifest.json"))
+
+      let unrelated = root.appendingPathComponent("execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: unrelated, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let regularFile = root.appendingPathComponent("native-recovery-file")
+      try Data("keep".utf8).write(to: regularFile)
+      let symlink = root.appendingPathComponent("native-recovery-link")
+      try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unrelated)
+
+      NativeRecoveryTemplate.removeOrphanedStagingDirectories(in: root)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: regularFile.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: symlink.path))
+    }
   }
 #endif

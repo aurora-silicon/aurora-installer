@@ -37,6 +37,7 @@
     }
 
     static let archiveFileName = "native-recovery.json"
+    static let stagingDirectoryPrefix = "native-recovery-"
     static let maximumArchiveBytes: UInt64 = 64 << 20
     /// The helper's launchd environment names the bundled template's code
     /// hash here. Earlier packages installed launchd jobs that carry this
@@ -161,7 +162,7 @@
         guard total <= 128 << 20 else { throw NativeRecoveryTemplateError.unsafeTemplate }
       }
       let directory = parent.appendingPathComponent(
-        "native-recovery-\(UUID().uuidString.lowercased())")
+        "\(stagingDirectoryPrefix)\(UUID().uuidString.lowercased())")
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       let result = PreparedNativeRecoveryTemplate(
@@ -258,7 +259,7 @@
       let original = try inventory(source, owner: owner)
       try verify(source)
       let directory = parent.appendingPathComponent(
-        "native-recovery-\(UUID().uuidString.lowercased())")
+        "\(stagingDirectoryPrefix)\(UUID().uuidString.lowercased())")
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700])
@@ -328,6 +329,28 @@
         throw NativeRecoveryTemplateError.unsafeTemplate
       }
       try flushDirectory(parent)
+    }
+
+    /// Removes leftover `native-recovery-*` staging directories in `parent`.
+    /// Call only on startup when no active or same-boot interrupted helper
+    /// job holds the helper's work state.
+    static func removeOrphanedStagingDirectories(in parent: URL, owner: uid_t = geteuid()) {
+      var parentInfo = stat()
+      guard lstat(parent.path, &parentInfo) == 0,
+        parentInfo.st_mode & S_IFMT == S_IFDIR,
+        parentInfo.st_uid == owner,
+        parentInfo.st_mode & 0o077 == 0,
+        let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path)
+      else { return }
+      for name in names where name.hasPrefix(stagingDirectoryPrefix) {
+        let url = parent.appendingPathComponent(name, isDirectory: true)
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+          info.st_mode & S_IFMT == S_IFDIR,
+          info.st_uid == owner
+        else { continue }
+        try? FileManager.default.removeItem(at: url)
+      }
     }
 
     static func templateIdentity(_ prepared: PreparedNativeRecoveryTemplate, owner: uid_t) throws

@@ -56,6 +56,65 @@
       }
     }
 
+    static func metadata(installIDs: [String: Any]) throws -> Data {
+      var document = try JSONSerialization.jsonObject(with: metadata()) as! [String: Any]
+      var templates = document["os_list"] as! [[String: Any]]
+      templates[0]["aurora_install_ids"] = installIDs
+      document["os_list"] = templates
+      return try JSONSerialization.data(withJSONObject: document)
+    }
+
+    static var imageIDs: [String: Any] {
+      [
+        "kind": "install-ids-v1", "esp_serial": "1234-ABCD",
+        "boot_uuid": "b0000000-0000-4000-8000-00000000000b",
+        "root_uuid": "a0000000-0000-4000-8000-00000000000a",
+      ]
+    }
+
+    func testAPayloadThatAppliesInstallIDsNamesTheImageIDs() throws {
+      XCTAssertNil(
+        try NativeOSPartitionPlan(metadata: Self.metadata(), available: 80 << 20).installIDs)
+      let layout = try NativeOSPartitionPlan(
+        metadata: Self.metadata(installIDs: Self.imageIDs), available: 80 << 20)
+      XCTAssertEqual(
+        layout.installIDs,
+        NativeOSPartitionPlan.ImageIDs(
+          espSerial: "1234-ABCD", bootUUID: "b0000000-0000-4000-8000-00000000000b",
+          rootUUID: "a0000000-0000-4000-8000-00000000000a"))
+      let faults: [(String, Any)] = [
+        ("kind", "install-ids-v2"), ("esp_serial", "1234-ABCE"), ("esp_serial", "1234abcd"),
+        ("boot_uuid", "B0000000-0000-4000-8000-00000000000B"),
+        ("root_uuid", "b0000000-0000-4000-8000-00000000000b"), ("extra", 1),
+      ]
+      for (key, value) in faults {
+        var fields = Self.imageIDs
+        fields[key] = value
+        XCTAssertThrowsError(
+          try NativeOSPartitionPlan(
+            metadata: Self.metadata(installIDs: fields), available: 80 << 20), key)
+      }
+      XCTAssertThrowsError(
+        try NativeOSPartitionPlan(
+          metadata: Self.metadata(installIDs: ["kind": "install-ids-v1"]), available: 80 << 20))
+    }
+
+    func testAnInstallationWithItsOwnIDsFormatsTheEFIPartitionWithItsOwnSerial() throws {
+      let fixture = try Fixture(metadata: Self.metadata(installIDs: Self.imageIDs))
+      defer { fixture.remove() }
+      try fixture.prepare()
+      let own = NativeInstallIDs(
+        stubUUID: fixture.stubUUID, planDigest: fixture.base.approved.planDigest)
+      XCTAssertEqual(fixture.commands[1].0, "/sbin/newfs_msdos")
+      XCTAssertEqual(
+        fixture.commands[1].1,
+        ["-F", "32", "-v", "EFI - Fedor", "-I", own.newfsVolumeID, "/dev/rdisk0s9"])
+      XCTAssertNotEqual(own.newfsVolumeID, "0x1234ABCD")
+      // A resumed run formats nothing again.
+      try fixture.prepare()
+      XCTAssertEqual(fixture.commands.filter { $0.0 == "/sbin/newfs_msdos" }.count, 1)
+    }
+
     func testCreateAndResumePreserveUnrelatedVolumesWithoutRepeatingCommands() throws {
       let fixture = try Fixture()
       defer { fixture.remove() }
@@ -111,6 +170,23 @@
       XCTAssertEqual(fixture.commands.count, 4)
     }
 
+    func testResumeRefusesMovedESPWithTheSameUUIDNameAndSize() throws {
+      let fixture = try Fixture()
+      defer { fixture.remove() }
+      fixture.cancelAfterFirstReceipt = true
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.count, 2)
+      fixture.cancelAfterFirstReceipt = false
+      let parts = fixture.snapshot.partitions
+      let index = try XCTUnwrap(parts.firstIndex { $0.identifier == "disk0s9" })
+      let saved = fixture.snapshot.partitions[index]
+      fixture.snapshot.partitions[index] = RemovalPartition(
+        identifier: saved.identifier, uuid: saved.uuid, type: saved.type,
+        offset: saved.offset + 4096, size: saved.size, name: saved.name)
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.count, 2)
+    }
+
     func testMountedFATLabelCanAppearWithoutAdmittingAnotherLayoutChange() throws {
       let fixture = try Fixture()
       defer { fixture.remove() }
@@ -128,6 +204,67 @@
       rename("FOREIGN EFI")
       XCTAssertThrowsError(try fixture.prepare())
       XCTAssertEqual(fixture.commands.count, 4)
+    }
+
+    func testALateUpdateVolumeInTheStartupContainerDoesNotStopPartitionCreationOrAdmitOtherChanges()
+      throws
+    {
+      let fixture = try Fixture()
+      defer { fixture.remove() }
+      fixture.cancelAfterFirstReceipt = true
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.count, 2)
+      fixture.cancelAfterFirstReceipt = false
+      let stubIndex = try XCTUnwrap(
+        fixture.snapshot.containers.firstIndex { $0.storeUUID != fixture.snapshot.macOSStoreUUID })
+      let stub = fixture.snapshot.containers[stubIndex]
+      let update = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000470", name: "Update",
+        roles: ["Update"], identifier: "disk8s5")
+      fixture.snapshot.containers[stubIndex] = RemovalContainer(
+        uuid: stub.uuid, storeUUID: stub.storeUUID, volumes: stub.volumes + [update])
+      try fixture.prepare()
+      XCTAssertEqual(fixture.commands.count, 4)
+
+      // Refusals: a second Update volume, grouped Update, unrelated volume, or other container.
+      let secondUpdate = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000471", name: "Update",
+        roles: ["Update"], identifier: "disk8s6")
+      let groupedUpdate = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000472", name: "Update",
+        roles: ["Update"], group: stub.volumes.first(where: { $0.group != nil })?.group,
+        identifier: "disk8s5")
+      let unrelated = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000473", name: "VM",
+        roles: ["VM"], identifier: "disk8s5")
+      for extra in [[update, secondUpdate], [groupedUpdate], [unrelated]] {
+        fixture.snapshot.containers[stubIndex] = RemovalContainer(
+          uuid: stub.uuid, storeUUID: stub.storeUUID, volumes: stub.volumes + extra)
+        XCTAssertThrowsError(try fixture.prepare())
+      }
+      fixture.snapshot.containers[stubIndex] = RemovalContainer(
+        uuid: stub.uuid, storeUUID: stub.storeUUID, volumes: stub.volumes + [update])
+      let macIndex = try XCTUnwrap(
+        fixture.snapshot.containers.firstIndex { $0.storeUUID == fixture.snapshot.macOSStoreUUID })
+      let mac = fixture.snapshot.containers[macIndex]
+      fixture.snapshot.containers[macIndex] = RemovalContainer(
+        uuid: mac.uuid, storeUUID: mac.storeUUID,
+        volumes: mac.volumes + [
+          RemovalVolume(
+            uuid: "00000000-0000-0000-0000-000000000474", name: "Update",
+            roles: ["Update"], identifier: "disk3s9")
+        ])
+      XCTAssertThrowsError(try fixture.prepare())
+    }
+
+    func testChangedResolutionAfterFormatStopsBeforeAnotherCommand() throws {
+      let fixture = try Fixture()
+      defer { fixture.remove() }
+      fixture.fault = "formatted"
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.map { $0.0 }, ["/usr/sbin/diskutil", "/sbin/newfs_msdos"])
+      XCTAssertThrowsError(try fixture.prepare())
+      XCTAssertEqual(fixture.commands.count, 2)
     }
 
     func testForeignPartitionChangedOwnerOrUnexpectedDiskChangesStopWrites() throws {
@@ -156,24 +293,26 @@
       let base: NativeStubFileTests.ExecutionFixture
       var snapshot: RemovalSnapshot
       let layout: NativeOSPartitionPlan
+      let stubUUID: String
       let stubBytes: UInt64
       var commands = [(String, [String])]()
       var stop: Int?
       var fault: String?
       var cancelAfterFirstReceipt = false
-      init() throws {
+      init(metadata: Data? = nil) throws {
         let base = try NativeStubFileTests.ExecutionFixture()
         self.base = base
         var snapshot = base.snapshot
         let target = snapshot.partitions.first { $0.offset == base.approved.offsetBytes }!
         stubBytes = target.size
+        stubUUID = target.uuid
         snapshot.partitions.removeAll {
           $0.offset >= target.end
             && $0.offset < base.approved.offsetBytes + base.approved.lengthBytes
         }
         self.snapshot = snapshot
         layout = try NativeOSPartitionPlan(
-          metadata: NativeOSPartitionTests.metadata(),
+          metadata: metadata ?? NativeOSPartitionTests.metadata(),
           available: base.approved.lengthBytes - target.size)
         let path = URL(fileURLWithPath: base.journal.path + ".native-stub-files.evidence")
         try Data("synthetic-complete-native-files".utf8).write(to: path)
@@ -204,6 +343,9 @@
               return result
             },
             verifyPartition: { part, disk in
+              if self.fault == "formatted" && self.commands.count == 2 && part.type == "EFI" {
+                throw NativeOSPartitionError.changedLayout
+              }
               XCTAssertEqual(disk, "disk0")
               XCTAssertTrue(
                 self.snapshot.partitions.contains { $0.identifier == part.identifier && $0 == part }

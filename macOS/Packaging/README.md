@@ -18,8 +18,8 @@ The generated `Aurora Installer.app` contains:
 - the SwiftUI application in `Contents/MacOS`;
 - the separately signed auxiliary decoder in `Contents/Helpers`, under its own fixed identifier;
 - the root helper in `Contents/Library/LaunchServices`, named by its label, with its Info.plist (carrying the build number it reports and the app it accepts) and, for builds with a real signing identity, its launchd job linked into `__TEXT` sections;
-- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity;
-- the launch-daemon property list the fallback installer package derives its system daemon from, in `Contents/Library/LaunchDaemons`, pointing at the same helper; every package installs a copy of that helper in `/Library/PrivilegedHelperTools` and points its system daemon there, never into `/Applications`;
+- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity; signed builds never bundle `Contents/Library/LaunchDaemons`, so macOS shows no "Background Items Added" notification;
+- for ad-hoc local developer builds only, a launch-daemon property list in `Contents/Library/LaunchDaemons` that `build-developer-pkg.sh` derives its unsigned test daemon from (always installing its helper copy in `/Library/PrivilegedHelperTools`, never pointing into `/Applications`);
 - the immutable release descriptor and Ed25519 trust root in
   `Contents/Resources/Release`;
 - the native Recovery template in `Contents/Resources/RecoveryTemplate`.
@@ -35,6 +35,20 @@ also authenticates each XPC client before accepting a request. A release
 descriptor whose helper identity does not match the compiled product is rejected.
 
 ## Build
+
+The checked-in `Release/` directory alone produces a bundle for structural checks. Its missing distribution profiles leave every release channel disabled. An ad-hoc app also needs the developer package to install its privileged helper before it can install a system or update the bootloader.
+
+For a local developer installation, run these commands from `macOS/` with a verified [distribution checkout](../Release/README.md) and a fresh output directory.
+
+```sh
+python3 scripts/prepare-distribution-release.py \
+  --profiles /path/to/aurora-distributions/site/installer/Profiles \
+  --output ./release-inputs --sealed
+AURORA_DEVELOPER_BUILD=1 Packaging/build-app.sh ./release-inputs ./test_build
+Packaging/build-developer-pkg.sh "./test_build/Aurora Installer.app" ./test_build/Aurora-Installer-Dev.pkg
+```
+
+Install the resulting local package and open Aurora Installer from Applications. For normal use, download the signed app from [the installer releases](https://github.com/aurora-silicon/aurora-installer/releases).
 
 Provide a directory containing the production-owned `release.json` and the exact
 32-byte `trust-root.ed25519.pub` named by that descriptor:
@@ -109,6 +123,6 @@ For opted-in development testing, assemble an explicitly marked `AURORA_DEVELOPE
 
 Ad-hoc bundles keep the embedded daemon's client requirement set to `never` and omit the self-registration declaration. The assembler signs the helper first, pins its code hash in the root and every profile release descriptor, then signs the app. The developer packager derives the final app's code hash and writes the exact client requirement into its external system LaunchDaemon. It does not modify the signed app. The private review packager applies the same exact-app binding; the production packager rejects an inherited deny-all requirement.
 
-Release bundles require their client to be a Developer ID Application build of the app for the configured team: `anchor apple generic and identifier "<app>" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "<team>"`, the form the decoder is held to, in both `SMAuthorizedClients` and the launchd job. The helper enforces only that form, an exact `identifier "<app>" and cdhash H"<hash>"` pin, or `never`. A job from an earlier release that names only the team is held to the Developer ID form of that team; any other requirement stops the helper at launch, which says why in the system log (subsystem `org.aurorasilicon.installer`, category `helper`) and on stderr. The packagers check the same forms (`client-requirement.sh`) and refuse a package whose job the helper would refuse. A named identity other than Developer ID Application therefore fails the assembler's final client check, as it already failed the decoder check.
+Release bundles require their client to be a Developer ID Application build of the app for the configured team: `anchor apple generic and identifier "<app>" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "<team>"`, the form the decoder is held to, in both `SMAuthorizedClients` and the launchd job. The helper enforces only that form, an exact `identifier "<app>" and cdhash H"<hash>"` pin, or `never`. A job from an earlier release that names only the team is held to the Developer ID form of that team; any other requirement stops the helper at launch, which says why in the system log (subsystem `org.aurorasilicon.installer`, category `helper`) and on stderr. `build-developer-pkg.sh` checks the same forms (`client-requirement.sh`) and refuses a package whose job the helper would refuse. A named identity other than Developer ID Application therefore fails the assembler's final client check, as it already failed the decoder check.
 
 On macOS, `bash test/macos-developer-peer-binding.sh` exercises real signatures and expanded packages using disposable fixtures. Passing an exact app and developer package as its two arguments checks the final artifacts, including all nine helper descriptor pins. It accepts the intended app/helper and rejects unrelated programs with the same identifiers. It never installs a package or registers a helper.

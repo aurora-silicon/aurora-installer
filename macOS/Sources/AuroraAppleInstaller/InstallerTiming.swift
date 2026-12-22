@@ -34,14 +34,18 @@
     /// Told the name of each measured step as it starts, so a person can see
     /// what the attempt is doing before its first journal record.
     private let observer: (@Sendable (String) -> Void)?
+    /// Told short live progress details inside a step, such as APFS resize progress.
+    private let detailObserver: (@Sendable (String?) -> Void)?
 
     init(
       operation: String, origin: UInt64 = InstallerTimingRecorder.now(), started: Date = Date(),
       bootSession: String = InstallerTimingRecorder.currentBootSession(),
-      observer: (@Sendable (String) -> Void)? = nil
+      observer: (@Sendable (String) -> Void)? = nil,
+      detailObserver: (@Sendable (String?) -> Void)? = nil
     ) {
       self.operation = operation
       self.observer = observer
+      self.detailObserver = detailObserver
       self.origin = origin
       self.started = started
       self.bootSession = bootSession
@@ -68,13 +72,16 @@
     }
 
     /// Runs `body` with a fresh recorder for one attempt of `operation`.
-    /// `observe` is told the name of each measured step as it starts.
+    /// `observe` is told the name of each measured step as it starts, and
+    /// `observeDetail` is told live status detail updates within a step.
     static func attempt<T>(
       _ operation: String, isolation: isolated (any Actor)? = #isolation,
       observe: (@Sendable (String) -> Void)? = nil,
+      observeDetail: (@Sendable (String?) -> Void)? = nil,
       _ body: () async throws -> T
     ) async rethrows -> T {
-      let recorder = InstallerTimingRecorder(operation: operation, observer: observe)
+      let recorder = InstallerTimingRecorder(
+        operation: operation, observer: observe, detailObserver: observeDetail)
       return try await $current.withValue(recorder) {
         try await body()
       }
@@ -83,6 +90,11 @@
     /// A measured step starts.
     func begin(_ name: String) {
       observer?(name)
+    }
+
+    /// Live status detail for the active step, or `nil` to clear it.
+    func detail(_ text: String?) {
+      detailObserver?(text)
     }
 
     var entries: [Entry] { lock.withLock { recorded } }
@@ -216,6 +228,70 @@
         }
       }
       return text
+    }
+
+    /// Phases that mutate the target disk or hand off the prepared installation.
+    private static let diskChangePhases: Set<String> = [
+      "apfs_preparation", "stub_files", "os_partitions", "payload_download_wait",
+      "payload_preflight_full", "payload_images", "esp_files", "finishing",
+      "recovery_handoff", "preserved_reinstall", "stage1_update",
+    ]
+
+    /// Major phases reported individually in the final summary line.
+    private static let reportedPhases: Set<String> = diskChangePhases.union([
+      "payload_download"
+    ])
+
+    /// One-line timing summary for the Installer Log showing total Prepare
+    /// wall time, disk-changes wall time, and each major phase in seconds.
+    /// Returns `nil` when no steps were recorded.
+    func phaseSummaryLine(end: UInt64? = nil) -> String? {
+      let steps: [(name: String, start: UInt64, end: UInt64, completed: Bool)] =
+        entries.compactMap {
+          guard case .step(let name, let start, let end, let completed) = $0 else { return nil }
+          return (name, start, max(start, end), completed)
+        }
+      guard !steps.isEmpty else { return nil }
+      let maxStepEnd = steps.map(\.end).max() ?? origin
+      let finish = end.map { max($0, maxStepEnd) } ?? maxStepEnd
+      let prepareNS = finish >= origin ? finish - origin : 0
+
+      let diskSteps = steps.filter { Self.diskChangePhases.contains($0.name) }
+      let diskStart = diskSteps.map(\.start).min()
+      let diskEnd = diskSteps.map(\.end).max()
+      let diskNS: UInt64 =
+        if let diskStart, let diskEnd, diskEnd >= diskStart {
+          diskEnd - diskStart
+        } else {
+          0
+        }
+
+      func sec(_ ns: UInt64) -> String {
+        String(format: "%.1f s", Double(ns) / 1_000_000_000)
+      }
+
+      var parts: [String] = []
+      let preflightEnd = diskStart ?? finish
+      if preflightEnd > origin {
+        parts.append("preflight \(sec(preflightEnd - origin))")
+      }
+      let major =
+        steps
+        .enumerated()
+        .filter { Self.reportedPhases.contains($0.element.name) }
+        .sorted { lhs, rhs in
+          lhs.element.start != rhs.element.start
+            ? lhs.element.start < rhs.element.start : lhs.offset < rhs.offset
+        }
+      for (_, step) in major {
+        let duration = sec(step.end - step.start)
+        parts.append(
+          step.completed ? "\(step.name) \(duration)" : "\(step.name) \(duration) (stopped)")
+      }
+
+      let headline = "Prepare: \(sec(prepareNS)), disk changes: \(sec(diskNS))"
+      guard !parts.isEmpty else { return headline }
+      return "\(headline) (\(parts.joined(separator: ", ")))"
     }
   }
 

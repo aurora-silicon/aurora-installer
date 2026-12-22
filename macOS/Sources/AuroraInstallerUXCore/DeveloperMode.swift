@@ -9,9 +9,9 @@
   /// in the regular mode. While it is on, the window shows a "Developer mode"
   /// badge with a button that turns it off.
   ///
-  /// Regular users see the Stable and Nightly channels. Developer mode adds
-  /// Release candidate and Edge, any distribution that is not ready for
-  /// everyone, and the macOS stub override once the engine offers choices.
+  /// All four release channels (Stable, Beta, Nightly, and Edge) are shown to
+  /// everyone. Developer mode adds distributions that are not ready for
+  /// everyone and the macOS stub override once the engine offers choices.
   /// It only chooses among channels and profiles already signed into this
   /// build, so it can never add a source the app was not built to trust.
   public final class DeveloperMode: @unchecked Sendable {
@@ -23,6 +23,8 @@
     private var stubs = [StubOverrideChoice]()
     private var mode: DeveloperInstallMode?
     private var customStubName: String?
+    private var stage1Path: String?
+    private var stage2Path: String?
 
     public init() {}
 
@@ -35,8 +37,20 @@
             stub = nil
             mode = nil
             customStubName = nil
+            stage1Path = nil
+            stage2Path = nil
           }
         }
+      }
+    }
+
+    /// Whether any Developer setup override (stub, boot mode, stub name, or
+    /// custom Stage 1/2) is active while Developer mode is on.
+    public var hasActiveOverrides: Bool {
+      lock.withLock {
+        on
+          && (stub != nil || mode != nil || customStubName != nil || stage1Path != nil
+            || stage2Path != nil)
       }
     }
 
@@ -56,6 +70,78 @@
           customStubName = on ? DeveloperStubLayout.sanitizedStubName(newValue) : nil
         }
       }
+    }
+
+    /// Custom Aura Stage 1 Mach-O boot object path in Developer mode, or
+    /// `nil` to use the release's bundled Stage 1.
+    public var customStage1Path: String? {
+      get { lock.withLock { on ? stage1Path : nil } }
+      set {
+        lock.withLock {
+          let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          stage1Path = on && !trimmed.isEmpty ? trimmed : nil
+        }
+      }
+    }
+
+    /// Effective custom Stage 1 path: CLI `--stage1` wins, else Developer
+    /// setup's choice.
+    public var effectiveStage1Path: String? {
+      Self.stage1Argument() ?? customStage1Path
+    }
+
+    /// `--stage1 PATH` or `--stage1=PATH`.
+    public static func stage1Argument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> String? {
+      for (index, argument) in arguments.enumerated() {
+        if argument.hasPrefix("--stage1=") {
+          let value = String(argument.dropFirst("--stage1=".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty ? nil : value
+        }
+        if argument == "--stage1", index + 1 < arguments.count {
+          let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty || value.hasPrefix("--") ? nil : value
+        }
+      }
+      return nil
+    }
+
+    /// Custom Aura Stage 2 boot binary path in Developer mode, or `nil` to use
+    /// the release's bundled Stage 2.
+    public var customStage2Path: String? {
+      get { lock.withLock { on ? stage2Path : nil } }
+      set {
+        lock.withLock {
+          let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          stage2Path = on && !trimmed.isEmpty ? trimmed : nil
+        }
+      }
+    }
+
+    /// Effective custom Stage 2 path: CLI `--stage2` wins, else Developer
+    /// setup's choice.
+    public var effectiveStage2Path: String? {
+      Self.stage2Argument() ?? customStage2Path
+    }
+
+    /// `--stage2 PATH` or `--stage2=PATH`.
+    public static func stage2Argument(
+      _ arguments: [String] = CommandLine.arguments
+    ) -> String? {
+      for (index, argument) in arguments.enumerated() {
+        if argument.hasPrefix("--stage2=") {
+          let value = String(argument.dropFirst("--stage2=".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty ? nil : value
+        }
+        if argument == "--stage2", index + 1 < arguments.count {
+          let value = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+          return value.isEmpty || value.hasPrefix("--") ? nil : value
+        }
+      }
+      return nil
     }
 
     /// Effective developer boot mode: CLI flag (`--proxy`, `--chainload`,
@@ -140,16 +226,14 @@
       return nil
     }
 
-    /// The channels everyone sees.
-    public static let everyoneChannels: [ReleaseChannel] = [.stable, .testing]
+    /// The channels everyone sees: Stable, Beta, Nightly, and Edge in menu order.
+    public static let everyoneChannels: [ReleaseChannel] = ReleaseChannel.allCases
 
     public static func isDeveloperChannel(_ channel: ReleaseChannel) -> Bool {
       !everyoneChannels.contains(channel)
     }
 
-    /// The Release channel menu's items. Outside Developer mode the channel
-    /// in use is still listed, so an existing Edge installation can be reset
-    /// or updated from the channel it came from.
+    /// The Release channel menu's items in menu order: Stable, Beta, Nightly, Edge.
     public static func menuChannels(isOn: Bool, inUse: ReleaseChannel?) -> [ReleaseChannel] {
       ReleaseChannel.allCases.filter { isOn || !isDeveloperChannel($0) || $0 == inUse }
     }
@@ -162,16 +246,14 @@
     }
 
     /// Distributions that only Developer mode offers, because they have no
-    /// signed catalog for everyone yet. Derived from `DistributionRegistry` so
-    /// each distribution descriptor is the single source of truth.
-    public static var developerOnlyDistributions: Set<AuroraDistribution> {
-      let entries = DistributionRegistry.all.filter { $0.availability == .developerOnly }
-      return Set(entries.map(\.distribution))
-    }
+    /// signed catalog for everyone yet: descriptors with `.developerOnly`
+    /// availability.
+    public static let developerOnlyDistributions = Set(
+      DistributionRegistry.all.filter { $0.availability == .developerOnly }.map(\.distribution))
 
     /// The distributions the chooser shows.
-    public static func distributions(isOn: Bool) -> [AuroraDistribution] {
-      AuroraDistribution.installable.filter { isOn || !developerOnlyDistributions.contains($0) }
+    public static func distributions(isOn: Bool) -> [DistributionDescriptor] {
+      DistributionRegistry.installable.filter { isOn || $0.availability != .developerOnly }
     }
 
     /// The selection to show when Developer mode is turned off: a
@@ -183,10 +265,11 @@
         ? AuroraInstallationSelection() : selection
     }
 
-    /// The Mac whose Edge support may make Edge the launch default. Edge is a
-    /// developer channel, so outside Developer mode no Mac does.
-    public static func edgeDecidingDevice(_ deviceIdentifier: String?, isOn: Bool) -> String? {
-      isOn ? deviceIdentifier : nil
+    /// The Mac whose Edge support may make Edge the launch default. Edge is
+    /// public, so any Mac listed in `edgeQualification.devices` qualifies
+    /// regardless of Developer mode.
+    public static func edgeDecidingDevice(_ deviceIdentifier: String?, isOn _: Bool) -> String? {
+      deviceIdentifier
     }
   }
 

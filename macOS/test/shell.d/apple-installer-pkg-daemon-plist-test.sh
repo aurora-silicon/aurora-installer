@@ -84,7 +84,7 @@ pass "derivation fails closed on missing, escaping, or absolute helper paths"
 ! grep -Eq 'launchctl bootstrap system "\$PLIST" 2>/dev/null \|\|' "$pkg_dir/scripts/postinstall" ||
   fail "postinstall no longer hides launchctl bootstrap failures"
 grep -Fq 'exit 1' "$pkg_dir/scripts/postinstall" || fail "postinstall fails the package when the daemon cannot load"
-for builder in "$pkg_dir/build-pkg.sh" "$ROOT/Packaging/build-developer-pkg.sh" \
+for builder in "$ROOT/Packaging/build-developer-pkg.sh" \
   "$ROOT/Packaging/private-test/build-review-pkg.sh"; do
   grep -Fq 'derive-daemon-plist' "$builder" || fail "$(basename "$builder") derives the daemon plist"
   grep -Fq 'Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER' "$builder" ||
@@ -92,8 +92,7 @@ for builder in "$pkg_dir/build-pkg.sh" "$ROOT/Packaging/build-developer-pkg.sh" 
   ! grep -Eq 'derive-daemon-plist.*/Applications' "$builder" ||
     fail "$(basename "$builder") does not point the daemon at /Applications"
 done
-grep -Fq 'daemon Program must be $helper_program' "$pkg_dir/build-pkg.sh" || fail "build-pkg.sh fails on any other daemon Program"
-pass "the package builder and postinstall fail closed on an unloadable daemon"
+pass "the developer package builders and postinstall fail closed on an unloadable daemon"
 [[ ! -e $test_tmp/helper-rejected ]] || fail "a rejected derivation copies no helper"
 make_app "$test_tmp/dir-target.app" Contents/Library/LaunchServices/$helper_id
 "$derive" "$test_tmp/dir-target.app" "$test_tmp/ok.plist" "$test_tmp/ok-helper" >/dev/null || fail "the same app derives with a file helper output"
@@ -132,11 +131,8 @@ bom_with "$good_dir./Library/PrivilegedHelperTools/$helper_id\t120755\t0\t0\n" &
 bom_with "./Library/PrivilegedHelperTools\t40755\t501\t0\n$good_helper" &&
   fail "a helper directory owned by another user fails the Bom check"
 bom_with "$good_dir" && fail "a Bom without the helper fails the check"
-grep -Fq 'check-helper-bom' "$pkg_dir/build-pkg.sh" || fail "build-pkg.sh checks the helper's Bom entry"
 grep -Fq 'check-helper-bom' "$ROOT/Packaging/build-developer-pkg.sh" ||
   fail "build-developer-pkg.sh checks the helper's Bom entry"
-grep -Fq 'codesign --verify --strict -R="$helper_requirement" "$root$helper_program"' "$pkg_dir/build-pkg.sh" ||
-  fail "build-pkg.sh verifies the staged helper's signature"
 grep -Fq 'derive-daemon-plist' "$ROOT/Packaging/private-test/build-tester-pkg.sh" ||
   fail "build-tester-pkg.sh derives its daemon plist so recovery and restore-image requirements survive"
 grep -Fq '"$release_dir/Profiles/"*/release.json' "$ROOT/Packaging/private-test/build-adhoc-app.sh" ||
@@ -145,7 +141,7 @@ grep -Fq '"$release_dir/Profiles/"*/release.json' "$ROOT/Packaging/private-test/
   fail "build-tester-pkg.sh verifies profile release descriptors match the private helper requirement"
 pass "the packages' Bom must install the helper root:wheel 0755"
 
-# The packagers hold the daemon's client requirement to the forms the helper
+# The developer packager holds the daemon's client requirement to the forms the helper
 # accepts (HelperClientRequirement.enforced); any other text, even one that
 # compiles, stops the helper at launch and launchd respawns it forever.
 hash=$(printf 'a%.0s' {1..40})
@@ -197,8 +193,6 @@ for text in 'certificate 1[field.1.2.840.113635.100.6.2.6]' 'certificate leaf[fi
   'certificate leaf[subject.OU] = \"' 'and cdhash H\"[0-9a-f]{40}\"' '[A-Z0-9]{10}' 'denyAll = "never"'; do
   grep -Fq -- "$text" "$swift_source" || fail "the package check mirrors the helper's accepted forms: $text"
 done
-grep -Fq 'installer_client_requirement_form "$requirement"' "$pkg_dir/build-pkg.sh" ||
-  fail "build-pkg.sh refuses a client requirement the helper refuses"
 grep -Fq 'installer_client_requirement_form "$requirement"' "$ROOT/Packaging/build-developer-pkg.sh" ||
   fail "build-developer-pkg.sh checks the exact pin it writes"
 pass "packaging accepts exactly the client requirements the helper accepts"
