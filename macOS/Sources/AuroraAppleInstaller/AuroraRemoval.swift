@@ -788,7 +788,7 @@
         try disks.growContainer(macOS, disk: current.disk)
         try plan.validate(disks.snapshot(), removed: removed, expanded: true)
         try note("complete")
-      } catch where began {
+      } catch let error where began {
         try stop(plan, removed: removed, after: error, record: record)
       }
     }
