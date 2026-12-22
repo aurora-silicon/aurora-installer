@@ -83,7 +83,7 @@ struct RecoveryHandoffView: View {
     static let dialogTitle = "Shut down this Mac now?"
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
     static let reinstallNote =
-      "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until your Mac turns off, then hold it again until Startup Options appears."
+      "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
     static func steps(pick name: String) -> [String] {
       [
         "Shut down with the button below.",
