@@ -90,7 +90,7 @@
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
       "Encryption was saved, but the installer couldn’t confirm the disk was unmounted."
-    public static let prefetchWaitingForNetwork = "Waiting for Wi-Fi or Ethernet…"
+    public static let prefetchWaitingForNetwork = "Waiting for an internet connection…"
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying download…"
     public static let prefetchFailed = "Download failed"
@@ -100,7 +100,7 @@
       switch state {
       case .idle, .downloading:
         downloadingPackagesTitle
-      case .waitingForUnmeteredNetwork:
+      case .waitingForNetwork:
         prefetchWaitingForNetwork
       case .paused:
         prefetchPaused
@@ -113,6 +113,22 @@
       case .cancelled:
         prefetchPaused
       }
+    }
+
+    /// Data-usage warning when macOS marks the connection as expensive
+    /// (Personal Hotspot, cellular) or constrained (Low Data Mode). Shown while
+    /// downloading so hotspot users know the transfer size instead of being
+    /// blocked.
+    public static func prefetchMeteredWarning(for state: PayloadPrefetchState) -> String? {
+      guard case .downloading(_, let total, let metered) = state, metered else {
+        return nil
+      }
+      if total > 0 {
+        return
+          "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed."
+      }
+      return
+        "Using a hotspot or metered connection. Installing downloads several gigabytes of data."
     }
 
     public static func preparingStageTitle(

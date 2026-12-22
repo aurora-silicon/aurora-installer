@@ -562,6 +562,10 @@ struct OnePageInstallerView: View {
             state: session.prefetchState,
             onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
           )
+        } else if let meteredWarning = PlainLanguage.prefetchMeteredWarning(
+          for: session.prefetchState)
+        {
+          CautionCallout(text: meteredWarning)
         }
         // No Ready to install here: Space says what Developer mode allows.
         if Self.showsStartupSecurityLine(
@@ -1137,6 +1141,9 @@ struct PrefetchStrip: View {
             }
           } else {
             ProgressTrack(fraction: fraction)
+            if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {
+              CautionCallout(text: meteredWarning)
+            }
           }
         }
       }
@@ -1154,7 +1161,7 @@ struct PrefetchStrip: View {
 
   private var fraction: Double? {
     switch state {
-    case .downloading(let completed, let total), .paused(let completed, let total):
+    case .downloading(let completed, let total, _), .paused(let completed, let total):
       total > 0 ? Double(completed) / Double(total) : nil
     case .verifying:
       1
@@ -1165,7 +1172,7 @@ struct PrefetchStrip: View {
 
   private var accessory: String? {
     switch state {
-    case .downloading(let completed, let total), .paused(let completed, let total):
+    case .downloading(let completed, let total, _), .paused(let completed, let total):
       total > 0 && completed < total
         ? PlainLanguage.progressBytes(completed: completed, total: total) : nil
     default:
