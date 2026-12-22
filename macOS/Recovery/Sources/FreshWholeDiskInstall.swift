@@ -606,7 +606,7 @@ enum FreshWholeDiskInstall {
       )
     }
     if !image.source.hasPrefix("https://") {
-      let fd = open(image.source, O_RDONLY | O_CLOEXEC)
+      let fd = open(image.source, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
       guard fd >= 0 else {
         throw failure("\(image.source) can’t be read.")
       }
