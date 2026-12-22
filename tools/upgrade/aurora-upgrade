@@ -45,7 +45,8 @@ import aurora_owner
 
 TARGET = "27.2"
 MIN_FREE_MB = 2048
-GROW_TARGET_MB = 8192
+# 6 GB, the size the installer gives new stubs; same default as aurora-stub.
+GROW_TARGET_MB = 5722
 APFS_BLOCK_SIZE = 4096
 # Keep the installed launcher self-contained. Tests compare every entry
 # against macOS/scripts/restore-image-firmware.json and the supported models.

@@ -497,6 +497,19 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(p3["mode"], "none")
         self.assertEqual(p3["reason"], "no-free-extent")
 
+    def test_growth_defaults_to_the_installer_stub_size(self):
+        # The installer creates 6 GB stubs: 5722 MiB, the largest whole MiB
+        # below 6,000,000,000 bytes. aurora-stub uses the same default.
+        self.assertEqual(UG.GROW_TARGET_MB, 6_000_000_000 >> 20)
+        disk = {"partitiontable": {
+            "label": "gpt", "unit": "sectors", "device": "/dev/nvme0n1",
+            "sectorsize": 4096, "firstlba": 6, "lastlba": 2_200_000,
+            "partitions": [{"node": "/dev/nvme0n1p7", "start": 256, "size": 610_304}],
+        }}
+        plan = UG.plan_stub_growth(disk, "/dev/nvme0n1p7")
+        self.assertEqual(plan["mode"], "grow-in-place")
+        self.assertEqual(plan["new_size"] * 4096, 5722 << 20)
+
 
 class BootCheckTests(unittest.TestCase):
     def setUp(self):
@@ -2639,7 +2652,7 @@ class FlowTests(unittest.TestCase):
             pt = env.sfdisk_json["partitiontable"]
             pt["lastlba"] = 255
             write_gpt(pt)
-            with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 8192 MiB.*filesystem"):
+            with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 5722 MiB.*filesystem"):
                 self._run(env, ["--check", "--grow-stub"])
             pt["lastlba"] = 3_000_000
             pt["partitions"].pop()
