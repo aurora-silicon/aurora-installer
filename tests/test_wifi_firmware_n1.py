@@ -265,6 +265,22 @@ class N1UpdateTest(Case):
         self.assertTrue(awf.failure(text, ["centauri"]))
         self.assertIsNone(awf.failure("centauri: link up", ["centauri"]))
 
+    def test_esp_wifi_digest_tracks_n1_firmware(self):
+        esp = n1_esp(self.root)
+        before = awf.esp_wifi_digest(esp)
+        self.assertEqual(self.run_update(esp, restore_zip()), "updated")
+        after = awf.esp_wifi_digest(esp)
+        self.assertNotEqual(before, after)
+        manifest = awf.parse_manifest((esp / "vendorfw" / "manifest.txt").read_text("ascii"))
+        self.assertEqual(set(awf.radio_in(manifest)), {NAME})
+        self.assertEqual(
+            awf.radio_in({
+                "apple/centauri/j714s-ftab.bin": "a" * 64,
+                "apple/tpmtfw-j714s.bin": "b" * 64,
+            }),
+            {"apple/centauri/j714s-ftab.bin": "a" * 64},
+        )
+
 
 class N1DeviceTreeTest(unittest.TestCase):
     def dt(self, files):

@@ -58,7 +58,7 @@
       let recipes = try FileManager.default.contentsOfDirectory(
         atPath: macOSDirectory.appendingPathComponent("Sources/AuroraFirmware/Resources").path
       ).filter { $0.hasSuffix("-ranges.json") }
-      XCTAssertEqual(recipes, ["j700-25G83-ranges.json"])
+      XCTAssertEqual(recipes, ["j700-26B123-ranges.json"])
     }
   }
 #endif

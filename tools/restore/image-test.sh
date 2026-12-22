@@ -3,14 +3,19 @@
 # for Apple's catalog): a 4096-byte-sector GPT laid out like an Apple silicon
 # Mac with macOS and Aurora (synthetic APFS containers, real FAT/ext4/btrfs
 # with a 100 GiB sparse root), then the real `plan`, `apply` (btrfs and
-# partition shrink), `cancel` and `apply --replace`.
-# Usage: sudo tools/restore/image-test.sh <scratch dir> [log dir] [version]
+# partition shrink), `cancel` and `apply --replace`. With mode `crypt` the
+# root is btrfs on LUKS2, and the restarts a real system makes are stood in
+# for by closing and reopening the volume.
+# Usage: sudo tools/restore/image-test.sh <scratch dir> [log dir] [version] [plain|crypt]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 work=${1:?scratch directory}
 logs=${2:-$work}
 version=${3:-27.2.1}
+mode=${4:-plain}
+[[ $mode == plain || $mode == crypt ]] || { echo 'mode: plain or crypt' >&2; exit 1; }
+mapper=aurora-restore-test-$$
 [[ $(id -u) == 0 ]] || { echo 'needs root (loop devices, mkfs, mount)' >&2; exit 1; }
 mkdir -p "$work" "$logs"
 img=$work/disk.img
@@ -20,6 +25,7 @@ cleanup() {
   mountpoint -q "$work/root" && umount "$work/root"
   mountpoint -q "$work/esp" && umount "$work/esp"
   mountpoint -q "$work/boot" && umount "$work/boot"
+  [[ -e /dev/mapper/$mapper ]] && cryptsetup close "$mapper"
   [[ -n $loop ]] && losetup -d "$loop"
   rm -f "$img"
 }
@@ -48,13 +54,34 @@ for n, name in [(1, "isc"), (2, "macos"), (3, "stub"), (7, "recovery")]:
 PY
 mkfs.vfat -F 32 -S 4096 "${loop}p4" >/dev/null
 mkfs.ext4 -q -F "${loop}p5"
-mkfs.btrfs -q -f "${loop}p6"
+rootdev=${loop}p6
+crypt_open() {
+  printf 'image-test' | cryptsetup open --type luks2 --key-file - "${loop}p6" "$mapper"
+}
+# What a restart does to an encrypted root: the kernel reads the partition
+# table again and the volume is opened at the partition's size.
+restart() {
+  [[ $mode == crypt ]] || return 0
+  umount "$work/root"
+  cryptsetup close "$mapper"
+  partx -u "$loop"
+  udevadm settle
+  crypt_open
+  mount "$rootdev" "$work/root"
+}
+if [[ $mode == crypt ]]; then
+  printf 'image-test' | cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 \
+    --pbkdf-force-iterations 1000 --key-file - "${loop}p6"
+  crypt_open
+  rootdev=/dev/mapper/$mapper
+fi
+mkfs.btrfs -q -f "$rootdev"
 mkdir -p "$work/root" "$work/esp" "$work/boot" "$work/chosen"
-mount "${loop}p6" "$work/root"
+mount "$rootdev" "$work/root"
 mount "${loop}p4" "$work/esp"
 mount "${loop}p5" "$work/boot"
 # This "installation's" fstab: what --replace may take besides the root and ESP.
-printf '%s %s %s defaults 0 0\n' "${loop}p6" "$work/root" btrfs "${loop}p4" "$work/esp" vfat \
+printf '%s %s %s defaults 0 0\n' "$rootdev" "$work/root" btrfs "${loop}p4" "$work/esp" vfat \
   "${loop}p5" "$work/boot" ext4 > "$work/fstab"
 esp_uuid=$(sfdisk --part-uuid "$loop" 4)
 printf '%s\0' "${esp_uuid,,}" > "$work/chosen/asahi,efi-system-partition"
@@ -93,6 +120,13 @@ cmp -s <(grep -v '^device' "$logs/gpt-before.txt") <(grep -v '^device' "$logs/gp
   "${tool[@]}" plan "$version" --no-check
 } > "$logs/apply.txt" 2>&1
 sfdisk -d "$loop" > "$logs/gpt-after-apply.txt"
+header=0
+if [[ $mode == crypt ]]; then
+  header=$(( $(dmsetup table "$mapper" | awk '{print $8}') * 512 ))
+  kernel_before=$(blockdev --getsize64 "${loop}p6")
+  restart
+  (( $(blockdev --getsize64 "${loop}p6") < kernel_before )) || crypt_note="FAIL the partition didn't shrink at the restart"
+fi
 sum_after=$(sha256sum < "$work/root/payload")
 part=$(blockdev --getsize64 "${loop}p6")
 dev=$(btrfs filesystem show --raw "$work/root" | awk '/devid/ {print $4}')
@@ -117,6 +151,11 @@ cp "$work/esp/aurora/restore/request.json" "$logs/request-replace.json"
   "${tool[@]}" cancel --regrow --dry-run
   echo "== cancel --regrow"
   "${tool[@]}" cancel --regrow
+  if [[ $mode == crypt ]]; then
+    echo "== restart, cancel --regrow again (the volume now reaches the partition)"
+    restart
+    "${tool[@]}" cancel --regrow
+  fi
   btrfs filesystem show --raw "$work/root"
   sfdisk -F "$loop"
 } > "$logs/regrow.txt" 2>&1
@@ -125,11 +164,18 @@ sum_regrow=$(sha256sum < "$work/root/payload")
 part_regrow=$(blockdev --getsize64 "${loop}p6")
 dev_regrow=$(btrfs filesystem show --raw "$work/root" | awk '/devid/ {print $4}')
 result=PASS
+[[ -z ${crypt_note:-} ]] || result=$crypt_note
+if [[ $mode == crypt ]]; then
+  grep -q 'follows at the next start' "$logs/regrow.txt" || result="FAIL regrow didn't ask for a restart"
+  grep -q 'The root is encrypted' "$logs/apply.txt" || result="FAIL the plan doesn't say the root is encrypted"
+  [[ $(lsblk -dn -o TYPE "$(btrfs filesystem show "$work/root" | awk '/devid/ {print $NF}')") == crypt ]] ||
+    result="FAIL root device isn't the encrypted volume"
+fi
 grep -q 'rc=1' "$logs/apply.txt" || result="FAIL wrong phrase was accepted"
 grep -q "mounted at $work/mnt but isn't in" "$logs/replace.txt" && grep -q 'rc=2' "$logs/replace.txt" \
   || result="FAIL a partition mounted outside fstab was not refused"
 [[ $sum_before == "$sum_after" ]] || result="FAIL payload changed"
-(( dev <= part )) || result="FAIL btrfs device $dev > partition $part"
+(( dev + header <= part )) || result="FAIL btrfs device $dev + header $header > partition $part"
 python3 -I - "$logs" "$logs/request-replace.json" <<'PY' || result="FAIL request/partition table mismatch"
 import json, sys
 logs, req = sys.argv[1:]
@@ -140,7 +186,7 @@ PY
 cmp -s <(grep -v '^device' "$logs/gpt-after-apply.txt") <(grep -v '^device' "$logs/gpt-after-replace.txt") \
   || result="FAIL replace changed the partition table in Linux"
 [[ $sum_before == "$sum_regrow" ]] || result="FAIL payload changed by regrow"
-(( part_regrow == 100 * 1073741824 && dev_regrow == part_regrow )) || result="FAIL regrow: partition $part_regrow btrfs $dev_regrow"
+(( part_regrow == 100 * 1073741824 && dev_regrow + header == part_regrow )) || result="FAIL regrow: partition $part_regrow btrfs $dev_regrow"
 [[ ! -e $work/esp/aurora/restore/request.json ]] || result="FAIL request still there after cancel"
 cmp -s <(grep -v '^device' "$logs/gpt-before.txt") <(grep -v '^device' "$logs/gpt-after-regrow.txt") \
   || result="FAIL partition table after regrow differs from the start"

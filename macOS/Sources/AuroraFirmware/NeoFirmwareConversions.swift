@@ -39,7 +39,7 @@ public enum NeoFirmwareConversions {
   public static let wifiRAM = "IZUBA_W7932_2.bin"
   public static let bluetoothNames = [
     "MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
-    "MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
+    "MT7932B1_OS_TypeB_2.0.177.0_260706180356.bin",
   ]
   public static let ptxName = "MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx"
   public static var requiredRadioNames: Set<String> {

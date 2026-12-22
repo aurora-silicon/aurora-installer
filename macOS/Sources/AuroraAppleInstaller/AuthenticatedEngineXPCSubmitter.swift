@@ -690,7 +690,7 @@
           throw failure
         }
         let (transcript, handoff) = try snapshot.requireResult()
-        context.completed(handoff)
+        context.completed(handoff, warnings: snapshot.warnings ?? [])
         return transcript
       } catch let error as EngineXPCSubmissionError where error == .machineOwnerCredentialsRejected
       {
@@ -1071,7 +1071,16 @@
       else {
         return false
       }
-      return submissionError == .recoveryAuthorizationFailed
+      switch submissionError {
+      case .recoveryAuthorizationFailed:
+        return true
+      case .engineFailed(let notice):
+        return !notice.diskUnchanged
+          && notice.reason == .recoveryPreparation
+          && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary)
+      default:
+        return false
+      }
     }
   }
 

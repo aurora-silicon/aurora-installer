@@ -7,6 +7,10 @@ UBOOT_FILES = set([
     "asmedia/asm2214a-apple.bin"
 ])
 
+def is_macos_sidecar(name):
+    """Return whether one path component is AppleDouble or Finder metadata."""
+    return name.startswith("._") or name == ".DS_Store"
+
 class FWFile(object):
     def __init__(self, name, data, sha=None):
         # sha: data's known SHA-256 (an alias of a file already read).
@@ -54,7 +58,7 @@ class FWPackage(object):
         self._lock = None
         try:
             self._take_lock()
-            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w")
+            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w", bufsize=1 << 20)
             self.cpiofile = cpio.CPIO(self._stage(self.cpio_path))
         except BaseException:
             self.abort()

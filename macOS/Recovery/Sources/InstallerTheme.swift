@@ -1,38 +1,37 @@
 import AppKit
 
-/// Native macOS appearance shared with the Aurora desktop installer.
+/// Stage 2's names for the shared design tokens (`AuroraDesign`). Every colour
+/// follows the window's appearance and the flavour; nothing forces dark.
 enum AuroraTheme {
-  static let window = NSColor.windowBackgroundColor
-  static let card = NSColor.controlBackgroundColor
-  static let text = NSColor.labelColor
-  static let secondaryText = NSColor.secondaryLabelColor
-  static let separator = NSColor.separatorColor
-  static let track = NSColor.quaternaryLabelColor
-  static let accent = NSColor.controlAccentColor
-  static let accentText = NSColor.white
+  static let window = AuroraStyle.color(\.background)
+  static let card = AuroraStyle.color(\.surface)
+  static let text = AuroraStyle.color(\.text)
+  static let secondaryText = AuroraStyle.color(\.secondaryText)
+  static let tertiaryText = AuroraStyle.color(\.tertiaryText)
+  static let ledeText = AuroraStyle.color(\.ledeText)
+  static let fieldLabel = AuroraStyle.color(\.fieldLabel)
+  static let separator = AuroraStyle.color(\.border)
+  static let track = AuroraStyle.color(\.progressTrack)
+  static let accent = AuroraStyle.color(\.accent)
+  static let accentText = AuroraStyle.color(\.onAccent)
+  static let link = AuroraStyle.color(\.accentText)
+  static let joiner = AuroraStyle.color(\.joiner)
+  /// Form hints keep the system red, as before.
   static let danger = NSColor.systemRed
   static let caution = NSColor.systemOrange
 
-  static let cardRadius: CGFloat = 12
-  static let buttonRadius: CGFloat = 6
-  static let buttonHeight: CGFloat = 32
+  static let cardRadius = CGFloat(AuroraDesign.Radius.card)
+  static let buttonRadius = CGFloat(AuroraDesign.Radius.control)
+  static let buttonHeight = CGFloat(AuroraDesign.Size.buttonHeight)
 
-  static let title = font(24, .semibold)
-  static let heading = font(17, .semibold)
-  static let body = font(14)
-  static let detail = font(12)
-  static let control = font(13, .medium)
-  static let button = font(13, .semibold)
+  static let title = AuroraStyle.font(AuroraDesign.Typography.pageTitle)
+  static let heading = AuroraStyle.font(AuroraDesign.Typography.sheetTitle)
+  static let body = AuroraStyle.font(AuroraDesign.Typography.body)
+  static let detail = AuroraStyle.font(AuroraDesign.Typography.detail)
+  static let control = AuroraStyle.font(AuroraDesign.Typography.fieldLabel)
+  static let button = AuroraStyle.font(AuroraDesign.Typography.primaryButton)
 
   static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
     .systemFont(ofSize: size, weight: weight)
   }
-
-  static func darkCGColor(_ color: NSColor) -> CGColor {
-    guard let appearance = NSAppearance(named: .darkAqua) else { return color.cgColor }
-    var resolved = color.cgColor
-    appearance.performAsCurrentDrawingAppearance { resolved = color.cgColor }
-    return resolved
-  }
-
 }

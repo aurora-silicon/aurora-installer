@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from asahi_firmware.archive import extract_archive  # noqa: E402
-from asahi_firmware.isp import ISPFWCollection, ISP_SETFILE_MAP, isp_ane_firmware_name  # noqa: E402
+from asahi_firmware.isp import ISPFWCollection, ISP_SETFILE_ALIGNMENT, ISP_SETFILE_MAP, isp_ane_firmware_name  # noqa: E402
 from asahi_firmware.core import FWPackage  # noqa: E402
 
 
@@ -52,6 +52,53 @@ class CameraExtractionTests(unittest.TestCase):
                 # The updater reads the flattened device-local fallback inputs.
                 (root / 'appleh16camerad').write_bytes(daemon.read_bytes())
                 self.assertEqual(dict(ISPFWCollection(root).files())[name].data, result)
+
+    def test_count_distinct_tuning_files_across_camera_sources(self):
+        entries = list(ISP_SETFILE_MAP)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "appleh13camerad"
+            second = root / "appleh16camerad"
+            first.write_bytes(tuning(entries[0]))
+            for other, expected in ((entries[0], 1), (entries[1], 2)):
+                with self.subTest(other=other):
+                    second.write_bytes(tuning(other))
+                    with self.assertLogs("asahi_firmware.isp", "WARNING") as logs:
+                        files = dict(ISPFWCollection(root).files())
+                    self.assertEqual(len(files), expected)
+                    # Assume the driver requested the second entry. Both
+                    # archives are partial, only one lacks that sensor.
+                    requested = f"apple/isp_{ISP_SETFILE_MAP[entries[1]].name}.dat"
+                    self.assertEqual(requested in files, other == entries[1])
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(f"{expected}/{len(entries)}", logs.output[0])
+                    self.assertIn("across all models", logs.output[0])
+                    self.assertIn("this Mac", logs.output[0])
+
+    def test_camera_sources_can_complete_each_other(self):
+        def source(entries):
+            data = bytearray()
+            for magic in entries:
+                data.extend(tuning(magic))
+                data.extend(bytes(-len(data) % ISP_SETFILE_ALIGNMENT))
+            return data
+
+        entries = list(ISP_SETFILE_MAP)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "appleh13camerad").write_bytes(source(entries[::2]))
+            (root / "appleh16camerad").write_bytes(source(entries[1::2]))
+            with self.assertNoLogs("asahi_firmware.isp", "WARNING"):
+                files = dict(ISPFWCollection(root).files())
+            self.assertEqual(len(files), len(entries))
+
+    def test_missing_source_does_not_predict_camera_quality(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertLogs("asahi_firmware.isp", "WARNING") as logs:
+                self.assertEqual(ISPFWCollection(Path(tmp)).files(), [])
+            output = "\n".join(logs.output)
+            self.assertIn("camera", output.lower())
+            self.assertNotIn("will be low quality", output)
 
     def test_truncated_setfile_is_not_packaged(self):
         for magic in (0x19250306, 0x22240106, 0x22260101, 0x22260201):
@@ -149,7 +196,28 @@ class CameraExtractionTests(unittest.TestCase):
             good.parent.mkdir(parents=True)
             good.write_bytes(b'valid-ispane')
 
-            files = dict(ISPFWCollection(root).files())
+            with self.assertLogs("asahi_firmware.isp", "WARNING") as logs:
+                files = dict(ISPFWCollection(root).files())
+            warnings = "\n".join(logs.output)
+            self.assertNotIn(tmp, warnings)
+            self.assertNotIn(bad_name.parent.name, warnings)
+            self.assertEqual(set(files), {'apple/ispane-j616s.afpp'})
+            self.assertEqual(files['apple/ispane-j616s.afpp'].data, b'valid-ispane')
+
+    def test_isp_ane_ignores_appledouble_and_ds_store_silently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            afpp_root = root / 'isp' / 'afpp'
+            (afpp_root / '._j616s').mkdir(parents=True)
+            (afpp_root / '._j616s' / 'ispane.afpp').write_bytes(b'sidecar')
+            (afpp_root / '.DS_Store').write_bytes(b'finder')
+            good = afpp_root / 'j616s' / 'ispane.afpp'
+            good.parent.mkdir(parents=True)
+            good.write_bytes(b'valid-ispane')
+
+            with self.assertLogs("asahi_firmware.isp", "WARNING") as logs:
+                files = dict(ISPFWCollection(root).files())
+            self.assertFalse(any("isp-ane:" in line for line in logs.output), logs.output)
             self.assertEqual(set(files), {'apple/ispane-j616s.afpp'})
             self.assertEqual(files['apple/ispane-j616s.afpp'].data, b'valid-ispane')
 

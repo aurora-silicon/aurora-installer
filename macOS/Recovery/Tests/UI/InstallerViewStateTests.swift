@@ -31,6 +31,21 @@ final class InstallerViewStateTests: XCTestCase {
     PreviewSimulation.tools = nil
   }
 
+  /// The masthead's Mac glyph matches Stage 1's: the shared SF Symbol,
+  /// size and weight, in the shared square box.
+  func testMachineGlyphIsStageOnesSymbol() {
+    let laptop = RecoveryMachineGlyph(machineName: "MacBook Pro (14-inch, M4 Pro, 2024)")
+    XCTAssertEqual(laptop.symbolName, "laptopcomputer")
+    XCTAssertNotNil(laptop.image)
+    laptop.layoutSubtreeIfNeeded()
+    // The frame is the box, as Stage 1's `.frame(width:height:)` is.
+    XCTAssertEqual(laptop.fittingSize.width, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(laptop.fittingSize.height, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac mini (2023)").symbolName, "macmini")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac Studio").symbolName, "macstudio")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac").symbolName, "desktopcomputer")
+  }
+
   override func tearDown() {
     if let window {
       if let sheet = window.attachedSheet { window.endSheet(sheet) }
@@ -46,7 +61,7 @@ final class InstallerViewStateTests: XCTestCase {
     let window = InstallerWindow()
     let controller = InstallerView(model: model)
     window.contentViewController = controller
-    window.setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    window.setFrame(InstallerWindow.frame, display: false)
     window.alphaValue = 0
     window.ignoresMouseEvents = true
     // Sheets need their window on screen; keep every sheet invisible too.
@@ -112,13 +127,15 @@ final class InstallerViewStateTests: XCTestCase {
     return (prompt, field)
   }
 
-  func testLaunchCheckSpinsLeftOfACentredDisabledContinue() throws {
+  func testLaunchCheckSpinsLeftOfATrailingDisabledContinue() throws {
     let model = InstallerModel()
     let (window, controller) = show(model)
     let action = try primary(controller)
     XCTAssertEqual(action.button.title, "Continue")
     let idle = frame(action.button)
-    XCTAssertEqual(idle.midX, window.frame.width / 2, accuracy: 0.5, "Continue is centred")
+    XCTAssertEqual(
+      idle.maxX, window.frame.width - CGFloat(AuroraDesign.Space.margin), accuracy: 0.5,
+      "Continue sits at the trailing margin, as in Stage 1")
     XCTAssertTrue(action.button.isEnabled)
     XCTAssertTrue(action.spinner.isHidden)
 
@@ -282,6 +299,37 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertTrue(model.operations.contains { $0.hasPrefix("Startup security keys: both (both)") })
   }
 
+  func testSetupOpensWithNothingHighlighted() throws {
+    let model = InstallerModel()
+    let (window, controller) = show(model)
+    let open = try XCTUnwrap(button("Startup Security Keys…", in: controller.view))
+    spin()
+    XCTAssertFalse(window.firstResponder is NSButton, "no button looks selected on open")
+    // AppKit gives the first key view focus when the window opens (with Full
+    // Keyboard Access). The page puts that back; Tab still reaches the button.
+    if window.makeFirstResponder(open), window.firstResponder === open {
+      controller.viewDidAppear()
+      wait("the opening focus to clear") { !(window.firstResponder is NSButton) }
+      XCTAssertTrue(window.makeFirstResponder(open), "the button stays reachable by keyboard")
+    }
+    // The steps read as plain sentences.
+    XCTAssertTrue(
+      labels(in: controller.view).contains {
+        $0.hasPrefix("Setting up ") && $0.hasSuffix(" to start")
+      }
+    )
+    XCTAssertFalse(labels(in: controller.view).contains { $0.hasSuffix(" up to start") })
+  }
+
+  func testLinkFocusRingHugsItsWordsAndPillsKeepTheirShape() {
+    let bounds = NSRect(x: 0, y: 0, width: 160, height: 32)
+    XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .primary, bounds: bounds), 16)
+    XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .secondary, bounds: bounds), 16)
+    XCTAssertEqual(
+      RecoveryStyledButton.focusRingRadius(role: .link, bounds: bounds),
+      CGFloat(AuroraDesign.Space.s))
+  }
+
   func testUpdatesAndRestoresLeaveTheKeyChoiceOut() throws {
     let model = InstallerModel()
     model.stage1Update = Stage1Reenrollment(
@@ -309,7 +357,7 @@ final class InstallerViewStateTests: XCTestCase {
 
   func testEveryPrimaryButtonWaitsInPlace() throws {
     let model = InstallerModel()
-    let (_, controller) = show(model)
+    let (window, controller) = show(model)
     model.stage = .account
     model.accountUsername = "aurora-owner"
     model.accountPassword = "secret"
@@ -318,7 +366,8 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(action.button.title, "Create Account")
     XCTAssertTrue(action.button.isEnabled)
     var idle = frame(action.button)
-    XCTAssertEqual(idle.midX, 390, accuracy: 0.5)
+    XCTAssertEqual(
+      idle.maxX, window.frame.width - CGFloat(AuroraDesign.Space.margin), accuracy: 0.5)
     model.creatingAccount = true
     XCTAssertEqual(action.wait, .creatingAccount)
     XCTAssertEqual(action.button.title, "Create Account", "the title stays while it waits")
@@ -330,7 +379,7 @@ final class InstallerViewStateTests: XCTestCase {
     action = try primary(controller)
     XCTAssertEqual(action.button.title, "Restart")
     idle = frame(action.button)
-    XCTAssertEqual(idle.midX, 390, accuracy: 0.5)
+    XCTAssertEqual(idle.midX, window.frame.width / 2, accuracy: 0.5, "the done page centres it")
     model.restartingCompletedSetup = true
     XCTAssertEqual(action.wait, .restarting)
     XCTAssertFalse(action.button.isEnabled)

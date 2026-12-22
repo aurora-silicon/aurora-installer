@@ -53,7 +53,9 @@
       let captured = errors.finish()
       log?.end(process, standardError: captured.data, truncated: captured.truncated)
       guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-        throw NativeStubFileError.invalidImage
+        throw NativeToolFailure(
+          action: "The macOS restore image couldn't be unpacked", executable: executable.path,
+          process: process, standardError: captured.data, truncated: captured.truncated)
       }
     }
 

@@ -31,6 +31,28 @@ build_jobs="${AURORA_BUILD_JOBS:-10}"
   || fail "AURORA_BUILD_JOBS must be a positive integer"
 export CARGO_BUILD_JOBS="$build_jobs"
 
+# The front end (Package.swift reads the same variable): picks the app icon.
+# Resources/Flavours/Omarchy/ (including THIRD_PARTY_NOTICES-Omarchy.txt) is
+# bundled in both flavours because Aurora compiles the shared Omarchy views and
+# bundles OmarchyI18n.
+export AURORA_FLAVOUR="${AURORA_FLAVOUR:-aurora}"
+omarchy_flavour_resources="$package_directory/Resources/Flavours/Omarchy"
+case $AURORA_FLAVOUR in
+  aurora)
+    app_icon="$script_directory/AuroraInstaller.icns"
+    ;;
+  omarchy)
+    app_icon="$omarchy_flavour_resources/OmarchyInstaller.icns"
+    ;;
+  *)
+    fail "AURORA_FLAVOUR must be aurora or omarchy"
+    ;;
+esac
+[[ -d $omarchy_flavour_resources ]] \
+  || fail "flavour resources are missing: $omarchy_flavour_resources"
+[[ -f $app_icon ]] || fail "flavour icon is missing: $app_icon"
+app_icon_name="$(basename "$app_icon" .icns)"
+
 export AURORA_ENABLE_OMARCHY="${AURORA_ENABLE_OMARCHY-0}"
 [[ $AURORA_ENABLE_OMARCHY == "0" || $AURORA_ENABLE_OMARCHY == "1" ]] \
   || fail "AURORA_ENABLE_OMARCHY must be 0 or 1"
@@ -51,7 +73,7 @@ if [[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]]; then
   swift_test_arguments=(-Xswiftc -O -Xswiftc -gnone)
 fi
 
-marketing_version="${AURORA_APP_VERSION:-0.1.0}"
+marketing_version="${AURORA_APP_VERSION:-0.2.0}"
 # The app replaces a helper that reports another build, so a developer build
 # defaults to its UTC build minute (YYMMDDHHMM): each one replaces the helper
 # an earlier one left, without anyone tracking numbers by hand.
@@ -109,6 +131,28 @@ sealed_catalog_signature="$release_directory/catalog.json.sig"
   || fail "release.json is missing or unsafe"
 [[ -f $trust_root && ! -L $trust_root ]] \
   || fail "trust-root.ed25519.pub is missing or unsafe"
+# Keep structural test builds usable, but explain what opening the raw app
+# cannot do. Scripts consuming the final app path depend on stdout staying clean.
+if [[ ${AURORA_PRIVATE_PLAIN_TEST:-0} != "1" && ${AURORA_PRIVATE_LIMINE_TEST:-0} != "1" ]]; then
+  has_profiles=false
+  for descriptor in "$release_directory"/Profiles/*/release.json; do
+    if [[ -f $descriptor ]]; then
+      has_profiles=true
+      break
+    fi
+  done
+  if [[ $has_profiles == false ]]; then
+    echo "build-app: No distribution profiles found. All release channels will be unavailable." >&2
+    echo "Prepare the release directory with scripts/prepare-distribution-release.py (see Release/README.md)." >&2
+  fi
+  if [[ $signing_identity == "-" ]]; then
+    echo "build-app: Opening this ad-hoc app alone cannot start the helper for installs or bootloader updates." >&2
+    if [[ ${AURORA_DEVELOPER_BUILD:-0} != "1" ]]; then
+      echo "For local installation, prepare profiles with --sealed and rebuild with AURORA_DEVELOPER_BUILD=1." >&2
+    fi
+    echo "Run Packaging/build-developer-pkg.sh and install the resulting package (see Packaging/README.md)." >&2
+  fi
+fi
 (( $(stat -f %z "$release_descriptor") <= 65536 )) \
   || fail "release.json exceeds 65536 bytes"
 (( $(stat -f %z "$trust_root") == 32 )) \
@@ -151,6 +195,17 @@ if [[ ${AURORA_OFFLINE_BUILD:-0} == "1" && $sealed_catalog_available != "true" ]
 fi
 
 # Catalogs are signed, so refuse mismatched staged resources before building.
+# The app offers Omarchy exactly when it carries Omarchy's verified profile:
+# the Omarchy flavour always enables it (Package.swift), and an enabled
+# Omarchy without its profile could only fail at Install.
+omarchy_profile="$release_directory/Profiles/omarchy-hyprland"
+if [[ $AURORA_ENABLE_OMARCHY == "1" ]]; then
+  [[ -d $omarchy_profile && ! -L $omarchy_profile && -f $omarchy_profile/release.json ]] \
+    || fail "AURORA_ENABLE_OMARCHY=1 requires the omarchy-hyprland profile"
+else
+  [[ $AURORA_FLAVOUR != "omarchy" ]] \
+    || fail "the Omarchy flavour requires AURORA_ENABLE_OMARCHY=1"
+fi
 python3 - "$release_directory" "$AURORA_ENABLE_OMARCHY" "$AURORA_ENABLE_STEAMOS" <<'PYPROFILES'
 import json
 from pathlib import Path
@@ -301,8 +356,10 @@ helper_path="$assembled_app/$helper_relative_path"
 mkdir -p \
   "$contents/MacOS" \
   "$resources/Release" \
-  "$contents/Library/LaunchDaemons" \
   "$contents/Library/LaunchServices"
+if [[ $signing_identity == "-" ]]; then
+  mkdir -p "$contents/Library/LaunchDaemons"
+fi
 
 mkdir -p "$contents/Helpers"
 restore_image_path="$contents/Helpers/omarchy-restore-image"
@@ -330,8 +387,11 @@ for asset in "$package_directory"/Resources/*.png; do
 done
 /usr/bin/ditto "$package_directory/Resources/BrandSources" "$resources/BrandSources"
 /usr/bin/ditto "$package_directory/Resources/DistributionLogos" "$resources/DistributionLogos"
-/usr/bin/ditto "$package_directory/Resources/OmarchyI18n" "$resources/OmarchyI18n"
-/usr/bin/ditto "$package_directory/Resources/Flavours/Omarchy" "$resources/Flavours/Omarchy"
+if [[ -d "$package_directory/Resources/OmarchyI18n" ]]; then
+  /usr/bin/ditto "$package_directory/Resources/OmarchyI18n" "$resources/OmarchyI18n"
+fi
+# OmarchyResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
+/usr/bin/ditto "$omarchy_flavour_resources" "$resources/Flavours/Omarchy"
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
@@ -347,18 +407,18 @@ if [[ $sealed_catalog_available == "true" ]]; then
     "$sealed_catalog_signature" \
     "$resources/Release/catalog.json.sig"
 fi
-install -m 0444 \
-  "$script_directory/AuroraInstaller.icns" \
-  "$resources/AuroraInstaller.icns"
+install -m 0444 "$app_icon" "$resources/$app_icon_name.icns"
 install -m 0444 "$script_directory/Info.plist" "$contents/Info.plist"
-install -m 0444 \
-  "$script_directory/helper-daemon.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-
 chmod 0644 "$contents/Info.plist"
-chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+if [[ $signing_identity == "-" ]]; then
+  install -m 0444 \
+    "$script_directory/helper-daemon.plist" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+fi
 plutil -replace CFBundleShortVersionString \
   -string "$marketing_version" "$contents/Info.plist"
+plutil -replace CFBundleIconFile -string "$app_icon_name" "$contents/Info.plist"
 if [[ ${AURORA_PRIVATE_PLAIN_TEST:-0} == "1" ]]; then
   plutil -insert AuroraPrivatePlainTest -bool true "$contents/Info.plist"
 fi
@@ -376,8 +436,10 @@ fi
 if [[ -d "$release_directory/Profiles" ]]; then
   /usr/bin/ditto "$release_directory/Profiles" "$resources/Release/Profiles"
 fi
-# Sealed inputs may come from a private staging directory. The installed app
-# runs as the desktop user, even when PackageKit makes the bundle root-owned.
+# Sealed inputs and checked-out resources may come from a private staging
+# directory (for example under umask 077). The installed app runs as the
+# desktop user, even when PackageKit makes the bundle root-owned.
+chmod -R a+rX "$assembled_app"
 /usr/bin/find "$resources/Release" -type d -exec chmod 0755 {} +
 /usr/bin/find "$resources/Release" -type f -exec chmod 0444 {} +
 # The app runs only its compiled native engine: no interpreter, script or
@@ -393,15 +455,6 @@ plutil -replace CFBundleName \
   -string "$INSTALLER_APP_NAME" "$contents/Info.plist"
 plutil -replace CFBundleDisplayName \
   -string "$INSTALLER_APP_NAME" "$contents/Info.plist"
-plutil -replace Label \
-  -string "$helper_identifier" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace MachServices \
-  -json "{\"$helper_identifier\":true}" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace BundleProgram \
-  -string "$helper_relative_path" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
 if [[ $signing_identity != "-" ]]; then
   plutil -replace SMPrivilegedExecutables \
     -json "{\"$helper_identifier\":$(printf '%s' "$helper_requirement" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')}" \
@@ -416,25 +469,44 @@ else
   restore_image_requirement="anchor apple generic and identifier \"$restore_image_identifier\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$team_identifier\""
 fi
 codesign --verify --strict -R="$restore_image_requirement" "$restore_image_path"
-# Launchd jobs that earlier packages installed carry these OMARCHY_ names and
-# the helper reads them, so they stay as they are.
-plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
-  -string "$restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
 recovery_hash=$(codesign --display --verbose=4 "$resources/RecoveryTemplate/$INSTALLER_APP_NAME.app" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $recovery_hash =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || fail "cannot identify the signed Recovery template"
-plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
-  -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -replace \
-  EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
-  -string "$client_requirement" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"
-plutil -lint \
-  "$contents/Info.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
-if grep -q REPLACED_DURING_PACKAGING \
-  "$contents/Info.plist" \
-  "$contents/Library/LaunchDaemons/$daemon_plist_name"; then
-  fail "a packaging placeholder was left in the app"
+plutil -lint "$contents/Info.plist" >/dev/null
+chmod 0644 "$contents/Info.plist"
+if grep -q REPLACED_DURING_PACKAGING "$contents/Info.plist"; then
+  fail "a packaging placeholder was left in Info.plist"
+fi
+if [[ $signing_identity == "-" ]]; then
+  plutil -replace Label \
+    -string "$helper_identifier" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace MachServices \
+    -json "{\"$helper_identifier\":true}" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace BundleProgram \
+    -string "$helper_relative_path" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  # Ad-hoc developer packages derive a system daemon plist from this copy;
+  # signed builds start their helper in memory via SMJobSubmit and omit
+  # Contents/Library/LaunchDaemons so macOS never shows a Background Items
+  # notification.
+  plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
+    -string "$restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
+    -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -replace \
+    EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+    -string "$client_requirement" \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  plutil -lint "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null
+  chmod 0644 "$contents/Library/LaunchDaemons/$daemon_plist_name"
+  if grep -q REPLACED_DURING_PACKAGING \
+    "$contents/Library/LaunchDaemons/$daemon_plist_name"; then
+    fail "a packaging placeholder was left in the daemon plist"
+  fi
+else
+  [[ ! -e "$contents/Library/LaunchDaemons" ]] \
+    || fail "signed app must not contain Contents/Library/LaunchDaemons"
 fi
 
 codesign --force --sign "$signing_identity" \

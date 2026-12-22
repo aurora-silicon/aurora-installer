@@ -269,15 +269,35 @@
           existingNames: ["Aurora Fedora Remix", "Aurora Fedora Remix 2 - Data"]),
         "Aurora Fedora Remix 3")
 
+      // The payload's full name becomes the startup name; a volume that
+      // already has it gets " 2".
       let fixture = try InputFixture(
-        kind: "free", label: "Aurora Alarm", existingInstallation: true)
+        kind: "free", label: AuroraDistribution.arch.title, existingInstallation: true,
+        existingName: "Aurora Arch Linux ARM")
       defer { fixture.remove() }
       try fixture.prepare()
       XCTAssertTrue(
         fixture.commands.contains {
-          $0.first == "addPartition" && $0.contains("Aurora Alarm 2")
+          $0.first == "addPartition" && $0.contains("Aurora Arch Linux ARM 2")
         },
         "Expected addPartition to disambiguate colliding stub name: \(fixture.commands)")
+    }
+
+    func testANewStartupVolumeIsNamedAuroraAndTheDistribution() throws {
+      // The payload names the entry by its full name; the volume gets Aurora
+      // and the distribution as the chooser names it, with no desktop.
+      let fixture = try InputFixture(
+        kind: "free", label: AuroraDistribution.debian.title, existingInstallation: true)
+      defer { fixture.remove() }
+      try fixture.prepare()
+      XCTAssertTrue(
+        fixture.commands.contains {
+          $0.first == "addPartition" && $0.contains("Aurora Debian Testing")
+        },
+        "Expected the startup name: \(fixture.commands)")
+      // An earlier or unknown payload name is kept as published.
+      XCTAssertEqual(DistributionRegistry.startupVolumeName(forPayloadName: "Omarchy"), "Omarchy")
+      XCTAssertEqual(DistributionRegistry.startupVolumeName(forPayloadName: "Fixture"), "Fixture")
     }
 
     func testAKnownInstallationOverlapsOnlyTheBytesItOccupies() {
@@ -374,6 +394,22 @@
       XCTAssertEqual(
         try Data(contentsOf: fixture.journal).prefix(fixture.transcript.count), fixture.transcript)
       XCTAssertEqual(fixture.commands.count, 7)
+    }
+
+    func testOnResizeCompleteFiresOnlyAfterResizeContainerFinishes() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let recorded = APFSProgressRecorder()
+      try fixture.execution.prepareTarget(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.sourceBootstrap, onProgress: nil,
+        onResizeComplete: {
+          recorded.append(
+            fixture.commands.map { $0.prefix(2).joined(separator: " ") }.joined(separator: ","))
+        })
+      XCTAssertEqual(recorded.values, ["apfs resizeContainer"])
+      XCTAssertEqual(fixture.commands.count, 7)
+      XCTAssertEqual(fixture.commands[1].first, "addPartition")
     }
 
     func testAMinimumThatNoLongerFitsTheApprovedSizeIsReportedWithTheSizes() throws {
@@ -1103,7 +1139,7 @@
 
       init(
         kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
-        developerStubName: String? = nil
+        existingName: String = "Aurora Alarm", developerStubName: String? = nil
       ) throws {
         let file = try XCTUnwrap(
           Bundle.module.url(
@@ -1118,7 +1154,9 @@
         var disk = NativeCollectedDisk(
           snapshot: try decode(RemovalSnapshot.self, vector["snapshot"]!),
           containers: try decode([NativeContainerFacts].self, vector["containers"]!))
-        if existingInstallation { disk = Self.addingAuroraInstallation(to: disk) }
+        if existingInstallation {
+          disk = Self.addingAuroraInstallation(to: disk, named: existingName)
+        }
         original = NativeAPFSFacts(
           deviceIdentifier: vector["device"] as! String,
           hardware: try decode(NativeInspectionHardware.self, vector["hardware"]!), disk: disk)
@@ -1187,7 +1225,9 @@
 
       /// A complete Aurora installation at the end of the free space, right
       /// before Apple's Recovery partition, as an earlier install leaves it.
-      static func addingAuroraInstallation(to disk: NativeCollectedDisk) -> NativeCollectedDisk {
+      static func addingAuroraInstallation(
+        to disk: NativeCollectedDisk, named name: String = "Aurora Alarm"
+      ) -> NativeCollectedDisk {
         var snapshot = disk.snapshot
         let recovery = snapshot.partitions.first { $0.type == "Apple_APFS_Recovery" }!
         let sizes: [UInt64] = [2_499_805_184, 524_288_000, 1 << 30, 4 << 30]
@@ -1210,10 +1250,10 @@
             uuid: "00000000-0000-0000-0000-000000000580", storeUUID: store,
             volumes: [
               RemovalVolume(
-                uuid: "00000000-0000-0000-0000-000000000581", name: "Aurora Alarm",
+                uuid: "00000000-0000-0000-0000-000000000581", name: name,
                 roles: ["System"], group: group, identifier: "disk5s1"),
               RemovalVolume(
-                uuid: "00000000-0000-0000-0000-000000000582", name: "Aurora Alarm - Data",
+                uuid: "00000000-0000-0000-0000-000000000582", name: name + " - Data",
                 roles: ["Data"], group: group, identifier: "disk5s2"),
               RemovalVolume(
                 uuid: "00000000-0000-0000-0000-000000000583", name: "Preboot",
@@ -1226,7 +1266,7 @@
           storeUUID: store, capacity: sizes[0], free: 500_000_000, preferredMinimum: 0,
           systems: [
             NativeSystemVolumeFacts(
-              group: group, label: "Aurora Alarm", stub: true, version: "26.6.2")
+              group: group, label: name, stub: true, version: "26.6.2")
           ])
         return NativeCollectedDisk(snapshot: snapshot, containers: disk.containers + [facts])
       }

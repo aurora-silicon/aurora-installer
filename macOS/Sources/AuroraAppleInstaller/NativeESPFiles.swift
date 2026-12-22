@@ -12,7 +12,7 @@
     let archive: IPSWArchive
     var entries: [Entry]
     let icon: IPSWArchiveMember
-    let stage1: Data
+    var stage1: Data
     /// aura's Mach-O boot object for `stage1`, enrolled instead of it. Every
     /// plan that installs a new Stage 1 has one.
     var stage1MachO: Data? = nil
@@ -23,6 +23,8 @@
     /// aura's secure-flavour Stage 1 object, which holds a key block, when the
     /// payload ships one. Recovery enrolls it for the owner's own key.
     var secureStage1MachO: Data? = nil
+    /// Developer mode's local custom Aura Stage 2 binary written at `stage2Path`.
+    var customStage2Data: Data? = nil
     let windowMilliseconds: UInt32
     let firmware: String
     let usesLegacyStage1: Bool
@@ -113,6 +115,45 @@
         firmware: firmware, usesLegacyStage1: legacy)
     }
 
+    /// Developer mode's custom Mach-O Stage 1 in place of the release's. It
+    /// gets the fill and Mach-O checks `NativeBootChain.admit` gives the
+    /// bundled object, so the preflight refuses a bad one before any disk change.
+    ///
+    /// The release's secure-flavour object goes too, with its ESP file, which
+    /// Recovery would otherwise put in its payload: it carries the bundled
+    /// Stage 1, so an owner-key setup would enroll that instead of the one the
+    /// developer chose. Recovery then gives the owner's key only to a custom
+    /// object with its own key block, and refuses that choice otherwise.
+    mutating func useCustomStage1(_ object: Data) throws {
+      guard !usesLegacyStage1 else { throw NativeBootChainError.invalidStage1 }
+      let raw = try MachOBootObject.extractRaw(object)
+      let expanded = try NativeBootChain.checkStage1Object(
+        object, raw: raw, path: stage2Path, windowMilliseconds: windowMilliseconds,
+        executeWindow: executeWindow)
+      stage1 = raw
+      stage1MachO = object
+      expandedStage1Bytes = expanded
+      secureStage1MachO = nil
+      let secure = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+      entries.removeAll {
+        $0.member.name == NativeBootChain.secureStage1MachO || $0.path == secure
+      }
+    }
+
+    /// Developer mode's custom Aura Stage 2 binary in place of the release's
+    /// `stage2Path` ESP file.
+    mutating func useCustomStage2(_ data: Data) throws {
+      guard !data.isEmpty, UInt64(data.count) <= MachOBootObject.maximumCustomStage2Bytes else {
+        throw NativeBootChainError.missingConfinedStage2
+      }
+      if executeWindow, UInt64(data.count) > ExecuteWindow.auraSlot {
+        throw NativeBootChainError.confinedStage2TooLarge
+      }
+      let targetPath = stage2Path
+      entries.removeAll { $0.path == targetPath }
+      customStage2Data = data
+    }
+
     static func safeFATPath(_ path: String) -> Bool {
       let forbidden = CharacterSet(charactersIn: "<>:\"\\|?*")
       return NativeHandoffEvidence.safeRelative(path)
@@ -156,11 +197,17 @@
         {
           throw NativePreservedInstallError.earlierStage1
         }
-        guard allowDifferentStage1Code, !usesLegacyStage1 else {
+        guard !usesLegacyStage1 else {
           throw NativeBootChainError.invalidStage1
         }
         try NativeBootChain.validateInstalledStage1(
           installed, uuid: espUUID.lowercased(), path: stage2Path)
+        guard allowDifferentStage1Code else {
+          // Intact Aurora Stage 1 for this ESP and mode, but from a different
+          // revision than the selected release: direct the user to Update Boot
+          // Loader instead of surfacing an unclassified invalidStage1 error.
+          throw NativePreservedInstallError.earlierStage1
+        }
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
@@ -241,12 +288,21 @@
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))
       guard
-        let plan = try await NativeESPPayloadPlan.make(
+        var plan = try await NativeESPPayloadPlan.make(
           metadata: metadata, archive: archive,
           device: package.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0],
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
+      if let customURL = package.customStage1URL {
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
+      }
+      if let customStage2URL = package.customStage2URL {
+        try plan.useCustomStage2(
+          tree.read(
+            customStage2URL.lastPathComponent,
+            maximum: Int(MachOBootObject.maximumCustomStage2Bytes)))
+      }
       return NativeESPFilesExecution(
         package: package, approved: approved, plan: plan,
         owner: owner, environment: environment, disks: disks)
@@ -254,7 +310,7 @@
   }
 
   struct NativeESPFilesExecution: NativeESPFilesExecuting {
-    struct Entry: Codable {
+    struct Entry: Codable, Sendable {
       let member: String
       let path: String
       let identity: NativeStubFileIdentity
@@ -341,15 +397,31 @@
       // The owner is resolved from this pass's layout, read again right after.
       try disks.verifySourceOwner(package, authorization, sourceBootstrap, snapshot)
       try disks.verifyPartition(esp, snapshot.disk)
+      // Read from diskutil: the ESP is mounted and written next.
       guard
         NativeESPLabelAdmission.matches(
-          try disks.snapshot(), recorded: snapshot, espUUID: esp.uuid,
-          label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
+          try DiskLayoutCache.fresh { try disks.snapshot() }, recorded: snapshot,
+          espUUID: esp.uuid, label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
       let mounts = NativeHandoffMounts(environment)
+      // Runs once `write` has returned, so every file and folder it opened
+      // on these volumes is closed and nothing of ours keeps them busy.
+      defer { mounts.unmountOwned() }
       let espURL = try mounts.mounted(
         esp.identifier, uuid: esp.uuid, key: "DiskUUID", writable: true, browsable: false)
       let systemURL = try mounts.mounted(system.identifier, uuid: system.uuid, writable: true)
+      try await write(
+        espURL: espURL, systemURL: systemURL, file: file, parts: parts, snapshot: snapshot,
+        esp: esp, stub: stub, system: system.identifier, group: group)
+    }
+
+    /// Writes the ESP and stub files and publishes their receipt. Every file
+    /// store, and the folder each holds open, ends when this returns.
+    private func write(
+      espURL: URL, systemURL: URL, file: NativeInstallJournalFile,
+      parts: NativeOSPartitionsExecution.Receipt, snapshot: RemovalSnapshot,
+      esp: RemovalPartition, stub: RemovalPartition, system: String, group: String
+    ) async throws {
       func store(_ root: URL, device: String) throws -> NativeStubFileStore {
         try NativeStubFileStore(
           tree: NativeHandoffFileTree(
@@ -361,27 +433,113 @@
         root: espURL, volumeDevice: esp.identifier,
         namespace: approved.planDigest, verifyMount: environment.verifyMount,
         admitFilesystem: admitESPFilesystem)
-      let systemStore = try store(systemURL, device: system.identifier)
-      var entries = [Entry]()
+      let systemStore = try store(systemURL, device: system)
       // Keep the ESP layout written in every Developer boot mode (including
       // proxy-only) so NativeRecoveryInstallation and Recovery's manifest stay
       // consistent with Stage 1's stage2Path while aura-proxy opens the proxy.
-      for entry in plan.entries {
-        let receiptName =
-          "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
+      var entries: [Entry]
+      if plan.entries.count <= 1 {
+        var single = [Entry]()
+        for entry in plan.entries {
+          let receiptName =
+            "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
+          let identity: NativeStubFileIdentity
+          if try file.containsEvidence(receiptName) {
+            identity = try JSONDecoder().decode(
+              NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
+            guard identity.bytes == entry.member.sizeBytes,
+              try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
+            else { throw NativeHandoffValidationError.changedContent }
+          } else {
+            identity = try await espStore.member(
+              entry.member, archive: plan.archive, at: entry.path)
+            try file.publishEvidence(Self.encode(identity), identifier: receiptName)
+          }
+          single.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+        }
+        entries = single
+      } else {
+        let plannedEntries = plan.entries
+        let archive = plan.archive
+        let maxConcurrency = 4
+        let ordered = try await withThrowingTaskGroup(of: (Int, Entry).self) { group in
+          var next = 0
+          func submit(_ index: Int) {
+            let entry = plannedEntries[index]
+            group.addTask {
+              try Task.checkCancellation()
+              let receiptName =
+                "native-esp-member-" + NativeStubFileStore.hash(Data(entry.member.name.utf8))
+              let identity: NativeStubFileIdentity
+              if try file.containsEvidence(receiptName) {
+                identity = try JSONDecoder().decode(
+                  NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
+                guard identity.bytes == entry.member.sizeBytes,
+                  try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
+                else { throw NativeHandoffValidationError.changedContent }
+              } else {
+                identity = try await espStore.member(entry.member, archive: archive, at: entry.path)
+                try file.publishEvidence(Self.encode(identity), identifier: receiptName)
+              }
+              return (index, Entry(member: entry.member.name, path: entry.path, identity: identity))
+            }
+          }
+          while next < min(maxConcurrency, plannedEntries.count) {
+            submit(next)
+            next += 1
+          }
+          var results = [Entry?](repeating: nil, count: plannedEntries.count)
+          while let (index, resolved) = try await group.next() {
+            results[index] = resolved
+            if next < plannedEntries.count {
+              submit(next)
+              next += 1
+            }
+          }
+          return results
+        }
+        entries = try ordered.map { entry in
+          guard let entry else { throw NativeStubFileError.writeFailed }
+          return entry
+        }
+      }
+      if let customStage2 = plan.customStage2Data {
+        let receiptName = "native-esp-custom-stage2"
         let identity: NativeStubFileIdentity
         if try file.containsEvidence(receiptName) {
           identity = try JSONDecoder().decode(
             NativeStubFileIdentity.self, from: file.readEvidence(receiptName))
-          guard identity.bytes == entry.member.sizeBytes,
-            try espStore.identity(entry.path, maximum: entry.member.sizeBytes) == identity
+          guard identity.bytes == customStage2.count,
+            try espStore.identity(plan.stage2Path, maximum: customStage2.count) == identity
           else { throw NativeHandoffValidationError.changedContent }
         } else {
-          identity = try await espStore.member(
-            entry.member, archive: plan.archive, at: entry.path)
-          try file.publishEvidence(encode(identity), identifier: receiptName)
+          identity = try await espStore.data(customStage2, at: plan.stage2Path)
+          try file.publishEvidence(Self.encode(identity), identifier: receiptName)
         }
-        entries.append(Entry(member: entry.member.name, path: entry.path, identity: identity))
+        entries.append(
+          Entry(
+            member: MachOBootObject.customStage2FileName, path: plan.stage2Path,
+            identity: identity))
+      }
+      if let image = parts.layout.installIDs {
+        let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
+        let document = try own.document(
+          image: image, bootPartitionUUID: parts.partitions[1].uuid,
+          rootPartitionUUID: parts.partitions[2].uuid)
+        let identity: NativeStubFileIdentity
+        if try file.containsEvidence(NativeInstallIDs.receiptName) {
+          identity = try JSONDecoder().decode(
+            NativeStubFileIdentity.self, from: file.readEvidence(NativeInstallIDs.receiptName))
+          guard identity.bytes == document.count,
+            identity.sha256 == NativeStubFileStore.hash(document),
+            try espStore.identity(NativeInstallIDs.path, maximum: document.count) == identity
+          else { throw NativeHandoffValidationError.changedContent }
+        } else {
+          identity = try await espStore.data(document, at: NativeInstallIDs.path)
+          try file.publishEvidence(Self.encode(identity), identifier: NativeInstallIDs.receiptName)
+        }
+        entries.append(
+          Entry(member: NativeInstallIDs.member, path: NativeInstallIDs.path, identity: identity))
       }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {
@@ -419,7 +577,7 @@
       else { throw NativeOSPartitionError.changedLayout }
       try disks.verifyPartition(esp, snapshot.disk)
       try file.publishEvidence(
-        encode(
+        Self.encode(
           Receipt(
             plan: approved.planDigest, firmware: plan.firmware,
             groupUUID: group, espUUID: esp.uuid, files: entries, icon: icon, stage1: stage1Identity,
@@ -430,7 +588,7 @@
         identifier: "native-esp-files")
     }
 
-    private func encode<T: Encodable>(_ value: T) throws -> Data {
+    private static func encode<T: Encodable>(_ value: T) throws -> Data {
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
       return try encoder.encode(value)

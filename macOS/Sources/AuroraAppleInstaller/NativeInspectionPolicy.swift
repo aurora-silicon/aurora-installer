@@ -182,12 +182,52 @@
     let bootVersion: String?
     let macOSVersion: String?
     let recoveryVersion: String?
+    /// System Fallback Recovery's `SystemVersion.plist` `ProductVersion`
+    /// ("Main firmware version"). Optional so existing JSON fixtures and
+    /// callers without it keep decoding and using `macOSVersion`.
+    let mainFirmwareVersion: String?
+
+    init(
+      chipID: UInt64,
+      bootVersion: String?,
+      macOSVersion: String?,
+      recoveryVersion: String?,
+      mainFirmwareVersion: String? = nil
+    ) {
+      self.chipID = chipID
+      self.bootVersion = bootVersion
+      self.macOSVersion = macOSVersion
+      self.recoveryVersion = recoveryVersion
+      self.mainFirmwareVersion = mainFirmwareVersion
+    }
+
+    /// The effective macOS version for firmware admission: the newer of the
+    /// running macOS (`macOSVersion`) and the Mac's Main firmware version
+    /// (`mainFirmwareVersion`, `/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist`).
+    /// A Mac currently booted into an older macOS volume (for example macOS 15)
+    /// whose system firmware and SFR are already 27.3 (26C60) satisfies a 27.2
+    /// entry's macOS floor because its system firmware is already newer.
+    func effectiveFirmwareMacOSVersion() -> String? {
+      guard let running = macOSVersion, !running.isEmpty else {
+        return mainFirmwareVersion.flatMap { $0.isEmpty ? nil : $0 }
+      }
+      guard let main = mainFirmwareVersion, !main.isEmpty else { return running }
+      if (try? NativeInspectionPolicy.Version.atLeast(main, running)) == true {
+        return main
+      }
+      return running
+    }
   }
 
   struct NativeInspectionPolicy: Decodable, Sendable {
     struct Device: Decodable, Sendable {
+      /// Hardware minimum: the oldest macOS that can boot this board.
       let minimum: String
+      /// Fresh-install default floor, when higher than the hardware minimum.
+      let defaultMinimum: String?
       let expert: Bool
+      /// A qualified default may have a higher floor than an explicit override.
+      let requiredDefaultBuild: String?
     }
     struct Firmware: Decodable, Sendable {
       let version: String
@@ -218,16 +258,79 @@
       return !device.expert
     }
 
+    func hardwareMinimum(chip: String, device: Device) throws -> String {
+      try Version.atLeast(chip, device.minimum) ? chip : device.minimum
+    }
+
+    func defaultMinimum(chip: String, device: Device) throws -> String {
+      let floor = try hardwareMinimum(chip: chip, device: device)
+      guard let required = device.defaultMinimum else { return floor }
+      return try Version.atLeast(floor, required) ? floor : required
+    }
+
+    /// The qualified default macOS stub version for `model`, derived strictly
+    /// from the signed qualification table (`requiredDefaultBuild` or
+    /// explicitly board-listed `models` entries at or above `defaultMinimum`),
+    /// or `nil` when the policy carries no board-specific qualification entry
+    /// for `model`.
+    ///
+    /// Generic entries (`models == nil`) do not raise a board's qualified
+    /// default unless the board is explicitly listed, so a future
+    /// qualification bump updates both the default picker and background stub
+    /// prefetch automatically with zero code edits.
+    func qualifiedDefaultTargetVersion(
+      for model: String, chip: String, device: Device, supportedFirmware: [String]? = nil
+    ) throws -> String? {
+      let defaultFloor = try defaultMinimum(chip: chip, device: device)
+      if let required = device.requiredDefaultBuild,
+        let entry = firmware.last(where: {
+          $0.pin?.build == required && !$0.expert && ($0.models?.contains(model) ?? true)
+            && (supportedFirmware?.contains($0.version) ?? true)
+        })
+      {
+        return entry.version
+      }
+      var highest: String?
+      for entry in firmware {
+        guard !entry.expert, let models = entry.models, models.contains(model),
+          supportedFirmware?.contains(entry.version) ?? true,
+          try Version.atLeast(entry.version, defaultFloor)
+        else { continue }
+        if let current = highest {
+          if try Version.atLeast(entry.version, current) { highest = entry.version }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
+    /// Highest non-expert macOS stub version explicitly qualified for any
+    /// board in the signed policy table.
+    var highestQualifiedFirmwareVersion: String? {
+      var highest: String?
+      for entry in firmware where !entry.expert && entry.models != nil {
+        if let current = highest {
+          if (try? Version.atLeast(entry.version, current)) == true {
+            highest = entry.version
+          }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
     func stubBytes(
       _ identifier: String, hardware: NativeInspectionHardware,
       metadata: NativeInstallationMetadata, stubOverride: StubOverrideChoice? = nil
     ) throws -> UInt64 {
       let small: UInt64 = 2_499_805_184
       let large: UInt64 = 5_999_951_872
+      let model = String(identifier.dropFirst(6))
       guard let chip = chipMinimum[String(hardware.chipID)],
-        let device = devices[String(identifier.dropFirst(6))]
+        let device = devices[model]
       else { throw NativeInspectionError.invalidPolicy }
-      if try Version.atLeast(chip, "26.0") { return large }
       // An override sizes the stub it installs. One that can't be chosen is
       // refused when the plan is made; size it like the default until then.
       if let stubOverride,
@@ -238,17 +341,32 @@
       {
         return selection.stubBytes
       }
-      guard let boot = hardware.bootVersion, let macOS = hardware.macOSVersion,
+      if try Version.atLeast(chip, "26.0") { return large }
+      let minimum = try hardwareMinimum(chip: chip, device: device)
+      let fallbackLarge = try {
+        guard try Version.atLeast(defaultMinimum(chip: chip, device: device), "26.0") else {
+          return false
+        }
+        return try !firmware.contains { entry in
+          guard !entry.expert, entry.models?.contains(model) ?? true else { return false }
+          return try Version.atLeast(entry.version, minimum)
+            && !Version.atLeast(entry.version, "26.0")
+        }
+      }()
+      guard let boot = hardware.bootVersion, let macOS = hardware.effectiveFirmwareMacOSVersion(),
         let recovery = hardware.recoveryVersion
-      else { return small }
+      else { return fallbackLarge ? large : small }
       let target = try metadata.target()
+      // Size what this Mac can boot today, as Reset and Update Boot Loader
+      // revalidate (chooseForPreservedInstall). A fresh install below a
+      // board's required default build is refused with the macOS update
+      // prompt before this size is used.
       do {
-        let minimum = try Version.atLeast(chip, device.minimum) ? chip : device.minimum
         var selected: Firmware?
         for entry in firmware {
           if try Version.atLeast(entry.version, minimum),
             target.supportedFirmware?.contains(entry.version) ?? true,
-            entry.models?.contains(String(identifier.dropFirst(6))) ?? true,
+            entry.models?.contains(model) ?? true,
             !entry.expert,
             try Version.bootAtLeast(boot, entry.minimumBoot),
             try Version.atLeast(macOS, entry.minimumMacOS),
@@ -257,13 +375,15 @@
             selected = entry
           }
         }
-        if let selected, try Version.atLeast(selected.version, "26.0") { return large }
+        if let selected {
+          return try Version.atLeast(selected.version, "26.0") ? large : small
+        }
+        return fallbackLarge ? large : small
       } catch NativeInspectionError.invalidFirmwareVersion {
         // Match the retained inspection contract for unreadable recovery
         // versions. Installation still independently admits usable firmware.
-        return small
+        return fallbackLarge ? large : small
       }
-      return small
     }
 
     struct Version {

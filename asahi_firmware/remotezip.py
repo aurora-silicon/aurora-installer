@@ -7,15 +7,112 @@ megabytes out of a 19 GB IPSW without downloading it.
 
     remotezip.py URL list
 """
+import collections
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import re
+import ssl
 import struct
 import sys
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
 UA = "aurora-firmware/1"
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+class _Redirect(Exception):
+    pass
+
+
+def _has_proxy(url):
+    u = urllib.parse.urlsplit(url)
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return False
+    if u.hostname and urllib.request.proxy_bypass(u.hostname):
+        return False
+    return bool(proxies.get(u.scheme) or proxies.get("all"))
+
+
+class _HTTPPool:
+    """Thread-safe pool of keep-alive HTTP/HTTPS connections for one URL."""
+
+    def __init__(self, url, timeout=60, max_conns=4):
+        u = urllib.parse.urlsplit(url)
+        self.scheme = u.scheme.lower()
+        self.host = u.hostname
+        self.port = u.port or (443 if self.scheme == "https" else 80)
+        self.target = u.path or "/"
+        if u.query:
+            self.target += "?" + u.query
+        self.timeout = timeout
+        self.max_conns = max_conns
+        self._lock = threading.Lock()
+        self._idle = []
+        self._closed = False
+
+    def _new_conn(self):
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout, context=_SSL_CONTEXT
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+    def acquire(self):
+        with self._lock:
+            if self._idle:
+                return self._idle.pop(), True
+        return self._new_conn(), False
+
+    def release(self, conn):
+        with self._lock:
+            if not self._closed and len(self._idle) < self.max_conns:
+                self._idle.append(conn)
+                return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            conns, self._idle = self._idle, []
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def send(self, method, headers):
+        """Send one request on a pooled connection, transparently reconnecting
+        once if a previously idle keep-alive socket was closed by the server."""
+        conn, reused = self.acquire()
+        try:
+            conn.request(method, self.target, headers=headers)
+            return conn, conn.getresponse()
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not reused:
+                raise
+            conn = self._new_conn()
+            try:
+                conn.request(method, self.target, headers=headers)
+                return conn, conn.getresponse()
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
 
 
 class RemoteZipError(Exception):
@@ -69,34 +166,145 @@ def _content_range_matches(header, lo, hi, total):
 
 
 class RemoteFile:
-    """A read-only, range-fetched file with a small block cache."""
+    """A read-only, range-fetched file with a bounded LRU block cache and
+    persistent keep-alive connections."""
 
     BLOCK = 1 << 20
+    MAX_COALESCE_BLOCKS = 4
+    MAX_WORKERS = 4
+    CACHE_MAX = 512
 
     def __init__(self, url, timeout=60):
         self.url, self.timeout = url, timeout
-        self.cache = {}
+        self.cache = collections.OrderedDict()
         self.fetched = 0
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            cl = _header(r.headers, "Content-Length")
-            if cl is None:
-                raise RemoteZipError("missing Content-Length")
-            try:
-                self.size = int(cl)
-            except ValueError as e:
-                raise RemoteZipError("invalid Content-Length") from e
-            if self.size < 0:
-                raise RemoteZipError("invalid Content-Length")
-            accepts = _accepts_bytes(_header(r.headers, "Accept-Ranges"))
+        self._lock = threading.Lock()
+        self._pool = self._make_pool(url, timeout)
+        cl, accepts = self._head()
+        if cl is None:
+            raise RemoteZipError("missing Content-Length")
+        try:
+            self.size = int(cl)
+        except ValueError as e:
+            raise RemoteZipError("invalid Content-Length") from e
+        if self.size < 0:
+            raise RemoteZipError("invalid Content-Length")
         if accepts is False:
             raise RemoteZipError("the server does not serve byte ranges")
         if accepts is None:
             self._probe_ranges()
 
+    @classmethod
+    def _make_pool(cls, url, timeout):
+        if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+            return None
+        u = urllib.parse.urlsplit(url)
+        if u.scheme.lower() not in ("http", "https") or not u.hostname:
+            return None
+        if _has_proxy(url):
+            return None
+        return _HTTPPool(url, timeout=timeout, max_conns=cls.MAX_WORKERS)
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.close()
+
+    def _head(self):
+        if self._pool is not None and urllib.request.urlopen is _DEFAULT_URLOPEN:
+            try:
+                conn, r = self._pool.send("HEAD", {"User-Agent": UA, "Connection": "keep-alive"})
+                try:
+                    status = r.status
+                    headers = r.headers
+                    if status in (301, 302, 303, 307, 308):
+                        conn.close()
+                        raise _Redirect()
+                    if 500 <= status <= 599:
+                        conn.close()
+                        raise RemoteZipUnavailable(f"HEAD failed with HTTP {status}")
+                    if status != 200:
+                        conn.close()
+                        raise urllib.error.HTTPError(self.url, status, r.reason, headers, None)
+                    r.read()
+                    cl = _header(headers, "Content-Length")
+                    accepts = _accepts_bytes(_header(headers, "Accept-Ranges"))
+                except Exception:
+                    conn.close()
+                    raise
+                if r.will_close or not r.isclosed():
+                    conn.close()
+                else:
+                    self._pool.release(conn)
+                return cl, accepts
+            except _Redirect:
+                self._pool.close()
+                self._pool = None
+        req = urllib.request.Request(self.url, method="HEAD", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            cl = _header(r.headers, "Content-Length")
+            accepts = _accepts_bytes(_header(r.headers, "Accept-Ranges"))
+        return cl, accepts
+
     def _probe_ranges(self):
         if self.size <= 0:
             raise RemoteZipError("the server does not serve byte ranges")
+        if self._pool is not None and urllib.request.urlopen is _DEFAULT_URLOPEN:
+            try:
+                conn, r = self._pool.send(
+                    "GET",
+                    {"User-Agent": UA, "Range": "bytes=0-0", "Accept-Encoding": "identity",
+                     "Connection": "keep-alive"},
+                )
+                try:
+                    status = r.status
+                    headers = r.headers
+                    if status in (301, 302, 303, 307, 308):
+                        conn.close()
+                        raise _Redirect()
+                    if status == 416:
+                        conn.close()
+                        raise RemoteZipError("the server does not serve byte ranges")
+                    if 500 <= status <= 599:
+                        conn.close()
+                        raise RemoteZipUnavailable(f"range probe failed: HTTP {status}")
+                    cr = _header(headers, "Content-Range")
+                    ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
+                    if status != 206 or not _content_range_matches(cr, 0, 0, self.size) or ce != "identity":
+                        conn.close()
+                        raise RemoteZipError("the server does not serve byte ranges")
+                    data = r.read(2)
+                except http.client.IncompleteRead as e:
+                    conn.close()
+                    raise RemoteZipUnavailable(f"range probe failed: {e}") from e
+                except Exception:
+                    conn.close()
+                    raise
+                if len(data) == 0:
+                    conn.close()
+                    raise RemoteZipUnavailable("short range response")
+                if len(data) != 1:
+                    conn.close()
+                    raise RemoteZipError("the server does not serve byte ranges")
+                if r.will_close or not r.isclosed():
+                    conn.close()
+                else:
+                    self._pool.release(conn)
+                self.fetched += 1
+                return
+            except _Redirect:
+                self._pool.close()
+                self._pool = None
         req = urllib.request.Request(
             self.url,
             headers={"User-Agent": UA, "Range": "bytes=0-0", "Accept-Encoding": "identity"},
@@ -123,50 +331,164 @@ class RemoteFile:
             raise RemoteZipError("the server does not serve byte ranges")
         self.fetched += 1
 
-    def _block(self, i):
-        if i not in self.cache:
-            lo = i * self.BLOCK
-            hi = min(self.size, lo + self.BLOCK) - 1
-            want = hi - lo + 1
-            req = urllib.request.Request(
-                self.url,
-                headers={"User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"},
-            )
-            for attempt in range(4):
-                try:
-                    with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                        status = getattr(r, "status", None)
-                        if status is not None:
-                            headers = getattr(r, "headers", None)
-                            cr = _header(headers, "Content-Range")
-                            ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
-                            if status != 206 or not _content_range_matches(cr, lo, hi, self.size) or ce != "identity":
+    def _fetch_range(self, lo, hi):
+        want = hi - lo + 1
+        use_pool = urllib.request.urlopen is _DEFAULT_URLOPEN
+        for attempt in range(4):
+            try:
+                pool = None
+                if use_pool:
+                    with self._lock:
+                        pool = self._pool
+                if pool is not None:
+                    conn, r = pool.send(
+                        "GET",
+                        {"User-Agent": UA, "Range": f"bytes={lo}-{hi}",
+                         "Accept-Encoding": "identity", "Connection": "keep-alive"},
+                    )
+                    try:
+                        status = r.status
+                        headers = r.headers
+                        if status in (301, 302, 303, 307, 308):
+                            conn.close()
+                            with self._lock:
+                                if self._pool is pool:
+                                    self._pool = None
+                            pool.close()
+                            use_pool = False
+                            continue
+                        if status == 429 or 500 <= status <= 599:
+                            conn.close()
+                            raise RemoteZipUnavailable(f"HTTP {status}")
+                        if 400 <= status <= 499:
+                            conn.close()
+                            if status == 416:
                                 raise RemoteZipError("the server does not serve byte ranges")
+                            raise RemoteZipUnavailable(f"HTTP {status}")
+                        cr = _header(headers, "Content-Range")
+                        ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
+                        if status != 206 or not _content_range_matches(cr, lo, hi, self.size) or ce != "identity":
+                            conn.close()
+                            raise RemoteZipError("the server does not serve byte ranges")
                         data = r.read(want + 1)
+                    except Exception:
+                        conn.close()
+                        raise
                     if len(data) < want:
+                        conn.close()
                         raise RemoteZipUnavailable("short range response")
                     if len(data) != want:
+                        conn.close()
                         raise RemoteZipError("the server does not serve byte ranges")
-                    break
-                except (OSError, http.client.IncompleteRead, RemoteZipUnavailable) as e:
-                    if attempt == 3:
-                        raise RemoteZipUnavailable(f"range fetch failed: {e}") from e
+                    if r.will_close or not r.isclosed():
+                        conn.close()
+                    else:
+                        pool.release(conn)
+                    return data
+                req = urllib.request.Request(
+                    self.url,
+                    headers={"User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"},
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    status = getattr(r, "status", None)
+                    if status is not None:
+                        headers = getattr(r, "headers", None)
+                        cr = _header(headers, "Content-Range")
+                        ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
+                        if status != 206 or not _content_range_matches(cr, lo, hi, self.size) or ce != "identity":
+                            raise RemoteZipError("the server does not serve byte ranges")
+                    data = r.read(want + 1)
+                if len(data) < want:
+                    raise RemoteZipUnavailable("short range response")
+                if len(data) != want:
+                    raise RemoteZipError("the server does not serve byte ranges")
+                return data
+            except (OSError, http.client.HTTPException, RemoteZipUnavailable) as e:
+                if attempt == 3:
+                    raise RemoteZipUnavailable(f"range fetch failed: {e}") from e
+        raise RemoteZipUnavailable("range fetch failed")
+
+    def _store_blocks(self, start_block, data):
+        with self._lock:
             self.fetched += len(data)
-            if len(self.cache) > 512:
-                self.cache.clear()
-            self.cache[i] = data
-        return self.cache[i]
+            pos = 0
+            idx = start_block
+            while pos < len(data):
+                chunk = data[pos:pos + self.BLOCK]
+                if idx in self.cache:
+                    self.cache.move_to_end(idx)
+                else:
+                    if len(self.cache) >= self.CACHE_MAX:
+                        self.cache.popitem(last=False)
+                    self.cache[idx] = chunk
+                pos += len(chunk)
+                idx += 1
+
+    def _fetch_run(self, start_block, end_block):
+        lo = start_block * self.BLOCK
+        hi = min(self.size, (end_block + 1) * self.BLOCK) - 1
+        data = self._fetch_range(lo, hi)
+        self._store_blocks(start_block, data)
+        return data
+
+    def _block(self, i):
+        with self._lock:
+            hit = self.cache.get(i)
+            if hit is not None:
+                self.cache.move_to_end(i)
+                return hit
+        return self._fetch_run(i, i)
+
+    def _ensure_blocks(self, n, off):
+        if n <= 0:
+            return
+        first = off // self.BLOCK
+        last = (off + n - 1) // self.BLOCK
+        with self._lock:
+            missing = [i for i in range(first, last + 1) if i not in self.cache]
+            has_pool = self._pool is not None
+        if not missing:
+            return
+        # Coalesce consecutive missing blocks into ranges of up to
+        # MAX_COALESCE_BLOCKS (4 MiB) to cut HTTP round trips.
+        runs = []
+        run_start = run_end = missing[0]
+        for idx in missing[1:]:
+            if idx == run_end + 1 and (idx - run_start + 1) <= self.MAX_COALESCE_BLOCKS:
+                run_end = idx
+            else:
+                runs.append((run_start, run_end))
+                run_start = run_end = idx
+        runs.append((run_start, run_end))
+        if len(runs) > 1 and has_pool and urllib.request.urlopen is _DEFAULT_URLOPEN:
+            with ThreadPoolExecutor(max_workers=min(self.MAX_WORKERS, len(runs))) as ex:
+                futures = [ex.submit(self._fetch_run, s, e) for s, e in runs]
+                for fut in futures:
+                    fut.result()
+        else:
+            for s, e in runs:
+                self._fetch_run(s, e)
 
     def pread(self, n, off):
         if off < 0 or off + n > self.size:
             raise RemoteZipError("read past the end")
+        if n == 0:
+            return b""
+        # Chunk reads that span more than CACHE_MAX blocks so prefetched
+        # blocks are consumed before later blocks can evict them from LRU.
+        batch_bytes = max(self.BLOCK, (self.CACHE_MAX // 2) * self.BLOCK)
         out = bytearray()
         while n:
-            i, o = divmod(off, self.BLOCK)
-            b = self._block(i)[o:o + n]
-            out += b
-            off += len(b)
-            n -= len(b)
+            step = min(n, batch_bytes)
+            self._ensure_blocks(step, off)
+            rem = step
+            while rem:
+                i, o = divmod(off, self.BLOCK)
+                b = self._block(i)[o:o + rem]
+                out += b
+                off += len(b)
+                rem -= len(b)
+                n -= len(b)
         return bytes(out)
 
 
@@ -195,8 +517,8 @@ class Member:
         return self.z.f.pread(n, self.data_off + off)
 
     def read(self, limit=64 << 20):
-        if self.usize > limit:
-            raise RemoteZipError(f"{self.name}: {self.usize} bytes is over the limit")
+        if self.usize > limit or self.csize > limit:
+            raise RemoteZipError(f"{self.name}: {max(self.usize, self.csize)} bytes is over the limit")
         raw = self.z.f.pread(self.csize, self.data_off)
         if self.method == 0:
             return raw

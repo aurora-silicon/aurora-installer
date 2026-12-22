@@ -7,12 +7,14 @@ import io
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -377,6 +379,20 @@ class ScriptValues(unittest.TestCase):
     LINE_BREAKS = ['Macintosh HD\nPLAN\necho INJECTED-AS-$(id -un) > "$OUT/pwned"\ncat <<\'PLAN\'',
                    "Mac\rintosh", "Mac\x00HD", "Mac\x1b[2JHD", "Mac\tHD", "Mac\x7fHD"]
 
+    def test_without_macos_the_steps_name_system_recovery(self):
+        self.assertIn("choose Options", ar.enter_recovery(self.plan()))
+        steps = ar.enter_recovery(self.plan(macos=None))
+        self.assertIn("System Recovery", steps)
+        self.assertIn("Never choose Erase Mac", steps)
+        self.assertNotIn("choose Options", steps)
+
+    def test_no_variable_is_followed_by_a_non_ascii_character(self):
+        """Recovery's bash 3.2 takes the first byte of “ or ” after $NAME as
+        part of the name, and `set -u` then stops the script."""
+        for mode in ("alongside", "replace"):
+            script = ar.recovery_script(self.plan(mode))
+            self.assertEqual(re.findall(r"\$[A-Za-z_][A-Za-z_0-9]*[^\x00-\x7f]", script), [])
+
     def plan(self, mode="alongside", **over):
         """The reproducer's plan: an empty partition list, so the stand-in
         diskutil passes every check and the script reaches the plan."""
@@ -553,6 +569,13 @@ res="$4/Applications/Install macOS Test.app/Contents/Resources"
 mkdir -p "$res"
 printf '#!/bin/sh\necho "startosinstall $*" >> "$FAKE_LOG"\n[ "$1" = --license ] && echo LICENSE TEXT\nexit 0\n' > "$res/startosinstall"
 chmod +x "$res/startosinstall"
+if [ -e "$FAKE_LOG.noslash" ]; then
+    # As Apple's 27.2.1 package does in Recovery: its script copies the package to
+    # "<target>Applications/..." (no slash), outside the volume, and fails.
+    mkdir -p "$4Applications/Install macOS Test.app/Contents/SharedSupport"
+    echo partial > "$4Applications/Install macOS Test.app/Contents/SharedSupport/SharedSupport.dmg"
+    exit 1
+fi
 # Apple's postinstall: link the package in as SharedSupport.dmg (same volume).
 mkdir -p "$4/Applications/Install macOS Test.app/Contents/SharedSupport"
 ln -f "$2" "$4/Applications/Install macOS Test.app/Contents/SharedSupport/SharedSupport.dmg"
@@ -650,6 +673,16 @@ class RecoveryScript(DiskImage):
             "-target /Volumes/macOS 27.2.1",
             "app-started ",
         ])
+
+    def test_a_package_that_copies_itself_beside_the_volume_is_finished_by_hand(self):
+        self.make()
+        plan = self.plan("alongside")
+        p, calls = self.harness(
+            plan, ar.phrase(plan),
+            pre='touch "$FAKE_LOG.noslash" && ')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Apple's package didn't finish", p.stdout)
+        self.assertEqual(calls[-1], "app-started ")
 
     def test_replace_deletes_exactly_the_listed_partitions(self):
         self.make()
@@ -839,6 +872,31 @@ class RecoveryScript(DiskImage):
             self.assertFalse([c for c in calls if not c.startswith(("info ", "list "))])
 
 
+class ProductName(unittest.TestCase):
+    def test_messages_use_the_product_file(self):
+        tools = os.path.join(HERE, "..", "tools")
+        with tempfile.TemporaryDirectory() as d:
+            for source in ("restore/aurora_restore.py", "restore/apple_remote.py",
+                           "whole-disk/aurora_whole_disk.py", "../asahi_firmware/apfs_ro.py"):
+                shutil.copy(os.path.join(tools, source), d)
+            script = os.path.join(d, "aurora_restore.py")
+            plain = subprocess.run([sys.executable, "-I", script, "dfu-help"], check=True,
+                                   capture_output=True, text=True).stdout
+            self.assertIn("Aurora included", plain)
+            with open(os.path.join(d, "product"), "w", encoding="utf-8") as f:
+                f.write("Omarchy\n")
+            named = subprocess.run([sys.executable, "-I", script, "dfu-help"], check=True,
+                                   capture_output=True, text=True).stdout
+            self.assertIn("Omarchy included", named)
+            self.assertNotIn("Aurora", named)
+            code = ("import aurora_restore as ar\n"
+                    "p = {'installer': {'version': '27.2.1'}, 'mode': 'replace'}\n"
+                    "print(ar.phrase(p)); print(ar.OWN_RECOVERY)\n")
+            out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True,
+                                 text=True, env=dict(os.environ, PYTHONPATH=d)).stdout
+            self.assertEqual(out, "replace Omarchy with macOS 27.2.1\nOmarchy's Recovery\n")
+
+
 class Unaligned(unittest.TestCase):
     """GPT boundaries on 4 KiB, not MiB: the gap diskutil can use is smaller
     than the free extent, and the plan must still hold `need`."""
@@ -879,6 +937,71 @@ class Unaligned(unittest.TestCase):
         self.assertIsNone(p["shrink"])
         self.assertGreaterEqual(p["gap"][1], need)
 
+    CRYPT = {"node": "/dev/dm-0", "name": "root", "part": "/dev/x2", "offset": 16 * MIB,
+             "length": 4 * GIB - 16 * MIB}
+
+    def test_encrypted_root_shrinks_the_file_system_inside_the_volume(self):
+        need = 2 * GIB
+        g = self.gpt(0, 0)
+        root = g["parts"][1]
+        p = ar.plan_alongside(g, {"esp": "E"}, None, need, min_size=0, root_devs=["/dev/x2"],
+                              mounts=lambda n: [], fstab=set(), crypt=self.CRYPT)
+        s = p["shrink"]
+        self.assertEqual(s["node"], "/dev/x2")
+        self.assertEqual(s["crypt"]["node"], "/dev/dm-0")
+        # The file system ends inside the smaller partition, after the header.
+        self.assertLessEqual(s["crypt"]["offset"] + s["crypt"]["fs"], s["to"])
+        self.assertGreater(s["crypt"]["offset"] + s["crypt"]["fs"], s["to"] - MIB)
+        self.assertEqual(s["crypt"]["fs"] % 4096, 0)
+        self.assertGreaterEqual(p["gap"][1], need)
+        self.assertGreaterEqual(p["gap"][0], root["start"] + s["to"])
+
+    def test_encrypted_root_counts_the_header_in_what_linux_needs(self):
+        need = 2 * GIB
+        g = self.gpt(0, 0)
+        kw = dict(root_devs=["/dev/x2"], mounts=lambda n: [], fstab=set(), crypt=self.CRYPT)
+        saved, ar.LINUX_MARGIN = ar.LINUX_MARGIN, 0
+        self.addCleanup(setattr, ar, "LINUX_MARGIN", saved)
+        size = ar.plan_alongside(g, {"esp": "E"}, None, need, min_size=0, **kw)["shrink"]["to"]
+        ar.plan_alongside(g, {"esp": "E"}, None, need, min_size=size - 16 * MIB, **kw)
+        with self.assertRaises(ar.Refusal):
+            ar.plan_alongside(g, {"esp": "E"}, None, need, min_size=size - 16 * MIB + 4096, **kw)
+
+    def test_encrypted_volume_on_another_partition_refuses(self):
+        g = self.gpt(0, 0)
+        with self.assertRaises(ar.Refusal):
+            ar.plan_alongside(g, {"esp": "E"}, None, 2 * GIB, min_size=0, root_devs=["/dev/x2"],
+                              mounts=lambda n: [], fstab=set(),
+                              crypt=dict(self.CRYPT, part="/dev/x9"))
+
+    def test_plain_root_plan_has_no_crypt_part(self):
+        p = self.plan(self.gpt(0, 0), 2 * GIB)
+        self.assertNotIn("crypt", p["shrink"])
+
+    def test_encrypted_shrink_requires_dynamic_luks2_before_resizing(self):
+        g = self.gpt(0, 0)
+        plan = ar.plan_alongside(g, {"esp": "E"}, None, 2 * GIB, min_size=0,
+                                 root_devs=["/dev/x2"], mounts=lambda n: [], fstab=set(),
+                                 crypt=self.CRYPT)
+        plan.update(g, partitions=g["parts"])
+        dump = ["cryptsetup", "luksDump", "--dump-json-metadata", "/dev/x2"]
+        for metadata in ("", "{}", '{"segments":{"0":{"type":"crypt","size":"1234"}}}'):
+            with self.subTest(metadata=metadata), mock.patch.object(ar, "run",
+                                                                   return_value=metadata) as run:
+                with self.assertRaisesRegex(ar.Refusal, "Nothing was shrunk"):
+                    ar.shrink(plan, "/")
+                run.assert_called_once_with(dump)
+        dynamic = '{"segments":{"0":{"type":"crypt","size":"dynamic"}}}'
+        with mock.patch.object(ar, "run", side_effect=[dynamic, "", ""]) as run, \
+                mock.patch.object(ar, "dev_id", return_value="1"):
+            ar.shrink(plan, "/")
+        self.assertEqual([c.args[0][0] for c in run.call_args_list],
+                         ["cryptsetup", "btrfs", "sfdisk"])
+
+    def test_regrown_volume_must_reach_its_partition_before_the_file_system_grows(self):
+        self.assertTrue(ar.crypt_reaches(self.CRYPT, 4 * GIB))
+        self.assertFalse(ar.crypt_reaches(self.CRYPT, 6 * GIB))
+
     def test_shrink_leaves_an_aligned_gap_of_need(self):
         for pad in (0, self.K4, 5 * self.K4):
             for after in (0, self.K4, 3 * MIB + self.K4):
@@ -904,7 +1027,8 @@ class Cancel(unittest.TestCase):
         gpt = {"disk": "/dev/x", "parts": [], "first": 0, "last": 0, "sector": 512}
         for name, fn in (("read_chosen", lambda _: {"esp": "E"}),
                          ("read_gpt", lambda _: gpt),
-                         ("root_devices", lambda _root: ["/dev/x2", "/dev/x3"])):
+                         ("root_crypt", lambda _root: None),
+                         ("root_devices", lambda _root, crypt=None: ["/dev/x2", "/dev/x3"])):
             orig = getattr(wd, name)
             setattr(wd, name, fn)
             self.addCleanup(setattr, wd, name, orig)

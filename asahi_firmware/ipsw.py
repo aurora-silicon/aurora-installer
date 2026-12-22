@@ -168,11 +168,19 @@ def open_system(board, images, version=None, open_zip=remotezip.RemoteZip,
     root file system, whose every byte is authenticated against Apple's key,
     is opened; the member checked is the member opened (one BuildManifest
     fetch decides both)."""
-    build, url, member = find(board, images, version, open_zip, preferred_build=preferred_build)
+    opened = {}
+
+    def cached_open_zip(u):
+        if u not in opened:
+            opened[u] = open_zip(u)
+        return opened[u]
+
+    cached_open_zip._opened = opened
+    build, url, member = find(board, images, version, cached_open_zip, preferred_build=preferred_build)
     if require_aea and not member.endswith(".aea"):
         raise IpswError(f"the macOS {build} root file system {member} is not an Apple Encrypted Archive")
     try:
-        return _open(board, build, url, member, open_zip)
+        return _open(board, build, url, member, cached_open_zip)
     except (aea_ro.AeaUnavailable, remotezip.RemoteZipUnavailable, OSError) as e:
         raise IpswUnavailable(f"restore image {build}: {e}") from None
     except (aea_ro.AeaError, apfs_ro.ApfsError, udif_ro.UdifError, remotezip.RemoteZipError) as e:
@@ -181,7 +189,11 @@ def open_system(board, images, version=None, open_zip=remotezip.RemoteZip,
 
 def _open(board, build, url, member, open_zip):
     if member.endswith(".aea"):
-        src, rng, _ = aea_ro.open_member(url, member)
+        cached = getattr(open_zip, "_opened", None)
+        z = cached.get(url) if isinstance(cached, dict) else None
+        if not isinstance(z, remotezip.RemoteZip):
+            z = None
+        src, rng, _ = aea_ro.open_member(url, member, remote_zip=z)
     else:
         # Before Apple Encrypted Archives: a stored UDIF disk image.
         mem = open_zip(url).members.get(member)

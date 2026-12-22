@@ -17,6 +17,8 @@ PROFILES = tuple(f"{distribution}-{desktop}" for distribution in ("fedora", "arc
 OMARCHY_PROFILE = "omarchy-hyprland"
 STEAMOS_PROFILE = "steamos-gamemode"
 DEBIAN_PROFILES = tuple(f"debian-{desktop}" for desktop in ("kde", "gnome", "minimal"))
+UBUNTU_PROFILES = ("ubuntu-gnome", "ubuntu-minimal")
+INSTALLER_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?")
 
 
 def check_bundled_default(catalog, default_channel, name):
@@ -30,7 +32,10 @@ def check_bundled_default(catalog, default_channel, name):
 def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=None):
     has_debian = any((source / profile).exists() or (source / profile).is_symlink()
                      for profile in DEBIAN_PROFILES)
-    profiles = PROFILES + (DEBIAN_PROFILES if has_debian else ())
+    has_ubuntu = any((source / profile).exists() or (source / profile).is_symlink()
+                     for profile in UBUNTU_PROFILES)
+    profiles = (PROFILES + (DEBIAN_PROFILES if has_debian else ())
+                + (UBUNTU_PROFILES if has_ubuntu else ()))
     for variable, profile in (("AURORA_ENABLE_OMARCHY", OMARCHY_PROFILE),
                               ("AURORA_ENABLE_STEAMOS", STEAMOS_PROFILE)):
         enabled = os.environ.get(variable, "0")
@@ -39,9 +44,7 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
         profiles += (profile,) if enabled == "1" else ()
     if signing_team is not None and not re.fullmatch(r"[A-Z0-9]{10}", signing_team):
         raise ValueError("invalid release signing team")
-    if stable_release_tag is not None and not re.fullmatch(
-        r"v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*", stable_release_tag
-    ):
+    if stable_release_tag is not None and INSTALLER_RELEASE_TAG.fullmatch(stable_release_tag) is None:
         raise ValueError("invalid Stable installer release tag")
     if stable_release_tag is not None and not sealed:
         raise ValueError("a Stable default requires sealed catalogs")

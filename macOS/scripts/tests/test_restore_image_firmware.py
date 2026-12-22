@@ -7,6 +7,7 @@ or when a class the image carries has no collector or source: the N1 Wi-Fi and
 Bluetooth image and ticket, speaker tuning, the radios of the other Macs.
 Synthetic bytes only.
 """
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -25,16 +26,11 @@ KERNEL = ROOT / 'scripts/n1-kernel-firmware.json'
 SPEAKER = ROOT / 'Sources/AuroraFirmware/Resources/speaker-tuning/index.json'
 RADIO = ROOT / 'Sources/AuroraFirmware/Resources/radio-firmware/index.json'
 BROADCOM = ROOT / 'Sources/AuroraFirmware/BroadcomFirmware.swift'
-NEO_RECIPE_BUILD = '25G83'
+NEO = ROOT / 'Sources/AuroraFirmware/Resources/j700-26B123-ranges.json'
 
 # Macs the policy admits whose restore image the speaker tuning pin does not
 # cover yet: no tuning is collected and Linux keeps their speakers muted.
 UNTUNED = set()
-# The MacBook Neo's camera and radio firmware comes from the 25G83 recipe
-# (Resources/j700-25G83-ranges.json) whatever stub it gets; the 26.6 (25G72)
-# stub is still admitted for it. Open: a 25G72 recipe or drop the entry.
-NEO_STUB_MISMATCH = {('25G72', 'j700')}
-
 # SEQUENCE { IA5String "IM4M", INTEGER 0 }, as tests/test_centauri.py.
 IMAGE = bytes(0x20) + b'rkosftab' + bytes(8) + b'synthetic N1 image'
 TICKET = bytes([0x30, 0x09, 0x16, 0x04]) + b'IM4M' + bytes([0x02, 0x01, 0x00])
@@ -118,21 +114,30 @@ class RestoreImageFirmwareTests(unittest.TestCase):
         start = broadcom.index('= [', broadcom.index('m4ProMaxWiFi'))
         m4 = set(re.findall(r'"(j[0-9]+[a-z]*)":', broadcom[start:broadcom.index(']', start)]))
         self.assertEqual(m4, {'j614s', 'j614c', 'j616s', 'j616c'})
-        mismatched = set()
+        neo = json.loads(NEO.read_text())
+        required = self.policy['devices']['j700']['requiredDefaultBuild']
+        self.assertEqual(required, '26B123')
+        generator = ROOT / 'Sources/AuroraFirmwareRecipeGenerator/main.swift'
+        self.assertIn(hashlib.sha256(NEO.read_bytes()).hexdigest(), generator.read_text())
+        neo_builds = set()
         for build, machine, identity in self.rows:
             with self.subTest(build=build, machine=machine):
                 if identity['n1_images']:
                     continue
                 if machine == 'j700':
-                    if build != NEO_RECIPE_BUILD:
-                        mismatched.add((build, machine))
+                    neo_builds.add(build)
+                    if build == required:
+                        row, = [f for f in self.policy['firmware'] if f.get('pin', {}).get('build') == build]
+                        self.assertEqual(neo['source']['url'], row['sourceURL'])
+                        self.assertEqual(neo['source']['size_bytes'], row['pin']['sourceBytes'])
                     continue
                 # The stub's own Recovery image carries the Broadcom set; an
                 # M4 Pro or Max board needs its board from the same image's
                 # System volume recipe.
                 if machine in m4:
                     self.assertIn(machine + 'ap', recipes.get(build, set()))
-        self.assertEqual(mismatched, NEO_STUB_MISMATCH)
+        # Older release manifests and explicit overrides retain the two legacy choices.
+        self.assertEqual(neo_builds, {required, '25G72', '25G83'})
 
 
 if __name__ == '__main__':

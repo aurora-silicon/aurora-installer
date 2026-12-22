@@ -380,25 +380,32 @@
       else {
         throw InstallConfESPError.notFound
       }
-      return try records.compactMap { item -> InstallConfESPPartition? in
-        guard let identifier = item["DeviceIdentifier"] as? String else {
-          return nil
-        }
-        let info = try plist(["info", "-plist", identifier])
-        guard info["ParentWholeDisk"] as? String == storeIdentifier else {
-          return nil
-        }
-        let offset = (info["PartitionMapPartitionOffset"] as? NSNumber)?.uint64Value ?? 0
-        let size = (info["Size"] as? NSNumber)?.uint64Value ?? 0
-        return InstallConfESPPartition(
-          identifier: identifier,
-          storeIdentifier: storeIdentifier,
-          type: info["Content"] as? String ?? "",
-          name: info["VolumeName"] as? String ?? "",
-          offsetBytes: offset,
-          lengthBytes: size
-        )
+      let identifiers = records.compactMap { $0["DeviceIdentifier"] as? String }
+      if identifiers.isEmpty { return [] }
+      let results = LockedPartitionResults(count: identifiers.count)
+      let log = InstallerLog.carried()
+      DispatchQueue.concurrentPerform(iterations: identifiers.count) { index in
+        let identifier = identifiers[index]
+        results.set(
+          index,
+          Result { () throws -> InstallConfESPPartition? in
+            let info = try log.run { try self.plist(["info", "-plist", identifier]) }
+            guard info["ParentWholeDisk"] as? String == storeIdentifier else {
+              return nil
+            }
+            let offset = (info["PartitionMapPartitionOffset"] as? NSNumber)?.uint64Value ?? 0
+            let size = (info["Size"] as? NSNumber)?.uint64Value ?? 0
+            return InstallConfESPPartition(
+              identifier: identifier,
+              storeIdentifier: storeIdentifier,
+              type: info["Content"] as? String ?? "",
+              name: info["VolumeName"] as? String ?? "",
+              offsetBytes: offset,
+              lengthBytes: size
+            )
+          })
       }
+      return try identifiers.indices.compactMap { try results.value($0) }
     }
 
     func mount(_ identifier: String, at mountPoint: URL) throws {
@@ -455,6 +462,8 @@
       process.standardOutput = pipe
       process.standardError = FileHandle.nullDevice
       process.standardInput = FileHandle.nullDevice
+      let change = DiskLayoutCache.shared.starting("/usr/sbin/diskutil", arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin("/usr/sbin/diskutil", arguments)
       do { try process.run() } catch {
         log?.failed("Couldn't start")
@@ -467,6 +476,26 @@
         throw InstallConfESPError.mountFailed
       }
       return result
+    }
+  }
+
+  private final class LockedPartitionResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: [Result<InstallConfESPPartition?, any Error>?]
+
+    init(count: Int) {
+      results = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ result: Result<InstallConfESPPartition?, any Error>) {
+      lock.withLock { results[index] = result }
+    }
+
+    func value(_ index: Int) throws -> InstallConfESPPartition? {
+      guard let result = lock.withLock({ results[index] }) else {
+        throw InstallConfESPError.notFound
+      }
+      return try result.get()
     }
   }
 #endif

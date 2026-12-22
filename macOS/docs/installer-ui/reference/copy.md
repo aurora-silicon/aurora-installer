@@ -44,7 +44,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 | Aurora Installer | The app, in both stages ("About Aurora Installer" in both) | Aurora Recovery, the installation service |
 | Aurora Silicon | The organisation: About, Legal, copyright only | |
 | Linux | Installs this app did not make ("Other Linux") | |
-| Fedora Remix, Arch Linux ARM, NixOS, Debian | Distro tiles and their VoiceOver labels, exactly (Ryan 11-30). Full names ("Aurora Fedora Remix") on the plan, Legal, logs and as the tile's VoiceOver value | "Aurora Alarm", "Aurora, based on Debian…" on tiles |
+| Fedora Remix, Arch Linux ARM, NixOS, Debian Testing | Distro tiles, "Also available" chips and their VoiceOver labels, exactly (Ryan 11-30; Debian Testing 12-16). Full names ("Aurora Fedora Remix") on the plan, Legal, logs and as the tile's VoiceOver value | "Aurora Alarm", "Aurora, based on Debian…" on tiles |
 | KDE Plasma, GNOME, Minimal | Desktop cards ("Minimal" / "Command line only") | "Minimal (shell)" |
 | the installer’s helper | The privileged helper, everywhere | installer helper, installation service, removal service |
 | startup software | Aura Stage 1 + Aura Stage 2 as the person sees them ("Update Startup Software…", "Installing startup software") | boot loader (user text), boot object, stage 1/2 |

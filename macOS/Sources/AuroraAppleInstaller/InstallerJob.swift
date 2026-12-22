@@ -95,6 +95,7 @@
     let preparation: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var handoff: InstallConfHandoff?
+    private var completionWarnings: [String] = []
 
     public init(
       bindingDigest: String, selection: AuroraInstallationSelection,
@@ -109,7 +110,13 @@
     }
 
     public var installConfHandoff: InstallConfHandoff? { lock.withLock { handoff } }
-    func completed(_ value: InstallConfHandoff) { lock.withLock { handoff = value } }
+    public var warnings: [String] { lock.withLock { completionWarnings } }
+    func completed(_ value: InstallConfHandoff, warnings: [String] = []) {
+      lock.withLock {
+        handoff = value
+        completionWarnings = warnings
+      }
+    }
   }
 
   enum InstallerJobXPCCodec {
@@ -278,6 +285,17 @@
     public var log: InstallerLogBatch? = nil
     /// When the helper accepted this job. Older helpers never report it.
     public var startedAt: Date? = nil
+    /// Non-fatal warnings recorded during the job (such as skipped speaker
+    /// tuning) for the installer summary. Older helpers never report it.
+    public var warnings: [String]? = nil
+
+    /// The typed failure recorded when a job paused at a retryable Recovery
+    /// handoff checkpoint, so reopening the app preserves non-password startup
+    /// selection failures instead of reporting them as wrong-password retries.
+    public var recoveryRetryFailure: EngineXPCSubmissionError? {
+      guard recoveryRetryAvailable, let failure else { return nil }
+      return failure.submissionError()
+    }
 
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
@@ -321,7 +339,7 @@
     enum CodingKeys: String, CodingKey {
       case identifier, bindingDigest, selection, phase, plan, transcript, installConf, failure
       case journal, journalOffset, recoveryAttempt, recoveryRetryAvailable, startOverAvailable
-      case preparationStep, statusDetail, log, startedAt
+      case preparationStep, statusDetail, log, startedAt, warnings
     }
 
     /// As synthesized, except that the log is display only: a log this build
@@ -346,6 +364,7 @@
       statusDetail = try container.decodeIfPresent(String.self, forKey: .statusDetail)
       log = try? container.decodeIfPresent(InstallerLogBatch.self, forKey: .log)
       startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+      warnings = try container.decodeIfPresent([String].self, forKey: .warnings)
     }
   }
 
@@ -353,6 +372,10 @@
     let ticket: InstallerJobTicket
     let operation: String
     let installConf: Data
+
+    func configuration() throws -> InstallConf {
+      try InstallConf.parse(installConf)
+    }
   }
 
   struct InstallerJobStatusRequest: Codable, Sendable {
@@ -403,6 +426,9 @@
     /// Live display-only detail while the job runs. Kept in memory and cleared
     /// before terminal persistence so older records decode cleanly without it.
     var statusDetail: String? = nil
+    /// Non-fatal warnings recorded on completion (for example, skipped speaker
+    /// tuning). Optional so older records decode cleanly without it.
+    var warnings: [String]? = nil
   }
 
   /// Independent synchronization keeps observation responsive while the engine
@@ -514,7 +540,7 @@
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
         request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
-      _ = try InstallConf.parse(request.installConf)
+      _ = try request.configuration()
       return try lock.withLock {
         try load()
         if let old = records[request.ticket.identifier] {
@@ -607,6 +633,8 @@
             record.phase = .succeeded
             record.transcript = transcript
             record.installConf = conf
+            let loadedWarnings = record.plan.map { vendorWarnings(for: $0) } ?? []
+            record.warnings = loadedWarnings.isEmpty ? nil : loadedWarnings
             record.retainedPackageName = nil
           } else {
             record.phase = .interrupted
@@ -737,6 +765,7 @@
         startOverAvailable: abandonAvailable(record), preparationStep: step,
         statusDetail: detail, startedAt: record.createdAt)
       snapshot.log = log
+      snapshot.warnings = record.warnings
       return snapshot
     }
 
@@ -816,6 +845,7 @@
         record.transcript = nil
         record.installConf = nil
         record.statusDetail = nil
+        record.warnings = nil
         do {
           try persist(record)
           records[record.identifier] = record
@@ -876,6 +906,22 @@
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
         try? FileManager.default.removeItem(at: url)
       }
+    }
+
+    private func vendorWarnings(for plan: InstallerJobPlanIdentity) -> [String] {
+      guard
+        let journalURL = EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory, bindingDigest: plan.bindingDigest),
+        let files = try? PrivateInstallerJobFiles(
+          directory: journalURL.deletingLastPathComponent()),
+        let bytes = try? files.read(
+          journalURL.lastPathComponent + ".native-vendor-firmware.evidence",
+          maximumBytes: 1 << 20),
+        let receipt = try? JSONDecoder().decode(NativeVendorFirmware.Receipt.self, from: bytes),
+        receipt.plan == plan.planDigest,
+        let warning = receipt.audioTuningWarning, !warning.isEmpty
+      else { return [] }
+      return [warning]
     }
 
     private func retryAvailable(_ record: InstallerJobRecord) -> Bool {

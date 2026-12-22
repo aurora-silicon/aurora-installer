@@ -120,13 +120,22 @@
     let message: String
     /// The message already says what changed, so nothing is appended to it.
     var complete = false
+    /// Opening a file failed with EACCES in an unprivileged scan.
+    var permissionDenied = false
     var errorDescription: String? { message }
   }
 
   /// bless didn't make the change. `reason` is its last output line, with
-  /// the password removed.
+  /// the password removed; `output` is the bounded redacted output so callers
+  /// can distinguish credential refusals from BootPolicy/LocalPolicy failures.
   struct RemovalStartupRefusal: Error, Sendable {
     let reason: String
+    let output: String
+
+    init(reason: String, output: String? = nil) {
+      self.reason = reason
+      self.output = output ?? reason
+    }
   }
 
   struct RemovalPartition: Codable, Equatable, Sendable {

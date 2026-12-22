@@ -43,13 +43,12 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
 
   /// The stable id: persisted selections, profile ids and catalogs use it.
   public let distribution: AuroraDistribution
-  /// The installation's full name: plan, masthead, logs, volume names and
-  /// known-installation matching use it.
+  /// The installation's full name: plan, masthead, logs, payload names and
+  /// known-installation matching use it. New startup volumes are named
+  /// `startupName`.
   public let title: String
   /// The name on the chooser's tile, which names the base distribution.
   public let shortTitle: String
-  /// One short fact under the tile's name, or nil.
-  public let tileSubtitle: String?
   /// The desktops in the order the chooser shows them.
   public let desktops: [DesktopDescriptor]
   /// The desktop preselected for a new installation.
@@ -64,7 +63,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   public let capabilities: Capabilities
   public let availability: Availability
   /// A few words under the name in the chooser's list ("Rolling, hands
-  /// on"), or nil for `tileSubtitle`.
+  /// on"), or nil.
   public let summary: String?
   /// One or two sentences when the chooser features this entry as its hero
   /// card, or nil.
@@ -83,7 +82,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   /// empty; the registry tests check every entry.
   public init(
     distribution: AuroraDistribution, title: String, shortTitle: String,
-    tileSubtitle: String? = nil, desktops: [DesktopDescriptor],
+    desktops: [DesktopDescriptor],
     defaultDesktop: AuroraDesktop? = nil, noticeMarkdown: String,
     legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
     capabilities: Capabilities = [.desktopChoice, .encryption], availability: Availability,
@@ -93,7 +92,6 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     self.distribution = distribution
     self.title = title
     self.shortTitle = shortTitle
-    self.tileSubtitle = tileSubtitle
     self.desktops = desktops
     self.defaultDesktop = defaultDesktop ?? desktops[0].desktop
     self.noticeMarkdown = noticeMarkdown
@@ -108,6 +106,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   }
 
   public var id: String { distribution.rawValue }
+  /// The new startup volume's name in Startup Options: Aurora, then the
+  /// distribution as the chooser names it ("Aurora Debian Testing"). No
+  /// desktop, so every flavour of one distribution reads the same.
+  public var startupName: String { "Aurora " + shortTitle }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
   public var supportsEncryption: Bool { capabilities.contains(.encryption) }
   /// The tile's lettermark, drawn when `logo` is nil.

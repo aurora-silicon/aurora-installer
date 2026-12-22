@@ -103,9 +103,11 @@
       // before each image is checked or written.
       try platform.disks.verifySourceOwner(package, authorization, sourceBootstrap, baseline)
       let verify: @Sendable (RemovalPartition) throws -> Void = { partition in
+        // Read from diskutil: an image is written to the partition next.
         guard
           NativeUpdateVolumeAdmission.matches(
-            try self.platform.disks.snapshot(), recorded: baseline, stubStoreUUID: receipt.stubUUID)
+            try DiskLayoutCache.fresh { try self.platform.disks.snapshot() },
+            recorded: baseline, stubStoreUUID: receipt.stubUUID)
         else {
           throw NativeOSPartitionError.changedLayout
         }
@@ -131,9 +133,13 @@
           }
           try verify(partition)
         } else {
-          identity = try await NativeRawImageWriter.write(
-            archive: archive, member: member,
-            partition: partition, platform: platform.writer, verify: verify)
+          identity = try await InstallerPerformance.measuring(
+            "payload_image_write", bytes: UInt64(member.sizeBytes)
+          ) {
+            try await NativeRawImageWriter.write(
+              archive: archive, member: member,
+              partition: partition, platform: platform.writer, verify: verify)
+          }
           try file.publishEvidence(encode(identity), identifier: name)
         }
       }

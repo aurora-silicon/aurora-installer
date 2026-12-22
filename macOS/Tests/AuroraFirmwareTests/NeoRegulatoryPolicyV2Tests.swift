@@ -276,7 +276,7 @@ struct NeoRegulatoryPolicyV2Tests {
     }
   }
 
-  /// The six tables from the pinned 25G83 restore image's authenticated
+  /// The six tables from the pinned 26B123 restore image's authenticated
   /// ranges: the only source of them (network; opt in with
   /// AURORA_IPSW_POLICY_TEST=1).
   private func ipswInputs() async throws -> [String: Data] {
@@ -297,7 +297,7 @@ struct NeoRegulatoryPolicyV2Tests {
     guard ProcessInfo.processInfo.environment["AURORA_IPSW_POLICY_TEST"] == "1" else { return }
     let inputs = try await ipswInputs()
     let archives = try NeoRegulatoryPolicy.archiveLPIInputs(inputs)
-    #expect(archives.count == 129)
+    #expect(archives.count == 144)
     let relative = Dictionary(
       uniqueKeysWithValues: archives.map {
         (String($0.key.dropFirst("mediatek/mt7932/".count)), $0.value)
@@ -308,8 +308,8 @@ struct NeoRegulatoryPolicyV2Tests {
     #expect(archives == (try NeoRegulatoryPolicy.archiveLPIInputs(inputs)))
     #expect(archives.keys.allSatisfy { $0.hasPrefix("mediatek/mt7932/policy-v3/") })
     let deployed = try NeoRegulatoryPolicy.derive(inputs)
-    #expect(deployed.count == 493)
-    #expect(deployed.keys.filter { $0.contains("policy-v4/") }.count == 129)
+    #expect(deployed.count == 521)
+    #expect(deployed.keys.filter { $0.contains("policy-v4/") }.count == 144)
     #expect(!deployed.keys.contains { $0.contains("policy-v3/") })
     for (path, bytes) in archives {
       let country = String(path.suffix(6).prefix(2))
@@ -320,7 +320,7 @@ struct NeoRegulatoryPolicyV2Tests {
         deployed[path.replacingOccurrences(of: "policy-v3/", with: "policy-v4/")])
       #expect(try NeoFirmwareConversions.policy(runtime, country: country) == runtime)
     }
-    print("Local policy qualification: 129 bound v4, unchanged 244 v1 + 120 v2")
+    print("Local policy qualification: 144 bound v4, 244 v1 + 133 v2")
   }
 
   @Test func ipswTablesReproduceBothInventories() async throws {
@@ -329,7 +329,7 @@ struct NeoRegulatoryPolicyV2Tests {
     let outputs = try NeoRegulatoryPolicy.derive(inputs)
     let v1 = outputs.filter { $0.key.contains("/policy/") }
     let v2 = outputs.filter { $0.key.contains("/policy-v2/") }
-    #expect(v1.count == 244 && v2.count == 120)
+    #expect(v1.count == 244 && v2.count == 133)
     #expect(NeoRegulatoryPolicy.inventoryDigest(v1) == NeoRegulatoryPolicy.outputInventorySHA256)
     let relative = Dictionary(
       uniqueKeysWithValues: v2.map {
@@ -348,7 +348,7 @@ struct NeoRegulatoryPolicyV2Tests {
     for (country, sha) in references {
       #expect(v2["mediatek/mt7932/policy-v2/" + country + ".bin"]?.sha256 == sha)
     }
-    print("Local policy qualification: v1=244, v2=120, both pinned inventories verified")
+    print("Local policy qualification: v1=244, v2=133, both pinned inventories verified")
   }
   @Test func vendorFirmwareKeepsAllOperationalPolicyDirectories() throws {
     let legacy = try NeoRegulatoryPolicy.derive(synthetic(), authenticated: false)

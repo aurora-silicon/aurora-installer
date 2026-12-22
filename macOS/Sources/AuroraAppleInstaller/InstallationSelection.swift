@@ -38,6 +38,7 @@ public struct AuroraDistribution: RawRepresentable, Hashable, Codable, Identifia
   public static let nixos = Self(id: "nixos")
   public static let omarchy = Self(id: "omarchy")
   public static let debian = Self(id: "debian")
+  public static let ubuntu = Self(id: "ubuntu")
   public static let steamos = Self(id: "steamos")
 
   /// Every registered distribution, hidden ones included, in chooser order.
@@ -51,7 +52,6 @@ public struct AuroraDistribution: RawRepresentable, Hashable, Codable, Identifia
   public var title: String { descriptor?.title ?? rawValue }
   /// The name on the chooser's tile, which names the base distribution.
   public var shortTitle: String { descriptor?.shortTitle ?? rawValue }
-  public var tileSubtitle: String? { descriptor?.tileSubtitle }
   public var supportsDesktop: Bool { descriptor?.supportsDesktop ?? false }
   public var supportsEncryption: Bool { descriptor?.supportsEncryption ?? false }
   /// The desktops this distribution offers, in the order the chooser shows

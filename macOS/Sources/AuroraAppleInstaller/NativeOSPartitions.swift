@@ -15,7 +15,16 @@
       let fatLabel: String?
       let volumeID: String?
     }
+    /// The filesystem IDs every copy of the payload's images carries, when
+    /// the payload's first boot can give an installation its own instead
+    /// (`aurora_install_ids`, see NativeInstallIDs).
+    struct ImageIDs: Codable, Equatable, Sendable {
+      let espSerial: String
+      let bootUUID: String
+      let rootUUID: String
+    }
     let parts: [Part]
+    let installIDs: ImageIDs?
 
     init(metadata: Data, available: UInt64) throws {
       guard let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
@@ -62,11 +71,7 @@
         } else {
           volumeID = nil
         }
-        let excluded = CharacterSet(charactersIn: "*?/\\|,;:+=<>[]\"")
-        let clean = (name + " - " + label).unicodeScalars.filter { !excluded.contains($0) }
-        let ascii = String(String.UnicodeScalarView(clean)).decomposedStringWithCompatibilityMapping
-          .unicodeScalars.filter { $0.isASCII && $0.value >= 32 && $0.value != 127 }
-        let fatLabel = String(String.UnicodeScalarView(ascii).prefix(11))
+        let fatLabel = Self.fatLabel(partitionName: name, osName: label)
         guard index != 0 || !fatLabel.isEmpty else { throw NativeOSPartitionError.invalidMetadata }
         result.append(
           Part(
@@ -74,6 +79,30 @@
             fatLabel: index == 0 ? fatLabel : nil, volumeID: volumeID))
       }
       parts = result
+      installIDs = try Self.imageIDs(template["aurora_install_ids"], volumeID: result[0].volumeID)
+    }
+
+    static func fatLabel(partitionName: String, osName: String) -> String {
+      let excluded = CharacterSet(charactersIn: "*?/\\|,;:+=<>[]\"")
+      let clean = (partitionName + " - " + osName).unicodeScalars.filter { !excluded.contains($0) }
+      let ascii = String(String.UnicodeScalarView(clean)).decomposedStringWithCompatibilityMapping
+        .unicodeScalars.filter { $0.isASCII && $0.value >= 32 && $0.value != 127 }
+      return String(String.UnicodeScalarView(ascii).prefix(11))
+    }
+
+    static func imageIDs(_ value: Any?, volumeID: String?) throws -> ImageIDs? {
+      guard let value else { return nil }
+      let uuid = #"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z"#
+      guard let fields = value as? [String: Any], fields.count == 4,
+        fields["kind"] as? String == NativeInstallIDs.kind,
+        let serial = fields["esp_serial"] as? String,
+        serial.range(of: #"\A[0-9A-F]{4}-[0-9A-F]{4}\z"#, options: .regularExpression) != nil,
+        let boot = fields["boot_uuid"] as? String, let root = fields["root_uuid"] as? String,
+        boot.range(of: uuid, options: .regularExpression) != nil,
+        root.range(of: uuid, options: .regularExpression) != nil, boot != root,
+        let volumeID, NativeInstallIDs.serial(volumeID: volumeID) == serial
+      else { throw NativeOSPartitionError.invalidMetadata }
+      return ImageIDs(espSerial: serial, bootUUID: boot, rootUUID: root)
     }
   }
 
@@ -99,10 +128,23 @@
           process.arguments = arguments
           process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
           process.standardInput = lease
-          process.standardOutput = FileHandle.nullDevice
-          process.standardError = FileHandle.nullDevice
+          // Keep the tool's own words for the log and the person: diskutil
+          // and newfs_msdos explain a refusal on standard error.
+          let outputPipe = Pipe()
+          let errorPipe = Pipe()
+          process.standardOutput = outputPipe
+          process.standardError = errorPipe
+          let output = BoundedStandardErrorCollector(limit: 4_096)
+          let errors = BoundedStandardErrorCollector(limit: 16_384)
+          try output.start(reading: outputPipe.fileHandleForReading)
+          defer { output.cancel() }
+          try errors.start(reading: errorPipe.fileHandleForReading)
+          defer { errors.cancel() }
           let exited = DispatchSemaphore(value: 0)
           process.terminationHandler = { _ in exited.signal() }
+          try Task.checkCancellation()
+          let change = DiskLayoutCache.shared.starting(executable, arguments)
+          defer { change?.finish() }
           let log = InstallerProcessLog.begin(executable, arguments)
           do { try process.run() } catch {
             log?.failed("Couldn't start")
@@ -121,10 +163,17 @@
               throw NativeOSPartitionError.commandFailed
             }
           }
-          log?.end(process)
-          guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw NativeOSPartitionError.commandFailed
-          }
+          let failed = process.terminationReason != .exit || process.terminationStatus != 0
+          let captured = failed ? errors.finish() : (data: Data(), truncated: false)
+          log?.end(process, standardError: captured.data, truncated: captured.truncated)
+          guard failed else { return }
+          let formatting = executable.hasSuffix("/newfs_msdos")
+          throw NativeToolFailure(
+            action: formatting
+              ? "The new startup partition couldn't be formatted"
+              : "A new partition couldn't be created",
+            executable: executable, process: process, standardError: captured.data,
+            truncated: captured.truncated, standardOutput: output.finish().data)
         })
     }
   }
@@ -244,6 +293,7 @@
             saved.end <= end, let live = current.partitions.first(where: { $0.uuid == saved.uuid }),
             NativeESPLabelAdmission.matches(live, saved: saved, label: part.fatLabel)
           else { throw NativeOSPartitionError.changedLayout }
+          try platform.disks.verifyPartition(live, current.disk)
           created.append(live)
           expected.partitions.append(live)
           expected.partitions.sort { $0.offset < $1.offset }
@@ -258,9 +308,11 @@
         }
         let predecessor = created.last ?? stub
         try platform.disks.verifyPartition(predecessor, current.disk)
+        // Read from diskutil: the partition is added after this layout.
         guard
           NativeUpdateVolumeAdmission.matches(
-            try platform.disks.snapshot(), recorded: current, stubStoreUUID: stub.uuid)
+            try DiskLayoutCache.fresh { try platform.disks.snapshot() }, recorded: current,
+            stubStoreUUID: stub.uuid)
         else {
           throw NativeOSPartitionError.changedLayout
         }
@@ -268,6 +320,9 @@
         try file.publishEvidence(encode(expected), identifier: intent)
         let lease = try file.leaseForChild()
         defer { try? lease.close() }
+        // Resolve again after the snapshot and journal work, just before diskutil.
+        try platform.disks.verifyPartition(predecessor, current.disk)
+        try Task.checkCancellation()
         try platform.command(
           "/usr/sbin/diskutil",
           [
@@ -291,7 +346,14 @@
         if let label = part.fatLabel {
           try Task.checkCancellation()
           var arguments = ["-F", "32", "-v", label]
-          if let volumeID = part.volumeID { arguments += ["-I", volumeID] }
+          if layout.installIDs != nil {
+            // This installation's own serial; its first boot rewrites the
+            // image's serial to it (NativeInstallIDs).
+            let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
+            arguments += ["-I", own.newfsVolumeID]
+          } else if let volumeID = part.volumeID {
+            arguments += ["-I", volumeID]
+          }
           arguments.append("/dev/r" + new.identifier)
           try platform.command("/sbin/newfs_msdos", arguments, lease)
           after = try platform.disks.snapshot()
@@ -299,6 +361,7 @@
             formatted.identifier == new.identifier, formatted.type == new.type,
             formatted.offset == new.offset, formatted.size == new.size
           else { throw NativeOSPartitionError.changedLayout }
+          try platform.disks.verifyPartition(formatted, after.disk)
           remainder = after
           remainder.partitions.removeAll { $0.uuid == new.uuid }
           guard

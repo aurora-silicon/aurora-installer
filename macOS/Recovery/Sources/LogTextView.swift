@@ -13,8 +13,8 @@ final class LogTextView: NSScrollView {
     backgroundColor = AuroraTheme.window
     wantsLayer = true
     layer?.cornerRadius = AuroraTheme.buttonRadius
-    layer?.borderColor = AuroraTheme.darkCGColor(AuroraTheme.separator)
     layer?.borderWidth = 1
+    resolveBorder()
     editor.isEditable = false
     editor.isSelectable = true
     editor.isRichText = false
@@ -33,6 +33,16 @@ final class LogTextView: NSScrollView {
   }
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    resolveBorder()
+  }
+
+  /// Layer colours don't follow the appearance by themselves.
+  private func resolveBorder() {
+    layer?.borderColor = AuroraStyle.resolve(AuroraTheme.separator, in: effectiveAppearance)
+  }
 
   /// Autoresizing adds every change in the visible width to the text view's
   /// width, so a log created before its sheet is laid out could end up twice

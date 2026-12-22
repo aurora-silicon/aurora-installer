@@ -228,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy' \
+            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy|FeaturedTargetOfferTests' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-omarchy.log"
       - name: Test the explicit SteamOS opt-in
         env:

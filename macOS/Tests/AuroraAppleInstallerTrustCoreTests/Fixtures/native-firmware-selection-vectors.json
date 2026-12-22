@@ -849,26 +849,22 @@
     {
       "device": "apple,j314s",
       "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2023SummerFCS/fullrestores/032-69606/D3E05CDF-E105-434C-A4A1-4E3DC7668DD0/UniversalMac_13.5_22G74_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "13.5"
+        "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+        "stubBytes": 5999951872,
+        "version": "27.2"
       },
       "hardware": {
-        "bootVersion": "mBoot-18000.161.10",
+        "bootVersion": "mBoot-20457.41.3",
         "chipID": 24576,
-        "macOSVersion": "26.6.2",
-        "recoveryVersion": "25.7.83.0.0,0"
+        "macOSVersion": "27.2",
+        "recoveryVersion": "26.2.123.0.0,0"
       },
       "metadata": "{\"os_list\":[{\"default_os_name\":\"Fixture\",\"omarchy_target\":\"apple-silicon-full-os\",\"partitions\":[{\"size\":\"1GiB\"}]}]}",
       "name": "j314s-0-current"
     },
     {
       "device": "apple,j314s",
-      "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2022SpringFCS/fullrestores/071-08757/74A4F2A1-C747-43F9-A22A-C0AD5FB4ECB6/UniversalMac_12.3_21E230_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "12.3"
-      },
+      "expected": null,
       "hardware": {
         "bootVersion": "iBoot-7459.101.2",
         "chipID": 24576,
@@ -880,11 +876,7 @@
     },
     {
       "device": "apple,j314s",
-      "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2022SpringFCS/fullrestores/071-08757/74A4F2A1-C747-43F9-A22A-C0AD5FB4ECB6/UniversalMac_12.3_21E230_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "12.3"
-      },
+      "expected": null,
       "hardware": {
         "bootVersion": "mBoot-18000.161.10",
         "chipID": 24576,
@@ -896,11 +888,7 @@
     },
     {
       "device": "apple,j314s",
-      "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2022SpringFCS/fullrestores/071-08757/74A4F2A1-C747-43F9-A22A-C0AD5FB4ECB6/UniversalMac_12.3_21E230_Restore.ipsw",
-        "stubBytes": 2499805184,
-        "version": "12.3"
-      },
+      "expected": null,
       "hardware": {
         "bootVersion": "mBoot-18000.161.10",
         "chipID": 24576,
@@ -1753,15 +1741,15 @@
     {
       "device": "apple,j613",
       "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+        "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
         "stubBytes": 5999951872,
-        "version": "26.6.2"
+        "version": "27.2"
       },
       "hardware": {
-        "bootVersion": "mBoot-18000.161.10",
+        "bootVersion": "mBoot-20457.41.3",
         "chipID": 33058,
-        "macOSVersion": "26.6.2",
-        "recoveryVersion": "25.7.83.0.0,0"
+        "macOSVersion": "27.2",
+        "recoveryVersion": "26.2.123.0.0,0"
       },
       "metadata": "{\"os_list\":[{\"default_os_name\":\"Fixture\",\"omarchy_target\":\"apple-silicon-full-os\",\"partitions\":[{\"size\":\"1GiB\"}]}]}",
       "name": "j613-0-current"
@@ -2197,15 +2185,15 @@
     {
       "device": "apple,j700",
       "expected": {
-        "sourceURL": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+        "sourceURL": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
         "stubBytes": 5999951872,
-        "version": "26.6.2"
+        "version": "27.2"
       },
       "hardware": {
-        "bootVersion": "mBoot-18000.161.10",
+        "bootVersion": "mBoot-20457.41.3",
         "chipID": 33088,
-        "macOSVersion": "26.6.2",
-        "recoveryVersion": "25.7.83.0.0,0"
+        "macOSVersion": "27.2",
+        "recoveryVersion": "26.2.123.0.0,0"
       },
       "metadata": "{\"os_list\":[{\"default_os_name\":\"Fixture\",\"omarchy_target\":\"apple-silicon-full-os\",\"partitions\":[{\"size\":\"1GiB\"}]}]}",
       "name": "j700-0-current"

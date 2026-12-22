@@ -49,33 +49,44 @@ jobs:
         run: |
           set -euo pipefail
           AURORA_RECOVERY_BUILD=preview xcrun swift test --package-path Recovery 2>&1 | tee "$RUNNER_TEMP/evidence/ui-state-tests.log"
-      - name: Verify forced native dark Recovery appearance
+      - name: Verify Recovery, Stub Upgrader, and Repair appearances
         run: |
           set -euo pipefail
           app="$RUNNER_TEMP/recovery-preview/Aurora Installer.app"
-          for screen in welcome installing account complete error; do
-            for appearance in dark; do
-              output="$RUNNER_TEMP/evidence/$screen-$appearance.png"
-              arguments=(--preview --preview-distro=fedora "--preview-stage=$screen" "--snapshot=$output")
-              [[ $appearance != dark ]] || arguments+=(--preview-dark)
-              "$app/Contents/MacOS/OmarchyRecovery" "${arguments[@]}" > "$RUNNER_TEMP/evidence/$screen-$appearance.log" 2>&1 &
-              preview_pid=$!
-              exited=0
-              for attempt in {1..30}; do
-                if ! kill -0 "$preview_pid" 2>/dev/null; then exited=1; break; fi
-                sleep 1
-              done
-              if [[ $exited != 1 ]]; then
-                ps -p "$preview_pid" -o pid,stat,command >> "$RUNNER_TEMP/evidence/$screen-$appearance.log"
-                kill "$preview_pid" 2>/dev/null || true
-                wait "$preview_pid" || true
-                echo "Recovery preview timed out: $screen $appearance" >&2
-                exit 1
-              fi
-              wait "$preview_pid"
-              test -s "$output"
+          capture_recovery() {
+            local name="$1"; shift
+            local output="$RUNNER_TEMP/evidence/$name.png"
+            "$app/Contents/MacOS/OmarchyRecovery" "$@" "--snapshot=$output" > "$RUNNER_TEMP/evidence/$name.log" 2>&1 &
+            local preview_pid=$!
+            local exited=0
+            for attempt in {1..30}; do
+              if ! kill -0 "$preview_pid" 2>/dev/null; then exited=1; break; fi
+              sleep 1
             done
+            if [[ $exited != 1 ]]; then
+              ps -p "$preview_pid" -o pid,stat,command >> "$RUNNER_TEMP/evidence/$name.log"
+              kill "$preview_pid" 2>/dev/null || true
+              wait "$preview_pid" || true
+              echo "Recovery preview timed out: $name" >&2
+              exit 1
+            fi
+            wait "$preview_pid"
+            test -s "$output"
+          }
+          for screen in welcome installing account complete error; do
+            capture_recovery "$screen-dark" --preview --preview-distro=fedora "--preview-stage=$screen" --preview-dark
           done
+          capture_recovery "welcome-light" --preview --preview-distro=fedora --preview-stage=welcome --preview-appearance=light
+          for screen in welcome installing complete; do
+            capture_recovery "upgrader-$screen-dark" --preview --preview-distro=fedora --preview-update "--preview-stage=$screen" --preview-dark
+          done
+          capture_recovery "repair-welcome-dark" --preview --preview-distro=fedora --recovery-preview --preview-stage=welcome --preview-dark
+      - name: Package interactive Recovery preview bundle
+        if: always()
+        run: |
+          if [[ -d "$RUNNER_TEMP/recovery-preview/Aurora Installer.app" ]]; then
+            tar -czf "$RUNNER_TEMP/evidence/recovery-preview.tar.gz" -C "$RUNNER_TEMP/recovery-preview" 'Aurora Installer.app'
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:

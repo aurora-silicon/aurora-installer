@@ -61,7 +61,38 @@ class BluetoothNamesTest(unittest.TestCase):
         files, logs = self.collect([], links=[
             "BCM4387C2_19.3.395.4044_PCIE_macOS_FIJI_CLPC_3ANT_OS_USI_20211013.bin"])
         self.assertEqual(files, self.GOOD_NAMES)
-        self.assertTrue(any("FIJI" in line for line in logs), logs)
+        self.assertTrue(any("regular file" in line for line in logs), logs)
+        self.assertNotIn("FIJI", "\n".join(logs))
+
+    def test_archive_warning_does_not_identify_the_skipped_source(self):
+        names = ["HiddenSource.bin", "BCM4387C2_HiddenSource.bin",
+                 "BCM4387C2_PCIE_HiddenSource_VENDOR.bin",
+                 self.GOOD.replace("19.3.395.4044", "HiddenSource")]
+        files, logs = self.collect(names)
+        self.assertEqual(files, self.GOOD_NAMES)
+        output = "\n".join(logs)
+        self.assertNotIn("HiddenSource", output)
+        self.assertNotIn(self.GOOD, output)
+        for reason in ("unrecognized", "board type", "vendor", "duplicate"):
+            self.assertIn(reason, output)
+        self.assertIn("requirements for this Mac", output)
+
+    def test_macos_appledouble_and_ds_store_are_ignored_silently(self):
+        good_ptb = self.GOOD.replace(".bin", ".ptb")
+        sidecars = [
+            ".DS_Store",
+            "._" + self.GOOD,
+            "._" + good_ptb,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in [self.GOOD, good_ptb] + sidecars:
+                (pathlib.Path(tmp) / name).write_bytes(b"synthetic " + name.encode())
+            with self.assertNoLogs("asahi_firmware.bluetooth", "WARNING"):
+                files = dict(BluetoothFWCollection(tmp).files())
+        self.assertEqual(sorted(files), [
+            "brcm/brcmbt4387c2-apple,maui-u.bin",
+            "brcm/brcmbt4387c2-apple,maui-u.ptb",
+        ])
 
 
 class BluetoothBoardSuffixTest(unittest.TestCase):

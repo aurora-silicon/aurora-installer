@@ -27,6 +27,8 @@ struct InstallerDetailsSheet: View {
   let title: String
   let text: String
   let onDone: () -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
   @State private var copied = false
   @State private var copiedReset: Task<Void, Never>? = nil
 
@@ -45,7 +47,10 @@ struct InstallerDetailsSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      Text(title).font(InstallerTheme.sheetTitle)
+      Text(title)
+        .font(InstallerTheme.sheetTitle)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityFocused($titleFocused)
       ScrollView(.vertical) {
         Text(text).font(InstallerTheme.technical).textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
@@ -62,7 +67,10 @@ struct InstallerDetailsSheet: View {
       }
     }
     .padding(Space.xl).frame(width: 520)
-    .foregroundStyle(InstallerTheme.text).background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
+    .onExitCommand(perform: onDone)
     .onDisappear { copiedReset?.cancel() }
   }
 
@@ -70,6 +78,7 @@ struct InstallerDetailsSheet: View {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
     copied = true
+    AccessibilityNotification.Announcement("Copied").post()
     copiedReset?.cancel()
     copiedReset = Task { @MainActor in
       try? await Task.sleep(for: Self.copiedFeedback)
