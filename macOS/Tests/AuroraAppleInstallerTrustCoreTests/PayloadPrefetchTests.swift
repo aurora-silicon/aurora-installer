@@ -64,7 +64,7 @@
       XCTAssertEqual(state, .verified)
     }
 
-    func testDownloadsWithMeteredWarningOnHotspotWithOrWithoutLowDataMode() async throws {
+    func testAwaitsConfirmationThenDownloadsWithMeteredWarningOnHotspot() async throws {
       let hotspotPaths = [
         InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false),
         InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: true),
@@ -87,16 +87,78 @@
           downloadBytes: 100,
           downloader: downloader
         )
+        try await Task.sleep(for: .milliseconds(50))
+        let waitingState = await controller.currentState()
+        XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+        XCTAssertEqual(downloader.starts, 0)
+
+        await controller.approveMeteredDownload()
         try await controller.waitUntilVerified()
         let finalState = await controller.currentState()
         XCTAssertEqual(finalState, .verified)
         XCTAssertEqual(downloader.starts, 1)
         XCTAssertFalse(states.values.contains(.waitingForNetwork))
+        XCTAssertTrue(states.values.contains(.awaitingMeteredConfirmation(total: 100)))
         XCTAssertTrue(
           states.values.contains(.downloading(completed: 0, total: 100, metered: true)),
           "Expected metered download state with exact downloadBytes, got \(states.values)"
         )
       }
+    }
+
+    func testStartsAutomaticallyWhenHotspotSwitchesToUnmeteredWhileAwaitingConfirmation()
+      async throws
+    {
+      let network = MockNetworkPath(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+      )
+      let states = RecordingBox<PayloadPrefetchState>()
+      let downloader = MockPrefetchDownloader()
+      let controller = PayloadPrefetchController(
+        network: network,
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake(),
+        onState: { states.append($0) }
+      )
+      await controller.start(requiredBytes: 200, downloadBytes: 100, downloader: downloader)
+      try await Task.sleep(for: .milliseconds(50))
+      let waitingState = await controller.currentState()
+      XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+      XCTAssertEqual(downloader.starts, 0)
+
+      network.publish(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
+      )
+      try await controller.waitUntilVerified()
+      let finalState = await controller.currentState()
+      XCTAssertEqual(finalState, .verified)
+      XCTAssertEqual(downloader.starts, 1)
+      XCTAssertTrue(states.values.contains(.downloading(completed: 0, total: 100, metered: false)))
+    }
+
+    func testCancellingWhileAwaitingMeteredConfirmationStopsCleanly() async throws {
+      let downloader = MockPrefetchDownloader()
+      let controller = PayloadPrefetchController(
+        network: MockNetworkPath(
+          InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+        ),
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake()
+      )
+      await controller.start(requiredBytes: 200, downloadBytes: 100, downloader: downloader)
+      try await Task.sleep(for: .milliseconds(50))
+      let waitingState = await controller.currentState()
+      XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+      await controller.cancel()
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected cancellation")
+      } catch let error as PayloadPrefetchError {
+        XCTAssertEqual(error, .cancelled)
+      }
+      let finalState = await controller.currentState()
+      XCTAssertEqual(finalState, .cancelled)
+      XCTAssertEqual(downloader.starts, 0)
     }
 
     func testContinuesAndMarksMeteredWhenPathBecomesExpensive() async throws {

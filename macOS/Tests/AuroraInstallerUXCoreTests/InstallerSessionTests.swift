@@ -2310,11 +2310,34 @@
       XCTAssertEqual(
         hotspotSession.prefetchState,
         .downloading(completed: 1024, total: 4096, metered: true))
+      XCTAssertFalse(hotspotSession.canApproveMeteredPrefetch)
       XCTAssertTrue(hotspotSession.canStartWithCurrentPrefetch(for: hotspotEnv.plan))
       hotspotSession.setAcknowledged(true)
       hotspotSession.approve()
       XCTAssertTrue(hotspotSession.canStartInstallation)
       await hotspotGate.release()
+
+      let confirmEnv = MockInstallerEnvironment()
+      confirmEnv.payloadPrefetchRequired = true
+      confirmEnv.supportsParallelPayloadDownload = true
+      confirmEnv.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
+      let confirmGate = OperationGate()
+      confirmEnv.prefetchGate = confirmGate
+      let confirmSession = InstallerSession(environment: confirmEnv)
+      await confirmSession.inspect()
+      await confirmSession.continueToPlan()
+      confirmSession.continueToPlanReview()
+      await confirmGate.waitUntilEntered()
+      XCTAssertEqual(confirmSession.prefetchState, .awaitingMeteredConfirmation(total: 4096))
+      XCTAssertTrue(confirmSession.canApproveMeteredPrefetch)
+      XCTAssertTrue(confirmSession.canStartWithCurrentPrefetch(for: confirmEnv.plan))
+      XCTAssertFalse(confirmSession.canStartWithCurrentPrefetch(for: confirmEnv.preservedPlan))
+      confirmSession.approveMeteredPrefetch()
+      XCTAssertEqual(confirmEnv.prefetchApproveMeteredCount, 1)
+      confirmSession.setAcknowledged(true)
+      confirmSession.approve()
+      XCTAssertTrue(confirmSession.canStartInstallation)
+      await confirmGate.release()
     }
   }
 
@@ -2642,6 +2665,11 @@
     private(set) var prefetchRestartCount = 0
     func restartPayloadPrefetch() {
       prefetchRestartCount += 1
+    }
+
+    private(set) var prefetchApproveMeteredCount = 0
+    func approveMeteredPayloadPrefetch() {
+      prefetchApproveMeteredCount += 1
     }
 
     var preparationSteps: [String] = []

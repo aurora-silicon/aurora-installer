@@ -91,6 +91,8 @@
     public static let encryptionChoiceUnconfirmed =
       "Encryption was saved, but the installer couldn’t confirm the disk was unmounted."
     public static let prefetchWaitingForNetwork = "Waiting for an internet connection…"
+    public static let prefetchMeteredTitle = "Hotspot or metered connection"
+    public static let prefetchDownloadNow = "Download now"
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying download…"
     public static let prefetchFailed = "Download failed"
@@ -102,6 +104,8 @@
         downloadingPackagesTitle
       case .waitingForNetwork:
         prefetchWaitingForNetwork
+      case .awaitingMeteredConfirmation:
+        prefetchMeteredTitle
       case .paused:
         prefetchPaused
       case .verifying:
@@ -116,19 +120,27 @@
     }
 
     /// Data-usage warning when macOS marks the connection as expensive
-    /// (Personal Hotspot, cellular) or constrained (Low Data Mode). Shown while
-    /// downloading so hotspot users know the transfer size instead of being
-    /// blocked.
+    /// (Personal Hotspot, cellular) or constrained (Low Data Mode). Shown before
+    /// starting a background download and while transferring over a metered path.
     public static func prefetchMeteredWarning(for state: PayloadPrefetchState) -> String? {
-      guard case .downloading(_, let total, let metered) = state, metered else {
+      switch state {
+      case .awaitingMeteredConfirmation(let total):
+        if total > 0 {
+          return
+            "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed. Nothing downloads until you confirm."
+        }
+        return
+          "Using a hotspot or metered connection. Installing downloads several gigabytes of data. Nothing downloads until you confirm."
+      case .downloading(_, let total, let metered) where metered:
+        if total > 0 {
+          return
+            "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed."
+        }
+        return
+          "Using a hotspot or metered connection. Installing downloads several gigabytes of data."
+      default:
         return nil
       }
-      if total > 0 {
-        return
-          "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed."
-      }
-      return
-        "Using a hotspot or metered connection. Installing downloads several gigabytes of data."
     }
 
     public static func preparingStageTitle(

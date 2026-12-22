@@ -270,7 +270,7 @@
       switch prefetchState {
       case .failed, .cancelled, .waitingForNetwork, .paused:
         return false
-      case .idle, .downloading, .verifying, .verified:
+      case .idle, .awaitingMeteredConfirmation, .downloading, .verifying, .verified:
         return true
       }
     }
@@ -1705,6 +1705,26 @@
       default:
         return false
       }
+    }
+
+    /// Whether the metered-connection notice offers Download now: only on the
+    /// plan screens, before anything has run.
+    public var canApproveMeteredPrefetch: Bool {
+      guard case .awaitingMeteredConfirmation = prefetchState,
+        !isBusy, !isExecuting, !hasExecutionStarted
+      else { return false }
+      switch phase {
+      case .planReview, .awaitingInstall:
+        return true
+      default:
+        return false
+      }
+    }
+
+    /// Confirms background payload download over a hotspot or metered path.
+    public func approveMeteredPrefetch() {
+      guard canApproveMeteredPrefetch else { return }
+      environment.approveMeteredPayloadPrefetch()
     }
 
     /// Restarts a failed payload download for the same plan. The payload does

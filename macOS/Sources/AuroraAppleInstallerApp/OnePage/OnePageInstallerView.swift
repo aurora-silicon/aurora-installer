@@ -560,7 +560,9 @@ struct OnePageInstallerView: View {
         if !flavour.has(.review), session.prefetchState != .verified {
           PrefetchStrip(
             state: session.prefetchState,
-            onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+            onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+            onApproveMetered: session.canApproveMeteredPrefetch
+              ? { session.approveMeteredPrefetch() } : nil
           )
         } else if let meteredWarning = PlainLanguage.prefetchMeteredWarning(
           for: session.prefetchState)
@@ -586,7 +588,9 @@ struct OnePageInstallerView: View {
       DiskSplitPanel(plan: plan, editable: false, onSizeChosen: { _ in })
       PrefetchStrip(
         state: session.prefetchState,
-        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+        onApproveMetered: session.canApproveMeteredPrefetch
+          ? { session.approveMeteredPrefetch() } : nil
       )
       if plan.updatesBootLoader {
         EmptyView()
@@ -874,7 +878,9 @@ struct OnePageInstallerView: View {
     .id(session.planRevision)
     PrefetchStrip(
       state: session.prefetchState,
-      onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+      onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+      onApproveMetered: session.canApproveMeteredPrefetch
+        ? { session.approveMeteredPrefetch() } : nil
     )
     if plan.updatesBootLoader {
       EmptyView()
@@ -946,7 +952,9 @@ struct OnePageInstallerView: View {
       }
       PrefetchStrip(
         state: session.prefetchState,
-        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+        onApproveMetered: session.canApproveMeteredPrefetch
+          ? { session.approveMeteredPrefetch() } : nil
       )
       if let notice = session.allocationNotice {
         CautionCallout(text: notice)
@@ -1113,6 +1121,7 @@ struct OnePageInstallerView: View {
 struct PrefetchStrip: View {
   let state: PayloadPrefetchState
   var onRetry: (() -> Void)?
+  var onApproveMetered: (() -> Void)?
   @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
@@ -1137,6 +1146,14 @@ struct PrefetchStrip: View {
               .textSelection(.enabled)
             if let onRetry {
               Button(PlainLanguage.prefetchRetry, action: onRetry)
+                .auroraSecondaryButton(size: .regular)
+            }
+          } else if case .awaitingMeteredConfirmation = state {
+            if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {
+              CautionCallout(text: meteredWarning)
+            }
+            if let onApproveMetered {
+              Button(PlainLanguage.prefetchDownloadNow, action: onApproveMetered)
                 .auroraSecondaryButton(size: .regular)
             }
           } else {
