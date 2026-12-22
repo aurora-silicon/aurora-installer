@@ -147,6 +147,69 @@
       XCTAssertLessThanOrEqual(largest.serializedData.count, InstallConf.maximumBytes)
     }
 
+    func testCarriesTheMacsNameAndTimeZoneAfterItsKeymap() throws {
+      let keymap = "16:61,41,e6,c6"
+      let conf = try InstallConf(
+        encrypt: false, lane: "stable", keyboard: "com.apple.keylayout.Belgian", keymap: keymap,
+        hostname: "bobs-macbook-pro-2", timeZone: "America/Argentina/Buenos_Aires",
+        bootMode: .singleBoot, sharesStats: true)
+      XCTAssertEqual(
+        conf.serialized,
+        "format=1\nencrypt=0\nlane=stable\nkeyboard=com.apple.keylayout.Belgian\nkeymap=\(keymap)\n"
+          + "hostname=bobs-macbook-pro-2\ntimezone=America/Argentina/Buenos_Aires\n"
+          + "boot_mode=single-boot\nstats=1\n")
+      XCTAssertEqual(try InstallConf.parse(conf.serialized), conf)
+      for conf in [
+        try InstallConf(encrypt: true, lane: "rc", hostname: "a"),
+        try InstallConf(encrypt: true, lane: "rc", timeZone: "UTC"),
+      ] {
+        XCTAssertEqual(try InstallConf.parse(conf.serialized), conf)
+      }
+      let neither = try InstallConf.parse("format=1\nencrypt=0\nlane=stable\n")
+      XCTAssertNil(neither.hostname)
+      XCTAssertNil(neither.timeZone)
+      // The largest name and zone leave room for the app's largest keymap.
+      let zone = String(repeating: "a", count: 64)
+      let largest = try InstallConf(
+        encrypt: true, lane: "testing", keyboard: String(repeating: "a", count: 128),
+        keymap: (1...129).map { "\($0 < 24 ? 10 + $0 : 100 + $0):efff,efff,efff,efff" }
+          .joined(separator: " "),
+        hostname: String(repeating: "a", count: 63), timeZone: zone, bootMode: .singleBoot,
+        sharesStats: true)
+      XCTAssertLessThanOrEqual(largest.serializedData.count, InstallConf.maximumBytes)
+    }
+
+    func testRejectsNamesAndTimeZonesAFirstBootCouldMisread() {
+      for name in [
+        "", "-a", "a-", "Bobs-Mac", "a.local", "a b", "a_b", "é", "a\nlane=edge",
+        String(repeating: "a", count: 64),
+      ] {
+        XCTAssertFalse(InstallConf.isValidHostname(name), name)
+        XCTAssertThrowsError(try InstallConf(encrypt: true, lane: "rc", hostname: name)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidHostname)
+        }
+      }
+      for zone in [
+        "", "/etc/passwd", "../../etc/passwd", "Europe/../../x", "Europe/", "Europe//Brussels",
+        "a/b/c/d", "Europe/Brussels\nlane=edge", "Europe/Brussels ", ".hidden",
+        String(repeating: "a", count: 65),
+      ] {
+        XCTAssertFalse(InstallConf.isValidTimeZone(zone), zone)
+        XCTAssertThrowsError(try InstallConf(encrypt: true, lane: "rc", timeZone: zone)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidTimeZone)
+        }
+      }
+      for tail in [
+        "hostname=\n", "hostname=a\nhostname=a\n", "timezone=\n",
+        "timezone=Europe/Brussels\nhostname=a\n", "hostname=a\nkeyboard=us\n",
+        "boot_mode=single-boot\nhostname=a\n", "stats=1\ntimezone=UTC\n",
+      ] {
+        XCTAssertThrowsError(try InstallConf.parse("format=1\nencrypt=1\nlane=rc\n" + tail)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidDocument)
+        }
+      }
+    }
+
     func testCarriesTheStatisticsChoiceLast() throws {
       for (choice, line) in [(true, "stats=1\n"), (false, "stats=0\n")] {
         let conf = try InstallConf(

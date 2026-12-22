@@ -1451,15 +1451,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
+    let names = MacNames.handedOver(
+      to: selection.distribution.descriptor,
+      isReset: prepared.review.plan.candidateKind == "reinstall")
     let conf: InstallConf
     do {
       conf = try InstallConf(
         encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
-        bootMode: bootMode, sharesStats: sharesStats)
+        hostname: names.hostname, timeZone: names.timeZone, bootMode: bootMode,
+        sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
       conf = try InstallConf(
         encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
-        bootMode: bootMode, sharesStats: sharesStats)
+        hostname: names.hostname, timeZone: names.timeZone, bootMode: bootMode,
+        sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(

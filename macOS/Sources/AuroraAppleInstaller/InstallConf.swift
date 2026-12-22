@@ -10,6 +10,8 @@ public enum InstallConfError: Error, Equatable, Sendable {
   case invalidAuthorizedKey
   case invalidKeyboard
   case invalidKeymap
+  case invalidHostname
+  case invalidTimeZone
   case documentTooLarge
   case invalidDocument
 }
@@ -35,8 +37,16 @@ public enum InstallConfError: Error, Equatable, Sendable {
 /// keycode, then the four levels' Unicode code points in hex, empty for none.
 /// It follows `keyboard` when both are present.
 ///
+/// `hostname`, when present, is the Mac's name on the local network in lower
+/// case, for a first boot that names the computer without asking. It follows
+/// `keymap` when both are present.
+///
+/// `timezone`, when present, is macOS's time zone (its tz database name, such
+/// as `Europe/Brussels`), for a first boot that sets it without asking. It
+/// follows `hostname` when both are present.
+///
 /// `boot_mode`, when present, is `single-boot` or `dual-boot`, choosing the
-/// install's boot mode. It follows `keymap` when both are present.
+/// install's boot mode. It follows `timezone` when both are present.
 ///
 /// `stats`, when present, is whether the owner chose to share anonymous
 /// statistics (`1` or `0`), so the first boot doesn't ask again. Without it
@@ -69,12 +79,15 @@ public struct InstallConf: Equatable, Sendable {
   public let authorizedKey: String?
   public let keyboard: String?
   public let keymap: String?
+  public let hostname: String?
+  public let timeZone: String?
   public let bootMode: BootMode
   public let sharesStats: Bool?
 
   public init(
     encrypt: Bool, lane: String, authorizedKey: String? = nil, keyboard: String? = nil,
-    keymap: String? = nil, bootMode: BootMode = .dualBoot, sharesStats: Bool? = nil
+    keymap: String? = nil, hostname: String? = nil, timeZone: String? = nil,
+    bootMode: BootMode = .dualBoot, sharesStats: Bool? = nil
   ) throws {
     guard Self.allowedLanes.contains(lane) else {
       throw InstallConfError.invalidLane
@@ -88,11 +101,19 @@ public struct InstallConf: Equatable, Sendable {
     if let keymap, !Self.isValidKeymap(keymap) {
       throw InstallConfError.invalidKeymap
     }
+    if let hostname, !Self.isValidHostname(hostname) {
+      throw InstallConfError.invalidHostname
+    }
+    if let timeZone, !Self.isValidTimeZone(timeZone) {
+      throw InstallConfError.invalidTimeZone
+    }
     self.encrypt = encrypt
     self.lane = lane
     self.authorizedKey = authorizedKey
     self.keyboard = keyboard
     self.keymap = keymap
+    self.hostname = hostname
+    self.timeZone = timeZone
     self.bootMode = bootMode
     self.sharesStats = sharesStats
     guard serialized.utf8.count <= Self.maximumBytes else {
@@ -153,6 +174,18 @@ public struct InstallConf: Equatable, Sendable {
     return keymap.utf8.count <= 3072 && entries.allSatisfy { $0.wholeMatch(of: entry) != nil }
   }
 
+  /// One DNS label in lower case: letters, digits and inner hyphens, at most 63.
+  public static func isValidHostname(_ name: String) -> Bool {
+    name.wholeMatch(of: /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/) != nil
+  }
+
+  /// A tz database name of at most three parts and 64 bytes. Every part starts
+  /// with a letter, so the name never leaves Linux's zoneinfo directory.
+  public static func isValidTimeZone(_ name: String) -> Bool {
+    name.utf8.count <= 64
+      && name.wholeMatch(of: /[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z][A-Za-z0-9_+-]*){0,2}/) != nil
+  }
+
   public var serialized: String {
     var lines = ["format=1", "encrypt=\(encrypt ? "1" : "0")", "lane=\(lane)"]
     if let authorizedKey {
@@ -163,6 +196,12 @@ public struct InstallConf: Equatable, Sendable {
     }
     if let keymap {
       lines.append("keymap=\(keymap)")
+    }
+    if let hostname {
+      lines.append("hostname=\(hostname)")
+    }
+    if let timeZone {
+      lines.append("timezone=\(timeZone)")
     }
     if bootMode != .dualBoot {
       lines.append("boot_mode=\(bootMode.rawValue)")
@@ -207,6 +246,8 @@ public struct InstallConf: Equatable, Sendable {
     let authorizedKey = optional("authorized_key")
     let keyboard = optional("keyboard")
     let keymap = optional("keymap")
+    let hostname = optional("hostname")
+    let timeZone = optional("timezone")
     let recordedMode = optional("boot_mode") ?? BootMode.dualBoot.rawValue
     let stats = optional("stats")
     guard rest.isEmpty, [nil, "0", "1"].contains(stats),
@@ -217,7 +258,8 @@ public struct InstallConf: Equatable, Sendable {
     do {
       return try InstallConf(
         encrypt: encrypt, lane: lane, authorizedKey: authorizedKey, keyboard: keyboard,
-        keymap: keymap, bootMode: bootMode, sharesStats: stats.map { $0 == "1" })
+        keymap: keymap, hostname: hostname, timeZone: timeZone, bootMode: bootMode,
+        sharesStats: stats.map { $0 == "1" })
     } catch let error as InstallConfError where error != .invalidLane {
       throw InstallConfError.invalidDocument
     }
