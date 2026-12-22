@@ -52,14 +52,12 @@ final class InstallationSelectionTests: XCTestCase {
     XCTAssertEqual(AuroraInstallationSelection.allProfileIDs, expected)
   }
 
-  func testSteamOSOffersOnlyGameModeAndNoEncryption() throws {
+  func testSteamOSOffersOnlyGameMode() throws {
     var selection = AuroraInstallationSelection()
     selection.selectDistribution(.steamos)
     XCTAssertEqual(selection.desktop, .gamemode)
     XCTAssertEqual(selection.profileID, "steamos-gamemode")
-    XCTAssertFalse(AuroraDistribution.steamos.supportsEncryption)
-    XCTAssertEqual(
-      AuroraDistribution.allCases.filter { !$0.supportsEncryption }, [AuroraDistribution.steamos])
+    XCTAssertEqual(AuroraDistribution.allCases.filter { !$0.supportsEncryption }, [])
     if ProcessInfo.processInfo.environment["AURORA_ENABLE_STEAMOS"] == "1" {
       try selection.requireMatchingProfile("steamos-gamemode")
     } else {
