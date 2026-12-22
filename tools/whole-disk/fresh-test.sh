@@ -12,13 +12,13 @@ root=$here/../..
 rec=$root/macOS/Recovery
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 gpt=${2:-j473}
-runner=aurora-fresh-test-runner:ubuntu-26.04-v1
+runner=aurora-fresh-test-runner:ubuntu-26.04-v2
 if ! docker image inspect "$runner" >/dev/null 2>&1; then
   build=$(mktemp -d)
   trap 'rm -rf "$build"' EXIT
   cat > "$build/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 fdisk dosfstools libcurl4 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 fdisk dosfstools libcurl4 make && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
   docker build -t "$runner" "$build"
 fi
@@ -37,18 +37,22 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$rec":/src:ro -v "$root/
 set -e
 s="Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
 e=Sources/EnrollmentGate.swift
-swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check && /out/fresh-check
-swiftc $s $e Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check && /out/fresh-gate-check
-swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check && /out/removal-check
+swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check
+/out/fresh-check
+swiftc $s $e Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check
+/out/fresh-gate-check
+swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check
+/out/removal-check
 swiftc -O -parse-as-library -static-stdlib $s Tools/FreshWholeDiskTool.swift -o /out/fresh-whole-disk-tool
 clang -c -O1 -Wall -Wextra -Werror Tests/Linux/shim.c -o /out/startup-shim.o
 stage2="Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift Tests/Linux/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift"
 fresh="$s $e Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift"
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $fresh $stage2 Tools/FreshStartupTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-startup-test
 payload="$fresh $stage2 Sources/Account/AuraStage1.swift Sources/FreshPayload.swift Sources/FreshPayloadInstall.swift"
-# The disk stage checks the later stages’ inputs before it deletes macOS, so it links them.
+# Link the later stages so the disk stage can check their inputs before removal.
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Sources/FreshPreflight.swift Tools/FreshWholeDiskInstallTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-install-test
-swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check && /out/fresh-payload-check
+swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check
+/out/fresh-payload-check
 swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test'
 fresh_python -m unittest discover -s tests -p 'test_whole_disk.py'
 fresh_python tools/whole-disk/fresh-image-test.py /out/fresh-whole-disk-tool "$gpt_in_container" /out/img
