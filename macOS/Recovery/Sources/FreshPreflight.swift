@@ -186,6 +186,7 @@ enum FreshPreflight {
     espParts += plan.vendorFiles.filter { $0.sourcePath != nil }.map {
       UInt64(max(0, $0.size))
     }
+    let espNeed = try sum(espParts, "EFI partition")
     try requireESPForFAT32(request.espBytes)
     let espReserve = max(UInt64(1) << 20, request.espBytes / espFilesystemReserveDivisor)
     guard request.espBytes >= espReserve, espNeed <= request.espBytes - espReserve else {
