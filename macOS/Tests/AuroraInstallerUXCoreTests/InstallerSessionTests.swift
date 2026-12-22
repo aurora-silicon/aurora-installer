@@ -2364,6 +2364,9 @@
     func installStatsFacts() -> InstallStatsFacts? { statsFacts }
     func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
     func sendInstallStats(_ body: Data) async { sentStats.append(body) }
+    var statsRecord: Data?
+    func savedInstallStats() -> Data? { statsRecord }
+    func saveInstallStats(_ record: Data?) { statsRecord = record }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(
