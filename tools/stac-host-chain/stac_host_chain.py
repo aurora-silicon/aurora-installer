@@ -23,7 +23,9 @@ from asahi_firmware.touchid_host_chain import (  # noqa: E402
     ChainError, ChainScanner, DCRT, FILENAME, is_chain)
 from aurora_owner import ISC_TYPE, parse_apfuse_info  # noqa: E402
 
-CHOSEN_ESP = pathlib.Path("/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition")
+CHOSEN = pathlib.Path("/sys/firmware/devicetree/base/chosen")
+# LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
+CHOSEN_ESP = ("aurora,efi-system-partition", "asahi,efi-system-partition")
 RUNNING_BUNDLES = ("/lib/firmware/vendor/apple", "/run/aurora-firmware/vendorfw/apple")
 DCRT_PATH = "/" + "/".join(DCRT)
 
@@ -46,9 +48,7 @@ def unique(items, label):
     return items[0]
 
 
-def internal_isc(rows, chosen):
-    """The bootloader names the ESP. Require its physical internal NVMe
-    parent and the unique iBoot System Container on that same disk."""
+def esp_identity(chosen):
     try:
         esp = uuid.UUID(bytes=chosen) if len(chosen) == 16 else uuid.UUID(
             chosen.rstrip(b"\0").decode("ascii"))
@@ -56,6 +56,30 @@ def internal_isc(rows, chosen):
         raise Refused("invalid boot partition identity") from None
     if not esp.int:
         raise Refused("missing boot partition identity")
+    return esp
+
+
+def chosen_esp():
+    """The ESP property the bootloader left in /chosen. A name that is
+    absent, unreadable or malformed does not hide the next one."""
+    refusal = Refused("missing boot partition identity")
+    for name in CHOSEN_ESP:
+        try:
+            chosen = (CHOSEN / name).read_bytes()
+            esp_identity(chosen)
+        except OSError:
+            continue
+        except Refused as e:
+            refusal = e
+            continue
+        return chosen
+    raise refusal
+
+
+def internal_isc(rows, chosen):
+    """The bootloader names the ESP. Require its physical internal NVMe
+    parent and the unique iBoot System Container on that same disk."""
+    esp = esp_identity(chosen)
     boot = unique([r for r in rows if (r.get("partuuid") or "").lower() == str(esp)],
                   "boot partition")
     parent = boot.get("pkname") or ""
@@ -84,7 +108,7 @@ def verify_internal(device, sys_block=pathlib.Path("/sys/class/block")):
 
 def live_partition():
     rows = json.loads(read_command("lsblk", "-Jlp", "-o", "NAME,PKNAME,PARTTYPE,PARTUUID"))
-    device, partuuid = internal_isc(rows["blockdevices"], CHOSEN_ESP.read_bytes())
+    device, partuuid = internal_isc(rows["blockdevices"], chosen_esp())
     verify_internal(device)
     return device, partuuid
 

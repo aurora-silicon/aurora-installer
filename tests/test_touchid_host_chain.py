@@ -5,7 +5,9 @@ The certificates are built here (or by a throwaway openssl test CA) with the
 chain's subject and issuer names. No Apple-issued certificate is used.
 """
 import base64
+import errno
 import importlib.util
+import json
 import os
 import pathlib
 import plistlib
@@ -297,6 +299,106 @@ class CollectionTest(unittest.TestCase):
             self.assertEqual(thc.scan_tree(os.path.join(d, "missing")), (None, 0))
             self.assertEqual(self.load(vol), [chain()])
 
+    def test_unreadable_entries_are_counted_not_raised(self):
+        class Damaged(object):
+            # A regular file whose read fails.
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def read(self, n):
+                raise OSError(errno.EIO, "read failed")
+
+        with tempfile.TemporaryDirectory() as d:
+            vol = os.path.join(d, "vol")
+            os.makedirs(vol)
+            pathlib.Path(vol, "a.bin").write_bytes(b"damaged")
+            pathlib.Path(vol, "b.der").write_bytes(chain())
+            real_fstat, real_fdopen, real_lstat = os.fstat, os.fdopen, os.lstat
+            damaged = os.stat(os.path.join(vol, "a.bin")).st_ino
+
+            def fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == damaged:
+                    raise OSError(errno.EIO, "fstat failed")
+                return st
+
+            def fdopen(fd, *args):
+                f = real_fdopen(fd, *args)
+                return Damaged(f) if real_fstat(fd).st_ino == damaged else f
+
+            def lstat(path, *args, **kwargs):
+                if path == vol:
+                    raise PermissionError(errno.EACCES, "lstat failed")
+                return real_lstat(path, *args, **kwargs)
+
+            # One file fails after it opened: the rest of the volume is still read.
+            with mock.patch.object(thc.os, "fstat", side_effect=fstat):
+                self.assertEqual(thc.scan_tree(vol), (chain(), 1))
+            with mock.patch.object(thc.os, "fdopen", side_effect=fdopen):
+                self.assertEqual(thc.scan_tree(vol), (chain(), 1))
+            # A root that cannot be examined is one unreadable entry, not an error.
+            with mock.patch.object(thc.os, "lstat", side_effect=lstat):
+                self.assertEqual(thc.scan_tree(vol), (None, 1))
+                self.assertEqual(self.load(vol), [])
+            # Any other read failure leaves the chain out as well.
+            with mock.patch.object(thc, "scan_tree", side_effect=OSError(errno.EIO, "failed")):
+                self.assertEqual(self.load(vol), [])
+
+    def test_fdopen_failure_closes_descriptor_and_counts_once(self):
+        real_open, real_fdopen, real_fstat = os.open, os.fdopen, os.fstat
+
+        with tempfile.TemporaryDirectory() as d:
+            solo = os.path.join(d, "solo")
+            os.makedirs(solo)
+            pathlib.Path(solo, "a.bin").write_bytes(b"damaged")
+            opened = []
+
+            def open_solo(path, *args, **kwargs):
+                fd = real_open(path, *args, **kwargs)
+                opened.append(fd)
+                return fd
+
+            def fdopen_solo(fd, *args, **kwargs):
+                raise OSError(errno.EISDIR, "is a directory")
+
+            try:
+                with mock.patch.object(thc.os, "open", side_effect=open_solo), \
+                        mock.patch.object(thc.os, "fdopen", side_effect=fdopen_solo):
+                    self.assertEqual(thc.scan_tree(solo), (None, 1))
+                self.assertEqual(len(opened), 1)
+                with self.assertRaises(OSError) as cm:
+                    os.fstat(opened[0])
+                self.assertEqual(cm.exception.errno, errno.EBADF)
+            finally:
+                for fd in opened:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            vol = os.path.join(d, "vol")
+            os.makedirs(vol)
+            pathlib.Path(vol, "a.bin").write_bytes(b"damaged")
+            pathlib.Path(vol, "b.der").write_bytes(chain())
+            damaged = os.stat(os.path.join(vol, "a.bin")).st_ino
+
+            def fdopen_damaged(fd, *args, **kwargs):
+                if real_fstat(fd).st_ino == damaged:
+                    raise OSError(errno.EISDIR, "is a directory")
+                return real_fdopen(fd, *args, **kwargs)
+
+            with mock.patch.object(thc.os, "fdopen", side_effect=fdopen_damaged):
+                self.assertEqual(thc.scan_tree(vol), (chain(), 1))
+
     @staticmethod
     def load(root):
         col = thc.TouchIDHostChainFWCollection.__new__(thc.TouchIDHostChainFWCollection)
@@ -377,6 +479,41 @@ class ToolTest(unittest.TestCase):
         for chosen in (str(self.esp).upper().encode() + b"\0", self.esp.bytes):
             self.assertEqual(tool.internal_isc(rows, chosen),
                              (self.isc["name"], self.isc["partuuid"]))
+
+    def test_boot_partition_name_prefers_aurora_and_keeps_the_legacy_alias(self):
+        legacy = uuid.uuid4()
+        rows = {"blockdevices": [self.boot, self.isc]}
+        with tempfile.TemporaryDirectory() as d:
+            chosen = pathlib.Path(d)
+            aurora = chosen / "aurora,efi-system-partition"
+            asahi = chosen / "asahi,efi-system-partition"
+            with mock.patch.object(tool, "CHOSEN", chosen), \
+                    mock.patch.object(tool, "read_command",
+                                      return_value=json.dumps(rows).encode()), \
+                    mock.patch.object(tool, "verify_internal"):
+                # Neither name: a refusal with a reason, not a missing file.
+                with self.assertRaises(tool.Refused):
+                    tool.live_partition()
+                # The current name alone is enough.
+                aurora.write_bytes(str(self.esp).encode() + b"\0")
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # It wins over the alias when both are there.
+                asahi.write_bytes(str(legacy).encode() + b"\0")
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # A malformed current name does not hide a usable alias.
+                aurora.write_bytes(b"not-a-uuid\0")
+                asahi.write_bytes(self.esp.bytes)
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                # The alias alone still works.
+                aurora.unlink()
+                self.assertEqual(tool.live_partition(),
+                                 (self.isc["name"], self.isc["partuuid"]))
+                asahi.write_bytes(b"not-a-uuid\0")
+                with self.assertRaises(tool.Refused):
+                    tool.live_partition()
 
     def test_internal_controller_and_device_number(self):
         with tempfile.TemporaryDirectory() as directory:
