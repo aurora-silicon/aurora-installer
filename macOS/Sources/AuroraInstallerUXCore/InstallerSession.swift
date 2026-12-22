@@ -300,10 +300,12 @@
         && environment.helperStatus.isReady
     }
 
+    /// Doesn't ask whether this Mac may install: after a restart it hasn't been
+    /// inspected yet, which counts as blocked. A saved job exists only on a Mac
+    /// that passed that check, and resuming it checks the Mac again.
     public var canStartHelperToResume: Bool {
       guard case .failed = phase else { return false }
-      return helperResumeAvailable && !isBusy && !isExecuting && !environment.installationBlocked
-        && credentialSheet.context == nil
+      return helperResumeAvailable && !isBusy && !isExecuting && credentialSheet.context == nil
     }
 
     public var canStartOver: Bool {
@@ -1159,7 +1161,7 @@
           return
         }
       case .startHelperToResume:
-        guard helperResumeAvailable, !isBusy, !environment.installationBlocked else {
+        guard helperResumeAvailable, !isBusy else {
           dismissCredentials()
           return
         }

@@ -1351,6 +1351,25 @@
       XCTAssertFalse(resumedFailure.remedy?.contains("password you used before") == true)
     }
 
+    func testPostRebootHelperCanStartBeforeThisMacIsInspected() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+      // The live environment reports blocked until something inspects the Mac.
+      environment.installationBlocked = true
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      XCTAssertTrue(session.canStartHelperToResume)
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner"])
+      XCTAssertEqual(environment.resumeCount, 1)
+    }
+
     func testPostRebootPendingInstallationOffersReenableWhenHelperIsSwitchedOff() async throws {
       let environment = MockInstallerEnvironment()
       environment.pendingInstallation = true
