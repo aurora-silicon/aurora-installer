@@ -1134,7 +1134,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // inspected again): say so once, as information, before the transfer
     // reports that it was cancelled.
     switch prefetch.currentState() {
-    case .downloading, .paused, .waitingForUnmeteredNetwork, .verifying:
+    case .downloading, .paused, .waitingForNetwork, .verifying:
       if let payload {
         InstallerLog.progress(
           "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",

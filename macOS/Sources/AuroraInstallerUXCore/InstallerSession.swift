@@ -268,7 +268,7 @@
         return false
       }
       switch prefetchState {
-      case .failed, .cancelled, .waitingForUnmeteredNetwork, .paused:
+      case .failed, .cancelled, .waitingForNetwork, .paused:
         return false
       case .idle, .downloading, .verifying, .verified:
         return true

@@ -2276,24 +2276,45 @@
       await gate.release()
 
       for blockedState in [
-        PayloadPrefetchState.waitingForUnmeteredNetwork,
+        PayloadPrefetchState.waitingForNetwork,
         PayloadPrefetchState.paused(completed: 1024, total: 4096),
       ] {
-        let meteredEnv = MockInstallerEnvironment()
-        meteredEnv.payloadPrefetchRequired = true
-        meteredEnv.supportsParallelPayloadDownload = true
-        meteredEnv.initialPrefetchState = blockedState
-        let meteredGate = OperationGate()
-        meteredEnv.prefetchGate = meteredGate
-        let meteredSession = InstallerSession(environment: meteredEnv)
-        await meteredSession.inspect()
-        await meteredSession.continueToPlan()
-        meteredSession.continueToPlanReview()
-        await meteredGate.waitUntilEntered()
-        XCTAssertEqual(meteredSession.prefetchState, blockedState)
-        XCTAssertFalse(meteredSession.canStartWithCurrentPrefetch(for: meteredEnv.plan))
-        await meteredGate.release()
+        let offlineEnv = MockInstallerEnvironment()
+        offlineEnv.payloadPrefetchRequired = true
+        offlineEnv.supportsParallelPayloadDownload = true
+        offlineEnv.initialPrefetchState = blockedState
+        let offlineGate = OperationGate()
+        offlineEnv.prefetchGate = offlineGate
+        let offlineSession = InstallerSession(environment: offlineEnv)
+        await offlineSession.inspect()
+        await offlineSession.continueToPlan()
+        offlineSession.continueToPlanReview()
+        await offlineGate.waitUntilEntered()
+        XCTAssertEqual(offlineSession.prefetchState, blockedState)
+        XCTAssertFalse(offlineSession.canStartWithCurrentPrefetch(for: offlineEnv.plan))
+        await offlineGate.release()
       }
+
+      let hotspotEnv = MockInstallerEnvironment()
+      hotspotEnv.payloadPrefetchRequired = true
+      hotspotEnv.supportsParallelPayloadDownload = true
+      hotspotEnv.initialPrefetchState = .downloading(
+        completed: 1024, total: 4096, metered: true)
+      let hotspotGate = OperationGate()
+      hotspotEnv.prefetchGate = hotspotGate
+      let hotspotSession = InstallerSession(environment: hotspotEnv)
+      await hotspotSession.inspect()
+      await hotspotSession.continueToPlan()
+      hotspotSession.continueToPlanReview()
+      await hotspotGate.waitUntilEntered()
+      XCTAssertEqual(
+        hotspotSession.prefetchState,
+        .downloading(completed: 1024, total: 4096, metered: true))
+      XCTAssertTrue(hotspotSession.canStartWithCurrentPrefetch(for: hotspotEnv.plan))
+      hotspotSession.setAcknowledged(true)
+      hotspotSession.approve()
+      XCTAssertTrue(hotspotSession.canStartInstallation)
+      await hotspotGate.release()
     }
   }
 
