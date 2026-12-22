@@ -89,7 +89,7 @@
       }
       if let manifestSHA256 {
         guard SHA256Digest(hashing: manifest).rawValue == manifestSHA256 else {
-          throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: stubChoice.build)
+          throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: buildNumber)
         }
       }
       guard let pin else { return }

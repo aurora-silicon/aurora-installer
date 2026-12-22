@@ -47,7 +47,7 @@
     func testWithoutItsReleaseTheTargetIsNotCarriedAndCannotBePrepared() throws {
       let resources = try makeResources()
       defer { try? FileManager.default.removeItem(at: resources) }
-      XCTAssertFalse(carries(.omarchy, resources, key))
+      XCTAssertFalse(LiveInstallerEnvironment.carriesRelease(for: .omarchy, resources: resources))
       XCTAssertFalse(LiveInstallerEnvironment.carriesRelease(for: .omarchy, resources: nil))
       XCTAssertThrowsError(
         try LiveInstallerEnvironment.releaseConfiguration(
