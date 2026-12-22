@@ -1085,7 +1085,7 @@ def shrink(plan, root):
                       f"`sfdisk -l {plan['disk']}` before restarting.")
 
 
-def completed_claim(done, esp_uuid):
+def completed_claim(done, esp_uuid, store_uuid):
     """All claim writers retain the removal record and add the claimed
     partition. Older claims have no layout. A one-root claimedSize is the
     space added, so it need not equal today's partition size."""
@@ -1104,7 +1104,8 @@ def completed_claim(done, esp_uuid):
                                          "removedPartitionUUID", "claimedPartitionUUID")]
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
-    return ids[0] == esp_uuid and len(set(ids)) == len(ids)
+    return (ids[0] == esp_uuid and (store_uuid is None or ids[1] == store_uuid)
+            and len(set(ids)) == len(ids))
 
 
 def unique_fields(pairs):
@@ -1117,7 +1118,7 @@ def unique_fields(pairs):
 REMOVAL_JOURNAL = "/Aurora/Recovery/State/whole-disk-removal.json"
 
 
-def require_recovery_idle(own, chosen):
+def require_recovery_idle(own, chosen, parts, sector):
     """Recovery journals the removal on System *before* deleting the APFS
     container. The Linux marker may not have reached the ESP yet."""
     try:
@@ -1157,11 +1158,22 @@ def require_recovery_idle(own, chosen):
                           "free space intact.")
         if record.get("phase") != "complete":
             raise ValueError
+        # Linux may have moved the retained partitions since completion.
+        # Check the original extent, not today's free space.
+        removed = wd.norm(record["removedPartitionUUID"])
+        wd.norm(record["removedContainerUUID"])
+        start, size = record["removedOffset"], record["removedSize"]
+        offset, length = record["freeOffset"], record["freeSize"]
+        if (any(type(v) is not int or v % sector for v in (start, size, offset, length))
+                or not 0 < offset <= start < start + size <= offset + length
+                or offset + length > max(p["start"] + p["size"] for p in parts)
+                or any(p["uuid"] == removed for p in parts)):
+            raise ValueError
     except (apfs_ro.ApfsError, OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
         raise Refusal("Cannot confirm the macOS removal journal on this installation's System volume.") from None
 
 
-def whole_disk_reservation(esp, esp_uuid):
+def whole_disk_reservation(esp, esp_uuid, store_uuid=None):
     """A free extent may still belong to a whole-disk migration. Only the
     completed claim remains on the ESP after the last grow and restart."""
 
@@ -1179,7 +1191,7 @@ def whole_disk_reservation(esp, esp_uuid):
             if stat.S_ISREG(mode):
                 with open(path, encoding="utf-8") as f:
                     done = json.load(f, object_pairs_hook=unique_fields)
-                if completed_claim(done, esp_uuid):
+                if completed_claim(done, esp_uuid, store_uuid):
                     continue
         except (OSError, ValueError, RecursionError):
             pass
@@ -1187,19 +1199,23 @@ def whole_disk_reservation(esp, esp_uuid):
     return None
 
 
-def unreserved_esp(a, chosen, own):
+def unreserved_esp(a, chosen, own, parts, sector):
     esp = a.esp or wd.esp_mount(chosen["esp"])
-    problem = whole_disk_reservation(esp, chosen["esp"])
+    problem = whole_disk_reservation(esp, chosen["esp"], own["uuid"])
     if problem:
         raise Refusal(problem)
-    require_recovery_idle(own, chosen)
+    require_recovery_idle(own, chosen, parts, sector)
     return esp
 
 
 def cmd_apply(a):
     chosen, plan = build(a)
     own = next(p for p in plan["partitions"] if p["uuid"] == plan["own"])
-    unreserved_esp(a, chosen, own)
+
+    def check_space():
+        return unreserved_esp(a, chosen, own, plan["partitions"], plan["sector"])
+
+    check_space()
     print(plan_text(plan))
     if a.dry_run:
         print("\nDry run: nothing was changed.")
@@ -1217,14 +1233,14 @@ def cmd_apply(a):
                       "again.")
     # An ESP journal can change without changing the GPT or plan digest.
     if plan["shrink"]:
-        unreserved_esp(a, chosen, own)
+        check_space()
         print(f"Shrinking {plan['shrink']['node']} ...")
         shrink(plan, a.root)
     after = wd.read_gpt(plan["disk"])
     have = [(p["uuid"], p["start"], p["size"]) for p in after["parts"]]
     if have != [(p["uuid"], p["start"], p["size"]) for p in plan["partitions"]]:
         raise Refusal(f"The partition table isn't as planned; check `sfdisk -l {plan['disk']}`.")
-    esp = unreserved_esp(a, chosen, own)
+    esp = check_space()
     plan["created"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     d = os.path.join(esp, REQUEST_DIR)
     wd.write_atomic(os.path.join(d, "request.json"), plan)
@@ -1289,13 +1305,14 @@ def cmd_cancel(a):
     try:
         crypt = root_crypt(a.root)
         rp, free = regrow_plan(gpt, a.root, crypt=crypt)
+        if a.regrow or free >= GIB:
+            own = wd.classify(gpt, chosen)["own"]
+            esp = unreserved_esp(a, chosen, own, gpt["parts"], gpt["sector"])
     except Refusal:
         if a.regrow:
             raise
         return 0  # the request is gone; the grow hint just doesn't apply here
     if a.regrow:
-        own = wd.classify(gpt, chosen)["own"]
-        esp = unreserved_esp(a, chosen, own)
         withdraw_request(esp, a.dry_run)
     if free < GIB:
         # An encrypted root whose partition was grown before the last restart:
@@ -1304,10 +1321,6 @@ def cmd_cancel(a):
             return grow_fs(rp, rp["size"], crypt, a.root)
         return 0
     if not a.regrow:
-        try:
-            require_recovery_idle(wd.classify(gpt, chosen)["own"], chosen)
-        except Refusal:
-            return 0  # cancellation succeeded, but regrowing might be unsafe
         print(f"{gb(free)} after the root partition {rp['node']} is free; `aurora-restore cancel "
               "--regrow` gives it back to Linux.")
         return 0

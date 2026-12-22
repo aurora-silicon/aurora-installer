@@ -1073,6 +1073,8 @@ class WholeDiskReservations(unittest.TestCase):
     ESP = "00000000-0000-4000-8000-000000000004"
     CLAIM = {"schema": 1, "phase": "claimed", "espUUID": ESP,
              "removedPartitionUUID": "00000000-0000-4000-8000-000000000002",
+             "removedContainerUUID": "00000000-0000-4000-8000-000000000022",
+             "removedOffset": GIB, "removedSize": 79 * GIB,
              "installationStoreUUID": "00000000-0000-4000-8000-000000000003",
              "freeOffset": GIB, "freeSize": 80 * GIB,
              "claimedPartitionUUID": "00000000-0000-4000-8000-000000000006",
@@ -1086,12 +1088,13 @@ class WholeDiskReservations(unittest.TestCase):
                     "start": GIB, "size": GIB}
         with open(self.own["node"], "wb") as f:
             f.write(fx.container(fx.STUB_VOLUMES, empty_system_tree=True))
-        self.plan = {"digest": "example", "disk": "test-disk", "partitions": [self.own],
+        self.parts = [self.own, {"uuid": self.ESP, "start": 100 * GIB, "size": GIB}]
+        self.plan = {"digest": "example", "disk": "test-disk", "partitions": self.parts, "sector": 4096,
                      "own": self.own["uuid"],
                      "shrink": {"node": "test-disk6"}, "installer": SMALL}
         self.enterContext(mock.patch.object(ar, "build", return_value=(self.chosen, self.plan)))
         self.enterContext(mock.patch.object(wd, "read_chosen", return_value=self.chosen))
-        self.enterContext(mock.patch.object(wd, "read_gpt", return_value={"parts": [self.own], "sector": 4096}))
+        self.enterContext(mock.patch.object(wd, "read_gpt", return_value={"parts": self.parts, "sector": 4096}))
         self.enterContext(mock.patch.object(wd, "classify", return_value={"own": self.own}))
         self.enterContext(mock.patch.object(ar, "root_crypt", return_value=None))
         root = {"node": "test-disk6", "start": GIB, "size": GIB}
@@ -1139,6 +1142,7 @@ class WholeDiskReservations(unittest.TestCase):
                     '{"phase":"moving",' + data[1:],
                     *(json.dumps(dict(self.CLAIM, **change)) for change in (
                         {"schema": True}, {"espUUID": self.CLAIM["claimedPartitionUUID"]},
+                        {"installationStoreUUID": self.CLAIM["removedContainerUUID"]},
                         {"claimedSize": 0}, {"pendingVerify": {}}, {"pendingESP": {}},
                         {"claimedPartitionUUID": self.ESP}, {"layout": "unknown"},
                         {"removedPartitionUUID": None}, {"installationStoreUUID": self.ESP},
@@ -1276,6 +1280,18 @@ class WholeDiskReservations(unittest.TestCase):
                 self.assertEqual(self.cli("cancel", "--regrow"), 2)
                 self.assertEqual(self.cli("cancel"), 0)
                 self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_completed_removal_has_an_original_extent_and_the_partition_is_gone(self):
+        done = dict(self.CLAIM, phase="complete")
+        for change in ({"removedOffset": False}, {"removedSize": -4096},
+                       {"removedSize": 1}, {"freeSize": 60 * GIB}, {"freeSize": 120 * GIB},
+                       {"freeOffset": 2 * GIB}, {"removedContainerUUID": "invalid"}):
+            with self.subTest(change=change), self.journal(json.dumps(dict(done, **change)).encode()):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+                self.assertEqual(self.cli("cancel", "--regrow"), 2)
+        self.parts.insert(1, {"uuid": done["removedPartitionUUID"], "start": GIB, "size": 79 * GIB})
+        with self.journal(json.dumps(done).encode()):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
 
     def test_only_missing_paths_mean_no_journal(self):
         self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
