@@ -197,7 +197,7 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
+    VStack(alignment: .leading, spacing: Space.s) {
       Text(Copy.title)
         .font(Font.largeTitle.weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
