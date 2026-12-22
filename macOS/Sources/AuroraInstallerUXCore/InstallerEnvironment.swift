@@ -433,6 +433,14 @@
       return date.timeIntervalSince(makingRoomStartedAt)
         > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
+
+    /// The note under the steps while macOS makes room on the disk, from the
+    /// moment the step starts; nil during every other step.
+    public func resizeNote(at date: Date) -> String? {
+      guard isMakingRoomOnDisk else { return nil }
+      return showsResizeSlowReassurance(at: date)
+        ? PlainLanguage.installResizeSlowReassurance : PlainLanguage.installResizePauseNote
+    }
   }
 
   public struct RecoveryStep: Equatable, Sendable, Identifiable {
@@ -540,6 +548,9 @@
     /// Stages this release's Stage 1 for an existing installation, which
     /// Recovery then enrolls. Linux and its partitions stay as they are.
     case updateBootLoader
+    /// Starts the in-memory session helper after a reboot so a saved
+    /// installation can be loaded and resumed.
+    case startHelperToResume
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {
@@ -627,6 +638,7 @@
   public enum InstallerRestorationResult: Sendable {
     case completed(CompletionDisplay)
     case requiresRecoveryAuthorization
+    case requiresRecoveryRetry(EngineXPCSubmissionError)
     case failedBeforeDiskChanges(EngineXPCSubmissionError)
   }
 
@@ -755,6 +767,16 @@
       statusDetail: @escaping @Sendable (String?) -> Void
     ) async throws -> CompletionDisplay
 
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay
+
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
     var engineSupported: Bool { get }
@@ -791,6 +813,14 @@
     /// The channel a Reset or boot loader update of this installation reads
     /// (`nil` source: the only one there is); `nil` when unknown here.
     func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel?
+    /// What an install report would say about this Mac and the planned
+    /// release; `nil` offers no report. Reading it sends nothing.
+    func installStatsFacts() -> InstallStatsFacts?
+    /// The answer the installed system finds, so it doesn't ask again: `nil`
+    /// leaves the question to it.
+    func handOverInstallStatsChoice(_ shares: Bool?)
+    /// Sends one report the person chose to share. Failure is silent.
+    func sendInstallStats(_ body: Data) async
   }
 
   extension InstallerEnvironment {
@@ -818,6 +848,20 @@
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
         journal: journal, preparation: preparation)
     }
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode _: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal, preparation: preparation, statusDetail: statusDetail)
+    }
+
     /// Environments without live status detail report none.
     public func resumeInstallation(
       journal: @escaping @Sendable (Data) -> Void,
@@ -904,5 +948,8 @@
       ReleaseChannelReport(availability: await channelAvailability())
     }
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
+    public func installStatsFacts() -> InstallStatsFacts? { nil }
+    public func handOverInstallStatsChoice(_ shares: Bool?) {}
+    public func sendInstallStats(_ body: Data) async {}
   }
 #endif
