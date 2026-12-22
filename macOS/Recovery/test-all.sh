@@ -56,7 +56,7 @@ compile_run restore-image-stub-files -target "$(uname -m)-apple-macos13.0" "${ar
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Tools/RestoreImageKeyTool.swift -o "$out/aurora-restore-key"
 Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
 compile_run fresh-whole-disk Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Tests/FreshWholeDiskCheck.swift
-compile_run fresh-whole-disk-gate Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift
+compile_run fresh-whole-disk-gate Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift
 compile_run fresh-first-owner Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tests/FreshFirstOwnerCheck.swift
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift \
   Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift \

@@ -101,13 +101,16 @@ import Foundation
         ] as [String: Any]
       }
     }
-    let containers: [[String: Any]] = [iscContainer, macOS, sfrContainer].map { c in
+    var containers = [[String: Any]]()
+    for (container, part) in [
+      (iscContainer, isc), (macOS, macOSPart), (sfrContainer, sfr),
+    ] {
       let object: [String: Any] = [
-        "APFSContainerUUID": c.uuid, "ContainerReference": c.reference,
-        "PhysicalStores": [["DeviceIdentifier": c.storeUUID] as [String: Any]],
-        "Volumes": volumes(c),
+        "APFSContainerUUID": container.uuid, "ContainerReference": container.reference,
+        "PhysicalStores": [["DeviceIdentifier": part.identifier] as [String: Any]],
+        "Volumes": volumes(container),
       ]
-      return object
+      containers.append(object)
     }
     let apfsObject: [String: Any] = ["Containers": containers]
     let apfs = try plist("apfs.plist", apfsObject)

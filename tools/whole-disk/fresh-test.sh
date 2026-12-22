@@ -38,7 +38,7 @@ set -e
 s="Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
 e=Sources/EnrollmentGate.swift
 swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check && /out/fresh-check
-swiftc $s Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check && /out/fresh-gate-check
+swiftc $s $e Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check && /out/fresh-gate-check
 swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check && /out/removal-check
 swiftc -O -parse-as-library -static-stdlib $s Tools/FreshWholeDiskTool.swift -o /out/fresh-whole-disk-tool
 clang -c -O1 -Wall -Wextra -Werror Tests/Linux/shim.c -o /out/startup-shim.o
