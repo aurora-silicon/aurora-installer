@@ -671,7 +671,7 @@ enum FreshWholeDiskInstall {
     var digest = FreshWholeDiskSHA256()
     var received: UInt64 = 0
     while true {
-      let data = try freshAutoreleasePool { input.readData(ofLength: chunk) }
+      let data = freshAutoreleasePool { input.readData(ofLength: chunk) }
       if data.isEmpty { break }
       received += UInt64(data.count)
       guard received <= image.size else {

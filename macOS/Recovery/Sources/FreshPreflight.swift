@@ -21,7 +21,8 @@ enum FreshPreflight {
     let lexical = URL(fileURLWithPath: path).standardizedFileURL.path
     let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     let mountLexical = URL(fileURLWithPath: mount).standardizedFileURL.path
-    let mountResolved = URL(fileURLWithPath: mount).resolvingSymlinksInPath().standardizedFileURL.path
+    let mountResolved = URL(fileURLWithPath: mount).resolvingSymlinksInPath()
+      .standardizedFileURL.path
     func inside(_ candidate: String, _ root: String) -> Bool {
       candidate == root || candidate.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
@@ -97,7 +98,8 @@ enum FreshPreflight {
       uniqueKeysWithValues: payload.directory.entries.map { ($0.name, $0) })
     func memberBytes(_ name: String?) throws -> UInt64 {
       guard let name, let entry = entries[name], !entry.isDirectory, entry.size >= 0 else {
-        throw refuse("The payload is missing a file needed for its space check. Nothing was changed.")
+        throw refuse(
+          "The payload is missing a file needed for its space check. Nothing was changed.")
       }
       return UInt64(entry.size)
     }
@@ -153,7 +155,8 @@ enum FreshPreflight {
     let appBytes = try sum(
       try plan.appFiles.map { try memberBytes($0.member) }, "startup container")
     let installDataBytes = try sum(Array(installData.values), "startup container")
-    let startupSystemBytes = UInt64(FreshStartupSystemFiles.launcher().count)
+    let startupSystemBytes =
+      UInt64(FreshStartupSystemFiles.launcher().count)
       + UInt64((try? FreshStartupSystemFiles.marker())?.count ?? 0)
     let startupNeed = try sum(
       [

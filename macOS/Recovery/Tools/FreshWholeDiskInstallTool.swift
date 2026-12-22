@@ -145,8 +145,7 @@ import Foundation
             requestPath, journal, tools.diskutil, tools.newfsMSDOS, tools.curl, tools.nvram,
             tools.bputil, tools.systemProfiler, tools.mount,
           ]
-          if let startupPath { paths.append(startupPath) }
-          if let payloadPath { paths.append(payloadPath) }
+          paths.append(contentsOf: [startupPath, payloadPath])
           if let releaseKeyPath { paths.append(releaseKeyPath) }
           if let archiveKeyPath { paths.append(archiveKeyPath) }
           if let vendorDirectory { paths.append(vendorDirectory) }
