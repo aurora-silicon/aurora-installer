@@ -122,6 +122,56 @@
       }
     }
 
+    func testReplacedRootNeverAbsorbsNonLinuxPartitions() throws {
+      let disk = try fixture(AuroraDistribution.steamos.title)
+      let stub = try XCTUnwrap(disk.snapshot.partitions.first { $0.identifier == "disk0s4" })
+      let esp = try XCTUnwrap(disk.snapshot.partitions.first { $0.identifier == "disk0s5" })
+      let root = try XCTUnwrap(disk.snapshot.partitions.first { $0.identifier == "disk0s7" })
+      let piece: UInt64 = 4 << 30
+      for nonLinuxType in ["Apple_APFS", "EFI"] {
+        // A non-Linux partition after Root is never absorbed, even if listed.
+        var trailing = disk.snapshot
+        trailing.partitions.removeAll { $0.identifier == "disk0s7" }
+        let linuxPart = RemovalPartition(
+          identifier: "disk0s10", uuid: UUID().uuidString, type: "Linux Filesystem",
+          offset: root.offset, size: piece, name: "")
+        let foreignPart = RemovalPartition(
+          identifier: "disk0s11", uuid: UUID().uuidString, type: nonLinuxType,
+          offset: root.offset + piece, size: piece, name: "")
+        trailing.partitions = (trailing.partitions + [linuxPart, foreignPart]).sorted {
+          $0.offset < $1.offset
+        }
+        let trailingJSON = try JSONSerialization.data(
+          withJSONObject: [
+            "schema": 1, "root": root.uuid, "partitions": [linuxPart.uuid, foreignPart.uuid],
+          ] as [String: Any])
+        var trailingDisk = NativeCollectedDisk(snapshot: trailing, containers: disk.containers)
+        trailingDisk.replacedRoots[esp.uuid.uppercased()] = try XCTUnwrap(
+          RemovalReplacedRoot(json: trailingJSON))
+        XCTAssertEqual(
+          try NativeKnownInstallations.recognize(trailingDisk).map(\.lengthBytes),
+          [root.offset + piece - stub.offset], nonLinuxType)
+
+        // A non-Linux partition directly after Boot is never accepted as Root.
+        var replaced = disk.snapshot
+        replaced.partitions.removeAll { $0.identifier == "disk0s7" }
+        let foreignFirst = RemovalPartition(
+          identifier: "disk0s10", uuid: UUID().uuidString, type: nonLinuxType,
+          offset: root.offset, size: piece, name: "")
+        replaced.partitions = (replaced.partitions + [foreignFirst]).sorted {
+          $0.offset < $1.offset
+        }
+        let firstJSON = try JSONSerialization.data(
+          withJSONObject: [
+            "schema": 1, "root": root.uuid, "partitions": [foreignFirst.uuid],
+          ] as [String: Any])
+        var firstDisk = NativeCollectedDisk(snapshot: replaced, containers: disk.containers)
+        firstDisk.replacedRoots[esp.uuid.uppercased()] = try XCTUnwrap(
+          RemovalReplacedRoot(json: firstJSON))
+        XCTAssertTrue(try NativeKnownInstallations.recognize(firstDisk).isEmpty, nonLinuxType)
+      }
+    }
+
     func testNormalMacOSUnrelatedLinuxAndIncompleteLayoutsDoNotMatch() throws {
       for disk in [
         try fixture("Macintosh HD"), try fixture("Fedora Aurora Remix", stub: false),

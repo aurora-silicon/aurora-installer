@@ -180,7 +180,7 @@
         let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
         Set(object.keys) == ["schema", "root", "partitions"],
         let schema = object["schema"] as? NSNumber, CFGetTypeID(schema) == CFNumberGetTypeID(),
-        schema.intValue == 1,
+        !CFNumberIsFloatType(schema), schema.intValue == 1,
         let root = (object["root"] as? String).flatMap(UUID.init(uuidString:)),
         let raw = object["partitions"] as? [String], !raw.isEmpty,
         raw.count <= RemovalLayout.maximumMembers - 3

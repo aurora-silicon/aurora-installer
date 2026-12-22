@@ -458,6 +458,7 @@
       XCTAssertEqual(valid.partitions, [part])
       let invalid: [Any] = [
         ["schema": true, "root": root, "partitions": [part]] as [String: Any],
+        ["schema": 1.5, "root": root, "partitions": [part]] as [String: Any],
         ["schema": 2, "root": root, "partitions": [part]] as [String: Any],
         ["schema": 1, "root": root, "partitions": [part], "extra": 1] as [String: Any],
         ["schema": 1, "root": root, "partitions": [String]()] as [String: Any],

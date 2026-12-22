@@ -55,18 +55,15 @@
         let systems = container.systems.filter { $0.stub && recognizedTitles.contains($0.label) }
         guard !systems.isEmpty else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
-        let replaced =
-          members.count == 4
-          ? replacedRoot(rows, after: index + 2, disk.replacedRoots[members[1].uuid.uppercased()])
-          : nil
         guard members.count == 4, members[1].type == "EFI",
-          members[2].type == "Linux Filesystem",
-          replaced != nil || members[3].type == "Linux Filesystem",
+          members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem",
           systems.contains(where: { members[1].name == espLabel(for: $0.label) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }
           continue
         }
+        let replaced = replacedRoot(
+          rows, after: index + 2, disk.replacedRoots[members[1].uuid.uppercased()])
         // The installation ends with Root, or with the partitions its ESP
         // records in Root's place. A Linux partition right after it proves
         // nothing: an install that shrank macOS always ends where the next
@@ -91,6 +88,7 @@
       let next = rows.dropFirst(boot + 1).prefix(record.partitions.count)
       let parts = next.compactMap(\.partition)
       guard parts.count == record.partitions.count,
+        parts.allSatisfy({ $0.type == "Linux Filesystem" }),
         Set(parts.map { $0.uuid.uppercased() }) == Set(record.partitions.map { $0.uppercased() })
       else { return nil }
       return parts
