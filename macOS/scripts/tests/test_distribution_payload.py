@@ -766,6 +766,27 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['name'], 'Aurora, based on Ubuntu 26.04 (minimal)')
         self.assertEqual(metadata['layout_kind'], 'ubuntu-btrfs-v1')
 
+    def test_gentoo_requires_its_layout_and_shows_the_aurora_mark(self):
+        for layout in ('alarm-btrfs-v1', 'debian-btrfs-v1', 'gentoo-ext4-v1'):
+            self.image.update(installation_profile='gentoo-gnome', layout_kind=layout)
+            (self.bundle / 'image.json').write_text(json.dumps(self.image))
+            with self.assertRaisesRegex(ValueError, 'incompatible filesystem layout'):
+                payload.assemble(self.bundle, self.app, self.root / layout, release_id='fixture')
+        self.image.update(installation_profile='gentoo-hyprland', layout_kind='gentoo-btrfs-v1')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        with self.assertRaisesRegex(ValueError, 'unknown installation profile'):
+            payload.assemble(self.bundle, self.app, self.root / 'gentoo-hyprland', release_id='fixture')
+        self.image.update(installation_profile='gentoo-gnome', layout_kind='gentoo-btrfs-v1')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'gentoo-gnome'
+        payload.assemble(self.bundle, self.app, output, release_id='fixture')
+        metadata = json.loads((output / 'installer-data-gentoo-gnome.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['default_os_name'], 'Aurora, based on Gentoo')
+        self.assertEqual(metadata['name'], 'Aurora, based on Gentoo (gnome)')
+        self.assertEqual(metadata['layout_kind'], 'gentoo-btrfs-v1')
+        with zipfile.ZipFile(output / metadata['package']) as archive:
+            self.assertEqual(archive.read(metadata['icon']), payload.AURORA_ICON.read_bytes())
+
     def test_resume_rejects_an_icon_from_another_distribution(self):
         from unittest.mock import patch
         output = self.root / 'output'

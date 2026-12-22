@@ -144,6 +144,16 @@ class CatalogGeneratorTests(unittest.TestCase):
             self.assertRejected(dict(self.inputs, installation_profile=profile),
                                 "not an Aurora installer profile")
 
+    def test_gentoo_has_a_profile_for_each_desktop(self):
+        for desktop in ("kde", "gnome", "minimal"):
+            profile = "gentoo-" + desktop
+            result = self.generate(dict(self.inputs, installation_profile=profile))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog = json.loads((self.directory / "catalog.json").read_text())
+            self.assertTrue(all(m["installationProfile"] == profile for m in catalog["models"]))
+        self.assertRejected(dict(self.inputs, installation_profile="gentoo-hyprland"),
+                            "not an Aurora installer profile")
+
     def test_unknown_installation_profile_is_rejected(self):
         self.inputs["installation_profile"] = "fedora-unknown"
         self.assertRejected(self.inputs, "not an Aurora installer profile")
