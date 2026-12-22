@@ -61,7 +61,7 @@ Four steps, the same names in both stages, shown in the step indicator under the
 | 1 | Choose | 1 | Checking this Mac (inline spinner on the chooser, not a page) → Choose what to install (distribution, desktop, one legal line) | Continue |
 | 2 | Space | 1 | Where to install (partitions, only when there is a choice) → Choose space for Aurora (size, encryption, one caution max, backup checkbox). The release check and download run here in the background (prefetch strip), bound to the current distribution, desktop and channel; changing any of them sets the prefetch aside. | Install… (enabled only for a verified plan that matches the selection) |
 | 3 | Install | 1 | Approve (credential sheet) → Installing Fedora Remix (bar, status line, sub-steps) | none while running |
-| 4 | Finish | 1 then 2 | Stage 1: Finish in Recovery (power-button steps, what Stage 2 will ask) → Shut Down… · Stage 2: Finish setting up Aurora → Approve (sheet) → Installing startup software → Recovery account → Aurora is ready | Shut Down… / Continue / Install / Create Account / Restart |
+| 4 | Finish | 1 then 2 | Stage 1: Finish in Recovery (power-button steps, what Stage 2 will ask) → Prepare and Shut Down · Stage 2: Finish setting up Aurora → Approve (sheet) → Installing startup software → Recovery account → Aurora is ready | Prepare and Shut Down / Continue / Install / Create Account / Restart |
 
 Step 4's sub-steps are listed on Stage 1's hand-off page and again as the sub-step list on Stage 2's pages, with the same words: **Check this Mac · Approve · Install startup software · Recovery account · Restart**. Stage 2 opens on "Step 4 of 4 · Finish" with the first two sub-steps already explained by Stage 1.
 
@@ -148,7 +148,7 @@ Defaults in use (each until Ryan decides):
 6. Proxy stub: Aura's existing 15 s host window, then Aura Stage 2; no recovery account; offer only what the backend supports. Default until Ryan decides.
 7. Arch egg: "I use Arch, btw." after three more clicks on the selected Arch Linux ARM tile. Default until Ryan decides.
 8. Canary egg: five clicks on the mark in About; no visible canary glyph, no help tag, no logging. Default until Ryan decides.
-9. Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian, as Ryan ordered. Default until Ryan decides.
+9. Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian Testing, as Ryan ordered (one line each). Default until Ryan decides.
 
 Still open:
 1. Fedora notice: one line on the chooser plus the full text in Legal, or must the full sentence stay on the chooser?

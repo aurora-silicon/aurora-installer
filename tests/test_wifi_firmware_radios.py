@@ -45,7 +45,7 @@ def macos_mt7932(ram=None, b1=(B1, None), extra=None):
         vol._add(f"{mt7932.WIFI_DIR}/{name}", data)
     vol._add(f"{mt7932.WIFI_DIR}/IZUBA_TxPwrLimit_SAR.dat", b"not read")
     vol._add(f"{mt7932.BT_DIR}/{B0}", RAW["bluetooth/" + B0])
-    vol._add(f"{mt7932.BT_DIR}/{b1[0]}", b1[1] or RAW["bluetooth/" + B1])
+    vol._add(f"{mt7932.BT_DIR}/{b1[0]}", b1[1] or RAW["bluetooth/" + B1_NEW])
     vol._add(f"{mt7932.BT_DIR}/{PTX}", RAW["bluetooth/" + PTX])
     vol._add(f"{mt7932.BT_DIR}/BCM4387C2_PCIE_macOS_hokkaido_USI.bin", b"broadcom")
     for path, data in (extra or {}).items():
@@ -66,7 +66,7 @@ def neo_esp(root, files=None):
             mt7932.OUT_PPR: RAW["sunrise/" + mt7932.PPR],
             mt7932.OUT_CONFIG: mt7932.configuration(RAW["sunrise/" + mt7932.CONFIG]),
             "mediatek/" + B0: RAW["bluetooth/" + B0],
-            "mediatek/" + B1: RAW["bluetooth/" + B1],
+            "mediatek/" + B1: RAW["bluetooth/" + B1_NEW],
             "mediatek/" + PTX: RAW["bluetooth/" + PTX],
         }
     for name, data in sorted(files.items()):
@@ -97,7 +97,7 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(awf.sha256(cfg), want[mt7932.OUT_CONFIG])
 
     def test_collection_names_and_aliases(self):
-        vol = macos_mt7932()
+        vol = macos_mt7932(b1=(B1_NEW, None))
         tmp = self.enterContext(__import__("tempfile").TemporaryDirectory())
         w, b = pathlib.Path(tmp, "w"), pathlib.Path(tmp, "b")
         awf.stage_tree(vol.volume, mt7932.WIFI_DIR, w, lambda r: r in mt7932.WIFI_SOURCES)
@@ -106,9 +106,9 @@ class ConversionTest(unittest.TestCase):
         files = dict(mt7932.MT7932FWCollection(w, b).files())
         want = VECTORS["outputSHA256"]
         for name in (mt7932.OUT_PATCH, mt7932.OUT_RAM, mt7932.OUT_PPR, mt7932.OUT_CONFIG,
-                     "mediatek/" + B0, "mediatek/" + B1, "mediatek/" + PTX):
+                     "mediatek/" + B0, "mediatek/" + B1_NEW, "mediatek/" + PTX):
             self.assertEqual(files[name].sha, want[name], name)
-        self.assertEqual(files[mt7932.ALIAS_B1].sha, want["mediatek/" + B1])
+        self.assertEqual(files[mt7932.ALIAS_B1].sha, want["mediatek/" + B1_NEW])
         self.assertEqual(files[mt7932.ALIAS_B0].sha, want["mediatek/" + B0])
         self.assertEqual(files[mt7932.ALIAS_PTX].sha, want["mediatek/" + PTX])
         self.assertTrue(all(mt7932.owned(n) for n in files))
@@ -261,6 +261,24 @@ class BroadcomBluetoothTest(Case):
     def update(self, esp, macos, **kw):
         kw.setdefault("probe", lambda name, text: True)
         return super().update(esp, macos, log_text="", **kw)
+
+    def test_skipped_archive_entry_is_separate_from_board_requirements(self):
+        needed = {f"brcm/brcmbt4387c2-apple,hokkaido-u.{ext}" for ext in ("bin", "ptb")}
+        part = awf.BroadcomBluetooth(BOARD, needed)
+        source = self.root / "bluetooth"
+        source.mkdir()
+        for name, data in self.BT.items():
+            (source / name).write_bytes(data)
+        (source / "Unrelated.bin").write_bytes(b"unrecognized")
+        with self.assertLogs("asahi_firmware.bluetooth", "WARNING") as logs:
+            complete = part.convert({awf.BLUETOOTH: source})
+        self.assertNotIn("Unrelated", "\n".join(logs.output))
+        self.assertEqual(part.missing(complete, {}), [])
+        for file in source.glob("*.ptb"):
+            file.unlink()
+        with self.assertLogs("asahi_firmware.bluetooth", "WARNING"):
+            partial = part.convert({awf.BLUETOOTH: source})
+        self.assertEqual(part.missing(partial, {}), ["brcm/brcmbt4387c2-apple,hokkaido-u.ptb"])
 
     def test_bluetooth_follows_with_wifi(self):
         tree = wifi_tree("old")

@@ -46,6 +46,62 @@
       guard case .done = session.phase else { return XCTFail("Expected restored completion") }
     }
 
+    func testReattachPreservesStartedAtAndPreparationStep() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      let originalStart = Date(timeIntervalSinceNow: -420)
+      environment.resumeStartedAt = originalStart
+      environment.resumePreparationSteps = ["credential_validation", "owner_snapshot"]
+      let gate = OperationGate()
+      environment.resumeGate = gate
+      let session = InstallerSession(environment: environment)
+
+      let operation = Task { await session.inspect() }
+      await gate.waitUntilEntered()
+      await waitUntil {
+        guard case .installing(let progress) = session.phase else { return false }
+        return progress.startedAt == originalStart && session.journal.preparationStep == 2
+      }
+
+      XCTAssertTrue(session.isExecuting)
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing phase while reattached, got \(session.phase)")
+      }
+      XCTAssertEqual(progress.startedAt, originalStart)
+      XCTAssertEqual(session.journal.preparationStep, 2)
+
+      await gate.release()
+      await operation.value
+      XCTAssertFalse(session.isExecuting)
+      guard case .done = session.phase else { return XCTFail("Expected restored completion") }
+    }
+
+    func testReattachWithoutStartedAtFallsBackToCurrentTime() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.resumeStartedAt = nil
+      let gate = OperationGate()
+      environment.resumeGate = gate
+      let session = InstallerSession(environment: environment)
+
+      let before = Date()
+      let operation = Task { await session.inspect() }
+      await gate.waitUntilEntered()
+      let after = Date()
+
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing phase while reattached, got \(session.phase)")
+      }
+      XCTAssertGreaterThanOrEqual(
+        progress.startedAt.timeIntervalSince1970, before.timeIntervalSince1970 - 1)
+      XCTAssertLessThanOrEqual(
+        progress.startedAt.timeIntervalSince1970, after.timeIntervalSince1970 + 1)
+
+      await gate.release()
+      await operation.value
+      XCTAssertFalse(session.isExecuting)
+    }
+
     func testRestoredCredentialRejectionReleasesOnlyTheNoWorkLatch() async throws {
       let environment = MockInstallerEnvironment()
       environment.pendingInstallation = true
@@ -190,6 +246,31 @@
       XCTAssertFalse(other.canStartOver)
       XCTAssertNotNil(other.startOverMessage)
       guard case .failed = other.phase else { return XCTFail("Expected the failure to remain") }
+    }
+
+    func testPriorBootInterruptedJobOffersStartOverAndRecoversCleanly() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.startOverAvailable = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertTrue(session.hasExecutionStarted)
+      XCTAssertTrue(session.canStartOver)
+      guard case .failed = session.phase else {
+        return XCTFail("Expected failed interrupted job")
+      }
+      let started = await session.startOver()
+      XCTAssertTrue(started)
+      XCTAssertEqual(environment.startOverCount, 1)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertFalse(session.canStartOver)
+      XCTAssertTrue(session.canInspect)
+      environment.resumeError = nil
+      await session.inspect()
+      guard case .welcome = session.phase else {
+        return XCTFail("Expected clean inspection after abandoning interrupted job")
+      }
     }
 
     func testInterruptedDownloadOffersTryAgainWhenTheHelperCanContinue() async throws {
@@ -685,7 +766,10 @@
       await session.replan(auroraBytes: 200_000_000_000)
 
       XCTAssertEqual(environment.prefetchCancelCount, cancelsBefore)
-      await waitUntil { environment.prefetchStartCount == 2 }
+      // Starting the second prefetch precedes parking it on the gate.
+      // Releasing between those steps would strand the new waiter.
+      await waitUntil { await gate.waiterCount == 2 }
+      XCTAssertEqual(environment.prefetchStartCount, 2)
       XCTAssertNotEqual(session.prefetchState, .verified)
       session.setAcknowledged(true)
       session.approve()
@@ -947,6 +1031,122 @@
       await operation.value
     }
 
+    func testStatusDetailPropagatesToInstallScreenWithoutChangingJournalState() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await ready(environment)
+      let gate = OperationGate()
+      environment.executeGate = gate
+      environment.statusDetails = [
+        "Checking macOS container…",
+        "Shrinking macOS container (40%)…",
+      ]
+      session.presentInstallCredentials()
+      let authorization = try authorization()
+      let operation = Task { await session.submit(authorization) }
+      await gate.waitUntilEntered()
+      await waitUntil {
+        guard case .installing(let progress) = session.phase else { return false }
+        return progress.statusDetail == "Shrinking macOS container (40%)…"
+      }
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertEqual(progress.statusDetail, "Shrinking macOS container (40%)…")
+      XCTAssertTrue(session.journal.checkpoints.isEmpty)
+      XCTAssertNil(session.journal.completion)
+      XCTAssertFalse(session.journal.degraded)
+      XCTAssertTrue(session.journal.feed.isEmpty)
+      await gate.release()
+      await operation.value
+    }
+
+    func testOutOfOrderStatusDetailDropsStaleUpdateAfterNilClear() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.machineOwnerCredentialsRejected),
+        .success(MockInstallerEnvironment.recoveryCompletion),
+      ]
+      let session = await ready(environment)
+      let gate = OperationGate()
+      environment.executeGate = gate
+      session.presentInstallCredentials()
+      let firstAuth = try authorization()
+      let operation = Task { await session.submit(firstAuth) }
+      await gate.waitUntilEntered()
+
+      let activeOperation = session.operationID
+      let sequencer = SessionStatusDetailSequencer()
+      let initialSeq = sequencer.next()
+      let staleShrinkSeq = sequencer.next()
+      let clearSeq = sequencer.next()
+
+      session.applyStatusDetail(
+        "Shrinking macOS container (20%)…", sequence: initialSeq, operation: activeOperation)
+      guard case .installing(let first) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertEqual(first.statusDetail, "Shrinking macOS container (20%)…")
+
+      // Deliver the later nil clear before the earlier 40% update.
+      session.applyStatusDetail(nil, sequence: clearSeq, operation: activeOperation)
+      session.applyStatusDetail(
+        "Shrinking macOS container (40%)…", sequence: staleShrinkSeq, operation: activeOperation)
+      guard case .installing(let afterStale) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertNil(afterStale.statusDetail)
+
+      // A mismatched operation ID is also dropped even with a higher sequence.
+      session.applyStatusDetail(
+        "Shrinking macOS container (90%)…", sequence: clearSeq + 10, operation: UUID())
+      guard case .installing(let afterForeign) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertNil(afterForeign.statusDetail)
+
+      await gate.release()
+      await operation.value
+      XCTAssertFalse(session.hasExecutionStarted)
+
+      // Starting another execution on the same session resets latestStatusDetailSequence.
+      let secondGate = OperationGate()
+      environment.executeGate = secondGate
+      environment.statusDetails = []
+      let secondAuth = try authorization()
+      let secondOp = Task { await session.submit(secondAuth) }
+      await secondGate.waitUntilEntered()
+      XCTAssertEqual(session.latestStatusDetailSequence, 0)
+      session.applyStatusDetail(
+        "Checking macOS container…", sequence: 1, operation: session.operationID)
+      guard case .installing(let restarted) = session.phase else {
+        return XCTFail("Expected installing state, got \(session.phase)")
+      }
+      XCTAssertEqual(restarted.statusDetail, "Checking macOS container…")
+      await secondGate.release()
+      await secondOp.value
+
+      // Resume path uses the same per-operation sequencing and drops stale updates.
+      let resumeEnv = MockInstallerEnvironment()
+      resumeEnv.pendingInstallation = true
+      let resumeGate = OperationGate()
+      resumeEnv.resumeGate = resumeGate
+      resumeEnv.resumeStatusDetails = ["Shrinking macOS container (40%)…", nil]
+      let resumedSession = InstallerSession(environment: resumeEnv)
+      let resumeTask = Task { await resumedSession.inspect() }
+      await resumeGate.waitUntilEntered()
+      await waitUntil { resumedSession.latestStatusDetailSequence == 2 }
+      let resumedOperation = resumedSession.operationID
+      // Both callbacks used sequences 1 and 2, so replaying sequence 1 is ignored.
+      resumedSession.applyStatusDetail(
+        "Shrinking macOS container (40%)…", sequence: 1, operation: resumedOperation)
+      guard case .installing(let resumedProgress) = resumedSession.phase else {
+        return XCTFail("Expected installing state, got \(resumedSession.phase)")
+      }
+      XCTAssertNil(resumedProgress.statusDetail)
+      await resumeGate.release()
+      await resumeTask.value
+    }
+
     func testCredentialRejectionReopensTheSheet() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [
@@ -1099,6 +1299,96 @@
       await session.submit(try authorization())
       // Setup still runs: it confirms the helper answers and is current.
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
+    }
+
+    func testPostRebootPendingInstallationPromptsToStartStoppedHelperAndResumesSavedJob()
+      async throws
+    {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.startOverAvailable = true
+      let startupNotice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: "macOS couldn't set Aurora as the startup disk: BYErrorDomain Code=410")
+      environment.pendingRecoveryFailure = .engineFailed(startupNotice)
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      // Did not hang in resumeInstallation or enable Start over when helper is gone after reboot.
+      XCTAssertEqual(environment.resumeCount, 0)
+      XCTAssertTrue(session.helperResumeAvailable)
+      XCTAssertTrue(session.canStartHelperToResume)
+      XCTAssertFalse(session.canStartOver)
+      guard case .failed(let stoppedFailure) = session.phase else {
+        return XCTFail("Expected stopped helper failure, got \(session.phase)")
+      }
+      XCTAssertEqual(stoppedFailure.headline, "The installer helper stopped")
+
+      // Presenting credentials opens startHelperToResume; wrong password reopens in place.
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      environment.ensureHelperError = EngineXPCSubmissionError.machineOwnerCredentialsRejected
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
+      XCTAssertTrue(session.helperResumeAvailable)
+      XCTAssertEqual(environment.resumeCount, 0)
+
+      // Valid password starts the helper and loads the saved job with its non-password failure.
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner"])
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertFalse(session.helperResumeAvailable)
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertTrue(session.canRetryRecoveryAuthorization)
+      guard case .failed(let resumedFailure) = session.phase else {
+        return XCTFail("Expected resumed failure, got \(session.phase)")
+      }
+      XCTAssertTrue(resumedFailure.retryRecoveryAvailable)
+      XCTAssertEqual(
+        resumedFailure.headline, "macOS couldn’t select Aurora as the startup disk")
+      XCTAssertFalse(resumedFailure.remedy?.contains("password you used before") == true)
+    }
+
+    func testPostRebootHelperCanStartBeforeThisMacIsInspected() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+      // The live environment reports blocked until something inspects the Mac.
+      environment.installationBlocked = true
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      XCTAssertTrue(session.canStartHelperToResume)
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner"])
+      XCTAssertEqual(environment.resumeCount, 1)
+    }
+
+    func testPostRebootPendingInstallationOffersReenableWhenHelperIsSwitchedOff() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .disabled, canInstall: true)
+      environment.pendingRecoveryRetry = true
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      XCTAssertEqual(environment.resumeCount, 0)
+      XCTAssertTrue(session.helperResumeAvailable)
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
+
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner:reenable"])
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertTrue(session.canRetryRecoveryAuthorization)
     }
 
     func testATypoDuringHelperSetupShowsTheUsualRejection() async throws {
@@ -1674,14 +1964,14 @@
     private func waitUntil(
       file: StaticString = #filePath,
       line: UInt = #line,
-      _ predicate: @escaping @MainActor () -> Bool
+      _ predicate: @escaping @MainActor () async -> Bool
     ) async {
       let deadline = ContinuousClock.now.advanced(by: .seconds(10))
       while ContinuousClock.now < deadline {
-        if predicate() { return }
+        if await predicate() { return }
         try? await Task.sleep(for: .milliseconds(10))
       }
-      if predicate() { return }
+      if await predicate() { return }
       XCTFail("The condition did not hold within ten seconds.", file: file, line: line)
     }
 
@@ -1924,11 +2214,93 @@
       XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
     }
+
+    func testParallelPayloadDownloadAllowsFreshInstallWhileDownloadingWithoutWaiting()
+      async throws
+    {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.supportsParallelPayloadDownload = true
+      let gate = OperationGate()
+      environment.prefetchGate = gate
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await gate.waitUntilEntered()
+      XCTAssertNotEqual(session.prefetchState, .verified)
+      XCTAssertTrue(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertTrue(session.canStartInstallation)
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+
+      XCTAssertEqual(environment.prefetchWaitCount, 0)
+      XCTAssertEqual(environment.executeCount, 1)
+      await gate.release()
+    }
+
+    func testParallelPayloadDownloadStillBlocksFailedPrefetchAndPreservedReinstall() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.supportsParallelPayloadDownload = true
+      environment.prefetchFailure = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      for _ in 0..<20 {
+        if case .failed = session.prefetchState { break }
+        await Task.yield()
+      }
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.preservedPlan))
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertFalse(session.canStartInstallation)
+
+      let downloadingEnv = MockInstallerEnvironment()
+      downloadingEnv.payloadPrefetchRequired = true
+      downloadingEnv.supportsParallelPayloadDownload = true
+      let gate = OperationGate()
+      downloadingEnv.prefetchGate = gate
+      let preservedSession = InstallerSession(environment: downloadingEnv)
+      await preservedSession.inspect()
+      await preservedSession.continueToPlan()
+      preservedSession.continueToPlanReview()
+      await gate.waitUntilEntered()
+      XCTAssertFalse(
+        preservedSession.canStartWithCurrentPrefetch(for: downloadingEnv.preservedPlan))
+      await gate.release()
+
+      for blockedState in [
+        PayloadPrefetchState.waitingForUnmeteredNetwork,
+        PayloadPrefetchState.paused(completed: 1024, total: 4096),
+      ] {
+        let meteredEnv = MockInstallerEnvironment()
+        meteredEnv.payloadPrefetchRequired = true
+        meteredEnv.supportsParallelPayloadDownload = true
+        meteredEnv.initialPrefetchState = blockedState
+        let meteredGate = OperationGate()
+        meteredEnv.prefetchGate = meteredGate
+        let meteredSession = InstallerSession(environment: meteredEnv)
+        await meteredSession.inspect()
+        await meteredSession.continueToPlan()
+        meteredSession.continueToPlanReview()
+        await meteredGate.waitUntilEntered()
+        XCTAssertEqual(meteredSession.prefetchState, blockedState)
+        XCTAssertFalse(meteredSession.canStartWithCurrentPrefetch(for: meteredEnv.plan))
+        await meteredGate.release()
+      }
+    }
   }
 
   actor OperationGate {
     private var entered = false
     private var continuations: [CheckedContinuation<Void, Never>] = []
+    var waiterCount: Int { continuations.count }
     func wait() async {
       entered = true
       await withCheckedContinuation { continuations.append($0) }
@@ -1943,6 +2315,12 @@
   }
 
   final class MockInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
+    var statsFacts: InstallStatsFacts?
+    private(set) var sentStats = [Data]()
+    private(set) var statsChoices = [Bool?]()
+    func installStatsFacts() -> InstallStatsFacts? { statsFacts }
+    func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
+    func sendInstallStats(_ body: Data) async { sentStats.append(body) }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(
@@ -2035,8 +2413,13 @@
 
     var pendingInstallation = false
     var pendingRecoveryRetry = false
+    var pendingRecoveryFailure: EngineXPCSubmissionError?
     var pendingInitialFailure: EngineXPCSubmissionError?
     var resumeError: (any Error)?
+    var resumeGate: OperationGate?
+    var resumeStartedAt: Date?
+    var resumePreparationSteps: [String] = []
+    var resumeStatusDetails: [String?] = []
     private(set) var resumeCount = 0
     var startOverAvailable = false
     var startOverError: (any Error)?
@@ -2056,9 +2439,30 @@
     func resumeInstallation(journal: @escaping @Sendable (Data) -> Void) async throws
       -> InstallerRestorationResult
     {
+      try await resumeInstallation(journal: journal, preparation: { _ in }, startedAt: { _ in })
+    }
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> InstallerRestorationResult {
+      for detail in resumeStatusDetails { statusDetail(detail) }
+      return try await resumeInstallation(
+        journal: journal, preparation: preparation, startedAt: startedAt)
+    }
+    func resumeInstallation(
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      startedAt: @escaping @Sendable (Date) -> Void
+    ) async throws -> InstallerRestorationResult {
       resumeCount += 1
+      if let resumeStartedAt { startedAt(resumeStartedAt) }
+      for step in resumePreparationSteps { preparation(step) }
+      await resumeGate?.wait()
       if let resumeError { throw resumeError }
       if let pendingInitialFailure { return .failedBeforeDiskChanges(pendingInitialFailure) }
+      if let pendingRecoveryFailure { return .requiresRecoveryRetry(pendingRecoveryFailure) }
       if pendingRecoveryRetry { return .requiresRecoveryAuthorization }
       return .completed(
         CompletionDisplay(
@@ -2078,6 +2482,7 @@
 
     var lastAuroraBytes: UInt64?
     var payloadPrefetchRequired = false
+    var supportsParallelPayloadDownload = false
     var prefetchGate: OperationGate?
     private(set) var prefetchStartCount = 0
     private(set) var prefetchCancelCount = 0
@@ -2085,6 +2490,7 @@
     /// cancel after this count stops a download the preparation started.
     private(set) var cancelsBeforePrepare = 0
     var prefetchFailure = false
+    var initialPrefetchState: PayloadPrefetchState = .idle
     var payloadPrefetchState: PayloadPrefetchState = .idle
 
     func preparePlan(
@@ -2194,7 +2600,7 @@
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
       prefetchStartCount += 1
-      progress(.idle)
+      progress(initialPrefetchState)
       let fails = prefetchFailure
       await prefetchGate?.wait()
       if fails { throw PayloadPrefetchError.failed("retry") }
@@ -2218,6 +2624,22 @@
     }
 
     var preparationSteps: [String] = []
+    var statusDetails: [String?] = []
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      for step in preparationSteps { preparation(step) }
+      for detail in statusDetails { statusDetail(detail) }
+      return try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal)
+    }
+
     func execute(
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
@@ -2225,10 +2647,9 @@
       journal: @escaping @Sendable (Data) -> Void,
       preparation: @escaping @Sendable (String) -> Void
     ) async throws -> CompletionDisplay {
-      for step in preparationSteps { preparation(step) }
-      return try await execute(
+      try await execute(
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
-        journal: journal)
+        journal: journal, preparation: preparation, statusDetail: { _ in })
     }
 
     func execute(

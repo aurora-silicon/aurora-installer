@@ -21,6 +21,7 @@ struct CredentialSheet: View {
 
   @State private var input = CredentialInput(username: "")
   @FocusState private var focus: Field?
+  @Environment(\.installerFlavour) private var flavour
 
   private enum Field: Hashable {
     case username
@@ -29,19 +30,14 @@ struct CredentialSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
+      Text(sheetTitle)
         .font(InstallerTheme.sheetTitle)
-        .foregroundStyle(InstallerTheme.accent)
+        .foregroundStyle(flavour.palette.text.color)
+        .accessibilityAddTraits(.isHeader)
 
-      Text(
-        isSimulation
-          ? "This simulation uses a test account. No real password is needed."
-          : context.kind == .updateBootLoader
-            ? "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
-            : "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
-      )
-      .font(InstallerTheme.body)
-      .fixedSize(horizontal: false, vertical: true)
+      Text(sheetDescription)
+        .font(InstallerTheme.body)
+        .fixedSize(horizontal: false, vertical: true)
 
       if context.helperSwitchedOff && !isSimulation {
         CautionCallout(
@@ -72,10 +68,11 @@ struct CredentialSheet: View {
       if !context.isVerifying, let message = errorMessage {
         HStack(alignment: .top, spacing: Space.s) {
           Image(systemName: "exclamationmark.triangle")
-          Text(message).foregroundStyle(InstallerTheme.danger)
+            .foregroundStyle(flavour.palette.danger.color)
+            .accessibilityHidden(true)
+          Text(message).foregroundStyle(flavour.palette.danger.color)
         }
         .font(InstallerTheme.detail)
-        .foregroundStyle(InstallerTheme.secondaryText)
         .lineSpacing(InstallerTheme.helpLineSpacing)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
@@ -89,7 +86,6 @@ struct CredentialSheet: View {
           }
           .auroraSecondaryButton(size: .large)
           .fixedSize()
-          .focusEffectDisabled()
         }
         Spacer(minLength: 0)
         NativeSpinner().controlSize(.small)
@@ -101,7 +97,6 @@ struct CredentialSheet: View {
           .auroraSecondaryButton(size: .large)
           .fixedSize()
           .keyboardShortcut(.cancelAction)
-          .focusEffectDisabled()
         Button(primaryTitle, action: submit)
           .auroraPrimaryButton(size: .large)
           .fixedSize()
@@ -113,8 +108,8 @@ struct CredentialSheet: View {
     .padding(Space.xl)
     .frame(width: 456)
     .auroraTypography()
-    .foregroundStyle(InstallerTheme.text)
-    .background(InstallerTheme.window)
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
     .disabled(context.isVerifying)
     .onAppear {
       input.username = isSimulation ? "simulation" : NSUserName()
@@ -133,17 +128,53 @@ struct CredentialSheet: View {
     }
   }
 
-  private var isRetry: Bool {
-    context.kind == .retryRecoveryAuthorization
+  private var sheetTitle: String {
+    switch context.kind {
+    case .retryRecoveryAuthorization:
+      PlainLanguage.authorizeRetryTitle
+    case .startHelperToResume:
+      PlainLanguage.authorizeStartHelperTitle
+    case .install, .updateBootLoader:
+      PlainLanguage.authorizeTitle
+    }
+  }
+
+  private var sheetDescription: String {
+    if isSimulation {
+      return "This simulation uses a test account. No real password is needed."
+    }
+    switch context.kind {
+    case .updateBootLoader:
+      return
+        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
+    case .startHelperToResume:
+      return
+        "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
+    case .install, .retryRecoveryAuthorization:
+      return
+        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+    }
   }
 
   private var primaryTitle: String {
     if context.helperSwitchedOff && !isSimulation {
-      return isRetry
-        ? PlainLanguage.authorizeTurnOnAndRetry : PlainLanguage.authorizeTurnOnAndInstall
+      switch context.kind {
+      case .retryRecoveryAuthorization:
+        return PlainLanguage.authorizeTurnOnAndRetry
+      case .startHelperToResume:
+        return PlainLanguage.authorizeTurnOnAndStartHelper
+      case .install, .updateBootLoader:
+        return PlainLanguage.authorizeTurnOnAndInstall
+      }
     }
-    if context.kind == .updateBootLoader { return "Update" }
-    return isRetry ? "Continue" : "Install"
+    switch context.kind {
+    case .updateBootLoader:
+      return "Update"
+    case .retryRecoveryAuthorization, .startHelperToResume:
+      return "Continue"
+    case .install:
+      return "Install"
+    }
   }
 
   private var errorMessage: String? {
@@ -166,14 +197,14 @@ struct CredentialSheet: View {
     VStack(alignment: .leading, spacing: Space.xs) {
       Text(label)
         .font(InstallerTheme.control)
-        .foregroundStyle(InstallerTheme.secondaryText)
+        .foregroundStyle(flavour.palette.secondaryText.color)
       content()
         .controlSize(.large)
-        .frame(height: 36)
+        .frame(minHeight: 32)
       if let reason {
         Text(reason)
           .font(InstallerTheme.detail)
-          .foregroundStyle(InstallerTheme.secondaryText)
+          .foregroundStyle(flavour.palette.secondaryText.color)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)

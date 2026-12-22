@@ -257,7 +257,9 @@
     }
 
     func testDiskToolsReturnOutputQuoteTheirErrorAndAreStoppedWhenTheyHang() throws {
-      let run = MacRemovalDiskOperator.systemRun
+      let run: (String, [String], Int?) throws -> Data = {
+        try MacRemovalDiskOperator.systemRun($0, $1, timeout: $2)
+      }
       XCTAssertEqual(try run("/bin/sh", ["-c", "printf ok; printf noise >&2"], 5), Data("ok".utf8))
       XCTAssertThrowsError(try run("/bin/sh", ["-c", "echo first >&2; echo busy >&2; exit 3"], 5)) {
         XCTAssertEqual(
@@ -272,6 +274,19 @@
       }
       XCTAssertLessThan(Date().timeIntervalSince(started), 10)
       XCTAssertEqual(try run("/bin/sh", ["-c", "sleep 1; printf done"], nil), Data("done".utf8))
+    }
+
+    func testSystemRunStreamsLinesSplitOnNewlineAndCarriageReturnAndFlushesEOF() throws {
+      let recorder = StreamedLineRecorder()
+      let script =
+        "printf '  first line  \\n\\n[ - 0%%..10%% ]\\r[ + 0%%..10%%..20%% ]\\r\\npartial'; printf ' tail'"
+      let output = try MacRemovalDiskOperator.systemRun(
+        "/bin/sh", ["-c", script], timeout: 5,
+        onOutputLine: { recorder.append($0) })
+      XCTAssertEqual(
+        recorder.lines,
+        ["first line", "[ - 0%..10% ]", "[ + 0%..10%..20% ]", "partial tail"])
+      XCTAssertTrue(String(decoding: output, as: UTF8.self).contains("partial tail"))
     }
 
     func testOnlyReadsAndTheStubMountMayTimeOut() {
@@ -311,6 +326,44 @@
       ) { error in
         XCTAssertEqual((error as? RemovalStartupRefusal)?.reason, "bless stopped with code 4")
       }
+    }
+
+    func testReusedPartitionNameOrChangedExtentStopsBeforeMutation() throws {
+      let model = F.alarm()
+      let esp = model.partitions[3]
+      for change: [String: Any] in [
+        ["DeviceIdentifier": "disk0s9"], ["ParentWholeDisk": "disk1"],
+        ["Content": "Apple_APFS_Recovery"], ["DiskUUID": F.id(98)],
+        ["PartitionMapPartitionOffset": model.partitions[2].offset],
+        ["Size": esp.size - 4096],
+      ] {
+        let fake = FakeDiskutil(model)
+        fake.override["info -plist disk0s4"] = change
+        let disk = fake.makeOperator()
+        XCTAssertThrowsError(try disk.snapshot())
+        XCTAssertThrowsError(try disk.erasePartition(esp, disk: model.disk))
+        XCTAssertFalse(fake.log.contains { $0.first == "eraseVolume" })
+      }
+    }
+
+    func testCancellationDuringIdentityLookupStopsBeforeMutation() async throws {
+      let task = Task {
+        let model = F.alarm()
+        let fake = FakeDiskutil(model)
+        var disk = fake.makeOperator()
+        let command = disk.commands
+        disk.commands = { arguments in
+          let result = try command(arguments)
+          if arguments.first == "info" { withUnsafeCurrentTask { $0?.cancel() } }
+          return result
+        }
+        do {
+          try disk.erasePartition(model.partitions[3], disk: model.disk)
+          XCTFail("Cancelled removal continued")
+        } catch is CancellationError {}
+        XCTAssertEqual(fake.log, [["info", "-plist", "disk0s4"]])
+      }
+      try await task.value
     }
 
     func testMutationsUseTheValidatedBSDIdentifierOnlyAfterProvingIdentity() throws {
@@ -452,6 +505,7 @@
       XCTAssertThrowsError(try tree.read(["big"], limit: 1024))
       XCTAssertThrowsError(try tree.read(["asahi"], limit: 1024))
       XCTAssertThrowsError(try tree.read(["locked", "file"], limit: 1024))
+      XCTAssertNil(try tree.read(["locked", "file"], limit: 1024, allowPermissionDenied: true))
       XCTAssertTrue(try tree.exists("Library"))
       XCTAssertTrue(try tree.exists("asahi"))
       XCTAssertFalse(try tree.exists("System"))
@@ -628,6 +682,7 @@
         return root
       case "info -plist \(model.disk)":
         return [
+          "DeviceIdentifier": model.disk,
           "Internal": true, "WholeDisk": true, "VirtualOrPhysical": "Physical",
           "Content": "GUID_partition_scheme", "DeviceTreePath": model.devicePath,
           "Size": model.diskSize,
@@ -637,7 +692,13 @@
           "AllDisksAndPartitions": [
             [
               "DeviceIdentifier": model.disk, "Content": "GUID_partition_scheme",
-              "Partitions": model.partitions.map { ["DeviceIdentifier": $0.identifier] },
+              "Size": model.diskSize,
+              "Partitions": model.partitions.map { part -> [String: Any] in
+                [
+                  "DeviceIdentifier": part.identifier, "Content": part.type,
+                  "Size": part.size, "DiskUUID": part.uuid,
+                ]
+              },
             ]
           ]
         ]
@@ -729,5 +790,12 @@
       else { return "disk9" }
       return String(identifier[..<end])
     }
+  }
+
+  private final class StreamedLineRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    var lines: [String] { lock.withLock { items } }
+    func append(_ line: String) { lock.withLock { items.append(line) } }
   }
 #endif

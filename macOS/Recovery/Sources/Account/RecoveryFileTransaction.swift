@@ -182,9 +182,12 @@ public final class RecoveryFileTransaction {
   /// The new file is created by this call alone (`O_CREAT | O_EXCL`, never
   /// through a link) with mode 0600 when `protect` is set, so its bytes are
   /// never readable by others under any name; otherwise with the default
-  /// mode the umask leaves. One descriptor takes the bytes, the mode, the
-  /// flush and the read-back before the rename.
-  public static func write(_ bytes: Data, to path: URL, protect: Bool = true) throws {
+  /// mode the umask leaves. `mode`, when given, is the file's final mode
+  /// whatever the umask. One descriptor takes the bytes, the mode, the flush
+  /// and the read-back before the rename, so the name never shows another mode.
+  public static func write(
+    _ bytes: Data, to path: URL, protect: Bool = true, mode: mode_t? = nil
+  ) throws {
     let parent = path.deletingLastPathComponent()
     let temporary = parent.appendingPathComponent(
       "." + path.lastPathComponent + "." + UUID().uuidString + ".tmp")
@@ -198,9 +201,13 @@ public final class RecoveryFileTransaction {
       if !renamed { unlink(temporary.path) }
     }
     var info = stat()
-    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
-      !protect || fchmod(fd, 0o600) == 0
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1
     else { throw AccountSetupFailure("Cannot protect rollback data.") }
+    if let finalMode = mode ?? (protect ? 0o600 : nil) {
+      guard fchmod(fd, finalMode) == 0 else {
+        throw AccountSetupFailure("Cannot protect rollback data.")
+      }
+    }
     guard put(fd, bytes) else { throw AccountSetupFailure("Cannot write saved rollback data.") }
     guard fsync(fd) == 0 else { throw AccountSetupFailure("Cannot flush saved rollback data.") }
     guard fstat(fd, &info) == 0, info.st_size == bytes.count, contents(fd, bytes.count) == bytes

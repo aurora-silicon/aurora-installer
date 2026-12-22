@@ -226,8 +226,28 @@
       guard offset >= 0, count > 0, offset <= sizeBytes - count else {
         throw NativeStubFileError.invalidPlan
       }
-      if count >= 65_536 { return try await source.read(offset: offset, count: count) }
       let size = NativeStubRestoreCache.windowBytes
+      if count >= 65_536 {
+        let first = offset / size
+        let last = (offset + count - 1) / size
+        if count <= 2 * size,
+          (first...last).allSatisfy({ windows[$0] != nil || pending[$0] != nil })
+        {
+          var bytes = Data()
+          bytes.reserveCapacity(count)
+          var cursor = offset
+          while cursor < offset + count {
+            let index = cursor / size
+            let window = try await self.window(index, size: size)
+            let end = min(index * size + window.count, offset + count)
+            guard end > cursor else { throw NativeStubFileError.invalidPlan }
+            bytes.append(window.subdata(in: (cursor - index * size)..<(end - index * size)))
+            cursor = end
+          }
+          return bytes
+        }
+        return try await source.read(offset: offset, count: count)
+      }
       var bytes = Data()
       var cursor = offset
       while cursor < offset + count {
@@ -357,9 +377,11 @@
       }
       let requirement: NativeStubStagingRequirement
       do {
-        requirement = try await NativeStubStagingRequirement.estimate(
-          source: open(firmware.sourceURL), firmware: firmware,
-          deviceIdentifier: deviceIdentifier, boardID: boardID(), chipID: facts.hardware.chipID)
+        requirement = try await InstallerPerformance.measuring("ipsw_stub_estimate") {
+          try await NativeStubStagingRequirement.estimate(
+            source: open(firmware.sourceURL), firmware: firmware,
+            deviceIdentifier: deviceIdentifier, boardID: boardID(), chipID: facts.hardware.chipID)
+        }
       } catch NativeFirmwareSelectionError.updateArchiveOnly(let version) {
         // An update archive whose Recovery image patches an earlier one.
         throw InstallerPlanPreparationError.firmwareArchiveUnsupported(version: version)

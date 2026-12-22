@@ -40,6 +40,16 @@
       XCTAssertEqual(update.message, PlainLanguage.bootLoaderShutdownBody)
     }
 
+    func testTheRecoveryHandoffNamesThePreparationItsActionRuns() {
+      let handoff = ConfirmationSheet.shutDown(
+        volumeName: "Aurora Fedora Remix",
+        action: PlainLanguage.prepareAndShutDownConfirmationAction, onConfirm: {}, onCancel: {})
+      XCTAssertEqual(handoff.action, "Prepare and Shut Down Now")
+      XCTAssertEqual(handoff.returnKeyChoice, .action)
+      XCTAssertEqual(
+        handoff.message, PlainLanguage.shutdownConfirmationBody(volumeName: "Aurora Fedora Remix"))
+    }
+
     func testTheButtonThatOpensTheConfirmationEndsInAnEllipsis() {
       XCTAssertEqual(PlainLanguage.recoveryShutDown, "Shut Down…")
       XCTAssertEqual(PlainLanguage.shutdownConfirmationAction, "Shut Down")

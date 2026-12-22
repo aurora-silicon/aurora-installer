@@ -137,6 +137,23 @@ struct AccountSetupFailure: Error {
     } catch {}
     let names = try fm.contentsOfDirectory(atPath: root.path)
     precondition(names.allSatisfy { !$0.hasSuffix(".tmp") })
+    // Explicit mode sets world-readable boot copies even under a restrictive umask.
+    let previousUmask = umask(0o077)
+    defer { _ = umask(previousUmask) }
+    let protectedFile = root.appendingPathComponent("protected.bin")
+    try RecoveryFileTransaction.write(Data("secret".utf8), to: protectedFile)
+    precondition(lstat(protectedFile.path, &info) == 0 && (info.st_mode & 0o7777) == 0o600)
+    let readableFile = root.appendingPathComponent("boot.bin")
+    try RecoveryFileTransaction.write(
+      Data("stage1".utf8), to: readableFile, protect: false, mode: 0o644)
+    precondition(lstat(readableFile.path, &info) == 0 && (info.st_mode & 0o7777) == 0o644)
+    // The mode stays when the file is written again over a private one.
+    precondition(chmod(readableFile.path, 0o600) == 0)
+    try RecoveryFileTransaction.write(
+      Data("stage1 again".utf8), to: readableFile, protect: false, mode: 0o644)
+    precondition(lstat(readableFile.path, &info) == 0 && (info.st_mode & 0o7777) == 0o644)
+    let reread = try Data(contentsOf: readableFile)
+    precondition(reread == Data("stage1 again".utf8))
     print(
       "PASS file rollback bytes, original absence, mode, interruption resume, target binding, "
         + "metadata through the opened file and protected creation")

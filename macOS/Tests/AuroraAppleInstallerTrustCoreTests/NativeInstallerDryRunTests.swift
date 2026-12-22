@@ -8,7 +8,7 @@
 
     private func machine(
       device: String, chip: UInt64, macOS: String, boot: String,
-      recovery: String = "25.7.83.0.0,0"
+      recovery: String = "25.7.83.0.0,0", freeGiB: UInt64 = 100
     ) throws -> Data {
       let isc = "00000000-0000-4000-8000-000000000001"
       let store = "00000000-0000-4000-8000-000000000002"
@@ -52,7 +52,7 @@
         ],
         "containers": [
           [
-            "storeUUID": store, "capacity": macOSEnd - 524_312_576, "free": 100 * gib,
+            "storeUUID": store, "capacity": macOSEnd - 524_312_576, "free": freeGiB * gib,
             "preferredMinimum": 100 * gib,
             "systems": [
               ["group": group, "label": "Macintosh HD", "stub": false, "version": macOS]
@@ -90,12 +90,28 @@
       return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    func testM2ProPlansFreeSpaceAfterMacOSWithThe13Point5Stub() async throws {
+    func testExhaustedResizeReportsSpaceRefusalAlongsideValidFreePlan() async throws {
       let result = try await run(
-        machine(device: "apple,j414s", chip: 0x6020, macOS: "26.6.2", boot: "mBoot-18000.161.10"))
+        machine(
+          device: "apple,j414s", chip: 0x6020, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0", freeGiB: 10))
+      let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+      let resize = try XCTUnwrap(candidates.first { $0["kind"] as? String == "resize" })
+      XCTAssertEqual(resize["insufficient_space"] as? Bool, true)
+      XCTAssertNil(resize["plan"])
+      let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+      XCTAssertNotNil(free["plan"])
+      XCTAssertNil(free["insufficient_space"])
+    }
+
+    func testM2ProPlansFreeSpaceAfterMacOSWithThePinnedStub() async throws {
+      let result = try await run(
+        machine(
+          device: "apple,j414s", chip: 0x6020, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0"))
       XCTAssertEqual(result["supported"] as? Bool, true)
       let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
-      XCTAssertEqual(firmware["version"] as? String, "13.5")
+      XCTAssertEqual(firmware["version"] as? String, "27.2")
       let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
       let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
       let plan = try XCTUnwrap(free["plan"] as? [String: Any])
@@ -149,6 +165,22 @@
       let install = available - available % unit
       XCTAssertEqual(plan["length_bytes"] as? UInt64, install)
       XCTAssertEqual(plan["offset_bytes"] as? UInt64, offset + length - install)
+    }
+
+    func testT6031PlansTheSamePinnedStubSizeAsInspection() async throws {
+      for device in ["apple,j514c", "apple,j516c"] {
+        let result = try await run(
+          machine(
+            device: device, chip: 0x6031, macOS: "27.2", boot: "mBoot-20457.41.3",
+            recovery: "26.2.123.0.0,0"))
+        let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
+        XCTAssertEqual(firmware["version"] as? String, "27.2", device)
+        XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872, device)
+        let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+        let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+        let plan = try XCTUnwrap(free["plan"] as? [String: Any])
+        XCTAssertEqual(plan["stub_bytes"] as? UInt64, 5_999_951_872, device)
+      }
     }
 
     func testJ516sPlansThePinnedMacOS272StubAndAsksOlderMacOSToUpdate() async throws {
@@ -252,7 +284,14 @@
 
     func testNeoUsesTheLargeStubAndCustomBootArguments() async throws {
       let result = try await run(
-        machine(device: "apple,j700", chip: 0x8140, macOS: "26.6.2", boot: "mBoot-18000.161.10"))
+        machine(
+          device: "apple,j700", chip: 0x8140, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0"))
+      let firmware = try XCTUnwrap(result["firmware"] as? [String: Any])
+      XCTAssertEqual(firmware["version"] as? String, "27.2")
+      XCTAssertEqual(
+        (firmware["source_url"] as? String)?.hasSuffix("UniversalMac_27.2_26B123_Restore.ipsw"),
+        true)
       XCTAssertEqual(result["supported"] as? Bool, true)
       XCTAssertEqual(result["inspection_stub_bytes"] as? UInt64, 5_999_951_872)
       XCTAssertEqual(result["one_true_recovery_boot_policy"] as? [String], ["-nca"])

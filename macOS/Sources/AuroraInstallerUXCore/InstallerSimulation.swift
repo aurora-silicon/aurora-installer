@@ -1,4 +1,4 @@
-#if DEBUG && os(macOS)
+#if (DEBUG || AURORA_PLAYGROUND) && os(macOS)
   import Foundation
   import AuroraAppleInstallerTrustCore
 
@@ -132,6 +132,12 @@
     }
 
     public var isSimulation: Bool { true }
+    /// Test data for the review's report. A simulation never sends one.
+    public func installStatsFacts() -> InstallStatsFacts? {
+      InstallStatsFacts(
+        installer: "0.0.0", channel: channel.rawValue, release: 1, profile: "fedora-gnome",
+        model: "Mac99,1", chip: "Apple M1", macOS: "27.2")
+    }
     public var installationBlocked: Bool { scenario == .unsupported }
     public var engineSupported: Bool { scenario != .unsupported && scenario != .engineUnavailable }
     public var hasApprovedPlan: Bool { lock.withLock { approved } }
