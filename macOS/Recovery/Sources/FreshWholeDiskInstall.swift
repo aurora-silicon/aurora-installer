@@ -853,6 +853,19 @@ enum FreshWholeDiskInstall {
 
   // MARK: The installation
 
+  /// Refuses to delete macOS while the shared Remove macOS gate is off (#423).
+  /// Disk-image tests build with FRESH_WHOLE_DISK_TEST to replay the
+  /// destructive steps on stand-in disks; the normal build keeps the gate.
+  static func removalRefusal(for plan: FreshWholeDiskPlan) -> FreshWholeDiskRefusal? {
+    guard plan.macOS != nil else { return nil }
+    #if FRESH_WHOLE_DISK_TEST
+      return nil
+    #else
+      guard !MacOSRemovalFeature.isEnabled else { return nil }
+      return FreshWholeDiskRefusal(message: MacOSRemoval.disabledMessage)
+    #endif
+  }
+
   /// Everything from the first reading to a laid-out disk. `confirmed` is
   /// whether the person typed the phrase for this plan; without it a disk
   /// that still holds macOS stops before anything changes. `preflight`
@@ -869,6 +882,7 @@ enum FreshWholeDiskInstall {
   ) throws -> [FreshWholeDiskRole: WholeDiskPartition] {
     var layout = try read(disk, tools: tools)
     let plan = try FreshWholeDisk.plan(layout, request: request)
+    if let refusal = removalRefusal(for: plan) { throw refusal }
     var places = JournalPlaces(working: journalURL, durable: nil)
     // Once the startup container exists its copy is the newest: it is
     // written first, and it is the one a restart leaves.
