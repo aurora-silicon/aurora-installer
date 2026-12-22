@@ -991,8 +991,12 @@ enum FreshWholeDiskInstall {
       // planned by the alignment slack of the rows before it.
       let slack = role == .root ? FreshWholeDisk.alignmentSlack * UInt64(index + 1) : 0
       let planned = plan.rows[index].size
-      try validateImage(
-        image, partitionSize: planned > slack ? planned - slack : 0, role: role)
+      do {
+        try validateImage(
+          image, partitionSize: planned > slack ? planned - slack : 0, role: role)
+      } catch let failure as FreshWholeDiskInstallFailure where plan.macOS != nil {
+        throw FreshWholeDiskRefusal(message: failure.message + " Nothing was changed.")
+      }
     }
     if plan.macOS != nil {
       try refuseFromMacOSRecovery(plan, tools: tools)
