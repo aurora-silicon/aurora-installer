@@ -2338,6 +2338,35 @@
       confirmSession.approve()
       XCTAssertTrue(confirmSession.canStartInstallation)
       await confirmGate.release()
+
+      // If a hotspot drops during helper setup, submit() falls back to
+      // waitUntilPayloadVerified() after Download now is no longer shown.
+      // Submitting the install must approve metered downloads before waiting so
+      // the transfer does not stall when the hotspot returns.
+      let submitEnv = MockInstallerEnvironment()
+      submitEnv.payloadPrefetchRequired = true
+      submitEnv.supportsParallelPayloadDownload = true
+      submitEnv.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
+      submitEnv.releasePrefetchOnApprove = true
+      let submitGate = OperationGate()
+      submitEnv.prefetchGate = submitGate
+      let submitSession = InstallerSession(environment: submitEnv)
+      await submitSession.inspect()
+      await submitSession.continueToPlan()
+      submitSession.continueToPlanReview()
+      await submitGate.waitUntilEntered()
+      submitSession.setAcknowledged(true)
+      submitSession.approve()
+      XCTAssertTrue(submitSession.canStartInstallation)
+      submitSession.presentInstallCredentials()
+      submitEnv.onEnsureHelper = {
+        submitEnv.emitPrefetchState(.waitingForNetwork)
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+      await submitSession.submit(try authorization())
+      XCTAssertEqual(submitEnv.prefetchApproveMeteredCount, 1)
+      XCTAssertEqual(submitEnv.prefetchWaitCount, 1)
+      XCTAssertEqual(submitEnv.executeCount, 1)
     }
   }
 
@@ -2615,6 +2644,8 @@
 
     func probeHelperStatus() async -> HelperDisplay { probedHelper ?? helper }
 
+    var onEnsureHelper: (@Sendable () async -> Void)?
+
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws {
@@ -2624,6 +2655,7 @@
         self.ensureHelperError = nil
         throw ensureHelperError
       }
+      await onEnsureHelper?()
     }
 
     func requestShutdown() -> Bool {
@@ -2640,10 +2672,18 @@
       storedEncryptLinuxDisk = encrypt
     }
 
+    private var prefetchProgress: (@Sendable (PayloadPrefetchState) -> Void)?
+
+    func emitPrefetchState(_ state: PayloadPrefetchState) {
+      payloadPrefetchState = state
+      prefetchProgress?(state)
+    }
+
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
       prefetchStartCount += 1
+      prefetchProgress = progress
       progress(initialPrefetchState)
       let fails = prefetchFailure
       await prefetchGate?.wait()
@@ -2667,9 +2707,14 @@
       prefetchRestartCount += 1
     }
 
+    var releasePrefetchOnApprove = false
     private(set) var prefetchApproveMeteredCount = 0
     func approveMeteredPayloadPrefetch() {
       prefetchApproveMeteredCount += 1
+      if releasePrefetchOnApprove {
+        let gate = prefetchGate
+        Task { await gate?.release() }
+      }
     }
 
     var preparationSteps: [String] = []

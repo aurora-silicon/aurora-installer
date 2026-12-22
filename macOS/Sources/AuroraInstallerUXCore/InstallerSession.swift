@@ -1250,6 +1250,9 @@
           // app-side prefetch does not mark the UI download state as failed.
           forgetPrefetchWatcher()
         } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
+          // Submitting an install confirms downloading even if a hotspot
+          // dropped during helper setup and returns before any byte arrived.
+          environment.approveMeteredPayloadPrefetch()
           try await environment.waitUntilPayloadVerified()
           prefetchState = .verified
         }
