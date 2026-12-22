@@ -35,6 +35,7 @@ import os
 import plistlib
 import re
 import shlex
+import stat
 import sys
 import time
 import urllib.request
@@ -1082,8 +1083,70 @@ def shrink(plan, root):
                       f"`sfdisk -l {plan['disk']}` before restarting.")
 
 
+def completed_claim(done, esp_uuid):
+    """All claim writers retain the removal record and add the claimed
+    partition. Older claims have no layout. A one-root claimedSize is the
+    space added, so it need not equal today's partition size."""
+    if not isinstance(done, dict) or type(done.get("schema")) is not int or done["schema"] != 1:
+        return False
+    if done.get("phase") != "claimed" or {"pendingESP", "pendingVerify", "fault"}.intersection(done):
+        return False
+    if "layout" in done and done["layout"] not in ("one-root", "two-devices", "initramfs"):
+        return False
+    if not isinstance(done.get("claimedNode"), str) or not done["claimedNode"].strip():
+        return False
+    if type(done.get("claimedSize")) is not int or done["claimedSize"] <= 0:
+        return False
+    try:
+        ids = [wd.norm(done[k]) for k in ("espUUID", "installationStoreUUID",
+                                         "removedPartitionUUID", "claimedPartitionUUID")]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return ids[0] == esp_uuid and len(set(ids)) == len(ids)
+
+
+def whole_disk_reservation(esp, esp_uuid):
+    """A free extent may still belong to a whole-disk migration. Only the
+    completed claim remains on the ESP after the last grow and restart."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate field")
+        return obj
+
+    for name in (wd.RECORD, wd.LUKS_GROW, wd.DONE):
+        path = os.path.join(esp, name)
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"Cannot check {name} on the EFI partition for a whole-disk migration."
+        if name != wd.DONE:
+            return f"A whole-disk migration is pending ({name}). Finish it before reusing space."
+        try:
+            if stat.S_ISREG(mode):
+                with open(path, encoding="utf-8") as f:
+                    done = json.load(f, object_pairs_hook=unique)
+                if completed_claim(done, esp_uuid):
+                    continue
+        except (OSError, ValueError, RecursionError):
+            pass
+        return f"Cannot confirm a completed whole-disk migration from {name} on the EFI partition."
+    return None
+
+
+def unreserved_esp(a, chosen):
+    esp = a.esp or wd.esp_mount(chosen["esp"])
+    problem = whole_disk_reservation(esp, chosen["esp"])
+    if problem:
+        raise Refusal(problem)
+    return esp
+
+
 def cmd_apply(a):
     chosen, plan = build(a)
+    unreserved_esp(a, chosen)
     print(plan_text(plan))
     if a.dry_run:
         print("\nDry run: nothing was changed.")
@@ -1099,14 +1162,16 @@ def cmd_apply(a):
     if again["digest"] != plan["digest"]:
         raise Refusal("The disk changed since the plan was shown; nothing was changed. Run it "
                       "again.")
-    esp = a.esp or wd.esp_mount(chosen["esp"])
+    # An ESP journal can change without changing the GPT or plan digest.
     if plan["shrink"]:
+        unreserved_esp(a, chosen)
         print(f"Shrinking {plan['shrink']['node']} ...")
         shrink(plan, a.root)
     after = wd.read_gpt(plan["disk"])
     have = [(p["uuid"], p["start"], p["size"]) for p in after["parts"]]
     if have != [(p["uuid"], p["start"], p["size"]) for p in plan["partitions"]]:
         raise Refusal(f"The partition table isn't as planned; check `sfdisk -l {plan['disk']}`.")
+    esp = unreserved_esp(a, chosen)
     plan["created"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     d = os.path.join(esp, REQUEST_DIR)
     wd.write_atomic(os.path.join(d, "request.json"), plan)
@@ -1148,6 +1213,9 @@ def regrow_plan(gpt, root, root_devs=None, crypt=None):
 def cmd_cancel(a):
     chosen = wd.read_chosen(a.chosen)
     esp = a.esp or wd.esp_mount(chosen["esp"])
+    problem = whole_disk_reservation(esp, chosen["esp"])
+    if a.regrow and problem:
+        raise Refusal(problem)
     d = os.path.join(esp, REQUEST_DIR)
     gone = [n for n in ("request.json", "restore.sh") if os.path.exists(os.path.join(d, n))]
     if a.dry_run:
@@ -1156,6 +1224,8 @@ def cmd_cancel(a):
         for n in gone:
             os.unlink(os.path.join(d, n))
         print("Removed the request." if gone else "There is no request.")
+    if problem:
+        return 0  # plain cancel still works, without suggesting --regrow
     disk = a.disk or wd.disk_of(chosen["esp"])
     gpt = wd.read_gpt(disk)
     try:
@@ -1165,6 +1235,8 @@ def cmd_cancel(a):
         if a.regrow:
             raise
         return 0  # the request is gone; the grow hint just doesn't apply here
+    if a.regrow:
+        unreserved_esp(a, chosen)
     if free < GIB:
         # An encrypted root whose partition was grown before the last restart:
         # the volume follows the partition at unlock, the file system here.
