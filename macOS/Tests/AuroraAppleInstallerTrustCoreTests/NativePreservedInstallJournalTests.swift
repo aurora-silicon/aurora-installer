@@ -58,7 +58,7 @@
       return (transcript, plan)
     }
 
-    private static func refreshedSpaceAdvice(_ transcript: Data) throws -> Data {
+    static func refreshedSpaceAdvice(_ transcript: Data) throws -> Data {
       var lines = Array(transcript).split(separator: UInt8(10)).map { Data($0) }
       var row = try XCTUnwrap(
         JSONSerialization.jsonObject(with: lines[1]) as? [String: Any])
@@ -79,6 +79,15 @@
         refreshed.append(10)
       }
       return refreshed
+    }
+
+    /// The same plan over a retained installation with another identity.
+    private static func otherTarget(_ transcript: Data) throws -> Data {
+      let text = try XCTUnwrap(String(data: transcript, encoding: .utf8))
+      return Data(
+        text.replacingOccurrences(
+          of: String(repeating: "a", count: 64), with: String(repeating: "9", count: 64)
+        ).utf8)
     }
 
     private func receipt(_ plan: ValidatedEnginePlan) -> NativePreservedInstallReceipt {
@@ -125,6 +134,7 @@
         bindingDigest: binding, planDigest: plan.planDigest,
         deviceIdentifier: plan.deviceIdentifier, storeIdentifier: plan.storeIdentifier,
         installationIntent: .reinstall)
+      let refreshed = try Self.refreshedSpaceAdvice(transcript)
       let completed = receipt(plan)
       let configuration = try InstallConf(encrypt: false, lane: "edge")
       do {
@@ -133,6 +143,19 @@
         XCTAssertEqual(try journal.snapshot().state, .ready)
         try journal.bindInstallConf(configuration)
         try journal.requireInstallConf(configuration)
+      }
+      do {
+        // Refused before the first write, then tried again after macOS used
+        // more space: the saved header stays, and the same plan continues.
+        let journal = try NativePreservedInstallJournal(
+          url: journalURL, package: package, transcript: refreshed, owner: geteuid())
+        let saved = try journal.snapshot()
+        XCTAssertEqual(saved.state, .ready)
+        XCTAssertEqual(saved.transcript, transcript)
+        XCTAssertTrue(saved.continues(transcript))
+        XCTAssertTrue(saved.continues(refreshed))
+        XCTAssertFalse(saved.continues(Data(transcript.prefix(17))))
+        XCTAssertFalse(saved.continues(try Self.otherTarget(transcript)))
         try journal.begin()
         try journal.begin()
         XCTAssertEqual(try journal.snapshot().state, .started)
@@ -159,7 +182,6 @@
           try reopened.bindInstallConf(InstallConf(encrypt: true, lane: "edge")))
         XCTAssertFalse(executor.canRetryRecoveryAuthorization(identity, in: root))
       }
-      let refreshed = try Self.refreshedSpaceAdvice(transcript)
       XCTAssertEqual(
         try AppleInstallerTrustCore().validateEngineTranscript(refreshed).plan, plan)
       do {

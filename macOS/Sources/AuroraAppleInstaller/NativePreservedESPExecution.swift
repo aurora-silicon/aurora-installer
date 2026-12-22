@@ -27,7 +27,7 @@
       let baseline = prepared.diskSnapshot
       guard package.installationIntent == .reinstall, state.plan == approved,
         state.targetIdentity == target.identityDigest, state.state == .started,
-        state.transcript.starts(with: prepared.transcript),
+        state.continues(prepared.transcript),
         target.disk == baseline.disk, baseline.disk == approved.storeIdentifier,
         installedStage1 == prepared.stage1,
         try journal.imageReceipt("boot") == boot,
