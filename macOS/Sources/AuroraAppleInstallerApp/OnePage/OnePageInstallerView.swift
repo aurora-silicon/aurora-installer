@@ -929,6 +929,11 @@ struct OnePageInstallerView: View {
           developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
           onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
           onChangeSpace: locked ? nil : { showsReview = false },
+          macWireless: descriptor.offersMacWireless && !plan.preservesStage1
+            ? Binding(
+              get: { session.usesMacWireless }, set: { session.setUsesMacWireless($0) })
+            : nil,
+          macWirelessEnabled: !locked && !session.isBusy,
           installStats: session.installStatsPreview(for: plan).map { preview in
             InstallStatsChoice(
               isOn: Binding(

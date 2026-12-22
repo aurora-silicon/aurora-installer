@@ -819,6 +819,9 @@
     /// The answer the installed system finds, so it doesn't ask again: `nil`
     /// leaves the question to it.
     func handOverInstallStatsChoice(_ shares: Bool?)
+    /// Whether the installed system may take macOS's Wi-Fi networks and
+    /// Bluetooth devices from this Mac's NVRAM.
+    func handOverMacWirelessChoice(_ uses: Bool)
     /// Sends one report the person chose to share. Failure is silent.
     func sendInstallStats(_ body: Data) async
   }
@@ -950,6 +953,7 @@
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
     public func installStatsFacts() -> InstallStatsFacts? { nil }
     public func handOverInstallStatsChoice(_ shares: Bool?) {}
+    public func handOverMacWirelessChoice(_ uses: Bool) {}
     public func sendInstallStats(_ body: Data) async {}
   }
 #endif

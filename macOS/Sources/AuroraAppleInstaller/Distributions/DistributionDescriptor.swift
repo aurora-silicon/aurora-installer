@@ -32,6 +32,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     /// so the installer hands macOS's over. Only for a first boot that reads
     /// them: nothing else needs the Mac's name on the ESP.
     public static let macNames = Self(rawValue: 1 << 3)
+    /// First boot can take the Wi-Fi networks and Bluetooth devices macOS
+    /// keeps in the Mac's NVRAM, only if install.conf says the owner wants
+    /// that: the installer offers the choice.
+    public static let macWireless = Self(rawValue: 1 << 4)
   }
 
   /// A signed payload layout this distribution's metadata may name, and
@@ -116,6 +120,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   public var startupName: String { "Aurora " + shortTitle }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
   public var supportsEncryption: Bool { capabilities.contains(.encryption) }
+  public var offersMacWireless: Bool { capabilities.contains(.macWireless) }
   /// The tile's lettermark, drawn when `logo` is nil.
   public var monogram: String { String(shortTitle.prefix(1)) }
   /// One signed profile per desktop: `<distribution>-<desktop>`.

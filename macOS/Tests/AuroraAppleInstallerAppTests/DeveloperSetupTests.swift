@@ -288,18 +288,24 @@
       #endif
     }
 
-    private func readyHeight(developerMode: Bool) -> CGFloat {
+    private func readyHeight(developerMode: Bool, macWireless: Binding<Bool>? = nil) -> CGFloat {
       let plan = PlanDisplay(
         diskTotalBytes: 994_662_584_320, auroraBytes: 137_438_953_472,
         bindingDigest: "sha256:" + String(repeating: "b", count: 64))
       let ready = ReadyToInstallView(
         plan: plan, target: .fedora, selection: AuroraInstallationSelection(),
         allocationBytes: plan.auroraBytes, encryption: nil, encryptionEnabled: false,
-        developerMode: developerMode
+        developerMode: developerMode, macWireless: macWireless
       ) {
         EmptyView()
       }
       return NSHostingView(rootView: ready.frame(width: 640)).fittingSize.height
+    }
+
+    func testTheWirelessChoiceShowsOnlyWhereItIsOffered() {
+      XCTAssertGreaterThan(
+        readyHeight(developerMode: false, macWireless: .constant(false)),
+        readyHeight(developerMode: false))
     }
 
     /// Only a Developer mode install permits the host proxy, so only then

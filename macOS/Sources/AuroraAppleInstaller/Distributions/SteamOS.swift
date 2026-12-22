@@ -11,7 +11,7 @@ extension DistributionDescriptor {
       + "and adds Aurora's hardware support. It is not provided, endorsed or supported by "
       + "Valve. SteamOS and Steam are trademarks of Valve Corporation.",
     payloadLayouts: [.init("steamos-ab-v1", filesystem: "ext4")],
-    capabilities: [.desktopChoice, .macNames],
+    capabilities: [.desktopChoice, .macNames, .macWireless],
     availability: steamOSAvailability)
 }
 
