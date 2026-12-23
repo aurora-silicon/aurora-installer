@@ -38,6 +38,12 @@ on:
         type: boolean
         default: false
         required: true
+      runner:
+        description: GitHub's Mac to build on. macos-15 has the same Xcode 26.2; use it when no macos-26 is free
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+        required: true
       notes_path:
         description: Repo-relative Markdown release notes file (required when publish-release is true)
         default: ''
@@ -53,7 +59,7 @@ jobs:
     # The signing and notary secrets live in this environment. Its protection
     # rules (required reviewers) gate every run, whichever branch is dispatched.
     environment: apple-signing
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     outputs:
       omarchy: ${{ steps.catalogs.outputs.omarchy }}
