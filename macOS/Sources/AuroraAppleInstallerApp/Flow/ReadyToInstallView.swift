@@ -43,11 +43,19 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
         InstallerCard(padding: 0) {
           VStack(alignment: .leading, spacing: 0) {
             if let visibleEncryption {
-              OptionToggleRow(
-                title: "Encrypt \(target.shortTitle)",
-                isOn: visibleEncryption
-              )
-              .disabled(!encryptionEnabled)
+              VStack(alignment: .leading, spacing: Space.xs) {
+                OptionToggleRow(
+                  title: "Encrypt \(target.shortTitle)",
+                  isOn: visibleEncryption
+                )
+                .disabled(!encryptionEnabled)
+                if visibleEncryption.wrappedValue {
+                  Text(PlainLanguage.encryptLinuxDiskFirstStart)
+                    .font(InstallerTheme.caption)
+                    .foregroundStyle(flavour.palette.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+              }
               .padding(.horizontal, Space.l)
               .padding(.vertical, Space.s)
             }
