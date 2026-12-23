@@ -34,9 +34,15 @@
     public static let partitionsTitle = "Partitions on this Mac"
     public static let partitionsSubtitle =
       "To make room, erase a partition or shrink macOS."
+    public static let partitionsFreeSpaceSubtitle =
+      "There’s free space to install into. You don’t need to erase anything or shrink macOS."
+    public static let partitionsFreeSpace = "Free space"
+    public static let partitionsFreeSpaceTooSmall = "too small to install into"
     public static let partitionsAddHeading = "Where to install"
     public static let partitionsNoRoomTitle = "No room for another installation"
-    public static let partitionsNotByAurora = "Not installed by Aurora"
+    /// Linux this app didn't install: by hand, with another installer, or
+    /// moved since.
+    public static let partitionsSetUpElsewhere = "set up outside this app"
     /// The removal service's scan found another installation than the row
     /// the person chose to erase.
     public static let removalTargetMismatch =
