@@ -13,7 +13,8 @@ enum TrademarkNotice {
       + "United States and other countries. Official Fedora is available at fedoraproject.org.",
     "Debian is a registered trademark owned by Software in the Public Interest, Inc.",
     "Ubuntu is a registered trademark of Canonical Ltd.",
-    "Gentoo is a trademark of the Gentoo Foundation, Inc.",
+    "Gentoo is a trademark of the Gentoo Foundation, Inc. Official Gentoo is available at "
+      + "gentoo.org.",
     "KDE® is a registered trademark of KDE e.V. GNOME is a registered trademark or "
       + "trademark of the GNOME Foundation in the United States or other countries.",
     "Apple, Mac, MacBook and macOS are trademarks of Apple Inc., "
@@ -26,6 +27,8 @@ enum TrademarkNotice {
       + "the NixOS Marketing Team, from github.com/NixOS/branding, CC BY 4.0; resized.",
     "Debian Open Use Logo, Copyright (c) 1999 Software in the Public Interest, Inc., "
       + "CC BY-SA 3.0 or LGPL 3.0 or later; the resized copy is shared under the same terms.",
+    "Gentoo logo, copyright Gentoo Foundation and Lennart Andre Rolland, CC BY-SA 2.5; the "
+      + "resized copy is shared under the same licence.",
     "Omarchy artwork from Omarchy Mac by Aurora Silicon.",
     "Omarchy progress icon (progress-icon.sh) and ASCII wordmark (logo.txt) ported from "
       + "omacom/omarchy, Copyright (c) David Heinemeier Hansson, licensed under the MIT License.",

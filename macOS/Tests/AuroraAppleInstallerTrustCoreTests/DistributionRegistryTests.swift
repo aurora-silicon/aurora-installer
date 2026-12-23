@@ -69,6 +69,7 @@
         desktops: ["kde", "gnome", "minimal"], defaultDesktop: "kde",
         notice:
           "Aurora, based on Gentoo, is not provided or endorsed by the Gentoo project. "
+          + "Official Gentoo is available at [gentoo.org](https://www.gentoo.org/). "
           + "Gentoo is a trademark of the Gentoo Foundation, Inc.",
         legacyTitles: [], layouts: ["gentoo-btrfs-v1": "btrfs"], availability: .developerOnly),
       Expected(
@@ -250,7 +251,7 @@
         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
         [
           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
-          "debian": "debian", "ubuntu": "ubuntu", "gentoo": nil,
+          "debian": "debian", "ubuntu": "ubuntu", "gentoo": "gentoo",
         ])
     }
 

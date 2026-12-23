@@ -83,6 +83,7 @@
           "arch.png", "arch@2x.png", "arch-dark.png", "arch-dark@2x.png",
           "nixos.png", "nixos@2x.png", "debian.png", "debian@2x.png",
           "ubuntu.png", "ubuntu@2x.png", "ubuntu-dark.png", "ubuntu-dark@2x.png",
+          "gentoo.png", "gentoo@2x.png",
         ])
       let manifest = try Self.brandManifest()
       for file in files {
@@ -119,6 +120,7 @@
       XCTAssertTrue(credits.contains("NixOS Logo\u{201D} by Simon Frankau"))
       XCTAssertTrue(credits.contains("from github.com/NixOS/branding, CC BY 4.0"))
       XCTAssertTrue(credits.contains("Debian Open Use Logo, Copyright (c) 1999 Software in the"))
+      XCTAssertTrue(credits.contains("Gentoo Foundation and Lennart Andre Rolland, CC BY-SA 2.5"))
     }
 
     private static let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
