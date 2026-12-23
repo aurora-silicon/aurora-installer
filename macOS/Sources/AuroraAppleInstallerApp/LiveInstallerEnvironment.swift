@@ -867,6 +867,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) })
       } catch InstallerAllocationRecommendationError.noEligibleCandidate {
         throw InstallerPlanPreparationError.targetUnavailable
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: target, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
       }
       let chosen = recommendation.candidate
       let offset =
@@ -883,14 +888,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       else { throw InstallerPlanPreparationError.targetUnavailable }
     } else {
       if !existing.isEmpty { return .existingInstallChoice(existing) }
-      recommendation = try InstallerAllocationRecommendation(
-        inventory: inventory,
-        targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-        reservedBytes: planningReserve,
-        snapshotConstraint: {
-          APFSSnapshotInspector().constraint(in: host.storage)
-        }
-      )
+      do {
+        recommendation = try InstallerAllocationRecommendation(
+          inventory: inventory,
+          targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
+          reservedBytes: planningReserve,
+          snapshotConstraint: {
+            APFSSnapshotInspector().constraint(in: host.storage)
+          }
+        )
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: nil, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
+      }
     }
     if !preservingStage1 {
       // A fresh installation caches and decodes restore files on macOS and
@@ -1007,6 +1019,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if first { InstallerLog.progress(warning) }
     return warning
+  }
+
+  /// A macOS too full to shrink is told everything to free at once. When the
+  /// staging estimate isn't available, the refusal stays as it was.
+  private func includingStaging(
+    _ error: InstallerAllocationRecommendationError, inventory: ValidatedEngineInventory,
+    target: InstallerPlanTarget?, host: AppleSiliconHostInspection, assets: PreparedInstallerAssets
+  ) async -> InstallerAllocationRecommendationError {
+    guard case .insufficientSpace = error,
+      let staging = try? await stagingRequirement(
+        deviceIdentifier: host.identity.deviceIdentifier, metadata: assets.metadata),
+      let free = try? macOSFreeBytes()
+    else { return error }
+    let payloadBytes = assets.payload.artifact.expectedSizeBytes
+    return MacOSStagingAdmission.includingStaging(
+      error, inventory: inventory, target: target,
+      macOSStoreIdentifier: host.storage.physicalStoreIdentifier, macOSFreeBytes: free,
+      outstandingDownloadBytes: payloadBytes
+        - min(payloadBytes, prefetch.bytesOnDisk(for: assets.payload)),
+      stagingBytes: staging)
   }
 
   private func stagingRequirement(
