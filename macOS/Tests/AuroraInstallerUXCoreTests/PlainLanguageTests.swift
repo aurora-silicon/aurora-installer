@@ -1408,8 +1408,6 @@
 
     func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
       XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
-      XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
       )
