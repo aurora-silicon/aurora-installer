@@ -76,7 +76,7 @@
       func interrupted(_ space: Range<UInt64>?) async -> (
         MockInstallerEnvironment, InstallerSession
       ) {
-        let environment = environment(layout)
+        let environment = self.environment(layout)
         environment.pendingInstallation = true
         environment.resumeError = InstallerJobError.interrupted
         environment.startOverAvailable = true
