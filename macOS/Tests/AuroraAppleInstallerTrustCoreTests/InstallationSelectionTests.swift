@@ -34,7 +34,7 @@ final class InstallationSelectionTests: XCTestCase {
 
   func testEachLinuxDesktopHasItsOwnProfile() {
     let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0"
-    let distributions: [AuroraDistribution] = [.fedora, .arch, .nixos, .debian, .ubuntu]
+    let distributions: [AuroraDistribution] = [.fedora, .arch, .nixos, .debian, .ubuntu, .gentoo]
     XCTAssertEqual(
       AuroraDistribution.installable,
       distributions + (optedIn ? [.omarchy] : []))
@@ -44,6 +44,7 @@ final class InstallationSelectionTests: XCTestCase {
       "nixos-kde", "nixos-gnome", "nixos-minimal",
       "debian-kde", "debian-gnome", "debian-minimal",
       "ubuntu-gnome", "ubuntu-minimal",
+      "gentoo-kde", "gentoo-gnome", "gentoo-minimal",
     ]
     if optedIn { expected.insert("omarchy-hyprland") }
     XCTAssertEqual(AuroraInstallationSelection.allProfileIDs, expected)
