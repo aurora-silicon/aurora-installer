@@ -1193,12 +1193,12 @@
 
     /// A failure is the result only when the installation can't continue from
     /// it; otherwise it waits for Try again or Start over.
-    private func settleStats(_ failure: SavedInstallStats.Failure?) {
+    private func settleStats(_ failure: SavedInstallStats.Failure?, asks: Bool = true) {
       guard let failure, var stats = sharedStats else { return }
       if recoveryRetryAvailable {
         stats.failure = failure
         keepStats(stats)
-        if stats.shares == nil { askAfterFailure(nil) }
+        if asks, stats.shares == nil { askAfterFailure(nil) }
       } else {
         reportFailure(failure)
       }
@@ -1533,7 +1533,10 @@
           forgetStats()
         }
         await refreshPendingOptions(after: error)
-        settleStats(failure)
+        // Waiting for the password again is a pause, not a result to ask about.
+        settleStats(
+          failure,
+          asks: error as? EngineXPCSubmissionError != .recoveryAuthorizationFailed)
       }
     }
 

@@ -285,13 +285,33 @@
       }
     }
 
+    /// A failure that Try again can continue from.
+    private static let interrupted = EngineXPCSubmissionError.engineFailed(
+      EngineFailureNotice(
+        reason: .networkUnavailable, exitStatus: 1, diskUnchanged: false,
+        summary: "The connection to Apple's servers was lost."))
+
+    func testAPauseForThePasswordIsNotAskedAbout() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [.failure(EngineXPCSubmissionError.recoveryAuthorizationFailed)]
+      let session = await ready(environment, sharing: false)
+      try await install(session)
+      guard case .failed = session.phase else { return XCTFail("\(session.phase)") }
+      XCTAssertNil(session.installStatsQuestion)
+      XCTAssertNotNil(environment.statsRecord)
+      // The finished installation asks.
+      session.presentRecoveryRetryCredentials()
+      try await install(session)
+      XCTAssertEqual(session.installStatsQuestion?.resultIsKnown, true)
+      XCTAssertTrue(environment.sentStats.isEmpty)
+    }
+
     func testAnAnswerAfterAFailureCoversTheFinalResultAndIsAskedOnce() async throws {
       for shares in [true, false] {
         for startsOver in [true, false] {
           let environment = MockInstallerEnvironment()
-          environment.executeResults = [
-            .failure(EngineXPCSubmissionError.recoveryAuthorizationFailed)
-          ]
+          environment.executeResults = [.failure(Self.interrupted)]
+          environment.retryAfterFailure = true
           environment.startOverAvailable = true
           let session = await ready(environment, sharing: false)
           try await install(session)
@@ -337,7 +357,8 @@
 
       // The app closed with the question open: that is a no.
       let closed = MockInstallerEnvironment()
-      closed.executeResults = [.failure(EngineXPCSubmissionError.recoveryAuthorizationFailed)]
+      closed.executeResults = [.failure(Self.interrupted)]
+      closed.retryAfterFailure = true
       let asked = await ready(closed, sharing: false)
       try await install(asked)
       XCTAssertNotNil(asked.installStatsQuestion)

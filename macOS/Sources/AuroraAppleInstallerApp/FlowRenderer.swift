@@ -175,7 +175,7 @@
       // The same question two seconds after an error.
       let failing = InstallerSession(
         environment: InstallerSimulationEnvironment(
-          scenario: .recoveryRetry, delay: .milliseconds(20)),
+          scenario: .helperFailure, delay: .milliseconds(20)),
         allowsEncryption: selection.distribution.supportsDesktop
           && InstallerBuildProfile.current.allowsEncryption,
         simulatesSharing: true)
