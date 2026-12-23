@@ -100,6 +100,9 @@
       /// installation may still depend on its EFI partition.
       public let hasStartupVolume: Bool
       public let canReclaimSpace: Bool
+      /// Only a startup volume: no system on this disk belongs to it. `name`
+      /// says so, and this is what the volume itself is called.
+      public let leftoverVolumeName: String?
       /// Every row but the running macOS: whether Erase may delete it.
       public let erase: Availability?
       /// Set when Erase is available: exactly what it deletes.
@@ -114,8 +117,9 @@
         startupContainerUUID: String? = nil, partial: Bool = false,
         hasStartupVolume: Bool = true, canReclaimSpace: Bool = false, erase: Availability? = nil,
         eraseTarget: EraseTarget? = nil, reset: Availability? = nil,
-        shrink: InstallerPlanTarget? = nil
+        shrink: InstallerPlanTarget? = nil, leftoverVolumeName: String? = nil
       ) {
+        self.leftoverVolumeName = leftoverVolumeName
         self.eraseTarget = eraseTarget
         self.id = id
         self.kind = kind
@@ -135,6 +139,10 @@
       public var detail: String {
         if canReclaimSpace {
           return "\(PlainLanguage.bytes(bytes)) · \(DiskLayoutDisplay.noStartupVolume)"
+        }
+        if let leftoverVolumeName {
+          return
+            "\(PlainLanguage.bytes(bytes)) · “\(leftoverVolumeName)” · \(DiskLayoutDisplay.noSystemAttached)"
         }
         if partial { return "\(PlainLanguage.bytes(bytes)) · unfinished installation" }
         return kind == .otherLinux && hasStartupVolume
@@ -208,10 +216,16 @@
       }
     }
 
-    /// Every row and the free space between them, in disk order.
+    /// Every row and the free space between them, in disk order. Leftover
+    /// startup volumes come last: they are not systems.
     public var entries: [Entry] {
+      let leftovers = rows.filter { $0.leftoverVolumeName != nil }
+      return listedEntries + leftovers.map(Entry.row)
+    }
+
+    private var listedEntries: [Entry] {
       segments.compactMap { segment in
-        if let row = row(segment.id) { return .row(row) }
+        if let row = row(segment.id) { return row.leftoverVolumeName == nil ? .row(row) : nil }
         guard segment.kind == .free, segment.bytes >= Self.listedFreeBytes else { return nil }
         return .free(
           id: segment.id, bytes: segment.bytes,
@@ -293,6 +307,9 @@
     /// The row for EFI and Linux partitions with no startup volume.
     public static let unusedLinuxName = "Unused Linux partitions"
     public static let noStartupVolume = "no startup volume"
+    /// The row for a startup volume whose Linux is gone.
+    public static let leftoverName = "Leftover startup volume"
+    public static let noSystemAttached = "no system attached"
 
     /// Builds the screen from the disk's regions and what the inventory
     /// admits: free extents by offset, containers that can shrink with the
@@ -315,6 +332,7 @@
         !region.hasStartupVolume && region.startsWithEFI && region.isErasable
       }
       func linuxName(_ region: NativeDiskLayout.Region) -> String {
+        if region.isLeftover { return Self.leftoverName }
         if region.hasStartupVolume { return region.name }
         return canReclaimSpace(region) ? Self.unusedLinuxName : "Linux partitions"
       }
@@ -365,7 +383,8 @@
         case .linux:
           segments.append(
             Segment(
-              id: id, kind: region.recognized ? .aurora : .otherLinux,
+              id: id,
+              kind: region.recognized ? .aurora : (region.isLeftover ? .other : .otherLinux),
               name: linuxName(region),
               bytes: region.lengthBytes))
           let erase = eraseAvailability(region)
@@ -382,9 +401,11 @@
           guard region.recognized else {
             rows.append(
               Row(
-                id: id, kind: .otherLinux, name: region.name, bytes: region.lengthBytes,
-                icon: icon(region), startupContainerUUID: region.uuid, erase: erase,
-                eraseTarget: eraseTarget(region, index: index)))
+                id: id, kind: .otherLinux, name: linuxName(region), bytes: region.lengthBytes,
+                icon: region.isLeftover ? .linuxDrive : icon(region),
+                startupContainerUUID: region.uuid, erase: erase,
+                eraseTarget: eraseTarget(region, index: index),
+                leftoverVolumeName: region.isLeftover ? region.name : nil))
             continue
           }
           let reset: Availability =
@@ -460,7 +481,7 @@
         }
         return EraseTarget(
           anchorUUID: anchor, memberUUIDs: region.memberUUIDs,
-          name: region.kind == .linux ? linuxName(region) : region.name,
+          name: region.kind == .linux && !region.isLeftover ? linuxName(region) : region.name,
           bytes: region.lengthBytes, freedBytes: freed)
       }
       // Free space first, the largest on top: it needs no change to macOS.

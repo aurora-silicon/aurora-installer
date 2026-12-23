@@ -526,7 +526,6 @@ struct OnePageInstallerView: View {
         selectedOption: Binding(
           get: { partitionOption(in: layout)?.id }, set: { selectedPartitionOption = $0 }),
         enabled: session.canChoosePartitionAction,
-        onShrink: { target in Task { await session.install(into: target) } },
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
