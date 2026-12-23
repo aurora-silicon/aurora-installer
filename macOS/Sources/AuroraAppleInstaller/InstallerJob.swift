@@ -324,6 +324,20 @@
       }
     }
 
+    /// The approved space of a fresh installation that stopped after it may
+    /// have created partitions there. Nil for a finished one and for a Reset
+    /// or boot loader update, whose space holds the person's own Linux.
+    public var unfinishedInstallationSpace: Range<UInt64>? {
+      guard phase == .failed || phase == .interrupted, journalOffset == 0,
+        !NativeInstallAdmission.provesNoMutation(journal),
+        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(journal),
+        validated.completion == nil, let approved = validated.plan,
+        ["free", "resize"].contains(approved.candidateKind), approved.lengthBytes > 0
+      else { return nil }
+      let (end, overflow) = approved.offsetBytes.addingReportingOverflow(approved.lengthBytes)
+      return overflow ? nil : approved.offsetBytes..<end
+    }
+
     /// Whether the helper has nothing left to do for this job. An
     /// installation that hands over to Recovery, or waits for installation
     /// media, still needs the helper: the app inspects the installed target

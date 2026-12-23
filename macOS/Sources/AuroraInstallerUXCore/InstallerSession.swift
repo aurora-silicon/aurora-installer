@@ -175,6 +175,8 @@
     /// Only the person's confirmed Start over acts on it.
     public private(set) var startOverAvailable = false
     public private(set) var startOverMessage: String?
+    /// Where the unfinished installation may have left partitions.
+    private var unfinishedSpace: Range<UInt64>?
     /// True when a saved installation exists, the session helper is not
     /// running (for example after a reboot), and this build can start it.
     public private(set) var helperResumeAvailable = false
@@ -338,6 +340,25 @@
         && credentialSheet.context == nil
     }
 
+    /// The unfinished installation can't continue, and may have left
+    /// partitions that the installer can find again.
+    public var canRemoveUnfinishedInstallation: Bool {
+      canStartOver && unfinishedSpace != nil && !recoveryRetryAvailable
+    }
+
+    /// Starts over, reads the disk again and returns what the unfinished
+    /// installation left there, for the Erase review. The helper scans the
+    /// disk itself and deletes nothing before the person approves its list.
+    /// Nil when there is nothing to remove, or it can't be told apart: the
+    /// Partitions screen then lists what is on the disk.
+    public func removeUnfinishedInstallation() async -> DiskLayoutDisplay.EraseTarget? {
+      guard canRemoveUnfinishedInstallation, let space = unfinishedSpace, await startOver()
+      else { return nil }
+      await inspect()
+      guard case .partitions(_, let layout) = phase else { return nil }
+      return layout.unfinishedInstallation(in: space)
+    }
+
     /// Sets the failed installation aside after the person confirmed Start
     /// over. The helper refuses a job that is still running or could not be
     /// confirmed stopped, and keeps the journal and evidence. Returns true
@@ -371,9 +392,11 @@
     /// its last verified step offers Try again, as it would after reopening.
     private func refreshPendingOptions(after error: (any Error)? = nil) async {
       startOverAvailable = false
+      unfinishedSpace = nil
       guard case .failed = phase, hasExecutionStarted else { return }
       let options = await environment.pendingInstallationOptions()
       startOverAvailable = options.startOver
+      unfinishedSpace = options.unfinishedSpace
       if options.retry, !recoveryRetryAvailable, let error {
         restoredRecoveryRetry = true
         recoveryRetryAvailable = true

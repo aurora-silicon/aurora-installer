@@ -841,7 +841,17 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if session.helperResumeAvailable {
+      if session.canRemoveUnfinishedInstallation {
+        Button(PlainLanguage.removeUnfinished) {
+          Task {
+            if let target = await session.removeUnfinishedInstallation() {
+              onEraseInstallation(target)
+            }
+          }
+        }
+        .auroraPrimaryButton()
+        .keyboardShortcut(.defaultAction)
+      } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
           session.presentResumeHelperCredentials()
         }
@@ -1000,8 +1010,11 @@ struct OnePageInstallerView: View {
       }
       if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
-          text:
-            "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
+          text: session.canRemoveUnfinishedInstallation
+            ? PlainLanguage.unfinishedCanBeRemoved
+            : session.canStartOver
+              ? PlainLanguage.unfinishedCanStartOver
+              : "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
         )
         .multilineTextAlignment(.leading)
         InstallerDetailsButton(

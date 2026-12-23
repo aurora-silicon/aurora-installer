@@ -521,6 +521,11 @@
 
     public static let doneHeadline = "Aurora is installed"
     public static let startOver = "Start over"
+    public static let removeUnfinished = "Remove It and Start Again"
+    public static let unfinishedCanStartOver =
+      "This installation can’t continue. Start over to choose a system again."
+    public static let unfinishedCanBeRemoved =
+      "This installation can’t continue. The installer can remove what it left on the disk, and you can start again. You see the list before anything is deleted. macOS and other systems stay."
     public static let downloadInstaller = "Download installer"
     public static let rcBadge = "Beta"
     public static let channelMenuTitle = "Release channel"

@@ -1339,7 +1339,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       let retryAvailable =
         snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true,
+        unfinishedSpace: snapshot.unfinishedInstallationSpace)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper answered and keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
