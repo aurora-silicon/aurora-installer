@@ -805,6 +805,8 @@
     func cancelPayloadPrefetchOnQuit()
     /// Starts the planned payload's download again after it failed.
     func restartPayloadPrefetch()
+    /// Confirms downloading the planned payload over a hotspot or metered path.
+    func approveMeteredPayloadPrefetch()
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
@@ -945,6 +947,7 @@
     public func waitUntilPayloadVerified() async throws {}
     public func cancelPayloadPrefetch() {}
     public func restartPayloadPrefetch() {}
+    public func approveMeteredPayloadPrefetch() {}
     public func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] {
       [:]
     }
