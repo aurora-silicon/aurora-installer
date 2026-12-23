@@ -548,6 +548,39 @@
       XCTAssertFalse(snapshot("reinstall", phase: .failed).endsHelperWork)
     }
 
+    func testOnlyAnUnfinishedFreshInstallationNamesItsSpaceForRemoval() throws {
+      func space(
+        _ kind: String, phase: InstallerJobPhase = .interrupted, started: Bool = true,
+        finished: Bool = false, offset: UInt64 = 0
+      ) -> Range<UInt64>? {
+        let built = transcript(
+          candidateKind: kind, metadataDigest: digest(Data("metadata".utf8)),
+          payloadDigest: digest(Data("payload".utf8)))
+        let event =
+          #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"\#(built.planDigest)","name":"apfs_preparation_started"}}"#
+          + "\n"
+        let journal =
+          finished ? built.execution : started ? built.planning + Data(event.utf8) : built.planning
+        return InstallerJobSnapshot(
+          identifier: UUID(), bindingDigest: String(repeating: "a", count: 64),
+          selection: AuroraInstallationSelection(), phase: phase, plan: nil, transcript: nil,
+          installConf: nil, failure: nil, journal: journal, journalOffset: offset,
+          recoveryAttempt: nil, recoveryRetryAvailable: false, startOverAvailable: true
+        ).unfinishedInstallationSpace
+      }
+      XCTAssertEqual(space("free"), 2000..<3000)
+      XCTAssertEqual(space("free", phase: .failed), 2000..<3000)
+      for phase in [InstallerJobPhase.preparing, .running, .succeeded] {
+        XCTAssertNil(space("free", phase: phase))
+      }
+      XCTAssertNil(space("free", started: false), "Nothing was created yet.")
+      XCTAssertNil(space("free", finished: true))
+      XCTAssertNil(space("free", offset: 1), "Only a whole journal counts.")
+      // A Reset's space holds the person's own Linux.
+      XCTAssertNil(space("reinstall"))
+      XCTAssertNil(space("replace"))
+    }
+
     private func transcript(
       candidateKind: String,
       metadataDigest: String,

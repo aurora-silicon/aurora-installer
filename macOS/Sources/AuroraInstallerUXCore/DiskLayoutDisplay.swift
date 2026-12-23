@@ -68,11 +68,15 @@
       public let bytes: UInt64
       /// The unallocated space left afterwards, joined with its neighbours.
       public let freedBytes: UInt64
+      /// Where the row starts on the disk.
+      public let offsetBytes: UInt64
       public var id: String { anchorUUID }
 
       public init(
-        anchorUUID: String, memberUUIDs: [String], name: String, bytes: UInt64, freedBytes: UInt64
+        anchorUUID: String, memberUUIDs: [String], name: String, bytes: UInt64,
+        freedBytes: UInt64, offsetBytes: UInt64
       ) {
+        self.offsetBytes = offsetBytes
         self.anchorUUID = anchorUUID
         self.memberUUIDs = memberUUIDs
         self.name = name
@@ -293,6 +297,20 @@
 
     public func row(_ id: String) -> Row? { rows.first { $0.id == id } }
 
+    /// What an unfinished installation left in the space approved for it: the
+    /// one row with its own startup volume that starts there and doesn't
+    /// reach beyond. Nil when that isn't certain.
+    public func unfinishedInstallation(in space: Range<UInt64>) -> EraseTarget? {
+      let targets = rows.filter {
+        [.aurora, .otherLinux].contains($0.kind) && $0.hasStartupVolume
+      }.compactMap(\.eraseTarget)
+        .filter { $0.offsetBytes == space.lowerBound }
+      guard targets.count == 1, let target = targets.first,
+        target.bytes <= space.upperBound - space.lowerBound
+      else { return nil }
+      return target
+    }
+
     public func option(for target: InstallerPlanTarget) -> Option? {
       options.first { $0.target == target }
     }
@@ -482,7 +500,7 @@
         return EraseTarget(
           anchorUUID: anchor, memberUUIDs: region.memberUUIDs,
           name: region.kind == .linux && !region.isLeftover ? linuxName(region) : region.name,
-          bytes: region.lengthBytes, freedBytes: freed)
+          bytes: region.lengthBytes, freedBytes: freed, offsetBytes: region.offsetBytes)
       }
       // Free space first, the largest on top: it needs no change to macOS.
       let free = options.filter { $0.kind == .freeSpace }

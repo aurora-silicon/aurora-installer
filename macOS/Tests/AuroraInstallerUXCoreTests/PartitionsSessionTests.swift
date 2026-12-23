@@ -67,6 +67,50 @@
       XCTAssertNotNil(session.credentialSheet.context)
     }
 
+    /// A restart cut an installation short: one button starts over and opens
+    /// the Erase review for exactly what that installation left.
+    func testAnInterruptedInstallationIsRemovedByOneButton() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let row = try XCTUnwrap(layout.rows.first { $0.name == "Aurora Alarm" })
+      let left = try XCTUnwrap(row.eraseTarget)
+      func interrupted(_ space: Range<UInt64>?) async -> (
+        MockInstallerEnvironment, InstallerSession
+      ) {
+        let environment = self.environment(layout)
+        environment.pendingInstallation = true
+        environment.resumeError = InstallerJobError.interrupted
+        environment.startOverAvailable = true
+        environment.unfinishedSpace = space
+        let session = InstallerSession(environment: environment)
+        await session.inspect()
+        environment.resumeError = nil
+        return (environment, session)
+      }
+      let start = left.offsetBytes
+      let (environment, session) = await interrupted(start..<(start + left.bytes))
+      XCTAssertTrue(session.canRemoveUnfinishedInstallation)
+      XCTAssertEqual(environment.startOverCount, 0)
+      let target = await session.removeUnfinishedInstallation()
+      XCTAssertEqual(target, left)
+      XCTAssertEqual(environment.startOverCount, 1)
+      XCTAssertEqual(partitions(session), layout)
+
+      // Another start, or partitions beyond the approved space, are not its own.
+      for space in [(start + 4096)..<(start + left.bytes), start..<(start + left.bytes - 4096)] {
+        let (_, session) = await interrupted(space)
+        let target = await session.removeUnfinishedInstallation()
+        XCTAssertNil(target)
+        XCTAssertEqual(partitions(session), layout)
+      }
+      // Without a known space only Start over is offered.
+      let (untouched, other) = await interrupted(nil)
+      XCTAssertTrue(other.canStartOver)
+      XCTAssertFalse(other.canRemoveUnfinishedInstallation)
+      let none = await other.removeUnfinishedInstallation()
+      XCTAssertNil(none)
+      XCTAssertEqual(untouched.startOverCount, 0)
+    }
+
     func testOnlyTheScreensOwnOptionsAndResettableRowsAreAccepted() async {
       let environment = environment(LayoutFixture.mixed().display())
       let session = InstallerSession(environment: environment)
