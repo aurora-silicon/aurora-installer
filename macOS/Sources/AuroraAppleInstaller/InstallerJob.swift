@@ -290,7 +290,8 @@
     /// The helper may set this failed job aside if the person chooses Start
     /// over. Older helpers never report it.
     public let startOverAvailable: Bool?
-    /// The step a preparing or running job is on, such as `source_owner`.
+    /// The step a preparing or running job is on, such as `source_owner`, or
+    /// the one a failed job stopped in.
     /// Older helpers never report it.
     public var preparationStep: String? = nil
     /// Short live progress detail for the active step, such as APFS resize
@@ -653,7 +654,9 @@
       var holdForInspection = false
       defer { if !holdForInspection { work.endJob() } }
       lock.withLock {
-        steps.removeValue(forKey: identifier)
+        // A failed job keeps its last step, so the app learns where it stopped
+        // even if the job failed between two status requests.
+        defer { if records[identifier]?.phase != .failed { steps[identifier] = nil } }
         guard var record = records[identifier] else { return }
         record.statusDetail = nil
         let retainedPackageName = record.retainedPackageName
@@ -774,7 +777,8 @@
         try authorize(record, ticket: request.ticket, uid: initiatingUID)
         let running = record.phase == .preparing || record.phase == .running
         return (
-          record, running ? steps[record.identifier] : nil, running ? record.statusDetail : nil
+          record, running || record.phase == .failed ? steps[record.identifier] : nil,
+          running ? record.statusDetail : nil
         )
       }
       let (journal, offset) = readJournal(record, offset: request.journalOffset)
@@ -826,6 +830,7 @@
         try PrivateInstallerJobFiles(directory: directory).remove(name)
         records.removeValue(forKey: record.identifier)
         logs.removeValue(forKey: record.identifier)
+        steps.removeValue(forKey: record.identifier)
         logOrder.removeAll { $0 == record.identifier }
         let hadInterruptedHold = !interruptedWorkHoldJobIDs.isEmpty
         interruptedWorkHoldJobIDs.remove(record.identifier)
@@ -879,6 +884,7 @@
         do {
           try persist(record)
           records[record.identifier] = record
+          steps[record.identifier] = nil
           if consumesInterruptedHold { interruptedWorkHoldJobIDs.remove(record.identifier) }
           openLog(record.identifier).append(
             .progress, source: "helper",
