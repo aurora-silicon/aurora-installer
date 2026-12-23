@@ -24,6 +24,9 @@ enum InstallStatsFailureReason: String, CaseIterable, Codable, Sendable {
   case download
   case handoff
 
+  // The Mac restarted or the helper stopped in the middle.
+  case interrupted
+
   // Otherwise, before the first disk change, the check the helper was on.
   case credentialValidation = "credential_validation"
   case helperImport = "helper_import"
@@ -56,6 +59,8 @@ enum InstallStatsFailureReason: String, CaseIterable, Codable, Sendable {
         self = Self.beforeSubmission(failure.underlying) ?? .handoff
       } else if let reason = Self.beforeSubmission(error) {
         self = reason
+      } else if error as? InstallerJobError == .interrupted {
+        self = .interrupted
       } else if case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
         let reason = Self(notice.reason) ?? (notice.diskUnchanged ? nil : .other)
       {

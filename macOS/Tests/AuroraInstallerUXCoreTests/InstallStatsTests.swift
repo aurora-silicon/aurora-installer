@@ -218,6 +218,38 @@
       XCTAssertEqual(environment.sentStats.count, 1)
     }
 
+    func testAnInstallationARestartCutShortIsAFailure() async throws {
+      for (startOver, sharing) in [(true, true), (true, false), (false, true)] {
+        let environment = MockInstallerEnvironment()
+        environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+        try await install(await ready(environment, sharing: sharing))
+        environment.resumeError = InstallerJobError.interrupted
+        environment.startOverAvailable = startOver
+
+        let session = await reopened(environment)
+        guard case .failed = session.phase else { return XCTFail("\(session.phase)") }
+        guard startOver else {
+          // Something may still be running: the result isn't known yet.
+          XCTAssertTrue(environment.sentStats.isEmpty)
+          XCTAssertNotNil(environment.statsRecord)
+          continue
+        }
+        if !sharing {
+          XCTAssertEqual(session.installStatsQuestion?.resultIsKnown, true)
+          XCTAssertTrue(environment.sentStats.isEmpty)
+          session.answerInstallStatsQuestion(shares: true)
+          await session.installStatsDelivery?.value
+        }
+        let report = try fields(XCTUnwrap(environment.sentStats.first))
+        XCTAssertEqual(report["outcome"] as? String, "failed")
+        XCTAssertEqual(report["failed_reason"] as? String, "interrupted")
+        let done = await session.startOver()
+        XCTAssertTrue(done)
+        await session.installStatsDelivery?.value
+        XCTAssertEqual(environment.sentStats.count, 1)
+      }
+    }
+
     func testOnePasswordAfterARestartReportsTheFinishedInstallation() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]

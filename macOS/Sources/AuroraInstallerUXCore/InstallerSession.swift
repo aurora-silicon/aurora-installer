@@ -558,10 +558,14 @@
         if hasExecutionStarted {
           let reason = failureReason(error, lastHelperStep)
           phase = .failed(PlainLanguage.failure(for: error))
-          let failure =
-            Self.engineFailed(error) ? failedStats(at: Date(), reason: reason) : nil
+          let failure = failedStats(at: Date(), reason: reason)
           await refreshPendingOptions(after: error)
-          settleStats(failure)
+          // The helper offers a way on from an interrupted job only once it
+          // knows that nothing is still running, so it can't finish any more.
+          let stopped =
+            error as? InstallerJobError == .interrupted
+            && (startOverAvailable || recoveryRetryAvailable)
+          if Self.engineFailed(error) || stopped { settleStats(failure) }
         } else {
           phase = .unsupported(PlainLanguage.failure(for: error))
         }
