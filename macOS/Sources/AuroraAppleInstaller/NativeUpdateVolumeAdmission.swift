@@ -64,7 +64,7 @@
     /// container/volume BSD identifiers and at most one late-appearing ungrouped
     /// Update volume in the startup container named by `stubStoreUUID`.
     static func matches(
-      _ live: RemovalSnapshot, recorded: RemovalSnapshot, stubStoreUUID: String
+      _ live: RemovalSnapshot, recorded: RemovalSnapshot, stubStoreUUID: String?
     ) -> Bool {
       guard live.disk == recorded.disk, live.devicePath == recorded.devicePath,
         live.diskSize == recorded.diskSize, live.macOSStoreUUID == recorded.macOSStoreUUID,
