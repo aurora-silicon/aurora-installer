@@ -130,6 +130,22 @@
         }
       }
 
+      // Free space, then one system whose startup volume was moved.
+      let moved = await inspected(.partitionsMovedStartupVolume, selection: selection)
+      if let session = moved.session, let layout = moved.layout {
+        for dark in [false, true] {
+          let suffix = dark ? "-dark" : ""
+          let pageImage = await page(session, selection, dark: dark)
+          save(pageImage, "partitions-moved-startup-volume" + suffix)
+          if let row = layout.rows.first(where: { $0.kind == .otherLinux }) {
+            let sheet = EraseInstallationSheet(layout: layout, row: row, onCancel: {}, onErase: {})
+            save(
+              await composite(page: pageImage, sheet: render(sheet, size: nil, dark: dark)),
+              "erase-moved-startup-volume" + suffix)
+          }
+        }
+      }
+
       // Reset and the row's ⋯ menu, on the main layout.
       let reset = await inspected(.partitions, selection: selection)
       if let session = reset.session, let layout = reset.layout,

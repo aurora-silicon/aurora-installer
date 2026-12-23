@@ -1729,7 +1729,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         inventory.candidates.filter { $0.kind == "reinstall" }.map(\.sourceIdentifier)),
       icon: { region in
         region.systemVolumeUUID.flatMap(VolumeIconLocator.iconFile(forVolumeUUID:))
-          .map { .volumeIcon($0) } ?? .internalDrive
+          .map { .volumeIcon($0) } ?? (region.kind == .linux ? .linuxDrive : .internalDrive)
       })
   }
 

@@ -14,7 +14,8 @@ struct OnePageInstallerView: View {
   @State private var showsShutdownConfirmation = false
   @State private var showsRecoveryRetryConfirmation = false
   @State private var showsStartOverConfirmation = false
-  /// The option chosen under Add a new installation.
+  /// The option the person chose under Where to install. Until then the
+  /// layout's own preselection applies.
   @State private var selectedPartitionOption: String?
   /// The row whose Erase or Reset sheet is open.
   @State private var erasingRow: DiskLayoutDisplay.Row?
@@ -335,6 +336,10 @@ struct OnePageInstallerView: View {
     }
   }
 
+  private func partitionOption(in layout: DiskLayoutDisplay) -> DiskLayoutDisplay.Option? {
+    layout.options.first { $0.id == selectedPartitionOption } ?? layout.preselectedOption
+  }
+
   private var targetName: String {
     selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
   }
@@ -509,7 +514,9 @@ struct OnePageInstallerView: View {
 
     case .partitions(_, let layout):
       PartitionsPanel(
-        layout: layout, selectedOption: $selectedPartitionOption,
+        layout: layout,
+        selectedOption: Binding(
+          get: { partitionOption(in: layout)?.id }, set: { selectedPartitionOption = $0 }),
         enabled: session.canChoosePartitionAction,
         onShrink: { target in Task { await session.install(into: target) } },
         onErase: { erasingRow = $0 },
@@ -705,14 +712,12 @@ struct OnePageInstallerView: View {
           .disabled(session.isBusy)
       }
       Button(PlainLanguage.checkContinue) {
-        guard let option = layout.options.first(where: { $0.id == selectedPartitionOption })
-        else { return }
+        guard let option = partitionOption(in: layout) else { return }
         Task { await session.install(into: option.target) }
       }
       .auroraPrimaryButton()
       .disabled(
-        !session.canChoosePartitionAction
-          || !layout.options.contains(where: { $0.id == selectedPartitionOption })
+        !session.canChoosePartitionAction || partitionOption(in: layout) == nil
       )
       .keyboardShortcut(.defaultAction)
 
