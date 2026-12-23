@@ -203,7 +203,7 @@
 
     /// The stub a fresh installation asks the engine for: `--stub-version`
     /// from the command line if given, which works whether or not Developer
-    /// mode is on, else the Developer mode menu's pick (`nil` outside
+    /// mode is on, else Developer setup's pick (`nil` outside
     /// Developer mode). A build is asked for by build, so it names one entry.
     public var requestedStubVersion: String? {
       Self.stubVersionArgument() ?? stubOverride.map { $0.build.isEmpty ? $0.version : $0.build }

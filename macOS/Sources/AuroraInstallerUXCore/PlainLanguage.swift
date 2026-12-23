@@ -550,7 +550,7 @@
     public static let developerStubDefault = "Qualified Default"
     public static let stubOverrideRefusedHeadline = "This macOS stub can’t be used on this Mac"
     public static let stubOverrideRefusedRemedy =
-      "Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version."
+      "Choose Qualified Default in Developer setup, or start the installer without --stub-version."
 
     /// Whether checking this Mac again can end differently. A Mac model the
     /// release doesn't support, or a macOS stub the policy doesn't know, gives

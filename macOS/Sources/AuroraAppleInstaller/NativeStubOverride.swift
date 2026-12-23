@@ -312,8 +312,8 @@
         .map(\.stubChoice)
     }
 
-    /// The known entry a version or build names, as `--stub-version` and the
-    /// Developer mode menu ask for it. A build matches exactly (ignoring
+    /// The known entry a version or build names, as `--stub-version` and
+    /// Developer setup ask for it. A build matches exactly (ignoring
     /// case); a version must name a single entry for this Mac.
     public static func resolve(_ requested: String, deviceIdentifier: String) throws
       -> StubOverrideChoice
