@@ -1356,6 +1356,12 @@
       }
     }
 
+    private static func stoppedDownload(_ error: any Error) -> Bool {
+      let cause = (error as? InstallerPreSubmissionFailure)?.underlying ?? error
+      if (cause as? URLError)?.code == .cancelled { return true }
+      return cause as? PayloadPrefetchError == .cancelled
+    }
+
     // MARK: Execution
 
     public func submit(_ authorization: MachineOwnerAuthorization) async {
@@ -1545,7 +1551,10 @@
           // Anything else leaves the saved job as it was, to try again.
           if Self.engineFailed(error) { failure = failedStats(at: Date(), reason: reason) }
         } else if case .failed = phase {
-          if !Self.leavesResultUnknown(error) {
+          if Self.stoppedDownload(error) {
+            // The person stopped it before anything ran: not a result.
+            forgetStats()
+          } else if !Self.leavesResultUnknown(error) {
             failure = failedStats(at: Date(), reason: reason)
           }
         } else {

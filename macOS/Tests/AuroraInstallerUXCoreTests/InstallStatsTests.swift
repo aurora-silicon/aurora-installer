@@ -184,6 +184,24 @@
       }
     }
 
+    func testADownloadThePersonStoppedReportsAndAsksNothing() async throws {
+      let errors: [any Error] = [
+        PayloadPrefetchError.cancelled, URLError(.cancelled),
+        InstallerPreSubmissionFailure(PayloadPrefetchError.cancelled),
+      ]
+      for error in errors {
+        for sharing in [true, false] {
+          let environment = MockInstallerEnvironment()
+          environment.executeResults = [.failure(error)]
+          let session = await ready(environment, sharing: sharing)
+          try await install(session)
+          XCTAssertTrue(environment.sentStats.isEmpty, "\(error)")
+          XCTAssertNil(session.installStatsQuestion, "\(error)")
+          XCTAssertNil(environment.statsRecord, "\(error)")
+        }
+      }
+    }
+
     /// The app opened again after a restart, with the installation still saved.
     private func reopened(_ environment: MockInstallerEnvironment) async -> InstallerSession {
       environment.pendingInstallation = true
