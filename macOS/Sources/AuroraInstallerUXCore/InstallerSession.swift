@@ -358,7 +358,7 @@
       cancelStatsQuestion()
       restoreStats()
       if sharedStats?.shares == true, let failure = sharedStats?.failure {
-        shareStats(failedPhase: failure.phase, endedAt: failure.endedAt)
+        shareStats(failure, endedAt: failure.endedAt)
       } else {
         forgetStats()
       }
@@ -491,6 +491,7 @@
       restoreStats()
       phase = .installing(journal.display(startedAt: installStartedAt))
       let received = SessionJournalBuffer()
+      let lastHelperStep = SessionHelperStep()
       do {
         let restoration = try await environment.resumeInstallation(
           journal: { [weak self] chunk in
@@ -501,6 +502,7 @@
             }
           },
           preparation: { [weak self] step in
+            lastHelperStep.set(step)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.journal.prepare(helperStep: step)
@@ -524,8 +526,9 @@
           await finish(completion)
         case .failedBeforeDiskChanges(let failure):
           hasExecutionStarted = false
+          let reason = failureReason(failure, lastHelperStep)
           phase = .failed(PlainLanguage.failure(for: failure))
-          reportFailure(failedStats(at: Date()))
+          reportFailure(failedStats(at: Date(), reason: reason))
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
@@ -553,8 +556,10 @@
           forgetStats()
         }
         if hasExecutionStarted {
+          let reason = failureReason(error, lastHelperStep)
           phase = .failed(PlainLanguage.failure(for: error))
-          let failure = Self.engineFailed(error) ? failedStats(at: Date()) : nil
+          let failure =
+            Self.engineFailed(error) ? failedStats(at: Date(), reason: reason) : nil
           await refreshPendingOptions(after: error)
           settleStats(failure)
         } else {
@@ -1187,8 +1192,12 @@
       return statsClock?.current
     }
 
-    private func failedStats(at date: Date) -> SavedInstallStats.Failure? {
-      failedStatsPhase.map { SavedInstallStats.Failure(phase: $0, endedAt: date) }
+    private func failedStats(
+      at date: Date, reason: InstallStatsFailureReason
+    ) -> SavedInstallStats.Failure? {
+      failedStatsPhase.map {
+        SavedInstallStats.Failure(phase: $0, reason: reason, endedAt: date)
+      }
     }
 
     /// A failure is the result only when the installation can't continue from
@@ -1208,24 +1217,26 @@
     private func reportFailure(_ failure: SavedInstallStats.Failure?) {
       guard let failure, let stats = sharedStats else { return }
       if stats.shares == true {
-        shareStats(failedPhase: failure.phase, endedAt: failure.endedAt)
+        shareStats(failure, endedAt: failure.endedAt)
       } else {
-        askAfterFailure(statsReport(failedPhase: failure.phase, endedAt: failure.endedAt))
+        askAfterFailure(statsReport(failure, endedAt: failure.endedAt))
       }
     }
 
+    /// `failure` nil means the installer finished.
     private func statsReport(
-      failedPhase: InstallStatsPhase?, endedAt: Date
+      _ failure: SavedInstallStats.Failure?, endedAt: Date
     ) -> InstallStatsReport? {
       guard let stats = sharedStats, let clock = statsClock else { return nil }
       return InstallStatsReport(
         facts: stats.facts, mode: stats.mode, encrypted: stats.encrypted,
-        linuxBytes: stats.linuxBytes, failedPhase: failedPhase, clock: clock, endedAt: endedAt,
+        linuxBytes: stats.linuxBytes, failedPhase: failure?.phase, failedReason: failure?.reason,
+        clock: clock, endedAt: endedAt,
         id: stats.reportID)
     }
 
-    private func shareStats(failedPhase: InstallStatsPhase?, endedAt: Date) {
-      guard let report = statsReport(failedPhase: failedPhase, endedAt: endedAt) else { return }
+    private func shareStats(_ failure: SavedInstallStats.Failure?, endedAt: Date) {
+      guard let report = statsReport(failure, endedAt: endedAt) else { return }
       forgetStats()
       send(report)
     }
@@ -1246,15 +1257,15 @@
       let finish = await finish(for: completion)
       if case .failed = finish.phase {
         show(finish)
-        reportFailure(failedStats(at: endedAt))
+        reportFailure(failedStats(at: endedAt, reason: .other))
       } else if sharedStats?.shares == nil,
-        let report = statsReport(failedPhase: nil, endedAt: endedAt)
+        let report = statsReport(nil, endedAt: endedAt)
       {
         heldFinish = finish
         ask(report)
       } else {
         show(finish)
-        shareStats(failedPhase: nil, endedAt: endedAt)
+        shareStats(nil, endedAt: endedAt)
       }
     }
 
@@ -1433,6 +1444,7 @@
       operationID = UUID()
       let currentOperation = operationID
       let receivedJournal = SessionJournalBuffer()
+      let lastHelperStep = SessionHelperStep()
       let plan = approvedPlan
       if let plan {
         installedAuroraBytes = plan.auroraBytes
@@ -1504,6 +1516,7 @@
             }
           },
           preparation: { [weak self] step in
+            lastHelperStep.set(step)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.journal.prepare(helperStep: step)
@@ -1521,13 +1534,16 @@
       } catch {
         drainJournal(receivedJournal)
         operationID = UUID()
+        let reason = failureReason(error, lastHelperStep)
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         var failure: SavedInstallStats.Failure?
         if context.kind == .retryRecoveryAuthorization {
           // Anything else leaves the saved job as it was, to try again.
-          if Self.engineFailed(error) { failure = failedStats(at: Date()) }
+          if Self.engineFailed(error) { failure = failedStats(at: Date(), reason: reason) }
         } else if case .failed = phase {
-          if !Self.leavesResultUnknown(error) { failure = failedStats(at: Date()) }
+          if !Self.leavesResultUnknown(error) {
+            failure = failedStats(at: Date(), reason: reason)
+          }
         } else {
           // The password sheet is open again: nothing ran.
           forgetStats()
@@ -1561,6 +1577,19 @@
       latestStatusDetailSequence = sequence
       journal.updateStatusDetail(detail)
       showPreparation()
+    }
+
+    /// Why the run stopped. Also moves the Install screen on to the helper's
+    /// last step, whose own update may still be waiting for the main actor.
+    private func failureReason(
+      _ error: any Error, _ lastStep: SessionHelperStep
+    ) -> InstallStatsFailureReason {
+      let step = lastStep.value
+      if let step {
+        journal.prepare(helperStep: step)
+        showPreparation()
+      }
+      return InstallStatsFailureReason(error: error, helperStep: step)
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -2084,6 +2113,17 @@
         return chunks
       }
     }
+  }
+  /// The last preparation step the helper reported, kept as it arrives. Smaller
+  /// steps inside one don't replace it.
+  private final class SessionHelperStep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var step: String?
+    func set(_ value: String) {
+      guard PlainLanguage.installPreparationStep(forHelperStep: value) != nil else { return }
+      lock.withLock { step = value }
+    }
+    var value: String? { lock.withLock { step } }
   }
   /// Assigns strictly increasing per-operation sequence numbers synchronously on
   /// callback threads so out-of-order main-actor tasks drop stale status details.
