@@ -46,6 +46,7 @@
         await session.install(into: shrink.target)
         session.continueToPlanReview()
         save(await page(session, selection), "shrink-macos-size")
+        var statsPreview = ""
         for dark in [false, true] {
           let review = await render(
             OnePageInstallerView(
@@ -54,6 +55,7 @@
           if case .planReview(let plan, _) = session.phase,
             let preview = session.installStatsPreview(for: plan)
           {
+            statsPreview = preview
             let sheet = InstallStatsSheet(preview: preview, system: "Fedora", onDone: {})
             save(
               await composite(page: review, sheet: render(sheet, size: nil, dark: dark)),
@@ -100,6 +102,21 @@
             })
           {
             save(await page(session, selection), "installing")
+            for dark in [false, true] {
+              let suffix = dark ? "-dark" : ""
+              let question = InstallStatsQuestionSheet(
+                question: InstallStatsQuestion(report: statsPreview, resultIsKnown: true),
+                onAnswer: { _ in })
+              let installing = await page(session, selection, dark: dark)
+              save(
+                await composite(
+                  page: installing, sheet: render(question, size: nil, dark: dark)),
+                "share-question" + suffix)
+              save(
+                await composite(
+                  page: installing, sheet: render(question.report, size: nil, dark: dark)),
+                "share-question-report" + suffix)
+            }
           }
           await running.value
           save(await page(session, selection), "start-in-recovery")

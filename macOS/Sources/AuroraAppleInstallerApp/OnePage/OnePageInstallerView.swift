@@ -169,6 +169,13 @@ struct OnePageInstallerView: View {
         )
       }
     }
+    .sheet(isPresented: installStatsQuestionBinding) {
+      if let question = session.installStatsQuestion {
+        InstallStatsQuestionSheet(
+          question: question,
+          onAnswer: { session.answerInstallStatsQuestion(shares: $0) })
+      }
+    }
     .sheet(isPresented: $showsShutdownConfirmation) {
       ConfirmationSheet.shutDown(
         volumeName: session.recoveryTargetVolumeName,
@@ -1107,6 +1114,19 @@ struct OnePageInstallerView: View {
   }
 
   // MARK: Plumbing
+
+  /// Waits for a confirmation the person already opened.
+  private var installStatsQuestionBinding: Binding<Bool> {
+    Binding(
+      get: {
+        !rendersExistingSession && session.installStatsQuestion != nil
+          && !showsStartOverConfirmation && !showsRecoveryRetryConfirmation
+      },
+      set: { presented in
+        if !presented { session.answerInstallStatsQuestion(shares: false) }
+      }
+    )
+  }
 
   private var credentialSheetBinding: Binding<Bool> {
     Binding(
