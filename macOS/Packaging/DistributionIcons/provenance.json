@@ -18,7 +18,8 @@
         1024
       ],
       "used_by": [
-        "uefi-only"
+        "uefi-only",
+        "steamos"
       ],
       "reason": "The Aurora mark is the fallback: the UEFI-only payload and any distribution without its own logo icon show it."
     },

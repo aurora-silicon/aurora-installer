@@ -13,4 +13,7 @@ extension DesktopDescriptor {
   public static let hyprland = DesktopDescriptor(
     .hyprland, title: "Hyprland", blurb: "Omarchy’s tiling desktop", screenshot: "Omarchy-Desktop",
     illustration: .tiling)
+  public static let gamemode = DesktopDescriptor(
+    .gamemode, title: "Game Mode", blurb: "Steam’s full-screen interface",
+    illustration: .gameLibrary)
 }

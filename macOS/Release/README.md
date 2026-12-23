@@ -24,6 +24,8 @@ Set `AURORA_ENABLE_OMARCHY=1` when preparing resources and when running `Packagi
 
 "Aurora, based on Ubuntu 26.04" adds `ubuntu-gnome` and `ubuntu-minimal` automatically whenever the delivery directory provides their signed catalogs (both are required together). Ubuntu images use their own `ubuntu-btrfs-v1` layout.
 
+Set `AURORA_ENABLE_STEAMOS=1` the same way to add `steamos-gamemode`. The DMG workflow allows it only in an unpublished local payload test build (`enable-steamos` with `test-local-payloads`), and its catalog may list fewer Macs than the nine standard profiles.
+
 Then pass that release directory to `Packaging/build-app.sh`. Developer packages use `AURORA_DEVELOPER_BUILD=1`, a sealed catalog and the dedicated local developer package builder; they do not imply Developer ID signing or notarization.
 
 Device firmware and per-machine calibration are collected on the target Mac and never included in public payloads or package feeds. Model admission is governed by the signed catalog and `scripts/supported-models.json`; models awaiting a first hardware boot carry an explicit caution.

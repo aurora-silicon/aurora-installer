@@ -30,30 +30,42 @@
   struct NativeCollectedDisk: Sendable {
     let snapshot: RemovalSnapshot
     let containers: [NativeContainerFacts]
+    /// Each EFI partition's `aurora/replaced-root.json`, by its uppercase
+    /// UUID. Only the privileged helper can read them.
+    var replacedRoots: [String: RemovalReplacedRoot] = [:]
   }
 
   public struct NativeInstallerInspector: NativeInstallerInspecting, Sendable {
     private let policy: @Sendable () throws -> NativeInspectionPolicy
     private let hardware: @Sendable () throws -> NativeInspectionHardware
     private let collect: @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
+    /// Only the helper can read EFI partitions' Root-replacement records.
+    private let replacedRoots: @Sendable () async -> [String: RemovalReplacedRoot]
     /// A developer's stub override, which sizes the stub it installs.
     private var stubOverride: StubOverrideChoice?
 
-    public init(stubOverride: StubOverrideChoice? = nil) {
+    /// - Parameter helper: the installed helper, nil when there is none.
+    public init(
+      stubOverride: StubOverrideChoice? = nil,
+      helper: @escaping @Sendable () -> AuthenticatedEngineXPCSubmitter? = { nil }
+    ) {
       policy = { try NativeInspectionPolicy.sealed() }
       hardware = { try NativeInspectionHardware.live() }
       collect = { try NativeDiskCollector().collect(host: $0) }
+      replacedRoots = { await helper()?.replacedRoots() ?? [:] }
       self.stubOverride = stubOverride
     }
 
     init(
       policy: @escaping @Sendable () throws -> NativeInspectionPolicy,
       hardware: @escaping @Sendable () throws -> NativeInspectionHardware,
-      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
+      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk,
+      replacedRoots: @escaping @Sendable () async -> [String: RemovalReplacedRoot] = { [:] }
     ) {
       self.policy = policy
       self.hardware = hardware
       self.collect = collect
+      self.replacedRoots = replacedRoots
     }
 
     public func inspect(host: AppleSiliconHostInspection, metadata: StagedInstallerArtifact? = nil)
@@ -74,7 +86,9 @@
           try metadata.map(NativeInstallationMetadata.authenticated) ?? policy.baselineMetadata
         let stub = try policy.stubBytes(
           device, hardware: hardware, metadata: metadata, stubOverride: self.stubOverride)
-        let disk = try self.collect(host)
+        async let replacedRoots = self.replacedRoots()
+        var disk = try self.collect(host)
+        disk.replacedRoots = await replacedRoots
         try Task.checkCancellation()
         let result = try NativeInstallerInspection(
           transcript: NativeDiskInventory.transcript(
