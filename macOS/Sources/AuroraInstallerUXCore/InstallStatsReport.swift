@@ -109,9 +109,10 @@ public enum InstallStatsMode: String, Codable, Sendable {
   case bootUpdate = "boot_update"
 }
 
-/// What a shared installation's report needs, kept on this Mac beside the saved
-/// job until the result is known: an installation can finish after a restart
-/// or after Try again, when the plan and the choice are gone from memory.
+/// What an installation's report needs, kept on this Mac beside the saved job
+/// until the result is known: an installation can finish after a restart or
+/// after Try again, when the plan and the choice are gone from memory. Without
+/// a yes it is never sent.
 struct SavedInstallStats: Codable, Equatable, Sendable {
   struct Failure: Codable, Equatable, Sendable {
     let phase: InstallStatsPhase
@@ -124,9 +125,26 @@ struct SavedInstallStats: Codable, Equatable, Sendable {
   let encrypted: Bool
   let linuxBytes: UInt64
   let startedAt: Date
+  /// Nil until the person answers; the installer asks once, at the end. After
+  /// a no there is no record.
+  var shares: Bool?
   /// A failure the person can still continue from. It is the result only if
   /// they start over instead.
   var failure: Failure?
+}
+
+/// The question at the end of an installation whose report the person hasn't
+/// decided about. Nothing is sent unless the answer is Share.
+public struct InstallStatsQuestion: Equatable, Sendable {
+  /// The report as it will be sent. For a failure the installation can still
+  /// continue from, the result is left open.
+  public let report: String
+  public let resultIsKnown: Bool
+
+  public init(report: String, resultIsKnown: Bool) {
+    self.report = report
+    self.resultIsKnown = resultIsKnown
+  }
 }
 
 /// The one report the installer sends when the person chose to share it.
@@ -196,6 +214,13 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     return try encoder.encode(self)
+  }
+
+  /// The finished report, laid out for the person to read.
+  var readable: String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""
   }
 
   /// The report as the person sees it before installing. What isn't known yet

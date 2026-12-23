@@ -102,6 +102,8 @@
             save(await page(session, selection), "installing")
           }
           await running.value
+          await saveShareQuestion(session, selection, name: "share-question", save: save)
+          session.answerInstallStatsQuestion(shares: false)
           save(await page(session, selection), "start-in-recovery")
         }
       }
@@ -170,7 +172,53 @@
         if let session = other.session { save(await page(session, selection), name) }
       }
 
+      // The same question two seconds after an error.
+      let failing = InstallerSession(
+        environment: InstallerSimulationEnvironment(
+          scenario: .helperFailure, delay: .milliseconds(20)),
+        allowsEncryption: selection.distribution.supportsDesktop
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true)
+      await failing.inspect()
+      await failing.continueToPlan()
+      failing.continueToPlanReview()
+      failing.setAcknowledged(true)
+      failing.approve()
+      failing.presentInstallCredentials()
+      if let authorization = try? MachineOwnerAuthorization(
+        username: "owner", password: Data("simulation".utf8))
+      {
+        await failing.submit(authorization)
+        save(await page(failing, selection), "failed")
+        for _ in 0..<200 where failing.installStatsQuestion == nil {
+          try? await Task.sleep(for: .milliseconds(25))
+        }
+        await saveShareQuestion(failing, selection, name: "share-question-failed", save: save)
+      }
+
       await renderInstallerLog(selection: selection, save: save)
+    }
+
+    /// The question at the end over the page it covers, and its report.
+    private static func saveShareQuestion(
+      _ session: InstallerSession, _ selection: AuroraInstallationSelection, name: String,
+      save: (NSBitmapImageRep?, String) -> Void
+    ) async {
+      guard let question = session.installStatsQuestion else {
+        save(nil, name)
+        return
+      }
+      let sheet = InstallStatsQuestionSheet(question: question, onAnswer: { _ in })
+      for dark in [false, true] {
+        let suffix = dark ? "-dark" : ""
+        let behind = await page(session, selection, dark: dark)
+        save(
+          await composite(page: behind, sheet: render(sheet, size: nil, dark: dark)),
+          name + suffix)
+        save(
+          await composite(page: behind, sheet: render(sheet.report, size: nil, dark: dark)),
+          name + "-report" + suffix)
+      }
     }
 
     // MARK: Installer Log
@@ -287,7 +335,8 @@
         environment: InstallerSimulationEnvironment(
           scenario: scenario, delay: .milliseconds(120)),
         allowsEncryption: selection.distribution.supportsDesktop
-          && InstallerBuildProfile.current.allowsEncryption)
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true)
       await session.inspect()
       guard case .partitions(_, let layout) = session.phase else { return (nil, nil) }
       return (session, layout)
