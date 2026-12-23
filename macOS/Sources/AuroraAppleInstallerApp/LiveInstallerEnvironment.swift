@@ -1158,6 +1158,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     prefetch.begin(payload: payload)
   }
 
+  func approveMeteredPayloadPrefetch() {
+    prefetch.approveMeteredDownload()
+  }
+
   func prefetchPayload(
     progress: @escaping @Sendable (PayloadPrefetchState) -> Void
   ) async throws {

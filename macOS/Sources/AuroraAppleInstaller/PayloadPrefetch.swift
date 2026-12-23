@@ -150,6 +150,7 @@
   public enum PayloadPrefetchState: Equatable, Sendable {
     case idle
     case waitingForNetwork
+    case awaitingMeteredConfirmation(total: UInt64)
     case downloading(completed: UInt64, total: UInt64, metered: Bool)
     case paused(completed: UInt64, total: UInt64)
     case verifying
@@ -160,7 +161,8 @@
 
   /// Downloads and verifies the selected channel while the disk-size screen is
   /// up. Offline paths pause until a connection returns; metered or hotspot
-  /// paths continue with `metered: true` so the UI can warn about data usage.
+  /// paths wait for explicit confirmation before starting a new transfer so
+  /// cellular data is not used automatically.
   public actor PayloadPrefetchController {
     private let network: any InstallerNetworkPathObserving
     private let requiresNetwork: Bool
@@ -170,6 +172,8 @@
     private var state: PayloadPrefetchState = .idle
     private var runTask: Task<Void, Error>?
     private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var meteredApproved: Bool
+    private var meteredWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private let retryDelays: [Duration]
     private let sleep: @Sendable (Duration) async throws -> Void
     private let retainedBytes: (@Sendable () -> UInt64)?
@@ -191,6 +195,7 @@
       },
       retainedBytes: (@Sendable () -> UInt64)? = nil,
       requiresNetwork: Bool = true,
+      meteredApproved: Bool = false,
       onState: @escaping @Sendable (PayloadPrefetchState) -> Void = { _ in }
     ) {
       self.network = network
@@ -200,6 +205,7 @@
       self.retryDelays = retryDelays
       self.sleep = sleep
       self.retainedBytes = retainedBytes
+      self.meteredApproved = meteredApproved
       self.onState = onState
     }
 
@@ -256,9 +262,23 @@
       setState(.verifying)
     }
 
+    public func approveMeteredDownload() {
+      meteredApproved = true
+      let pending = Array(meteredWaiters.values)
+      meteredWaiters.removeAll()
+      for waiter in pending {
+        waiter.resume()
+      }
+    }
+
     public func cancel() {
       setState(.cancelled)
       runTask?.cancel()
+      let pendingMetered = Array(meteredWaiters.values)
+      meteredWaiters.removeAll()
+      for waiter in pendingMetered {
+        waiter.resume()
+      }
       failWaiters(PayloadPrefetchError.cancelled)
     }
 
@@ -338,6 +358,15 @@
         }
 
         let metered = requiresNetwork && path.isMetered
+        if metered && !meteredApproved && completed == 0 {
+          let sizeNote = total > 0 ? " (\(PayloadPrefetchFailure.bytes(total)))" : ""
+          InstallerLog.progress(
+            "Waiting for confirmation to download over a hotspot or metered connection\(sizeNote)",
+            source: "download")
+          setState(.awaitingMeteredConfirmation(total: total))
+          await waitForMeteredApprovalOrNetworkChange()
+          continue
+        }
         if metered {
           let sizeNote = total > 0 ? " (\(PayloadPrefetchFailure.bytes(total)))" : ""
           InstallerLog.progress(
@@ -456,6 +485,53 @@
           "Download continuing over a hotspot or metered connection", source: "download")
       }
       setState(.downloading(completed: completed, total: total, metered: metered))
+    }
+
+    private func waitForMeteredApprovalOrNetworkChange() async {
+      let current = network.current()
+      if meteredApproved || !current.allowsPayloadDownload || !current.isMetered {
+        return
+      }
+      let stream = network.updates()
+      await withTaskGroup(of: Void.self) { group in
+        group.addTask {
+          await self.waitForMeteredApproval()
+        }
+        group.addTask {
+          for await path in stream {
+            if Task.isCancelled {
+              return
+            }
+            if !path.allowsPayloadDownload || !path.isMetered {
+              return
+            }
+          }
+        }
+        await group.next()
+        group.cancelAll()
+      }
+    }
+
+    private func waitForMeteredApproval() async {
+      if meteredApproved || Task.isCancelled {
+        return
+      }
+      let id = UUID()
+      await withTaskCancellationHandler {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+          if meteredApproved || Task.isCancelled {
+            continuation.resume()
+            return
+          }
+          meteredWaiters[id] = continuation
+        }
+      } onCancel: {
+        Task { await self.cancelMeteredWaiter(id) }
+      }
+    }
+
+    private func cancelMeteredWaiter(_ id: UUID) {
+      meteredWaiters.removeValue(forKey: id)?.resume()
     }
 
     private func waitForNetwork() async {
@@ -736,6 +812,7 @@
     private var startupTask: Task<Void, Never>?
     private var retirementTask: Task<Void, Never>?
     private var runningDigest: String?
+    private var meteredApproved = false
     private var latest: PayloadPrefetchState = .idle
     private var observers: [UUID: @Sendable (PayloadPrefetchState) -> Void] = [:]
     private var waiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
@@ -788,6 +865,18 @@
       _ = reserveBegin(payload)
     }
 
+    /// Confirms that the current generation may download over a hotspot or
+    /// metered connection without waiting for unmetered Wi-Fi or Ethernet.
+    public func approveMeteredDownload() {
+      let activeController: PayloadPrefetchController? = lock.withLock {
+        meteredApproved = true
+        return controller
+      }
+      if let activeController {
+        Task { await activeController.approveMeteredDownload() }
+      }
+    }
+
     private func reserveBegin(_ payload: StagedInstallerArtifact) -> Task<Void, Never>? {
       lock.lock()
       if runningDigest == payload.artifact.expectedDigest {
@@ -806,6 +895,7 @@
       controller = nil
       ownedWorkDirectories.removeAll()
       runningDigest = payload.artifact.expectedDigest
+      meteredApproved = false
       generation = UUID()
       let generation = self.generation
       latest = .idle
@@ -923,22 +1013,27 @@
         return
       }
 
+      let initialMeteredApproved = self.lock.withLock { self.meteredApproved }
       let controller = PayloadPrefetchController(
         network: self.makeNetwork(),
         freeSpace: self.makeFreeSpace(work),
         keepAwake: self.makeKeepAwake(),
         retainedBytes: { Self.regularFileBytes(in: work) },
         requiresNetwork: self.requiresNetwork(artifact),
+        meteredApproved: initialMeteredApproved,
         onState: { [weak self] state in
           self?.publish(state, generation: generation)
         }
       )
-      let current = self.lock.withLock { () -> Bool in
-        guard self.generation == generation else { return false }
+      let (current, approvedAfter) = self.lock.withLock { () -> (Bool, Bool) in
+        guard self.generation == generation else { return (false, false) }
         self.controller = controller
-        return true
+        return (true, self.meteredApproved)
       }
       guard current else { return }
+      if approvedAfter && !initialMeteredApproved {
+        await controller.approveMeteredDownload()
+      }
 
       let required = self.requiredFreeBytes(artifact.expectedSizeBytes)
       await controller.start(
@@ -1114,6 +1209,7 @@
       lock.lock()
       latest = .idle
       runningDigest = nil
+      meteredApproved = false
       cancelEpoch &+= 1
       let predecessor = controller
       let priorStartup = startupTask
