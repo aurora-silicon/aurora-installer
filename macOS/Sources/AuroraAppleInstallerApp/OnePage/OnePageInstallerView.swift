@@ -62,7 +62,8 @@ struct OnePageInstallerView: View {
       initialValue: InstallerSession(
         environment: environment,
         allowsEncryption: selection.distribution.supportsDesktop
-          && InstallerBuildProfile.current.allowsEncryption
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true
       ))
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection
@@ -167,6 +168,13 @@ struct OnePageInstallerView: View {
           },
           onCheckHelper: { await session.checkWhetherHelperIsSwitchedOff() }
         )
+      }
+    }
+    .sheet(isPresented: installStatsQuestionBinding) {
+      if let question = session.installStatsQuestion {
+        InstallStatsQuestionSheet(
+          question: question,
+          onAnswer: { session.answerInstallStatsQuestion(shares: $0) })
       }
     }
     .sheet(isPresented: $showsShutdownConfirmation) {
@@ -1107,6 +1115,19 @@ struct OnePageInstallerView: View {
   }
 
   // MARK: Plumbing
+
+  /// Waits for a confirmation the person already opened.
+  private var installStatsQuestionBinding: Binding<Bool> {
+    Binding(
+      get: {
+        !rendersExistingSession && session.installStatsQuestion != nil
+          && !showsStartOverConfirmation && !showsRecoveryRetryConfirmation
+      },
+      set: { presented in
+        if !presented { session.answerInstallStatsQuestion(shares: false) }
+      }
+    )
+  }
 
   private var credentialSheetBinding: Binding<Bool> {
     Binding(
