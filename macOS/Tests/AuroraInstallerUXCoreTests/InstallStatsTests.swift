@@ -106,6 +106,112 @@
       }
     }
 
+    /// The app opened again after a restart, with the installation still saved.
+    private func reopened(_ environment: MockInstallerEnvironment) async -> InstallerSession {
+      environment.pendingInstallation = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.installStatsDelivery?.value
+      return session
+    }
+
+    func testAnInstallationResumedAfterARestartIsReportedOnce() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+      try await install(await ready(environment, sharing: true))
+      XCTAssertTrue(environment.sentStats.isEmpty)
+      XCTAssertNotNil(environment.statsRecord)
+
+      let session = await reopened(environment)
+      guard case .done = session.phase else { return XCTFail("\(session.phase)") }
+      XCTAssertEqual(environment.sentStats.count, 1)
+      let report = try fields(XCTUnwrap(environment.sentStats.first))
+      XCTAssertEqual(report["outcome"] as? String, "completed")
+      XCTAssertEqual(report["mode"] as? String, "alongside")
+      XCTAssertEqual(report["model"] as? String, "Mac16,7")
+      XCTAssertEqual(report["disk_gb"] as? Int, 140)
+      // Its steps are replayed at once, so their times aren't known.
+      XCTAssertEqual((report["phase_seconds"] as? [String: Int])?.isEmpty, true)
+      XCTAssertNil(environment.statsRecord)
+
+      _ = await reopened(environment)
+      XCTAssertEqual(environment.sentStats.count, 1)
+    }
+
+    func testOnePasswordAfterARestartReportsTheFinishedInstallation() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+      try await install(await ready(environment, sharing: true))
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+
+      let session = await reopened(environment)
+      session.presentResumeHelperCredentials()
+      XCTAssertTrue(environment.sentStats.isEmpty)
+      try await install(session)
+      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+      XCTAssertEqual(environment.sentStats.count, 1)
+      let report = try fields(XCTUnwrap(environment.sentStats.first))
+      XCTAssertEqual(report["outcome"] as? String, "completed")
+      XCTAssertNil(environment.statsRecord)
+    }
+
+    func testAResumedInstallationThatWasntSharedReportsNothing() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+      try await install(await ready(environment, sharing: false))
+      XCTAssertNil(environment.statsRecord)
+      _ = await reopened(environment)
+      XCTAssertTrue(environment.sentStats.isEmpty)
+    }
+
+    func testAFailureThatCanContinueReportsOnlyTheFinalResult() async throws {
+      for startsOver in [false, true] {
+        let environment = MockInstallerEnvironment()
+        environment.executeResults = [
+          .failure(EngineXPCSubmissionError.recoveryAuthorizationFailed)
+        ]
+        environment.startOverAvailable = true
+        let session = await ready(environment, sharing: true)
+        try await install(session)
+        XCTAssertTrue(environment.sentStats.isEmpty)
+        if startsOver {
+          let done = await session.startOver()
+          XCTAssertTrue(done)
+          await session.installStatsDelivery?.value
+        } else {
+          session.presentRecoveryRetryCredentials()
+          try await install(session)
+        }
+        XCTAssertEqual(environment.sentStats.count, 1)
+        let report = try fields(XCTUnwrap(environment.sentStats.first))
+        XCTAssertEqual(report["outcome"] as? String, startsOver ? "failed" : "completed")
+        XCTAssertEqual(report["failed_phase"] != nil, startsOver)
+        XCTAssertNil(environment.statsRecord)
+      }
+    }
+
+    func testStartingOverAfterAnInterruptionDeletesTheUnsentReport() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+      try await install(await ready(environment, sharing: true))
+      environment.pendingRecoveryRetry = true
+      environment.startOverAvailable = true
+      let session = await reopened(environment)
+      XCTAssertNotNil(environment.statsRecord)
+      let done = await session.startOver()
+      XCTAssertTrue(done)
+      XCTAssertNil(environment.statsRecord)
+      XCTAssertTrue(environment.sentStats.isEmpty)
+    }
+
+    func testAnUnsentReportIsDeletedWhenNoInstallationIsSaved() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.statsRecord = Data("{}".utf8)
+      await InstallerSession(environment: environment).inspect()
+      XCTAssertNil(environment.statsRecord)
+    }
+
     func testOnlyThePublishedReleaseOffersAReport() async throws {
       let environment = MockInstallerEnvironment()
       let session = await ready(environment, sharing: false)

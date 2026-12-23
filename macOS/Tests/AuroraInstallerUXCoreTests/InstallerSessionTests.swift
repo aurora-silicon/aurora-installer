@@ -1386,9 +1386,52 @@
       XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
 
       await session.submit(try authorization())
-      XCTAssertEqual(environment.calls, ["ensureHelper:owner:reenable"])
+      XCTAssertEqual(
+        environment.calls, ["ensureHelper:owner:reenable", "ensureHelper:owner", "execute"])
       XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+    }
+
+    /// A restarted Mac whose saved job waits only for the macOS password.
+    private func pausedSession(_ environment: MockInstallerEnvironment) async -> InstallerSession {
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      session.presentResumeHelperCredentials()
+      return session
+    }
+
+    func testThePasswordThatStartsTheHelperAlsoFinishesTheSavedJob() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await pausedSession(environment)
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner", "execute"])
+      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertFalse(session.isBusy)
+      XCTAssertFalse(session.canRetryRecoveryAuthorization)
+      if case .failed = session.phase { XCTFail("The saved job stopped: \(session.phase)") }
+    }
+
+    func testARefusedPasswordIsAskedForAgainAfterTheHelperStarted() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await pausedSession(environment)
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.machineOwnerCredentialsRejected)
+      ]
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.executeCount, 1)
+      XCTAssertEqual(session.credentialSheet.context?.kind, .retryRecoveryAuthorization)
+      XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
       XCTAssertTrue(session.canRetryRecoveryAuthorization)
+      session.dismissCredentials()
+      guard case .failed(let failure) = session.phase else {
+        return XCTFail("Expected the paused job, got \(session.phase)")
+      }
+      XCTAssertTrue(failure.retryRecoveryAvailable)
     }
 
     func testATypoDuringHelperSetupShowsTheUsualRejection() async throws {
@@ -2396,6 +2439,9 @@
     func installStatsFacts() -> InstallStatsFacts? { statsFacts }
     func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
     func sendInstallStats(_ body: Data) async { sentStats.append(body) }
+    var statsRecord: Data?
+    func savedInstallStats() -> Data? { statsRecord }
+    func saveInstallStats(_ record: Data?) { statsRecord = record }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(

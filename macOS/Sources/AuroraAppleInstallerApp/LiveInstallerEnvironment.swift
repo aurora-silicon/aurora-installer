@@ -347,6 +347,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func handOverInstallStatsChoice(_ shares: Bool?) {
     lock.withLock { installStatsChoice = shares }
+    InstallerLog.progress(
+      "Install statistics: \(shares.map { $0 ? "shared" : "not shared" } ?? "not asked here")")
+  }
+
+  func savedInstallStats() -> Data? {
+    try? Self.pendingJobStore().loadInstallStats()
+  }
+
+  func saveInstallStats(_ record: Data?) {
+    do {
+      try Self.pendingJobStore().saveInstallStats(record)
+    } catch {
+      InstallerLog.progress("The install statistics record couldn’t be updated: \(error)")
+    }
   }
 
   func sendInstallStats(_ body: Data) async {

@@ -2,7 +2,7 @@ import Foundation
 
 /// What an install report says about this Mac and this release. Every value is
 /// shared by all Macs of the model or everyone installing the release.
-public struct InstallStatsFacts: Equatable, Sendable {
+public struct InstallStatsFacts: Codable, Equatable, Sendable {
   public let installer: String
   public let channel: String
   /// The signed catalog's sequence number: it names the published release, and
@@ -46,7 +46,7 @@ public struct InstallStatsFacts: Equatable, Sendable {
 
 /// The steps the Install screen lists (`PlainLanguage.installSteps`), by the
 /// names the statistics service accepts.
-public enum InstallStatsPhase: String, CaseIterable, Sendable {
+public enum InstallStatsPhase: String, CaseIterable, Codable, Sendable {
   case gettingReady = "getting_ready"
   case checkingMac = "checking_mac"
   case makingRoom = "making_room"
@@ -62,9 +62,13 @@ public enum InstallStatsPhase: String, CaseIterable, Sendable {
 struct InstallStatsClock: Sendable {
   private let startedAt: Date
   private var starts: [(phase: InstallStatsPhase, at: Date)]
+  /// False for a resumed installation: its earlier steps are replayed all at
+  /// once, so when each one began isn't known.
+  private let timesSteps: Bool
 
-  init(startedAt: Date) {
+  init(startedAt: Date, timesSteps: Bool = true) {
     self.startedAt = startedAt
+    self.timesSteps = timesSteps
     starts = [(.gettingReady, startedAt)]
   }
 
@@ -81,6 +85,7 @@ struct InstallStatsClock: Sendable {
   func totalSeconds(until end: Date) -> Int { Self.rounded(end.timeIntervalSince(startedAt)) }
 
   func phaseSeconds(until end: Date) -> [String: Int] {
+    guard timesSteps else { return [:] }
     var result = [String: Int]()
     for (index, start) in starts.enumerated() {
       let next = index + 1 < starts.count ? starts[index + 1].at : end
@@ -96,12 +101,32 @@ struct InstallStatsClock: Sendable {
 }
 
 /// How the installation gets its space, or what it renews.
-public enum InstallStatsMode: String, Sendable {
+public enum InstallStatsMode: String, Codable, Sendable {
   /// Another system gives up space.
   case alongside
   case freeSpace = "free_space"
   case reinstall
   case bootUpdate = "boot_update"
+}
+
+/// What a shared installation's report needs, kept on this Mac beside the saved
+/// job until the result is known: an installation can finish after a restart
+/// or after Try again, when the plan and the choice are gone from memory.
+struct SavedInstallStats: Codable, Equatable, Sendable {
+  struct Failure: Codable, Equatable, Sendable {
+    let phase: InstallStatsPhase
+    let endedAt: Date
+  }
+
+  let reportID: UUID
+  let facts: InstallStatsFacts
+  let mode: InstallStatsMode
+  let encrypted: Bool
+  let linuxBytes: UInt64
+  let startedAt: Date
+  /// A failure the person can still continue from. It is the result only if
+  /// they start over instead.
+  var failure: Failure?
 }
 
 /// The one report the installer sends when the person chose to share it.
