@@ -220,6 +220,25 @@
       }
     }
 
+    func testASimulationAsksOnlyWhenToldToAndSendsNothing() async throws {
+      for simulatesSharing in [true, false] {
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(scenario: .success, delay: .zero),
+          simulatesSharing: simulatesSharing)
+        await session.inspect()
+        await session.continueToPlan()
+        session.continueToPlanReview()
+        session.setAcknowledged(true)
+        session.approve()
+        session.presentInstallCredentials()
+        try await install(session)
+        XCTAssertEqual(session.installStatsQuestion != nil, simulatesSharing)
+        session.answerInstallStatsQuestion(shares: true)
+        guard case .awaitingRecovery = session.phase else { return XCTFail("\(session.phase)") }
+        XCTAssertNil(session.installStatsDelivery)
+      }
+    }
+
     func testABuildWithoutAReportAsksNothing() async throws {
       let environment = MockInstallerEnvironment()
       let session = await ready(environment, sharing: false)

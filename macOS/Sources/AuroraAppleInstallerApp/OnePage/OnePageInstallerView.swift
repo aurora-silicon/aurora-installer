@@ -62,7 +62,8 @@ struct OnePageInstallerView: View {
       initialValue: InstallerSession(
         environment: environment,
         allowsEncryption: selection.distribution.supportsDesktop
-          && InstallerBuildProfile.current.allowsEncryption
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true
       ))
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection

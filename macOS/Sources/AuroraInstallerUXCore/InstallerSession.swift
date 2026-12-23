@@ -117,6 +117,7 @@
     public private(set) var encryptLinuxDisk = true
     public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
+    private let simulatesSharing: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
     /// What each channel offers this Mac, for the channel menu. Empty until
@@ -229,8 +230,14 @@
     private var isObservingPrefetch = false
     private var prefetchWatcher: Task<Void, Never>?
 
-    public init(environment: any InstallerEnvironment, allowsEncryption: Bool = true) {
+    /// With `simulatesSharing`, a simulation asks about sharing at the end as
+    /// a real installation does. It never sends anything.
+    public init(
+      environment: any InstallerEnvironment, allowsEncryption: Bool = true,
+      simulatesSharing: Bool = false
+    ) {
       self.allowsEncryption = allowsEncryption
+      self.simulatesSharing = simulatesSharing
       encryptLinuxDisk = allowsEncryption
       self.environment = environment
       prefetchState = environment.payloadPrefetchRequired ? .idle : .verified
@@ -1135,7 +1142,7 @@
     /// installed system.
     private func beginStats(plan: PlanDisplay?) {
       forgetStats()
-      guard !isSimulation, let plan, Self.countsInInstallStats(plan),
+      guard !isSimulation || simulatesSharing, let plan, Self.countsInInstallStats(plan),
         let facts = environment.installStatsFacts()
       else {
         environment.handOverInstallStatsChoice(nil)
@@ -1225,7 +1232,7 @@
 
     /// Sends the installation's one report without holding anything up.
     private func send(_ report: InstallStatsReport) {
-      guard let body = try? report.body() else { return }
+      guard !isSimulation, let body = try? report.body() else { return }
       let environment = environment
       installStatsDelivery = Task { await environment.sendInstallStats(body) }
     }
