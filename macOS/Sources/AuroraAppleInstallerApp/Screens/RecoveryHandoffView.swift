@@ -91,8 +91,10 @@ struct RecoveryHandoffView: View {
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
+    /// Holding the power button, the step people miss: drawn stronger.
+    static let powerButtonStep = 1
     static func dialogBody(pick name: String) -> String {
-      "Then hold the power button and pick \(name)."
+      "Once it’s off, hold the power button, then pick \(name)."
     }
   }
 
@@ -217,8 +219,14 @@ struct RecoveryHandoffView: View {
             )
             .accessibilityHidden(true)
           Text(step)
-            .font(InstallerTheme.body)
-            .foregroundStyle(flavour.palette.secondaryText.color)
+            .font(
+              index == Copy.powerButtonStep
+                ? InstallerTheme.body.weight(.semibold) : InstallerTheme.body
+            )
+            .foregroundStyle(
+              index == Copy.powerButtonStep
+                ? flavour.palette.text.color : flavour.palette.secondaryText.color
+            )
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
         }
