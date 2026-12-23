@@ -211,20 +211,27 @@
    "verdict": "FAIL"
   },
   "j713/fresh/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/fresh/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/fresh/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/side-by-side/arch": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",
@@ -235,7 +242,8 @@
   },
   "j713/side-by-side/fedora": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",
@@ -246,7 +254,8 @@
   },
   "j713/side-by-side/nixos": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",
