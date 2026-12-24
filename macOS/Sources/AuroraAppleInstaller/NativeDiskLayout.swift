@@ -19,8 +19,8 @@
 
     public struct Region: Equatable, Sendable {
       public let kind: Kind
-      /// The partition; for a Linux installation, its startup container. Nil
-      /// for free space.
+      /// The partition; for a Linux installation, its startup container, which
+      /// may come after its EFI and Linux partitions. Nil for free space.
       public let identifier: String?
       public let uuid: String?
       public let offsetBytes: UInt64
@@ -35,6 +35,13 @@
       public let recognized: Bool
       /// Only the startup container an unfinished installation left.
       public let partial: Bool
+      /// A Linux data partition can belong to a system in another region.
+      public let hasStartupVolume: Bool
+      /// Derived from the first partition's type, independent of its name.
+      public let startsWithEFI: Bool
+      /// Another installer's startup container with no EFI or Linux partition
+      /// on this disk that could belong to it.
+      public internal(set) var isLeftover: Bool
       /// The macOS that is running now.
       public let isRunningMacOS: Bool
       /// The partitions in this region, in disk order. Erase deletes exactly
@@ -52,8 +59,11 @@
         kind: Kind, identifier: String? = nil, uuid: String? = nil, offsetBytes: UInt64,
         lengthBytes: UInt64, name: String, freeBytes: UInt64? = nil,
         systemVolumeUUID: String? = nil, recognized: Bool = false, partial: Bool = false,
-        isRunningMacOS: Bool = false, memberUUIDs: [String] = [], eraseRefusal: String? = nil
+        hasStartupVolume: Bool = true, startsWithEFI: Bool = false, isRunningMacOS: Bool = false,
+        memberUUIDs: [String] = [],
+        eraseRefusal: String? = nil, isLeftover: Bool = false
       ) {
+        self.isLeftover = isLeftover
         self.memberUUIDs = memberUUIDs
         self.eraseRefusal = eraseRefusal
         self.kind = kind
@@ -66,6 +76,8 @@
         self.systemVolumeUUID = systemVolumeUUID
         self.recognized = recognized
         self.partial = partial
+        self.hasStartupVolume = hasStartupVolume
+        self.startsWithEFI = startsWithEFI
         self.isRunningMacOS = isRunningMacOS
       }
 
@@ -86,7 +98,7 @@
       self.removableStartupContainerUUID = removableStartupContainerUUID
     }
 
-    init(_ disk: NativeCollectedDisk) throws {
+    init(_ disk: NativeCollectedDisk, deferPermissionDenied: Bool = false) throws {
       let snapshot = disk.snapshot
       let rows = try NativeDiskInventory.extents(snapshot)
       let known = try NativeKnownInstallations.recognize(disk)
@@ -163,7 +175,8 @@
                 freeBytes: facts?.free))
           }
         case "EFI", "Linux Filesystem":
-          // Linux partitions with no startup container of their own.
+          // Linux partitions with no startup container of their own: not an
+          // installation, whatever the EFI partition is called.
           var end = part.end
           while index < rows.count, let next = rows[index].partition,
             ["EFI", "Linux Filesystem"].contains(next.type)
@@ -175,13 +188,27 @@
             Region(
               kind: .linux, identifier: part.identifier, uuid: part.uuid,
               offsetBytes: part.offset, lengthBytes: end - part.offset,
-              name: part.name.isEmpty ? "Linux" : part.name))
+              name: part.name.isEmpty ? "Linux" : part.name, hasStartupVolume: false,
+              startsWithEFI: part.type == "EFI"))
         default:
           regions.append(
             Region(
               kind: .other, identifier: part.identifier, uuid: part.uuid,
               offsetBytes: part.offset, lengthBytes: part.size,
               name: part.name.isEmpty ? "Other" : part.name))
+        }
+      }
+      regions = Self.joiningStartupVolumes(
+        regions, disk: disk, deferPermissionDenied: deferPermissionDenied)
+      // Linux without a startup container of its own may be started by any.
+      let hasLooseLinux = regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
+      let present = Set(snapshot.partitions.map(\.uuid))
+      func starts(_ region: Region) -> Bool {
+        disk.containers.contains { container in
+          container.storeUUID == region.uuid
+            && container.systems.contains {
+              $0.bootPartitions?.contains(where: present.contains) == true
+            }
         }
       }
       // Each region's partitions, and whether Erase may delete them, by the
@@ -192,11 +219,15 @@
           $0.offset >= region.offsetBytes && $0.end <= region.endBytes
         }.sorted { $0.offset < $1.offset }
         regions[index].memberUUIDs = members.map(\.uuid)
+        regions[index].isLeftover =
+          region.kind == .linux && region.hasStartupVolume && !region.recognized
+          && members.count == 1 && !hasLooseLinux && !starts(region)
         switch region.kind {
         case .appleSystem:
           regions[index].eraseRefusal = "Apple’s system partitions are never erased."
         default:
-          regions[index].eraseRefusal = NativePartitionErase.refusal(members: members, disk: disk)
+          regions[index].eraseRefusal = NativePartitionErase.refusal(
+            members: members, disk: disk, deferPermissionDenied: deferPermissionDenied)
         }
       }
       let removable: String?
@@ -207,6 +238,54 @@
       }
       self.init(
         diskBytes: snapshot.diskSize, regions: regions, removableStartupContainerUUID: removable)
+    }
+
+    /// Growing a startup volume can move it behind the Linux it starts. The
+    /// two are one system: one region, so Erase never deletes half of it.
+    ///
+    /// Joined only when the partitions before the startup container touch it,
+    /// hold a single EFI partition, and no other startup volume uses that EFI
+    /// partition. The bootloader must name it. Where only root can read the
+    /// bootloader, the unprivileged screen joins on the position alone; the
+    /// helper reads it and refuses an erase whose partitions differ.
+    private static func joiningStartupVolumes(
+      _ regions: [Region], disk: NativeCollectedDisk, deferPermissionDenied: Bool
+    ) -> [Region] {
+      let partitions = disk.snapshot.partitions
+      func members(_ region: Region) -> [RemovalPartition] {
+        partitions.filter { $0.offset >= region.offsetBytes && $0.end <= region.endBytes }
+      }
+      func starts(_ facts: NativeContainerFacts, _ esp: RemovalPartition) -> Bool {
+        facts.systems.contains { $0.stub && $0.bootPartitions?.contains(esp.uuid) == true }
+      }
+      var result = [Region]()
+      for region in regions {
+        guard let linux = result.last, linux.kind == .linux, !linux.hasStartupVolume,
+          linux.startsWithEFI, region.kind == .linux, region.hasStartupVolume,
+          !region.recognized, members(region).count == 1,
+          let facts = disk.containers.first(where: { $0.storeUUID == region.uuid })
+        else {
+          result.append(region)
+          continue
+        }
+        let esps = members(linux).filter { $0.type == "EFI" }
+        let unreadable =
+          deferPermissionDenied
+          && facts.systems.contains {
+            $0.stub && $0.bootPartitions == nil && $0.bootPartitionsPermissionDenied == true
+          }
+        guard esps.count == 1, let esp = esps.first, starts(facts, esp) || unreadable,
+          !disk.containers.contains(where: { $0.storeUUID != region.uuid && starts($0, esp) })
+        else {
+          result.append(region)
+          continue
+        }
+        result[result.count - 1] = Region(
+          kind: .linux, identifier: region.identifier, uuid: region.uuid,
+          offsetBytes: linux.offsetBytes, lengthBytes: region.endBytes - linux.offsetBytes,
+          name: region.name, systemVolumeUUID: region.systemVolumeUUID, startsWithEFI: true)
+      }
+      return result
     }
   }
 #endif

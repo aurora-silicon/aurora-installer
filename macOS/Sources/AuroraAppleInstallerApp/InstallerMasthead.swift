@@ -1,4 +1,5 @@
 import AuroraAppleInstallerTrustCore
+import AuroraDesignTokens
 import AuroraInstallerUXCore
 import SwiftUI
 
@@ -18,17 +19,17 @@ struct MacHeaderDisplay {
     name: "MacBook Neo", chip: "Apple A18 Pro", symbol: "laptopcomputer",
     powerButtonGuide: .notebook, deviceIdentifier: simulationDeviceIdentifier)
 
+  /// The glyph for a Mac named by its family: the same SF Symbol, by the
+  /// same rule, as Recovery's masthead (`AuroraDesign.MachineGlyph`).
+  static func symbol(forMachine name: String) -> String {
+    AuroraDesign.MachineGlyph.symbol(forMachine: name)
+  }
+
   static func inspect(isSimulation: Bool) -> MacHeaderDisplay {
     if isSimulation { return .simulation }
     guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else { return .unknown }
     let family = MacModelNames.entry(for: identity.deviceIdentifier)?.family
-    let symbol: String
-    switch family {
-    case "MacBook Air", "MacBook Pro", "MacBook Neo": symbol = "laptopcomputer"
-    case "Mac mini": symbol = "macmini"
-    case "Mac Studio": symbol = "macstudio"
-    default: symbol = "desktopcomputer"
-    }
+    let symbol = Self.symbol(forMachine: family ?? "Mac")
     return MacHeaderDisplay(
       name: family ?? "Mac", chip: identity.chip, symbol: symbol,
       powerButtonGuide: MacPowerButtonGuide(
@@ -49,7 +50,7 @@ struct InstallerMasthead: View {
   /// channel whichever it is.
   var existingInstallation = false
   private static let markSpacing: CGFloat = 12
-  private static let markSize: CGFloat = 34
+  private static let markSize: CGFloat = CGFloat(AuroraDesign.Size.mastheadMark)
   /// AuroraLogo.png's artwork starts 164 of 1024 pixels in; pulling the mark
   /// left by that margin puts the visible logo on the page column's edge.
   private static let markInset = markSize * 164 / 1024
@@ -63,16 +64,7 @@ struct InstallerMasthead: View {
   static let badgeIndent = markSize + markSpacing - markInset
 
   var body: some View {
-    // The badge is a row of the masthead, never laid over it: a long title
-    // keeps its width, and nothing below the masthead moves under it.
-    VStack(alignment: .leading, spacing: Self.badgeSpacing) {
-      titleRow
-      if let developerModeTurnOff {
-        DeveloperModeBadge(onTurnOff: developerModeTurnOff)
-          .fixedSize()
-          .padding(.leading, Self.badgeIndent)
-      }
-    }
+    titleRow
   }
 
   private var channelLabel: String? {
@@ -96,7 +88,10 @@ struct InstallerMasthead: View {
             custom
           } else {
             Text(flavour.productName)
-              .font(Font.title3.weight(.semibold))
+              .font(
+                .system(
+                  size: CGFloat(AuroraDesign.Typography.mastheadTitle.size), weight: .semibold)
+              )
           }
         }
         .lineLimit(1)
@@ -104,13 +99,19 @@ struct InstallerMasthead: View {
         if let channelLabel {
           // A long title truncates before the channel name does.
           Text(channelLabel)
-            .font(Font.caption.weight(.medium))
+            .font(.system(size: CGFloat(AuroraDesign.Typography.pill.size), weight: .medium))
             .foregroundStyle(flavour.palette.secondaryText.color)
-            .padding(.horizontal, Space.s).padding(.vertical, 3)
-            .overlay(Capsule().strokeBorder(flavour.palette.strongBorder.color))
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .overlay(
+              Capsule(style: .continuous).strokeBorder(flavour.palette.strongBorder.color)
+            )
             .lineLimit(1)
             .fixedSize()
             .accessibilityLabel("Channel: \(channelLabel)")
+        }
+        if let developerModeTurnOff {
+          DeveloperModeBadge(onTurnOff: developerModeTurnOff)
+            .fixedSize()
         }
       }
       .padding(.leading, flavour.id == .aurora ? -Self.markInset : 0)
@@ -127,11 +128,29 @@ struct MachineIdentity: View {
   let device: MacHeaderDisplay
   @Environment(\.installerFlavour) private var flavour
 
+  static let glyphBox = CGFloat(AuroraDesign.MachineGlyph.box)
+  static let glyphPointSize = CGFloat(AuroraDesign.MachineGlyph.pointSize)
+  static let glyphSpacing = CGFloat(AuroraDesign.MachineGlyph.spacing)
+
+  /// `AuroraDesign.MachineGlyph.weight` as a SwiftUI weight.
+  static var glyphWeight: Font.Weight {
+    switch AuroraDesign.MachineGlyph.weight {
+    case .light: .light
+    case .regular: .regular
+    case .medium: .medium
+    case .semibold: .semibold
+    case .bold: .bold
+    }
+  }
+
   var body: some View {
-    HStack(spacing: Space.m) {
+    HStack(spacing: Self.glyphSpacing) {
+      // Recovery draws the same symbol at the same size and weight.
       Image(systemName: device.symbol)
-        .font(.title2.weight(.light))
-        .frame(width: 30, height: 30)
+        .font(
+          .system(size: Self.glyphPointSize, weight: Self.glyphWeight)
+        )
+        .frame(width: Self.glyphBox, height: Self.glyphBox)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 1) {
         Text(device.name).font(Font.callout.weight(.semibold))

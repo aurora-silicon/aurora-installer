@@ -97,7 +97,6 @@ class FirmwareQualificationTests(unittest.TestCase):
             'j314c': '0x08',
             'j314s': '0x08',
             'j316c': '0x0a',
-            'j316s': '0x0a',
             'j375c': '0x04',
             'j375d': '0x0c',
             'j414c': '0x04',
@@ -145,7 +144,7 @@ class FirmwareQualificationTests(unittest.TestCase):
         record = self.record['pins']['26B123']
         self.assertEqual(
             set(record['boards']),
-            {'j274', 'j313', 'j413', 'j473', 'j514s', 'j615', 'j616s', 'j700', 'j713', 'j813'},
+            {'j274', 'j313', 'j316s', 'j413', 'j473', 'j514s', 'j615', 'j616s', 'j700', 'j713', 'j813'},
         )
         self.assertEqual({board: proof['manifest_identity']['board_id']
                           for board, proof in record['experimental_boards'].items()}, expected)
@@ -176,6 +175,49 @@ class FirmwareQualificationTests(unittest.TestCase):
         for entry in self.policy['firmware']:
             self.assertNotIn('26B131', entry['sourceURL'])
             self.assertNotIn('27.2.1', entry['version'])
+        restore_images = json.loads((ROOT.parent / 'asahi_firmware/restore-images.json').read_text())
+        for entry in restore_images['restore_images']:
+            self.assertNotEqual(entry['version'], '27.2.1')
+            self.assertNotEqual(entry['build'], '26B131')
+            self.assertNotIn('26B131', entry['url'])
+
+    def test_every_supported_mac_selects_only_its_27_2_build_for_a_new_stub(self):
+        launch = json.loads((ROOT / 'scripts/board-launch-builds.json').read_text())['boards']
+        supported = {item[6:] for item in json.loads(SUPPORTED.read_text())['supported']}
+        self.assertEqual(set(launch), supported)
+
+        def vkey(v):
+            return tuple(int(p) for p in v.split('.'))
+
+        for board in sorted(supported):
+            device = self.policy['devices'][board]
+            chip_min = self.policy['chipMinimum'][str(int(launch[board]['chip_id'], 16))]
+            hw_min = max((chip_min, device['minimum']), key=vkey)
+            default_min = max((hw_min, device.get('defaultMinimum', hw_min)), key=vkey)
+            required_build = device.get('requiredDefaultBuild')
+            selected = None
+            for entry in self.policy['firmware']:
+                if entry['expert']:
+                    continue
+                if vkey(entry['version']) < vkey(default_min):
+                    continue
+                if entry['models'] is not None and board not in entry['models']:
+                    continue
+                if required_build is not None and entry.get('pin', {}).get('build') != required_build:
+                    continue
+                selected = entry
+            self.assertIsNotNone(selected, board)
+            self.assertEqual(selected['version'], '27.2', board)
+            if board in {'j804', 'j833ct'}:
+                expected_build = '26B7124'
+            elif board in {'k114c', 'k114s', 'k116c', 'k116s'}:
+                expected_build = '26B8125'
+            else:
+                expected_build = '26B123'
+            self.assertTrue(
+                selected['sourceURL'].endswith(f'_27.2_{expected_build}_Restore.ipsw'),
+                f'{board}: selected {selected["version"]} {selected["sourceURL"]}',
+            )
 
 
 if __name__ == '__main__':

@@ -24,13 +24,18 @@ transmits macOS passwords or authentication secrets.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
+import fcntl
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
+import stat
 import subprocess
 import sys
 
@@ -452,16 +457,22 @@ def _is_aurora_stub_container(
     apfuse: str,
     run,
 ) -> bool:
-    """Detect Aurora stub containers by sealed=False + absence of full macOS System markers."""
+    """Exclude unsealed sibling stubs before scanning macOS Preboot and Data."""
     sys_vols = [v for v in vols if v.role.startswith("system")]
-    if not sys_vols:
+    if not sys_vols or any(v.sealed is True for v in sys_vols):
         return False
-    # Full macOS System volumes are sealed (macOS 11+); Aurora stubs are unsealed
-    # and carry Finish Installation.app or .IAPhysicalMedia*.
-    if any(v.sealed is True for v in sys_vols):
-        return False
+    # The APFS helper moves .IAPhysicalMedia to IAPhysicalMedia-disabled.plist
+    # after enrollment. Keep the older spelling and app-only layouts too.
+    markers = (
+        "/.IAPhysicalMedia",
+        "/IAPhysicalMedia-disabled.plist",
+        "/.IAPhysicalMedia-disabled",
+        "/Finish Installation.app/Contents/Info.plist",
+        "/Aurora Installer.app/Contents/Info.plist",
+        "/Omarchy Installer.app/Contents/Info.plist",
+    )
     for v in sys_vols:
-        for marker in ("/.IAPhysicalMedia", "/.IAPhysicalMedia-disabled", "/Finish Installation.app/Contents/Info.plist"):
+        for marker in markers:
             if _apfuse_cat(dev, v.slot, marker, apfuse, run) is not None:
                 return True
     return False
@@ -789,29 +800,147 @@ def write_stage1_job(
     validated = validate_stage1_job(payload)
 
     dest_dir = Path(esp_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "stage1-job.json"
-    tmp = dest_dir / f".stage1-job.json.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(validated, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
+    data = (json.dumps(validated, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with stage1_job_writer_lock(dest_dir) as dfd:
+        refuse_dropped_compression(dest, validated, dfd)
+        return _publish_stage1_job(dest_dir, data, dfd)
+
+
+def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
+    """Return only after the renamed job has been flushed and read back."""
+    if sys.platform == "linux":
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            import ctypes
+            syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        except (ImportError, AttributeError, OSError) as exc:
+            raise OwnerError("Cannot flush the EFI partition on this system. No job was written.") from exc
+
+    dest = directory / "stage1-job.json"
+    tmp = f".{dest.name}.tmp.{secrets.token_hex(8)}"
+    replaced = False
+    try:
+        # Keep writing through the descriptor we locked. Reopening the path
+        # after the prior-job check could publish on a replacement volume.
+        if not os.path.samestat(os.fstat(dfd), directory.stat()):
+            raise OSError("the destination directory changed")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            replaced = True
+        finally:
+            if not replaced:
+                os.unlink(tmp, dir_fd=dfd)
+
+        # Flush the whole filesystem first. On Linux FAT, a reset after
+        # directory fsync alone can leave a readable job on a free cluster.
+        if sys.platform == "linux" and syncfs(dfd) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        os.fsync(dfd)
+        if not os.path.samestat(os.fstat(dfd), directory.stat()):
+            raise OSError("the destination directory changed")
+        with dest.open("rb") as fh:
+            if fh.read(len(data) + 1) != data:
+                raise OSError("the saved job differs from the staged bytes")
+            if not os.path.samestat(os.fstat(fh.fileno()), os.stat(dest.name, dir_fd=dfd)):
+                raise OSError("the saved job changed during readback")
+        if not os.path.samestat(os.fstat(dfd), directory.stat()):
+            raise OSError("the destination directory changed during readback")
+    except OSError as exc:
+        if replaced:
+            raise OwnerError(
+                f"Cannot verify the saved job at {dest}. It may have changed. "
+                f"Stay in Linux and check the EFI partition before retrying. {exc}"
+            ) from exc
+        raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
     return dest
 
 
-def read_stage1_job(path: str | Path) -> dict:
+@contextmanager
+def stage1_job_writer_lock(dest_dir: Path):
+    """Hold an exclusive lock on the job directory while one writer publishes.
+
+    The lock is on the directory, not the job file: os.replace() swaps the job
+    inode, so a lock on the old file would not stop a second writer. A writer
+    that finds the lock held stops with the existing job unchanged and can retry.
+    Closing the descriptor releases the lock, also after an error.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(dest_dir, flags)
+    except OSError as exc:
+        raise OwnerError(
+            f"Cannot open the Stage 1 job directory {dest_dir}: {exc}. No job was written."
+        ) from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise OwnerError(
+                    f"Another Stage 1 job writer is using {dest_dir}. "
+                    "The existing job was not changed. Retry when it has finished."
+                ) from exc
+            raise OwnerError(
+                f"Cannot lock the Stage 1 job directory {dest_dir}: {exc}. No job was written."
+            ) from exc
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def refuse_dropped_compression(dest: Path, job: dict, dfd: int) -> None:
+    """Refuse to replace a compressed job for the same object with an uncompressed one.
+
+    The previous publication chose compression for this exact object, group and
+    volume. Omitting it on a later publication would leave Recovery planning an
+    uncompressed enrollment, so stop and keep the previous job unchanged.
+    """
+    if job.get("compress") is True:
+        return
+    try:
+        # A temporary mount change can hide the job during just this read.
+        # Use the same directory descriptor as the subsequent rename.
+        previous = read_stage1_job(dest, dir_fd=dfd)
+    except (FileNotFoundError, OwnerError):
+        # Missing and known-invalid jobs retain the existing behavior.
+        return
+    except OSError as exc:
+        raise OwnerError(
+            f"Cannot read the existing Stage 1 job {dest}: {exc}. "
+            "No job was written. Check the EFI partition before retrying."
+        ) from exc
+    same_object = all(
+        previous.get(key) == job.get(key)
+        for key in ("volume_group_uuid", "volume_name", "stage1_object")
+    ) and str(previous.get("stage1_sha256")).lower() == str(job.get("stage1_sha256")).lower()
+    if same_object and previous.get("compress") is True:
+        raise OwnerError(
+            f"the existing Stage 1 job {dest} enrolls this object with compression; "
+            "stage it again with --compress (the existing job was not changed)"
+        )
+
+
+def read_stage1_job(path: str | Path, *, dir_fd: int | None = None) -> dict:
     """Read and validate a staged ESP username-only job file."""
-    raw = Path(path).read_bytes()
+    if dir_fd is None:
+        raw = Path(path).read_bytes()
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(Path(path).name, flags, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("the existing job is not a regular file")
+            raw = fh.read(65537)
     if len(raw) > 65536:
         raise OwnerError(f"stage1 job {path} is too large")
     try:

@@ -90,6 +90,27 @@
       else { throw NativeFirmwareSelectionError.pinnedSourceMismatch(build: pin.build) }
     }
 
+    /// Unrestricted metadata used when resolving a board's qualified default
+    /// stub directly from the signed policy table before a release catalog has
+    /// been fetched (for example, speculative stub prefetch on app open).
+    private static let unrestrictedMetadata: NativeInstallationMetadata = {
+      let payload =
+        #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","#
+        + #""default_os_name":"Aurora","partitions":[{"size":"1GiB"}]}]}"#
+      return try! NativeInstallationMetadata(data: Data(payload.utf8))
+    }()
+
+    /// Resolves this board's qualified default stub directly from the signed
+    /// policy table without waiting for a release catalog, using zero hardcoded
+    /// macOS versions.
+    static func chooseQualifiedDefault(
+      deviceIdentifier: String, facts: Facts, policy: NativeInspectionPolicy
+    ) throws -> Self {
+      try choose(
+        deviceIdentifier: deviceIdentifier, facts: facts, metadata: Self.unrestrictedMetadata,
+        policy: policy, stubOverride: nil, enforceDeviceMinimum: true)
+    }
+
     /// Execution requires usable versions. Inspection's conservative size
     /// fallback is intentionally not an installation admission rule.
     ///
@@ -110,7 +131,8 @@
         let chip = policy.chipMinimum[String(facts.hardware.chipID)],
         let device = policy.devices[String(deviceIdentifier.dropFirst(6))]
       else { throw NativeFirmwareSelectionError.unsupportedDevice }
-      guard let boot = facts.hardware.bootVersion, let macOS = facts.hardware.macOSVersion,
+      guard let boot = facts.hardware.bootVersion,
+        let macOS = facts.hardware.effectiveFirmwareMacOSVersion(),
         let recovery = facts.hardware.recoveryVersion,
         !boot.isEmpty, !macOS.isEmpty, !recovery.isEmpty
       else { throw NativeFirmwareSelectionError.unavailableVersion }
@@ -165,6 +187,11 @@
         else { return nil }
         return required
       }()
+      let qualifiedDefaultCap: String? =
+        stubOverride == nil && enforceDeviceMinimum
+        ? try policy.qualifiedDefaultTargetVersion(
+          for: model, chip: chip, device: device, supportedFirmware: target.supportedFirmware)
+        : nil
       // Preserve source order: the backend chooses the last compatible entry,
       // not the entry with the numerically highest version.
       for entry in policy.firmware {
@@ -185,7 +212,15 @@
           else { continue }
           overrideKnown = true
         }
+        let withinDefaultCap: Bool
+        if let qualifiedDefaultCap {
+          withinDefaultCap = try NativeInspectionPolicy.Version.atLeast(
+            qualifiedDefaultCap, entry.version)
+        } else {
+          withinDefaultCap = true
+        }
         guard try NativeInspectionPolicy.Version.atLeast(entry.version, minimum),
+          withinDefaultCap,
           stubOverride != nil || (target.supportedFirmware?.contains(entry.version) ?? true),
           stubOverride != nil
             || (entry.models?.contains(model) ?? true),
@@ -199,10 +234,16 @@
         let macOSOK = try NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)
         let recoveryOK = try NativeInspectionPolicy.Version.atLeast(
           recovery, entry.minimumRecovery)
+        let macOSLabel: String
+        if let running = facts.hardware.macOSVersion, !running.isEmpty, running != macOS {
+          macOSLabel = "\(macOS) (running macOS \(running))"
+        } else {
+          macOSLabel = macOS
+        }
         verdicts.append(
           "Firmware \(entry.version)\(entry.pin.map { " (\($0.build))" } ?? ""): boot \(boot) >= "
-            + "\(entry.minimumBoot) \(bootOK), macOS \(macOS) >= \(entry.minimumMacOS) \(macOSOK), "
-            + "Recovery \(recovery) >= \(entry.minimumRecovery) \(recoveryOK)")
+            + "\(entry.minimumBoot) \(bootOK), macOS \(macOSLabel) >= \(entry.minimumMacOS) "
+            + "\(macOSOK), Recovery \(recovery) >= \(entry.minimumRecovery) \(recoveryOK)")
         if bootOK, macOSOK, recoveryOK {
           selected = entry
         } else if stubOverride != nil {
@@ -212,7 +253,7 @@
           cautions.append(
             "\(entry.stubChoice.title) wants boot firmware \(entry.minimumBoot), macOS "
               + "\(entry.minimumMacOS) and Recovery \(entry.minimumRecovery); this Mac has "
-              + "\(boot), \(macOS) and \(recovery), so it may not start")
+              + "\(boot), \(macOSLabel) and \(recovery), so it may not start")
         } else if macOSOK, try NativeInspectionPolicy.Version.atLeast(macOS, entry.version) {
           // This Mac already runs this entry's macOS, so updating to it can't
           // help: say which of its other minimums is short. Below the entry's

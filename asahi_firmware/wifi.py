@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import sys, os, os.path, pprint, statistics, logging
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 log = logging.getLogger("asahi_firmware.wifi")
 
@@ -46,12 +46,14 @@ class WiFiFWCollection(object):
         # a 33 MB tree).
         read = {}
         for dirpath, dirnames, filenames in os.walk(source_path):
-            if "perf" in dirnames:
-                dirnames.remove("perf")
-            if "assert" in dirnames:
-                dirnames.remove("assert")
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in ("perf", "assert") and not is_macos_sidecar(d)
+            ]
             subpath = os.path.relpath(dirpath, source_path)
             for name in sorted(filenames):
+                if is_macos_sidecar(name):
+                    continue
                 if not any(name.endswith("." + i) for i in self.EXTMAP):
                     continue
                 # macOS 14.6/14.8 contains {java,sumatra}_gen* files, possible

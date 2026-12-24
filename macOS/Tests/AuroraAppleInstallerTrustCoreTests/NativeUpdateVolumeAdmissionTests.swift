@@ -114,15 +114,26 @@
           snapshot(stubVolumes: stubVolumes(including: [unrelated])), recorded: recorded,
           stubStoreUUID: stubStoreUUID))
 
-      // Refusal: Update volume added to a different container.
+      // macOS can add its first Update volume to its own container, also
+      // before the startup container exists. Nothing else may be added there.
       let macUpdate = RemovalVolume(
         uuid: "00000000-0000-0000-0000-000000000299", name: "Update",
         roles: ["Update"], identifier: "disk3s6")
       let inMacOS = snapshot(
         macVolumes: recorded.containers[0].volumes + [macUpdate])
+      for stub in [stubStoreUUID, nil] {
+        XCTAssertTrue(
+          NativeUpdateVolumeAdmission.matches(inMacOS, recorded: recorded, stubStoreUUID: stub))
+        for extra in [[macUpdate, secondUpdate], [groupedUpdate], [badUUIDUpdate], [unrelated]] {
+          XCTAssertFalse(
+            NativeUpdateVolumeAdmission.matches(
+              snapshot(macVolumes: recorded.containers[0].volumes + extra), recorded: recorded,
+              stubStoreUUID: stub))
+        }
+      }
+      // Refusal: a container that is neither, such as another installation's.
       XCTAssertFalse(
-        NativeUpdateVolumeAdmission.matches(
-          inMacOS, recorded: recorded, stubStoreUUID: stubStoreUUID))
+        NativeUpdateVolumeAdmission.matches(withUpdate, recorded: recorded, stubStoreUUID: nil))
 
       // Combined with FAT label discovery on the ESP.
       let labeledAndUpdated = snapshot(
@@ -137,6 +148,67 @@
         NativeESPLabelAdmission.matches(
           labeledAndUnrelated, recorded: recorded, espUUID: espUUID, label: "EFI - Fedor",
           stubStoreUUID: stubStoreUUID))
+    }
+
+    func testAdmitsRenumberedSynthesizedAPFSContainersAndVolumesAcrossReboot() {
+      let recorded = snapshot()
+      let renumberedMac = recorded.containers[0].volumes.enumerated().map { idx, volume in
+        RemovalVolume(
+          uuid: volume.uuid, name: volume.name, roles: volume.roles, group: volume.group,
+          identifier: "disk4s\(idx + 1)")
+      }
+      let renumberedStub = recorded.containers[1].volumes.enumerated().map { idx, volume in
+        RemovalVolume(
+          uuid: volume.uuid, name: volume.name, roles: volume.roles, group: volume.group,
+          identifier: "disk2s\(idx + 1)")
+      }
+      // Containers reordered and synthesized APFS BSD names changed (disk3/disk8 -> disk4/disk2).
+      let renumbered = RemovalSnapshot(
+        disk: recorded.disk, devicePath: recorded.devicePath, diskSize: recorded.diskSize,
+        macOSStoreUUID: recorded.macOSStoreUUID, macOSContainerUUID: recorded.macOSContainerUUID,
+        partitions: recorded.partitions,
+        containers: [
+          RemovalContainer(
+            uuid: recorded.containers[1].uuid, storeUUID: recorded.containers[1].storeUUID,
+            volumes: Array(renumberedStub.reversed())),
+          RemovalContainer(
+            uuid: recorded.containers[0].uuid, storeUUID: recorded.containers[0].storeUUID,
+            volumes: Array(renumberedMac.reversed())),
+        ])
+      XCTAssertTrue(
+        NativeUpdateVolumeAdmission.matches(
+          renumbered, recorded: recorded, stubStoreUUID: stubStoreUUID))
+
+      // Combined with post-reboot ESP FAT label discovery.
+      var renumberedWithLabel = renumbered
+      renumberedWithLabel.partitions[2] = RemovalPartition(
+        identifier: renumbered.partitions[2].identifier, uuid: espUUID, type: "EFI",
+        offset: renumbered.partitions[2].offset, size: renumbered.partitions[2].size,
+        name: "EFI - ARCH")
+      XCTAssertTrue(
+        NativeESPLabelAdmission.matches(
+          renumberedWithLabel, recorded: recorded, espUUID: espUUID, label: "EFI - Arch",
+          stubStoreUUID: stubStoreUUID))
+
+      // Genuine volume mutation (changed name/role/UUID) is still rejected.
+      let mutatedVolume = RemovalVolume(
+        uuid: renumberedStub[0].uuid, name: "Tampered", roles: renumberedStub[0].roles,
+        group: renumberedStub[0].group, identifier: renumberedStub[0].identifier)
+      let mutated = RemovalSnapshot(
+        disk: recorded.disk, devicePath: recorded.devicePath, diskSize: recorded.diskSize,
+        macOSStoreUUID: recorded.macOSStoreUUID, macOSContainerUUID: recorded.macOSContainerUUID,
+        partitions: recorded.partitions,
+        containers: [
+          RemovalContainer(
+            uuid: recorded.containers[0].uuid, storeUUID: recorded.containers[0].storeUUID,
+            volumes: renumberedMac),
+          RemovalContainer(
+            uuid: recorded.containers[1].uuid, storeUUID: recorded.containers[1].storeUUID,
+            volumes: [mutatedVolume] + Array(renumberedStub.dropFirst())),
+        ])
+      XCTAssertFalse(
+        NativeUpdateVolumeAdmission.matches(
+          mutated, recorded: recorded, stubStoreUUID: stubStoreUUID))
     }
   }
 #endif

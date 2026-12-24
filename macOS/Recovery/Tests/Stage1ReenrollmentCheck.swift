@@ -162,6 +162,33 @@ import Foundation
       stage1: staged, mode: .macho, chipID: t8140, espUUID: esp, stage2Path: confined,
       receipt: current, stage2Bytes: nil)
     precondition(unchanged == nil)
+
+    // An interruption after enrollment must not repeat policy or enrollment.
+    var interrupted = current
+    interrupted["stage1CleanupPending"] = true
+    let cleanup = try Stage1Reenrollment.verify(
+      stage1: staged, mode: .macho, chipID: t8140, espUUID: esp, stage2Path: confined,
+      receipt: interrupted, stage2Bytes: 1 << 20)
+    precondition(cleanup?.finishOnly == true)
+    precondition(
+      Stage1Reenrollment.pending(
+        receipt: interrupted, hasPendingInstallation: false, bootMode: "macho",
+        stage2Path: confined,
+        manifest: manifest(staged: staged, espPath: confined)) == cleanup)
+    var writes = [String]()
+    try Stage1ReenrollmentRunner.run(
+      finishOnly: cleanup!.finishOnly, stage: { fatalError() }, authorizePolicy: { fatalError() },
+      enroll: { fatalError() }, record: { writes.append("record") },
+      finish: { writes.append("finish") })
+    precondition(writes == ["record", "finish"])
+    precondition(
+      cleanup!.receipt(after: interrupted, stage2SHA256: "stage2")["stage1CleanupPending"] == nil)
+    interrupted["stage1SHA256"] = RecoveryDigest.sha256(earlier)
+    let different = try Stage1Reenrollment.verify(
+      stage1: staged, mode: .macho, chipID: t8140, espUUID: esp, stage2Path: confined,
+      receipt: interrupted, stage2Bytes: 1 << 20)
+    precondition(different?.finishOnly == false)
+
     // The same object recorded without the whole window was enrolled unpadded:
     // it is offered and enrolled again, padded, so a later Reset admits it.
     for window: UInt64? in [nil, 4 << 20] {

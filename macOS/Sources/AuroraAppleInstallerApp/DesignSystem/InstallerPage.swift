@@ -1,4 +1,5 @@
 import AuroraAppleInstallerTrustCore
+import AuroraDesignTokens
 import SwiftUI
 
 /// What every page's masthead shows.
@@ -23,6 +24,10 @@ struct InstallerPageHeader {
 struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   static var maxColumnWidth: CGFloat { 880 }
   static var margin: CGFloat { 40 }
+  /// The masthead starts comfortably below the window's close, minimise and
+  /// zoom traffic lights so they never feel crowded against the top edge.
+  /// Reads directly from the shared `AuroraDesign.Space.mastheadTop` token.
+  static var mastheadTop: CGFloat { CGFloat(AuroraDesign.Space.mastheadTop) }
 
   let header: InstallerPageHeader
   /// The step bar's step, or nil to leave the bar out.
@@ -52,9 +57,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
         device: header.device, channel: header.channel,
         existingInstallation: header.existingInstallation
       )
-      .padding(.top, Space.l + Space.xs)
+      .padding(.top, Self.mastheadTop)
       if let step {
-        StepBar(step: step).padding(.top, Space.l + Space.xs)
+        StepBar(step: step).padding(.top, Space.l)
       }
       if let title {
         Text(title)
@@ -62,7 +67,7 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
           .foregroundStyle(flavour.palette.text.color)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.isHeader)
-          .padding(.top, Space.xl - 2)
+          .padding(.top, Space.l)
       }
       contentArea
         .pageFrame("page-content", to: onLayoutFrame)
@@ -74,7 +79,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
     .padding(.horizontal, Self.margin)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .coordinateSpace(.named(InstallerPageLayoutSpace.name))
-    .background(alignment: .top) { InstallerBackdrop() }
+    .background(alignment: .top) {
+      InstallerBackdrop(transitionID: "\(step?.rawValue ?? "none")|\(title ?? "")")
+    }
     .background(flavour.palette.background.color)
   }
 
@@ -85,7 +92,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
       ViewThatFits(in: .vertical) {
         content()
           .padding(.vertical, Space.l)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
         scrolling
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -104,7 +113,8 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   private var scrolling: some View {
     ScrollView(.vertical) {
       content()
-        .padding(.vertical, Space.l)
+        .padding(.top, Space.m)
+        .padding(.bottom, Space.l)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     .scrollBounceBehavior(.basedOnSize)

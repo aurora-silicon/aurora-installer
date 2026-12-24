@@ -420,6 +420,13 @@
       return try JSONDecoder().decode(AuroraRemovalReply.self, from: data)
     }
 
+    public func recoveryHandoff(
+      ticket: String, choosingStartupDisk owner: MachineOwnerAuthorization
+    ) async throws -> RecoveryAccountReply {
+      try await recoveryAccount(
+        action: "handoff", ticket: ticket, username: owner.username, password: owner.password)
+    }
+
     public func recoveryAccount(
       action: String, ticket: String = "", username: String = "", password: Data = Data()
     ) async throws -> RecoveryAccountReply {
@@ -651,7 +658,7 @@
           throw failure
         }
         let (transcript, handoff) = try snapshot.requireResult()
-        context.completed(handoff)
+        context.completed(handoff, warnings: snapshot.warnings ?? [])
         return transcript
       } catch let error as EngineXPCSubmissionError where error == .machineOwnerCredentialsRejected
       {
@@ -1032,7 +1039,16 @@
       else {
         return false
       }
-      return submissionError == .recoveryAuthorizationFailed
+      switch submissionError {
+      case .recoveryAuthorizationFailed:
+        return true
+      case .engineFailed(let notice):
+        return !notice.diskUnchanged
+          && notice.reason == .recoveryPreparation
+          && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary)
+      default:
+        return false
+      }
     }
   }
 

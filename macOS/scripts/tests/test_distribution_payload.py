@@ -108,6 +108,27 @@ class DistributionPayloadTests(unittest.TestCase):
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
 
+    def test_install_ids_are_offered_only_when_the_image_applies_them(self):
+        output = self.root / 'output'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertNotIn('aurora_install_ids', metadata)
+        self.image.update(install_ids=1, boot_uuid='B0000000-0000-4000-8000-00000000000B',
+                          root_uuid='a0000000-0000-4000-8000-00000000000a', efi_volume_id='B2C3D4')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'output-ids'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['aurora_install_ids'], {
+            'kind': 'install-ids-v1', 'esp_serial': '00B2-C3D4',
+            'boot_uuid': 'b0000000-0000-4000-8000-00000000000b',
+            'root_uuid': 'a0000000-0000-4000-8000-00000000000a'})
+        self.assertEqual(metadata['partitions'][0]['volume_id'], '0xB2C3D4')
+        self.image['install_ids'] = 2
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        with self.assertRaisesRegex(ValueError, 'unknown install_ids'):
+            payload.assemble(self.bundle, self.app, self.root / 'output-bad', release_id="fixture")
+
     def uefi_boot_files(self):
         # Exercise both lookup paths. The Neo takes the fallback, while the
         # remaining execute-window Macs have a board-specific confined file.
@@ -585,7 +606,8 @@ class DistributionPayloadTests(unittest.TestCase):
         t6050 = {'apple,' + board for board in payload.T6050_STAGE2_REQUIRED}
         firmware = json.loads((SCRIPT.parent / 'firmware-qualification.json').read_text())
         experimental = firmware['pins']['26B123']['experimental_boards']
-        self.assertEqual(set(caution), t6050 | {'apple,' + b for b in experimental}
+        # K114s is a lab Mac: Fedora, NixOS, Arch, Debian and Omarchy have started on it.
+        self.assertEqual(set(caution), (t6050 - {'apple,k114s'}) | {'apple,' + b for b in experimental}
                          | {'apple,j804', 'apple,j833ct', 'apple,j813'})
         for board, versions in qualified.items():
             self.assertIn('27.2', versions, board)
@@ -685,15 +707,25 @@ class DistributionPayloadTests(unittest.TestCase):
                     icon = archive.read(metadata['icon'])
                 self.assertEqual(icon[:4], b'icns')
                 self.assertEqual(int.from_bytes(icon[4:8], 'big'), len(icon))
-                self.assertIn(distribution, provenance['aurora']['used_by'])
-                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance['aurora']['sha256'])
-                self.assertEqual(icon, payload.DISTRIBUTION_ICONS[distribution].read_bytes())
+                name, = [key for key, record in provenance.items() if distribution in record['used_by']]
+                self.assertEqual(name, distribution)
+                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance[name]['sha256'])
+                self.assertEqual(len(icon), provenance[name]['bytes'])
+                self.assertEqual(icon, payload.distribution_icon_path(distribution).read_bytes())
                 if distribution in observed:
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
-        # Every system's startup volume shows the Aurora mark.
-        self.assertEqual(set(provenance), {'aurora'})
-        self.assertEqual(len(set(observed.values())), 1)
+        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu'})
+        self.assertEqual(len(set(observed.values())), 6)
+        self.assertNotIn(payload.AURORA_ICON.read_bytes(), observed.values())
+        for name, record in provenance.items():
+            data = (payload.ROOT / 'Packaging/DistributionIcons' / (name + '.icns')).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), record['sha256'], name)
+
+    def test_a_distribution_without_its_own_icon_shows_the_aurora_mark(self):
+        self.assertEqual(payload.distribution_icon_path('future'), payload.AURORA_ICON)
+        self.assertEqual(payload.distribution_icon_path('fedora'),
+                         payload.ROOT / 'Packaging/DistributionIcons/fedora.icns')
 
     def test_debian_profiles_require_the_debian_layout(self):
         for layout in ('alarm-btrfs-v1', 'fedora-btrfs-v1', 'debian-ext4-v1'):

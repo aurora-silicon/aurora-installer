@@ -63,6 +63,11 @@ jobs:
         run: |
           set -euo pipefail
           bash ./test/all
+      - name: Test the partition editor on 4096-byte sectors (the sfdisk of Ubuntu 24.04 can't)
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src archlinux:latest bash -c \
+            "pacman -Sy --noconfirm --needed python >/dev/null && python3 -B -m unittest discover -v -s tests -p test_whole_disk.py -k RawGpt"
       - name: Pack the vendor-order initramfs hook with mkinitcpio (absent and present Neo Wi-Fi module)
         run: |
           set -euo pipefail
@@ -79,7 +84,13 @@ jobs:
   macos:
     name: macOS checks
     if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: macos-26
+    # Our own branches use a Namespace Mac while AURORA_NAMESPACE_MACOS is on; a
+    # fork's pull request always gets GitHub's. Nothing here signs or publishes.
+    runs-on: >-
+      ${{ vars.AURORA_NAMESPACE_MACOS == 'on' && github.repository == 'aurora-silicon/aurora-installer' &&
+          (github.event_name != 'pull_request' && github.event_name != 'pull_request_target' ||
+           github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) &&
+          'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
     # Sequential Recovery build/fixtures plus Debug and Release Swift suites take
     # 23-27 min on macos-26 and hit 30 min during release tests under runner jitter.
     timeout-minutes: 45
@@ -227,7 +238,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy' \
+            --filter 'InstallationSelectionTests|NativePayloadPreflightTests.testOmarchy|FeaturedTargetOfferTests' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-omarchy.log"
       - name: Build the native preview
         run: bash Packaging/build-aurora-preview.sh "$RUNNER_TEMP/aurora-preview"

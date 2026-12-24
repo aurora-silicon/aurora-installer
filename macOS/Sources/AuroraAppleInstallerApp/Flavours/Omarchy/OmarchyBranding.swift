@@ -170,13 +170,13 @@ struct EncryptionToast: View {
     .padding(.horizontal, 14).padding(.vertical, 8)
     .background {
       if reduceTransparency {
-        Capsule().fill(flavour.palette.surface.color)
+        Capsule(style: .continuous).fill(flavour.palette.surface.color)
       } else {
-        Capsule().fill(.regularMaterial)
+        Capsule(style: .continuous).fill(.regularMaterial)
       }
     }
     .overlay(
-      Capsule().strokeBorder(
+      Capsule(style: .continuous).strokeBorder(
         isOn
           ? flavour.palette.accent.color.opacity(contrast == .increased ? 0.9 : 0.6)
           : flavour.palette.strongBorder.color,

@@ -7,6 +7,10 @@
     case metadataChanged
     case invalidPolicy
     case invalidLayout
+    /// A resize of the disk stopped between its steps, so an APFS container is
+    /// smaller than the partition around it. No data is lost.
+    case containerSmallerThanPartition(
+      partition: String, partitionBytes: UInt64, containerBytes: UInt64, freeBytes: UInt64)
     case invalidFirmwareVersion
     case systemVolumeUnreadable
     case queryTimedOut
@@ -20,9 +24,43 @@
       case .invalidPolicy, .invalidFirmwareVersion:
         "Couldn’t verify this Mac’s requirements."
       case .invalidLayout: "The internal disk changed or couldn’t be verified."
+      case .containerSmallerThanPartition:
+        "An earlier resize of this disk hasn’t finished, for example a shrink that was "
+          + "interrupted. Nothing is lost: macOS and your files are intact, and this check "
+          + "changed nothing."
       case .systemVolumeUnreadable: "Couldn’t safely check a system volume."
       case .queryTimedOut: "macOS took too long to check the disk. Try again."
       case .queryFailed: "macOS couldn’t finish the disk check."
+      }
+    }
+
+    /// What the person can do, for an error with a way out of its own.
+    var recoverySuggestion: String? {
+      switch self {
+      case .containerSmallerThanPartition(let partition, let size, let container, let free):
+        let restart = """
+          If a resize is still running, let it finish and choose Check again. \
+          If it’s stuck or was interrupted, restart this Mac and open the installer again.
+          """
+        // The size that repaired the Mac of issue #781: 1 GiB above the
+        // container's. It's for after the restart, which can rename partitions.
+        let target = container + (1 << 30)
+        let command = """
+          If this page comes back, end the resize in Terminal: \
+          run sudo diskutil apfs resizeContainer \(partition) \(target) and enter your password. \
+          You can select and copy the command in Details. \
+          When it finishes, choose Check again.
+          """
+        let log = """
+          If the installer still stops, save the Installer Log (Command-L) \
+          and share it on GitHub Issues.
+          """
+        // macOS cuts the partition to that size. So the size has to lie inside
+        // it, and the container needs as much free as the partition loses
+        // (otherwise error -69605).
+        let applies = target < size && size - target <= free
+        return (applies ? [restart, command, log] : [restart, log]).joined(separator: " ")
+      default: return nil
       }
     }
   }
@@ -182,6 +220,41 @@
     let bootVersion: String?
     let macOSVersion: String?
     let recoveryVersion: String?
+    /// System Fallback Recovery's `SystemVersion.plist` `ProductVersion`
+    /// ("Main firmware version"). Optional so existing JSON fixtures and
+    /// callers without it keep decoding and using `macOSVersion`.
+    let mainFirmwareVersion: String?
+
+    init(
+      chipID: UInt64,
+      bootVersion: String?,
+      macOSVersion: String?,
+      recoveryVersion: String?,
+      mainFirmwareVersion: String? = nil
+    ) {
+      self.chipID = chipID
+      self.bootVersion = bootVersion
+      self.macOSVersion = macOSVersion
+      self.recoveryVersion = recoveryVersion
+      self.mainFirmwareVersion = mainFirmwareVersion
+    }
+
+    /// The effective macOS version for firmware admission: the newer of the
+    /// running macOS (`macOSVersion`) and the Mac's Main firmware version
+    /// (`mainFirmwareVersion`, `/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist`).
+    /// A Mac currently booted into an older macOS volume (for example macOS 15)
+    /// whose system firmware and SFR are already 27.3 (26C60) satisfies a 27.2
+    /// entry's macOS floor because its system firmware is already newer.
+    func effectiveFirmwareMacOSVersion() -> String? {
+      guard let running = macOSVersion, !running.isEmpty else {
+        return mainFirmwareVersion.flatMap { $0.isEmpty ? nil : $0 }
+      }
+      guard let main = mainFirmwareVersion, !main.isEmpty else { return running }
+      if (try? NativeInspectionPolicy.Version.atLeast(main, running)) == true {
+        return main
+      }
+      return running
+    }
   }
 
   struct NativeInspectionPolicy: Decodable, Sendable {
@@ -233,6 +306,59 @@
       return try Version.atLeast(floor, required) ? floor : required
     }
 
+    /// The qualified default macOS stub version for `model`, derived strictly
+    /// from the signed qualification table (`requiredDefaultBuild` or
+    /// explicitly board-listed `models` entries at or above `defaultMinimum`),
+    /// or `nil` when the policy carries no board-specific qualification entry
+    /// for `model`.
+    ///
+    /// Generic entries (`models == nil`) do not raise a board's qualified
+    /// default unless the board is explicitly listed, so a future
+    /// qualification bump updates both the default picker and background stub
+    /// prefetch automatically with zero code edits.
+    func qualifiedDefaultTargetVersion(
+      for model: String, chip: String, device: Device, supportedFirmware: [String]? = nil
+    ) throws -> String? {
+      let defaultFloor = try defaultMinimum(chip: chip, device: device)
+      if let required = device.requiredDefaultBuild,
+        let entry = firmware.last(where: {
+          $0.pin?.build == required && !$0.expert && ($0.models?.contains(model) ?? true)
+            && (supportedFirmware?.contains($0.version) ?? true)
+        })
+      {
+        return entry.version
+      }
+      var highest: String?
+      for entry in firmware {
+        guard !entry.expert, let models = entry.models, models.contains(model),
+          supportedFirmware?.contains(entry.version) ?? true,
+          try Version.atLeast(entry.version, defaultFloor)
+        else { continue }
+        if let current = highest {
+          if try Version.atLeast(entry.version, current) { highest = entry.version }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
+    /// Highest non-expert macOS stub version explicitly qualified for any
+    /// board in the signed policy table.
+    var highestQualifiedFirmwareVersion: String? {
+      var highest: String?
+      for entry in firmware where !entry.expert && entry.models != nil {
+        if let current = highest {
+          if (try? Version.atLeast(entry.version, current)) == true {
+            highest = entry.version
+          }
+        } else {
+          highest = entry.version
+        }
+      }
+      return highest
+    }
+
     func stubBytes(
       _ identifier: String, hardware: NativeInspectionHardware,
       metadata: NativeInstallationMetadata, stubOverride: StubOverrideChoice? = nil
@@ -265,7 +391,7 @@
             && !Version.atLeast(entry.version, "26.0")
         }
       }()
-      guard let boot = hardware.bootVersion, let macOS = hardware.macOSVersion,
+      guard let boot = hardware.bootVersion, let macOS = hardware.effectiveFirmwareMacOSVersion(),
         let recovery = hardware.recoveryVersion
       else { return fallbackLarge ? large : small }
       let target = try metadata.target()

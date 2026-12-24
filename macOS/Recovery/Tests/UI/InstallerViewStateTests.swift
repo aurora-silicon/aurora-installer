@@ -31,6 +31,21 @@ final class InstallerViewStateTests: XCTestCase {
     PreviewSimulation.tools = nil
   }
 
+  /// The masthead's Mac glyph matches Stage 1's: the shared SF Symbol,
+  /// size and weight, in the shared square box.
+  func testMachineGlyphIsStageOnesSymbol() {
+    let laptop = RecoveryMachineGlyph(machineName: "MacBook Pro (14-inch, M4 Pro, 2024)")
+    XCTAssertEqual(laptop.symbolName, "laptopcomputer")
+    XCTAssertNotNil(laptop.image)
+    laptop.layoutSubtreeIfNeeded()
+    // The frame is the box, as Stage 1's `.frame(width:height:)` is.
+    XCTAssertEqual(laptop.fittingSize.width, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(laptop.fittingSize.height, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac mini (2023)").symbolName, "macmini")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac Studio").symbolName, "macstudio")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac").symbolName, "desktopcomputer")
+  }
+
   override func tearDown() {
     if let window {
       if let sheet = window.attachedSheet { window.endSheet(sheet) }
@@ -282,6 +297,37 @@ final class InstallerViewStateTests: XCTestCase {
     try XCTUnwrap(button("Install", in: prompt.contentView)).performClick(nil)
     wait("installation to start") { model.stage == .installing }
     XCTAssertTrue(model.operations.contains { $0.hasPrefix("Startup security keys: both (both)") })
+  }
+
+  func testSetupOpensWithNothingHighlighted() throws {
+    let model = InstallerModel()
+    let (window, controller) = show(model)
+    let open = try XCTUnwrap(button("Startup Security Keys…", in: controller.view))
+    spin()
+    XCTAssertFalse(window.firstResponder is NSButton, "no button looks selected on open")
+    // AppKit gives the first key view focus when the window opens (with Full
+    // Keyboard Access). The page puts that back; Tab still reaches the button.
+    if window.makeFirstResponder(open), window.firstResponder === open {
+      controller.viewDidAppear()
+      wait("the opening focus to clear") { !(window.firstResponder is NSButton) }
+      XCTAssertTrue(window.makeFirstResponder(open), "the button stays reachable by keyboard")
+    }
+    // The steps read as plain sentences.
+    XCTAssertTrue(
+      labels(in: controller.view).contains {
+        $0.hasPrefix("Setting up ") && $0.hasSuffix(" to start")
+      }
+    )
+    XCTAssertFalse(labels(in: controller.view).contains { $0.hasSuffix(" up to start") })
+  }
+
+  func testLinkFocusRingHugsItsWordsAndPillsKeepTheirShape() {
+    let bounds = NSRect(x: 0, y: 0, width: 160, height: 32)
+    XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .primary, bounds: bounds), 16)
+    XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .secondary, bounds: bounds), 16)
+    XCTAssertEqual(
+      RecoveryStyledButton.focusRingRadius(role: .link, bounds: bounds),
+      CGFloat(AuroraDesign.Space.s))
   }
 
   func testUpdatesAndRestoresLeaveTheKeyChoiceOut() throws {

@@ -36,72 +36,6 @@ struct NativeSpinner: NSViewRepresentable {
   private var isSmall: Bool { controlSize == .small || controlSize == .mini }
 }
 
-struct Panel<Content: View>: View {
-  @ViewBuilder var content: Content
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
-      content
-    }
-    .padding(Space.l + Space.xs)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-        .fill(InstallerTheme.card)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-        .strokeBorder(InstallerTheme.separator, lineWidth: 1)
-    )
-  }
-}
-
-struct FactGrid: View {
-  let rows: [PlanFactRow]
-  var labelWidth: CGFloat = 118
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      ForEach(rows) { row in
-        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-          Text(row.label)
-            .font(InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.secondaryText)
-            .frame(width: labelWidth, alignment: .leading)
-          Text(row.value)
-            .font(row.isMonospaced ? InstallerTheme.technical : InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.text)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 0)
-        }
-      }
-    }
-  }
-}
-
-struct StatusBadge: View {
-  enum Kind { case ok, blocked }
-
-  let text: String
-  let kind: Kind
-
-  var body: some View {
-    Text(text)
-      .font(InstallerTheme.badge)
-      .foregroundStyle(
-        kind == .ok ? InstallerTheme.secondaryText : InstallerTheme.danger
-      )
-      .padding(.horizontal, Space.s)
-      .padding(.vertical, Space.xxs)
-      .background(
-        Capsule().fill(
-          kind == .ok ? InstallerTheme.track : InstallerTheme.danger.opacity(0.1)
-        )
-      )
-  }
-}
-
 struct DiskBar: View {
   let macOSBytes: UInt64
   let auroraBytes: UInt64
@@ -233,12 +167,68 @@ struct DiskBar: View {
 
 struct ProgressTrack: View {
   let fraction: Double?
-  var height: CGFloat = 4
+  var height: CGFloat = 6
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.installerArtworkSettled) private var settled
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    ProgressView(value: fraction.map { min(1, max(0, $0)) })
-      .progressViewStyle(.linear).controlSize(.small)
-      .frame(height: height)
+    GeometryReader { proxy in
+      let width = max(1, proxy.size.width)
+      ZStack(alignment: .leading) {
+        Capsule().fill(flavour.palette.raised.color)
+        if let fraction {
+          let clamped = min(1, max(0, fraction))
+          Capsule()
+            .fill(
+              LinearGradient(
+                colors: flavour.palette.gradient.map(\.color), startPoint: .leading,
+                endPoint: .trailing)
+            )
+            .frame(width: clamped > 0 ? max(height, width * clamped) : 0)
+            .animation(
+              reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard), value: clamped)
+        } else {
+          indeterminateBar(width: width)
+        }
+      }
+      .clipShape(Capsule())
+      .overlay {
+        if contrast == .increased {
+          Capsule().strokeBorder(flavour.palette.strongBorder.color, lineWidth: 1)
+        }
+      }
+    }
+    .frame(height: height)
+    .accessibilityElement()
+    .accessibilityLabel("Progress")
+    .accessibilityValue(
+      fraction.map { "\(Int((min(1, max(0, $0)) * 100).rounded())) percent" } ?? "In progress")
+  }
+
+  @ViewBuilder
+  private func indeterminateBar(width: CGFloat) -> some View {
+    let animated = !reduceMotion && !settled
+    TimelineView(.animation(minimumInterval: 1 / 60, paused: !animated)) { context in
+      let segmentWidth = max(height * 3, width * 0.34)
+      let phase: Double =
+        animated
+        ? context.date.timeIntervalSinceReferenceDate
+          .truncatingRemainder(dividingBy: 1.5) / 1.5
+        : 0.45
+      let travel = width + segmentWidth
+      let offset = CGFloat(phase) * travel - segmentWidth
+      let accent = flavour.palette.accent.color
+      Capsule()
+        .fill(
+          LinearGradient(
+            colors: [accent.opacity(0.2), accent, accent.opacity(0.2)],
+            startPoint: .leading, endPoint: .trailing)
+        )
+        .frame(width: segmentWidth)
+        .offset(x: offset)
+    }
   }
 }
 
@@ -278,16 +268,6 @@ struct RecoveryStepRow: View {
   }
 }
 
-/// A caution headline: orange icon, primary-colour text.
-struct CautionLabelStyle: LabelStyle {
-  func makeBody(configuration: Configuration) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-      configuration.icon.foregroundStyle(InstallerTheme.caution).accessibilityHidden(true)
-      configuration.title.foregroundStyle(InstallerTheme.text)
-    }
-  }
-}
-
 /// A warning the user must read: an icon, primary-colour text and a tinted
 /// background. Orange text alone fails contrast in the light appearance.
 struct CautionCallout: View {
@@ -316,24 +296,6 @@ struct CautionCallout: View {
   }
 }
 
-/// Raw error text, kept verbatim so nothing is lost behind plain language.
-struct TechnicalDetailText: View {
-  let text: String
-
-  var body: some View {
-    Text(text)
-      .font(InstallerTheme.technical)
-      .foregroundStyle(InstallerTheme.secondaryText)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(Space.s + Space.xxs)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        RoundedRectangle(cornerRadius: InstallerTheme.controlRadius).fill(InstallerTheme.window)
-      )
-  }
-}
-
 private struct InstallerDrawsBorderedButtonsKey: EnvironmentKey {
   static let defaultValue = false
 }
@@ -347,22 +309,15 @@ extension EnvironmentValues {
   }
 }
 
-/// Native macOS buttons tinted by the user's system accent colour (or the
-/// Developer mode tint while Developer mode is active).
+/// Unified installer buttons shared visually with Stage 2's RecoveryStyledButton:
+/// solid accent fill for primary actions (always coloured, even when inactive),
+/// clean elevated neutral for secondary actions, and red-tinted neutral for
+/// destructive actions.
 struct AuroraButtonChrome: ViewModifier {
   var prominent = false
-  @Environment(\.installerFlavour) private var flavour
 
   @ViewBuilder func body(content: Content) -> some View {
-    if prominent {
-      if flavour.palette.primary.isSystemAccent {
-        content.buttonStyle(.borderedProminent)
-      } else {
-        content.buttonStyle(.borderedProminent).tint(flavour.palette.primary.color)
-      }
-    } else {
-      content.buttonStyle(.bordered)
-    }
+    content.buttonStyle(InstallerButtonStyle(role: prominent ? .primary : .secondary))
   }
 }
 
@@ -374,15 +329,26 @@ extension View {
     controlSize(size).modifier(AuroraButtonChrome(prominent: false))
   }
   func auroraDangerButton(size: ControlSize = .large) -> some View {
-    controlSize(size).buttonStyle(.bordered).tint(Color(nsColor: .systemRed))
+    controlSize(size).buttonStyle(InstallerButtonStyle(role: .destructive))
   }
 }
 
 struct PreparationStatusPanel: View {
+  @Environment(\.installerFlavour) private var flavour
+
   var body: some View {
     VStack(spacing: Space.l) {
-      Text(PlainLanguage.inspectingHeadline).font(InstallerTheme.title)
-      NativeSpinner().controlSize(.regular)
+      VStack(spacing: Space.xs) {
+        Text(PlainLanguage.inspectingHeadline)
+          .font(InstallerTheme.title)
+          .foregroundStyle(flavour.palette.text.color)
+          .accessibilityAddTraits(.isHeader)
+        Text("Reading disk layout and system details…")
+          .font(InstallerTheme.body)
+          .foregroundStyle(flavour.palette.secondaryText.color)
+      }
+      ProgressTrack(fraction: nil)
+        .frame(maxWidth: 280)
     }
     .frame(maxWidth: .infinity)
     .accessibilityElement(children: .combine)

@@ -22,7 +22,7 @@ open "/Applications/Aurora Installer.app" --args --stub-version 26.6
 open "/Applications/Aurora Installer.app" --args --stub-version=25G83
 ```
 
-It takes a version or a build. An unknown one, or one the signed release doesn't list for this Mac, is refused on the plan with the known choices; nothing is made up. The chosen entry must still meet its own boot firmware, macOS and Recovery minimums, and its restore image is checked like any other. The plan and the Installer Log then say `macOS stub override: <version> (<build>) instead of the default <version> (<build>); this combination is untested`. Developer mode's Installation > macOS Stub menu sets the same override. See [Developer mode](docs/developer-mode.md).
+It takes a version or a build. An unknown one, or one the signed release doesn't list for this Mac, is refused on the plan with the known choices; nothing is made up. The chosen entry must still meet its own boot firmware, macOS and Recovery minimums, and its restore image is checked like any other. The plan and the Installer Log then say `macOS stub override: <version> (<build>) instead of the default <version> (<build>); this combination is untested`. Developer setup, which Developer mode opens, sets the same override. See [Developer mode](docs/developer-mode.md).
 
 ## Tests
 
@@ -60,4 +60,4 @@ Catalogs bind the selected profile and exact artifact hashes. Firmware and calib
 
 See [DMG release builds](docs/native-dmg-release.md) and [local payload testing](docs/private-local-payload-install.md). Current downloads and hardware qualification belong in the distribution repository.
 
-Omarchy Aurora offers Hyprland only and reuses the signed ALARM Btrfs/GRUB/first-boot contract. "Aurora, based on Debian testing" follows Debian testing (Debian's marks may not be part of a product name) and has its own `debian-btrfs-v1` layout (see [release inputs](Release/README.md)). "Aurora, based on Ubuntu 26.04" follows the same rules with its own `ubuntu-btrfs-v1` layout, offers GNOME and minimal only, and stays in Developer mode until signed catalogs are live. Every distribution lists KDE Plasma, GNOME, then minimal, leaving out desktops it has no image for. Aurora Fedora Remix preselects GNOME; the others preselect KDE Plasma.
+Omarchy Aurora offers Hyprland only and reuses the signed ALARM Btrfs/GRUB/first-boot contract. "Aurora, based on Debian testing" follows Debian testing and has its own `debian-btrfs-v1` layout (see [release inputs](Release/README.md)). "Aurora, based on Ubuntu 26.04" follows the same rules with its own `ubuntu-btrfs-v1` layout and offers GNOME and minimal only. Every distribution lists KDE Plasma, GNOME, then minimal, leaving out desktops it has no image for. Aurora Fedora Remix preselects GNOME; the others preselect KDE Plasma. A new startup volume is named "Aurora" plus the chooser's short name, with no desktop ("Aurora Debian Testing", "Aurora Arch Linux ARM"); a taken name gets " 2".

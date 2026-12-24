@@ -1,8 +1,8 @@
 #if os(macOS)
   import Foundation
-  import AuroraAppleInstallerTrustCore
   import XCTest
 
+  @testable import AuroraAppleInstallerTrustCore
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
@@ -47,6 +47,33 @@
           FailureDisplay(
             headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
             isBlockedModel: true)))
+    }
+
+    func testAnUnfinishedResizeIsShownInItsOwnWordsWithTheWayOut() {
+      func page(free: UInt64) -> [String] {
+        let error = NativeInspectionError.containerSmallerThanPartition(
+          partition: "disk0s2", partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560, freeBytes: free)
+        return PlainLanguage.messageLines(PlainLanguage.diskCheckFailure(error))
+      }
+      var lines = [
+        "An earlier resize of this disk hasn’t finished, for example a shrink that was interrupted.",
+        "Nothing is lost: macOS and your files are intact, and this check changed nothing.",
+        "If a resize is still running, let it finish and choose Check again.",
+        "If it’s stuck or was interrupted, restart this Mac and open the installer again.",
+        "If this page comes back, end the resize in Terminal: run sudo diskutil apfs resizeContainer disk0s2 1888865296384 and enter your password.",
+        "You can select and copy the command in Details.",
+        "When it finishes, choose Check again.",
+        "If the installer still stops, save the Installer Log (Command-L) and share it on GitHub Issues.",
+      ]
+      XCTAssertEqual(page(free: 200_000_000_000), lines)
+      // Where macOS would refuse the command, everything about it goes.
+      lines.removeSubrange(4...6)
+      XCTAssertEqual(page(free: 50_000_000_000), lines)
+      // An error without a way out of its own is named, as before.
+      XCTAssertEqual(
+        PlainLanguage.diskCheckFailure(NativeInspectionError.invalidLayout),
+        "The disk compatibility check failed. Installation is unavailable. Details: invalidLayout")
     }
 
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
@@ -247,6 +274,106 @@
       XCTAssertEqual(download.headline, "The network connection failed")
     }
 
+    func testCertificateDateAndSignedCatalogTimeErrorsShowDateAndSecurityGuidance() {
+      let sampleNow = Date(timeIntervalSince1970: 1_797_662_400)
+      let utc = TimeZone(secondsFromGMT: 0)!
+      let formattedDate = SystemClockCheck.formattedLocalDate(sampleNow, timeZone: utc)
+
+      let untrustedPeerCertExpired = URLError(
+        .serverCertificateUntrusted,
+        userInfo: [
+          "_kCFStreamErrorDomainKey": NSNumber(value: 3),
+          "_kCFStreamErrorCodeKey": NSNumber(value: -9814),
+        ])
+      let untrustedNotYetValid = URLError(
+        .serverCertificateUntrusted,
+        userInfo: [
+          NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -67819)
+        ])
+      let sslExpired = URLError(
+        .secureConnectionFailed,
+        userInfo: [
+          NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -9828)
+        ])
+
+      let tlsFailures: [FailureDisplay] = [
+        PlainLanguage.failure(
+          for: URLError(.serverCertificateNotYetValid), now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: URLError(.serverCertificateHasBadDate), now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: untrustedPeerCertExpired, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: untrustedNotYetValid, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(for: sslExpired, now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogCertificateDateInvalid(
+            URLError.serverCertificateUntrusted.rawValue),
+          now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateNotYetValid.rawValue),
+          now: sampleNow, timeZone: utc),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateHasBadDate.rawValue),
+          now: sampleNow, timeZone: utc),
+      ]
+      for failure in tlsFailures {
+        XCTAssertEqual(failure.headline, PlainLanguage.certificateDateFailureHeadline)
+        XCTAssertTrue(failure.plainDetail.contains("couldn’t verify"))
+        XCTAssertTrue(failure.plainDetail.contains(formattedDate))
+        XCTAssertTrue(failure.remedy?.contains("System Settings → General → Date & Time") == true)
+        XCTAssertTrue(
+          failure.remedy?.contains(
+            "If this date and time is correct, do not change it — your network connection may not be secure."
+          ) == true)
+        XCTAssertFalse(failure.plainDetail.localizedCaseInsensitiveContains("sntp"))
+        XCTAssertFalse(failure.remedy?.localizedCaseInsensitiveContains("sntp") == true)
+        XCTAssertEqual(failure.actionURL, PlainLanguage.dateTimeSettingsURL)
+        XCTAssertEqual(failure.actionTitle, PlainLanguage.openDateAndTime)
+        XCTAssertTrue(PlainLanguage.checkAgainCanHelp(failure))
+      }
+
+      // Cryptographically signed catalog time failures also show clock + security guidance.
+      for catalogError: SupportCatalogError in [.notYetValid, .expired] {
+        let failure = PlainLanguage.failure(for: catalogError, now: sampleNow, timeZone: utc)
+        XCTAssertEqual(failure.headline, PlainLanguage.catalogDateFailureHeadline)
+        XCTAssertTrue(failure.plainDetail.contains("couldn’t be verified"))
+        XCTAssertTrue(failure.plainDetail.contains(formattedDate))
+        XCTAssertTrue(failure.remedy?.contains("System Settings → General → Date & Time") == true)
+        XCTAssertTrue(
+          failure.remedy?.contains(
+            "If this date and time is correct, do not change it — your network connection may not be secure."
+          ) == true)
+        XCTAssertEqual(failure.technicalDetail, String(describing: catalogError))
+        XCTAssertEqual(failure.actionURL, PlainLanguage.dateTimeSettingsURL)
+        XCTAssertEqual(failure.actionTitle, PlainLanguage.openDateAndTime)
+      }
+
+      // Unrelated network/timeout errors and bare -1200/-1202 never show a clock hint.
+      let unrelatedNetwork: [FailureDisplay] = [
+        PlainLanguage.failure(for: URLError(.notConnectedToInternet)),
+        PlainLanguage.failure(for: URLError(.timedOut)),
+        PlainLanguage.failure(for: URLError(.secureConnectionFailed)),
+        PlainLanguage.failure(for: URLError(.serverCertificateUntrusted)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.secureConnectionFailed.rawValue)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.serverCertificateUntrusted.rawValue)),
+        PlainLanguage.failure(
+          for: InstallerReleaseConfigurationError.catalogUnreachable(
+            URLError.notConnectedToInternet.rawValue)),
+      ]
+      for failure in unrelatedNetwork {
+        XCTAssertNotEqual(failure.headline, PlainLanguage.certificateDateFailureHeadline)
+        XCTAssertNotEqual(failure.headline, PlainLanguage.catalogDateFailureHeadline)
+        XCTAssertFalse(failure.remedy?.contains("Date & Time") == true)
+        XCTAssertFalse(failure.remedy?.localizedCaseInsensitiveContains("sntp") == true)
+        XCTAssertNil(failure.actionURL)
+      }
+    }
+
     func testACatalogBelowTheBuildFloorSaysTheInstallerIsNewerThanTheServer() {
       // A first run below the build's floor is not a rollback of anything
       // this Mac accepted; the card and the log say what it is.
@@ -278,11 +405,16 @@
     }
 
     func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      // The Choose page has no session yet and needs none.
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil))
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
-          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
-        "Choose a distribution first to pick a channel")
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: nil),
+        "Checking this Mac and available channels…")
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
@@ -330,6 +462,27 @@
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
           isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testTheChoosePageSaysWhenAChannelHasNoBuild() {
+      func line(_ availability: ReleaseChannelAvailability?) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          .edge, of: "Debian Testing", desktop: "GNOME", availability: availability)
+      }
+      XCTAssertEqual(
+        line(.notPublished),
+        "Edge has no build of Debian Testing with GNOME yet. Choose another channel from the Release channel menu."
+      )
+      XCTAssertEqual(line(.noRelease), line(.notPublished))
+      XCTAssertEqual(
+        line(.modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
+        "Edge has no build of Debian Testing with GNOME for this Mac yet. Choose another channel from the Release channel menu."
+      )
+      // Unknown is not "no build".
+      XCTAssertNil(line(nil))
+      XCTAssertNil(line(.available))
+      XCTAssertNil(line(.checkFailed(.network)))
+      XCTAssertNil(line(.checkFailed(.verification)))
     }
 
     func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
@@ -527,6 +680,46 @@
             unchanged && (reason == .approvedSpaceChanged || reason == .diskLayoutChanged))
         }
       }
+    }
+
+    func testAnEarlierInstallationOfThisReleaseIsNamedAndNeverOfferedForErasing() throws {
+      let summary =
+        "This disk still holds an earlier install of this release: disk0s4 (EFI ID, 524.3 MB), "
+        + "disk0s5 (Boot ID, 2.1 GB), disk0s6 (Root ID, 120.0 GB). "
+        + "Start that one once, or choose another version."
+      let display = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: true,
+          summary: summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(
+        display.headline, "An earlier installation of this release is still on this Mac")
+      XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
+      let remedy = try XCTUnwrap(display.remedy)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
+      XCTAssertTrue(remedy.contains("Check again"), remedy)
+      XCTAssertFalse(display.replanAvailable)
+    }
+
+    func testAFailureAfterDiskChangesKeepsTheEarlierInstallationAndOffersNoRetry() throws {
+      let summary =
+        "This disk still holds an earlier install of this release: disk0s6 (Root ID, 120.0 GB). "
+        + "Start that one once, or choose another version."
+      let error = EngineXPCSubmissionError.engineFailed(
+        EngineFailureNotice(
+          reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: false,
+          summary: summary))
+      let display = PlainLanguage.failure(for: error, retryRecoveryAvailable: true)
+      XCTAssertEqual(
+        display.headline, "An earlier installation of this release is still on this Mac")
+      XCTAssertTrue(display.plainDetail.hasPrefix(summary), display.plainDetail)
+      XCTAssertEqual(display.technicalDetail, String(describing: error))
+      let remedy = try XCTUnwrap(display.remedy)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
+      XCTAssertTrue(remedy.contains("Remove only what this attempt left"), remedy)
+      XCTAssertTrue(display.plainDetail.contains("made its own partitions"), display.plainDetail)
+      // Trying again would meet the same earlier installation.
+      XCTAssertFalse(display.retryRecoveryAvailable)
     }
 
     func testAResetOnlyErasingFixesOffersEraseLinuxNotCheckAgain() throws {
@@ -738,6 +931,29 @@
           technicalDetail: "detail")
         XCTAssertEqual(display.remedy, "Update the installer and choose Check again.")
       }
+      // A non-credential bless startup selection failure keeps its own explanation
+      // and stays retryable without claiming the macOS password was wrong.
+      let startupNotice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: "macOS couldn't set Aurora as the startup disk: BYErrorDomain Code=410")
+      let startupDisplay = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(startupNotice),
+        retryRecoveryAvailable: true)
+      XCTAssertEqual(
+        startupDisplay.headline, "macOS couldn’t select Aurora as the startup disk")
+      XCTAssertTrue(startupDisplay.retryRecoveryAvailable)
+      XCTAssertTrue(startupDisplay.plainDetail.contains("password was accepted"))
+      XCTAssertTrue(startupDisplay.plainDetail.contains("BYErrorDomain Code=410"))
+      XCTAssertFalse(startupDisplay.remedy?.contains("password you used before") == true)
+
+      // Post-reboot stopped helper messaging stays actionable without saying "Quit and open again".
+      let stopped = PlainLanguage.savedInstallationHelperStopped(switchedOff: false)
+      XCTAssertEqual(stopped.headline, "The installer helper stopped")
+      XCTAssertTrue(stopped.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+      let switchedOff = PlainLanguage.savedInstallationHelperStopped(switchedOff: true)
+      XCTAssertEqual(switchedOff.headline, "The installer helper is turned off")
+      XCTAssertTrue(switchedOff.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+
       // A run that may have changed the disk keeps the careful remedy.
       let changed = PlainLanguage.engineFailure(
         EngineFailureNotice(
@@ -964,6 +1180,74 @@
       )
     }
 
+    func testRecoveryTargetDetailIsTheSizeAloneWhenTheNameIsUnique() {
+      let gb: UInt64 = 1_000_000_000
+      let disks = [
+        PlainLanguage.StartupDiskName(name: "Macintosh HD", bytes: 500 * gb),
+        PlainLanguage.StartupDiskName(name: "Aurora Fedora Remix", bytes: 80 * gb),
+      ]
+      let detail = PlainLanguage.recoveryTargetDetail(
+        volumeName: "Aurora, based on Debian testing", bytes: 236 * gb,
+        groupUUID: "1b7dc7df-0000-4000-8000-000000000000", startupDisks: disks)
+      XCTAssertEqual(detail, "236 GB")
+      let name = PlainLanguage.recoveryTargetLabel(
+        volumeName: "Aurora, based on Debian testing", targetDetail: detail)
+      XCTAssertEqual(name, "Aurora, based on Debian testing (236 GB)")
+      XCTAssertEqual(
+        PlainLanguage.recoverySteps(
+          for: ["authenticateMachineOwner"], volumeName: "Aurora, based on Debian testing",
+          targetDetail: detail
+        ).last?.detail,
+        "Choose Aurora, based on Debian testing (236 GB), then Finish Installation, and sign in with your macOS account."
+      )
+      // The same name at another size is told apart by its size.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 120 * gb, groupUUID: "791572EA-1",
+          startupDisks: disks),
+        "120 GB")
+      // A disk read after the target was made lists the target itself once.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: "791572EA-1",
+          startupDisks: disks, listsTarget: true),
+        "80 GB")
+      XCTAssertNil(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora", bytes: nil, groupUUID: "791572EA-1", startupDisks: disks))
+    }
+
+    func testRecoveryTargetDetailAddsTheShortIDOnlyForATwinNameAndSize() {
+      let gb: UInt64 = 1_000_000_000
+      let twin = [
+        PlainLanguage.StartupDiskName(name: "Macintosh HD", bytes: 500 * gb),
+        PlainLanguage.StartupDiskName(name: "aurora fedora remix ", bytes: 80 * gb),
+      ]
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb,
+          groupUUID: "791572ea-aaaa-4000-8000-000000000000", startupDisks: twin),
+        "80 GB · ID 791572EA")
+      // Read after the target was made: the target and its twin.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: "791572EA-1",
+          startupDisks: twin + [.init(name: "Aurora Fedora Remix", bytes: 80 * gb)],
+          listsTarget: true),
+        "80 GB · ID 791572EA")
+      // Without a known size, a twin name alone is ambiguous.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: nil, groupUUID: "791572EA-1",
+          startupDisks: twin),
+        "ID 791572EA")
+      // No ID is known: the size is all there is to say.
+      XCTAssertEqual(
+        PlainLanguage.recoveryTargetDetail(
+          volumeName: "Aurora Fedora Remix", bytes: 80 * gb, groupUUID: nil, startupDisks: twin),
+        "80 GB")
+    }
+
     func testKnownErrorsMapToDistinctHeadlinesAndKeepTechnicalDetail() {
       let errors: [any Error] = [
         EngineXPCSubmissionError.machineOwnerCredentialsRejected,
@@ -1014,7 +1298,7 @@
     }
 
     func testFailuresWithoutAnActionCarryNoLink() {
-      let failure = PlainLanguage.failure(for: SupportCatalogError.expired)
+      let failure = PlainLanguage.failure(for: SupportCatalogError.invalidSignature)
 
       XCTAssertNil(failure.actionURL)
       XCTAssertNil(failure.actionTitle)
@@ -1131,6 +1415,20 @@
       XCTAssertEqual(PlainLanguage.bytes(512), "512 bytes")
     }
 
+    func testDownloadProgressKeepsOneDecimalAndNeverReachesTheTotalEarly() {
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 120_000_000, total: 5_300_000_000),
+        "120 MB of 5.3 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 4_960_000_000, total: 5_000_000_000),
+        "4.9 GB of 5.0 GB")
+      XCTAssertEqual(
+        PlainLanguage.progressBytes(completed: 5_000_000_000, total: 5_000_000_000),
+        "5.0 GB of 5.0 GB")
+      // Space amounts elsewhere stay whole numbers.
+      XCTAssertEqual(PlainLanguage.bytes(4_960_000_000), "5 GB")
+    }
+
     func testPlanAcknowledgementOnlyMentionsAResizeWhenMacOSShrinks() {
       XCTAssertTrue(PlainLanguage.planAcknowledgement(resizesMacOS: true).contains("resizing"))
       XCTAssertFalse(PlainLanguage.planAcknowledgement(resizesMacOS: false).contains("resiz"))
@@ -1138,8 +1436,6 @@
     }
 
     func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
-      XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
@@ -1166,6 +1462,62 @@
       XCTAssertTrue(
         PlainLanguage.nextActionMessage(.enterRecovery, installConf: .unconfirmed(encrypt: false))
           .contains(PlainLanguage.encryptionOptOutRecorded))
+    }
+
+    func testCompletionWarningSurfacesSpeakerTuningWarnings() throws {
+      let tuningWarning =
+        "Speaker tuning was not collected (no audio acoustic-id). Linux will keep the built-in speakers muted."
+      XCTAssertNil(PlainLanguage.completionWarning(installConf: .recorded, warnings: []))
+      XCTAssertEqual(
+        PlainLanguage.completionWarning(installConf: .recorded, warnings: [tuningWarning]),
+        tuningWarning)
+      let combined = try XCTUnwrap(
+        PlainLanguage.completionWarning(installConf: .notRecorded, warnings: [tuningWarning]))
+      XCTAssertTrue(combined.contains(PlainLanguage.encryptionChoiceNotRecorded))
+      XCTAssertTrue(combined.contains(tuningWarning))
+      XCTAssertTrue(
+        PlainLanguage.nextActionMessage(
+          .enterRecovery, installConf: .recorded, warnings: [tuningWarning]
+        ).contains(tuningWarning))
+    }
+
+    func testPrefetchMeteredWarningAndOfflineTitle() {
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .waitingForNetwork),
+        "Waiting for an internet connection…")
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .awaitingMeteredConfirmation(total: 4_000_000_000)),
+        "Hotspot or metered connection")
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .waitingForNetwork))
+      XCTAssertNil(
+        PlainLanguage.prefetchMeteredWarning(
+          for: .downloading(completed: 0, total: 4_000_000_000, metered: false)))
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .verified))
+
+      let confirmSized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 4_000_000_000))
+      XCTAssertNotNil(confirmSized)
+      XCTAssertTrue(confirmSized?.contains("hotspot or metered") == true)
+      XCTAssertTrue(confirmSized?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+      XCTAssertTrue(confirmSized?.contains("Nothing downloads until you confirm") == true)
+
+      let confirmUnsized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 0))
+      XCTAssertNotNil(confirmUnsized)
+      XCTAssertTrue(confirmUnsized?.contains("gigabytes") == true)
+      XCTAssertTrue(confirmUnsized?.contains("Nothing downloads until you confirm") == true)
+
+      let sizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 500_000_000, total: 4_000_000_000, metered: true))
+      XCTAssertNotNil(sizedWarning)
+      XCTAssertTrue(sizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(sizedWarning?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+
+      let unsizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 0, total: 0, metered: true))
+      XCTAssertNotNil(unsizedWarning)
+      XCTAssertTrue(unsizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(unsizedWarning?.contains("gigabytes") == true)
     }
 
     func testCopyAuditOmitsAsahiExceptTheInstallerEngine() throws {

@@ -2,7 +2,7 @@
 import logging, os, os.path, re, sys
 from collections import namedtuple, defaultdict
 
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 log = logging.getLogger("asahi_firmware.bluetooth")
 
@@ -36,6 +36,8 @@ class BluetoothFWCollection(object):
 
     def load(self, source_path):
         for fname in os.listdir(source_path):
+            if is_macos_sidecar(fname):
+                continue
             root, ext = os.path.splitext(fname)
 
             # index for bin and ptb inside self.fwfiles

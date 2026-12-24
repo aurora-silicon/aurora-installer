@@ -433,6 +433,14 @@
       return date.timeIntervalSince(makingRoomStartedAt)
         > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
+
+    /// The note under the steps while macOS makes room on the disk, from the
+    /// moment the step starts; nil during every other step.
+    public func resizeNote(at date: Date) -> String? {
+      guard isMakingRoomOnDisk else { return nil }
+      return showsResizeSlowReassurance(at: date)
+        ? PlainLanguage.installResizeSlowReassurance : PlainLanguage.installResizePauseNote
+    }
   }
 
   public struct RecoveryStep: Equatable, Sendable, Identifiable {
@@ -540,6 +548,9 @@
     /// Stages this release's Stage 1 for an existing installation, which
     /// Recovery then enrolls. Linux and its partitions stay as they are.
     case updateBootLoader
+    /// Starts the in-memory session helper after a reboot so a saved
+    /// installation can be loaded and resumed.
+    case startHelperToResume
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {
@@ -618,7 +629,12 @@
   public struct InstallerPendingOptions: Equatable, Sendable {
     public let retry: Bool
     public let startOver: Bool
-    public init(retry: Bool = false, startOver: Bool = false) {
+    /// Where an unfinished fresh installation may have left partitions.
+    public let unfinishedSpace: Range<UInt64>?
+    public init(
+      retry: Bool = false, startOver: Bool = false, unfinishedSpace: Range<UInt64>? = nil
+    ) {
+      self.unfinishedSpace = unfinishedSpace
       self.retry = retry
       self.startOver = startOver
     }
@@ -627,6 +643,7 @@
   public enum InstallerRestorationResult: Sendable {
     case completed(CompletionDisplay)
     case requiresRecoveryAuthorization
+    case requiresRecoveryRetry(EngineXPCSubmissionError)
     case failedBeforeDiskChanges(EngineXPCSubmissionError)
   }
 
@@ -650,7 +667,9 @@
   public protocol InstallerEnvironment: Sendable {
     var isSimulation: Bool { get }
     func inspectRecoveryAccount() async throws -> RecoveryAccountReply?
-    func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply
+    /// With an account, the new system is chosen as the startup disk first.
+    func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+      async throws -> RecoveryAccountReply
     func prepareRecoveryAccount(ticket: String, username: String, password: Data) async throws
       -> RecoveryAccountReply
     func finalizeRecoveryAccount(ticket: String, password: Data) async throws
@@ -755,6 +774,16 @@
       statusDetail: @escaping @Sendable (String?) -> Void
     ) async throws -> CompletionDisplay
 
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay
+
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
     var engineSupported: Bool { get }
@@ -762,6 +791,10 @@
     var helperStatus: HelperDisplay { get }
     var payloadPrefetchRequired: Bool { get }
     var payloadPrefetchState: PayloadPrefetchState { get }
+    /// Whether fresh installs can hand an in-progress OS payload download to
+    /// the privileged helper so it runs in parallel with APFS resize and stub
+    /// firmware preparation.
+    var supportsParallelPayloadDownload: Bool { get }
 
     /// Asks macOS for a graceful shutdown (the Apple menu's Shut Down).
     /// Returns true when the machine is actually going down; the preview
@@ -779,6 +812,8 @@
     func cancelPayloadPrefetchOnQuit()
     /// Starts the planned payload's download again after it failed.
     func restartPayloadPrefetch()
+    /// Confirms downloading the planned payload over a hotspot or metered path.
+    func approveMeteredPayloadPrefetch()
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
@@ -787,6 +822,18 @@
     /// The channel a Reset or boot loader update of this installation reads
     /// (`nil` source: the only one there is); `nil` when unknown here.
     func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel?
+    /// What an install report would say about this Mac and the planned
+    /// release; `nil` offers no report. Reading it sends nothing.
+    func installStatsFacts() -> InstallStatsFacts?
+    /// The answer the installed system finds, so it doesn't ask again: `nil`
+    /// leaves the question to it.
+    func handOverInstallStatsChoice(_ shares: Bool?)
+    /// The shared report's facts, kept with the saved installation until its
+    /// result is known. Saving `nil` deletes them.
+    func savedInstallStats() -> Data?
+    func saveInstallStats(_ record: Data?)
+    /// Sends one report the person chose to share. Failure is silent.
+    func sendInstallStats(_ body: Data) async
   }
 
   extension InstallerEnvironment {
@@ -814,6 +861,20 @@
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
         journal: journal, preparation: preparation)
     }
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode _: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal, preparation: preparation, statusDetail: statusDetail)
+    }
+
     /// Environments without live status detail report none.
     public func resumeInstallation(
       journal: @escaping @Sendable (Data) -> Void,
@@ -864,7 +925,9 @@
       throw InstallerJobError.unavailable
     }
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
-    public func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
+    public func prepareRecoveryHandoff(
+      ticket: String, choosingStartupDisk: MachineOwnerAuthorization?
+    ) async throws -> RecoveryAccountReply {
       throw AccountSetupFailure("Recovery handoff is unavailable in this environment.")
     }
     public func prepareRecoveryAccount(ticket: String, username: String, password: Data)
@@ -883,6 +946,7 @@
     public func requestRestart() -> Bool { false }
     public var payloadPrefetchRequired: Bool { false }
     public var payloadPrefetchState: PayloadPrefetchState { .verified }
+    public var supportsParallelPayloadDownload: Bool { false }
     public func setEncryptLinuxDisk(_ encrypt: Bool) {}
     public func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
@@ -892,6 +956,7 @@
     public func waitUntilPayloadVerified() async throws {}
     public func cancelPayloadPrefetch() {}
     public func restartPayloadPrefetch() {}
+    public func approveMeteredPayloadPrefetch() {}
     public func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] {
       [:]
     }
@@ -899,5 +964,10 @@
       ReleaseChannelReport(availability: await channelAvailability())
     }
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
+    public func installStatsFacts() -> InstallStatsFacts? { nil }
+    public func handOverInstallStatsChoice(_ shares: Bool?) {}
+    public func savedInstallStats() -> Data? { nil }
+    public func saveInstallStats(_ record: Data?) {}
+    public func sendInstallStats(_ body: Data) async {}
   }
 #endif

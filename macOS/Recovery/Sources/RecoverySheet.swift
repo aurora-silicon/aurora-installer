@@ -30,13 +30,13 @@ final class RecoverySheet: NSPanel {
 
     let heading = AuroraStyle.label(
       title, AuroraDesign.Typography.sheetTitle, color: AuroraTheme.text)
-    heading.preferredMaxLayoutWidth = width - margin * 2 - (issue ? 58 : 0)
+    heading.preferredMaxLayoutWidth = width - margin * 2 - (issue ? 28 : 0)
     heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     heading.setAccessibilityRole(.staticText)
     let titleRow = NSStackView(views: issue ? [RecoveryIssueBadge(), heading] : [heading])
     titleRow.orientation = .horizontal
     titleRow.alignment = .centerY
-    titleRow.spacing = 14
+    titleRow.spacing = CGFloat(AuroraDesign.Space.s)
     titleRow.translatesAutoresizingMaskIntoConstraints = false
     root.addSubview(titleRow)
 

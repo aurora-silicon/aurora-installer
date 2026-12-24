@@ -8,7 +8,7 @@
     /// One desktop that no registered distribution offers.
     static let steamOS = DistributionDescriptor(
       distribution: AuroraDistribution(id: "steamos"), title: "SteamOS for Aurora",
-      shortTitle: "SteamOS", tileSubtitle: "Unofficial",
+      shortTitle: "SteamOS",
       desktops: [
         DesktopDescriptor(
           AuroraDesktop(id: "gamemode"), title: "Game Mode", blurb: "Big-screen gaming",

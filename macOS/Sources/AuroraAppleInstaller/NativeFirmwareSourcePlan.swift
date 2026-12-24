@@ -28,6 +28,9 @@
     /// Why an identity with an N1 has no `centauri`: it names more than one
     /// image. The Mac then installs without Wi-Fi and Bluetooth.
     let centauriProblem: String?
+    /// Optional `Ap,DisplayVendorCalibration` (`*-dven.im4p`) component in the
+    /// stub's restore directory.
+    let displayVendorCalibration: String?
 
     init(manifest: Data) throws {
       guard
@@ -51,6 +54,7 @@
       var selected = [FUD]()
       var kernels = Set<String>()
       var wireless = Set<String>()
+      var displayVendor: String?
       for key in components.keys.sorted() {
         // Firmware is read from the stub's restore directory, which holds
         // only the components the stub copies; only their paths are used.
@@ -63,6 +67,9 @@
         guard copied else { continue }
         if path.hasPrefix("kernelcache.") { kernels.insert(path) }
         if key.hasPrefix("Wireless1,") { wireless.insert(path) }
+        if key == "Ap,DisplayVendorCalibration", path.hasSuffix(".im4p") {
+          displayVendor = path
+        }
         for flag in ["IsFUDFirmware", "IsLoadedByiBoot", "IsLoadedByiBootStage1"] {
           if let value = entry[flag], !(value is Bool) { throw NativeStubFileError.invalidPlan }
         }
@@ -92,6 +99,7 @@
         centauri = nil
         centauriProblem = "the build identity names \(wireless.count) different N1 images"
       }
+      displayVendorCalibration = displayVendor
     }
   }
 #endif

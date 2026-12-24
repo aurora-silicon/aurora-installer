@@ -18,6 +18,14 @@ struct CredentialSheet: View {
   let onSubmit: (MachineOwnerAuthorization) -> Void
   /// Asks whether the helper is switched off, as the sheet appears.
   var onCheckHelper: () async -> Void = {}
+  /// Words for a password that isn't about an installation.
+  var copy: Copy?
+
+  struct Copy {
+    let title: String
+    let description: String
+    let action: String
+  }
 
   @State private var input = CredentialInput(username: "")
   @FocusState private var focus: Field?
@@ -30,20 +38,14 @@ struct CredentialSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      Text(isRetry ? PlainLanguage.authorizeRetryTitle : PlainLanguage.authorizeTitle)
+      Text(sheetTitle)
         .font(InstallerTheme.sheetTitle)
         .foregroundStyle(flavour.palette.text.color)
         .accessibilityAddTraits(.isHeader)
 
-      Text(
-        isSimulation
-          ? "This simulation uses a test account. No real password is needed."
-          : context.kind == .updateBootLoader
-            ? "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
-            : "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
-      )
-      .font(InstallerTheme.body)
-      .fixedSize(horizontal: false, vertical: true)
+      Text(sheetDescription)
+        .font(InstallerTheme.body)
+        .fixedSize(horizontal: false, vertical: true)
 
       if context.helperSwitchedOff && !isSimulation {
         CautionCallout(
@@ -134,17 +136,56 @@ struct CredentialSheet: View {
     }
   }
 
-  private var isRetry: Bool {
-    context.kind == .retryRecoveryAuthorization
+  private var sheetTitle: String {
+    if let copy { return copy.title }
+    return switch context.kind {
+    case .retryRecoveryAuthorization:
+      PlainLanguage.authorizeRetryTitle
+    case .startHelperToResume:
+      PlainLanguage.authorizeStartHelperTitle
+    case .install, .updateBootLoader:
+      PlainLanguage.authorizeTitle
+    }
+  }
+
+  private var sheetDescription: String {
+    if isSimulation {
+      return "This simulation uses a test account. No real password is needed."
+    }
+    if let copy { return copy.description }
+    switch context.kind {
+    case .updateBootLoader:
+      return
+        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
+    case .startHelperToResume:
+      return
+        "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
+    case .install, .retryRecoveryAuthorization:
+      return
+        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+    }
   }
 
   private var primaryTitle: String {
+    if let copy { return copy.action }
     if context.helperSwitchedOff && !isSimulation {
-      return isRetry
-        ? PlainLanguage.authorizeTurnOnAndRetry : PlainLanguage.authorizeTurnOnAndInstall
+      switch context.kind {
+      case .retryRecoveryAuthorization:
+        return PlainLanguage.authorizeTurnOnAndRetry
+      case .startHelperToResume:
+        return PlainLanguage.authorizeTurnOnAndStartHelper
+      case .install, .updateBootLoader:
+        return PlainLanguage.authorizeTurnOnAndInstall
+      }
     }
-    if context.kind == .updateBootLoader { return "Update" }
-    return isRetry ? "Continue" : "Install"
+    switch context.kind {
+    case .updateBootLoader:
+      return "Update"
+    case .retryRecoveryAuthorization, .startHelperToResume:
+      return "Continue"
+    case .install:
+      return "Install"
+    }
   }
 
   private var errorMessage: String? {

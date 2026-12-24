@@ -175,10 +175,11 @@
     }
 
     static func boardPolicy(
-      for deviceIdentifier: String, hardware liveHardware: NativeInspectionHardware?
+      for deviceIdentifier: String, hardware liveHardware: NativeInspectionHardware?,
+      policy injectedPolicy: NativeInspectionPolicy? = nil
     ) -> BoardStubPolicy? {
       guard deviceIdentifier.hasPrefix("apple,"),
-        let policy = try? NativeInspectionPolicy.sealed()
+        let policy = injectedPolicy ?? (try? NativeInspectionPolicy.sealed())
       else { return nil }
       let model = String(deviceIdentifier.dropFirst(6))
       guard let device = policy.devices[model], !device.expert else { return nil }
@@ -187,6 +188,8 @@
         let minimum = try? policy.hardwareMinimum(chip: chipMin, device: device),
         let defaultFloor = try? policy.defaultMinimum(chip: chipMin, device: device)
       else { return nil }
+      let qualifiedCap = try? policy.qualifiedDefaultTargetVersion(
+        for: model, chip: chipMin, device: device)
       let candidates = policy.firmware.filter { entry in
         guard !entry.expert,
           (try? NativeInspectionPolicy.Version.atLeast(entry.version, minimum)) == true
@@ -195,7 +198,7 @@
       }
       let eligible = candidates.filter { entry in
         if let hw = liveHardware {
-          guard let boot = hw.bootVersion, let macOS = hw.macOSVersion,
+          guard let boot = hw.bootVersion, let macOS = hw.effectiveFirmwareMacOSVersion(),
             let recovery = hw.recoveryVersion,
             (try? NativeInspectionPolicy.Version.bootAtLeast(boot, entry.minimumBoot)) == true,
             (try? NativeInspectionPolicy.Version.atLeast(macOS, entry.minimumMacOS)) == true,
@@ -209,17 +212,34 @@
       let qualifiedChoices = boardEntries.map {
         StubOverrideChoice(version: $0.version, build: $0.build)
       }.filter { seen.insert($0).inserted }
+      let requiredDefaultBuild: String? = {
+        guard let required = device.requiredDefaultBuild,
+          candidates.contains(where: {
+            $0.pin?.build == required && ($0.models?.contains(model) ?? true)
+          })
+        else { return nil }
+        return required
+      }()
       // A host shortfall can leave older choices available for an explicit
       // override. Selecting Default sends no override, so never promise one
       // of those versions when the board's usual default is unavailable.
       let preferred =
-        candidates.last {
-          ($0.models?.contains(model) ?? true)
-            && (try? NativeInspectionPolicy.Version.atLeast($0.version, defaultFloor)) == true
+        candidates.last { entry in
+          guard entry.models?.contains(model) ?? true,
+            requiredDefaultBuild == nil || entry.pin?.build == requiredDefaultBuild,
+            (try? NativeInspectionPolicy.Version.atLeast(entry.version, defaultFloor)) == true
+          else { return false }
+          if let qualifiedCap {
+            return (try? NativeInspectionPolicy.Version.atLeast(qualifiedCap, entry.version))
+              == true
+          }
+          return true
         }?.stubChoice
       let defaultChoice = preferred.flatMap { qualifiedChoices.contains($0) ? $0 : nil }
+      let latestQualified = policy.highestQualifiedFirmwareVersion
       let edgeEntry = eligible.last { entry in
-        entry.version == "27.2"
+        guard let latestQualified else { return false }
+        return entry.version == latestQualified
           && (defaultChoice.map { $0.version != entry.version } ?? true)
       }
       let edgeChoice = edgeEntry.map {
@@ -262,26 +282,6 @@
       return !ok
     }
 
-    /// The stubs the Developer mode menu offers: every stub an override may
-    /// name on this Mac (`bypassCandidates`), listed for this board or not,
-    /// in policy order. Empty when there are fewer than two, so there is
-    /// nothing to pick, or when this Mac's facts can't be read.
-    public static func candidates(deviceIdentifier: String) -> [StubOverrideChoice] {
-      guard let hardware = try? NativeInspectionHardware.live(),
-        let policy = try? NativeInspectionPolicy.sealed(),
-        let known = try? bypassCandidates(
-          deviceIdentifier: deviceIdentifier, hardware: hardware, policy: policy),
-        known.count > 1
-      else { return [] }
-      return known
-    }
-
-    /// `candidates(deviceIdentifier:)` for the Mac this runs on.
-    public static func candidatesForThisMac() -> [StubOverrideChoice] {
-      guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else { return [] }
-      return candidates(deviceIdentifier: identity.deviceIdentifier)
-    }
-
     /// Every firmware entry this Mac may use at all: at or above its chip's
     /// and model's minimum, listed for its model, and not expert-only. The
     /// release and this Mac's own versions are checked when one is chosen.
@@ -292,8 +292,8 @@
         .map(\.stubChoice)
     }
 
-    /// The known entry a version or build names, as `--stub-version` and the
-    /// Developer mode menu ask for it. A build matches exactly (ignoring
+    /// The known entry a version or build names, as `--stub-version` and
+    /// Developer setup ask for it. A build matches exactly (ignoring
     /// case); a version must name a single entry for this Mac.
     public static func resolve(_ requested: String, deviceIdentifier: String) throws
       -> StubOverrideChoice

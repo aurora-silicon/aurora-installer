@@ -27,6 +27,8 @@ the largest 4.6 MB, 87 MB in all.
 """
 import errno, logging, os, shutil, stat, tarfile
 
+from .core import is_macos_sidecar
+
 log = logging.getLogger("asahi_firmware.archive")
 
 __all__ = ["extract_archive", "ArchiveError",
@@ -99,6 +101,10 @@ def _extract_member(tar, m, dest, skip, links, verified_dirs=None):
         skip(m, "not a relative path inside the archive")
         return
     if not parts:
+        return
+    # Skip macOS AppleDouble (._*) and Finder (.DS_Store) metadata entries
+    # created when an archive is packed on macOS without COPYFILE_DISABLE=1.
+    if any(is_macos_sidecar(p) for p in parts):
         return
     if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
         skip(m, "not a file, directory or link")

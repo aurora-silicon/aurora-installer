@@ -51,7 +51,6 @@ public struct AuroraDistribution: RawRepresentable, Hashable, Codable, Identifia
   public var title: String { descriptor?.title ?? rawValue }
   /// The name on the chooser's tile, which names the base distribution.
   public var shortTitle: String { descriptor?.shortTitle ?? rawValue }
-  public var tileSubtitle: String? { descriptor?.tileSubtitle }
   public var supportsDesktop: Bool { descriptor?.supportsDesktop ?? false }
   /// The desktops this distribution offers, in the order the chooser shows
   /// them.
@@ -144,6 +143,12 @@ public struct AuroraInstallationSelection: Equatable, Codable, Sendable {
   }
   public static var allProfileIDs: Set<String> {
     Set(DistributionRegistry.installable.flatMap(\.profileIDs))
+  }
+
+  /// Every profile this app knows, hidden ones included, for finishing or
+  /// removing what an earlier version installed.
+  static var knownProfileIDs: Set<String> {
+    Set(DistributionRegistry.all.flatMap(\.profileIDs))
   }
 
   public mutating func selectDistribution(_ distribution: AuroraDistribution) {

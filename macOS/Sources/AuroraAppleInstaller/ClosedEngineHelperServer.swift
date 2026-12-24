@@ -316,11 +316,24 @@
         throw AccountSetupFailure(
           "The account target changed or expired. Reopen this installer to inspect it again.")
       }
+      // Only a repair of the startup disk sends a password with the hand-off.
+      let startup =
+        action == "handoff" && !password.isEmpty
+        ? try MachineOwnerAuthorization(username: username, password: password) : nil
+      let validator = credentialValidator
       let record: RecoveryAccountRecord? = try await Task.detached {
         if action == "handoff" {
+          if let startup {
+            try RecoveryAccountHandoff.selectStartup(
+              observed.target, authorization: startup,
+              accepts: {
+                (try? validator.validate($0)) != nil
+                  && OpenDirectoryAdministratorMembership().isAdministrator($0.username)
+              })
+          }
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
-          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target)
+          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           return try RecoveryAccountInstaller.inspect(observed.target)
         }
@@ -630,10 +643,14 @@
       }
     }
 
-    /// Every attempt that reached its execution journal reports where its
-    /// time went, whether it finished or stopped.
+    /// Every attempt reports where its time went in the Installer Log, and
+    /// writes the detailed timing file once it reached its execution journal.
     private func writeTiming(_ timing: InstallerTimingRecorder?, outcome: String) {
-      guard let timing, timing.persisted else { return }
+      guard let timing else { return }
+      if let line = timing.phaseSummaryLine(end: InstallerTimingRecorder.now()) {
+        InstallerLog.record(.progress, source: "timing", line)
+      }
+      guard timing.persisted else { return }
       EngineFailureDiagnosticsStore.writeTiming(timing, outcome: outcome, in: workingDirectory)
     }
 
@@ -1041,7 +1058,7 @@
         else {
           throw InstallerJobError.invalidRequest
         }
-        let conf = try InstallConf.parse(request.installConf)
+        let conf = try request.configuration()
         let server = server
         let jobs = server.jobs
         let isNew = try jobs.begin(request, initiatingUID: initiatingUID)

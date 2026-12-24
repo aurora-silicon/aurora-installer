@@ -1,12 +1,14 @@
 """Offline checks of the conformance harness: fixture privacy, mode derivation,
 Stage 2 parsing and the plan and verdict rules. No network, no Swift build."""
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
 import re
 import struct
+import tempfile
 import unittest
 import zipfile
 from unittest import mock
@@ -109,6 +111,22 @@ class FixtureTests(unittest.TestCase):
         for machine in MACHINES.values():
             self.assertIn(machine['soc'], CONSTRAINTS['chip_ids'])
 
+    def test_expected_cells_cover_the_default_matrix(self):
+        expected = json.loads((HERE / 'fixtures/expected.json').read_text())['cells']
+        keys = [f"{machine['name']}/{mode}/{distro}" for machine in MACHINES.values()
+                for mode in conformance.MODES for distro in conformance.DISTROS]
+        self.assertCountEqual(keys, expected.keys())
+
+    def test_m3_max_dry_run_inputs(self):
+        for board in ('j514c', 'j516c'):
+            machine = MACHINES[board + '-synthetic']
+            for mode in ('fresh', 'side-by-side'):
+                with self.subTest(board=board, mode=mode):
+                    request = conformance.swift_machine(machine, mode, CONSTRAINTS)
+                    self.assertEqual(request['deviceIdentifier'], 'apple,' + board)
+                    self.assertEqual(request['hardware']['chipID'], 0x6031)
+                    self.assertEqual(request['hardware']['macOSVersion'], '27.2')
+
     def test_fresh_mode_keeps_only_macos(self):
         for name, machine in MACHINES.items():
             if not machine['disk']:
@@ -167,6 +185,62 @@ class Stage2Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Aura'):
             conformance.check_uefi_archive(archive(blob.replace(b'aura_ver', b'no_label')), models)
 
+    def test_uefi_archive_requires_the_whole_compressed_member(self):
+        aura = b'##aura_ver##1.0.0b21\0STACKBOT'
+        tree = gzip.compress(fdt('apple,j514c'))
+        uboot = gzip.compress(bytes(0x38) + b'ARM\x64U-Boot 2026.07')
+
+        def verify(data):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as archive:
+                archive.writestr('esp/m1n1/boot.bin', data)
+            conformance.check_uefi_archive(stream, ['apple,j514c'])
+
+        verify(aura + tree + uboot)
+        with self.assertRaisesRegex(ValueError, 'STACKBOT'):
+            verify(tree + uboot)
+        with self.assertRaisesRegex(ValueError, 'gzip'):
+            verify(aura + tree + uboot[:-1] + bytes([uboot[-1] ^ 1]))
+        for missing in range(1, 9):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, 'gzip'):
+                verify(aura + tree + uboot[:-missing])
+
+    def test_stage2_rejects_incomplete_device_trees(self):
+        aura = b'##aura_ver##1.0.0b21\0STACKBOT'
+        tree = fdt('apple,j514c')
+        for data in (tree[:-1], gzip.compress(tree[:-1]), tree[:4] + bytes(4)):
+            with self.subTest(length=len(data)), self.assertRaisesRegex(ValueError, 'device tree'):
+                conformance.stage2_contents(aura + data)
+
+    def test_stage2_rejects_property_outside_structure(self):
+        aura = b'##aura_ver##1.0.0b21\0STACKBOT'
+        tree = fdt('apple,j514c')
+        # The first property starts at offset 48, its value at 60.
+        end = int.from_bytes(tree[12:16], 'big')
+        for bad in (tree[:52] + struct.pack('>I', end - 60) + tree[56:],
+                    tree[:52] + struct.pack('>I', end - 60 + 1) + tree[56:],
+                    tree[:52] + struct.pack('>I', 4096) + tree[56:],
+                    tree[:36] + struct.pack('>I', 16) + tree[40:]):
+            for data in (bad, gzip.compress(bad)):
+                with self.subTest(size=len(data)), self.assertRaisesRegex(ValueError, 'device tree'):
+                    conformance.stage2_contents(aura + data)
+
+    def test_stage2_bounds_property_names_by_the_strings_block(self):
+        aura = b'##aura_ver##1.0.0b21\0STACKBOT'
+        tree = fdt('apple,j514c')
+
+        def field(offset, value):
+            return tree[:offset] + struct.pack('>I', value) + tree[offset + 4:]
+
+        for bad in (field(32, 10), field(32, 4096), field(56, 11), field(36, 41)):
+            for data in (bad, gzip.compress(bad)):
+                with self.subTest(size=len(data)), self.assertRaisesRegex(ValueError, 'device tree'):
+                    conformance.stage2_contents(aura + data)
+        # Version 16 has no structure block size field.
+        older = field(20, 16)
+        older = older[:36] + bytes(4) + older[40:]
+        self.assertEqual(conformance.stage2_contents(aura + older), conformance.stage2_contents(aura + tree))
+
     def test_reads_device_trees_uboot_and_version(self):
         uboot = bytearray(0x100)
         uboot[0x38:0x3c] = b'ARM\x64'
@@ -179,6 +253,28 @@ class Stage2Tests(unittest.TestCase):
 
 
 class RuleTests(unittest.TestCase):
+    def test_known_plan_failure_does_not_hide_other_at_pin_failures(self):
+        expected = {'cells': {'mac/fresh/arch': {'verdict': 'FAIL', 'failing': ['plan']}}}
+        plan = conformance.check('plan', False, '')
+        other = conformance.check('supported', False, '')
+        published = conformance.check('image', False, '', scope='published')
+        distro = conformance.check('branch pins', False, '', scope='distro')
+
+        def compare(checks, strict=False):
+            cell = dict(machine='mac', mode='fresh', distro='arch', checks=checks,
+                        at_pin=conformance.verdict(checks, at_pin=True, strict_distro=strict))
+            return conformance.compare_expected([cell], expected, strict_distro=strict)
+
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as errors:
+            self.assertEqual(compare([plan, published, distro]), 0)
+            self.assertEqual(compare([plan, published], strict=True), 0)
+            self.assertEqual(compare([plan, other]), 1)
+            self.assertEqual(compare([other]), 1)
+            self.assertEqual(compare([plan, distro], strict=True), 1)
+            self.assertEqual(errors.getvalue().count('mac/fresh/arch: new failing checks: supported'), 2)
+            self.assertIn('new failing checks: branch pins', errors.getvalue())
+
+
     def test_published_checks_do_not_change_the_at_pin_verdict(self):
         checks = [conformance.check('stage1', True, ''),
                   conformance.check('published stage1', False, '', scope='published')]
@@ -235,12 +331,13 @@ class RuleTests(unittest.TestCase):
             'profiles': {'arch': {d: {'enabled': {'apple,j700'}, 'verified': True, 'payload': payload}
                                   for d in conformance.DESKTOPS}},
             'branches': {'arch': {'aura': '56299352d9f4e4569de188700ead26544a2b37b4', 'u_boot': pin_uboot}},
-            'built': {'arch': {'aura': pin_aura, 'u_boot': pin_uboot}},
             'parity': {'lagging': {'arch': 'aura 56299352d9f4 is 95 commits behind fedora 5a244b5bcbaf'}},
             'kernels': {'arch': {'commit': '9125b3147583', 'has_board': {'apple,j700': True}, 'ok': True,
                                  'detail': 'kernel 9125b3147583 has %(board)s'}},
             'stage1_caution': {},
         }
+        for profile in context['profiles']['arch'].values():
+            profile['sources'] = {'aura': pin_aura, 'u_boot': pin_uboot}
         return machine, dry, context
 
     def test_independent_checkout_requires_an_immutable_aura_ref(self):
@@ -254,6 +351,22 @@ class RuleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 conformance.stage2_pin(bad, gitlink)
 
+    def test_published_pins_cover_every_desktop(self):
+        for desktop in conformance.DESKTOPS:
+            for field in ('aura_stage1', 'aura', 'u_boot', None):
+                with self.subTest(desktop=desktop, field=field):
+                    machine, dry, context = self.boot_fixture()
+                    profile = context['profiles']['arch'][desktop]
+                    if field:
+                        profile['sources'][field] = 'bad'
+                    else:
+                        profile['sources'] = None
+                    checks = conformance.evaluate(machine, 'fresh', 'arch', dry, context)
+                    result = next(c for c in checks if c['check'] == 'published image pins')
+                    self.assertFalse(result['ok'])
+                    self.assertIn(desktop, result['detail'])
+                    self.assertNotIn(result, conformance.at_pin_checks(checks, True))
+
     def test_distinct_stage_pins(self):
         machine, dry, context = self.boot_fixture()
         pins = context['pins']
@@ -263,7 +376,8 @@ class RuleTests(unittest.TestCase):
             'aura': {'commit': stage2, 'extra_sources': {'aura-stage1': {'commit': pins['aura']}}},
             'uboot-aurora': {'commit': pins['u_boot']},
         })
-        context['built']['arch'] = sources
+        for profile in context['profiles']['arch'].values():
+            profile['sources'] = sources
         context['branches']['arch'] = dict(sources)
         payload = next(iter(context['profiles']['arch'].values()))['payload']
         normal = payload['stage2']['j700ap']
@@ -284,7 +398,7 @@ class RuleTests(unittest.TestCase):
             with self.subTest(check=key):
                 self.assertTrue(checks[key])
         normal['versions'], payload['stage1_versions'] = payload['stage1_versions'], normal['versions']
-        context['built']['arch']['aura_stage1'] = stage2
+        sources['aura_stage1'] = stage2
         context['branches']['arch']['aura'] = pins['aura']
         checks = results()
         self.assertFalse(checks['published stage1'])
@@ -312,6 +426,98 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(checks['published image pins']['ok'])
         self.assertEqual(checks['published image pins']['scope'], 'published')
 
+    def test_missing_firmware_is_reported_for_any_desktop(self):
+        machine, dry, context = self.boot_fixture()
+        for desktop in dry:
+            with self.subTest(desktop=desktop):
+                refused = dict(dry[desktop], firmware=None, firmware_error='no match')
+                checks = conformance.evaluate(machine, 'fresh', 'arch', {**dry, desktop: refused}, context)
+                self.assertEqual(checks[-1]['check'], 'stub firmware')
+                self.assertFalse(checks[-1]['ok'])
+                self.assertIn(desktop + ': no stub firmware: no match', checks[-1]['detail'])
+
+    def test_partition_plan_checks_each_desktop(self):
+        machine, dry, context = self.boot_fixture()
+        macos = conformance.macos_partition(machine['disk']['partitions'])
+        start = macos['offset'] + macos['size']
+        free = {'kind': 'free', 'source': 'gap', 'length_bytes': 40 << 30,
+                'plan': {'offset_bytes': start, 'length_bytes': 30 << 30}}
+        good = {d: dict(entry, candidates=[free]) for d, entry in dry.items()}
+
+        def plan(results):
+            checks = conformance.evaluate(machine, 'fresh', 'arch', results, context)
+            return next(c for c in checks if c['check'] == 'plan')
+
+        self.assertTrue(plan(good)['ok'])
+        overlap = dict(free, plan=dict(free['plan'], offset_bytes=start - 4096))
+        for desktop in good:
+            for candidates in ([], [overlap], [{'kind': 'repair', 'plan': {}}]):
+                with self.subTest(desktop=desktop, candidates=candidates):
+                    result = plan({**good, desktop: dict(good[desktop], candidates=candidates)})
+                    self.assertFalse(result['ok'])
+                    self.assertIn(desktop, result['detail'])
+                    reason = 'invalid extent' if candidates == [overlap] else 'no candidates'
+                    self.assertEqual(result['failed_desktops'], {desktop: reason})
+
+    def test_expected_refusal_only_covers_the_recorded_desktop_and_reason(self):
+        expected = {'cells': {'mac/fresh/arch': {'verdict': 'FAIL', 'failing': ['plan'], 'no_plan': ['kde']}}}
+
+        def compare(failures):
+            plan = dict(conformance.check('plan', False, ''), failed_desktops=failures)
+            cell = dict(machine='mac', mode='fresh', distro='arch', checks=[plan], at_pin='FAIL')
+            return conformance.compare_expected([cell], expected)
+
+        with mock.patch('sys.stderr', new_callable=io.StringIO):
+            self.assertEqual(compare({'kde': 'no plan'}), 0)
+            self.assertEqual(compare({'kde': 'no plan', 'gnome': 'no plan'}), 1)
+            self.assertEqual(compare({'kde': 'invalid extent'}), 1)
+            self.assertEqual(compare({}), 1)
+
+    def test_each_planned_extent_must_fit_the_fixture_disk(self):
+        machine = MACHINES['neo']
+        disk = machine['disk']
+        macos = conformance.macos_partition(disk['partitions'])
+        end = macos['offset'] + macos['size']
+        gib = 1 << 30
+
+        def free(start, length, source):
+            return dict(kind='free', source=source, length_bytes=length, offset_bytes=start,
+                        plan=dict(offset_bytes=start, length_bytes=length))
+
+        best = free(end, 40 * gib, 'gap')
+        resize = dict(kind='resize', source='macOS', length_bytes=macos['size'],
+                      minimum_container_bytes=macos['size'] - 20 * gib,
+                      plan=dict(offset_bytes=end - 20 * gib, length_bytes=20 * gib))
+
+        def check(*choices):
+            return conformance.plan_check(machine, 'fresh', {'candidates': choices}, {'stub_bytes': gib})
+
+        self.assertTrue(check(best, resize)['ok'])
+        refused = dict(kind='resize', source='macOS', plan_error='refused')
+        self.assertTrue(check(best, dict(refused, insufficient_space=True))['ok'])
+        self.assertEqual(check(best, refused)['reason'], 'planner error')
+        self.assertEqual(check(refused, best)['reason'], 'planner error')
+        for bad in (free(end - 4096, 20 * gib, 'overlap'), free(disk['size'], 20 * gib, 'outside'),
+                    dict(resize, minimum_container_bytes=resize['minimum_container_bytes'] + 4096),
+                    dict(resize, plan=dict(resize['plan'], offset_bytes=end + 40 * gib))):
+            for choices in ((best, bad), (bad, best)):
+                with self.subTest(choices=choices):
+                    result = check(*choices)
+                    self.assertFalse(result['ok'])
+                    self.assertIn(bad['source'], result['detail'])
+
+    def test_plan_may_use_removed_space_only_in_fresh_mode(self):
+        machine = MACHINES['neo']
+        kept = next(p for p in machine['disk']['partitions'] if p['index'] == 3)
+        free = dict(kind='free', source='gap', offset_bytes=kept['offset'], length_bytes=30 << 30,
+                    plan=dict(offset_bytes=kept['offset'], length_bytes=30 << 30))
+        result = {'candidates': [free]}
+        firmware = {'stub_bytes': 1 << 30}
+        self.assertTrue(conformance.plan_check(machine, 'fresh', result, firmware)['ok'])
+        refusal = conformance.plan_check(machine, 'side-by-side', result, firmware)
+        self.assertFalse(refusal['ok'])
+        self.assertIn('overlaps kept partition 3', refusal['detail'])
+
     def test_plan_that_overlaps_a_kept_partition_fails(self):
         machine = MACHINES['m2']
         macos = conformance.macos_partition(machine['disk']['partitions'])
@@ -322,10 +528,22 @@ class RuleTests(unittest.TestCase):
                                   'plan': {'offset_bytes': start, 'length_bytes': 30 << 30, 'os_partitions': []}}]}
         self.assertFalse(conformance.plan_check(machine, 'fresh', result, firmware)['ok'])
 
-    def test_no_candidate_reports_the_shortfall(self):
+    def test_only_typed_space_refusals_are_expected(self):
+        machine = MACHINES['m2']
+        refusal = dict(kind='resize', source='disk0s2', minimum_install_bytes=14 << 30,
+                       plan_error='insufficientSpace(requiredBytes: 1, availableBytes: 0)')
+        short = dict(refusal, insufficient_space=True)
+        for error in (refusal, dict(refusal, insufficient_space=1), dict(refusal, plan_error='invalidRequestedLength')):
+            for choices in ([error], [short, error], [error, short]):
+                with self.subTest(choices=choices):
+                    result = conformance.plan_check(machine, 'side-by-side', {'candidates': choices}, {'stub_bytes': 0})
+                    self.assertEqual(result.get('reason'), 'planner error')
+                    self.assertIn(error['plan_error'], result['detail'])
+
+    def test_space_refusal_reports_the_shortfall(self):
         machine = MACHINES['m2']
         result = {'candidates': [{'kind': 'resize', 'source': 'disk0s2', 'length_bytes': 1, 'minimum_install_bytes':
-                                  14 << 30, 'minimum_container_bytes': 0, 'plan_error': 'invalidRequestedLength'}]}
+                                  14 << 30, 'minimum_container_bytes': 0, 'plan_error': 'shortfall', 'insufficient_space': True}]}
         check = conformance.plan_check(machine, 'side-by-side', result, {'stub_bytes': 0})
         self.assertFalse(check['ok'])
         self.assertIn('free about', check['detail'])
@@ -382,11 +600,109 @@ class PayloadPartTests(unittest.TestCase):
                                                              'fileName': 'p.zip', 'sizeBytes': 3,
                                                              'sha256': 'sha256:' + 'a' * 64}])
 
-    def test_a_split_payload_keeps_its_parts(self):
-        parts = [{'sourceURL': 'u', 'fileName': 'p.zip.part00', 'sizeBytes': 1, 'sha256': 'sha256:' + 'b' * 64}]
-        model = {'payloadDigest': 'sha256:' + 'a' * 64, 'payloadArtifact': {
-            'sourceURL': 'x', 'fileName': 'p.zip', 'sizeBytes': 1, 'parts': parts}}
-        self.assertEqual(conformance.payload_parts(model), parts)
+    def split_model(self, count):
+        parts = [dict(sourceURL='https://example.invalid/%d' % i, fileName='p.zip.part%d' % i,
+                      sizeBytes=1, sha256='sha256:' + 'b' * 64) for i in range(count)]
+        return dict(payloadDigest='sha256:' + 'a' * 64, payloadArtifact=dict(
+            sourceURL='https://example.invalid/p.zip', fileName='p.zip', sizeBytes=count, parts=parts))
+
+    def test_split_count_matches_the_signed_catalog_reader(self):
+        for count in range(18):
+            with self.subTest(count=count):
+                model = self.split_model(count)
+                if 2 <= count <= 16:
+                    self.assertEqual(conformance.payload_parts(model), model['payloadArtifact']['parts'])
+                else:
+                    model['payloadArtifact']['sizeBytes'] = max(1, count)
+                    with self.assertRaises(ValueError):
+                        conformance.payload_parts(model)
+
+    def test_split_files_are_distinct_and_fit_the_declared_archive(self):
+        for change in (dict(fileName='p.zip'), dict(fileName='p.zip.part0'), dict(fileName='../a'),
+                       dict(fileName='a' * 256), dict(sizeBytes=0), dict(sizeBytes=True), dict(sizeBytes=2)):
+            with self.subTest(change=change):
+                model = self.split_model(2)
+                model['payloadArtifact']['parts'][1].update(change)
+                with self.assertRaises(ValueError):
+                    conformance.payload_parts(model)
+
+
+class CatalogEvidenceTests(unittest.TestCase):
+    def test_only_share_matching_enabled_payloads(self):
+        first = dict(deviceIdentifier='a', status='enabled', payloadArtifact={'parts': [1]},
+                     metadataArtifact={'sourceURL': 'url'}, payloadDigest='p', metadataDigest='m', evidenceRevision='r')
+        second = dict(first, deviceIdentifier='b')
+        disabled = dict(status='disabled', deviceIdentifier='c')
+        self.assertEqual(conformance.shared_model([disabled, first, second], 'sample'), first)
+        for key in ('payloadArtifact', 'metadataArtifact', 'payloadDigest', 'metadataDigest', 'evidenceRevision'):
+            other = dict(second, **{key: 'changed'})
+            for models in ([first, other], [other, first]):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    conformance.shared_model(models, 'sample')
+        with self.assertRaisesRegex(ValueError, 'no enabled'):
+            conformance.shared_model([disabled], 'sample')
+
+
+class PayloadDigestTests(unittest.TestCase):
+    part = dict(fileName='image.zip', sourceURL='https://example.invalid/image.zip',
+                sizeBytes=3, sha256='sha256:' + hashlib.sha256(b'old').hexdigest())
+
+    def test_digest_cache_handles_the_full_payload_name_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for size in range(248, 256):
+                for prefix in ('', 'é'):
+                    name = prefix + 'a' * (size - len(prefix.encode()) - 4) + '.zip'
+                    part = dict(self.part, fileName=name)
+                    with self.subTest(size=size, prefix=prefix):
+                        self.assertIsNone(conformance.digest_summary([part], directory))
+                        with mock.patch.object(conformance, 'urlopen', return_value=io.BytesIO(b'old')) as get:
+                            conformance.verify_parts('desktop', [part], directory)
+                            conformance.verify_parts('desktop', [part], directory)
+                            get.assert_called_once()
+                        self.assertTrue(conformance.digest_summary([part], directory)['ok'])
+                        if size == 248:
+                            self.assertTrue((Path(directory) / (name + '.result')).is_file())
+                        changed = dict(part, sourceURL='https://example.invalid/other')
+                        self.assertIsNone(conformance.digest_summary([changed], directory))
+
+    def test_same_name_only_reuses_matching_payload_evidence(self):
+        for change in (dict(sourceURL='https://example.invalid/new.zip'), dict(sizeBytes=4),
+                       dict(sha256='sha256:' + hashlib.sha256(b'new').hexdigest())):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                updated = dict(self.part, **change)
+                with mock.patch.object(conformance, 'urlopen', side_effect=[io.BytesIO(b'old'), io.BytesIO(b'new')]) as get:
+                    conformance.verify_parts('desktop', [self.part], directory)
+                    conformance.verify_parts('desktop', [self.part], directory)
+                    self.assertEqual(get.call_count, 1)
+                    conformance.verify_parts('desktop', [updated], directory)
+                    self.assertEqual(get.call_count, 2)
+                self.assertIsNone(conformance.digest_summary([self.part], directory))
+                self.assertEqual(conformance.digest_summary([updated], directory)['ok'], 'sha256' in change)
+
+    def test_legacy_result_and_failed_measurement_are_rechecked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'image.zip.result'
+            path.write_text(json.dumps({'file': 'image.zip', 'ok': True}))
+            self.assertIsNone(conformance.digest_summary([self.part], directory))
+            with mock.patch.object(conformance, 'urlopen', side_effect=[io.BytesIO(b'bad'), io.BytesIO(b'old')]):
+                for expected in (False, True):
+                    conformance.verify_parts('desktop', [self.part], directory)
+                    self.assertEqual(conformance.digest_summary([self.part], directory)['ok'], expected)
+
+    def test_incomplete_results_cannot_hide_a_measured_mismatch(self):
+        missing = dict(self.part, fileName='missing')
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(conformance, 'urlopen', return_value=io.BytesIO(b'bad')):
+                conformance.verify_parts('desktop', [self.part], directory)
+            path = Path(directory) / 'image.zip.result'
+            result = json.loads(path.read_text())
+            result['ok'] = True
+            path.write_text(json.dumps(result))
+            summary = conformance.digest_summary([missing, self.part], directory)
+            self.assertFalse(summary['ok'])
+            self.assertIn('image.zip', summary['detail'])
+            path.write_text('{')
+            self.assertIsNone(conformance.digest_summary([self.part], directory))
 
 
 class UrlopenRetryTests(unittest.TestCase):
@@ -439,6 +755,52 @@ class PinLabelTests(unittest.TestCase):
         self.assertTrue(conformance.is_pinned_aura('##aura_ver##1.0.0b1', labels))
         self.assertFalse(conformance.is_pinned_aura('##aura_ver##1.0.0b10', labels))
 
+    def test_stage2_patch_tag_must_match_the_commit_and_version_family(self):
+        tags = [{'name': name, 'commit': {'sha': sha}} for name, sha in (
+            ('v1.0.0b1.3', self.MAIN), ('v1.0.0b1.4', self.TAG),
+            ('v1.0.0b10.3', self.MAIN), ('v1.0.0b1.3-rc1', self.MAIN))]
+        with mock.patch.object(conformance, 'fetch', return_value=json.dumps(tags).encode()):
+            labels = conformance.stage2_aura_labels('1.0.0b1', self.MAIN, '', self.TAG, [])
+            self.assertEqual(labels, ['1.0.0b1-g32dccf02', '1.0.0b1.3', '1.0.0b1.3-g32dccf02'])
+            self.assertEqual(conformance.aura_labels('1.0.0b1', self.MAIN, ''), labels[:1])
+
+    def test_stage2_distro_patch_markers_require_the_exact_tag(self):
+        commit = 'a20f83509823f349ed27460166d2e54b02e7c40f'
+        version = '1.0.0b22'
+        markers = {
+            'ALARM': '##aura_ver##1.0.0b22.1',
+            'Fedora 44': '##aura_ver##1.0.0b22.1',
+            'Fedora 45': '##aura_ver##1.0.0b22.1',
+            'NixOS': '##aura_ver##1.0.0b22.1',
+            'Debian': '##aura_ver##1.0.0b22.1-ga20f8350',
+        }
+        for tagged in (None, commit, self.TAG):
+            tags = [{'name': 'v1.0.0b22.1', 'commit': {'sha': tagged}}] if tagged else []
+            with mock.patch.object(conformance, 'fetch', return_value=json.dumps(tags).encode()):
+                labels = conformance.stage2_aura_labels(version, commit, '', self.TAG, [])
+                stage1 = conformance.aura_labels(version, commit, '')
+            for distro, marker in markers.items():
+                with self.subTest(distro=distro, tagged=tagged):
+                    self.assertEqual(conformance.is_pinned_aura(marker, labels), tagged == commit)
+                    self.assertFalse(conformance.is_pinned_aura(marker, stage1))
+            self.assertFalse(conformance.is_pinned_aura('##aura_ver##1.0.0b22.1-ga20f8351', labels))
+            self.assertFalse(conformance.is_pinned_aura('##aura_ver##1.0.0b22.2-ga20f8350', labels))
+
+    def test_stage2_patch_tag_on_a_shared_or_release_commit_stays_stage2_only(self):
+        version = '1.0.0b1'
+        patch = version + '.3'
+        for shared, release in ((True, False), (False, True), (True, True)):
+            names = ['v' + patch] + (['v' + version] if release else [])
+            tags = [{'name': name, 'commit': {'sha': self.MAIN}} for name in names]
+            with self.subTest(shared=shared, release=release), mock.patch.object(
+                    conformance, 'fetch', return_value=json.dumps(tags).encode()):
+                base = self.MAIN if shared else self.TAG
+                stage1 = conformance.aura_labels(version, base, '')
+                labels = conformance.stage2_aura_labels(version, self.MAIN, '', base, stage1)
+                self.assertIn(patch, labels)
+                self.assertNotIn(patch, stage1)
+                self.assertEqual(labels[0], version if release else version + '-g32dccf02')
+
     def test_post_tag_count_must_match_git_history(self):
         compare = {'status': 'ahead', 'ahead_by': 4, 'behind_by': 0}
 
@@ -472,6 +834,27 @@ class PinLabelTests(unittest.TestCase):
         limit = constraints['stage1_iboot']['j316sap']
         self.assertLess(max(limit['booted_bytes']), min(limit['rejected_bytes']))
 
+
+
+class SimulateCatalogsTests(unittest.TestCase):
+    def test_boards_are_qualified_as_the_assembler_writes_them(self):
+        spec = importlib.util.spec_from_file_location('simulate_catalogs', HERE / 'simulate-catalogs.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        supported, _ = mod.supported_models.load()
+        catalog = json.dumps({'sequence': 1, 'models': [
+            {'deviceIdentifier': supported[0], 'status': 'enabled', 'metadataArtifact': {'sourceURL': 'https://m'}}]})
+        metadata = json.dumps({'os_list': [{'aurora_stage1': {'qualified_machines': {}}}]}).encode()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch('sys.argv', ['simulate-catalogs.py', '--cache', tmp, '--output', tmp]), \
+                mock.patch.object(mod.conformance, 'load_catalog', lambda *a: (json.loads(catalog), True)), \
+                mock.patch.object(mod.conformance, 'fetch', return_value=metadata), \
+                mock.patch.object(mod.subprocess, 'run', return_value=mock.Mock(stdout=bytes(44))), \
+                mock.patch('builtins.print'):
+            mod.main()
+            written = json.loads((Path(tmp) / 'fedora-kde/metadata.json').read_text())
+        self.assertEqual(written['os_list'][0]['aurora_stage1']['qualified_machines'],
+                         mod.distribution_payload.qualified_machines(supported))
 
 
 class ImportChosenNamesTests(unittest.TestCase):

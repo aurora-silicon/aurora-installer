@@ -15,7 +15,7 @@ extension RecoveryActions {
     let config = try configuration.get()
     return WholeDiskInstallation(
       systemUUID: config.systemUUID.uppercased(), groupUUID: config.groupUUID.uppercased(),
-      espUUID: config.espUUID.uppercased())
+      espUUID: config.espUUID.uppercased(), bootMode: config.installationBootMode)
   }
 
   private static func plist(_ arguments: [String]) throws -> [String: Any] {
@@ -145,24 +145,21 @@ extension RecoveryActions {
       atPath: core.appendingPathComponent("SystemVersion.plist").path)
     let hasDisabledSystemVersion = fm.fileExists(
       atPath: core.appendingPathComponent("SystemVersion-disabled.plist").path)
-    var prebootInfo = try disk(owner.target.prebootUUID)
-    if (prebootInfo["MountPoint"] as? String)?.isEmpty != false {
-      try run("/usr/sbin/diskutil", ["mount", "readOnly", owner.target.prebootUUID], timeout: 30)
-      prebootInfo = try disk(owner.target.prebootUUID)
-    }
-    guard
-      (prebootInfo["VolumeUUID"] as? String)?.uppercased() == owner.target.prebootUUID,
-      let prebootMount = prebootInfo["MountPoint"] as? String, prebootMount.hasPrefix("/")
-    else {
-      throw RecoveryFailure(
-        message: "This installation’s Preboot volume couldn’t be read. macOS was not removed.")
-    }
-    let metadataDir = URL(fileURLWithPath: prebootMount, isDirectory: true)
-      .appendingPathComponent(owner.target.groupUUID + "/var/db", isDirectory: true)
+    // Use the same group, Data and Preboot bindings used by finalization.
+    let context = try RecoveryAccountInstaller.context(owner.target, writable: false)
     let expectedUUID = owner.generatedUID.uppercased()
     var missing = [String]()
     for name in MacOSRemoval.requiredPrebootFiles {
-      let path = metadataDir.appendingPathComponent(name)
+      if name == RecoveryDiskToken.fileName {
+        if !RecoveryDiskToken.matches(
+          database: context.database, metadata: context.metadata,
+          read: RecoveryAccountInstaller.readDiskToken)
+        {
+          missing.append(name)
+        }
+        continue
+      }
+      let path = context.metadata.appendingPathComponent(name)
       guard let bytes = try? RecoveryAccountInstaller.protectedRead(path, limit: 4 << 20),
         let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil)
       else {
@@ -178,10 +175,6 @@ extension RecoveryActions {
         }
       case "AllUsersInfo.plist", "CryptoUserInfo.plist":
         if !plistContainsUUID(plist, expectedUUID) { missing.append(name) }
-      case "secureaccesstoken.plist":
-        let dict = plist as? [String: Any]
-        let token = dict?["SecureAccessToken"] as? Data
-        if token?.isEmpty != false { missing.append(name) }
       default:
         break
       }
@@ -341,7 +334,7 @@ extension RecoveryActions {
           "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `aura remove-macos` again to check the disk, and save Window → Installer Log."
       )
     }
-    try finishWholeDiskRemoval(plan, journal: journal)
+    try finishWholeDiskRemoval(plan, journal: journal, bootMode: installation.bootMode)
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
@@ -373,12 +366,13 @@ extension RecoveryActions {
   }
 
   /// The record Linux reads, written only after the deletion verified.
-  private static func finishWholeDiskRemoval(_ plan: MacOSRemovalPlan, journal: [String: Any])
-    throws
-  {
+  private static func finishWholeDiskRemoval(
+    _ plan: MacOSRemovalPlan, journal: [String: Any], bootMode: BootMode
+  ) throws {
     try MacOSRemoval.verifyRemoved(plan, after: try readWholeDisk())
     try saveJSON(
-      MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+      MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
+      to: try esp().appendingPathComponent(claimRecordPath))
     var done = journal
     done["phase"] = "complete"
     try saveJournal(done)
@@ -414,7 +408,8 @@ extension RecoveryActions {
       return nil
     case .finish:
       try saveJSON(
-        MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+        MacOSRemoval.linuxRecord(journal, bootMode: installation.bootMode),
+        to: try esp().appendingPathComponent(claimRecordPath))
       var done = journal
       done["phase"] = "complete"
       try saveJournal(done)

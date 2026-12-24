@@ -20,14 +20,17 @@ enum RecoveryBranding {
 
   static let productName = AuroraDesign.Copy.productName(flavour)
 
-  /// The system being installed, as people know it ("Fedora Remix").
-  static let systemName: String =
+  /// The system being installed, as people know it ("Fedora Remix"). A
+  /// chooser title such as "Aurora, based on Debian testing" reads as the
+  /// startup name, "Aurora Debian Testing", on every page. Where the person
+  /// must pick the volume itself, the pages use `DestinationVolume.name`.
+  static let systemName: String = InstallConfiguration.systemDisplayName(
     previewDistribution
-    ?? configured { $0.distributionName }.flatMap {
-      InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
-    }
-    ?? (flavour == .aurora
-      ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour))
+      ?? configured { $0.distributionName }.flatMap {
+        InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
+      }
+      ?? (flavour == .aurora
+        ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour)))
 
   /// The channel pill, or nil on the stable channel.
   static let channel: String? = AuroraDesign.Copy.channelLabel(
@@ -53,12 +56,27 @@ enum RecoveryBranding {
     }
   }()
 
-  static func image(_ name: String) -> NSImage? {
-    guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+  static func image(_ name: String, subdirectory: String? = nil) -> NSImage? {
+    guard
+      let url = Bundle.main.url(
+        forResource: name, withExtension: "png", subdirectory: subdirectory),
       let image = NSImage(contentsOf: url)
     else { return nil }
     image.isTemplate = false
     return image
+  }
+
+  /// Distribution logo for the Complete screen when bundled in DistributionLogos/.
+  static func distributionMark(dark: Bool) -> NSImage? {
+    guard let logo = DistributionLogo.name(forSystem: systemName) else { return nil }
+    if dark,
+      let darkImg = image(logo + "-dark@2x", subdirectory: "DistributionLogos")
+        ?? image(logo + "-dark", subdirectory: "DistributionLogos")
+    {
+      return darkImg
+    }
+    return image(logo + "@2x", subdirectory: "DistributionLogos")
+      ?? image(logo, subdirectory: "DistributionLogos")
   }
 
   static let machine: (name: String, chip: String) = {
@@ -71,7 +89,8 @@ enum RecoveryBranding {
   private static var previewDistribution: String? {
     guard let id = previewValue("--preview-distro=") else { return nil }
     return [
-      "fedora": "Fedora Remix", "arch": "Arch Linux ARM", "nixos": "NixOS", "debian": "Debian",
+      "fedora": "Fedora Remix", "arch": "Arch Linux ARM", "nixos": "NixOS",
+      "debian": "Debian Testing",
       "omarchy": "Omarchy",
     ][id]
   }
