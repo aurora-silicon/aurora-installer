@@ -126,7 +126,7 @@ struct RecoveryHandoffView: View {
         .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
-        Button("Reset or Erase…", action: onReinstall)
+        Button(PlainLanguage.otherSystems, action: onReinstall)
           .auroraSecondaryButton()
           .disabled(busy)
       }

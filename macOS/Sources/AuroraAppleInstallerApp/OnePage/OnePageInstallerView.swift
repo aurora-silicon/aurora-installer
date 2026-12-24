@@ -248,9 +248,7 @@ struct OnePageInstallerView: View {
   }
 
   private var preservedReinstallAction: (() -> Void)? {
-    guard case .existingInstallRefused(let host) = session.phase,
-      host.existingInstalls.count == 1
-    else { return nil }
+    guard session.canShowExistingInstallOptions else { return nil }
     return { session.showExistingInstallOptions() }
   }
 

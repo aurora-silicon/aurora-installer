@@ -739,9 +739,15 @@
       await preparePlan(host: host)
     }
 
+    /// An installation that waits for its restart must not be the only thing
+    /// the app shows, however many installations are on the disk.
+    public var canShowExistingInstallOptions: Bool {
+      guard case .existingInstallRefused(let host) = phase else { return false }
+      return !host.existingInstalls.isEmpty
+    }
+
     public func showExistingInstallOptions() {
-      guard case .existingInstallRefused(let host) = phase,
-        !host.existingInstalls.isEmpty
+      guard canShowExistingInstallOptions, case .existingInstallRefused(let host) = phase
       else { return }
       recoveryAccount = nil
       if let partitions = partitionsPhase(for: host) { phase = partitions }

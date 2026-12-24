@@ -229,6 +229,9 @@
     public static let startOverFailed =
       "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
     public static let cancel = "Cancel"
+    /// From the restart page to the Partitions screen: install another
+    /// system, reset one or erase one.
+    public static let otherSystems = "Other Systems…"
     /// Puts a panel away and changes nothing.
     public static let hide = "Hide"
 

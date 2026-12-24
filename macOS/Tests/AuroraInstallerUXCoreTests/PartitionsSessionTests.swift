@@ -225,6 +225,19 @@
       await session.inspect()
       session.showExistingInstallOptions()
       XCTAssertEqual(partitions(session), layout)
+      // J413: a second installation on the disk took the way out away.
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace, supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "80 GB"),
+          ExistingInstallDisplay(sourceIdentifier: "disk0s4", sizeDescription: "48 GB"),
+        ],
+        diskLayout: layout)
+      await session.inspect()
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      session.showExistingInstallOptions()
+      XCTAssertEqual(partitions(session), layout)
+      XCTAssertFalse(session.canShowExistingInstallOptions)
     }
 
     func testAnUnsupportedOrBlockedMacNeverShowsPartitions() async {
