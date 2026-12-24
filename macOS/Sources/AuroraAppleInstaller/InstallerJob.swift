@@ -329,7 +329,10 @@
     /// have created partitions there. Nil for a finished one and for a Reset
     /// or boot loader update, whose space holds the person's own Linux.
     public var unfinishedInstallationSpace: Range<UInt64>? {
-      guard phase == .failed || phase == .interrupted, journalOffset == 0,
+      guard phase == .failed || phase == .interrupted, !journal.isEmpty,
+        // The helper answers with the offset its reply ends at, so this is a
+        // journal read from its start.
+        journalOffset == UInt64(journal.count),
         !NativeInstallAdmission.provesNoMutation(journal),
         let validated = try? AppleInstallerTrustCore().validateEngineTranscript(journal),
         validated.completion == nil, let approved = validated.plan,

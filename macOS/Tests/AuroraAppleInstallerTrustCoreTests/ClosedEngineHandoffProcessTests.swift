@@ -551,7 +551,7 @@
     func testOnlyAnUnfinishedFreshInstallationNamesItsSpaceForRemoval() throws {
       func space(
         _ kind: String, phase: InstallerJobPhase = .interrupted, started: Bool = true,
-        finished: Bool = false, offset: UInt64 = 0
+        finished: Bool = false, readFrom: UInt64 = 0
       ) -> Range<UInt64>? {
         let built = transcript(
           candidateKind: kind, metadataDigest: digest(Data("metadata".utf8)),
@@ -564,7 +564,8 @@
         return InstallerJobSnapshot(
           identifier: UUID(), bindingDigest: String(repeating: "a", count: 64),
           selection: AuroraInstallationSelection(), phase: phase, plan: nil, transcript: nil,
-          installConf: nil, failure: nil, journal: journal, journalOffset: offset,
+          installConf: nil, failure: nil, journal: journal,
+          journalOffset: readFrom + UInt64(journal.count),
           recoveryAttempt: nil, recoveryRetryAvailable: false, startOverAvailable: true
         ).unfinishedInstallationSpace
       }
@@ -575,10 +576,65 @@
       }
       XCTAssertNil(space("free", started: false), "Nothing was created yet.")
       XCTAssertNil(space("free", finished: true))
-      XCTAssertNil(space("free", offset: 1), "Only a whole journal counts.")
+      XCTAssertNil(space("free", readFrom: 1), "Only a journal read from its start counts.")
       // A Reset's space holds the person's own Linux.
       XCTAssertNil(space("reinstall"))
       XCTAssertNil(space("replace"))
+    }
+
+    /// The helper and the app together, with a journal on disk: after a restart
+    /// the app must learn which space the cut installation had.
+    func testAfterARestartTheHelpersAnswerNamesTheSpaceOfACutInstallation() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: root) }
+      let request = InstallerJobStartRequest(
+        ticket: try InstallerJobTicket(
+          bindingDigest: "sha256:" + String(repeating: "a", count: 64),
+          selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)),
+        operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: .dualBoot)
+          .serializedData)
+      let built = transcript(
+        candidateKind: "resize", metadataDigest: digest(Data("metadata".utf8)),
+        payloadDigest: digest(Data("payload".utf8)))
+      let packageURL = root.appendingPathComponent(
+        "imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: packageURL, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let first = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      XCTAssertTrue(try first.begin(request, initiatingUID: 501))
+      try first.admitted(
+        request.ticket.identifier,
+        package: ImportedEngineHandoffPackage(
+          packageURL: packageURL, manifestURL: packageURL, requestURL: packageURL,
+          identityURL: packageURL, metadataURL: packageURL, payloadURL: packageURL,
+          bindingDigest: request.ticket.bindingDigest, planDigest: built.planDigest,
+          deviceIdentifier: "apple,j413", storeIdentifier: "disk0"))
+      let event =
+        #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"\#(built.planDigest)","name":"apfs_preparation_started"}}"#
+        + "\n"
+      let journalURL = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: root, bindingDigest: request.ticket.bindingDigest))
+      try FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      XCTAssertTrue(
+        FileManager.default.createFile(
+          atPath: journalURL.path, contents: built.planning + Data(event.utf8),
+          attributes: [.posixPermissions: 0o600]))
+      let restarted = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let whole = try restarted.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(whole.phase, .interrupted)
+      XCTAssertEqual(whole.unfinishedInstallationSpace, 2000..<3000)
+      let rest = try restarted.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: whole.journalOffset),
+        initiatingUID: 501)
+      XCTAssertNil(rest.unfinishedInstallationSpace)
     }
 
     private func transcript(
