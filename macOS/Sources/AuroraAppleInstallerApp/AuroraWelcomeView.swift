@@ -425,6 +425,7 @@ struct AuroraWelcomeView: View {
   /// choice, the disk and the downloads alone.
   private func externalTile(_ link: ExternalTarget, index: Int) -> some View {
     let note = link.note(chip: device.chip)
+    let explanation = link.explanation(chip: device.chip)
     return SelectionCard(selected: false, label: link.target.shortTitle) {
       openURL(link.page)
     } content: {
@@ -445,7 +446,8 @@ struct AuroraWelcomeView: View {
       .frame(maxWidth: .infinity)
       .frame(height: Layout.tileHeight)
     }
-    .accessibilityValue(note)
+    .help(explanation)
+    .accessibilityValue(explanation)
     .accessibilityHint("Opens \(link.site) in your browser")
     .accessibilityAddTraits(.isLink)
     .focused($focusedTile, equals: index)

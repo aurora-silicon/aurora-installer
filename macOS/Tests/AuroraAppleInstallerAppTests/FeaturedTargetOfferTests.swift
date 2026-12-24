@@ -68,9 +68,13 @@
       for chip in listed {
         XCTAssertEqual(link.note(chip: chip), "Opens omarchy.org", chip ?? "unknown")
       }
-      for chip in [
-        "Apple M3 Ultra", "Apple M4", "Apple M4 Pro", "Apple M5", "Apple M6 Max", "Apple M10",
-      ] {
+      for chip in ["Apple M4", "Apple M4 Pro", "Apple M5", "Apple M6 Max"] {
+        XCTAssertEqual(link.note(chip: chip), "Choose the edge version", chip)
+        XCTAssertEqual(
+          link.explanation(chip: chip), "On this Mac, choose Omarchy’s edge version", chip)
+      }
+      XCTAssertEqual(link.explanation(chip: "Apple M2"), "Opens omarchy.org")
+      for chip in ["Apple M3 Ultra", "Apple M10", "Apple M40"] {
         XCTAssertEqual(link.note(chip: chip), "May not list this Mac yet", chip)
       }
     }

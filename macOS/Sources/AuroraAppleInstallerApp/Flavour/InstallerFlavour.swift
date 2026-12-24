@@ -129,16 +129,32 @@ struct ExternalTarget: Sendable, Identifiable {
   /// Chip names the page is known to list, and the ones to leave out again.
   let listedChips: [String]
   let unlistedChips: [String]
+  /// Chips that only the system's edge version supports.
+  let edgeChips: [String]
   var id: String { target.targetID }
 
   /// Their list changes without this app, so an unknown Mac is only told that
   /// it may be missing.
   func note(chip: String?) -> String {
-    guard let chip else { return "Opens \(site)" }
-    let listed =
-      listedChips.contains { chip == $0 || chip.hasPrefix($0 + " ") }
-      && !unlistedChips.contains(chip)
-    return listed ? "Opens \(site)" : "May not list this Mac yet"
+    guard let chip, !Self.names(listedChips, chip) || unlistedChips.contains(chip) else {
+      return "Opens \(site)"
+    }
+    return needsEdge(chip: chip) ? "Choose the edge version" : "May not list this Mac yet"
+  }
+
+  /// The note as a full sentence, for the tooltip and VoiceOver.
+  func explanation(chip: String?) -> String {
+    needsEdge(chip: chip)
+      ? "On this Mac, choose \(target.shortTitle)’s edge version" : note(chip: chip)
+  }
+
+  private func needsEdge(chip: String?) -> Bool {
+    chip.map { Self.names(edgeChips, $0) } ?? false
+  }
+
+  /// "Apple M4" also names the M4 Pro and Max, but not an M40.
+  private static func names(_ chips: [String], _ chip: String) -> Bool {
+    chips.contains { chip == $0 || chip.hasPrefix($0 + " ") }
   }
 }
 
@@ -358,7 +374,8 @@ extension InstallerFlavour {
       ExternalTarget(
         target: .omarchy, page: url("https://omarchy.org/#install"), site: "omarchy.org",
         listedChips: ["Apple M1", "Apple M2", "Apple M3", "Apple A18 Pro"],
-        unlistedChips: ["Apple M3 Ultra"])
+        unlistedChips: ["Apple M3 Ultra"],
+        edgeChips: ["Apple M4", "Apple M5", "Apple M6"])
     ],
     steps: [.choose, .space, .review, .install, .restart, .done],
     stepBar: [
