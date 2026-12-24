@@ -56,6 +56,30 @@
       }
     }
 
+    #if AURORA_CUSTOM_CAPACITY_POLICY
+      func testCustomCapacityPolicyRetainsPreferredAPFSMinimum() throws {
+        let vector = try XCTUnwrap(vectors().first)
+        let device = try XCTUnwrap(vector["device"] as? String)
+        let metadata = try decode(NativeInstallationMetadata.self, vector["metadata"]!)
+        let hardware = try decode(NativeInspectionHardware.self, vector["hardware"]!)
+        let snapshot = try decode(RemovalSnapshot.self, vector["snapshot"]!)
+        let containers = try decode([NativeContainerFacts].self, vector["containers"]!)
+        let facts = try XCTUnwrap(containers.first)
+        let policy = try NativeInspectionPolicy.sealed()
+        let stub = try policy.stubBytes(device, hardware: hardware, metadata: metadata)
+        let transcript = try NativeDiskInventory.transcript(
+          device: device, snapshot: snapshot, containers: containers,
+          metadata: metadata, stubBytes: stub)
+        let inventory = try XCTUnwrap(
+          AppleInstallerTrustCore().validateEngineTranscript(transcript).inventory)
+        let resize = try XCTUnwrap(inventory.candidates.first { $0.kind == "resize" })
+        XCTAssertEqual(NativeDiskInventory.macOSReserveBytes, 0)
+        XCTAssertEqual(try NativeDiskInventory.usedMinimum(facts), facts.capacity - facts.free)
+        XCTAssertGreaterThan(facts.preferredMinimum, facts.capacity - facts.free)
+        XCTAssertEqual(resize.minimumContainerBytes, facts.preferredMinimum)
+      }
+    #endif
+
     private func first() throws -> (
       host: AppleSiliconHostInspection, hardware: NativeInspectionHardware,
       disk: NativeCollectedDisk, expected: ValidatedEngineTranscript

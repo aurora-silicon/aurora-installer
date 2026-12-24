@@ -5,6 +5,33 @@ import XCTest
 final class InstallerAllocationRecommendationTests: XCTestCase {
   private let gib: UInt64 = 1_073_741_824
 
+  #if AURORA_CUSTOM_CAPACITY_POLICY
+    func testCustomCapacityPolicyKeepsHandoffAndFreshBounds() throws {
+      let resize = candidate(
+        kind: "resize", source: "disk0s2", length: 300 * gib,
+        minimumInstall: 64 * gib, minimumContainer: 200 * gib)
+      let recommendation = try InstallerAllocationRecommendation(
+        inventory: inventory([resize]), targetBytes: 300 * gib, reservedBytes: 10 * gib)
+      XCTAssertEqual(recommendation.maximumBytes, 90 * gib)
+      XCTAssertEqual(recommendation.requestedLengthBytes, 90 * gib)
+      let staged = try MacOSStagingAdmission.admit(
+        recommendation, macOSStoreIdentifier: "disk0s2", macOSFreeBytes: 100 * gib,
+        outstandingDownloadBytes: 5 * gib, stagingBytes: 20 * gib)
+      XCTAssertEqual(staged.maximumBytes, 75 * gib)
+      XCTAssertThrowsError(
+        try MacOSStagingAdmission.admit(
+          recommendation, macOSStoreIdentifier: "disk0s2", macOSFreeBytes: 80 * gib,
+          outstandingDownloadBytes: 5 * gib, stagingBytes: 20 * gib))
+      let fresh = candidate(
+        kind: "resize", source: "disk0s2", length: 300 * gib,
+        minimumInstall: 64 * gib, minimumContainer: 211 * gib)
+      XCTAssertThrowsError(
+        try NativePlanRequest(
+          inventory: inventory([fresh]), candidate: fresh,
+          requestedLengthBytes: recommendation.requestedLengthBytes))
+    }
+  #endif
+
   func testShortfallIncludesReserveAndStagingDeficits() {
     for (container, reserve, expected): (UInt64, UInt64, UInt64) in [
       (208, 10, 50), (198, 10, 40), (200, 10, 42),

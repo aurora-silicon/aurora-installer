@@ -155,7 +155,7 @@
         return Self(
           version: stubOverride.version, sourceURL: url,
           stubBytes: try NativeInspectionPolicy.Version.atLeast(stubOverride.version, "26.0")
-            ? 5_999_951_872 : 2_499_805_184,
+            ? NativeInspectionPolicy.modernStubBytes : 2_499_805_184,
           expectedBuild: stubOverride.build,
           cautions: [
             "\(stubOverride.title) is an unqualified build from Apple's catalog: its boot "
@@ -297,7 +297,7 @@
       return Self(
         version: selected.version, sourceURL: url,
         stubBytes: try NativeInspectionPolicy.Version.atLeast(selected.version, "26.0")
-          ? 5_999_951_872 : 2_499_805_184,
+          ? NativeInspectionPolicy.modernStubBytes : 2_499_805_184,
         pin: selected.pin, cautions: cautions)
     }
 

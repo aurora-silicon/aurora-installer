@@ -306,7 +306,50 @@ public struct VerifiedArtifactStager: Sendable {
       && bundledSource(for: artifact) == nil
   }
 
+  // Keep a separate, digest-addressed archive beyond the staging directory's lifetime.
+  private func archiveURL(for artifact: PinnedInstallerArtifact) -> URL? {
+    #if AURORA_KEEP_IMAGES
+      guard artifact.role == "payload", !requiresBundledArtifacts else { return nil }
+      let home =
+        geteuid() == 0
+        ? URL(fileURLWithPath: "/var/root") : FileManager.default.homeDirectoryForCurrentUser
+      return home.appendingPathComponent("Downloads/Aurora-Images", isDirectory: true)
+        .appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)), isDirectory: true)
+        .appendingPathComponent(artifact.fileName)
+    #else
+      return nil
+    #endif
+  }
+
+  private func retainVerifiedImage(_ staged: StagedInstallerArtifact) throws {
+    guard let target = archiveURL(for: staged.artifact) else { return }
+    let manager = FileManager.default
+    if manager.fileExists(atPath: target.path) {
+      try verify(staged.artifact, at: target)
+      return
+    }
+    let parent = target.deletingLastPathComponent()
+    try manager.createDirectory(
+      at: parent, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let temporary = parent.appendingPathComponent(UUID().uuidString + ".partial")
+    defer { try? manager.removeItem(at: temporary) }
+    try manager.copyItem(at: staged.fileURL, to: temporary)
+    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+    try verify(staged.artifact, at: temporary)
+    do {
+      try manager.moveItem(at: temporary, to: target)
+    } catch {
+      guard matches(staged.artifact, at: target) else { throw error }
+    }
+    InstallerLog.progress("Archived verified image: " + target.path)
+  }
+
   private func localSource(for artifact: PinnedInstallerArtifact) -> URL? {
+    if let saved = archiveURL(for: artifact), FileManager.default.fileExists(atPath: saved.path) {
+      return saved
+    }
+
     guard let directory = localPayloadDirectory,
       artifact.role == "payload" || artifact.role == "metadata"
     else { return nil }
@@ -327,17 +370,15 @@ public struct VerifiedArtifactStager: Sendable {
     in stagingDirectory: URL,
     progress: ArtifactStagingProgressHandler? = nil
   ) async throws -> StagedInstallerArtifact {
-    guard let log = InstallerDownloadLog.begin(artifact) else {
-      return try await stage(artifact, in: stagingDirectory, progress: progress, log: nil)
-    }
+    let log = InstallerDownloadLog.begin(artifact)
     do {
       let staged = try await stage(
-        artifact, in: stagingDirectory, progress: log.observing(progress), log: log)
-      // A reused or bundled file has already said so; this ends a download.
-      log.verified()
+        artifact, in: stagingDirectory, progress: log?.observing(progress) ?? progress, log: log)
+      try retainVerifiedImage(staged)
+      log?.verified()
       return staged
     } catch {
-      log.failed(error)
+      log?.failed(error)
       throw error
     }
   }

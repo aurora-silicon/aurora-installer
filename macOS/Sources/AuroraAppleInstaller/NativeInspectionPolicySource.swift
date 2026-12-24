@@ -28,7 +28,7 @@
                   "copy_installer_data": true,
                   "format": "fat",
                   "name": "EFI",
-                  "size": "524288000B",
+                  "size": "536870912B",
                   "source": "esp",
                   "type": "EFI",
                   "volume_id": "0x4f4d5801"
@@ -36,14 +36,14 @@
                 {
                   "image": "boot.img",
                   "name": "Boot",
-                  "size": "2147483648B",
+                  "size": "1073741824B",
                   "type": "Linux"
                 },
                 {
                   "expand": true,
                   "image": "root.img",
                   "name": "Root",
-                  "size": "34359738368B",
+                  "size": "32739688448B",
                   "type": "Linux"
                 }
               ],

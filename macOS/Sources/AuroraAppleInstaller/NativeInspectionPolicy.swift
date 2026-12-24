@@ -258,6 +258,12 @@
   }
 
   struct NativeInspectionPolicy: Decodable, Sendable {
+    #if AURORA_COMPACT_STUB
+      static let modernStubBytes: UInt64 = 4_499_439_616
+    #else
+      static let modernStubBytes: UInt64 = 5_999_951_872
+    #endif
+
     struct Device: Decodable, Sendable {
       /// Hardware minimum: the oldest macOS that can boot this board.
       let minimum: String
@@ -364,7 +370,7 @@
       metadata: NativeInstallationMetadata, stubOverride: StubOverrideChoice? = nil
     ) throws -> UInt64 {
       let small: UInt64 = 2_499_805_184
-      let large: UInt64 = 5_999_951_872
+      let large: UInt64 = NativeInspectionPolicy.modernStubBytes
       let model = String(identifier.dropFirst(6))
       guard let chip = chipMinimum[String(hardware.chipID)],
         let device = devices[model]
