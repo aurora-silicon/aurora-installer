@@ -97,6 +97,11 @@ VERIFY_WAIT = 150
 FAILED = ("Dongle setup failed", "brcmf_fw_crashed", "firmware: failed to load brcm/brcmfmac",
           "brcmf_pcie_download_fw_nvram: FW failed to initialize", "brcmf_pcie_setup: Dongle setup")
 UP = re.compile(r"brcmf_c_preinit_dcmds: Firmware: (\S+) wl0: (.*?) version (\S+)")
+# Boots a change may go without Wi-Fi associating before it is put back, when
+# nothing else is wrong: no known network in range looks the same.
+LINK_BOOTS = 3
+# A driver's own report that it tried to associate and could not.
+CONNECT_FAILED = re.compile(r"mt7932-fullmac .*CONNECT_FAILED")
 
 
 class Refused(Exception):
@@ -1785,7 +1790,8 @@ def staged_this_boot(pending):
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
            unpacked_sha=unpacked, swap=exchange, state_dir=None, probe=None):
     """The first boot after a change: did the drivers come up with the new
-    firmware? "ok", "reverted" or "waiting" (still the boot that changed it)."""
+    firmware? "ok", "reverted" or "waiting" (still the boot that changed it,
+    or only Wi-Fi has not associated yet: LINK_BOOTS boots have to agree)."""
     pend = state.get("pending") or {}
     if not pend:
         return "ok"
@@ -1818,6 +1824,15 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         state["esp_wifi"] = esp_wifi_digest(esp)
         write_state(state, state_dir)
         return "ok"
+    unlinked = pend.get("unlinked", 0) + 1
+    if got == expect and not bad and all(x.startswith("link:") for x in down) \
+            and not CONNECT_FAILED.search(text) and unlinked < LINK_BOOTS:
+        # boot_id: this boot is counted; a second run in it changes nothing.
+        pend.update(unlinked=unlinked, boot_id=boot_id())
+        write_state(state, state_dir)
+        out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
+            f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
+        return "waiting"
     why = (f"the kernel reported '{bad}'" if bad else
            "the unpacked firmware is not the one put on the ESP" if got != expect else
            f"{', '.join(down)} did not come up within {wait} s")
