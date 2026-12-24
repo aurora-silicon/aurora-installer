@@ -500,8 +500,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      engineFailure =
-        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+      engineFailure = PlainLanguage.diskCheckFailure(error)
     }
     if let engineFailure {
       InstallerLog.error(engineFailure)
