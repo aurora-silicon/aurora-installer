@@ -46,6 +46,15 @@
       }
       let strandsNothing = holdsAllLinux(
         members, disk: disk, deferPermissionDenied: deferPermissionDenied)
+      // The row brings its own startup volume, so its EFI partition is that
+      // one's. A kept startup volume that never got a boot object can't start
+      // from it, and must not hold back every other installation.
+      let hasOwnStub = members.contains { part in
+        part.type == "Apple_APFS"
+          && disk.containers.contains {
+            $0.storeUUID == part.uuid && $0.systems.contains(where: \.stub)
+          }
+      }
       for part in parts
       where part.type == "Apple_APFS" && !erased.contains(part.uuid)
         && part.uuid != snapshot.macOSStoreUUID
@@ -60,6 +69,7 @@
           guard let boot = system.bootPartitions else {
             if deferPermissionDenied, system.bootPartitionsPermissionDenied == true { continue }
             if strandsNothing { continue }
+            if hasOwnStub, system.bootObjectMissing == true { continue }
             return unknown("“\(system.label)”")
           }
           if let part = members.first(where: { $0.type == "EFI" && boot.contains($0.uuid) }) {

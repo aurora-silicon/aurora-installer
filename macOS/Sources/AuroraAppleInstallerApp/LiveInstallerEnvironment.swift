@@ -123,7 +123,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var currentStubOverride: StubOverrideChoice? { lock.withLock { stubOverride } }
 
   private var inspector: any NativeInstallerInspecting {
-    injectedInspector ?? NativeInstallerInspector(stubOverride: currentStubOverride)
+    injectedInspector
+      ?? NativeInstallerInspector(
+        stubOverride: currentStubOverride,
+        firstLookImageBytes: selection.distribution == .omarchy
+          ? nil : NativeInstallerInspector.smallestImageBytes)
   }
 
   private func stagingEstimate(_ device: String, _ metadata: StagedInstallerArtifact) async throws

@@ -87,6 +87,16 @@
   final class DiskLayoutDisplayTests: XCTestCase {
     private let gb = LayoutFixture.gb
 
+    func testASecondCopyIsntCalledSetUpOutsideThisApp() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      disk.add(.linux, "Aurora Fedora Remix 2", 19 * gb)
+      disk.add(.linux, "Fedora Linux 2", 19 * gb)
+      let rows = disk.display().rows
+      XCTAssertEqual(rows[1].detail, "19 GB")
+      XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
+    }
+
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {
       let layout = LayoutFixture.mixed().display()
       XCTAssertEqual(

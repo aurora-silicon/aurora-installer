@@ -111,6 +111,54 @@
       XCTAssertEqual(untouched.startOverCount, 0)
     }
 
+    /// J413: the helper could continue the job, and that hid the only way to
+    /// remove what it had left.
+    func testRemovalIsOfferedBesideTryAgain() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let left = try XCTUnwrap(layout.rows.first { $0.name == "Aurora Alarm" }?.eraseTarget)
+      let environment = self.environment(layout)
+      environment.pendingInstallation = true
+      environment.pendingRecoveryFailure = .engineFailed(
+        EngineFailureNotice(
+          reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: false,
+          summary: "This disk still holds an earlier install of this release."))
+      environment.startOverAvailable = true
+      environment.unfinishedSpace = left.offsetBytes..<(left.offsetBytes + left.bytes)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      environment.pendingRecoveryFailure = nil
+      XCTAssertTrue(session.canRemoveUnfinishedInstallation)
+      guard case .failed(let failure) = session.phase else {
+        return XCTFail("Expected the failure page")
+      }
+      XCTAssertFalse(failure.retryRecoveryAvailable)
+      let target = await session.removeUnfinishedInstallation()
+      XCTAssertEqual(target, left)
+    }
+
+    /// J413: another installation still waited for its last step in Recovery,
+    /// and its page came instead of the list with what the cut one had left.
+    func testRemovalOpensTheReviewBesideAnInstallationThatWaitsForRecovery() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let left = try XCTUnwrap(layout.rows.first { $0.name == "Aurora Alarm" }?.eraseTarget)
+      let environment = self.environment(layout)
+      environment.hasCompletedInstallation = true
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.startOverAvailable = true
+      environment.unfinishedSpace = left.offsetBytes..<(left.offsetBytes + left.bytes)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      environment.resumeError = nil
+      let target = await session.removeUnfinishedInstallation()
+      XCTAssertEqual(target, left)
+      XCTAssertEqual(partitions(session), layout)
+      XCTAssertNil(session.recoveryAccount)
+      // The waiting installation still comes first the next time.
+      await session.inspect()
+      XCTAssertNotNil(session.recoveryAccount?.target)
+    }
+
     func testOnlyTheScreensOwnOptionsAndResettableRowsAreAccepted() async {
       let environment = environment(LayoutFixture.mixed().display())
       let session = InstallerSession(environment: environment)
@@ -200,6 +248,19 @@
       await session.inspect()
       session.showExistingInstallOptions()
       XCTAssertEqual(partitions(session), layout)
+      // J413: a second installation on the disk took the way out away.
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace, supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "80 GB"),
+          ExistingInstallDisplay(sourceIdentifier: "disk0s4", sizeDescription: "48 GB"),
+        ],
+        diskLayout: layout)
+      await session.inspect()
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      session.showExistingInstallOptions()
+      XCTAssertEqual(partitions(session), layout)
+      XCTAssertFalse(session.canShowExistingInstallOptions)
     }
 
     func testAnUnsupportedOrBlockedMacNeverShowsPartitions() async {

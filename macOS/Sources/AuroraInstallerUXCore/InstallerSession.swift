@@ -340,10 +340,11 @@
         && credentialSheet.context == nil
     }
 
-    /// The unfinished installation can't continue, and may have left
-    /// partitions that the installer can find again.
+    /// The unfinished installation may have left partitions that the installer
+    /// can find again. Offered beside Try again too: Start over alone would
+    /// leave them on the disk without a word.
     public var canRemoveUnfinishedInstallation: Bool {
-      canStartOver && unfinishedSpace != nil && !recoveryRetryAvailable
+      canStartOver && unfinishedSpace != nil
     }
 
     /// Starts over, reads the disk again and returns what the unfinished
@@ -355,6 +356,13 @@
       guard canRemoveUnfinishedInstallation, let space = unfinishedSpace, await startOver()
       else { return nil }
       await inspect()
+      // Another installation may still wait for its last step in Recovery. Its
+      // page would hide the partitions this one left.
+      if case .existingInstallRefused(let host) = phase, let partitions = partitionsPhase(for: host)
+      {
+        recoveryAccount = nil
+        phase = partitions
+      }
       guard case .partitions(_, let layout) = phase else { return nil }
       return layout.unfinishedInstallation(in: space)
     }
@@ -738,9 +746,15 @@
       await preparePlan(host: host)
     }
 
+    /// An installation that waits for its restart must not be the only thing
+    /// the app shows, however many installations are on the disk.
+    public var canShowExistingInstallOptions: Bool {
+      guard case .existingInstallRefused(let host) = phase else { return false }
+      return !host.existingInstalls.isEmpty
+    }
+
     public func showExistingInstallOptions() {
-      guard case .existingInstallRefused(let host) = phase,
-        !host.existingInstalls.isEmpty
+      guard canShowExistingInstallOptions, case .existingInstallRefused(let host) = phase
       else { return }
       recoveryAccount = nil
       if let partitions = partitionsPhase(for: host) { phase = partitions }

@@ -248,9 +248,7 @@ struct OnePageInstallerView: View {
   }
 
   private var preservedReinstallAction: (() -> Void)? {
-    guard case .existingInstallRefused(let host) = session.phase,
-      host.existingInstalls.count == 1
-    else { return nil }
+    guard session.canShowExistingInstallOptions else { return nil }
     return { session.showExistingInstallOptions() }
   }
 
@@ -837,20 +835,16 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.checkAgain) { Task { await recheck() } }
           .auroraSecondaryButton()
       }
-      if session.canStartOver {
+      if session.canRemoveUnfinishedInstallation, failure.retryRecoveryAvailable {
+        removeUnfinishedButton.auroraSecondaryButton()
+      } else if session.canStartOver, !session.canRemoveUnfinishedInstallation {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if session.canRemoveUnfinishedInstallation {
-        Button(PlainLanguage.removeUnfinished) {
-          Task {
-            if let target = await session.removeUnfinishedInstallation() {
-              onEraseInstallation(target)
-            }
-          }
-        }
-        .auroraPrimaryButton()
-        .keyboardShortcut(.defaultAction)
+      if session.canRemoveUnfinishedInstallation, !failure.retryRecoveryAvailable {
+        removeUnfinishedButton
+          .auroraPrimaryButton()
+          .keyboardShortcut(.defaultAction)
       } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
           session.presentResumeHelperCredentials()
@@ -1039,6 +1033,17 @@ struct OnePageInstallerView: View {
     }
     return ExistingInstallationContent(
       partial: !host.existingInstalls.isEmpty && host.existingInstalls.allSatisfy(\.partial))
+  }
+
+  /// Starts over and opens the Erase review for what this attempt left.
+  private var removeUnfinishedButton: some View {
+    Button(PlainLanguage.removeUnfinished) {
+      Task {
+        if let target = await session.removeUnfinishedInstallation() {
+          onEraseInstallation(target)
+        }
+      }
+    }
   }
 
   /// The review's primary button for this plan.
