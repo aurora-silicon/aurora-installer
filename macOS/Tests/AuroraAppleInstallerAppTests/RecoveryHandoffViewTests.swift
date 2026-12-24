@@ -18,6 +18,16 @@
       XCTAssertTrue(note.contains("Startup Options"))
     }
 
+    func testTheDialogSaysWhatAShortPressDoes() {
+      let lines = RecoveryHandoffView.Copy.dialogBody(pick: "Aurora").split(separator: "\n")
+      XCTAssertEqual(lines.first, "Once it’s off, hold the power button, then pick Aurora.")
+      XCTAssertEqual(lines.count, 2)
+      XCTAssertTrue(lines[1].contains("short press"))
+      XCTAssertTrue(lines[1].contains("Don’t reinstall"))
+      XCTAssertTrue(
+        RecoveryHandoffView.Copy.steps(pick: "Aurora")[1].contains("don’t just press it"))
+    }
+
     func testResolvedPickNameKeepsActualAuroraTargetVolume() {
       XCTAssertEqual(
         RecoveryHandoffView.resolvedPickName(

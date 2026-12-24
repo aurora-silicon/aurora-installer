@@ -105,7 +105,7 @@ struct RecoveryHandoffView: View {
     static func steps(pick name: String) -> [String] {
       [
         "Shut down with the button below.",
-        "Hold the power button until you see “Loading startup options”.",
+        "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
@@ -127,8 +127,10 @@ struct RecoveryHandoffView: View {
           "Use a macOS administrator account. Your password lets the installer choose \(name) as the startup disk. Then your Mac shuts down.",
         action: "Shut Down")
     }
+    /// The new system is already the startup disk, but can't start before its
+    /// step in Recovery: a short press ends on Apple's reinstall screen.
     static func dialogBody(pick name: String) -> String {
-      "Once it’s off, hold the power button, then pick \(name)."
+      "Once it’s off, hold the power button, then pick \(name).\nA short press shows “macOS needs to be reinstalled”. Don’t reinstall: hold the button instead."
     }
   }
 
