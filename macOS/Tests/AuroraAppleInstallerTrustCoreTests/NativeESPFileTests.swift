@@ -160,12 +160,12 @@
     func testHandoffReadsLargeUKIsOnlyFromTheMountedESP() throws {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "uki-readback-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: root) }
       let tree = try NativeHandoffFileTree(
         root, protected: false, volumeRoot: true, volumeDevice: "fixture",
         verifyMount: { _, _, _ in })
       let ordinary = try NativeHandoffFileTree(root, protected: false)
-      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       try Data([2]).write(to: root.appendingPathComponent("other.efi"))
       let size = (64 << 20) + 1
       for path in [
