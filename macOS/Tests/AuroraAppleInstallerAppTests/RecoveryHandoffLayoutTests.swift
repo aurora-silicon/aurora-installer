@@ -2,6 +2,7 @@
   import AppKit
   import SwiftUI
   import XCTest
+  import AuroraAppleInstallerTrustCore
   @testable import AuroraAppleInstallerApp
 
   /// The "One restart to finish" page at the window's minimum, default and a
@@ -21,11 +22,28 @@
       "Aurora, based on Debian testing (236 GB · ID 1B7DC7DF)",
     ]
 
+    func testAnotherStartupDiskAsksForThePassword() {
+      typealias Copy = RecoveryHandoffView.Copy
+      let name = "Aurora Debian Testing"
+      XCTAssertTrue(Copy.needsStartupDisk(RecoveryStartupDiskRefusal.summary))
+      XCTAssertTrue(
+        Copy.failure(RecoveryStartupDiskRefusal.summary, pick: name).contains("chooses \(name)"))
+      XCTAssertTrue(Copy.startupDisk(pick: name).description.contains("choose \(name) as"))
+      for other in [
+        nil, "Couldn’t verify the selected startup disk.", RecoveryStartupDiskRefusal.notChanged,
+      ] {
+        XCTAssertFalse(Copy.needsStartupDisk(other))
+        XCTAssertTrue(Copy.failure(other, pick: name).contains("needs a fix first"))
+      }
+    }
+
     @MainActor private final class FrameBox {
       var frames: [String: CGRect] = [:]
     }
 
-    private func layout(_ size: CGSize, name: String) -> [String: CGRect] {
+    private func layout(
+      _ size: CGSize, name: String, dialog: Bool = true
+    ) -> [String: CGRect] {
       let window = NSWindow(
         contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
         backing: .buffered, defer: false)
@@ -34,7 +52,8 @@
       let hosting = NSHostingView(
         rootView: RecoveryHandoffView(
           volumeName: name, device: .simulation,
-          onLayoutFrame: { id, frame in box.frames[id] = frame }
+          onLayoutFrame: { id, frame in box.frames[id] = frame },
+          showingShutdownConfirmation: dialog
         )
         .frame(width: size.width, height: size.height))
       hosting.sizingOptions = []
@@ -46,6 +65,12 @@
       }
       window.orderOut(nil)
       return box.frames
+    }
+
+    func testTheDialogWaitsForShutDown() {
+      let frames = layout(Self.sizes[1], name: Self.names[0], dialog: false)
+      XCTAssertNotNil(frames["handoff-steps"])
+      XCTAssertNil(frames["handoff-dialog"])
     }
 
     func testDialogSitsLowUnderTheArtAndTheSteps() throws {

@@ -302,10 +302,6 @@ def macos_problem(vols):
     return None
 
 
-def holds_macos(vols):
-    return looks_like_macos(vols) and macos_problem(vols) is None
-
-
 def classify(gpt, chosen, inspect=None):
     """The same rule as Recovery's MacOSRemoval: Apple's iSC first, System
     Recovery last, this installation's container found by its volume group,
@@ -1095,7 +1091,7 @@ def disk_io(disk):
     return FileIO(disk)
 
 
-def gpt_edit(disk, gpt, ops, check_kernel=True, before_store=None):
+def gpt_edit(disk, gpt, ops, before_store=None):
     """One edit of the table (gpt_apply), written to both copies, read back
     and compared: both copies must hold exactly the planned entry array and
     keep the header fields. Returns the new table as read_gpt sees it."""
@@ -1277,6 +1273,26 @@ def kernel_node(disk, nr):
         except OSError:
             pass
     return None
+
+
+@contextlib.contextmanager
+def reservation_locked(run_dir):
+    """Serialize consuming an EFI reservation with retiring it in aurora-restore.
+
+    The GPT lock alone leaves a window between reading removed.json and the
+    first edit. Keep this lock for the operation, including any confirmation.
+    It stays on tmpfs when the EFI partition or root moves.
+    """
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("Another whole-disk operation is running. Wait for it to finish.") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -3223,11 +3239,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         require_enabled()
-        if a.cmd == "initramfs":
-            return cmd_initramfs(a)
-        if a.cmd == "claim" and a.grow_luks:
-            return cmd_claim(a)
-        return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
+        if a.cmd in ("plan", "thaw"):
+            return {"plan": cmd_plan, "thaw": cmd_thaw}[a.cmd](a)
+        # Finishing a LUKS grow is already serialized under disk_locked and
+        # requires the grow record, which always prevents retirement.
+        lock = contextlib.nullcontext() if a.dry_run or (a.cmd == "claim" and a.grow_luks) \
+            else reservation_locked(a.run_dir)
+        with lock:
+            return {"initramfs": cmd_initramfs, "move": cmd_move, "claim": cmd_claim}[a.cmd](a)
     except NotReady as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 5 if a.cmd == "initramfs" else 2

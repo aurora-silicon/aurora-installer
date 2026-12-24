@@ -123,7 +123,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var currentStubOverride: StubOverrideChoice? { lock.withLock { stubOverride } }
 
   private var inspector: any NativeInstallerInspecting {
-    injectedInspector ?? NativeInstallerInspector(stubOverride: currentStubOverride)
+    injectedInspector
+      ?? NativeInstallerInspector(
+        stubOverride: currentStubOverride,
+        firstLookImageBytes: selection.distribution == .omarchy
+          ? nil : NativeInstallerInspector.smallestImageBytes)
   }
 
   private func stagingEstimate(_ device: String, _ metadata: StagedInstallerArtifact) async throws
@@ -142,6 +146,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   private func loadConfiguration() throws -> InstallerReleaseConfiguration {
     try Self.releaseConfiguration(for: selection)
+  }
+
+  /// How to reach the helper. Every profile names the same one, so a saved
+  /// installation of a system this app no longer carries can still be looked
+  /// up, finished or set aside. Never a source for a catalog or a download.
+  static func helperConfiguration(
+    for selection: AuroraInstallationSelection,
+    resources: URL? = Bundle.main.resourceURL
+  ) throws -> InstallerReleaseConfiguration {
+    do {
+      return try releaseConfiguration(for: selection, resources: resources)
+    } catch AuroraProfileError.unavailable(let summary) {
+      guard selection.distribution.descriptor?.availability == .hidden else {
+        throw AuroraProfileError.unavailable(summary)
+      }
+      return try releaseConfiguration(for: AuroraInstallationSelection(), resources: resources)
+    }
   }
 
   /// Every profile has its own descriptor, so its own signed catalog on each
@@ -380,7 +401,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   private func accountClient() throws -> AuthenticatedEngineXPCSubmitter {
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     return try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
@@ -406,8 +427,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       action: "prepare", ticket: ticket, username: username, password: password)
   }
 
-  func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
-    try await accountClient().recoveryAccount(action: "handoff", ticket: ticket)
+  func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+    async throws -> RecoveryAccountReply
+  {
+    let client = try accountClient()
+    guard let choosingStartupDisk else {
+      return try await client.recoveryAccount(action: "handoff", ticket: ticket)
+    }
+    return try await client.recoveryHandoff(
+      ticket: ticket, choosingStartupDisk: choosingStartupDisk)
   }
 
   func finalizeRecoveryAccount(ticket: String, password: Data) async throws -> RecoveryAccountReply
@@ -496,8 +524,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      engineFailure =
-        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+      engineFailure = PlainLanguage.diskCheckFailure(error)
     }
     if let engineFailure {
       InstallerLog.error(engineFailure)
@@ -1281,7 +1308,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,
@@ -1322,7 +1349,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func pendingInstallationOptions() async -> InstallerPendingOptions {
     guard let store = try? Self.pendingJobStore(), let hint = try? store.load(),
-      hint.ticket.selection == selection, let configuration = try? loadConfiguration(),
+      hint.ticket.selection == selection,
+      let configuration = try? Self.helperConfiguration(for: selection),
       let client = try? AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
         helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
@@ -1339,7 +1367,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       let retryAvailable =
         snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true,
+        unfinishedSpace: snapshot.unfinishedInstallationSpace)
     } catch let error as InstallerJobError where error == .unavailable {
       // The helper answered and keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
@@ -1353,7 +1382,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
@@ -1390,7 +1419,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,

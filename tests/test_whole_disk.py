@@ -83,7 +83,9 @@ class StartupMarkers(unittest.TestCase):
             for marked in (False, True):
                 with open(image, "wb") as f:
                     f.write(fx.container(fx.MAC_VOLUMES, startup_marker=marked))
-                self.assertEqual(wd.holds_macos(wd.container_info(image)), not marked)
+                vols = wd.container_info(image)
+                self.assertEqual(wd.looks_like_macos(vols), not marked)
+                self.assertIsNone(wd.macos_problem(vols))
             # Damage the fs tree without touching the container or volume roles.
             with open(image, "r+b") as f:
                 f.seek(-1, os.SEEK_END)
@@ -848,6 +850,7 @@ class Initramfs(unittest.TestCase):
 
         patches = mock.patch.multiple(
             wd, read_chosen=lambda path: fixture.chosen, read_gpt=lambda disk: self.gpt,
+            RUN_DIR=os.path.join(self.temp.name, "run"),
             container_info=fixture.inspect, esp_mounted=esp_mount,
             disk_locked=lambda disk: contextlib.nullcontext(),
             exclusive=lambda *args: contextlib.nullcontext(), gpt_edit=edit, Direct=direct,
@@ -2027,8 +2030,8 @@ class InitramfsHelpers(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(wd, "REMOVE_MACOS_ENABLED", True), \
                 mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(wd.main(["initramfs"]), 5)
+                tempfile.TemporaryDirectory() as run_dir, contextlib.redirect_stderr(err):
+            self.assertEqual(wd.main(["--run-dir", run_dir, "initramfs"]), 5)
         self.assertIn("not visible", err.getvalue())
 
     def test_root_format_refusals_are_explicitly_fallback_eligible(self):
