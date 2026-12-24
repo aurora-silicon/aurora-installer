@@ -157,6 +157,10 @@
   "14dabb53fdb6c77bb1a34dcd185def7fb4d0a552": {
    "bytes": 819200,
    "evidence": "aura 1.0.0b23-91-g14dabb53 (14dabb53) built 2026-12-23 by track-aura workflow (run 51332154707) with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Ubuntu clang version 18.1.3 (1ubuntu1); rustc 1.100.1 (20ddd0171 2026-11-25)); build/aura.bin sha256 04c729fc25aecb0f4b745a773454fce8b4c2115462d372a88a37e18fec45af59, marker 1.0.0b23-91-g14dabb53"
+  },
+  "98ecd32970f85de60d4f9ec28abf45be482ca7ba": {
+   "bytes": 819200,
+   "evidence": "aura 1.0.0b23-97-g98ecd329 (98ecd329) built 2026-12-24 by track-aura workflow (run 51586372332) with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Ubuntu clang version 18.1.3 (1ubuntu1); rustc 1.100.1 (20ddd0171 2026-11-25)); build/aura.bin sha256 93c5a8807ee2d5b20a35433d9a014af92c81052407318e3be6b71fe2d459a329, marker 1.0.0b23-97-g98ecd329"
   }
  },
  "pinned_stage1_bytes_note": "The raw Stage 1 size of a pinned aura commit, measured from a build, so the iBoot size limits apply to the pin before its payloads exist. Ignored for any other commit.",
