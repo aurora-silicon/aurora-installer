@@ -221,7 +221,7 @@
       } catch {
         try Task.checkCancellation()
         InstallerLog.record(
-          .info,
+          .progress,
           "Couldn’t compare this release’s IDs before the download (\(error)); they are compared after it"
         )
         return
