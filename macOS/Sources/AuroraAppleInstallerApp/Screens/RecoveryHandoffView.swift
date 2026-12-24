@@ -22,6 +22,8 @@ struct RecoveryHandoffView: View {
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
+  /// The password sheet that chooses the new system as the startup disk again.
+  @State private var startupDiskSheet: CredentialSheetContext?
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -76,7 +78,14 @@ struct RecoveryHandoffView: View {
       targetDetail: session?.recoveryTargetDetail)
   }
 
-  /// The same volume as System Settings lists it, without the size.
+  private static func startupDiskContext(
+    error: CredentialSheetError? = nil, isVerifying: Bool = false
+  ) -> CredentialSheetContext {
+    CredentialSheetContext(
+      kind: .retryRecoveryAuthorization, bindingDigest: "", error: error, isVerifying: isVerifying)
+  }
+
+  /// The volume's name without its size.
   private var startupDiskName: String {
     Self.resolvedPickName(
       resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
@@ -102,16 +111,21 @@ struct RecoveryHandoffView: View {
     }
     /// Holding the power button, the step people miss: drawn stronger.
     static let powerButtonStep = 1
-    static let openStartupDisk = "Open Startup Disk"
+    static let enterPassword = "Enter Password…"
     static func needsStartupDisk(_ reason: String?) -> Bool {
       reason?.contains(RecoveryStartupDiskRefusal.summary) == true
     }
-    /// macOS stays the startup disk after someone picked it once in System
-    /// Settings; picking the new system there again is all it takes.
     static func failure(_ reason: String?, pick name: String) -> String {
       needsStartupDisk(reason)
-        ? "Don’t shut down yet.\nIn Startup Disk, choose \(name). Then come back and choose Shut Down… again."
+        ? "Don’t shut down yet.\nYour Mac would start another system next. With your password, the installer chooses \(name) again."
         : "Don’t shut down yet.\nThe startup setup needs a fix first."
+    }
+    static func startupDisk(pick name: String) -> CredentialSheet.Copy {
+      CredentialSheet.Copy(
+        title: "Choose the startup disk",
+        description:
+          "Use a macOS administrator account. Your password lets the installer choose \(name) as the startup disk. Then your Mac shuts down.",
+        action: "Shut Down")
     }
     static func dialogBody(pick name: String) -> String {
       "Once it’s off, hold the power button, then pick \(name)."
@@ -186,12 +200,24 @@ struct RecoveryHandoffView: View {
     }
     .alert("Couldn’t prepare to shut down", isPresented: $showingFailure) {
       if Copy.needsStartupDisk(failure) {
-        Button(Copy.openStartupDisk) { _ = session?.openStartupDisk() }
+        Button(Copy.enterPassword) { startupDiskSheet = Self.startupDiskContext() }
       }
       Button("Show Details") { showingDetails = true }
       Button("Close", role: .cancel) {}
     } message: {
       Text(Copy.failure(failure, pick: startupDiskName))
+    }
+    .sheet(
+      isPresented: Binding(
+        get: { startupDiskSheet != nil }, set: { if !$0 { startupDiskSheet = nil } })
+    ) {
+      if let context = startupDiskSheet {
+        CredentialSheet(
+          context: context, isSimulation: session?.isSimulation ?? true,
+          onCancel: { startupDiskSheet = nil },
+          onSubmit: { shutDown(choosingStartupDisk: $0) },
+          copy: Copy.startupDisk(pick: startupDiskName))
+      }
     }
     .sheet(isPresented: $showingDetails) {
       InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
@@ -349,7 +375,7 @@ struct RecoveryHandoffView: View {
   static let declinedShutdownNote =
     "Your Mac didn’t shut down.\nSave your work, then choose Apple menu → Shut Down."
 
-  private func shutDown() {
+  private func shutDown(choosingStartupDisk owner: MachineOwnerAuthorization? = nil) {
     guard let session else {
       showingShutdownPreview = true
       return
@@ -357,15 +383,27 @@ struct RecoveryHandoffView: View {
     busy = true
     failure = nil
     shutdownNote = nil
-    InstallerLog.progress("Shut Down… chosen: checking the startup setup")
+    InstallerLog.progress(
+      owner == nil
+        ? "Shut Down… chosen: checking the startup setup"
+        : "Choosing the new system as the startup disk again")
+    if owner != nil { startupDiskSheet = Self.startupDiskContext(isVerifying: true) }
     Task { @MainActor in
       defer { busy = false }
       do {
-        let accepted = try await session.prepareRecoveryHandoffAndShutdown()
+        let accepted = try await session.prepareRecoveryHandoffAndShutdown(
+          choosingStartupDisk: owner)
+        startupDiskSheet = nil
         if !accepted {
           shutdownNote = Self.declinedShutdownNote
         }
       } catch {
+        if error.localizedDescription.contains(RecoveryStartupDiskRefusal.notChanged) {
+          startupDiskSheet = Self.startupDiskContext(error: .credentialsRejected)
+          InstallerLog.error("macOS didn’t accept the account for the startup disk")
+          return
+        }
+        startupDiskSheet = nil
         failure = error.localizedDescription
         InstallerLog.error("Didn’t ask macOS to shut down: \(error.localizedDescription)")
         showingFailure = true

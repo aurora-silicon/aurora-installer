@@ -22,16 +22,18 @@
       "Aurora, based on Debian testing (236 GB · ID 1B7DC7DF)",
     ]
 
-    func testAnotherStartupDiskIsNamedInTheDialogItself() {
+    func testAnotherStartupDiskAsksForThePassword() {
       typealias Copy = RecoveryHandoffView.Copy
-      let reason = RecoveryStartupDiskRefusal.summary
-      XCTAssertTrue(Copy.needsStartupDisk(reason))
+      let name = "Aurora Debian Testing"
+      XCTAssertTrue(Copy.needsStartupDisk(RecoveryStartupDiskRefusal.summary))
       XCTAssertTrue(
-        Copy.failure(reason, pick: "Aurora Debian Testing").contains(
-          "choose Aurora Debian Testing."))
-      for other in [nil, "Couldn’t verify the selected startup disk."] {
+        Copy.failure(RecoveryStartupDiskRefusal.summary, pick: name).contains("chooses \(name)"))
+      XCTAssertTrue(Copy.startupDisk(pick: name).description.contains("choose \(name) as"))
+      for other in [
+        nil, "Couldn’t verify the selected startup disk.", RecoveryStartupDiskRefusal.notChanged,
+      ] {
         XCTAssertFalse(Copy.needsStartupDisk(other))
-        XCTAssertTrue(Copy.failure(other, pick: "Aurora").contains("needs a fix first"))
+        XCTAssertTrue(Copy.failure(other, pick: name).contains("needs a fix first"))
       }
     }
 
