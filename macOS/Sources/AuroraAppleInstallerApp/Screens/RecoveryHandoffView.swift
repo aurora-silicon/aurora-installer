@@ -130,7 +130,7 @@ struct RecoveryHandoffView: View {
     /// The new system is already the startup disk, but can't start before its
     /// step in Recovery: a short press ends on Apple's reinstall screen.
     static func dialogBody(pick name: String) -> String {
-      "Once it’s off, hold the power button, then pick \(name).\nA short press shows “macOS needs to be reinstalled”. Don’t reinstall: hold the button instead."
+      "Once it’s off, hold the power button, then pick \(name). A short press shows “macOS needs to be reinstalled”. Don’t reinstall."
     }
   }
 
@@ -299,8 +299,9 @@ struct RecoveryHandoffView: View {
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
   static let dialogRoom: CGFloat = 172
-  /// The dialog's width. The window is never narrower than 800.
-  static let dialogWidth: CGFloat = 460
+  /// The dialog's width: its text fits on two lines, also with the longest
+  /// name. The window is never narrower than 800.
+  static let dialogWidth: CGFloat = 700
   /// The room inside the dialog's edge, all round.
   static let dialogPadding = Space.xl
 

@@ -19,11 +19,10 @@
     }
 
     func testTheDialogSaysWhatAShortPressDoes() {
-      let lines = RecoveryHandoffView.Copy.dialogBody(pick: "Aurora").split(separator: "\n")
-      XCTAssertEqual(lines.first, "Once it’s off, hold the power button, then pick Aurora.")
-      XCTAssertEqual(lines.count, 2)
-      XCTAssertTrue(lines[1].contains("short press"))
-      XCTAssertTrue(lines[1].contains("Don’t reinstall"))
+      XCTAssertEqual(
+        RecoveryHandoffView.Copy.dialogBody(pick: "Aurora"),
+        "Once it’s off, hold the power button, then pick Aurora. "
+          + "A short press shows “macOS needs to be reinstalled”. Don’t reinstall.")
       XCTAssertTrue(
         RecoveryHandoffView.Copy.steps(pick: "Aurora")[1].contains("don’t just press it"))
     }
