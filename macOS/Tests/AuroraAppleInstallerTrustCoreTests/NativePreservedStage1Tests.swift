@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
   import RecoveryAccountCore
   import XCTest
@@ -242,6 +243,39 @@
         try NativePreservedEnrolledWindow.load(executeWindow: true) { padded },
         ExecuteWindow.size)
       XCTAssertNil(try NativePreservedEnrolledWindow.load(executeWindow: true) { nil })
+    }
+
+    func testResetRefusesOnlyASetupRecoveryNeverFinished() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "reset-unfinished-" + UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: root) }
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+      func write(_ path: String) throws {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(
+          at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o755])
+        try Data("{}".utf8).write(to: url)
+      }
+      func unfinished() throws -> Bool {
+        let tree = try NativeHandoffFileTree(root, protected: true, owner: geteuid())
+        return NativePreservedEnrolledWindow.setupUnfinished(isAbsent: tree.isAbsent)
+      }
+      XCTAssertFalse(try unfinished(), "a shell setup leaves neither file")
+      try write(NativePreservedEnrolledWindow.configurationPath)
+      XCTAssertTrue(try unfinished(), "Recovery never ran")
+      struct Unreadable: Error {}
+      XCTAssertFalse(
+        NativePreservedEnrolledWindow.setupUnfinished { path in
+          if path == NativePreservedEnrolledWindow.receiptPath { throw Unreadable() }
+          return false
+        })
+      try write(NativePreservedEnrolledWindow.receiptPath)
+      XCTAssertFalse(try unfinished(), "Recovery finished")
+      let summary = try XCTUnwrap(
+        NativeInstallerExecutor.preservedSummary(for: NativePreservedInstallError.setupUnfinished))
+      XCTAssertEqual(EngineFailureNotice.sanitizedSummary(summary), summary)
     }
   }
 #endif
