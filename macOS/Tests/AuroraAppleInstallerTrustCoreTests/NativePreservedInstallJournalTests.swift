@@ -5,7 +5,8 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativePreservedInstallJournalTests: XCTestCase {
-    static func transcript() throws -> (Data, ValidatedEnginePlan) {
+    /// `target` fills the digest of the retained installation's identity.
+    static func transcript(target: String = "a") throws -> (Data, ValidatedEnginePlan) {
       let resize = EngineInstallCandidate(
         kind: "resize", sourceIdentifier: "disk0s2", offsetBytes: 0,
         lengthBytes: 4096, minimumInstallBytes: 4096,
@@ -15,7 +16,7 @@
         kind: "reinstall", sourceIdentifier: "disk0s3", offsetBytes: 4096,
         lengthBytes: 8 << 20, minimumInstallBytes: 8 << 20,
         minimumContainerBytes: 0,
-        identityDigest: "sha256:" + String(repeating: "a", count: 64),
+        identityDigest: "sha256:" + String(repeating: target, count: 64),
         recommendedInstallBytes: nil, recommendedContainerBytes: nil)
       let unsigned = EngineInventoryMessage(
         layoutDigest: "", systemStoreIdentifier: "disk0", candidates: [resize, candidate])
@@ -79,15 +80,6 @@
         refreshed.append(10)
       }
       return refreshed
-    }
-
-    /// The same plan over a retained installation with another identity.
-    private static func otherTarget(_ transcript: Data) throws -> Data {
-      let text = try XCTUnwrap(String(data: transcript, encoding: .utf8))
-      return Data(
-        text.replacingOccurrences(
-          of: String(repeating: "a", count: 64), with: String(repeating: "9", count: 64)
-        ).utf8)
     }
 
     private func receipt(_ plan: ValidatedEnginePlan) -> NativePreservedInstallReceipt {
@@ -155,7 +147,10 @@
         XCTAssertTrue(saved.continues(transcript))
         XCTAssertTrue(saved.continues(refreshed))
         XCTAssertFalse(saved.continues(Data(transcript.prefix(17))))
-        XCTAssertFalse(saved.continues(try Self.otherTarget(transcript)))
+        // A complete header of its own, for another installation.
+        let other = try Self.transcript(target: "9").0
+        XCTAssertEqual(try EngineTranscriptDecoder().decode(other).count, 3)
+        XCTAssertFalse(saved.continues(other))
         try journal.begin()
         try journal.begin()
         XCTAssertEqual(try journal.snapshot().state, .started)
