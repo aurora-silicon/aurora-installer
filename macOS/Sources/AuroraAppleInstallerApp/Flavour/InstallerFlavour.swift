@@ -131,6 +131,8 @@ struct ExternalTarget: Sendable, Identifiable {
   let unlistedChips: [String]
   /// Chips that only the system's edge version supports.
   let edgeChips: [String]
+  /// Chips the edge version is getting, but doesn't list yet.
+  let comingChips: [String]
   var id: String { target.targetID }
 
   /// Their list changes without this app, so an unknown Mac is only told that
@@ -139,17 +141,20 @@ struct ExternalTarget: Sendable, Identifiable {
     guard let chip, !Self.names(listedChips, chip) || unlistedChips.contains(chip) else {
       return "Opens \(site)"
     }
-    return needsEdge(chip: chip) ? "Choose the edge version" : "May not list this Mac yet"
+    if Self.names(edgeChips, chip) { return "Choose the edge version" }
+    return Self.names(comingChips, chip) ? "Being added to edge" : "May not list this Mac yet"
   }
 
   /// The note as a full sentence, for the tooltip and VoiceOver.
   func explanation(chip: String?) -> String {
-    needsEdge(chip: chip)
-      ? "On this Mac, choose \(target.shortTitle)’s edge version" : note(chip: chip)
-  }
-
-  private func needsEdge(chip: String?) -> Bool {
-    chip.map { Self.names(edgeChips, $0) } ?? false
+    if let chip, Self.names(edgeChips, chip) {
+      return "On this Mac, choose \(target.shortTitle)’s edge version"
+    }
+    if let chip, Self.names(comingChips, chip) {
+      return "\(target.shortTitle) is adding this Mac to its edge version. "
+        + "Look at \(site) for the current state."
+    }
+    return note(chip: chip)
   }
 
   /// "Apple M4" also names the M4 Pro and Max, but not an M40.
@@ -375,7 +380,7 @@ extension InstallerFlavour {
         target: .omarchy, page: url("https://omarchy.org/#install"), site: "omarchy.org",
         listedChips: ["Apple M1", "Apple M2", "Apple M3", "Apple A18 Pro"],
         unlistedChips: ["Apple M3 Ultra"],
-        edgeChips: ["Apple M4", "Apple M5", "Apple M6"])
+        edgeChips: ["Apple M4"], comingChips: ["Apple M5", "Apple M6"])
     ],
     steps: [.choose, .space, .review, .install, .restart, .done],
     stepBar: [
