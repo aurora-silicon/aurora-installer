@@ -2,6 +2,7 @@
   import AppKit
   import SwiftUI
   import XCTest
+  import AuroraAppleInstallerTrustCore
   @testable import AuroraAppleInstallerApp
 
   /// The "One restart to finish" page at the window's minimum, default and a
@@ -20,6 +21,19 @@
       "Aurora, based on Debian testing (236 GB)",
       "Aurora, based on Debian testing (236 GB · ID 1B7DC7DF)",
     ]
+
+    func testAnotherStartupDiskIsNamedInTheDialogItself() {
+      typealias Copy = RecoveryHandoffView.Copy
+      let reason = RecoveryStartupDiskRefusal.summary
+      XCTAssertTrue(Copy.needsStartupDisk(reason))
+      XCTAssertTrue(
+        Copy.failure(reason, pick: "Aurora Debian Testing").contains(
+          "choose Aurora Debian Testing."))
+      for other in [nil, "Couldn’t verify the selected startup disk."] {
+        XCTAssertFalse(Copy.needsStartupDisk(other))
+        XCTAssertTrue(Copy.failure(other, pick: "Aurora").contains("needs a fix first"))
+      }
+    }
 
     @MainActor private final class FrameBox {
       var frames: [String: CGRect] = [:]

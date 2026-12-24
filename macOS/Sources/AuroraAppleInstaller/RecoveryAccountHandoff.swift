@@ -27,6 +27,12 @@
     let espUUID: String
   }
 
+  /// The one refusal of the shutdown a person can clear without the helper.
+  public enum RecoveryStartupDiskRefusal {
+    public static let summary =
+      "Aurora is not the selected startup disk. Select Aurora in Startup Disk, then try Shut Down again."
+  }
+
   enum RecoveryAccountHandoff {
     static func requireStartupSelection(for target: RecoveryAccountTarget) throws {
       let bytes = try AccountNativeCommand.checked(
@@ -41,9 +47,7 @@
     static func requireStartupSelection(_ target: RecoveryAccountTarget, info: [String: Any]) throws
     {
       guard (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID else {
-        throw AccountSetupFailure(
-          "Aurora is not the selected startup disk. Select Aurora in Startup Disk, then try Shut Down again."
-        )
+        throw AccountSetupFailure(RecoveryStartupDiskRefusal.summary)
       }
     }
 

@@ -76,6 +76,16 @@ struct RecoveryHandoffView: View {
       targetDetail: session?.recoveryTargetDetail)
   }
 
+  /// The same volume as System Settings lists it, without the size.
+  private var startupDiskName: String {
+    Self.resolvedPickName(
+      resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
+      fallbackVolumeName: volumeName,
+      distributionName: selection.distribution.descriptor?.startupName
+        ?? selection.distribution.title,
+      targetDetail: nil)
+  }
+
   /// The mockups' words (Restart, OmarchyRestart).
   enum Copy {
     static let title = "One restart to finish"
@@ -92,6 +102,17 @@ struct RecoveryHandoffView: View {
     }
     /// Holding the power button, the step people miss: drawn stronger.
     static let powerButtonStep = 1
+    static let openStartupDisk = "Open Startup Disk"
+    static func needsStartupDisk(_ reason: String?) -> Bool {
+      reason?.contains(RecoveryStartupDiskRefusal.summary) == true
+    }
+    /// macOS stays the startup disk after someone picked it once in System
+    /// Settings; picking the new system there again is all it takes.
+    static func failure(_ reason: String?, pick name: String) -> String {
+      needsStartupDisk(reason)
+        ? "Don’t shut down yet.\nIn Startup Disk, choose \(name). Then come back and choose Shut Down… again."
+        : "Don’t shut down yet.\nThe startup setup needs a fix first."
+    }
     static func dialogBody(pick name: String) -> String {
       "Once it’s off, hold the power button, then pick \(name)."
     }
@@ -164,10 +185,13 @@ struct RecoveryHandoffView: View {
       Text("The installed app shuts down here.\nThis simulation keeps your Mac running.")
     }
     .alert("Couldn’t prepare to shut down", isPresented: $showingFailure) {
+      if Copy.needsStartupDisk(failure) {
+        Button(Copy.openStartupDisk) { _ = session?.openStartupDisk() }
+      }
       Button("Show Details") { showingDetails = true }
       Button("Close", role: .cancel) {}
     } message: {
-      Text("Don’t shut down yet.\nThe startup setup needs a fix first.")
+      Text(Copy.failure(failure, pick: startupDiskName))
     }
     .sheet(isPresented: $showingDetails) {
       InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
@@ -333,6 +357,7 @@ struct RecoveryHandoffView: View {
     busy = true
     failure = nil
     shutdownNote = nil
+    InstallerLog.progress("Shut Down… chosen: checking the startup setup")
     Task { @MainActor in
       defer { busy = false }
       do {
@@ -342,6 +367,7 @@ struct RecoveryHandoffView: View {
         }
       } catch {
         failure = error.localizedDescription
+        InstallerLog.error("Didn’t ask macOS to shut down: \(error.localizedDescription)")
         showingFailure = true
       }
     }
