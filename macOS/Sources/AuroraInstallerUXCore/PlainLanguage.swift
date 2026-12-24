@@ -229,6 +229,8 @@
     public static let startOverFailed =
       "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
     public static let cancel = "Cancel"
+    /// Puts a panel away and changes nothing.
+    public static let hide = "Hide"
 
     // MARK: Screen D — Install
 
@@ -1028,11 +1030,13 @@
           plainDetail: notice.summary.isEmpty
             ? "Partitions from an earlier installation of this release are still on the disk. "
               + diskState
-            : cause,
+            : unchanged
+              ? cause
+              : "\(notice.summary) This attempt had already made its own partitions.",
           technicalDetail: technicalDetail,
-          remedy:
-            "Back up anything you need from it, then erase it in Partitions on this Mac and "
-            + "choose \(unchanged ? "Check again" : retry). The installer never removes it for you."
+          remedy: unchanged
+            ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
+            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1148,7 +1152,8 @@
           return FailureDisplay(
             headline: display.headline, plainDetail: display.plainDetail,
             technicalDetail: display.technicalDetail, remedy: display.remedy,
-            retryRecoveryAvailable: true)
+            // Trying again meets the same earlier installation.
+            retryRecoveryAvailable: notice.reason != .earlierInstallationPresent)
         }
         return FailureDisplay(
           headline: "Installation paused",

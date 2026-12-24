@@ -340,10 +340,11 @@
         && credentialSheet.context == nil
     }
 
-    /// The unfinished installation can't continue, and may have left
-    /// partitions that the installer can find again.
+    /// The unfinished installation may have left partitions that the installer
+    /// can find again. Offered beside Try again too: Start over alone would
+    /// leave them on the disk without a word.
     public var canRemoveUnfinishedInstallation: Bool {
-      canStartOver && unfinishedSpace != nil && !recoveryRetryAvailable
+      canStartOver && unfinishedSpace != nil
     }
 
     /// Starts over, reads the disk again and returns what the unfinished

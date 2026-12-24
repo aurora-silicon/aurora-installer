@@ -104,7 +104,11 @@ struct PartitionsPanel: View {
 
   /// One explanation under the list for every Erase that isn't available.
   private var eraseNote: String? {
-    layout.rows.compactMap { $0.erase?.reason }.first
+    let reasons = layout.rows.compactMap { $0.erase?.reason }
+    // Name a row that can be erased now before one that is held back itself.
+    let open = layout.rows.filter { $0.erase?.isAvailable == true }
+      .map { "Erase “\($0.leftoverVolumeName ?? $0.name)”" }
+    return reasons.first { reason in open.contains { reason.contains($0) } } ?? reasons.first
   }
 }
 

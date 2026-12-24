@@ -13,6 +13,10 @@
     /// (for example a 0600 root-owned file). The helper scans as root and never
     /// defers this check.
     var bootPartitionsPermissionDenied: Bool? = nil
+    /// True when this stub has no `boot.bin` at all, as an installation that
+    /// stopped before writing it leaves it. Not set when one exists but can't
+    /// be read or understood.
+    var bootObjectMissing: Bool? = nil
   }
 
   struct NativeContainerFacts: Decodable, Sendable {

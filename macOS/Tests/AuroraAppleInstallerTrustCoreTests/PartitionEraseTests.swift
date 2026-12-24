@@ -626,6 +626,8 @@
       }
       XCTAssertNil(NativeDiskCollector.bootPartitions(Refusing()))
       XCTAssertNil(NativeDiskCollector.bootPartitions(Missing()))
+      XCTAssertTrue(NativeDiskCollector.bootPartitionProbe(Missing()).missing)
+      XCTAssertFalse(NativeDiskCollector.bootPartitionProbe(Refusing()).missing)
       XCTAssertEqual(NativeDiskCollector.bootPartitions(Naming(value: "other=1")), [])
       XCTAssertEqual(
         NativeDiskCollector.bootPartitions(
@@ -660,6 +662,7 @@
       let failed = NativeDiskCollector.bootPartitionProbe(OtherFailure())
       XCTAssertNil(failed.partitions)
       XCTAssertFalse(failed.permissionDenied)
+      XCTAssertFalse(failed.missing)
       let padded = NativeDiskCollector.bootPartitionProbe(
         Padded(esp: Fixture.uuid(811).lowercased()))
       XCTAssertEqual(padded.partitions, [Fixture.uuid(811)])
@@ -736,6 +739,58 @@
       XCTAssertNil(
         NativePartitionErase.refusal(members: row, disk: denied, deferPermissionDenied: true))
       XCTAssertNotNil(NativePartitionErase.refusal(members: row, disk: denied))
+    }
+
+    /// J413, 24 December: a finished installation, one that stopped before it
+    /// got a boot object, and an old startup volume without one. None of them
+    /// may hold the others back, on the screen or in the helper.
+    func testInstallationsWithoutABootObjectDontHoldEachOtherBack() throws {
+      let fixture = try Fixture.base()
+      func add(_ title: String, _ base: Int, linux: Bool, boot: [String]?) {
+        fixture.addContainer(
+          uuid: Fixture.uuid(base), size: 6 << 30, after: 1 << 30,
+          volumes: Fixture.systemVolumes(title, number: base / 10),
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(base + 9), label: title, stub: true, version: "27.2",
+              bootPartitions: boot, bootObjectMissing: boot == nil ? true : nil)
+          ])
+        guard linux else { return }
+        fixture.add("EFI", uuid: Fixture.uuid(base + 11), size: 500 << 20)
+        fixture.add("Linux Filesystem", uuid: Fixture.uuid(base + 12), size: 1 << 30)
+        fixture.add("Linux Filesystem", uuid: Fixture.uuid(base + 13), size: 4 << 30)
+      }
+      add("Aurora Fedora Remix 2", 500, linux: true, boot: [Fixture.uuid(511)])
+      add("Aurora Fedora Remix 3", 600, linux: true, boot: nil)
+      add("Aurora Fedora Remix 4", 700, linux: true, boot: nil)
+      add("Aurora Linux", 900, linux: false, boot: nil)
+      let layout = try NativeDiskLayout(try fixture.collect())
+      for base in [500, 600, 700, 900] {
+        let region = try XCTUnwrap(layout.regions.first { $0.uuid == Fixture.uuid(base) })
+        XCTAssertNil(region.eraseRefusal, region.name)
+        XCTAssertNoThrow(
+          try AuroraRemovalPlan(
+            erasing: Fixture.uuid(base), disks: fixture.disk, collect: fixture.collect),
+          region.name)
+      }
+      // An EFI partition without its startup volume may still be anyone's.
+      let disk = try fixture.collect()
+      let esp = disk.snapshot.partitions.filter { $0.uuid == Fixture.uuid(611) }
+      XCTAssertNotNil(NativePartitionErase.refusal(members: esp, disk: disk))
+      // A boot object that names another row's EFI partition keeps that row.
+      let named = try Fixture.base()
+      named.addInstallation("Aurora Fedora Remix", espName: "EFI", at: 1 << 30, base: 400)
+      named.addContainer(
+        uuid: Fixture.uuid(900), size: 6 << 30, after: 1 << 30,
+        volumes: Fixture.systemVolumes("Other", number: 90),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(909), label: "Other", stub: true, version: "27.2",
+            bootPartitions: [Fixture.uuid(410)])
+        ])
+      XCTAssertThrowsError(
+        try AuroraRemovalPlan(
+          erasing: Fixture.auroraStub, disks: named.disk, collect: named.collect))
     }
 
     func testPermissionDeniedBootObjectDefersOnlyOnDisplayLayoutNotInHelper() throws {

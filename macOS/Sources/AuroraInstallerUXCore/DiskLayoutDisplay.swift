@@ -139,6 +139,15 @@
         self.shrink = shrink
       }
 
+      /// A second copy of a system gets a number after its name ("Aurora
+      /// Fedora Remix 2"): this app made it too.
+      static func isNumberedCopy(_ name: String) -> Bool {
+        guard let space = name.lastIndex(of: " "),
+          let number = Int(name[name.index(after: space)...]), number > 1
+        else { return false }
+        return DistributionRegistry.recognizedTitles.contains(String(name[..<space]))
+      }
+
       /// The line under the name: its size, and what is unusual about it.
       public var detail: String {
         if canReclaimSpace {
@@ -149,7 +158,7 @@
             "\(PlainLanguage.bytes(bytes)) · “\(leftoverVolumeName)” · \(DiskLayoutDisplay.noSystemAttached)"
         }
         if partial { return "\(PlainLanguage.bytes(bytes)) · unfinished installation" }
-        return kind == .otherLinux && hasStartupVolume
+        return kind == .otherLinux && hasStartupVolume && !Self.isNumberedCopy(name)
           ? "\(PlainLanguage.bytes(bytes)) · \(PlainLanguage.partitionsSetUpElsewhere)"
           : PlainLanguage.bytes(bytes)
       }
