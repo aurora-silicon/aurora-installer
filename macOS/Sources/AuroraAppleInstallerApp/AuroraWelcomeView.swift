@@ -13,7 +13,8 @@ enum DistributionChooserLayout {
   static let tileSpacing: CGFloat = 10
   static let tileWidth =
     (columnWidth - tileSpacing * CGFloat(tilesPerRow - 1)) / CGFloat(tilesPerRow)
-  static let tileHeight: CGFloat = 80
+  /// Two rows of tiles and the desktops fit the default window unscrolled.
+  static let tileHeight: CGFloat = 72
   static let monogramSize: CGFloat = 28
   /// The tile name's minimum room at the narrowest supported window.
   static let tileTextWidth = tileWidth - 2 * Space.s

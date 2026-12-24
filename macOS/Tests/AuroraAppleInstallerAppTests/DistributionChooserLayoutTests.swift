@@ -221,7 +221,7 @@
             XCTAssertLessThanOrEqual(notice.maxX, continueButton.minX, label)
             // Branch on what is selected: a frame recorded before the
             // selection applied can linger in `frames`.
-            if distribution.targetID == InstallerFlavour.aurora.featuredTarget,
+            if distribution.targetID == InstallerFlavour.featuringOmarchy.featuredTarget,
               let hero = hosted.frames["hero"]
             {
               // The featured entry's first screen fits above the footer.
