@@ -356,6 +356,13 @@
       guard canRemoveUnfinishedInstallation, let space = unfinishedSpace, await startOver()
       else { return nil }
       await inspect()
+      // Another installation may still wait for its last step in Recovery. Its
+      // page would hide the partitions this one left.
+      if case .existingInstallRefused(let host) = phase, let partitions = partitionsPhase(for: host)
+      {
+        recoveryAccount = nil
+        phase = partitions
+      }
       guard case .partitions(_, let layout) = phase else { return nil }
       return layout.unfinishedInstallation(in: space)
     }

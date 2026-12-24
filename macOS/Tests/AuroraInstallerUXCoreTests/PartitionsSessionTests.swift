@@ -136,6 +136,29 @@
       XCTAssertEqual(target, left)
     }
 
+    /// J413: another installation still waited for its last step in Recovery,
+    /// and its page came instead of the list with what the cut one had left.
+    func testRemovalOpensTheReviewBesideAnInstallationThatWaitsForRecovery() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let left = try XCTUnwrap(layout.rows.first { $0.name == "Aurora Alarm" }?.eraseTarget)
+      let environment = self.environment(layout)
+      environment.hasCompletedInstallation = true
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.startOverAvailable = true
+      environment.unfinishedSpace = left.offsetBytes..<(left.offsetBytes + left.bytes)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      environment.resumeError = nil
+      let target = await session.removeUnfinishedInstallation()
+      XCTAssertEqual(target, left)
+      XCTAssertEqual(partitions(session), layout)
+      XCTAssertNil(session.recoveryAccount)
+      // The waiting installation still comes first the next time.
+      await session.inspect()
+      XCTAssertNotNil(session.recoveryAccount?.target)
+    }
+
     func testOnlyTheScreensOwnOptionsAndResettableRowsAreAccepted() async {
       let environment = environment(LayoutFixture.mixed().display())
       let session = InstallerSession(environment: environment)
