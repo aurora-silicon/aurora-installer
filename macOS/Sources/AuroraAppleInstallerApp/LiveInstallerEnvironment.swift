@@ -427,8 +427,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       action: "prepare", ticket: ticket, username: username, password: password)
   }
 
-  func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
-    try await accountClient().recoveryAccount(action: "handoff", ticket: ticket)
+  func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+    async throws -> RecoveryAccountReply
+  {
+    let client = try accountClient()
+    guard let choosingStartupDisk else {
+      return try await client.recoveryAccount(action: "handoff", ticket: ticket)
+    }
+    return try await client.recoveryHandoff(
+      ticket: ticket, choosingStartupDisk: choosingStartupDisk)
   }
 
   func finalizeRecoveryAccount(ticket: String, password: Data) async throws -> RecoveryAccountReply
