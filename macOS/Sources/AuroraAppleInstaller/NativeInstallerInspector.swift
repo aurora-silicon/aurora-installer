@@ -38,22 +38,32 @@
     private let collect: @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
     /// A developer's stub override, which sizes the stub it installs.
     private var stubOverride: StubOverrideChoice?
+    /// Before the image's own metadata is there, places this large are offered
+    /// too. Nil measures them against the bundled baseline, an Omarchy image.
+    private var firstLookImageBytes: UInt64?
 
-    public init(stubOverride: StubOverrideChoice? = nil) {
+    /// About the smallest published image. The image's metadata decides before
+    /// anything is approved, and says how much is missing.
+    public static let smallestImageBytes: UInt64 = 6_000_000_000
+
+    public init(stubOverride: StubOverrideChoice? = nil, firstLookImageBytes: UInt64? = nil) {
       policy = { try NativeInspectionPolicy.sealed() }
       hardware = { try NativeInspectionHardware.live() }
       collect = { try NativeDiskCollector().collect(host: $0) }
       self.stubOverride = stubOverride
+      self.firstLookImageBytes = firstLookImageBytes
     }
 
     init(
       policy: @escaping @Sendable () throws -> NativeInspectionPolicy,
       hardware: @escaping @Sendable () throws -> NativeInspectionHardware,
-      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
+      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk,
+      firstLookImageBytes: UInt64? = nil
     ) {
       self.policy = policy
       self.hardware = hardware
       self.collect = collect
+      self.firstLookImageBytes = firstLookImageBytes
     }
 
     public func inspect(host: AppleSiliconHostInspection, metadata: StagedInstallerArtifact? = nil)
@@ -70,6 +80,7 @@
           return try NativeInstallerInspection(
             transcript: NativeDiskInventory.unsupported(device: device))
         }
+        let imageBytes = metadata == nil ? self.firstLookImageBytes : nil
         let metadata =
           try metadata.map(NativeInstallationMetadata.authenticated) ?? policy.baselineMetadata
         let stub = try policy.stubBytes(
@@ -79,7 +90,7 @@
         let result = try NativeInstallerInspection(
           transcript: NativeDiskInventory.transcript(
             device: device, snapshot: disk.snapshot, containers: disk.containers,
-            metadata: metadata, stubBytes: stub),
+            metadata: metadata, stubBytes: stub, imageBytes: imageBytes),
           knownInstallations: NativeKnownInstallations.recognize(disk),
           displayGeometry: NativeDiskDisplayGeometry(snapshot: disk.snapshot),
           // Display only: a layout this cannot describe never blocks inspection.
