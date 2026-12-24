@@ -156,18 +156,27 @@
     }
 
     /// Every ESP file is capped at 64 MiB, except a Limine unified kernel
-    /// image at `Aurora/limine/<entry>/linux.efi`. It carries the kernel and
-    /// the whole initramfs, so desktop images already pass 64 MiB.
+    /// image at `Aurora/limine/<entry>/linux.efi` or an Omarchy unified
+    /// kernel image at `EFI/Linux/omarchy_<entry>.efi`. It carries the
+    /// kernel and the whole initramfs, so desktop images already pass 64 MiB.
     static let maximumFileBytes = 64 << 20
     static let maximumUnifiedKernelBytes = 128 << 20
 
     static func maximumBytes(forESPPath path: String) -> Int {
+      guard safeFATPath(path) else { return maximumFileBytes }
       let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-      guard parts.count == 4, parts[0] == "Aurora", parts[1] == "limine",
-        !parts[2].isEmpty, parts[2] != ".", parts[2] != "..", parts[3] == "linux.efi",
-        safeFATPath(path)
-      else { return maximumFileBytes }
-      return maximumUnifiedKernelBytes
+      if parts.count == 4, parts[0] == "Aurora", parts[1] == "limine",
+        !parts[2].isEmpty, parts[2] != ".", parts[2] != "..", parts[3] == "linux.efi"
+      {
+        return maximumUnifiedKernelBytes
+      }
+      if parts.count == 3, parts[0] == "EFI", parts[1] == "Linux",
+        parts[2].hasPrefix("omarchy_"), parts[2].hasSuffix(".efi"),
+        parts[2].count > "omarchy_.efi".count
+      {
+        return maximumUnifiedKernelBytes
+      }
+      return maximumFileBytes
     }
 
     /// Read one ESP member within its destination's limit. `IPSWArchive.read`
