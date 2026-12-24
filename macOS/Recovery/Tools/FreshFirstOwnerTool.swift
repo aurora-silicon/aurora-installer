@@ -10,13 +10,18 @@ import Foundation
 // whole-disk installation, plus a read-only check.
 //
 //   aurora-fresh-owner check --request REQUEST.json
+//   aurora-fresh-owner keybag --request REQUEST.json    < password
 //   aurora-fresh-owner prepare --request REQUEST.json   < password
 //   aurora-fresh-owner enroll --request REQUEST.json    < password
 //
 // REQUEST holds disk, stubBytes, espBytes, bootBytes, rootMinimumBytes and
-// label. `prepare` and `enroll` also need username and deviceIdentifier.
-// `prepare` (run as root in the new startup container's paired Recovery
-// after aurora-fresh-payload) creates the offline recovery account, the first
+// label. `keybag`, `prepare` and `enroll` also need username and
+// deviceIdentifier. `keybag` (run as root in System Recovery after
+// aurora-fresh-payload, before the reboot into the new startup container's
+// paired Recovery) gives the startup container's Data volume its APFS keybag,
+// which the paired Recovery's ownerless SEP state can refuse. `prepare` (run
+// as root in the new startup container's paired Recovery after
+// aurora-fresh-payload) creates the offline recovery account, the first
 // native Secure Access Token and local boot policy, and attempts the native
 // ownership handoff. `enroll` (run as root in the same paired Recovery)
 // authorizes bputil and kmutil as the owner with that password. It
@@ -42,7 +47,7 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
   static func usage() -> Never {
     FileHandle.standardError.write(
       Data(
-        ("usage: aurora-fresh-owner check|prepare|enroll --request REQUEST.json"
+        ("usage: aurora-fresh-owner check|keybag|prepare|enroll --request REQUEST.json"
           + " [--accept-recovery-lockout]\n")
           .utf8))
     exit(64)
@@ -107,7 +112,7 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
     args.removeAll { $0 == "--accept-recovery-lockout" }
     let testTools = value("--test-tools")
     let testHardware = value("--test-hardware")
-    guard args.count == 3, ["check", "prepare", "enroll"].contains(args[0]),
+    guard args.count == 3, ["check", "keybag", "prepare", "enroll"].contains(args[0]),
       args[1] == "--request",
       let data = FileManager.default.contents(atPath: args[2]),
       let r = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -203,7 +208,11 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
       let request = FreshOwnerRequest(
         wholeDisk: wholeDisk, username: username, deviceIdentifier: deviceIdentifier)
       guard let password = readPassword() else { usage() }
-      if command == "prepare" {
+      if command == "keybag" {
+        try FreshOwnerEnroll.keybag(
+          disk: disk, request: request, password: password, tools: tools, log: { print($0) })
+        print("Data volume keybag ready.")
+      } else if command == "prepare" {
         let outcome = try FreshOwnerEnroll.prepare(
           disk: disk, request: request, password: password, tools: tools,
           acceptsRecoveryLockout: acceptsRecoveryLockout, log: { print($0) })

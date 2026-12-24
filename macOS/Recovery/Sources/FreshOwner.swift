@@ -337,6 +337,40 @@ enum FreshOwnerEnroll {
     )
   }
 
+  /// Gives the Data volume its APFS keybag while the Mac is still running
+  /// System Recovery, before the first reboot into the new startup container's
+  /// paired Recovery. On an ownerless container after macOS is gone,
+  /// AppleSEPKeyStore refuses a new KEK from the paired 1TR (`0xe00002d8`,
+  /// diskutil `-69596`), while the same request succeeds before that reboot.
+  /// `prepare` later unlocks this keybag and creates the first Secure Access
+  /// Token on it.
+  static func keybag(
+    disk: String, request: FreshOwnerRequest, password: Data,
+    tools: FreshOwnerTools = FreshOwnerTools(), log: (String) -> Void = { _ in }
+  ) throws {
+    guard tools.isRoot() else {
+      throw refuse("The Data volume keybag must be created as root. Nothing was changed.")
+    }
+    try requirePassword(password)
+    let found = try FreshPayloadInstall.identify(
+      disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
+    try unlockDataIfNeeded(
+      dataUUID: found.dataUUID, password: password, tools: tools, log: log)
+    let (mounts, _, _, _) = try FreshPayloadInstall.mountAll(
+      disk: disk, wholeDisk: request.wholeDisk, tools: FreshPayloadTools(disk: tools.disk))
+    let database = mounts.data.appendingPathComponent("private/var/db/dslocal/nodes/Default")
+    if try secureAccessToken(database) != nil
+      || (try hasAnyOwner(mounts.dataUUID, tools: tools))
+    {
+      log(
+        "The startup container already has an APFS owner or Secure Access Token; the Data volume keybag was not changed."
+      )
+      return
+    }
+    try ensureDataVolumeKeybag(
+      mounts: mounts, password: password, tools: tools, log: log)
+  }
+
   private static func secureAccessToken(_ database: URL) throws -> Data? {
     let url = database.appendingPathComponent("secureaccesstoken.plist")
     var info = stat()

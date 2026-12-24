@@ -590,6 +590,12 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     disk_state = json.load(open(state_path))
     disk_state["encryptVolumeFails"] = True
     json.dump(disk_state, open(state_path, "w"))
+    p = run("keybag")
+    if p.returncode != 2 or "couldn’t be encrypted" not in p.stderr \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")):
+        fail(f"owner keybag after a failed Data encryption: {p.returncode} {p.stderr}")
     p = run("prepare")
     if p.returncode != 2 or "couldn’t be encrypted" not in p.stderr \
             or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
@@ -599,6 +605,27 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     disk_state = json.load(open(state_path))
     disk_state.pop("encryptVolumeFails", None)
     json.dump(disk_state, open(state_path, "w"))
+    # The keybag command runs in System Recovery, before the paired reboot:
+    # it creates only the keybag, and a second run does not request another.
+    put("policy", "Current OS environment: ordinary recoveryOS\n"
+                  "OS Pairing Status                             : Not Paired\n")
+    p = run("keybag")
+    disk_state = json.load(open(state_path))
+    data_volume = next(v for vs in disk_state["stubVolumes"].values() for v in vs
+                       if v["uuid"] == vols["Data"]["uuid"])
+    if p.returncode or "Enabled APFS encryption" not in p.stdout \
+            or not data_volume.get("encryption") \
+            or os.path.exists(os.path.join(db, "users")) and os.listdir(os.path.join(db, "users")) \
+            or os.path.exists(os.path.join(tools, "sep-log")) \
+            or os.path.exists(os.path.join(tools, "bless-log")) \
+            or os.path.exists(os.path.join(data, "Aurora/Recovery/State/fresh-owner.json")):
+        fail(f"owner keybag: {p.returncode} {p.stdout} {p.stderr}")
+    p = run("keybag")
+    disk_state = json.load(open(state_path))
+    if p.returncode or not p.stdout or len(
+            [x for x in disk_state.get("log", []) if x.startswith("encryptVolume ")]) != 1:
+        fail(f"owner keybag rerun: {p.returncode} {p.stdout} {p.stderr}")
+    put("policy", pre_owner_policy)
     # A first attempt that stops before the password is set leaves a user
     # record; the retry completes it instead of taking it as an account.
     put("dscl-stops", "")
@@ -629,8 +656,10 @@ def check_owner(owner, d, tools, request, vols, system, stage1_object):
     disk_state = json.load(open(state_path))
     data_volume = next(v for vs in disk_state["stubVolumes"].values() for v in vs
                        if v["uuid"] == vols["Data"]["uuid"])
-    if not data_volume.get("encryption"):
-        fail("owner prepare didn't enable a Data volume keybag before the first token")
+    if not data_volume.get("encryption") \
+            or len([x for x in disk_state.get("log", [])
+                    if x.startswith("encryptVolume ")]) != 1:
+        fail("owner prepare didn't use the Data volume keybag before the first token")
     os.unlink(os.path.join(tools, "sep-fails"))
     p = run("prepare")
     if p.returncode != 2 or "no existing APFS volume owner" not in p.stderr \
