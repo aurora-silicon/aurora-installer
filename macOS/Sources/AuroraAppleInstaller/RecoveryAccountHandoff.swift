@@ -38,14 +38,20 @@
 
   enum RecoveryAccountHandoff {
     /// Chooses the installed system as the startup disk again, after someone
-    /// picked macOS in between. Nothing else on the disk changes.
+    /// picked macOS in between. Nothing else on the disk changes. `bless`
+    /// accepts a wrong password for this volume, so the account is checked
+    /// first.
     static func selectStartup(
       _ target: RecoveryAccountTarget, authorization: MachineOwnerAuthorization,
+      accepts: (MachineOwnerAuthorization) -> Bool,
       disk: (String) throws -> [String: Any] = AccountNativeCommand.disk,
       bless: ([String], Data) throws -> Int32 = {
         try AccountNativeCommand.run("/usr/sbin/bless", $0, input: $1, timeout: 90).status
       }
     ) throws {
+      guard accepts(authorization) else {
+        throw AccountSetupFailure(RecoveryStartupDiskRefusal.notChanged)
+      }
       let info = try disk(target.systemUUID)
       guard (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID,

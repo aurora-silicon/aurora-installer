@@ -474,7 +474,7 @@
       var arguments = [[String]]()
       var inputs = [Data]()
       try RecoveryAccountHandoff.selectStartup(
-        target, authorization: owner, disk: { _ in live },
+        target, authorization: owner, accepts: { $0 == owner }, disk: { _ in live },
         bless: {
           arguments.append($0)
           inputs.append($1)
@@ -487,7 +487,8 @@
 
       XCTAssertThrowsError(
         try RecoveryAccountHandoff.selectStartup(
-          target, authorization: owner, disk: { _ in live }, bless: { _, _ in 1 })
+          target, authorization: owner, accepts: { $0 == owner }, disk: { _ in live },
+          bless: { _, _ in 1 })
       ) {
         XCTAssertEqual(
           ($0 as? AccountSetupFailure)?.message, RecoveryStartupDiskRefusal.notChanged)
@@ -501,11 +502,24 @@
         other[key] = value
         XCTAssertThrowsError(
           try RecoveryAccountHandoff.selectStartup(
-            target, authorization: owner, disk: { _ in other },
+            target, authorization: owner, accepts: { $0 == owner }, disk: { _ in other },
             bless: { _, _ in
               XCTFail("no startup change for another volume")
               return 0
             }))
+      }
+
+      // bless takes a wrong password here, so it must not run with one.
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.selectStartup(
+          target, authorization: owner, accepts: { _ in false }, disk: { _ in live },
+          bless: { _, _ in
+            XCTFail("no startup change for a rejected account")
+            return 0
+          })
+      ) {
+        XCTAssertEqual(
+          ($0 as? AccountSetupFailure)?.message, RecoveryStartupDiskRefusal.notChanged)
       }
     }
 

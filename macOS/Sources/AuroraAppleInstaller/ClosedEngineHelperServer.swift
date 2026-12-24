@@ -320,10 +320,16 @@
       let startup =
         action == "handoff" && !password.isEmpty
         ? try MachineOwnerAuthorization(username: username, password: password) : nil
+      let validator = credentialValidator
       let record: RecoveryAccountRecord? = try await Task.detached {
         if action == "handoff" {
           if let startup {
-            try RecoveryAccountHandoff.selectStartup(observed.target, authorization: startup)
+            try RecoveryAccountHandoff.selectStartup(
+              observed.target, authorization: startup,
+              accepts: {
+                (try? validator.validate($0)) != nil
+                  && OpenDirectoryAdministratorMembership().isAdministrator($0.username)
+              })
           }
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
