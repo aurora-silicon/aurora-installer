@@ -645,7 +645,10 @@
     ) -> HandoffTranscript {
       let identityDigest = "sha256:" + String(repeating: "9", count: 64)
       let identityBoundKind = ["replace", "reinstall"].contains(candidateKind)
-      var layoutFields = ["disk0", candidateKind, "disk0s3", "2000", "1000"]
+      // A resize takes its space from the end of a larger container.
+      let resize = candidateKind == "resize"
+      let (offset, length, minimumContainerBytes) = resize ? (1000, 2000, 500) : (2000, 1000, 0)
+      var layoutFields = ["disk0", candidateKind, "disk0s3", String(offset), String(length)]
       if identityBoundKind {
         layoutFields.append(identityDigest)
       }
@@ -671,18 +674,13 @@
       let minimumInstallBytes =
         candidateKind == "reinstall"
         ? 1000 : candidateKind == "replace" ? 800 : 100
-      // A resize takes its space from the end of a larger container.
-      let (minimumContainerBytes, extent) =
-        candidateKind == "resize"
-        ? (500, #""offset_bytes":1000,"length_bytes":2000"#)
-        : (0, #""offset_bytes":2000,"length_bytes":1000"#)
       let humanStepsJSON =
         candidateKind == "reinstall"
         ? "[\"authenticateMachineOwner\"]"
         : "[\"enterOneTrueRecovery\",\"authenticateMachineOwner\"]"
       let records = [
         #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
-        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"\#(candidateKind)","source_identifier":"disk0s3",\#(extent),"minimum_install_bytes":\#(minimumInstallBytes),"minimum_container_bytes":\#(minimumContainerBytes)\#(identityInventoryField)}]}}"#,
+        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"\#(candidateKind)","source_identifier":"disk0s3","offset_bytes":\#(offset),"length_bytes":\#(length),"minimum_install_bytes":\#(minimumInstallBytes),"minimum_container_bytes":\#(minimumContainerBytes)\#(identityInventoryField)}]}}"#,
         #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(layoutDigest)","candidate_kind":"\#(candidateKind)","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"\#(NativeExecutionIdentity.version)","engine_digest":"\#(NativeExecutionIdentity.digest)","metadata_digest":"\#(metadataDigest)","payload_digest":"\#(payloadDigest)","required_human_steps":\#(humanStepsJSON)}}"#,
       ]
       let planning = Data((records.joined(separator: "\n") + "\n").utf8)
