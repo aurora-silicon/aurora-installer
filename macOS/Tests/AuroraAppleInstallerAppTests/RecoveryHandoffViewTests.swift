@@ -10,6 +10,23 @@
       XCTAssertTrue(lines.last?.contains("Apple menu → Shut Down") ?? false)
     }
 
+    func testReinstallNoteWarnsNotToReinstallAndGivesPowerButtonRecovery() {
+      let note = RecoveryHandoffView.Copy.reinstallNote
+      XCTAssertTrue(note.contains("“macOS needs to be reinstalled”"))
+      XCTAssertTrue(note.contains("don’t reinstall"))
+      XCTAssertTrue(note.contains("Hold the power button"))
+      XCTAssertTrue(note.contains("Startup Options"))
+    }
+
+    func testTheDialogSaysWhatAShortPressDoes() {
+      XCTAssertEqual(
+        RecoveryHandoffView.Copy.dialogBody(pick: "Aurora"),
+        "Once it’s off, hold the power button, then pick Aurora. "
+          + "A short press shows “macOS needs to be reinstalled”. Don’t reinstall.")
+      XCTAssertTrue(
+        RecoveryHandoffView.Copy.steps(pick: "Aurora")[1].contains("don’t just press it"))
+    }
+
     func testResolvedPickNameKeepsActualAuroraTargetVolume() {
       XCTAssertEqual(
         RecoveryHandoffView.resolvedPickName(

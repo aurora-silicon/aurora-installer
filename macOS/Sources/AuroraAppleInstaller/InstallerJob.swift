@@ -52,7 +52,7 @@
       guard SHA256Digest(rawValue: bindingDigest) != nil,
         observationToken.utf8.count == 64,
         observationToken.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-        AuroraInstallationSelection.allProfileIDs.contains(selection.profileID)
+        AuroraInstallationSelection.knownProfileIDs.contains(selection.profileID)
       else { throw InstallerJobError.invalidRequest }
     }
 
@@ -176,6 +176,22 @@
     public func clear() throws {
       try PrivateInstallerJobFiles(directory: directory).remove("pending-installation.json")
     }
+
+    /// The report a shared installation sends once its result is known. It
+    /// decides nothing about the job.
+    public func loadInstallStats() throws -> Data? {
+      try PrivateInstallerJobFiles(directory: directory).read(
+        "pending-install-stats.json", maximumBytes: 4096)
+    }
+
+    public func saveInstallStats(_ record: Data?) throws {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      if let record {
+        try files.write(record, name: "pending-install-stats.json", maximumBytes: 4096)
+      } else if try files.read("pending-install-stats.json", maximumBytes: 4096) != nil {
+        try files.remove("pending-install-stats.json")
+      }
+    }
   }
 
   public struct InstallerJobPlanIdentity: Codable, Equatable, Sendable {
@@ -274,7 +290,8 @@
     /// The helper may set this failed job aside if the person chooses Start
     /// over. Older helpers never report it.
     public let startOverAvailable: Bool?
-    /// The step a preparing or running job is on, such as `source_owner`.
+    /// The step a preparing or running job is on, such as `source_owner`, or
+    /// the one a failed job stopped in.
     /// Older helpers never report it.
     public var preparationStep: String? = nil
     /// Short live progress detail for the active step, such as APFS resize
@@ -289,6 +306,14 @@
     /// tuning) for the installer summary. Older helpers never report it.
     public var warnings: [String]? = nil
 
+    /// The typed failure recorded when a job paused at a retryable Recovery
+    /// handoff checkpoint, so reopening the app preserves non-password startup
+    /// selection failures instead of reporting them as wrong-password retries.
+    public var recoveryRetryFailure: EngineXPCSubmissionError? {
+      guard recoveryRetryAvailable, let failure else { return nil }
+      return failure.submissionError()
+    }
+
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
         return nil
@@ -298,6 +323,23 @@
       case .engineFailed(let notice) where notice.diskUnchanged: return .engineFailed(notice)
       default: return nil
       }
+    }
+
+    /// The approved space of a fresh installation that stopped after it may
+    /// have created partitions there. Nil for a finished one and for a Reset
+    /// or boot loader update, whose space holds the person's own Linux.
+    public var unfinishedInstallationSpace: Range<UInt64>? {
+      guard phase == .failed || phase == .interrupted, !journal.isEmpty,
+        // The helper answers with the offset its reply ends at, so this is a
+        // journal read from its start.
+        journalOffset == UInt64(journal.count),
+        !NativeInstallAdmission.provesNoMutation(journal),
+        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(journal),
+        validated.completion == nil, let approved = validated.plan,
+        ["free", "resize"].contains(approved.candidateKind), approved.lengthBytes > 0
+      else { return nil }
+      let (end, overflow) = approved.offsetBytes.addingReportingOverflow(approved.lengthBytes)
+      return overflow ? nil : approved.offsetBytes..<end
     }
 
     /// Whether the helper has nothing left to do for this job. An
@@ -364,6 +406,10 @@
     let ticket: InstallerJobTicket
     let operation: String
     let installConf: Data
+
+    func configuration() throws -> InstallConf {
+      try InstallConf.parse(installConf)
+    }
   }
 
   struct InstallerJobStatusRequest: Codable, Sendable {
@@ -528,7 +574,7 @@
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
         request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
-      _ = try InstallConf.parse(request.installConf)
+      _ = try request.configuration()
       return try lock.withLock {
         try load()
         if let old = records[request.ticket.identifier] {
@@ -539,6 +585,10 @@
           }
           return false
         }
+        // Saved jobs of a hidden distribution can be finished, not started.
+        guard
+          AuroraInstallationSelection.allProfileIDs.contains(request.ticket.selection.profileID)
+        else { throw InstallerJobError.invalidRequest }
         guard !records.values.contains(where: { $0.phase == .interrupted }) else {
           throw InstallerJobError.interrupted
         }
@@ -611,7 +661,9 @@
       var holdForInspection = false
       defer { if !holdForInspection { work.endJob() } }
       lock.withLock {
-        steps.removeValue(forKey: identifier)
+        // A failed job keeps its last step, so the app learns where it stopped
+        // even if the job failed between two status requests.
+        defer { if records[identifier]?.phase != .failed { steps[identifier] = nil } }
         guard var record = records[identifier] else { return }
         record.statusDetail = nil
         let retainedPackageName = record.retainedPackageName
@@ -732,7 +784,8 @@
         try authorize(record, ticket: request.ticket, uid: initiatingUID)
         let running = record.phase == .preparing || record.phase == .running
         return (
-          record, running ? steps[record.identifier] : nil, running ? record.statusDetail : nil
+          record, running || record.phase == .failed ? steps[record.identifier] : nil,
+          running ? record.statusDetail : nil
         )
       }
       let (journal, offset) = readJournal(record, offset: request.journalOffset)
@@ -784,6 +837,7 @@
         try PrivateInstallerJobFiles(directory: directory).remove(name)
         records.removeValue(forKey: record.identifier)
         logs.removeValue(forKey: record.identifier)
+        steps.removeValue(forKey: record.identifier)
         logOrder.removeAll { $0 == record.identifier }
         let hadInterruptedHold = !interruptedWorkHoldJobIDs.isEmpty
         interruptedWorkHoldJobIDs.remove(record.identifier)
@@ -837,6 +891,7 @@
         do {
           try persist(record)
           records[record.identifier] = record
+          steps[record.identifier] = nil
           if consumesInterruptedHold { interruptedWorkHoldJobIDs.remove(record.identifier) }
           openLog(record.identifier).append(
             .progress, source: "helper",

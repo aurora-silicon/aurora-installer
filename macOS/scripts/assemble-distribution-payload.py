@@ -22,13 +22,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import recovery_payload as aurora_recovery
 
-# Every startup volume shows the Aurora mark: Fedora's, Arch Linux's, NixOS's,
-# Debian's and Ubuntu's logos are not used for Aurora releases without their owners' permission.
-AURORA_ICON = ROOT / 'Packaging/DistributionIcons/aurora.icns'
+# As the Asahi Linux installer does, a startup volume shows the logo of the
+# distribution it holds in Startup Options (Ryan, 2026-12-20). A distribution
+# without its own icon, and the UEFI-only payload, show the Aurora mark.
+# provenance.json records each icon; scripts/render-distribution-volume-icons.py
+# renders them from the brand manifest's sources.
+ICONS = ROOT / 'Packaging/DistributionIcons'
+AURORA_ICON = ICONS / 'aurora.icns'
 DISTRIBUTION_ICONS = {
-    distribution: AURORA_ICON
+    distribution: ICONS / (distribution + '.icns')
     for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu')
 }
+
+
+def distribution_icon_path(distribution):
+    return DISTRIBUTION_ICONS.get(distribution, AURORA_ICON)
 
 
 # The M4 and later Macs the payload must carry a board Stage 2 for, besides the Neo.
@@ -39,6 +47,22 @@ T6050_STAGE2_REQUIRED = (
 BOARD_STAGE2_REQUIRED = ('j604', 'j623', 'j624', 'j713', 'j715', 'j773g', 'j614s', 'j614c',
                          'j616s', 'j616c', 'j773s', 'j575c', 'j813', 'j873g', 'j704', 'j815',
                          'j804', 'j833ct') + T6050_STAGE2_REQUIRED
+
+
+def qualified_machines(identifiers):
+    """The macOS versions of the stub firmware each Mac may start the common Stage 1 from.
+
+    The manifest uses apple,jXXX identifiers; Stage 1 qualification uses jXXXap classes.
+    The admitted T6050 policy selects macOS 27.2. The serialized field name
+    qualified_machines is the existing boot-chain contract; admission here
+    does not claim physical qualification of an experimental board.
+    """
+    return {
+        identifier.removeprefix('apple,') + 'ap':
+            ['27.2'] if identifier.removeprefix('apple,') in T6050_STAGE2_REQUIRED
+            else ['13.5', '14.8.3', '26.6', '26.6.2', '27.0', '27.2']
+        for identifier in identifiers
+    }
 
 
 def digest(path):
@@ -464,7 +488,7 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|ubuntu-(?:gnome|minimal)|omarchy-hyprland', profile):
         raise ValueError('unknown installation profile')
     stage2_members, confined, completion = boot_chain(bundle, complete_oled=True)
-    distribution_icon = regular(DISTRIBUTION_ICONS[profile.split('-')[0]])
+    distribution_icon = regular(distribution_icon_path(profile.split('-')[0]))
     expected_layout = {'fedora': 'fedora', 'arch': 'alarm', 'nixos': 'nixos', 'omarchy': 'alarm',
                        'debian': 'debian', 'ubuntu': 'ubuntu'}[profile.split('-')[0]] + '-btrfs-v1'
     if image['layout_kind'] != expected_layout or image['root_subvolume'] != 'root':
@@ -543,22 +567,13 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
             'boot_uuid': image['boot_uuid'].lower(), 'root_uuid': image['root_uuid'].lower()}
     elif image.get('install_ids', 0) != 0:
         raise ValueError('unknown install_ids')
-    # The manifest uses apple,jXXX identifiers; Stage 1 qualification uses jXXXap classes.
     import supported_models
     identifiers, _ = supported_models.load()
     # Every supported Mac is admitted for the common Stage 1. Boards with an
     # unqualified installer composition (stage1_caution) stay installable
     # after the owner acknowledges the installer's experimental note.
     supported_models.stage1_caution()
-    # The admitted T6050 policy selects macOS 27.2. The serialized field name
-    # qualified_machines is the existing boot-chain contract; admission here
-    # does not claim physical qualification of an experimental board.
-    template['aurora_stage1'] = {'kind': 'common-raw-v1', 'qualified_machines': {
-        identifier.removeprefix('apple,') + 'ap':
-            ['27.2'] if identifier.removeprefix('apple,') in T6050_STAGE2_REQUIRED
-            else ['13.5', '14.8.3', '26.6', '26.6.2', '27.0', '27.2']
-        for identifier in identifiers
-    }}
+    template['aurora_stage1'] = {'kind': 'common-raw-v1', 'qualified_machines': qualified_machines(identifiers)}
     if stage2_members:
         template['aurora_stage2'] = {'kind': 'board-file-v1', 'board_members': stage2_members}
     # What M4 and later Macs start from, so the installer can refuse one before

@@ -21,22 +21,25 @@
     /// Back to the distribution and desktop chooser.
     public static let chooseSystem = "Choose a system"
     public static let inspectingHeadline = "Checking this Mac…"
-    public static let inspectingSubheadline =
-      "Checking the Mac model, macOS version, power, FileVault, and free disk space."
 
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Linux is already on this Mac"
-    public static let closeInstaller = "Close"
 
     // MARK: Partitions on this Mac
 
     public static let partitionsTitle = "Partitions on this Mac"
     public static let partitionsSubtitle =
       "To make room, erase a partition or shrink macOS."
+    public static let partitionsFreeSpaceSubtitle =
+      "There’s free space to install into. You don’t need to erase anything or shrink macOS."
+    public static let partitionsFreeSpace = "Free space"
+    public static let partitionsFreeSpaceTooSmall = "too small to install into"
     public static let partitionsAddHeading = "Where to install"
     public static let partitionsNoRoomTitle = "No room for another installation"
-    public static let partitionsNotByAurora = "Not installed by Aurora"
+    /// Linux this app didn't install: by hand, with another installer, or
+    /// moved since.
+    public static let partitionsSetUpElsewhere = "set up outside this app"
     /// The removal service's scan found another installation than the row
     /// the person chose to erase.
     public static let removalTargetMismatch =
@@ -79,7 +82,6 @@
       "I have a current backup, and I approve erasing Linux. Stage 1 and the partition sizes stay."
     public static let planInstall = "Install"
     public static let downloadingPackagesTitle = "Downloading Aurora"
-    public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
     public static let encryptLinuxDiskPassword =
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
     public static let encryptLinuxDiskRecoveryKey =
@@ -90,7 +92,9 @@
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
       "Encryption was saved, but the installer couldn’t confirm the disk was unmounted."
-    public static let prefetchWaitingForNetwork = "Waiting for Wi-Fi or Ethernet…"
+    public static let prefetchWaitingForNetwork = "Waiting for an internet connection…"
+    public static let prefetchMeteredTitle = "Hotspot or metered connection"
+    public static let prefetchDownloadNow = "Download now"
     public static let prefetchPaused = "Download paused"
     public static let prefetchVerifying = "Verifying download…"
     public static let prefetchFailed = "Download failed"
@@ -100,8 +104,10 @@
       switch state {
       case .idle, .downloading:
         downloadingPackagesTitle
-      case .waitingForUnmeteredNetwork:
+      case .waitingForNetwork:
         prefetchWaitingForNetwork
+      case .awaitingMeteredConfirmation:
+        prefetchMeteredTitle
       case .paused:
         prefetchPaused
       case .verifying:
@@ -112,6 +118,30 @@
         prefetchFailed
       case .cancelled:
         prefetchPaused
+      }
+    }
+
+    /// Data-usage warning when macOS marks the connection as expensive
+    /// (Personal Hotspot, cellular) or constrained (Low Data Mode). Shown before
+    /// starting a background download and while transferring over a metered path.
+    public static func prefetchMeteredWarning(for state: PayloadPrefetchState) -> String? {
+      switch state {
+      case .awaitingMeteredConfirmation(let total):
+        if total > 0 {
+          return
+            "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed. Nothing downloads until you confirm."
+        }
+        return
+          "Using a hotspot or metered connection. Installing downloads several gigabytes of data. Nothing downloads until you confirm."
+      case .downloading(_, let total, let metered) where metered:
+        if total > 0 {
+          return
+            "Using a hotspot or metered connection. This download is \(bytes(total)), plus Apple’s macOS recovery files if needed."
+        }
+        return
+          "Using a hotspot or metered connection. Installing downloads several gigabytes of data."
+      default:
+        return nil
       }
     }
 
@@ -133,11 +163,8 @@
     public static let authorizeRetryTitle = "Approve the Recovery step"
     public static let authorizeUsernameLabel = "User name"
     public static let authorizeChecking = "Checking your macOS account…"
-    public static let authorizeStillWorking =
-      "This can take a few minutes. Once your account is confirmed, the installer prepares Aurora’s files."
     public static let authorizePasswordLabel = "Password"
     public static let authorizeCancel = "Cancel"
-    public static let authorizeRetryAction = "Authorize"
     public static let authorizeRejected =
       "The user name or password was incorrect."
     public static let authorizeHelperCancelled =
@@ -195,6 +222,11 @@
     public static let startOverFailed =
       "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
     public static let cancel = "Cancel"
+    /// From the restart page to the Partitions screen: install another
+    /// system, reset one or erase one.
+    public static let otherSystems = "Other Systems…"
+    /// Puts a panel away and changes nothing.
+    public static let hide = "Hide"
 
     // MARK: Screen D — Install
 
@@ -204,8 +236,13 @@
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
     public static let installMakingRoomStep = "Making room on the disk"
-    /// Shown on the Install screen when making room on the disk has been
-    /// running for over a minute.
+    /// Shown as soon as making room on the disk starts. macOS can stop
+    /// responding while it shrinks its own container: the pointer and every
+    /// app, not only this one.
+    public static let installResizePauseNote =
+      "Your Mac may stop responding for up to a minute while macOS makes room. This is normal."
+    /// Replaces that note when making room on the disk has been running for
+    /// over a minute.
     public static let installResizeSlowReassurance =
       "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
     public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
@@ -482,11 +519,15 @@
 
     public static let doneHeadline = "Aurora is installed"
     public static let startOver = "Start over"
+    public static let removeUnfinished = "Remove It and Start Again"
+    public static let unfinishedCanStartOver =
+      "This installation can’t continue. Start over to choose a system again."
+    public static let unfinishedCanBeRemoved =
+      "This installation can’t continue. The installer can remove what it left on the disk, and you can start again. You see the list before anything is deleted. macOS and other systems stay."
     public static let downloadInstaller = "Download installer"
     public static let rcBadge = "Beta"
     public static let channelMenuTitle = "Release channel"
     public static let channelStable = "Stable"
-    public static let channelRC = "Beta"
     public static let channelNightly = "Nightly"
     public static let channelEdge = "Edge"
     public static let channelEdgeNotPublished = "No release"
@@ -507,11 +548,9 @@
       "Developer mode is on. Expert options are shown."
     public static let developerModeOffLog =
       "Developer mode is off. Developer-only choices were reset to their defaults."
-    public static let developerStubMenuTitle = "macOS Stub"
-    public static let developerStubDefault = "Qualified Default"
     public static let stubOverrideRefusedHeadline = "This macOS stub can’t be used on this Mac"
     public static let stubOverrideRefusedRemedy =
-      "Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version."
+      "Choose Qualified Default in Developer setup, or start the installer without --stub-version."
 
     /// Whether checking this Mac again can end differently. A Mac model the
     /// release doesn't support, or a macOS stub the policy doesn't know, gives
@@ -564,6 +603,25 @@
       return "\(name) (\(state))"
     }
 
+    /// The Choose page's line when the channel in use has nothing to install
+    /// for the selection on this Mac. `nil` when it does, or when that isn't
+    /// known: a failed check says nothing about the build.
+    public static func channelHasNoBuild(
+      _ channel: ReleaseChannel, of distribution: String, desktop: String?,
+      availability: ReleaseChannelAvailability?
+    ) -> String? {
+      let system = desktop.map { "\(distribution) with \($0)" } ?? distribution
+      switch availability {
+      case .none, .available, .checkFailed: return nil
+      case .noRelease, .notPublished:
+        return
+          "\(badge(for: channel)) has no build of \(system) yet. Choose another channel from the Release channel menu."
+      case .modelUnavailable:
+        return
+          "\(badge(for: channel)) has no build of \(system) for this Mac yet. Choose another channel from the Release channel menu."
+      }
+    }
+
     /// Whether the channel menu lets this item be chosen. Every channel shown
     /// in the menu stays selectable; if a channel has no payload for this Mac,
     /// selecting it explains why in plain words on screen.
@@ -596,7 +654,9 @@
         return "Finish or close Erase Linux to change channels"
       }
       if choosingSystem {
-        return "Choose a distribution first to pick a channel"
+        // No session yet, and none is needed: the choice only picks which
+        // catalog the next page reads.
+        return channelResolved ? nil : "Checking this Mac and available channels…"
       }
       if installationStarted {
         return "Channel can’t be changed after installation starts"
@@ -684,11 +744,9 @@
       "This Mac model has not been approved for this release."
     public static let blockedExplainer =
       "Each release supports the Macs it has device trees for. Newer models need a newer installer."
-    public static let blockedBadge = "Not supported"
     public static let notReadyHeadline = "This Mac isn’t ready yet"
     public static let notReadyDetail =
       "The installer couldn’t confirm that this Mac meets the installation requirements."
-    public static let supportedBadge = "Supported"
 
     /// "MacBook Pro 14-inch (M3, 2023) · Mac15,3 · apple,j504", leaving out
     /// what isn't known.
@@ -896,6 +954,16 @@
             : "Check your internet connection, then choose \(retry). The installer picks up where it stopped and reuses what it downloaded."
         )
       case .recoveryPreparation:
+        if !unchanged, NativeInstallerExecutor.isStartupSelectionSummary(notice.summary) {
+          return FailureDisplay(
+            headline: "macOS couldn’t select Aurora as the startup disk",
+            plainDetail:
+              "Your files are installed and your password was accepted, but macOS refused to update the startup disk policy. \(notice.summary)",
+            technicalDetail: technicalDetail,
+            remedy:
+              "Restart macOS, open \(windowTitle) again, and choose \(retry). On a freshly restored Mac, macOS may need one restart before it can create a new boot policy."
+          )
+        }
         return FailureDisplay(
           headline: "Recovery preparation didn’t finish",
           plainDetail: cause,
@@ -953,11 +1021,13 @@
           plainDetail: notice.summary.isEmpty
             ? "Partitions from an earlier installation of this release are still on the disk. "
               + diskState
-            : cause,
+            : unchanged
+              ? cause
+              : "\(notice.summary) This attempt had already made its own partitions.",
           technicalDetail: technicalDetail,
-          remedy:
-            "Back up anything you need from it, then erase it in Partitions on this Mac and "
-            + "choose \(unchanged ? "Check again" : retry). The installer never removes it for you."
+          remedy: unchanged
+            ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
+            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1000,6 +1070,27 @@
       )
     }
 
+    public static let startHelperToResumeAction = "Start helper"
+    public static let authorizeStartHelperTitle = "Start the installer helper"
+    public static let authorizeTurnOnAndStartHelper = "Turn on and continue"
+
+    /// Shown when a saved installation exists after a reboot (or after the
+    /// helper was turned off in Login Items) and this build can start the
+    /// helper itself to load the saved job.
+    public static func savedInstallationHelperStopped(switchedOff: Bool) -> FailureDisplay {
+      FailureDisplay(
+        headline: switchedOff
+          ? "The installer helper is turned off"
+          : "The installer helper stopped",
+        plainDetail: switchedOff
+          ? "Your saved installation is safe. The helper was turned off in Login Items, so it needs to be turned back on before \(windowTitle) can check your progress."
+          : "Your saved installation is safe. After a restart, macOS stops the session helper until you start it again.",
+        remedy: switchedOff
+          ? "Choose \(startHelperToResumeAction) to turn the helper back on and check your saved installation."
+          : "Choose \(startHelperToResumeAction) and enter your macOS administrator password to check your saved installation."
+      )
+    }
+
     /// Shown only by builds that cannot install the helper themselves, when
     /// the installer package has not put it in place.
     public static let helperNotInstalled =
@@ -1019,6 +1110,16 @@
       "The checkpoint needed to retry the Recovery step is missing. The installation stays stopped."
     public static let inspectionRequired =
       "Complete the Mac and disk checks before continuing."
+
+    /// What the page says when the first disk check fails. An error with a way
+    /// out of its own is shown in its own words, any other by its name.
+    public static func diskCheckFailure(_ error: any Error) -> String {
+      if let known = error as? any LocalizedError, let wayOut = known.recoverySuggestion {
+        return [known.errorDescription, wayOut].compactMap { $0 }.joined(separator: " ")
+      }
+      return
+        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+    }
 
     /// Maps a thrown error to the four-part failure card the screens render.
     /// `technicalDetail` always preserves `String(describing:)` so nothing is
@@ -1045,12 +1146,15 @@
         if case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
           notice.reason == .networkUnavailable || notice.reason == .macOSSpaceRequired
             || notice.reason == .earlierInstallationPresent
+            || (notice.reason == .recoveryPreparation
+              && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
         {
           let display = engineFailure(notice, technicalDetail: technical)
           return FailureDisplay(
             headline: display.headline, plainDetail: display.plainDetail,
             technicalDetail: display.technicalDetail, remedy: display.remedy,
-            retryRecoveryAvailable: true)
+            // Trying again meets the same earlier installation.
+            retryRecoveryAvailable: notice.reason != .earlierInstallationPresent)
         }
         return FailureDisplay(
           headline: "Installation paused",
@@ -1350,10 +1454,10 @@
           )
         case .hostBlocked(let reason):
           return FailureDisplay(
-            headline: "This Mac isn’t supported yet",
+            headline: notReadyHeadline,
             plainDetail: reason,
             technicalDetail: technical,
-            isBlockedModel: true
+            isBlockedModel: false
           )
         case .unsupportedDevice(let identifier):
           return unsupportedModel(deviceIdentifier: identifier, technicalDetail: technical)

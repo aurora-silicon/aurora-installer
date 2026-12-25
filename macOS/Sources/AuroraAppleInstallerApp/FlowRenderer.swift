@@ -10,6 +10,7 @@
   @MainActor
   enum FlowRenderer {
     static let windowSize = NSSize(width: 840, height: 680)
+    static let minimumWindowSize = NSSize(width: 800, height: 580)
 
     static func run(directory: URL) async {
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -45,6 +46,37 @@
         await session.install(into: shrink.target)
         session.continueToPlanReview()
         save(await page(session, selection), "shrink-macos-size")
+        for dark in [false, true] {
+          let review = await render(
+            OnePageInstallerView(
+              renderingSession: session, selection: selection, showsReview: true), dark: dark)
+          save(review, dark ? "ready-to-install-dark" : "ready-to-install")
+          if case .planReview(let plan, _) = session.phase,
+            let preview = session.installStatsPreview(for: plan)
+          {
+            let sheet = InstallStatsSheet(preview: preview, system: "Fedora", onDone: {})
+            save(
+              await composite(page: review, sheet: render(sheet, size: nil, dark: dark)),
+              dark ? "install-statistics-dark" : "install-statistics")
+            // The smallest window, then larger text in it.
+            let small = await render(
+              OnePageInstallerView(
+                renderingSession: session, selection: selection, showsReview: true),
+              size: minimumWindowSize, dark: dark)
+            save(
+              await composite(
+                page: small, sheet: render(sheet, size: nil, dark: dark),
+                pageWidth: minimumWindowSize.width),
+              dark ? "install-statistics-minimum-dark" : "install-statistics-minimum")
+            var large = sheet
+            large.textFont = .system(size: 20)
+            save(
+              await composite(
+                page: small, sheet: render(large, size: nil, dark: dark),
+                pageWidth: minimumWindowSize.width),
+              dark ? "install-statistics-large-text-dark" : "install-statistics-large-text")
+          }
+        }
         session.setAcknowledged(true)
         session.approve()
         if case .awaitingInstall(let plan, _, _) = session.phase {
@@ -70,6 +102,8 @@
             save(await page(session, selection), "installing")
           }
           await running.value
+          await saveShareQuestion(session, selection, name: "share-question", save: save)
+          session.answerInstallStatsQuestion(shares: false)
           save(await page(session, selection), "start-in-recovery")
         }
       }
@@ -98,6 +132,22 @@
         }
       }
 
+      // Free space, then one system whose startup volume was moved.
+      let moved = await inspected(.partitionsMovedStartupVolume, selection: selection)
+      if let session = moved.session, let layout = moved.layout {
+        for dark in [false, true] {
+          let suffix = dark ? "-dark" : ""
+          let pageImage = await page(session, selection, dark: dark)
+          save(pageImage, "partitions-moved-startup-volume" + suffix)
+          if let row = layout.rows.first(where: { $0.kind == .otherLinux }) {
+            let sheet = EraseInstallationSheet(layout: layout, row: row, onCancel: {}, onErase: {})
+            save(
+              await composite(page: pageImage, sheet: render(sheet, size: nil, dark: dark)),
+              "erase-moved-startup-volume" + suffix)
+          }
+        }
+      }
+
       // Reset and the row's ⋯ menu, on the main layout.
       let reset = await inspected(.partitions, selection: selection)
       if let session = reset.session, let layout = reset.layout,
@@ -122,7 +172,53 @@
         if let session = other.session { save(await page(session, selection), name) }
       }
 
+      // The same question two seconds after an error.
+      let failing = InstallerSession(
+        environment: InstallerSimulationEnvironment(
+          scenario: .helperFailure, delay: .milliseconds(20)),
+        allowsEncryption: selection.distribution.supportsDesktop
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true)
+      await failing.inspect()
+      await failing.continueToPlan()
+      failing.continueToPlanReview()
+      failing.setAcknowledged(true)
+      failing.approve()
+      failing.presentInstallCredentials()
+      if let authorization = try? MachineOwnerAuthorization(
+        username: "owner", password: Data("simulation".utf8))
+      {
+        await failing.submit(authorization)
+        save(await page(failing, selection), "failed")
+        for _ in 0..<200 where failing.installStatsQuestion == nil {
+          try? await Task.sleep(for: .milliseconds(25))
+        }
+        await saveShareQuestion(failing, selection, name: "share-question-failed", save: save)
+      }
+
       await renderInstallerLog(selection: selection, save: save)
+    }
+
+    /// The question at the end over the page it covers, and its report.
+    private static func saveShareQuestion(
+      _ session: InstallerSession, _ selection: AuroraInstallationSelection, name: String,
+      save: (NSBitmapImageRep?, String) -> Void
+    ) async {
+      guard let question = session.installStatsQuestion else {
+        save(nil, name)
+        return
+      }
+      let sheet = InstallStatsQuestionSheet(question: question, onAnswer: { _ in })
+      for dark in [false, true] {
+        let suffix = dark ? "-dark" : ""
+        let behind = await page(session, selection, dark: dark)
+        save(
+          await composite(page: behind, sheet: render(sheet, size: nil, dark: dark)),
+          name + suffix)
+        save(
+          await composite(page: behind, sheet: render(sheet.report, size: nil, dark: dark)),
+          name + "-report" + suffix)
+      }
     }
 
     // MARK: Installer Log
@@ -239,7 +335,8 @@
         environment: InstallerSimulationEnvironment(
           scenario: scenario, delay: .milliseconds(120)),
         allowsEncryption: selection.distribution.supportsDesktop
-          && InstallerBuildProfile.current.allowsEncryption)
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true)
       await session.inspect()
       guard case .partitions(_, let layout) = session.phase else { return (nil, nil) }
       return (session, layout)
@@ -307,9 +404,9 @@
 
     /// The sheet over its page, as macOS presents it: centred near the top
     /// edge with a shadow, the page dimmed slightly.
-    static func composite(page: NSBitmapImageRep?, sheet: NSBitmapImageRep?) async
-      -> NSBitmapImageRep?
-    {
+    static func composite(
+      page: NSBitmapImageRep?, sheet: NSBitmapImageRep?, pageWidth: CGFloat = windowSize.width
+    ) async -> NSBitmapImageRep? {
       guard let page, let sheet,
         let output = NSBitmapImageRep(
           bitmapDataPlanes: nil, pixelsWide: page.pixelsWide, pixelsHigh: page.pixelsHigh,
@@ -317,7 +414,7 @@
           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
         let context = NSGraphicsContext(bitmapImageRep: output)
       else { return nil }
-      let scale = CGFloat(page.pixelsWide) / windowSize.width
+      let scale = CGFloat(page.pixelsWide) / pageWidth
       NSGraphicsContext.saveGraphicsState()
       NSGraphicsContext.current = context
       let full = NSRect(x: 0, y: 0, width: page.pixelsWide, height: page.pixelsHigh)

@@ -14,7 +14,8 @@ struct OnePageInstallerView: View {
   @State private var showsShutdownConfirmation = false
   @State private var showsRecoveryRetryConfirmation = false
   @State private var showsStartOverConfirmation = false
-  /// The option chosen under Add a new installation.
+  /// The option the person chose under Where to install. Until then the
+  /// layout's own preselection applies.
   @State private var selectedPartitionOption: String?
   /// The row whose Erase or Reset sheet is open.
   @State private var erasingRow: DiskLayoutDisplay.Row?
@@ -61,7 +62,8 @@ struct OnePageInstallerView: View {
       initialValue: InstallerSession(
         environment: environment,
         allowsEncryption: selection.distribution.supportsDesktop
-          && InstallerBuildProfile.current.allowsEncryption
+          && InstallerBuildProfile.current.allowsEncryption,
+        simulatesSharing: true
       ))
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection
@@ -168,6 +170,13 @@ struct OnePageInstallerView: View {
         )
       }
     }
+    .sheet(isPresented: installStatsQuestionBinding) {
+      if let question = session.installStatsQuestion {
+        InstallStatsQuestionSheet(
+          question: question,
+          onAnswer: { session.answerInstallStatsQuestion(shares: $0) })
+      }
+    }
     .sheet(isPresented: $showsShutdownConfirmation) {
       ConfirmationSheet.shutDown(
         volumeName: session.recoveryTargetVolumeName,
@@ -239,9 +248,7 @@ struct OnePageInstallerView: View {
   }
 
   private var preservedReinstallAction: (() -> Void)? {
-    guard case .existingInstallRefused(let host) = session.phase,
-      host.existingInstalls.count == 1
-    else { return nil }
+    guard session.canShowExistingInstallOptions else { return nil }
     return { session.showExistingInstallOptions() }
   }
 
@@ -333,6 +340,10 @@ struct OnePageInstallerView: View {
     case .done: .done
     case .unsupported, .failed: nil
     }
+  }
+
+  private func partitionOption(in layout: DiskLayoutDisplay) -> DiskLayoutDisplay.Option? {
+    layout.options.first { $0.id == selectedPartitionOption } ?? layout.preselectedOption
   }
 
   private var targetName: String {
@@ -509,9 +520,10 @@ struct OnePageInstallerView: View {
 
     case .partitions(_, let layout):
       PartitionsPanel(
-        layout: layout, selectedOption: $selectedPartitionOption,
+        layout: layout,
+        selectedOption: Binding(
+          get: { partitionOption(in: layout)?.id }, set: { selectedPartitionOption = $0 }),
         enabled: session.canChoosePartitionAction,
-        onShrink: { target in Task { await session.install(into: target) } },
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
@@ -539,14 +551,35 @@ struct OnePageInstallerView: View {
           onEditingChange: { session.setSizeEditing($0) }
         )
         .onAppear(perform: applyEncryptionDefault)
+        if MacOSRemovalFeature.isEnabled {
+          Picker(
+            "Boot mode",
+            selection: Binding(get: { session.bootMode }, set: { session.setBootMode($0) })
+          ) {
+            Text("Dual Boot").tag(BootMode.dualBoot)
+            Text("Single Boot").tag(BootMode.singleBoot)
+          }
+          .pickerStyle(.segmented)
+          .disabled(session.isBusy)
+          if session.bootMode == .singleBoot {
+            Text("macOS stays in place until you finish Recovery setup and choose Remove macOS.")
+              .foregroundStyle(InstallerTheme.secondaryText)
+          }
+        }
         if let notice = session.allocationNotice {
           CautionCallout(text: notice)
         }
         if !flavour.has(.review), session.prefetchState != .verified {
           PrefetchStrip(
             state: session.prefetchState,
-            onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+            onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+            onApproveMetered: session.canApproveMeteredPrefetch
+              ? { session.approveMeteredPrefetch() } : nil
           )
+        } else if let meteredWarning = PlainLanguage.prefetchMeteredWarning(
+          for: session.prefetchState)
+        {
+          CautionCallout(text: meteredWarning)
         }
         // No Ready to install here: Space says what Developer mode allows.
         if Self.showsStartupSecurityLine(
@@ -567,7 +600,9 @@ struct OnePageInstallerView: View {
       DiskSplitPanel(plan: plan, editable: false, onSizeChosen: { _ in })
       PrefetchStrip(
         state: session.prefetchState,
-        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+        onApproveMetered: session.canApproveMeteredPrefetch
+          ? { session.approveMeteredPrefetch() } : nil
       )
       if plan.updatesBootLoader {
         EmptyView()
@@ -682,14 +717,12 @@ struct OnePageInstallerView: View {
           .disabled(session.isBusy)
       }
       Button(PlainLanguage.checkContinue) {
-        guard let option = layout.options.first(where: { $0.id == selectedPartitionOption })
-        else { return }
+        guard let option = partitionOption(in: layout) else { return }
         Task { await session.install(into: option.target) }
       }
       .auroraPrimaryButton()
       .disabled(
-        !session.canChoosePartitionAction
-          || !layout.options.contains(where: { $0.id == selectedPartitionOption })
+        !session.canChoosePartitionAction || partitionOption(in: layout) == nil
       )
       .keyboardShortcut(.defaultAction)
 
@@ -802,11 +835,24 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.checkAgain) { Task { await recheck() } }
           .auroraSecondaryButton()
       }
-      if session.canStartOver {
+      if session.canRemoveUnfinishedInstallation, failure.retryRecoveryAvailable {
+        removeUnfinishedButton.auroraSecondaryButton()
+      } else if session.canStartOver, !session.canRemoveUnfinishedInstallation {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if failure.retryRecoveryAvailable {
+      if session.canRemoveUnfinishedInstallation, !failure.retryRecoveryAvailable {
+        removeUnfinishedButton
+          .auroraPrimaryButton()
+          .keyboardShortcut(.defaultAction)
+      } else if session.helperResumeAvailable {
+        Button(PlainLanguage.startHelperToResumeAction) {
+          session.presentResumeHelperCredentials()
+        }
+        .auroraPrimaryButton()
+        .disabled(!session.canStartHelperToResume)
+        .keyboardShortcut(.defaultAction)
+      } else if failure.retryRecoveryAvailable {
         Button(PlainLanguage.retry) { showsRecoveryRetryConfirmation = true }
           .auroraPrimaryButton()
           .disabled(!session.canRetryRecoveryAuthorization)
@@ -848,7 +894,9 @@ struct OnePageInstallerView: View {
     .id(session.planRevision)
     PrefetchStrip(
       state: session.prefetchState,
-      onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+      onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+      onApproveMetered: session.canApproveMeteredPrefetch
+        ? { session.approveMeteredPrefetch() } : nil
     )
     if plan.updatesBootLoader {
       EmptyView()
@@ -906,14 +954,23 @@ struct OnePageInstallerView: View {
           encryptionEnabled: !locked && !session.isBusy && !session.isEditingSize,
           developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
           onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
-          onChangeSpace: locked ? nil : { showsReview = false }
+          onChangeSpace: locked ? nil : { showsReview = false },
+          installStats: session.installStatsPreview(for: plan).map { preview in
+            InstallStatsChoice(
+              isOn: Binding(
+                get: { session.sharesInstallStats }, set: { session.setSharesInstallStats($0) }),
+              enabled: !locked && !session.isBusy, preview: preview,
+              system: plan.preservesStage1 ? nil : descriptor.shortTitle)
+          }
         ) {
           EmptyView()
         }
       }
       PrefetchStrip(
         state: session.prefetchState,
-        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil
+        onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,
+        onApproveMetered: session.canApproveMeteredPrefetch
+          ? { session.approveMeteredPrefetch() } : nil
       )
       if let notice = session.allocationNotice {
         CautionCallout(text: notice)
@@ -945,10 +1002,13 @@ struct OnePageInstallerView: View {
       if let technical {
         InstallerDetailsButton(title: "Details", text: technical)
       }
-      if session.hasExecutionStarted && !retryAvailable {
+      if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
-          text:
-            "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
+          text: session.canRemoveUnfinishedInstallation
+            ? PlainLanguage.unfinishedCanBeRemoved
+            : session.canStartOver
+              ? PlainLanguage.unfinishedCanStartOver
+              : "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
         )
         .multilineTextAlignment(.leading)
         InstallerDetailsButton(
@@ -973,6 +1033,17 @@ struct OnePageInstallerView: View {
     }
     return ExistingInstallationContent(
       partial: !host.existingInstalls.isEmpty && host.existingInstalls.allSatisfy(\.partial))
+  }
+
+  /// Starts over and opens the Erase review for what this attempt left.
+  private var removeUnfinishedButton: some View {
+    Button(PlainLanguage.removeUnfinished) {
+      Task {
+        if let target = await session.removeUnfinishedInstallation() {
+          onEraseInstallation(target)
+        }
+      }
+    }
   }
 
   /// The review's primary button for this plan.
@@ -1062,6 +1133,19 @@ struct OnePageInstallerView: View {
 
   // MARK: Plumbing
 
+  /// Waits for a confirmation the person already opened.
+  private var installStatsQuestionBinding: Binding<Bool> {
+    Binding(
+      get: {
+        !rendersExistingSession && session.installStatsQuestion != nil
+          && !showsStartOverConfirmation && !showsRecoveryRetryConfirmation
+      },
+      set: { presented in
+        if !presented { session.answerInstallStatsQuestion(shares: false) }
+      }
+    )
+  }
+
   private var credentialSheetBinding: Binding<Bool> {
     Binding(
       get: { !rendersExistingSession && session.credentialSheet.context != nil },
@@ -1080,6 +1164,7 @@ struct OnePageInstallerView: View {
 struct PrefetchStrip: View {
   let state: PayloadPrefetchState
   var onRetry: (() -> Void)?
+  var onApproveMetered: (() -> Void)?
   @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
@@ -1106,8 +1191,19 @@ struct PrefetchStrip: View {
               Button(PlainLanguage.prefetchRetry, action: onRetry)
                 .auroraSecondaryButton(size: .regular)
             }
+          } else if case .awaitingMeteredConfirmation = state {
+            if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {
+              CautionCallout(text: meteredWarning)
+            }
+            if let onApproveMetered {
+              Button(PlainLanguage.prefetchDownloadNow, action: onApproveMetered)
+                .auroraSecondaryButton(size: .regular)
+            }
           } else {
             ProgressTrack(fraction: fraction)
+            if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {
+              CautionCallout(text: meteredWarning)
+            }
           }
         }
       }
@@ -1125,7 +1221,7 @@ struct PrefetchStrip: View {
 
   private var fraction: Double? {
     switch state {
-    case .downloading(let completed, let total), .paused(let completed, let total):
+    case .downloading(let completed, let total, _), .paused(let completed, let total):
       total > 0 ? Double(completed) / Double(total) : nil
     case .verifying:
       1
@@ -1136,7 +1232,7 @@ struct PrefetchStrip: View {
 
   private var accessory: String? {
     switch state {
-    case .downloading(let completed, let total), .paused(let completed, let total):
+    case .downloading(let completed, let total, _), .paused(let completed, let total):
       total > 0 && completed < total
         ? PlainLanguage.progressBytes(completed: completed, total: total) : nil
     default:
@@ -1515,8 +1611,8 @@ struct InstallPanel: View {
         }
 
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-          if progress.showsResizeSlowReassurance(at: context.date) {
-            Text(PlainLanguage.installResizeSlowReassurance)
+          if let note = progress.resizeNote(at: context.date) {
+            Text(note)
               .auroraHelpText()
               .frame(maxWidth: .infinity, alignment: .leading)
           }

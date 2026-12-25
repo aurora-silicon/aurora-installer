@@ -13,7 +13,8 @@ enum DistributionChooserLayout {
   static let tileSpacing: CGFloat = 10
   static let tileWidth =
     (columnWidth - tileSpacing * CGFloat(tilesPerRow - 1)) / CGFloat(tilesPerRow)
-  static let tileHeight: CGFloat = 80
+  /// Two rows of tiles and the desktops fit the default window unscrolled.
+  static let tileHeight: CGFloat = 72
   static let monogramSize: CGFloat = 28
   /// The tile name's minimum room at the narrowest supported window.
   static let tileTextWidth = tileWidth - 2 * Space.s
@@ -48,6 +49,8 @@ struct AuroraWelcomeView: View {
   @Binding var selection: AuroraInstallationSelection
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
+  /// What that channel offers the selection on this Mac, once it is known.
+  var availability: ReleaseChannelAvailability?
   /// Developer mode may add distributions that aren't ready for everyone.
   var distributions: [DistributionDescriptor]
   var onContinue: () -> Void
@@ -58,13 +61,14 @@ struct AuroraWelcomeView: View {
 
   init(
     selection: Binding<AuroraInstallationSelection>, device: MacHeaderDisplay = .unknown,
-    channel: ReleaseChannel? = nil,
+    channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
     distributions: [DistributionDescriptor] = DistributionRegistry.installable,
     onContinue: @escaping () -> Void, onLayoutFrame: ((String, CGRect) -> Void)? = nil
   ) {
     self._selection = selection
     self.device = device
     self.channel = channel
+    self.availability = availability
     self.distributions = distributions
     self.onContinue = onContinue
     self.onLayoutFrame = onLayoutFrame
@@ -81,6 +85,7 @@ struct AuroraWelcomeView: View {
 
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.openURL) private var openURL
 
   /// What this flavour may show: a flavour with its own target list (the
   /// Omarchy flavour lists only Omarchy) shows exactly that list, its
@@ -96,7 +101,7 @@ struct AuroraWelcomeView: View {
     if !flavour.allowsDistributionPicker || flavour.targetOrder != nil {
       return flavour.offered(from: distributions)
     }
-    return distributions
+    return flavour.withoutExternalTargets(distributions)
   }
 
   /// Distributions shown on the "Other distributions" screen: omits the
@@ -198,8 +203,14 @@ struct AuroraWelcomeView: View {
       )
       .frame(maxHeight: .infinity, alignment: showsHero ? .center : .top)
     } note: {
-      Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
-        .chooserFrame("notice", to: onLayoutFrame)
+      VStack(alignment: .leading, spacing: Space.xs) {
+        if let channelNotice {
+          Text(channelNotice)
+            .foregroundStyle(flavour.palette.text.color)
+        }
+        Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
+      }
+      .chooserFrame("notice", to: onLayoutFrame)
     } actions: {
       Button("Continue", action: onContinue)
         .auroraPrimaryButton()
@@ -218,7 +229,21 @@ struct AuroraWelcomeView: View {
       {
         showsAll = true
       }
+      // A saved installation can bring back a system that is only a link now.
+      if flavour.externalTargets.contains(where: { $0.id == selection.distribution.rawValue }),
+        let first = listedDistributions.first
+      {
+        select(first)
+      }
     }
+  }
+
+  /// Says when the channel in use has no build of the selection for this Mac.
+  private var channelNotice: String? {
+    guard let channel, let selectedDistribution else { return nil }
+    let desktop = selectedDistribution.desktop(selection.desktop)?.title
+    return PlainLanguage.channelHasNoBuild(
+      channel, of: selectedDistribution.shortTitle, desktop: desktop, availability: availability)
   }
 
   /// Every pick goes through here.
@@ -326,13 +351,19 @@ struct AuroraWelcomeView: View {
   /// evenly across the full column width so there is never trailing empty gap.
   private var distributionGrid: some View {
     let distributions = listedDistributions
-    let rows = Layout.rows(count: distributions.count, maxPerRow: Layout.tilesPerRow)
+    let links = flavour.externalTargets
+    let tileCount = distributions.count + links.count
+    let rows = Layout.rows(count: tileCount, maxPerRow: Layout.tilesPerRow)
     let columnsPerRow = rows.first?.count ?? 1
     return VStack(alignment: .leading, spacing: Layout.tileSpacing) {
       ForEach(rows, id: \.first) { row in
         HStack(spacing: Layout.tileSpacing) {
           ForEach(row, id: \.self) { index in
-            distributionTile(distributions[index], index: index)
+            if index < distributions.count {
+              distributionTile(distributions[index], index: index)
+            } else {
+              externalTile(links[index - distributions.count], index: index)
+            }
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -353,8 +384,9 @@ struct AuroraWelcomeView: View {
         focusedTile
         ?? distributions.firstIndex(where: { $0.distribution == selection.distribution }) ?? 0
       let next = current + step
-      guard step != 0, distributions.indices.contains(next) else { return }
-      select(distributions[next])
+      guard step != 0, (0..<tileCount).contains(next) else { return }
+      // Reaching a link only focuses it; opening it takes a click or Space.
+      if next < distributions.count { select(distributions[next]) }
       focusedTile = next
     }
     .accessibilityElement(children: .contain)
@@ -385,6 +417,39 @@ struct AuroraWelcomeView: View {
       .frame(height: Layout.tileHeight)
     }
     .accessibilityValue(Self.tileAccessibilityValue(for: distribution))
+    .focused($focusedTile, equals: index)
+    .chooserFrame("tile-\(index)", to: onLayoutFrame)
+  }
+
+  /// A system with its own installer: the tile opens its page and leaves the
+  /// choice, the disk and the downloads alone.
+  private func externalTile(_ link: ExternalTarget, index: Int) -> some View {
+    let note = link.note(chip: device.chip)
+    let explanation = link.explanation(chip: device.chip)
+    return SelectionCard(selected: false, label: link.target.shortTitle) {
+      openURL(link.page)
+    } content: {
+      VStack(spacing: Space.xxs) {
+        TargetLogo(target: link.target, size: Layout.monogramSize)
+          .padding(.bottom, Space.xxs)
+        HStack(spacing: Space.xs) {
+          Text(link.target.shortTitle).font(InstallerTheme.label)
+          Image(systemName: "arrow.up.forward").font(InstallerTheme.caption)
+            .foregroundStyle(.secondary)
+        }
+        .lineLimit(1).fixedSize()
+        .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
+        Text(note).font(InstallerTheme.caption).foregroundStyle(.secondary)
+          .lineLimit(1).minimumScaleFactor(0.8)
+      }
+      .padding(.horizontal, Space.s)
+      .frame(maxWidth: .infinity)
+      .frame(height: Layout.tileHeight)
+    }
+    .help(explanation)
+    .accessibilityValue(explanation)
+    .accessibilityHint("Opens \(link.site) in your browser")
+    .accessibilityAddTraits(.isLink)
     .focused($focusedTile, equals: index)
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
   }
@@ -472,10 +537,6 @@ struct AuroraWelcomeView: View {
   static func notice(for distribution: DistributionDescriptor) -> AttributedString {
     let markdown = distribution.noticeMarkdown
     return (try? AttributedString(markdown: markdown)) ?? AttributedString(markdown)
-  }
-
-  private func sectionTitle(_ text: String) -> some View {
-    Text(text).font(InstallerTheme.sectionLabel).foregroundStyle(.secondary)
   }
 }
 

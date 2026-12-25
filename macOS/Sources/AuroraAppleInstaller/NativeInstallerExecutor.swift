@@ -49,7 +49,8 @@
     /// Refuses, before the first disk change, a disk that already holds
     /// partitions with this payload's filesystem IDs.
     private let refuseLeftovers: @Sendable (ImportedEngineHandoffPackage) async throws -> Void
-    private let refuseMetadataLeftovers: @Sendable (ImportedEngineHandoffPackage) throws -> Void
+    private let refuseMetadataLeftovers:
+      @Sendable (ImportedEngineHandoffPackage) async throws -> Void
     private let validateSourceOwner:
       @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap
@@ -110,7 +111,10 @@
       validatePayload = { try await NativePayloadPreflight.check($0) }
       validateMetadataOnly = { try NativePayloadPreflight.checkMetadataOnly($0) }
       refuseLeftovers = { try await NativeSharedImageIDs.check($0) }
-      refuseMetadataLeftovers = { try NativeSharedImageIDs.checkMetadataESP($0) }
+      refuseMetadataLeftovers = {
+        try NativeSharedImageIDs.checkMetadataESP($0)
+        try await NativeSharedImageIDs.checkRemote($0)
+      }
       validateSourceOwner = {
         try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
       }
@@ -150,9 +154,11 @@
       refuseLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
         try await NativeSharedImageIDs.check($0)
       },
-      refuseMetadataLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) throws -> Void = {
-        try NativeSharedImageIDs.checkMetadataESP($0)
-      },
+      refuseMetadataLeftovers:
+        @escaping @Sendable (ImportedEngineHandoffPackage) async throws ->
+        Void = {
+          try NativeSharedImageIDs.checkMetadataESP($0)
+        },
       validateSourceOwner:
         @escaping @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap =
@@ -311,9 +317,11 @@
       let deferredChipUsesExecuteWindow: Bool
       do {
         if package.deferredPayload != nil {
-          deferredChipUsesExecuteWindow = try InstallerPerformance.measure("payload_preflight") {
+          deferredChipUsesExecuteWindow = try await InstallerPerformance.measuring(
+            "payload_preflight"
+          ) {
             let facts = try validateMetadataOnly(package)
-            try refuseMetadataLeftovers(package)
+            try await refuseMetadataLeftovers(package)
             return AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)
           }
         } else {
@@ -598,6 +606,7 @@
             try await preparedFinishing.prepare(
               journal: journal, authorization: authorization,
               sourceBootstrap: sourceBootstrap, recovery: recovery,
+              bootMode: installConf?.bootMode ?? .dualBoot,
               remotePrefetch: remoteFirmwarePrefetch)
           }
         } catch {
@@ -625,7 +634,18 @@
             package: package, journal: journal,
             authorization: authorization, requirement: requirement, fullReadback: fullReadback)
         }
-      } catch let error as NativeInstallerExecutionError { throw error } catch {
+      } catch let error as NativeInstallerExecutionError {
+        throw error
+      } catch NativeHandoffValidationError.startupSelectionFailed(let detail) {
+        let redacted = EngineStandardErrorRedactor.redact(
+          Data(detail.utf8), truncated: false, secrets: [authorization.password])
+        throw NativeInstallerExecutionError.engineFailed(
+          EngineFailureReport(
+            notice: EngineFailureNotice(
+              reason: .recoveryPreparation, exitStatus: 1,
+              diskUnchanged: false, summary: Self.startupSelectionSummary(redacted)),
+            redactedStandardErrorTail: redacted))
+      } catch {
         throw NativeInstallerExecutionError.engineFailed(
           EngineFailureReport(
             notice: EngineFailureNotice(
@@ -801,7 +821,7 @@
       case NativeAPFSError.changedLayout, NativeAPFSError.changedTarget,
         NativeOSPartitionError.changedLayout, NativeHandoffValidationError.changedLayout,
         NativeInstallAdmissionError.existingInstallation, NativeInstallAdmissionError.deviceChanged,
-        NativeInspectionError.invalidLayout:
+        NativeInspectionError.invalidLayout, NativeInspectionError.containerSmallerThanPartition:
         true
       default: false
       }
@@ -911,6 +931,8 @@
       switch error {
       case NativeHandoffValidationError.authorizationFailed:
         return "macOS didn't accept the password to choose this installation as the startup disk."
+      case NativeHandoffValidationError.startupSelectionFailed(let detail):
+        return Self.startupSelectionSummary(detail)
       case NativePreservedInstallError.changedLayout, NativePreservedInstallError.unavailable:
         return NativeStage1UpdateError.changedInstallation.summary
       case is NativeBootChainError:
@@ -921,6 +943,10 @@
     }
 
     static func preservedSummary(for error: any Error) -> String? {
+      let underlying = (error as? NativePreservedBootSelectionFailure)?.operation ?? error
+      if case NativeHandoffValidationError.startupSelectionFailed(let detail) = underlying {
+        return Self.startupSelectionSummary(detail)
+      }
       if let chain = error as? NativeBootChainError, chain.releaseLacksMachO {
         return NativeBootChainError.releaseLacksMachOSummary
       }
@@ -968,6 +994,20 @@
       case is CancellationError: "\(sourceOwnerSummaryPrefix): the check was canceled."
       default: "\(sourceOwnerSummaryPrefix)."
       }
+    }
+
+    private static let startupSelectionSummaryPrefix =
+      "macOS couldn't set Aurora as the startup disk"
+
+    static func startupSelectionSummary(_ detail: String) -> String {
+      let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { return "\(startupSelectionSummaryPrefix)." }
+      return "\(startupSelectionSummaryPrefix): \(clean)"
+    }
+
+    public static func isStartupSelectionSummary(_ summary: String) -> Bool {
+      summary == "\(startupSelectionSummaryPrefix)."
+        || summary.hasPrefix("\(startupSelectionSummaryPrefix): ")
     }
 
     /// Whether a shown summary is a refusal about macOS's Preboot list of

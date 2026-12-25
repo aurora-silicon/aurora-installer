@@ -26,6 +26,8 @@
       var wifiBoard: String?
       var systemFirmware: URL?
       var stubLacksBoard = false
+      /// More Bluetooth files of the Recovery image: name to contents.
+      var otherBluetooth: [String: Data] = [:]
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
       init(
         machine: String = "j700", machO: Bool = false, secureStage1StandIn: Bool = false,
@@ -175,6 +177,10 @@
                   at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
                   attributes: [.posixPermissions: 0o700])
                 try data.write(to: path)
+              }
+              for (name, data) in self.otherBluetooth {
+                try data.write(
+                  to: root.appendingPathComponent("usr/share/firmware/bluetooth/" + name))
               }
             }
             return NativeFirmwareMountedImage(
@@ -482,6 +488,24 @@
       XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/") })
     }
 
+    func testBluetoothIsThisBoardsOnlyInThePackageAndTheFallbackArchive() async throws {
+      for (board, trimmed) in [("tokara", true), ("j314s", false)] {
+        let fixture = try await Fixture(machine: "j314s")
+        fixture.wifiBoard = board
+        fixture.otherBluetooth = [
+          "BCM4388C2_1_PCIE_macOS_Willamette_Garden_OS_USI_1.bin": Data("other board".utf8)
+        ]
+        _ = try await fixture.prepareVendor()
+        let (manifest, fallback) = try vendorOutputs(fixture)
+        XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"), board)
+        XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.ptb"), board)
+        XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/BCM4388B0") }, board)
+        // An image without this board's Bluetooth keeps its whole set.
+        XCTAssertEqual(!manifest.contains("apple,garden"), trimmed, board)
+        XCTAssertEqual(!fallback.contains { $0.contains("_Garden_") }, trimmed, board)
+      }
+    }
+
     func testRecoveryWiFiStaysForUncoveredStubsAndACoveredStubMustHaveTheBoard() async throws {
       let fixture = try await Fixture(machine: "j314s")
       fixture.wifiBoard = "j314s"
@@ -564,6 +588,19 @@
       XCTAssertTrue(
         FileManager.default.fileExists(
           atPath: fixture.system.appendingPathComponent("Aurora Installer.app").path))
+    }
+
+    func testSingleBootIsPublishedInRecoveryConfiguration() async throws {
+      let fixture = try await Fixture()
+      _ = try await fixture.prepareVendor()
+      try await fixture.recovery.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap, bootMode: .singleBoot)
+      let url = fixture.system.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let object = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+      XCTAssertEqual(object["installBootMode"] as? String, "single-boot")
     }
 
     func testRecoveryReadsBackTheGeneratedInstallIDsInTheCompletedTree() async throws {

@@ -20,14 +20,17 @@ enum RecoveryBranding {
 
   static let productName = AuroraDesign.Copy.productName(flavour)
 
-  /// The system being installed, as people know it ("Fedora Remix").
-  static let systemName: String =
+  /// The system being installed, as people know it ("Fedora Remix"). A
+  /// chooser title such as "Aurora, based on Debian testing" reads as the
+  /// startup name, "Aurora Debian Testing", on every page. Where the person
+  /// must pick the volume itself, the pages use `DestinationVolume.name`.
+  static let systemName: String = InstallConfiguration.systemDisplayName(
     previewDistribution
-    ?? configured { $0.distributionName }.flatMap {
-      InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
-    }
-    ?? (flavour == .aurora
-      ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour))
+      ?? configured { $0.distributionName }.flatMap {
+        InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
+      }
+      ?? (flavour == .aurora
+        ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour)))
 
   /// The channel pill, or nil on the stable channel.
   static let channel: String? = AuroraDesign.Copy.channelLabel(
@@ -65,22 +68,7 @@ enum RecoveryBranding {
 
   /// Distribution logo for the Complete screen when bundled in DistributionLogos/.
   static func distributionMark(dark: Bool) -> NSImage? {
-    let lower = systemName.lowercased()
-    let logo: String?
-    if lower.contains("fedora") {
-      logo = "fedora"
-    } else if lower.contains("arch") || lower.contains("alarm") {
-      logo = "arch"
-    } else if lower.contains("nix") {
-      logo = "nixos"
-    } else if lower.contains("debian") {
-      logo = "debian"
-    } else if lower.contains("omarchy") {
-      logo = "omarchy"
-    } else {
-      logo = nil
-    }
-    guard let logo else { return nil }
+    guard let logo = DistributionLogo.name(forSystem: systemName) else { return nil }
     if dark,
       let darkImg = image(logo + "-dark@2x", subdirectory: "DistributionLogos")
         ?? image(logo + "-dark", subdirectory: "DistributionLogos")

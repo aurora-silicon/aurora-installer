@@ -123,7 +123,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var currentStubOverride: StubOverrideChoice? { lock.withLock { stubOverride } }
 
   private var inspector: any NativeInstallerInspecting {
-    injectedInspector ?? NativeInstallerInspector(stubOverride: currentStubOverride)
+    injectedInspector
+      ?? NativeInstallerInspector(
+        stubOverride: currentStubOverride,
+        firstLookImageBytes: selection.distribution == .omarchy
+          ? nil : NativeInstallerInspector.smallestImageBytes)
   }
 
   private func stagingEstimate(_ device: String, _ metadata: StagedInstallerArtifact) async throws
@@ -142,6 +146,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   private func loadConfiguration() throws -> InstallerReleaseConfiguration {
     try Self.releaseConfiguration(for: selection)
+  }
+
+  /// How to reach the helper. Every profile names the same one, so a saved
+  /// installation of a system this app no longer carries can still be looked
+  /// up, finished or set aside. Never a source for a catalog or a download.
+  static func helperConfiguration(
+    for selection: AuroraInstallationSelection,
+    resources: URL? = Bundle.main.resourceURL
+  ) throws -> InstallerReleaseConfiguration {
+    do {
+      return try releaseConfiguration(for: selection, resources: resources)
+    } catch AuroraProfileError.unavailable(let summary) {
+      guard selection.distribution.descriptor?.availability == .hidden else {
+        throw AuroraProfileError.unavailable(summary)
+      }
+      return try releaseConfiguration(for: AuroraInstallationSelection(), resources: resources)
+    }
   }
 
   /// Every profile has its own descriptor, so its own signed catalog on each
@@ -303,6 +324,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
+  private var installStatsChoice: Bool?
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
@@ -329,6 +351,45 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
+  func installStatsFacts() -> InstallStatsFacts? {
+    let (host, release, channel) = lock.withLock {
+      (hostInspection, reusableAssets?.catalogIdentity.sequence, selectedLane)
+    }
+    guard let host, let release, let installer = InstallerVersion.current() else { return nil }
+    let system = ProcessInfo.processInfo.operatingSystemVersion
+    let macOS =
+      "\(system.majorVersion).\(system.minorVersion)"
+      + (system.patchVersion > 0 ? ".\(system.patchVersion)" : "")
+    return InstallStatsFacts(
+      installer: installer.description, channel: channel, release: release,
+      profile: selection.profileID, model: host.identity.model, chip: host.identity.chip,
+      macOS: macOS)
+  }
+
+  func handOverInstallStatsChoice(_ shares: Bool?) {
+    lock.withLock { installStatsChoice = shares }
+    InstallerLog.progress(
+      "Install statistics: \(shares.map { $0 ? "shared" : "not shared" } ?? "not asked here")")
+  }
+
+  func savedInstallStats() -> Data? {
+    try? Self.pendingJobStore().loadInstallStats()
+  }
+
+  func saveInstallStats(_ record: Data?) {
+    do {
+      try Self.pendingJobStore().saveInstallStats(record)
+    } catch {
+      InstallerLog.progress("The install statistics record couldn’t be updated: \(error)")
+    }
+  }
+
+  func sendInstallStats(_ body: Data) async {
+    InstallerLog.progress("Sharing install statistics: \(String(decoding: body, as: UTF8.self))")
+    let sent = await InstallStatsSender.send(body)
+    InstallerLog.progress(sent ? "Install statistics sent" : "Install statistics weren’t sent")
+  }
+
   func cancelPlanPreparation() {
     lock.withLock {
       preparationGeneration = UUID()
@@ -340,7 +401,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   private func accountClient() throws -> AuthenticatedEngineXPCSubmitter {
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     return try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
@@ -366,8 +427,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       action: "prepare", ticket: ticket, username: username, password: password)
   }
 
-  func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
-    try await accountClient().recoveryAccount(action: "handoff", ticket: ticket)
+  func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+    async throws -> RecoveryAccountReply
+  {
+    let client = try accountClient()
+    guard let choosingStartupDisk else {
+      return try await client.recoveryAccount(action: "handoff", ticket: ticket)
+    }
+    return try await client.recoveryHandoff(
+      ticket: ticket, choosingStartupDisk: choosingStartupDisk)
   }
 
   func finalizeRecoveryAccount(ticket: String, password: Data) async throws -> RecoveryAccountReply
@@ -456,8 +524,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      engineFailure =
-        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+      engineFailure = PlainLanguage.diskCheckFailure(error)
     }
     if let engineFailure {
       InstallerLog.error(engineFailure)
@@ -491,10 +558,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
     }
 
+    let reservedBytes = knownPlanningReserveBytes()
     return display(
       host: host, engine: engine, engineFailure: engineFailure,
       unsupportedModel: unsupportedModel, knownInstallations: knownInstallations,
-      diskLayout: diskLayout.flatMap { Self.layoutDisplay($0, inventory: engine?.inventory) })
+      diskLayout: diskLayout.flatMap {
+        Self.layoutDisplay(
+          $0, inventory: engine?.inventory,
+          reservedBytes: reservedBytes ?? 0,
+          includesDownloadReserve: reservedBytes != nil)
+      },
+      reservedBytes: reservedBytes ?? 0)
+  }
+
+  /// The download and temporary-file reserve from a release already read in
+  /// this session, or nil before the signed catalog has been fetched.
+  private func knownPlanningReserveBytes() -> UInt64? {
+    guard let assets = lock.withLock({ reusableAssets }) else { return nil }
+    return assets.planningReserveBytes(
+      payloadBytesOnDisk: prefetch.bytesOnDisk(for: assets.payload))
   }
 
   /// The signed catalog's model list for the unsupported-Mac message. Any
@@ -537,7 +619,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let host = lock.withLock({ hostInspection }) else {
       return ReleaseChannelReport(availability: [:])
     }
-    let deviceIdentifier = host.identity.deviceIdentifier
+    return await Self.channelReport(
+      for: selection, deviceIdentifier: host.identity.deviceIdentifier, buildProfile: buildProfile)
+  }
+
+  /// The same report before any session exists, for the Release channel menu
+  /// while the person is still choosing a distribution.
+  static func channelReport(for selection: AuroraInstallationSelection) async
+    -> ReleaseChannelReport
+  {
+    guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else {
+      return ReleaseChannelReport(availability: [:])
+    }
+    return await channelReport(
+      for: selection, deviceIdentifier: identity.deviceIdentifier,
+      buildProfile: InstallerBuildProfile.current)
+  }
+
+  private static func channelReport(
+    for selection: AuroraInstallationSelection, deviceIdentifier: String,
+    buildProfile: InstallerBuildProfile
+  ) async -> ReleaseChannelReport {
     let everyChannelFailed = { (error: any Error) in
       ReleaseChannelReport(
         availability: Dictionary(
@@ -547,13 +649,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     let configuration: InstallerReleaseConfiguration
     do {
-      configuration = try loadConfiguration()
+      configuration = try releaseConfiguration(for: selection)
     } catch {
       return everyChannelFailed(error)
     }
     let stateDirectory: URL
     do {
-      stateDirectory = try installerWorkspace().state
+      stateDirectory = try installerWorkspace(
+        buildProfile: buildProfile, selection: selection
+      ).state
     } catch {
       return everyChannelFailed(error)
     }
@@ -819,6 +923,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) })
       } catch InstallerAllocationRecommendationError.noEligibleCandidate {
         throw InstallerPlanPreparationError.targetUnavailable
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: target, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
       }
       let chosen = recommendation.candidate
       let offset =
@@ -835,14 +944,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       else { throw InstallerPlanPreparationError.targetUnavailable }
     } else {
       if !existing.isEmpty { return .existingInstallChoice(existing) }
-      recommendation = try InstallerAllocationRecommendation(
-        inventory: inventory,
-        targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-        reservedBytes: planningReserve,
-        snapshotConstraint: {
-          APFSSnapshotInspector().constraint(in: host.storage)
-        }
-      )
+      do {
+        recommendation = try InstallerAllocationRecommendation(
+          inventory: inventory,
+          targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
+          reservedBytes: planningReserve,
+          snapshotConstraint: {
+            APFSSnapshotInspector().constraint(in: host.storage)
+          }
+        )
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: nil, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
+      }
     }
     if !preservingStage1 {
       // A fresh installation caches and decodes restore files on macOS and
@@ -961,6 +1077,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     return warning
   }
 
+  /// A macOS too full to shrink is told everything to free at once. When the
+  /// staging estimate isn't available, the refusal stays as it was.
+  private func includingStaging(
+    _ error: InstallerAllocationRecommendationError, inventory: ValidatedEngineInventory,
+    target: InstallerPlanTarget?, host: AppleSiliconHostInspection, assets: PreparedInstallerAssets
+  ) async -> InstallerAllocationRecommendationError {
+    guard case .insufficientSpace = error,
+      let staging = try? await stagingRequirement(
+        deviceIdentifier: host.identity.deviceIdentifier, metadata: assets.metadata),
+      let free = try? macOSFreeBytes()
+    else { return error }
+    let payloadBytes = assets.payload.artifact.expectedSizeBytes
+    return MacOSStagingAdmission.includingStaging(
+      error, inventory: inventory, target: target,
+      macOSStoreIdentifier: host.storage.physicalStoreIdentifier, macOSFreeBytes: free,
+      outstandingDownloadBytes: payloadBytes
+        - min(payloadBytes, prefetch.bytesOnDisk(for: assets.payload)),
+      stagingBytes: staging)
+  }
+
   private func stagingRequirement(
     deviceIdentifier: String, metadata: StagedInstallerArtifact
   ) async throws -> UInt64 {
@@ -1077,7 +1213,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   func cancelPayloadPrefetch() {
-    lock.withLock { plannedPayload = nil }
+    let payload = lock.withLock {
+      defer { plannedPayload = nil }
+      return plannedPayload
+    }
+    // A download still running is stopped because the choices it served
+    // changed (a different release channel or distribution, or the Mac was
+    // inspected again): say so once, as information, before the transfer
+    // reports that it was cancelled.
+    switch prefetch.currentState() {
+    case .downloading, .paused, .waitingForNetwork, .verifying:
+      if let payload {
+        InstallerLog.progress(
+          "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",
+          source: "download")
+      }
+    default: break
+    }
     prefetch.cancel()
   }
 
@@ -1092,6 +1244,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // A failed or cancelled download of the same digest starts afresh; a
     // running one is left alone.
     prefetch.begin(payload: payload)
+  }
+
+  func approveMeteredPayloadPrefetch() {
+    prefetch.approveMeteredDownload()
   }
 
   func prefetchPayload(
@@ -1167,7 +1323,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,
@@ -1183,6 +1339,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
+      if let failure = snapshot.recoveryRetryFailure {
+        return .requiresRecoveryRetry(failure)
+      }
       return .requiresRecoveryAuthorization
     }
     if let failure = snapshot.initialFailureWithoutDiskChanges {
@@ -1205,20 +1364,28 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func pendingInstallationOptions() async -> InstallerPendingOptions {
     guard let store = try? Self.pendingJobStore(), let hint = try? store.load(),
-      hint.ticket.selection == selection, let configuration = try? loadConfiguration(),
+      hint.ticket.selection == selection,
+      let configuration = try? Self.helperConfiguration(for: selection),
       let client = try? AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
         helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
     else { return InstallerPendingOptions() }
     do {
       try await client.waitForHelper(attempts: 10)
+    } catch {
+      // The helper isn't running (for example after a reboot), so it hasn't
+      // answered about the saved job; never treat that as a missing job.
+      return InstallerPendingOptions()
+    }
+    do {
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
       let retryAvailable =
         snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
-        retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
+        retry: retryAvailable, startOver: snapshot.startOverAvailable == true,
+        unfinishedSpace: snapshot.unfinishedInstallationSpace)
     } catch let error as InstallerJobError where error == .unavailable {
-      // The helper keeps no record of this job: only the hint is left.
+      // The helper answered and keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
     } catch {
       return InstallerPendingOptions()
@@ -1230,7 +1397,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
@@ -1267,7 +1434,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let hint = try store.load(), hint.ticket.selection == selection else {
       throw InstallerJobError.identityMismatch
     }
-    let configuration = try loadConfiguration()
+    let configuration = try Self.helperConfiguration(for: selection)
     let client = try AuthenticatedEngineXPCSubmitter(
       machServiceName: configuration.helperMachServiceName,
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement,
@@ -1318,6 +1485,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     preparation: @escaping @Sendable (String) -> Void,
     statusDetail: @escaping @Sendable (String?) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      bootMode: .dualBoot, journal: journal, preparation: preparation, statusDetail: statusDetail)
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    bootMode: BootMode,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
@@ -1327,6 +1508,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
+    }
+    if operation == .startHelperToResume {
+      throw InstallerAppError.approvalUnavailable
     }
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw NSError(
@@ -1355,16 +1539,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let lane = lock.withLock { selectedLane }
+    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
     let conf: InstallConf
     do {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
+        bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
-      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
+        bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
@@ -1416,7 +1603,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
-          case .updateBootLoader:
+          case .updateBootLoader, .startHelperToResume:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
             return try await coordinator.retryRecoveryAuthorization(
@@ -1579,7 +1766,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     engineFailure: String?,
     unsupportedModel: UnsupportedModelDisplay?,
     knownInstallations: [NativeKnownInstallation],
-    diskLayout: DiskLayoutDisplay?
+    diskLayout: DiskLayoutDisplay?,
+    reservedBytes: UInt64 = 0
   ) -> HostDisplay {
     let blocked: Bool
     if case .blocked = host.eligibility {
@@ -1589,7 +1777,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let existing = Self.existingInstalls(in: engine, knownInstallations: knownInstallations)
-    let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
+    let space =
+      existing.isEmpty
+      ? Self.spaceCheck(engine: engine, host: host, reservedBytes: reservedBytes) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
     var chipAndSpace = chipAndFreeSpace
@@ -1615,14 +1805,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// inventory: which free extents and containers it admits, and which
   /// installations it can reset in place.
   static func layoutDisplay(
-    _ layout: NativeDiskLayout, inventory: ValidatedEngineInventory?
+    _ layout: NativeDiskLayout, inventory: ValidatedEngineInventory?,
+    reservedBytes: UInt64 = 0,
+    includesDownloadReserve: Bool = false
   ) -> DiskLayoutDisplay? {
     guard let inventory else { return nil }
     var shrinkable = [String: UInt64]()
-    for candidate in inventory.candidates
-    where candidate.kind == "resize" && candidate.lengthBytes > candidate.minimumContainerBytes {
-      shrinkable[candidate.sourceIdentifier] =
-        candidate.lengthBytes - candidate.minimumContainerBytes
+    for candidate in inventory.candidates where candidate.kind == "resize" {
+      if let recommendation = try? InstallerAllocationRecommendation(
+        inventory: inventory,
+        reservedBytes: reservedBytes,
+        target: .shrink(sourceIdentifier: candidate.sourceIdentifier)
+      ) {
+        shrinkable[candidate.sourceIdentifier] = recommendation.maximumBytes
+      }
     }
     return DiskLayoutDisplay(
       layout: layout,
@@ -1630,9 +1826,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       shrinkableBytes: shrinkable,
       resettableSources: Set(
         inventory.candidates.filter { $0.kind == "reinstall" }.map(\.sourceIdentifier)),
+      includesDownloadReserve: includesDownloadReserve,
       icon: { region in
         region.systemVolumeUUID.flatMap(VolumeIconLocator.iconFile(forVolumeUUID:))
-          .map { .volumeIcon($0) } ?? .internalDrive
+          .map { .volumeIcon($0) } ?? (region.kind == .linux ? .linuxDrive : .internalDrive)
       })
   }
 
@@ -1651,7 +1848,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// can only be more generous than the check after the download.
   private static func spaceCheck(
     engine: ValidatedEngineTranscript?,
-    host: AppleSiliconHostInspection
+    host: AppleSiliconHostInspection,
+    reservedBytes: UInt64 = 0
   ) -> SpaceCheck? {
     guard engine?.support == .supported, let inventory = engine?.inventory else {
       return nil
@@ -1659,6 +1857,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       let recommendation = try InstallerAllocationRecommendation(
         inventory: inventory,
+        reservedBytes: reservedBytes,
         snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) }
       )
       return .fits(maximumBytes: recommendation.maximumBytes)

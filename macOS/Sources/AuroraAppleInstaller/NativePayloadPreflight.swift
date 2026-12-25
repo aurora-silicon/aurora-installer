@@ -47,6 +47,7 @@
       _ = try await NativeBootChain.admit(
         metadata: metadata, archive: archive, deviceIdentifier: package.deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],
+        overrideVersion: package.freshStubVersion,
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
     }
 
@@ -169,16 +170,30 @@
       if searches { return text.contains("set prefix=($root)/grub") }
       // A first-boot UUID change can interrupt a filesystem search. The
       // marker-based stub passes its selected partition directly to GRUB.
-      let marker = "($aurora_disk,gpt$aurora_number)/grub/aurora-boot-\(uuid)"
-      var required = [
-        "if test -f \"\(marker)\"; then",
-        #"set aurora_boot="$aurora_disk,gpt$aurora_number""#,
-        #"if [ -n "$aurora_boot" ]; then"#,
-        #"set root="$aurora_boot""#,
-        "export aurora_boot",
-        "set prefix=($root)/grub",
-        "configfile ($root)/grub/grub.cfg",
-      ][...]
+      // Newer stubs name the marker through aurora_marker, so an installed
+      // system's staged Boot UUID can replace it. Its default must still be
+      // this image's Boot UUID.
+      let markerPath = "/grub/aurora-boot-\(uuid)"
+      let slot = "($aurora_disk,gpt$aurora_number)"
+      let staged = text.split(separator: "\n").contains {
+        $0.trimmingCharacters(in: .whitespaces) == "set aurora_marker=\(markerPath)"
+      }
+      let markerTest =
+        staged
+        ? [
+          "set aurora_marker=\(markerPath)",
+          "if test -f \"\(slot)$aurora_marker\"; then",
+        ]
+        : ["if test -f \"\(slot)\(markerPath)\"; then"]
+      var required =
+        (markerTest + [
+          #"set aurora_boot="$aurora_disk,gpt$aurora_number""#,
+          #"if [ -n "$aurora_boot" ]; then"#,
+          #"set root="$aurora_boot""#,
+          "export aurora_boot",
+          "set prefix=($root)/grub",
+          "configfile ($root)/grub/grub.cfg",
+        ])[...]
       for line in text.split(separator: "\n") {
         if line.trimmingCharacters(in: .whitespaces) == required.first {
           required = required.dropFirst()
@@ -194,12 +209,13 @@
       var icon = PublishedContractNames.legacyVolumeIcon
       var filesystem: String?
       if let layout = template["layout_kind"], !(layout is NSNull) {
-        // Each layout binds the profiles of the distributions that declare it.
+        // Each layout binds the profiles of the distributions that declare it,
+        // hidden ones included: one may still have to be finished. Whether a
+        // new installation may start is `InstallerJobRegistry.begin`'s check.
         guard let layout = layout as? String,
           let contract = DistributionRegistry.payloadLayout(layout),
           let profile = template["installation_profile"] as? String,
-          contract.profileIDs.contains(profile),
-          AuroraInstallationSelection.allProfileIDs.contains(profile)
+          contract.profileIDs.contains(profile)
         else { throw NativePayloadPreflightError.invalidMetadata }
         icon = "aurora-volume.icns"
         filesystem = contract.filesystem

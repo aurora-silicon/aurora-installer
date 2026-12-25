@@ -38,22 +38,32 @@
     private let collect: @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
     /// A developer's stub override, which sizes the stub it installs.
     private var stubOverride: StubOverrideChoice?
+    /// Before the image's own metadata is there, places this large are offered
+    /// too. Nil measures them against the bundled baseline, an Omarchy image.
+    private var firstLookImageBytes: UInt64?
 
-    public init(stubOverride: StubOverrideChoice? = nil) {
+    /// About the smallest published image. The image's metadata decides before
+    /// anything is approved, and says how much is missing.
+    public static let smallestImageBytes: UInt64 = 6_000_000_000
+
+    public init(stubOverride: StubOverrideChoice? = nil, firstLookImageBytes: UInt64? = nil) {
       policy = { try NativeInspectionPolicy.sealed() }
       hardware = { try NativeInspectionHardware.live() }
       collect = { try NativeDiskCollector().collect(host: $0) }
       self.stubOverride = stubOverride
+      self.firstLookImageBytes = firstLookImageBytes
     }
 
     init(
       policy: @escaping @Sendable () throws -> NativeInspectionPolicy,
       hardware: @escaping @Sendable () throws -> NativeInspectionHardware,
-      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk
+      collect: @escaping @Sendable (AppleSiliconHostInspection) throws -> NativeCollectedDisk,
+      firstLookImageBytes: UInt64? = nil
     ) {
       self.policy = policy
       self.hardware = hardware
       self.collect = collect
+      self.firstLookImageBytes = firstLookImageBytes
     }
 
     public func inspect(host: AppleSiliconHostInspection, metadata: StagedInstallerArtifact? = nil)
@@ -70,6 +80,7 @@
           return try NativeInstallerInspection(
             transcript: NativeDiskInventory.unsupported(device: device))
         }
+        let imageBytes = metadata == nil ? self.firstLookImageBytes : nil
         let metadata =
           try metadata.map(NativeInstallationMetadata.authenticated) ?? policy.baselineMetadata
         let stub = try policy.stubBytes(
@@ -79,11 +90,13 @@
         let result = try NativeInstallerInspection(
           transcript: NativeDiskInventory.transcript(
             device: device, snapshot: disk.snapshot, containers: disk.containers,
-            metadata: metadata, stubBytes: stub),
+            metadata: metadata, stubBytes: stub, imageBytes: imageBytes),
           knownInstallations: NativeKnownInstallations.recognize(disk),
           displayGeometry: NativeDiskDisplayGeometry(snapshot: disk.snapshot),
           // Display only: a layout this cannot describe never blocks inspection.
-          diskLayout: try? NativeDiskLayout(disk))
+          // Permission-denied boot objects on other startup containers are
+          // deferred to the privileged helper, which runs as root.
+          diskLayout: try? NativeDiskLayout(disk, deferPermissionDenied: true))
         try Task.checkCancellation()
         return result
       }
@@ -111,15 +124,30 @@
     /// The EFI partitions a startup container's bootloader chainloads. Nil
     /// when its boot object can't be read or parsed: unknown, not none.
     static func bootPartitions(_ tree: any RemovalFileReading) -> [String]? {
-      guard
-        let boot = try? tree.read(
-          ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
-        let names = RemovalEvidence.efiPartitions(bootObject: boot)
-      else { return nil }
+      bootPartitionProbe(tree).partitions
+    }
+
+    static func bootPartitionProbe(_ tree: any RemovalFileReading) -> (
+      partitions: [String]?, permissionDenied: Bool, missing: Bool
+    ) {
+      let boot: Data?
+      do {
+        boot = try tree.read(
+          ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+          limit: RemovalEvidence.maximumStubBootObjectBytes)
+      } catch let failure as RemovalFailure where failure.permissionDenied {
+        return (nil, true, false)
+      } catch {
+        return (nil, false, false)
+      }
+      guard let boot else { return (nil, false, true) }
+      guard let names = RemovalEvidence.efiPartitions(bootObject: boot) else {
+        return (nil, false, false)
+      }
       let parsed = names.map { UUID(uuidString: $0)?.uuidString }
       // One unreadable name makes the whole list unknown.
-      guard parsed.allSatisfy({ $0 != nil }) else { return nil }
-      return parsed.compactMap { $0 }
+      guard parsed.allSatisfy({ $0 != nil }) else { return (nil, false, false) }
+      return (parsed.compactMap { $0 }, false, false)
     }
 
     func collect(host: AppleSiliconHostInspection) throws -> NativeCollectedDisk {
@@ -159,8 +187,16 @@
         else { throw NativeInspectionError.invalidLayout }
         let capacity = try unsigned(raw, "CapacityCeiling")
         let free = try unsigned(raw, "CapacityFree")
-        guard capacity == part.size, free <= capacity else {
+        guard free <= capacity, capacity <= part.size else {
           throw NativeInspectionError.invalidLayout
+        }
+        // A container never exceeds its partition: a shrink cuts the partition
+        // last, and a grow enlarges it first. Stopped in between, either one
+        // leaves the container the smaller one.
+        guard capacity == part.size else {
+          throw NativeInspectionError.containerSmallerThanPartition(
+            partition: part.identifier, partitionBytes: part.size, containerBytes: capacity,
+            freeBytes: free)
         }
         let systemVolumes = container.volumes.filter { $0.roles == ["System"] }
         if !systemVolumes.isEmpty {
@@ -197,9 +233,15 @@
               version = product
               break
             }
+            let probe =
+              stub
+              ? NativeDiskCollector.bootPartitionProbe(tree)
+              : (partitions: nil, permissionDenied: false, missing: false)
             return NativeSystemVolumeFacts(
               group: group, label: system.name, stub: stub, version: version,
-              bootPartitions: stub ? NativeDiskCollector.bootPartitions(tree) : nil)
+              bootPartitions: probe.partitions,
+              bootPartitionsPermissionDenied: probe.permissionDenied ? true : nil,
+              bootObjectMissing: probe.missing ? true : nil)
           }
           // The booted System volume is normally a mounted snapshot, whose
           // BSD identity differs from the underlying System volume's identity.

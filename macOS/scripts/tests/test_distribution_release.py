@@ -903,8 +903,8 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
         dmg_bytes = b"notarized-dmg-payload"
         expected_sha = hashlib.sha256(dmg_bytes).hexdigest()
         authored = "# Aurora Installer 0.2.0 Beta 2\n\n## Known issues\n- Sample known issue.\n"
-        for omarchy, mentioned in (("true", True), ("false", False), ("", False)):
-            with self.subTest(omarchy=omarchy):
+        for omarchy, mentioned, ubuntu in (("true", True, "true"), ("false", False, "false"), ("", False, "")):
+            with self.subTest(omarchy=omarchy, ubuntu=ubuntu):
                 workdir = self.root / f"notes-{omarchy or 'unset'}"
                 (workdir / "download").mkdir(parents=True)
                 (workdir / "download/Aurora-Installer-0.2.0.dmg").write_bytes(dmg_bytes)
@@ -921,6 +921,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                     "GITHUB_WORKSPACE": str(workdir),
                     "NOTES_PATH": notes_rel,
                     "OMARCHY": omarchy,
+                    "UBUNTU": ubuntu,
                 }, cwd=workdir)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 notes = (workdir / "notes.md").read_text(encoding="utf-8")
@@ -931,6 +932,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                 self.assertIn(f"- **DMG SHA-256 (`Aurora-Installer-0.2.0.dmg`):** `{expected_sha}`", notes)
                 self.assertIn("for twelve distribution profiles", notes)
                 self.assertEqual("and Omarchy" in notes, mentioned)
+                self.assertEqual("plus two Ubuntu profiles" in notes, ubuntu == "true")
 
     def test_publish_step_rejects_missing_empty_or_escaping_notes_path(self):
         outside = self.root / "outside-pub.md"
@@ -970,6 +972,7 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
 
 CORE_PROFILES = sorted(f"{distribution}-{desktop}" for distribution in ("fedora", "arch", "nixos", "debian")
                        for desktop in ("kde", "gnome", "minimal"))
+UBUNTU_PROFILES = ["ubuntu-gnome", "ubuntu-minimal"]
 
 
 def extract_heredoc(script, tag):
@@ -981,8 +984,8 @@ def extract_heredoc(script, tag):
 
 
 class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
-    """The release bundles Omarchy, and builds with it enabled, exactly when
-    the pinned profiles revision publishes omarchy-hyprland."""
+    """Only the Omarchy flavour bundles Omarchy and builds with it enabled; the
+    Aurora flavour links to Omarchy's own installer."""
 
     WORKFLOW = NativeInstallerDmgWorkflowTagTests.WORKFLOW
 
@@ -1032,10 +1035,19 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
     def loaded(self):
         return sorted(path.name for path in (self.runner_temp / "alpha-catalogs/Profiles").iterdir())
 
-    def test_a_published_omarchy_profile_is_bundled_and_enabled(self):
+    def test_the_aurora_flavour_never_bundles_omarchy(self):
         for profile in CORE_PROFILES + ["omarchy-hyprland"]:
             self.publish(profile)
         result = self.load()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.loaded(), sorted(CORE_PROFILES))
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=0\nAURORA_BUNDLE_UBUNTU=0\n")
+        self.assertEqual(self.github_output.read_text(), "omarchy=false\nubuntu=false\n")
+
+    def test_the_omarchy_flavour_bundles_and_enables_omarchy(self):
+        for profile in CORE_PROFILES + ["omarchy-hyprland"]:
+            self.publish(profile)
+        result = self.load(flavour="omarchy")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.loaded(), sorted(CORE_PROFILES + ["omarchy-hyprland"]))
         omarchy = self.runner_temp / "alpha-catalogs/Profiles/omarchy-hyprland"
@@ -1043,8 +1055,8 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
             self.assertEqual((omarchy / name).read_text(), f"omarchy-hyprland {name}")
         for channel in ("stable", "rc", "edge-alpha"):
             self.assertTrue((omarchy / "channels" / channel / "catalog.signed.json").is_file(), channel)
-        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=1\n")
-        self.assertEqual(self.github_output.read_text(), "omarchy=true\n")
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=1\nAURORA_BUNDLE_UBUNTU=0\n")
+        self.assertEqual(self.github_output.read_text(), "omarchy=true\nubuntu=false\n")
 
     def test_without_an_omarchy_profile_the_release_is_built_without_omarchy(self):
         for profile in CORE_PROFILES:
@@ -1052,8 +1064,35 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         result = self.load()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.loaded(), CORE_PROFILES)
-        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=0\n")
-        self.assertEqual(self.github_output.read_text(), "omarchy=false\n")
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=0\nAURORA_BUNDLE_UBUNTU=0\n")
+        self.assertEqual(self.github_output.read_text(), "omarchy=false\nubuntu=false\n")
+
+    def test_published_ubuntu_profiles_are_bundled_both_or_none(self):
+        for profile in CORE_PROFILES + UBUNTU_PROFILES:
+            self.publish(profile)
+        result = self.load()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.loaded(), sorted(CORE_PROFILES + UBUNTU_PROFILES))
+        for profile in UBUNTU_PROFILES:
+            for channel in ("stable", "rc", "edge-alpha"):
+                self.assertTrue((self.runner_temp / "alpha-catalogs/Profiles" / profile / "channels" / channel
+                                 / "catalog.signed.json").is_file(), (profile, channel))
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=0\nAURORA_BUNDLE_UBUNTU=1\n")
+        self.assertEqual(self.github_output.read_text(), "omarchy=false\nubuntu=true\n")
+        shutil.rmtree(self.source / "ubuntu-minimal")
+        shutil.rmtree(self.runner_temp / "alpha-catalogs")
+        self.github_env.unlink()
+        self.assertNotEqual(self.load().returncode, 0)
+        self.assertFalse(self.github_env.exists())
+
+    def test_pairing_requires_ubuntu_exactly_when_it_is_bundled(self):
+        with_ubuntu = CORE_PROFILES + UBUNTU_PROFILES
+        for bundled, ubuntu, accepted in ((CORE_PROFILES, "0", True), (with_ubuntu, "1", True),
+                                          (with_ubuntu, "0", False), (CORE_PROFILES, "1", False),
+                                          (CORE_PROFILES + ["ubuntu-gnome"], "1", False)):
+            with self.subTest(bundled=len(bundled), ubuntu=ubuntu):
+                result = self.pair(bundled, "0", ubuntu=ubuntu)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_an_incomplete_omarchy_profile_stops_the_release(self):
         for missing in ("release.json", "trust-root.ed25519.pub", "catalog.json", "catalog.json.sig"):
@@ -1064,7 +1103,7 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
                 for profile in CORE_PROFILES:
                     self.publish(profile)
                 self.publish("omarchy-hyprland", missing=(missing,))
-                result = self.load()
+                result = self.load(flavour="omarchy")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.github_env.exists())
 
@@ -1079,9 +1118,9 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         shutil.rmtree(self.runner_temp / "alpha-catalogs")
         result = self.load(flavour="omarchy")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=1\n")
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=1\nAURORA_BUNDLE_UBUNTU=0\n")
 
-    def pair(self, bundled, enabled, *, omarchy_models=None):
+    def pair(self, bundled, enabled, *, omarchy_models=None, ubuntu="0", held=None, offered=None):
         """Runs the pairing step for a sealed local-payload build (no network)."""
         supported = ["apple,j700", "apple,j413"]
         keys = self.workspace / "delivery/keys"
@@ -1089,12 +1128,15 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         for name in ("supported-models.json", "supported-models-58.json"):
             (keys / name).write_text(json.dumps({"supported": supported}))
         (keys / "supported-models-65.json").write_text(json.dumps({"supported": ["apple,j274"]}))
+        (keys / "held-models.json").write_text(json.dumps(
+            {model: {"reason": "test", "fixed_profiles": fixed} for model, fixed in (held or {}).items()}))
         (self.package / "scripts").mkdir(exist_ok=True)
         (self.package / "scripts/supported-models.json").write_text(json.dumps({"supported": supported}))
         profiles = self.runner_temp / "alpha-catalogs/Profiles"
         shutil.rmtree(profiles, ignore_errors=True)
         for profile in bundled:
             models = omarchy_models if profile == "omarchy-hyprland" and omarchy_models else supported
+            models = (offered or {}).get(profile, models)
             (profiles / profile).mkdir(parents=True)
             (profiles / profile / "catalog.json").write_text(json.dumps({
                 "schemaVersion": 5,
@@ -1105,7 +1147,8 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
                            for model in models]}))
         script = extract_workflow_step_run(self.WORKFLOW, "Require catalogs paired with this execution contract")
         return self.run_script(script, {"APP_VERSION": "0.2.0", "RELEASE_TAG": "v0.2.0-alpha.3",
-                                        "LOCAL_PAYLOAD_TEST": "true", "AURORA_ENABLE_OMARCHY": enabled})
+                                        "LOCAL_PAYLOAD_TEST": "true", "AURORA_ENABLE_OMARCHY": enabled,
+                                        "AURORA_BUNDLE_UBUNTU": ubuntu})
 
     def test_pairing_requires_omarchy_exactly_when_it_is_enabled(self):
         with_omarchy = CORE_PROFILES + ["omarchy-hyprland"]
@@ -1119,13 +1162,35 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         result = self.pair(CORE_PROFILES + ["omarchy-hyprland"], "1", omarchy_models=["apple,j700"])
         self.assertNotEqual(result.returncode, 0)
 
+    def test_only_macs_the_delivery_holds_back_may_be_missing(self):
+        neo, everything = ["apple,j700"], ["apple,j700", "apple,j413"]
+        held_everywhere = {profile: neo for profile in CORE_PROFILES}
+        held_in_one = {CORE_PROFILES[0]: neo}
+        others = CORE_PROFILES[1:]
+        for name, held, offered, accepted in (
+                ("held in every profile", {"apple,j413": []}, held_everywhere, True),
+                ("missing without a hold", {}, held_everywhere, False),
+                ("missing in one profile without a hold", {}, held_in_one, False),
+                ("held, but still offered", {"apple,j413": []}, {}, False),
+                ("held, but still offered in one", {"apple,j413": []},
+                 {**held_everywhere, CORE_PROFILES[0]: everything}, False),
+                ("held in one profile", {"apple,j413": others}, held_in_one, True),
+                ("another Mac is missing", {"apple,j700": []}, held_everywhere, False),
+                ("held Mac that isn't published", {"apple,j999": []}, {}, False)):
+            with self.subTest(name):
+                result = self.pair(CORE_PROFILES, "0", held=held, offered=offered)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
     def test_the_finished_app_carries_omarchy_exactly_when_it_is_enabled(self):
         package = extract_workflow_step_run(self.WORKFLOW, "Sign, notarize and package the tiny application")
         check = extract_heredoc(package, "PYPROFILES")
         with_omarchy = CORE_PROFILES + ["omarchy-hyprland"]
-        for bundled, enabled, accepted in ((CORE_PROFILES, "0", True), (with_omarchy, "1", True),
-                                           (with_omarchy, "0", False), (CORE_PROFILES, "1", False)):
-            with self.subTest(omarchy="omarchy-hyprland" in bundled, enabled=enabled):
+        for bundled, enabled, ubuntu, accepted in (
+                (CORE_PROFILES, "0", "0", True), (with_omarchy, "1", "0", True),
+                (with_omarchy, "0", "0", False), (CORE_PROFILES, "1", "0", False),
+                (with_omarchy + UBUNTU_PROFILES, "1", "1", True),
+                (with_omarchy + UBUNTU_PROFILES, "1", "0", False), (with_omarchy, "1", "1", False)):
+            with self.subTest(bundled=len(bundled), enabled=enabled, ubuntu=ubuntu):
                 app = self.root / "app"
                 shutil.rmtree(app, ignore_errors=True)
                 profiles = app / "Release/Profiles"
@@ -1140,7 +1205,7 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
                 result = subprocess.run(
                     ["python3", "-", str(profiles), str(manifest)], input=check, capture_output=True, text=True,
                     env={**os.environ, "STABLE_RELEASE_TAG": "", "AURORA_LOCAL_PAYLOAD_TEST_BUILD": "0",
-                         "AURORA_ENABLE_OMARCHY": enabled})
+                         "AURORA_ENABLE_OMARCHY": enabled, "AURORA_BUNDLE_UBUNTU": ubuntu})
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
 

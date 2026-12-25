@@ -9,6 +9,7 @@
     case invalidOwner
     case unsafePath
     case authorizationFailed
+    case startupSelectionFailed(String)
   }
 
   struct NativeHandoffEvidence: Sendable {
@@ -47,6 +48,7 @@
     let target: Target
     let installed: Installed
     let imageIDs: NativeOSPartitionPlan.ImageIDs?
+    let espLabel: String?
     let qualifiedCommonFirmware: [String]
     let stage2Member: String?
     let stage2Variants: Set<String>
@@ -128,6 +130,12 @@
       else { throw NativeHandoffValidationError.invalidEvidence }
       imageIDs = try NativeOSPartitionPlan.imageIDs(
         template["aurora_install_ids"], volumeID: partitions[0]["volume_id"] as? String)
+      if let defaultName = template["default_os_name"] as? String, !defaultName.isEmpty {
+        let label = NativeOSPartitionPlan.fatLabel(partitionName: "EFI", osName: defaultName)
+        espLabel = label.isEmpty ? nil : label
+      } else {
+        espLabel = nil
+      }
       if let policy = template["aurora_stage1"] {
         guard let values = policy as? [String: Any],
           Set(values.keys) == ["kind", "qualified_machines"],
@@ -148,10 +156,12 @@
 
     func requireLayout(_ snapshot: RemovalSnapshot) throws -> [RemovalPartition] {
       _ = try NativeDiskInventory.extents(snapshot)
+      let matchingStubs = snapshot.partitions.filter {
+        $0.uuid.lowercased() == target.uuid.lowercased()
+      }
       guard snapshot.disk == plan.storeIdentifier,
-        let stub = snapshot.partitions.first(where: { $0.identifier == target.partitionIdentifier }
-        ),
-        stub.type == "Apple_APFS", stub.uuid.lowercased() == target.uuid.lowercased(),
+        matchingStubs.count == 1, let stub = matchingStubs.first,
+        stub.type == "Apple_APFS",
         stub.offset == target.offsetBytes, stub.size == target.sizeBytes,
         !plan.offsetBytes.addingReportingOverflow(plan.lengthBytes).overflow
       else {
@@ -162,8 +172,7 @@
         .sorted { $0.offset < $1.offset }
       guard parts.count == 3 else { throw NativeHandoffValidationError.changedLayout }
       for (part, recorded) in zip(parts, installed.populatedPartitions) {
-        guard part.identifier == recorded.partitionIdentifier,
-          part.uuid.lowercased() == recorded.partitionUuid.lowercased(),
+        guard part.uuid.lowercased() == recorded.partitionUuid.lowercased(),
           part.size == recorded.partitionSizeBytes, part.end <= end,
           part.type == (recorded.name == "EFI" ? "EFI" : "Linux Filesystem")
         else {
@@ -182,12 +191,15 @@
 
     /// `executeWindow` must match the layout the installer wrote: with a padded
     /// Stage 1 the confined Stage 2 goes to `m1n1/boot-ctxr.bin`.
-    func espLayout(members: Set<String>, firmware: String, executeWindow: Bool) throws
+    func espLayout(
+      members: Set<String>, firmware: String, overrideVersion: String? = nil, executeWindow: Bool
+    ) throws
       -> [String: String]
     {
       try NativeESPLayout.map(
         deviceIdentifier: plan.deviceIdentifier, members: members,
-        commonAllowed: qualifiedCommonFirmware.contains(firmware),
+        commonAllowed: NativeBootChain.admitsCommon(
+          qualifiedCommonFirmware, firmware: firmware, overrideVersion: overrideVersion),
         stage2: stage2Member, stage2Variants: stage2Variants, executeWindow: executeWindow)
     }
 

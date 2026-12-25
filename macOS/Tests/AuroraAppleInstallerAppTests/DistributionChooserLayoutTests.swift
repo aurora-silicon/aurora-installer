@@ -29,7 +29,8 @@
 
       init(
         size: CGSize, distributions: [DistributionDescriptor],
-        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .aurora
+        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .featuringOmarchy,
+        channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil
       ) {
         window = NSWindow(
           contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -40,6 +41,7 @@
         let hosting = NSHostingView(
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
+            channel: channel, availability: availability,
             distributions: distributions, onContinue: {},
             onLayoutFrame: { id, frame in box.frames[id] = frame }
           )
@@ -69,7 +71,7 @@
     private func host(
       _ size: CGSize, _ distributions: [DistributionDescriptor],
       selection: AuroraInstallationSelection = AuroraInstallationSelection(),
-      flavour: InstallerFlavour = .aurora
+      flavour: InstallerFlavour = .featuringOmarchy
     ) -> Hosted {
       Hosted(size: size, distributions: distributions, selection: selection, flavour: flavour)
     }
@@ -77,7 +79,7 @@
     func testTilesAreEqualFixedSizeAndWrapFourToARow() throws {
       for size in Self.sizes {
         for list in Self.lists {
-          let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
+          let listed = AuroraWelcomeView.listDistributions(list, in: .featuringOmarchy)
           let hosted = host(size, list)
           defer { hosted.window.close() }
           let label = "\(listed.count) of \(list.count) at \(size)"
@@ -106,9 +108,34 @@
       }
     }
 
+    /// Omarchy's tile is one of the grid's, with the same size, and its name
+    /// and note stay inside it.
+    func testTheLinkTileSitsInTheGrid() throws {
+      let list = DistributionRegistry.all
+      let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
+      XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+      for size in Self.sizes {
+        for selection in [AuroraDistribution.fedora, .omarchy] {
+          let hosted = host(
+            size, list, selection: AuroraInstallationSelection(distribution: selection),
+            flavour: .aurora)
+          defer { hosted.window.close() }
+          XCTAssertNil(hosted.frames["hero"], "\(size)")
+          let tiles = try (0...listed.count).map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
+          XCTAssertNil(hosted.frames["tile-\(listed.count + 1)"], "\(size)")
+          for tile in tiles {
+            XCTAssertEqual(tile.width, tiles[0].width, accuracy: 1, "\(size)")
+            XCTAssertEqual(tile.height, Layout.tileHeight, accuracy: 0.5, "\(size)")
+          }
+          let title = try XCTUnwrap(hosted.frames["tile-title-\(listed.count)"])
+          XCTAssertTrue(tiles[listed.count].contains(title), "\(size)")
+        }
+      }
+    }
+
     func testOtherDistributionsOmitsFeaturedHeroAndCentersCards() throws {
       let withOmarchy: [DistributionDescriptor] = [.omarchy, .fedora, .arch, .nixos]
-      let listed = AuroraWelcomeView.listDistributions(withOmarchy, in: .aurora)
+      let listed = AuroraWelcomeView.listDistributions(withOmarchy, in: .featuringOmarchy)
       XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos"])
 
       let hosted = host(Self.sizes[1], withOmarchy, selection: AuroraInstallationSelection(.fedora))
@@ -155,7 +182,7 @@
     }
 
     private func assertTitlesFit(_ list: [DistributionDescriptor], at size: CGSize) throws {
-      let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
+      let listed = AuroraWelcomeView.listDistributions(list, in: .featuringOmarchy)
       let hosted = host(size, list)
       defer { hosted.window.close() }
       for index in listed.indices {
@@ -194,7 +221,7 @@
             XCTAssertLessThanOrEqual(notice.maxX, continueButton.minX, label)
             // Branch on what is selected: a frame recorded before the
             // selection applied can linger in `frames`.
-            if distribution.targetID == InstallerFlavour.aurora.featuredTarget,
+            if distribution.targetID == InstallerFlavour.featuringOmarchy.featuredTarget,
               let hero = hosted.frames["hero"]
             {
               // The featured entry's first screen fits above the footer.
@@ -207,6 +234,32 @@
               XCTAssertLessThan(choices.minY, notice.minY, label)
             }
           }
+        }
+      }
+    }
+
+    func testTheNoBuildLineStaysInTheFooter() throws {
+      for size in Self.sizes {
+        for distribution in Self.lists[0] {
+          let plain = host(
+            size, Self.lists[0], selection: AuroraInstallationSelection(distribution))
+          defer { plain.window.close() }
+          let hosted = Hosted(
+            size: size, distributions: Self.lists[0],
+            selection: AuroraInstallationSelection(distribution), channel: .edge,
+            availability: .notPublished)
+          defer { hosted.window.close() }
+          let label = "\(distribution.id) at \(size)"
+          let notice = try XCTUnwrap(hosted.frames["notice"], label)
+          let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
+          let content = try XCTUnwrap(hosted.frames["page-content"], label)
+          let button = try XCTUnwrap(hosted.frames["continue"], label)
+          XCTAssertGreaterThan(
+            notice.height, try XCTUnwrap(plain.frames["notice"], label).height, label)
+          XCTAssertTrue(hosted.bounds.contains(footer), "\(label): \(footer)")
+          XCTAssertTrue(footer.insetBy(dx: -0.5, dy: -0.5).contains(notice), label)
+          XCTAssertLessThanOrEqual(notice.maxX, button.minX, label)
+          XCTAssertLessThanOrEqual(content.maxY, footer.minY + 0.5, label)
         }
       }
     }
@@ -276,7 +329,7 @@
         AuroraWelcomeView.shown(Self.lists[2], in: .omarchy).map(\.targetID), ["omarchy"])
       XCTAssertEqual(
         AuroraWelcomeView.shown(Self.lists[0], in: .omarchy).map(\.targetID), ["omarchy"])
-      XCTAssertEqual(AuroraWelcomeView.shown(Self.lists[1], in: .aurora), Self.lists[1])
+      XCTAssertEqual(AuroraWelcomeView.shown(Self.lists[1], in: .featuringOmarchy), Self.lists[1])
     }
 
     func testOneDesktopIsARowNotALoneCard() throws {
