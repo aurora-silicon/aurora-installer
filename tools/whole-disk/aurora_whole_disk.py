@@ -142,6 +142,10 @@ class TooBig(Refusal):
     """An encrypted root whose file system doesn't fit the freed space yet."""
 
 
+class AllocationExcess(Refusal):
+    """A validated single-device mapping exceeds the encrypted allocation limit."""
+
+
 def run(argv, input=None, check=True):
     p = subprocess.run(argv, input=input, capture_output=True, text=True)
     if check and p.returncode:
@@ -296,10 +300,6 @@ def macos_problem(vols):
         if sum(v["role"] == role for v in vols) > 1:
             return f"it holds more than one {name} volume"
     return None
-
-
-def holds_macos(vols):
-    return looks_like_macos(vols) and macos_problem(vols) is None
 
 
 def classify(gpt, chosen, inspect=None):
@@ -1091,7 +1091,7 @@ def disk_io(disk):
     return FileIO(disk)
 
 
-def gpt_edit(disk, gpt, ops, check_kernel=True, before_store=None):
+def gpt_edit(disk, gpt, ops, before_store=None):
     """One edit of the table (gpt_apply), written to both copies, read back
     and compared: both copies must hold exactly the planned entry array and
     keep the header fields. Returns the new table as read_gpt sees it."""
@@ -1273,6 +1273,26 @@ def kernel_node(disk, nr):
         except OSError:
             pass
     return None
+
+
+@contextlib.contextmanager
+def reservation_locked(run_dir):
+    """Serialize consuming an EFI reservation with retiring it in aurora-restore.
+
+    The GPT lock alone leaves a window between reading removed.json and the
+    first edit. Keep this lock for the operation, including any confirmation.
+    It stays on tmpfs when the EFI partition or root moves.
+    """
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("Another whole-disk operation is running. Wait for it to finish.") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -1659,11 +1679,75 @@ def crypt_copy_space(crypt, part, hole, devs):
     if not root_fits(fs["used"], room):
         limit = room - MIN_CLAIM
         excess = fs["used"] - limit
-        raise Refusal(f"btrfs has {fs['used']:,} allocated bytes. The maximum after allowing "
-                      f"for the encrypted data offset, alignment and 1 GiB reserve is {limit:,}. "
-                      f"Allocation exceeds this by {excess:,} {'byte' if excess == 1 else 'bytes'}. "
-                      "Free space reported by df does not measure allocated chunks.")
+        raise AllocationExcess(
+            f"btrfs has {fs['used']:,} allocated bytes. The maximum after allowing "
+            f"for the encrypted data offset, alignment and 1 GiB reserve is {limit:,}. "
+            f"Allocation exceeds this by {excess:,} {'byte' if excess == 1 else 'bytes'}. "
+            "Free space reported by df does not measure allocated chunks.")
     return room
+
+
+def btrfs_physical_used(text, allocated):
+    """Estimate occupied bytes only for a matching, single-device allocation.
+
+    filesystem df reports logical block groups. Account for DUP on disk and
+    never add GlobalReserve a second time since it is part of Metadata.
+    """
+    seen = set()
+    total = used = 0
+    try:
+        rows = json.loads(text)["filesystem-df"]
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            kind, profile = row["bg-type"], row["bg-profile"]
+            size, occupied = row["total"], row["used"]
+            if (kind in seen or type(size) is not int or type(occupied) is not int
+                    or not 0 <= occupied <= size):
+                return None
+            seen.add(kind)
+            if kind == "GlobalReserve" and profile == "single":
+                continue
+            if kind not in ("Data", "Metadata", "System") or not size:
+                return None
+            copies = {"single": 1, "DUP": 2}[profile]
+            total += copies * size
+            used += copies * occupied
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    if not {"Data", "Metadata", "System"} <= seen or total != allocated or not used:
+        return None
+    return used
+
+
+def allocation_diagnostics(root, fs, target):
+    """Explain an existing refusal. These observations can never authorize a move."""
+    used = None
+    try:
+        result = subprocess.run(["btrfs", "--format", "json", "filesystem", "df", "--raw", root],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env=dict(os.environ, LC_ALL="C"), timeout=15)
+        if not result.returncode and not result.stderr.strip():
+            used = btrfs_physical_used(result.stdout, fs["used"])
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    limit = target - MIN_CLAIM
+    if used is None:
+        note = "The occupied physical space could not be confirmed."
+    elif used > limit:
+        note = (f"Even packed tightly with the same copy counts, the {used:,} occupied bytes "
+                f"exceed the allocation limit by {used - limit:,} bytes.")
+    else:
+        note = (f"Occupied blocks use {used:,} physical bytes. Unused space inside allocated "
+                "chunks may be spread across the device.")
+    if fs["size"] > target:
+        try:
+            minimum = check_btrfs_shrink(root, fs, target)
+        except Refusal as error:
+            note += f" The shrink check reported “{error}”."
+        else:
+            note += f" The estimated minimum device size is {minimum:,} bytes."
+    return note + " These limits overlap. File deletion may leave whole chunks allocated."
 
 
 def check_btrfs_shrink(root, fs, target):
@@ -1687,6 +1771,7 @@ def check_btrfs_shrink(root, fs, target):
     if minimum > target:
         raise Refusal(f"the btrfs minimum device size of {minimum:,} bytes exceeds "
                       f"the temporary shrink target of {target:,} bytes")
+    return minimum
 
 
 def check_removal_space(gpt, chosen, layout, root="/"):
@@ -1713,7 +1798,11 @@ def check_removal_space(gpt, chosen, layout, root="/"):
     print(f"Encrypted data offset: {crypt['offset']:,} bytes. "
           f"Aligned filesystem capacity: {crypt_fs_room(crypt, hole):,} bytes.")
     devices = btrfs_devs(root)
-    room = crypt_copy_space(crypt, part, hole, devices)
+    try:
+        room = crypt_copy_space(crypt, part, hole, devices)
+    except AllocationExcess as error:
+        note = allocation_diagnostics(root, devices[0], crypt_fs_room(crypt, hole))
+        raise Refusal(f"{error} {note}") from error
     fs = devices[0]
     print(f"Btrfs has {fs['used']:,} allocated bytes. The limit with 1 GiB reserved "
           f"is {room - MIN_CLAIM:,} bytes.")
@@ -3150,11 +3239,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         require_enabled()
-        if a.cmd == "initramfs":
-            return cmd_initramfs(a)
-        if a.cmd == "claim" and a.grow_luks:
-            return cmd_claim(a)
-        return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
+        if a.cmd in ("plan", "thaw"):
+            return {"plan": cmd_plan, "thaw": cmd_thaw}[a.cmd](a)
+        # Finishing a LUKS grow is already serialized under disk_locked and
+        # requires the grow record, which always prevents retirement.
+        lock = contextlib.nullcontext() if a.dry_run or (a.cmd == "claim" and a.grow_luks) \
+            else reservation_locked(a.run_dir)
+        with lock:
+            return {"initramfs": cmd_initramfs, "move": cmd_move, "claim": cmd_claim}[a.cmd](a)
     except NotReady as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 5 if a.cmd == "initramfs" else 2

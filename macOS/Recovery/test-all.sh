@@ -37,6 +37,7 @@ compile_run account-restart Sources/RecoveryAccountRestart.swift Tests/RecoveryA
 compile_run stage2-check Sources/RecoveryStage2Check.swift Tests/RecoveryStage2CheckRun.swift
 compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Sources/RecoveryDirectorySwap.swift Tests/RecoveryDirectorySwapCheck.swift
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
+compile_run recovery-disk-token Sources/Account/RecoveryDiskToken.swift Tests/RecoveryDiskTokenCheck.swift
 compile_run macos-removal Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
 compile_run restore-image-key -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCheck.swift
 compile_run restore-image-key-cryptokit -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Tests/RestoreImageKeyCryptoKitCheck.swift
@@ -56,3 +57,4 @@ compile_run restore-image-stub-files -target "$(uname -m)-apple-macos13.0" "${ar
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/RestoreImageKey.swift Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Tools/RestoreImageKeyTool.swift -o "$out/aurora-restore-key"
 Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
 compile_run timing Sources/RecoveryTiming.swift Tests/RecoveryTimingCheck.swift
+compile_run distribution-logo Sources/DistributionLogo.swift Tests/DistributionLogoCheck.swift

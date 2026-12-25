@@ -40,7 +40,7 @@ change whose secure boot UKIs were not rebuilt (the message says what to
 run), 2 not now, 3 internal error.
 """
 import argparse, contextlib, ctypes, errno, fcntl, gzip, hashlib, io, json, logging, os, pathlib, \
-    plistlib, re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
+    re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 for cand in (HERE, HERE.parents[1]):
@@ -97,6 +97,11 @@ VERIFY_WAIT = 150
 FAILED = ("Dongle setup failed", "brcmf_fw_crashed", "firmware: failed to load brcm/brcmfmac",
           "brcmf_pcie_download_fw_nvram: FW failed to initialize", "brcmf_pcie_setup: Dongle setup")
 UP = re.compile(r"brcmf_c_preinit_dcmds: Firmware: (\S+) wl0: (.*?) version (\S+)")
+# Boots a change may go without Wi-Fi associating before it is put back, when
+# nothing else is wrong: no known network in range looks the same.
+LINK_BOOTS = 3
+# A driver's own report that it tried to associate and could not.
+CONNECT_FAILED = re.compile(r"mt7932-fullmac .*CONNECT_FAILED")
 
 
 class Refused(Exception):
@@ -146,14 +151,6 @@ def _dt_string_raw(rel, dt=DT):
         return (dt / rel).read_bytes().split(b"\0", 1)[0].decode("ascii").strip() or None
     except (OSError, UnicodeDecodeError):
         return None
-
-
-def dt_string(rel, dt=DT):
-    v = _dt_string_raw(rel, dt)
-    if v is None and rel.startswith("chosen/aurora,"):
-        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
-        return _dt_string_raw("chosen/asahi," + rel[len("chosen/aurora,"):], dt)
-    return v
 
 
 def wifi_board(dt=DT):
@@ -219,6 +216,7 @@ def mac_chip(dt=DT):
 def os_fw_version(dt=DT):
     """The macOS version of this Mac's stub (OS) firmware, as the boot chain
     reports it (/chosen/aurora,os-fw-version, e.g. 26.6.2)."""
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
     for rel in ("chosen/aurora,os-fw-version", "chosen/asahi,os-fw-version"):
         v = _dt_string_raw(rel, dt)
         if v and re.fullmatch(r"\d+(\.\d+){1,2}", v):
@@ -312,11 +310,6 @@ def stage_tree(vol, path, dest, want=None):
     return tree
 
 
-def stage_wifi(vol, dest):
-    """The volume's Wi-Fi firmware tree (stage_tree of /usr/share/firmware/wifi)."""
-    return stage_tree(vol, WIFI, dest)
-
-
 def converted(raw_dir):
     """{vendorfw name: FWFile} of a raw Wi-Fi tree, as asahi_firmware.update
     packages it."""
@@ -356,10 +349,6 @@ def parse_manifest(text):
             raise Refused(f"vendorfw manifest: {name} links to unknown {target}")
         out[name] = out[target]
     return out
-
-
-def wifi_in(manifest):
-    return {k: v for k, v in manifest.items() if k.startswith(PKG_PREFIX)}
 
 
 def radio_in(manifest):
@@ -741,6 +730,7 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
             uuidlib.UUID(uuid_val)
         except ValueError:
             uuid_val = None
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
     uuid = uuid_val or _dt_string_raw("chosen/asahi,efi-system-partition", dt) or ""
     builder = (r / "boot/efi/.builder").exists() or (r / "boot/.builder").exists()
     if uuid and not builder:
@@ -1800,7 +1790,8 @@ def staged_this_boot(pending):
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
            unpacked_sha=unpacked, swap=exchange, state_dir=None, probe=None):
     """The first boot after a change: did the drivers come up with the new
-    firmware? "ok", "reverted" or "waiting" (still the boot that changed it)."""
+    firmware? "ok", "reverted" or "waiting" (still the boot that changed it,
+    or only Wi-Fi has not associated yet: LINK_BOOTS boots have to agree)."""
     pend = state.get("pending") or {}
     if not pend:
         return "ok"
@@ -1833,6 +1824,15 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         state["esp_wifi"] = esp_wifi_digest(esp)
         write_state(state, state_dir)
         return "ok"
+    unlinked = pend.get("unlinked", 0) + 1
+    if got == expect and not bad and all(x.startswith("link:") for x in down) \
+            and not CONNECT_FAILED.search(text) and unlinked < LINK_BOOTS:
+        # boot_id: this boot is counted; a second run in it changes nothing.
+        pend.update(unlinked=unlinked, boot_id=boot_id())
+        write_state(state, state_dir)
+        out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
+            f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
+        return "waiting"
     why = (f"the kernel reported '{bad}'" if bad else
            "the unpacked firmware is not the one put on the ESP" if got != expect else
            f"{', '.join(down)} did not come up within {wait} s")

@@ -112,6 +112,10 @@ follows its stub firmware. It starts after `multi-user.target` and checks local 
    `hci_bcm4377` or `mt7932_bt_pcie` that is powered). Otherwise it puts the
    previous files back (they load at the following boot) and does not try
    that macOS build again by itself; `aurora-wifi-firmware update` retries.
+   If everything else came up and only Wi-Fi has not connected, the Mac may
+   just be away from its networks: the files stay and the next boot checks
+   again. The third such boot puts them back. A connection `mt7932-fullmac`
+   itself reports as failed (`CONNECT_FAILED`) puts them back at once.
 
 Nothing from macOS leaves the Mac. Apple's firmware is never part of this
 repository or of a distribution package; it goes from the Mac's own macOS
