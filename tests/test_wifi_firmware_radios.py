@@ -14,7 +14,7 @@ import tarfile
 import unittest
 from unittest import mock
 
-from test_wifi_firmware_refresh import BOARD, Case, FakeVol, make_esp, wifi_tree, awf
+from test_wifi_firmware_refresh import BOARD, Case, FakeVol, make_esp, own_digests, wifi_tree, awf
 from asahi_firmware import mt7932
 from asahi_firmware.core import FWFile, FWPackage
 
@@ -329,7 +329,7 @@ class BroadcomBluetoothTest(Case):
         raw = awf.raw_tree(esp / "asahi" / "all_firmware.tar.gz", awf.RAW_BT_PREFIX)
         self.assertEqual(set(raw), set(self.BT))
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
         st = awf.read_state(self.state)
         self.assertEqual(st["pending"]["parts"], ["wifi", "bluetooth"])
         self.assertEqual(st["pending"]["probes"], ["brcmfmac", "hci:hci_bcm4377", "link:brcmfmac"])
