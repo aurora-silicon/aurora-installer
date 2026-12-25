@@ -20,7 +20,7 @@
     mutating func add(
       _ kind: NativeDiskLayout.Kind, _ name: String, _ bytes: UInt64, free: UInt64? = nil,
       recognized: Bool = false, partial: Bool = false, members: Int = 1, refusal: String? = nil,
-      hasStartupVolume: Bool = true, startsWithEFI: Bool = false
+      hasStartupVolume: Bool = true, startsWithEFI: Bool = false, leftover: Bool = false
     ) -> String {
       let identifier = kind == .free ? nil : "disk0s\(number)"
       let uuids = identifier.map { first in
@@ -36,14 +36,15 @@
           isRunningMacOS: kind == .macOS && number == 3,
           memberUUIDs: uuids ?? [],
           eraseRefusal: refusal
-            ?? (kind == .macOS && number == 3 ? "The macOS you’re running is never erased." : nil)))
+            ?? (kind == .macOS && number == 3 ? "The macOS you’re running is never erased." : nil),
+          isLeftover: leftover))
       offset += bytes
       return identifier ?? "free@\(offset - bytes)"
     }
 
     func display(
       freeSpace: Set<UInt64>? = nil, shrinkable: [String: UInt64]? = nil,
-      resettable: Set<String>? = nil
+      resettable: Set<String>? = nil, includesDownloadReserve: Bool = false
     ) -> DiskLayoutDisplay {
       var shrink = [String: UInt64]()
       for region in regions where region.kind == .macOS {
@@ -62,6 +63,7 @@
         shrinkableBytes: shrinkable ?? shrink,
         resettableSources: resettable
           ?? Set(regions.filter { $0.recognized }.compactMap(\.identifier)),
+        includesDownloadReserve: includesDownloadReserve,
         icon: { $0.recognized ? .auroraVolume : .internalDrive })
     }
 
@@ -85,6 +87,16 @@
 
   final class DiskLayoutDisplayTests: XCTestCase {
     private let gb = LayoutFixture.gb
+
+    func testASecondCopyIsntCalledSetUpOutsideThisApp() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      disk.add(.linux, "Aurora Fedora Remix 2", 19 * gb)
+      disk.add(.linux, "Fedora Linux 2", 19 * gb)
+      let rows = disk.display().rows
+      XCTAssertEqual(rows[1].detail, "19 GB")
+      XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
+    }
 
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {
       let layout = LayoutFixture.mixed().display()
@@ -114,6 +126,25 @@
         [.appleSystem, .macOS, .aurora, .free, .aurora, .otherLinux, .appleSystem])
       XCTAssertEqual(layout.segments[1].usedBytes, 150 * gb)
       XCTAssertTrue(layout.isComplex)
+    }
+
+    /// J413: an old test's startup volume was read as a second installation.
+    func testALeftoverStartupVolumeIsListedLastAndNotAsASystem() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 160 * gb, free: 30 * gb)
+      let leftover = disk.add(.linux, "Aurora Linux", 7 * gb, leftover: true)
+      let system = disk.add(.linux, "Aurora Fedora Remix", 73 * gb, recognized: true)
+      let layout = disk.display()
+      XCTAssertEqual(layout.entries.last?.id, leftover)
+      XCTAssertEqual(layout.entries.dropLast().last?.id, system)
+      XCTAssertEqual(layout.entries.count, 3)
+      let row = try XCTUnwrap(layout.row(leftover))
+      XCTAssertEqual(row.name, "Leftover startup volume")
+      XCTAssertEqual(row.detail, "7 GB · “Aurora Linux” · no system attached")
+      XCTAssertEqual(row.erase, .available)
+      // Erase names the volume as Startup Disk does.
+      XCTAssertEqual(row.eraseTarget?.name, "Aurora Linux")
+      XCTAssertEqual(layout.segments.first { $0.id == leftover }?.kind, .other)
     }
 
     /// J616s: an EFI partition named "EFI - EDGE" and two Linux partitions
@@ -237,20 +268,68 @@
       disk.add(.free, "Free", 60 * gb)
       disk.add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
       let layout = disk.display()
-      XCTAssertEqual(layout.options.map(\.kind), [.shrink, .freeSpace])
+      XCTAssertEqual(layout.options.map(\.kind), [.freeSpace, .shrink])
       let shrink = try! XCTUnwrap(layout.option(for: .shrink(sourceIdentifier: macOS)))
       // Planning can't add the adjacent free space to a shrink: the option
       // says so and offers only what shrinking gives.
       XCTAssertEqual(shrink.adjacentFreeBytes, 60 * gb)
       XCTAssertEqual(shrink.maximumBytes, 54 * gb)
-      XCTAssertEqual(shrink.sizeText, "up to 54 GB")
+      XCTAssertTrue(shrink.isEstimate)
+      XCTAssertEqual(shrink.sizeText, "up to 54 GB (estimate)")
+      XCTAssertTrue(
+        shrink.detail.contains("Estimate before room for the download and temporary files"))
       XCTAssertTrue(shrink.detail.contains("60 GB free right after it can’t be added"))
+      let exact = disk.display(includesDownloadReserve: true)
+      let exactShrink = try! XCTUnwrap(exact.option(for: .shrink(sourceIdentifier: macOS)))
+      XCTAssertFalse(exactShrink.isEstimate)
+      XCTAssertEqual(exactShrink.sizeText, "up to 54 GB")
+      XCTAssertTrue(exactShrink.detail.contains("plus room for the download and temporary files"))
       let free = try! XCTUnwrap(layout.option(for: .freeSpace(offsetBytes: gap)))
       XCTAssertEqual(free.title, "Use the free space after Macintosh HD")
       XCTAssertEqual(free.maximumBytes, 60 * gb)
       XCTAssertEqual(
         free.detail, "Between Macintosh HD and Aurora Fedora Remix. macOS isn’t changed.")
       XCTAssertEqual(disk.display().rows[1].erase, .available)
+    }
+
+    /// The Neo on 23 December: free space after macOS, then one system.
+    func testFreeSpaceIsListedInDiskOrderAndIsTheFirstPreselectedChoice() throws {
+      var disk = LayoutFixture()
+      let macOS = disk.add(.macOS, "Macintosh HD", 266 * gb, free: 110 * gb)
+      let gap = disk.add(.free, "Free", 102_500_000_000)
+      let linux = disk.add(.linux, "Aurora", 126 * gb, members: 4, startsWithEFI: true)
+      let layout = disk.display()
+      XCTAssertEqual(layout.entries.map(\.id), [macOS, gap, linux])
+      XCTAssertEqual(
+        layout.entries[1], .free(id: gap, bytes: 102_500_000_000, installable: true))
+      XCTAssertEqual(layout.options.map(\.id), [gap, "shrink:\(macOS)"])
+      XCTAssertEqual(layout.preselectedOption?.id, gap)
+      XCTAssertEqual(layout.subtitle, PlainLanguage.partitionsFreeSpaceSubtitle)
+      let row = try XCTUnwrap(layout.row(linux))
+      XCTAssertEqual(row.detail, "126 GB · set up outside this app")
+      XCTAssertEqual(row.eraseTarget?.anchorUUID, "uuid-\(linux)")
+      XCTAssertEqual(row.eraseTarget?.memberUUIDs.count, 4)
+    }
+
+    func testTheLargestFreeSpaceIsPreselectedAndShrinkingNeverIs() {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      disk.add(.free, "Free", 45 * gb)
+      disk.add(.linux, "Aurora Alarm", 48 * gb, recognized: true)
+      let largest = disk.add(.free, "Free", 80 * gb)
+      XCTAssertEqual(disk.display().preselectedOption?.id, largest)
+      XCTAssertEqual(disk.display().options.map(\.kind), [.freeSpace, .freeSpace, .shrink])
+      // Free space the inventory doesn't admit is listed, but isn't a choice.
+      let none = disk.display(freeSpace: [])
+      XCTAssertNil(none.preselectedOption)
+      XCTAssertEqual(none.subtitle, PlainLanguage.partitionsSubtitle)
+      XCTAssertEqual(
+        none.entries.last, .free(id: largest, bytes: 80 * gb, installable: false))
+      // Alignment gaps aren't worth a line.
+      var gaps = LayoutFixture()
+      gaps.add(.macOS, "Macintosh HD", 400 * gb, free: 200 * gb)
+      gaps.add(.free, "Free", 20_000_000)
+      XCTAssertEqual(gaps.display(freeSpace: []).entries.count, 1)
     }
 
     func testTheScreenIsShownOnlyForAComplexLayout() {
@@ -286,6 +365,16 @@
         "No free space is big enough, and Macintosh HD has 41 GB free. Erase a partition above, or free up space in macOS until it has more than 50 GB free."
       )
       XCTAssertNil(LayoutFixture.mixed().display().noRoomReason)
+
+      var tight = LayoutFixture()
+      tight.add(.macOS, "Macintosh HD", 300 * gb, free: 52 * gb)
+      tight.add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
+      let blocked = tight.display(shrinkable: [:])
+      XCTAssertTrue(blocked.options.isEmpty)
+      XCTAssertEqual(
+        blocked.noRoomReason,
+        "No free space is big enough, and Macintosh HD can’t shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      )
     }
 
     func testAnUnfinishedInstallationCanOnlyBeErased() {

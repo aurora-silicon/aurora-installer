@@ -35,8 +35,10 @@ import os
 import plistlib
 import re
 import shlex
+import stat
 import sys
 import time
+from types import SimpleNamespace
 import urllib.request
 
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +46,7 @@ _here = os.path.dirname(os.path.abspath(__file__))
 # the repository they are tools/whole-disk/ and asahi_firmware/.
 sys.path[:0] = [_here, os.path.join(_here, "..", "whole-disk"),
                 os.path.join(_here, "..", "..", "asahi_firmware")]
+import apfs_ro  # noqa: E402
 import aurora_whole_disk as wd  # noqa: E402
 
 Refusal = wd.Refusal
@@ -65,6 +68,8 @@ CATALOGS = [
 CACHE = "/var/cache/aurora-restore"
 CACHE_SECONDS = 3600
 REQUEST_DIR = "aurora/restore"
+# Withdraw the script first so an interrupted cancel cannot leave it runnable.
+REQUEST_FILES = ("restore.sh", "request.json")
 # macOS needs room for itself on top of the installer: Apple asks for about
 # 35 GB free to install. The installer package and the app it installs each
 # take the package's size until the install finishes.
@@ -1082,8 +1087,368 @@ def shrink(plan, root):
                       f"`sfdisk -l {plan['disk']}` before restarting.")
 
 
+def completed_claim(done, esp_uuid, store_uuid):
+    """All claim writers retain the removal record and add the claimed
+    partition. Older claims have no layout. A one-root claimedSize is the
+    space added, so it need not equal today's partition size."""
+    if not isinstance(done, dict) or type(done.get("schema")) is not int or done["schema"] != 1:
+        return False
+    if done.get("phase") != "claimed" or {"pendingESP", "pendingVerify", "fault"}.intersection(done):
+        return False
+    if "layout" in done and done["layout"] not in ("one-root", "two-devices", "initramfs"):
+        return False
+    if not isinstance(done.get("claimedNode"), str) or not done["claimedNode"].strip():
+        return False
+    if type(done.get("claimedSize")) is not int or done["claimedSize"] <= 0:
+        return False
+    try:
+        ids = [wd.norm(done[k]) for k in ("espUUID", "installationStoreUUID",
+                                         "removedPartitionUUID", "claimedPartitionUUID")]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return (ids[0] == esp_uuid and (store_uuid is None or ids[1] == store_uuid)
+            and len(set(ids)) == len(ids))
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field")
+    return obj
+
+
+REMOVAL_JOURNAL = "/Aurora/Recovery/State/whole-disk-removal.json"
+
+
+def require_recovery_idle(own, chosen, parts, sector):
+    """Recovery journals the removal on System *before* deleting the APFS
+    container. The Linux marker may not have reached the ESP yet."""
+    try:
+        with open(own["node"], "rb", buffering=0) as f:
+            def read_exact(n, off):
+                # The APFS reader skips invalid checkpoint slots. A failed
+                # read could hide a newer checkpoint with a removal in flight.
+                try:
+                    data = os.pread(f.fileno(), n, off)
+                except OSError:
+                    raise Refusal("Could not read the APFS removal state.") from None
+                if len(data) != n:
+                    raise Refusal("Short read while checking the APFS removal state.")
+                return data
+
+            src = SimpleNamespace(pread=read_exact)
+            vol, = (v for v in apfs_ro.Container(src).volumes()
+                    if v.role == apfs_ro.ROLE_SYSTEM and v.group.upper() == chosen["group"])
+            try:
+                ino, kind = vol.resolve(REMOVAL_JOURNAL)
+            except apfs_ro.ApfsPathNotFound:
+                return
+            info = vol.inode(ino)
+            if kind != 8 or not stat.S_ISREG(info["mode"]) or not 0 < info["size"] <= 65536:
+                raise ValueError
+            raw = vol.read_file(ino)
+            if len(raw) != info["size"]:
+                raise ValueError
+            record = json.loads(raw, object_pairs_hook=unique_fields)
+        # Match MacOSRemoval.resume's completed journal to this installation.
+        if (not isinstance(record, dict) or type(record.get("schema")) is not int
+                or record["schema"] != 1 or wd.norm(record["espUUID"]) != chosen["esp"]
+                or wd.norm(record["installationStoreUUID"]) != own["uuid"]):
+            raise ValueError
+        if record.get("phase") == "deleting":
+            raise Refusal("Recovery has an unfinished macOS removal. Leave its journal and the "
+                          "free space intact.")
+        if record.get("phase") != "complete":
+            raise ValueError
+        # Linux may have moved the retained partitions since completion.
+        # Check the original extent, not today's free space.
+        removed = wd.norm(record["removedPartitionUUID"])
+        wd.norm(record["removedContainerUUID"])
+        start, size = record["removedOffset"], record["removedSize"]
+        offset, length = record["freeOffset"], record["freeSize"]
+        if (any(type(v) is not int or v % sector for v in (start, size, offset, length))
+                or not 0 < offset <= start < start + size <= offset + length
+                or offset + length > max(p["start"] + p["size"] for p in parts)
+                or any(p["uuid"] == removed for p in parts)):
+            raise ValueError
+        return record
+    except (apfs_ro.ApfsError, OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
+        raise Refusal("Cannot confirm the macOS removal journal on this installation's System volume. "
+                      "Check access to the startup container before retrying, even if you never "
+                      "removed macOS. Leave any migration records in place.") from None
+
+
+def whole_disk_reservation(esp, esp_uuid, store_uuid=None):
+    """A free extent may still belong to a whole-disk migration. Only the
+    completed claim remains on the ESP after the last grow and restart."""
+
+    for name in (wd.RECORD, wd.LUKS_GROW, wd.DONE):
+        path = os.path.join(esp, name)
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"Cannot check {name} on the EFI partition for a whole-disk migration."
+        if name == wd.RECORD:
+            return (f"A whole-disk migration is pending ({name}). If nothing has moved and you "
+                    "want to give up the Linux claim, review aurora-restore retire-removal --dry-run.")
+        if name != wd.DONE:
+            return f"A whole-disk migration is pending ({name}). Finish it before reusing space."
+        try:
+            if stat.S_ISREG(mode):
+                with open(path, encoding="utf-8") as f:
+                    done = json.load(f, object_pairs_hook=unique_fields)
+                if completed_claim(done, esp_uuid, store_uuid):
+                    continue
+        except (OSError, ValueError, RecursionError):
+            pass
+        return f"Cannot confirm a completed whole-disk migration from {name} on the EFI partition."
+    return None
+
+
+def unreserved_esp(a, chosen, own, parts, sector):
+    esp = a.esp or wd.esp_mount(chosen["esp"])
+    problem = whole_disk_reservation(esp, chosen["esp"], own["uuid"])
+    if problem:
+        raise Refusal(problem)
+    require_recovery_idle(own, chosen, parts, sector)
+    return esp
+
+
+# Names in diskutil's Content field and in MacOSRemoval.journal. Never
+# translate an unknown partition type by guessing what it contains.
+KEPT_TYPES = {wd.ISC: "Apple_APFS_ISC", wd.APFS: "Apple_APFS", wd.EFI: "EFI",
+              wd.LINUX: "Linux Filesystem", wd.RECOVERY: "Apple_APFS_Recovery",
+              wd.XBOOTLDR: "XBOOTLDR", "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F": "Linux Swap"}
+
+
+def recorded_type(label):
+    """Return a GPT GUID only for a known diskutil name or a literal GUID."""
+    if not isinstance(label, str) or not label or label.strip() != label or not label.isprintable():
+        raise ValueError
+    try:
+        return wd.norm(label)
+    except ValueError:
+        return next((guid for guid, name in KEPT_TYPES.items() if name == label), None)
+
+
+def retained_partition(saved, part):
+    """Match a diskutil journal entry to the same position in the live GPT."""
+    if (not isinstance(saved, dict) or set(saved) != {"uuid", "type", "offset", "size"}
+            or saved["uuid"] != part["uuid"] or type(saved["offset"]) is not int
+            or type(saved["size"]) is not int or saved["offset"] != part["start"]
+            or saved["size"] != part["size"]):
+        return False
+    guid = wd.norm(part["type"])
+    expected = recorded_type(saved["type"])
+    # Fall back to identity and geometry only when both sides are unknown.
+    return guid == expected if expected is not None else guid not in KEPT_TYPES
+
+
+def valid_boot_hints(hints):
+    """Recognize only the boot hints written before claim starts."""
+    if not hints or hints == {"boot_mode": "dual_boot"}:  # alpha.27 or current dual boot
+        return True
+    if hints.pop("boot_mode", None) != "single_boot":
+        return False
+    fallback = "initramfsFallback" in hints
+    once = hints.pop("one_shot_initramfs", False)
+    if fallback:
+        if once is not False or hints.pop("initramfsFallback") not in (
+                "layout-not-supported", "root-too-large", "root-unsupported"):
+            return False
+    elif once is not True:
+        return False
+    if not hints:
+        return True
+    # single_boot_userland can count missed starts before moving anything.
+    count = hints.pop("missedInitramfsBoots")
+    wd.norm(hints.pop("lastMissedInitramfsBoot"))
+    if type(count) is not int or not 1 <= count <= wd.FALLBACK_BOOTS:
+        return False
+    if count == wd.FALLBACK_BOOTS:
+        return not fallback and hints == {"migrationBackend": "userland"}
+    return not hints
+
+
+def untouched_record(raw, journal, gpt, macos):
+    """Check every retained partition, including those outside the old gap.
+
+    alpha.27 writes the base fields only. A newer EFI record can also carry
+    boot-mode hints. Neither a successful claim nor a pending step is a hint.
+    """
+    try:
+        record = json.loads(raw, object_pairs_hook=unique_fields)
+        keys = ("schema", "espUUID", "installationStoreUUID", "removedPartitionUUID",
+                "removedContainerUUID", "removedOffset", "removedSize", "freeOffset",
+                "freeSize", "removedAt")
+        if not isinstance(record, dict) or not journal or record.get("phase") != "removed":
+            raise ValueError
+        if not valid_boot_hints({k: v for k, v in record.items() if k not in keys and k != "phase"}):
+            raise ValueError
+        if set(journal).difference(keys, ("phase", "disk", "kept")):
+            raise ValueError
+        if (journal["phase"] != "complete" or not re.fullmatch(r"disk[0-9]+", journal["disk"])
+                or any(type(record[k]) is not type(journal[k]) or record[k] != journal[k] for k in keys)):
+            raise ValueError
+        time.strptime(record["removedAt"], "%Y-%m-%dT%H:%M:%SZ")
+        parts = gpt["parts"]
+        if macos is not None:
+            # classify identified a complete macOS volume group, not just
+            # an APFS partition. Only disregard that one partition if it
+            # reoccupies this particular gap. No change to the GPT here.
+            lo, end = journal["freeOffset"], journal["freeOffset"] + journal["freeSize"]
+            start, stop = macos["start"], macos["start"] + macos["size"]
+            if (macos["type"] != wd.APFS or not lo <= start < stop <= end
+                    or start >= journal["removedOffset"] + journal["removedSize"]
+                    or stop <= journal["removedOffset"]):
+                raise ValueError
+            parts = [p for p in parts if p["uuid"] != macos["uuid"]]
+        if (journal["freeOffset"], journal["freeSize"]) not in wd.free_extents(dict(gpt, parts=parts)):
+            raise ValueError
+        # Validate the retained partitions against the live GPT, including
+        # those outside the free extent. Python considers 1.0 equal to 1.
+        kept = journal["kept"]
+        if (not isinstance(kept, list) or len(kept) != len(parts)
+                or not all(retained_partition(k, p) for k, p in zip(kept, parts))):
+            raise ValueError
+        ids = [p["uuid"] for p in gpt["parts"]] + [wd.norm(record[k]) for k in (
+            "removedPartitionUUID", "removedContainerUUID")]
+        if len(set(ids)) != len(ids):
+            raise ValueError
+        return record
+    except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+        raise Refusal("The EFI record, completed Recovery journal and original free area must all "
+                      "match. Leave the whole-disk records in place.") from None
+
+
+def read_small_record(path, sync=False):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 65536:
+        raise Refusal("Expected a small regular whole-disk record on the EFI partition.")
+    with open(path, "rb") as f:
+        if not os.path.samestat(info, os.fstat(f.fileno())):
+            raise Refusal("The EFI record changed while it was being read.")
+        data = f.read(65537)
+        if sync:
+            os.fsync(f.fileno())
+    if len(data) != info.st_size:
+        raise Refusal("Cannot read the entire EFI record.")
+    return data
+
+
+def check_retirement_mount(esp, part):
+    if (os.stat(esp).st_dev != os.stat(part["node"]).st_rdev
+            or not os.path.ismount(esp) or os.path.realpath(esp) != esp
+            or run(["findmnt", "-n", "-o", "FSTYPE,FSROOT", "--mountpoint", esp]).split() != ["vfat", "/"]):
+        raise Refusal("Cannot confirm the mounted EFI partition for this installation.")
+
+
+def retirement():
+    chosen = wd.read_chosen("/proc/device-tree/chosen")
+    disk = wd.disk_of(chosen["esp"])
+    esp = wd.esp_mount(chosen["esp"])
+    gpt = wd.read_gpt(disk)
+    layout = wd.classify(gpt, chosen)
+    part = next(p for p in gpt["parts"] if p["uuid"] == chosen["esp"])
+    check_retirement_mount(esp, part)
+    # A write in progress can leave only a .tmp. A prior restore must be
+    # withdrawn separately, even when the owner wants a different version.
+    for name in (wd.RECORD, wd.DONE, wd.LUKS_GROW, *(os.path.join(REQUEST_DIR, f) for f in REQUEST_FILES)):
+        for suffix in ((".tmp",) if name == wd.RECORD else ("", ".tmp")):
+            try:
+                os.lstat(os.path.join(esp, name + suffix))
+            except FileNotFoundError:
+                continue
+            raise Refusal(f"{name + suffix} exists. Leave the whole-disk records intact.")
+    journal = require_recovery_idle(layout["own"], chosen, gpt["parts"], gpt["sector"])
+    path = os.path.join(esp, wd.RECORD)
+    if os.path.realpath(path) != path or os.stat(os.path.dirname(path)).st_dev != os.stat(esp).st_dev:
+        raise Refusal("Cannot confirm a stable EFI record path.")
+    raw = read_small_record(path)
+    record = untouched_record(raw, journal, gpt, layout["macos"])
+    backup = os.path.join(os.path.dirname(path), "retired-" + wd.norm(record["removedPartitionUUID"]) + ".json")
+    try:
+        os.lstat(backup)
+    except FileNotFoundError:
+        pass
+    else:
+        if read_small_record(backup) != raw:
+            raise Refusal("A different saved record exists. Leave both files in place.")
+    # Include the original Content labels in the under-lock recheck, even
+    # when a label has no known translation to a GPT type.
+    return disk, path, backup, raw, record["freeSize"], gpt, layout["macos"] is not None, journal["kept"]
+
+
+def archive_untouched(plan):
+    _, path, backup, raw, *_ = plan
+    directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            with open(backup, "xb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
+            pass  # Retry after the archive reached disk but the reservation is still active.
+        # A retry may see all the right bytes in cache even though an
+        # interrupted writer never reached fsync. Sync that file too.
+        if read_small_record(backup, sync=True) != raw:
+            raise Refusal("Cannot verify the saved copy. The original reservation stays in place.")
+        os.fsync(directory)
+        if retirement() != plan or read_small_record(backup) != raw:
+            raise Refusal("The migration state changed while saving the copy. Stop and review it.")
+        os.unlink(path)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def cmd_retire(a):
+    """Do not combine this decision with creating or cancelling a restore."""
+    if a.disk or a.esp or a.chosen != "/proc/device-tree/chosen" or a.root != "/":
+        raise Refusal("Use the running installation to review an untouched reservation.")
+    try:
+        plan = retirement()
+        disk, path, backup, raw, size, gpt, reinstalled, kept = plan
+        by_id = {p["uuid"]: p for p in gpt["parts"]}
+        for saved in kept:
+            part = by_id[saved["uuid"]]
+            if recorded_type(saved["type"]) is None:
+                print(f'Check {part["node"]} manually. Recovery recorded {saved["type"]!r}. '
+                      f'The GPT type is {part["type"]}. Only identity and geometry could be compared.')
+        if reinstalled:
+            print("A new macOS container is already in the old space. It will stay in place.")
+        print(f"Give up the original {gb(size)} Linux reservation on {disk}. Save {path} as {backup}.\n"
+              "No partition will change. This does not reinstall macOS or restore its data.")
+        if a.dry_run:
+            print("Dry run: nothing was changed.")
+            return 0
+        want = "retire " + hashlib.sha256(raw).hexdigest()[:12]
+        print(f'Type "{want}" to retire this reservation:')
+        if input("> ").strip() != want:
+            print("Nothing was changed.")
+            return 1
+        with wd.reservation_locked(wd.RUN_DIR), wd.disk_locked(disk):
+            if retirement() != plan:
+                raise Refusal("The disk or reservation changed. Review the layout again.")
+            archive_untouched(plan)
+        print("Reservation retired. Review a fresh restore plan before using the space.")
+        return 0
+    except (EOFError, OSError):
+        raise Refusal("Could not confirm retirement. Check the EFI record and its saved copy "
+                      "before retrying.") from None
+
+
 def cmd_apply(a):
     chosen, plan = build(a)
+    own = next(p for p in plan["partitions"] if p["uuid"] == plan["own"])
+
+    def check_space():
+        return unreserved_esp(a, chosen, own, plan["partitions"], plan["sector"])
+
+    check_space()
     print(plan_text(plan))
     if a.dry_run:
         print("\nDry run: nothing was changed.")
@@ -1094,19 +1459,27 @@ def cmd_apply(a):
         if input("> ").strip() != want:
             print("Not confirmed; nothing was changed.")
             return 1
+    # A simultaneous cancel must not unlink a temporary file being written.
+    with wd.reservation_locked(wd.RUN_DIR):
+        return apply_confirmed(a, plan, want, check_space)
+
+
+def apply_confirmed(a, plan, want, check_space):
     # Re-read the disk: act only on the layout that was shown.
     _, again = build(argparse.Namespace(**{**vars(a), "no_check": True, "refresh": False}))
     if again["digest"] != plan["digest"]:
         raise Refusal("The disk changed since the plan was shown; nothing was changed. Run it "
                       "again.")
-    esp = a.esp or wd.esp_mount(chosen["esp"])
+    # An ESP journal can change without changing the GPT or plan digest.
     if plan["shrink"]:
+        check_space()
         print(f"Shrinking {plan['shrink']['node']} ...")
         shrink(plan, a.root)
     after = wd.read_gpt(plan["disk"])
     have = [(p["uuid"], p["start"], p["size"]) for p in after["parts"]]
     if have != [(p["uuid"], p["start"], p["size"]) for p in plan["partitions"]]:
         raise Refusal(f"The partition table isn't as planned; check `sfdisk -l {plan['disk']}`.")
+    esp = check_space()
     plan["created"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     d = os.path.join(esp, REQUEST_DIR)
     wd.write_atomic(os.path.join(d, "request.json"), plan)
@@ -1145,26 +1518,66 @@ def regrow_plan(gpt, root, root_devs=None, crypt=None):
     return rp, free
 
 
+def withdraw_request(esp, dry_run):
+    d = os.path.join(esp, REQUEST_DIR)
+    gone = []
+    try:
+        for name in REQUEST_FILES:
+            for n in (name, name + ".tmp"):
+                try:
+                    info = os.lstat(os.path.join(d, n))
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise Refusal(f"Expected a regular file for {n}. Check the restore request.")
+                gone.append(n)
+        if dry_run:
+            print(f"Would remove: {', '.join(gone) or 'nothing (no request)'}.")
+            return
+        if gone:
+            directory = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                for n in gone:
+                    os.unlink(n, dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    except OSError:
+        raise Refusal("Cannot confirm withdrawal. Check the restore request on the EFI partition.") from None
+    print("Removed the request." if gone else "There is no request.")
+
+
 def cmd_cancel(a):
+    if a.dry_run:
+        return cancel_request(a)
+    with wd.reservation_locked(wd.RUN_DIR):
+        return cancel_request(a)
+
+
+def cancel_request(a):
     chosen = wd.read_chosen(a.chosen)
     esp = a.esp or wd.esp_mount(chosen["esp"])
-    d = os.path.join(esp, REQUEST_DIR)
-    gone = [n for n in ("request.json", "restore.sh") if os.path.exists(os.path.join(d, n))]
-    if a.dry_run:
-        print(f"Would remove: {', '.join(gone) or 'nothing (no request)'}.")
-    else:
-        for n in gone:
-            os.unlink(os.path.join(d, n))
-        print("Removed the request." if gone else "There is no request.")
+    problem = whole_disk_reservation(esp, chosen["esp"])
+    if not a.regrow:
+        withdraw_request(esp, a.dry_run)
+        if problem:
+            return 0  # plain cancel still works, without suggesting --regrow
+    elif problem:
+        raise Refusal(problem)
     disk = a.disk or wd.disk_of(chosen["esp"])
     gpt = wd.read_gpt(disk)
     try:
         crypt = root_crypt(a.root)
         rp, free = regrow_plan(gpt, a.root, crypt=crypt)
+        if a.regrow or free >= GIB:
+            own = wd.classify(gpt, chosen)["own"]
+            esp = unreserved_esp(a, chosen, own, gpt["parts"], gpt["sector"])
     except Refusal:
         if a.regrow:
             raise
         return 0  # the request is gone; the grow hint just doesn't apply here
+    if a.regrow:
+        withdraw_request(esp, a.dry_run)
     if free < GIB:
         # An encrypted root whose partition was grown before the last restart:
         # the volume follows the partition at unlock, the file system here.
@@ -1390,6 +1803,8 @@ def main(argv=None, owner_fn=None):
     s.add_argument("--regrow", action="store_true",
                    help="also give the free space after the root partition back to Linux")
     s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("retire-removal", help="give up an untouched Linux reservation after macOS removal")
+    s.add_argument("--dry-run", action="store_true")
     sub.add_parser("dfu-help", help="restore from a second computer (erases everything)")
     s = sub.add_parser("media", help="write a bootable macOS installer USB disk")
     s.add_argument("version", help="e.g. 27.2.1, 27 (newest 27.x) or a build like 26B131")
@@ -1404,7 +1819,7 @@ def main(argv=None, owner_fn=None):
     a.owner_fn = owner_fn
     try:
         return {"list": cmd_list, "plan": cmd_plan, "apply": cmd_apply, "cancel": cmd_cancel,
-                "dfu-help": cmd_dfu, "media": cmd_media}[a.cmd](a)
+                "retire-removal": cmd_retire, "dfu-help": cmd_dfu, "media": cmd_media}[a.cmd](a)
     except Refusal as e:
         print(f"aurora-restore: {e}", file=sys.stderr)
         return 2
