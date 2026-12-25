@@ -978,11 +978,19 @@ enum RecoveryActions {
   static func accountTarget() throws -> RecoveryAccountTarget {
     try recoveryOnly()
     _ = try installed()
+    return try accountTarget(disk: disk) {
+      try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    }
+  }
+
+  private static func accountTarget(
+    disk: (String) throws -> [String: Any], volumes: () throws -> Data
+  ) throws -> RecoveryAccountTarget {
     let system = try disk(systemUUID)
     guard let containerID = system["APFSContainerReference"] as? String else {
       throw RecoveryFailure(message: "Cannot identify this installation’s APFS container.")
     }
-    let bytes = try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    let bytes = try volumes()
     guard
       let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
         as? [String: Any], let containers = tree["Containers"] as? [[String: Any]]
@@ -1137,7 +1145,43 @@ extension RecoveryActions {
     }
     return cleaned
   }
+  /// Stay outside the writable command path and the installer command log.
+  private static func recoveryStatus() throws -> RecoveryStatus {
+    guard inRecovery, geteuid() == 0 else { throw EnrollmentGateIssue.notRecovery }
+    _ = try installed()
+    let config = try configuration.get()
+    let system = try AccountNativeCommand.disk(volume.path)
+    guard (system["VolumeUUID"] as? String)?.uppercased() == config.systemUUID,
+      (system["APFSVolumeGroupID"] as? String)?.uppercased() == config.groupUUID,
+      (system["MountPoint"] as? String) == volume.path,
+      let container = system["APFSContainerReference"] as? String, !container.isEmpty
+    else { throw EnrollmentGateIssue.cannotVerify }
+    let policy = try AccountNativeCommand.checked("/usr/bin/bputil", ["-d", "-v", groupUUID])
+    guard let text = String(data: policy, encoding: .utf8),
+      RecoveryStatus.paired(policy: text, group: config.groupUUID)
+    else { throw EnrollmentGateIssue.cannotVerify }
+    let target = try accountTarget(disk: AccountNativeCommand.disk) {
+      try AccountNativeCommand.checked("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    }
+    return RecoveryStatus.inspect(
+      target: target, system: volume, container: container, disk: AccountNativeCommand.disk,
+      users: try? RecoveryAccountInstaller.users(target),
+      read: RecoveryAccountInstaller.readConfinedRecord)
+  }
+
   static func cli(_ arguments: [String]) throws {
+    if arguments.first == "recovery-status" {
+      guard arguments == ["recovery-status"] else {
+        throw RecoveryFailure(message: "Usage: aura recovery-status")
+      }
+      do {
+        print(try recoveryStatus().report)
+      } catch {
+        throw RecoveryFailure(
+          message: "Could not verify the installed system and paired Recovery. Keep macOS.")
+      }
+      return
+    }
     try recoveryOnly()
     try run("/sbin/mount", ["-u", "-w", volume.path])
     switch arguments {
@@ -1184,7 +1228,9 @@ extension RecoveryActions {
       try removeMacOS(dryRun: arguments.count == 2)
     default:
       throw RecoveryFailure(
-        message: "Usage: aura [recover | debug on/off | proxy on/off | remove-macos [--dry-run]]")
+        message:
+          "Usage: aura [recover | recovery-status | debug on/off | proxy on/off | remove-macos [--dry-run]]"
+      )
     }
   }
   static func installCommand() throws {
