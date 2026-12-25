@@ -50,6 +50,42 @@ final class LiveNativeInspectionTests: XCTestCase {
     XCTAssertEqual(calls, [false])
   }
 
+  @MainActor
+  func testExternalStorageBlockSurfacesBlockingReasonThroughLiveSession() async throws {
+    let reason = "Start this installer from macOS on your Mac’s internal storage."
+    let (supportedHost, bytes, _) = try fixture()
+    let externalHost = AppleSiliconHostInspection(
+      identity: supportedHost.identity,
+      eligibility: .blocked(reason: reason),
+      macOSVersion: supportedHost.macOSVersion,
+      powerSource: supportedHost.powerSource,
+      fileVaultEnabled: supportedHost.fileVaultEnabled,
+      storage: APFSStorageInspection(
+        containerIdentifier: supportedHost.storage.containerIdentifier,
+        physicalStoreIdentifier: supportedHost.storage.physicalStoreIdentifier,
+        isInternal: false,
+        containerSizeBytes: supportedHost.storage.containerSizeBytes,
+        containerFreeBytes: supportedHost.storage.containerFreeBytes,
+        minimumPreferredSizeBytes: supportedHost.storage.minimumPreferredSizeBytes))
+    let service = FixedNativeInspection(
+      result: try NativeInstallerInspection(transcript: bytes))
+    let environment = LiveInstallerEnvironment(inspector: service, inspectHost: { externalHost })
+    let session = InstallerSession(environment: environment)
+
+    await session.inspect()
+
+    XCTAssertTrue(environment.installationBlocked)
+    XCTAssertTrue(session.installationBlocked)
+    guard case .unsupported(let failure) = session.phase else {
+      return XCTFail("Expected unsupported, got \(session.phase)")
+    }
+    XCTAssertFalse(failure.isBlockedModel)
+    XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+    XCTAssertEqual(failure.plainDetail, reason)
+    XCTAssertNil(failure.remedy)
+    XCTAssertNil(failure.device?.unsupportedModel)
+  }
+
   func testLayoutDisplayUsesAllocationRecommendationAndReserveForShrinkOptions() throws {
     let unit = NativePlanRequest.allocationUnitBytes
     let gb: UInt64 = 1_000_000_000
