@@ -174,7 +174,7 @@ let package = Package(
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
-      swiftSettings: localPayloadTestSettings + customCapacitySettings
+      swiftSettings: localPayloadTestSettings + customCapacitySettings + archiveSettings
     ),
     .testTarget(
       name: "AuroraInstallerLifecycleTests",

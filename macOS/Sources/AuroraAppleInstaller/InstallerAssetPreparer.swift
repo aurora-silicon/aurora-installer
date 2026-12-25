@@ -261,11 +261,13 @@
     public func stagePayload(
       _ artifact: PinnedInstallerArtifact,
       in stagingDirectory: URL,
+      allowNetworkDownload: Bool = true,
       progress: ArtifactStagingProgressHandler? = nil
     ) async throws -> StagedInstallerArtifact {
       try await stager.stage(
         artifact,
         in: stagingDirectory,
+        allowNetworkDownload: allowNetworkDownload,
         progress: progress
       )
     }

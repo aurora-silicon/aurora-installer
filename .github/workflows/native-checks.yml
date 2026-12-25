@@ -232,6 +232,15 @@ jobs:
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
             --filter 'VerifiedArtifactStagerTests.testLocal' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-local-payload.log"
+      - name: Verify retained images in an opted-in developer build
+        env:
+          AURORA_DEVELOPER_BUILD: '1'
+          AURORA_KEEP_IMAGES: '1'
+        run: |
+          set -euo pipefail
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
+            --filter 'VerifiedArtifactStagerTests.testRetained' \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-retained-images.log"
       - name: Test the explicit Omarchy opt-in
         env:
           AURORA_ENABLE_OMARCHY: '1'
