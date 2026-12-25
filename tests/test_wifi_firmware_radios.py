@@ -11,9 +11,11 @@ import json
 import os
 import pathlib
 import tarfile
+import tempfile
 import unittest
+from unittest import mock
 
-from test_wifi_firmware_refresh import BOARD, Case, FakeVol, make_esp, wifi_tree, awf
+from test_wifi_firmware_refresh import BOARD, Case, FakeVol, make_esp, own_digests, wifi_tree, awf
 from asahi_firmware import mt7932
 from asahi_firmware.core import FWFile, FWPackage
 
@@ -227,12 +229,48 @@ class MT7932VerifyTest(Case):
         self.assertEqual(awf.tree_hashes(esp), self.old)
         self.assertIn("hci:mt7932_bt_pcie did not come up", self.out[-2])
 
-    def test_wifi_that_no_longer_associates_reverts(self):
-        """The interface exists but does not associate, as it did before the change."""
+    def test_wifi_that_reports_a_failed_connection_reverts(self):
+        """The interface exists and the driver says it could not associate."""
         esp, st = self.changed()
-        r = self.verify(esp, st, probe=lambda n, t: not n.startswith("link:"))
+        text = "mt7932-fullmac 0000:01:00.0: CONNECT_FAILED: -110; recovery-required=0\n"
+        r = self.verify(esp, st, text, probe=lambda n, t: not n.startswith("link:"))
         self.assertEqual(r, "reverted")
+        self.assertEqual(awf.tree_hashes(esp), self.old)
         self.assertIn("link:mt7932-fullmac did not come up", self.out[-2])
+
+    def test_wifi_that_never_associates_reverts_at_the_last_boot(self):
+        """No known network in range looks the same, so one boot does not decide."""
+        esp, st = self.changed()
+        new = awf.tree_hashes(esp)
+        unlinked = lambda n, t: not n.startswith("link:")
+        for boot in range(1, awf.LINK_BOOTS):
+            with mock.patch.object(awf, "boot_id", return_value=f"boot {boot}"):
+                self.assertEqual(self.verify(esp, st, probe=unlinked), "waiting")
+                # A second run in the same boot does not count again.
+                self.assertEqual(self.verify(esp, st, probe=unlinked), "waiting")
+            st = awf.read_state(self.state)
+            self.assertEqual(st["pending"]["unlinked"], boot)
+            self.assertEqual(awf.tree_hashes(esp), new)
+        with mock.patch.object(awf, "boot_id", return_value="last boot"):
+            self.assertEqual(self.verify(esp, st, probe=unlinked), "reverted")
+        self.assertEqual(awf.tree_hashes(esp), self.old)
+
+    def test_wifi_that_associates_at_a_later_boot_is_verified(self):
+        esp, st = self.changed()
+        new = awf.tree_hashes(esp)
+        with mock.patch.object(awf, "boot_id", return_value="away"):
+            self.assertEqual(self.verify(esp, st, probe=lambda n, t: not n.startswith("link:")),
+                             "waiting")
+        with mock.patch.object(awf, "boot_id", return_value="home"):
+            self.assertEqual(self.verify(esp, awf.read_state(self.state)), "ok")
+        self.assertEqual(awf.read_state(self.state)["result"], "verified")
+        self.assertEqual(awf.tree_hashes(esp), new)
+
+    def test_missing_interface_reverts_at_once(self):
+        esp, st = self.changed()
+        r = self.verify(esp, st, probe=lambda n, t: not n.startswith(("link:", "net:")))
+        self.assertEqual(r, "reverted")
+        self.assertEqual(awf.tree_hashes(esp), self.old)
 
     def test_firmware_gate_failure_reverts(self):
         esp, st = self.changed()
@@ -287,18 +325,54 @@ class BroadcomBluetoothTest(Case):
         m = self.manifest(esp)
         self.assertEqual(m["brcm/brcmbt4387c2-apple,hokkaido-u.bin"], awf.sha256(b"bt new"))
         self.assertEqual(m["brcm/brcmbt4387c2-apple,hokkaido-u.ptb"], awf.sha256(b"ptb new"))
-        self.assertEqual(m["brcm/brcmbt4387c2-apple,maldives-u.bin"], awf.sha256(b"bt mal"))
+        self.assertNotIn("brcm/brcmbt4387c2-apple,maldives-u.bin", m)
         self.assertEqual(m["apple/same-as-bt.bin"], awf.sha256(b"bluetooth"))
         raw = awf.raw_tree(esp / "asahi" / "all_firmware.tar.gz", awf.RAW_BT_PREFIX)
-        self.assertEqual(set(raw), set(self.BT))
+        self.assertEqual(set(raw), {k for k in self.BT if "hokkaido" in k})
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
         st = awf.read_state(self.state)
         self.assertEqual(st["pending"]["parts"], ["wifi", "bluetooth"])
         self.assertEqual(st["pending"]["probes"], ["brcmfmac", "hci:hci_bcm4377", "link:brcmfmac"])
         self.assertEqual(st["pending"]["expect"]["brcm/brcmbt4387c2-apple,hokkaido-u.bin"],
                          awf.sha256(b"bt new"))
         self.assertEqual(self.update(esp, self.macos(tree)), "identical")
+
+    def test_other_boards_bluetooth_is_no_difference(self):
+        # macOS ships every board's files. The installer writes this board's
+        # only; earlier versions of both left all of them on the ESP.
+        tree = wifi_tree("old")
+        esp = make_esp(self.root, tree)
+        self.assertEqual(self.update(esp, self.macos(tree)), "updated")
+        before = awf.tree_hashes(esp)
+        more = self.BT | {"BCM4388C0_1_PCIE_macOS_Willamette_Tokara_OS_USI_1.bin": b"other"}
+        self.assertEqual(self.update(esp, self.macos(tree, bt=more)), "identical")
+        self.assertEqual(awf.tree_hashes(esp), before)
+        with tempfile.TemporaryDirectory() as root:
+            old = make_esp(root, tree, extra_wifi={
+                "brcm/brcmbt4387c2-apple,maldives-u.bin": awf.FWFile("bt", b"bt mal")})
+            same = {"BCM4387C2_1_PCIE_macOS_hokkaido_OS_USI_1.bin": b"bluetooth",
+                    "BCM4387C2_1_PCIE_macOS_maldives_OS_USI_1.bin": b"bt mal"}
+            awf.rebuild_all_firmware(old / "asahi/all_firmware.tar.gz", old / "raw.tar.gz",
+                                     {awf.RAW_BT_PREFIX: same})
+            os.replace(old / "raw.tar.gz", old / "asahi/all_firmware.tar.gz")
+            before = awf.tree_hashes(old)
+            self.assertEqual(self.update(old, self.macos(tree, bt=same)), "identical")
+            self.assertEqual(awf.tree_hashes(old), before)
+
+    def test_a_link_to_another_boards_bluetooth_file_is_stored_as_a_copy(self):
+        tree = wifi_tree("old")
+        esp = make_esp(self.root, tree)
+        mac = self.macos(tree)
+        link = "BCM4387C2_2_PCIE_macOS_hokkaido_OS_MUR_2.bin"
+        other = next(k for k in self.BT if "maldives" in k)
+        mac.volume._add(f"{awf.BLUETOOTH}/{link}", ("link", other))
+        self.assertEqual(self.update(esp, mac), "updated")
+        self.assertEqual(self.manifest(esp)["brcm/brcmbt4387c2-apple,hokkaido-m.bin"],
+                         awf.sha256(b"bt mal"))
+        raw = awf.raw_tree(esp / "asahi" / "all_firmware.tar.gz", awf.RAW_BT_PREFIX)
+        self.assertEqual(raw[link], awf.sha256(b"bt mal"))
+        self.assertEqual(self.update(esp, mac), "identical")
 
     def test_refuses_macos_without_this_boards_bluetooth(self):
         tree = wifi_tree("old")
