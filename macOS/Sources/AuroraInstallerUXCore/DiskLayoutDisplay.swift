@@ -40,8 +40,10 @@
       case volumeIcon(URL)
       /// The simulation's stand-in for an Aurora volume's own icon.
       case auroraVolume
-      /// The standard internal-drive icon.
+      /// The standard internal-drive icon, which is macOS's own.
       case internalDrive
+      /// A plain drive, for Linux without an icon of its own.
+      case linuxDrive
     }
 
     public enum Availability: Equatable, Sendable {
@@ -57,7 +59,8 @@
     /// What Erase on one row deletes. The removal service scans again and
     /// must name exactly these partitions before anything is approved.
     public struct EraseTarget: Equatable, Sendable, Identifiable {
-      /// The row's first partition, which names the row to the service.
+      /// The partition that names the row to the service: its startup
+      /// container, or its first partition.
       public let anchorUUID: String
       /// Every partition in the row, in disk order.
       public let memberUUIDs: [String]
@@ -65,11 +68,15 @@
       public let bytes: UInt64
       /// The unallocated space left afterwards, joined with its neighbours.
       public let freedBytes: UInt64
+      /// Where the row starts on the disk.
+      public let offsetBytes: UInt64
       public var id: String { anchorUUID }
 
       public init(
-        anchorUUID: String, memberUUIDs: [String], name: String, bytes: UInt64, freedBytes: UInt64
+        anchorUUID: String, memberUUIDs: [String], name: String, bytes: UInt64,
+        freedBytes: UInt64, offsetBytes: UInt64
       ) {
+        self.offsetBytes = offsetBytes
         self.anchorUUID = anchorUUID
         self.memberUUIDs = memberUUIDs
         self.name = name
@@ -97,6 +104,9 @@
       /// installation may still depend on its EFI partition.
       public let hasStartupVolume: Bool
       public let canReclaimSpace: Bool
+      /// Only a startup volume: no system on this disk belongs to it. `name`
+      /// says so, and this is what the volume itself is called.
+      public let leftoverVolumeName: String?
       /// Every row but the running macOS: whether Erase may delete it.
       public let erase: Availability?
       /// Set when Erase is available: exactly what it deletes.
@@ -111,8 +121,9 @@
         startupContainerUUID: String? = nil, partial: Bool = false,
         hasStartupVolume: Bool = true, canReclaimSpace: Bool = false, erase: Availability? = nil,
         eraseTarget: EraseTarget? = nil, reset: Availability? = nil,
-        shrink: InstallerPlanTarget? = nil
+        shrink: InstallerPlanTarget? = nil, leftoverVolumeName: String? = nil
       ) {
+        self.leftoverVolumeName = leftoverVolumeName
         self.eraseTarget = eraseTarget
         self.id = id
         self.kind = kind
@@ -128,13 +139,28 @@
         self.shrink = shrink
       }
 
+      /// A second copy of a system gets a number after its name ("Aurora
+      /// Fedora Remix 2"): this app made it too.
+      static func isNumberedCopy(_ name: String) -> Bool {
+        guard let space = name.lastIndex(of: " "),
+          let number = Int(name[name.index(after: space)...]), number > 1
+        else { return false }
+        return DistributionRegistry.recognizedTitles.contains(String(name[..<space]))
+      }
+
       /// The line under the name: its size, and what is unusual about it.
       public var detail: String {
         if canReclaimSpace {
           return "\(PlainLanguage.bytes(bytes)) · \(DiskLayoutDisplay.noStartupVolume)"
         }
-        return partial
-          ? "\(PlainLanguage.bytes(bytes)) · unfinished installation" : PlainLanguage.bytes(bytes)
+        if let leftoverVolumeName {
+          return
+            "\(PlainLanguage.bytes(bytes)) · “\(leftoverVolumeName)” · \(DiskLayoutDisplay.noSystemAttached)"
+        }
+        if partial { return "\(PlainLanguage.bytes(bytes)) · unfinished installation" }
+        return kind == .otherLinux && hasStartupVolume && !Self.isNumberedCopy(name)
+          ? "\(PlainLanguage.bytes(bytes)) · \(PlainLanguage.partitionsSetUpElsewhere)"
+          : PlainLanguage.bytes(bytes)
       }
     }
 
@@ -151,6 +177,27 @@
       /// Shrink only: free space directly after the container. Planning
       /// cannot add it to the shrunk space; it stays a separate option.
       public let adjacentFreeBytes: UInt64?
+      /// Shrink only: true before the signed release is read, when room for
+      /// the image download and temporary files has not yet been subtracted.
+      public let isEstimate: Bool
+
+      public init(
+        kind: Kind,
+        target: InstallerPlanTarget,
+        title: String,
+        detail: String,
+        maximumBytes: UInt64,
+        adjacentFreeBytes: UInt64?,
+        isEstimate: Bool = false
+      ) {
+        self.kind = kind
+        self.target = target
+        self.title = title
+        self.detail = detail
+        self.maximumBytes = maximumBytes
+        self.adjacentFreeBytes = adjacentFreeBytes
+        self.isEstimate = isEstimate
+      }
 
       public var id: String {
         switch target {
@@ -160,8 +207,9 @@
       }
 
       public var sizeText: String {
-        kind == .shrink
-          ? "up to \(PlainLanguage.bytes(maximumBytes))" : PlainLanguage.bytes(maximumBytes)
+        guard kind == .shrink else { return PlainLanguage.bytes(maximumBytes) }
+        let size = "up to \(PlainLanguage.bytes(maximumBytes))"
+        return isEstimate ? "\(size) (estimate)" : size
       }
     }
 
@@ -187,12 +235,66 @@
 
     public var diskDescription: String { "Internal storage · \(PlainLanguage.bytes(totalBytes))" }
 
+    /// Free space smaller than this isn't listed: gaps between partitions.
+    public static let listedFreeBytes: UInt64 = 1_000_000_000
+
+    /// One line of the list: something on the disk, or free space.
+    public enum Entry: Equatable, Sendable, Identifiable {
+      case row(Row)
+      case free(id: String, bytes: UInt64, installable: Bool)
+
+      public var id: String {
+        switch self {
+        case .row(let row): row.id
+        case .free(let id, _, _): id
+        }
+      }
+    }
+
+    /// Every row and the free space between them, in disk order. Leftover
+    /// startup volumes come last: they are not systems.
+    public var entries: [Entry] {
+      let leftovers = rows.filter { $0.leftoverVolumeName != nil }
+      return listedEntries + leftovers.map(Entry.row)
+    }
+
+    private var listedEntries: [Entry] {
+      segments.compactMap { segment in
+        if let row = row(segment.id) { return row.leftoverVolumeName == nil ? .row(row) : nil }
+        guard segment.kind == .free, segment.bytes >= Self.listedFreeBytes else { return nil }
+        return .free(
+          id: segment.id, bytes: segment.bytes,
+          installable: options.contains { $0.id == segment.id })
+      }
+    }
+
+    /// Selected before the person chooses: the largest free space, which
+    /// changes nothing that is on the disk. Shrinking is never preselected.
+    public var preselectedOption: Option? { options.first { $0.kind == .freeSpace } }
+
+    public var subtitle: String {
+      preselectedOption == nil
+        ? PlainLanguage.partitionsSubtitle : PlainLanguage.partitionsFreeSpaceSubtitle
+    }
+
     public var macOSRows: [Row] { rows.filter { $0.kind == .macOS } }
 
     /// Why nothing can be added, when no option exists.
     public var noRoomReason: String? {
       guard options.isEmpty else { return nil }
       let macOS = macOSRows
+      if macOS.count == 1, let free = freeBytes(of: macOS[0].id),
+        free >= Self.shrinkOfferedFreeBytes
+      {
+        return
+          "No free space is big enough, and \(macOS[0].name) can’t shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      }
+      if macOS.count > 1,
+        macOS.contains(where: { (freeBytes(of: $0.id) ?? 0) >= Self.shrinkOfferedFreeBytes })
+      {
+        return
+          "No free space is big enough, and no macOS can shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      }
       let space: String
       if macOS.count == 1, let free = freeBytes(of: macOS[0].id) {
         space = "\(macOS[0].name) has \(PlainLanguage.bytes(free)) free"
@@ -238,6 +340,20 @@
 
     public func row(_ id: String) -> Row? { rows.first { $0.id == id } }
 
+    /// What an unfinished installation left in the space approved for it: the
+    /// one row with its own startup volume that starts there and doesn't
+    /// reach beyond. Nil when that isn't certain.
+    public func unfinishedInstallation(in space: Range<UInt64>) -> EraseTarget? {
+      let targets = rows.filter {
+        [.aurora, .otherLinux].contains($0.kind) && $0.hasStartupVolume
+      }.compactMap(\.eraseTarget)
+        .filter { $0.offsetBytes == space.lowerBound }
+      guard targets.count == 1, let target = targets.first,
+        target.bytes <= space.upperBound - space.lowerBound
+      else { return nil }
+      return target
+    }
+
     public func option(for target: InstallerPlanTarget) -> Option? {
       options.first { $0.target == target }
     }
@@ -252,6 +368,9 @@
     /// The row for EFI and Linux partitions with no startup volume.
     public static let unusedLinuxName = "Unused Linux partitions"
     public static let noStartupVolume = "no startup volume"
+    /// The row for a startup volume whose Linux is gone.
+    public static let leftoverName = "Leftover startup volume"
+    public static let noSystemAttached = "no system attached"
 
     /// Builds the screen from the disk's regions and what the inventory
     /// admits: free extents by offset, containers that can shrink with the
@@ -261,6 +380,7 @@
       freeSpaceOffsets: Set<UInt64>,
       shrinkableBytes: [String: UInt64],
       resettableSources: Set<String>,
+      includesDownloadReserve: Bool = false,
       icon: (NativeDiskLayout.Region) -> RowIcon
     ) {
       var segments = [Segment]()
@@ -274,6 +394,7 @@
         !region.hasStartupVolume && region.startsWithEFI && region.isErasable
       }
       func linuxName(_ region: NativeDiskLayout.Region) -> String {
+        if region.isLeftover { return Self.leftoverName }
         if region.hasStartupVolume { return region.name }
         return canReclaimSpace(region) ? Self.unusedLinuxName : "Linux partitions"
       }
@@ -303,8 +424,14 @@
             let following = index + 1 < regions.count ? regions[index + 1] : nil
             let adjacent = following?.kind == .free ? following?.lengthBytes : nil
             let maximum = min(free - Self.macOSKeepsFreeBytes, shrinkable)
-            var detail =
-              "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates. You choose the exact size next."
+            var detail: String
+            if includesDownloadReserve {
+              detail =
+                "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates, plus room for the download and temporary files. You choose the exact size next."
+            } else {
+              detail =
+                "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates. Estimate before room for the download and temporary files; the exact limit is checked next."
+            }
             if let adjacent {
               detail +=
                 " The \(PlainLanguage.bytes(adjacent)) free right after it can’t be added. It stays free."
@@ -313,7 +440,8 @@
               Option(
                 kind: .shrink, target: target,
                 title: macOSCount > 1 ? "Shrink \(region.name)" : "Shrink macOS",
-                detail: detail, maximumBytes: maximum, adjacentFreeBytes: adjacent))
+                detail: detail, maximumBytes: maximum, adjacentFreeBytes: adjacent,
+                isEstimate: !includesDownloadReserve))
           }
           rows.append(
             Row(
@@ -324,7 +452,8 @@
         case .linux:
           segments.append(
             Segment(
-              id: id, kind: region.recognized ? .aurora : .otherLinux,
+              id: id,
+              kind: region.recognized ? .aurora : (region.isLeftover ? .other : .otherLinux),
               name: linuxName(region),
               bytes: region.lengthBytes))
           let erase = eraseAvailability(region)
@@ -333,7 +462,7 @@
             rows.append(
               Row(
                 id: id, kind: .otherLinux, name: linuxName(region), bytes: region.lengthBytes,
-                icon: .internalDrive, hasStartupVolume: false,
+                icon: .linuxDrive, hasStartupVolume: false,
                 canReclaimSpace: canReclaimSpace(region), erase: erase,
                 eraseTarget: eraseTarget(region, index: index)))
             continue
@@ -341,9 +470,11 @@
           guard region.recognized else {
             rows.append(
               Row(
-                id: id, kind: .otherLinux, name: region.name, bytes: region.lengthBytes,
-                icon: icon(region), startupContainerUUID: region.uuid, erase: erase,
-                eraseTarget: eraseTarget(region, index: index)))
+                id: id, kind: .otherLinux, name: linuxName(region), bytes: region.lengthBytes,
+                icon: region.isLeftover ? .linuxDrive : icon(region),
+                startupContainerUUID: region.uuid, erase: erase,
+                eraseTarget: eraseTarget(region, index: index),
+                leftoverVolumeName: region.isLeftover ? region.name : nil))
             continue
           }
           let reset: Availability =
@@ -402,7 +533,8 @@
           ? .available : .unavailable(region.eraseRefusal ?? Self.eraseUnavailableReason)
       }
       func eraseTarget(_ region: NativeDiskLayout.Region, index: Int) -> EraseTarget? {
-        guard region.isErasable, let anchor = region.memberUUIDs.first else { return nil }
+        guard region.isErasable, let anchor = region.uuid ?? region.memberUUIDs.first
+        else { return nil }
         // The region's extent with the free space on either side, as the
         // partition map will show it once its partitions are gone.
         var freed = region.lengthBytes
@@ -418,10 +550,15 @@
         }
         return EraseTarget(
           anchorUUID: anchor, memberUUIDs: region.memberUUIDs,
-          name: region.kind == .linux ? linuxName(region) : region.name,
-          bytes: region.lengthBytes, freedBytes: freed)
+          name: region.kind == .linux && !region.isLeftover ? linuxName(region) : region.name,
+          bytes: region.lengthBytes, freedBytes: freed, offsetBytes: region.offsetBytes)
       }
-      self.init(totalBytes: layout.diskBytes, segments: segments, rows: rows, options: options)
+      // Free space first, the largest on top: it needs no change to macOS.
+      let free = options.filter { $0.kind == .freeSpace }
+        .sorted { $0.maximumBytes > $1.maximumBytes }
+      self.init(
+        totalBytes: layout.diskBytes, segments: segments, rows: rows,
+        options: free + options.filter { $0.kind != .freeSpace })
     }
   }
 #endif
