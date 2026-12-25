@@ -36,11 +36,12 @@
     let installed: NativeStubFileIdentity
 
     func validate() throws {
+      let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
       guard NativeESPPayloadPlan.safeFATPath(path), !member.isEmpty,
-        installed.bytes > 0, installed.bytes <= 64 << 20,
+        installed.bytes > 0, installed.bytes <= limit,
         SHA256Digest(hexadecimal: installed.sha256) != nil,
         previous.map({
-          $0.bytes > 0 && $0.bytes <= 64 << 20
+          $0.bytes > 0 && $0.bytes <= limit
             && SHA256Digest(hexadecimal: $0.sha256) != nil
         }) ?? true
       else { throw NativeRecoveryJournalError.invalidState }

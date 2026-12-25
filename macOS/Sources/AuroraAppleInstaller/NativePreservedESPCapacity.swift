@@ -15,7 +15,8 @@
     func admit(installConf: InstallConf) async throws {
       var files = [(path: String, bytes: Data)]()
       for entry in prepared.esp.entries {
-        let bytes = try await prepared.esp.archive.read(entry.member, maximumBytes: 64 << 20)
+        let bytes = try await NativeESPPayloadPlan.read(
+          entry.member, from: prepared.esp.archive, forESPPath: entry.path)
         files.append((entry.path, bytes))
       }
       files.append((InstallConf.relativePath, installConf.serializedData))
@@ -45,7 +46,8 @@
       var required: UInt64 = 0
       for file in files {
         let components = file.path.split(separator: "/").map(String.init)
-        if try volume.read(components, limit: 64 << 20) == file.bytes { continue }
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: file.path)
+        if try volume.read(components, limit: limit) == file.bytes { continue }
         required += (UInt64(file.bytes.count) + unit - 1) / unit * unit + unit
       }
       return required

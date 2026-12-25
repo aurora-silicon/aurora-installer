@@ -55,8 +55,9 @@
       for entry in prepared.esp.entries {
         try Task.checkCancellation()
         try verify()
-        let bytes = try await prepared.esp.archive.read(
-          entry.member, maximumBytes: 64 << 20)
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: entry.path)
+        let bytes = try await NativeESPPayloadPlan.read(
+          entry.member, from: prepared.esp.archive, forESPPath: entry.path)
         let installed = NativeStubFileIdentity(
           bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
         let baselineEntry: NativePreservedESPBaseline
@@ -70,7 +71,7 @@
           if try store.tree.isAbsent(entry.path) {
             previous = nil
           } else {
-            previous = try store.identity(entry.path, maximum: 64 << 20)
+            previous = try store.identity(entry.path, maximum: limit)
           }
           baselineEntry = NativePreservedESPBaseline(
             member: entry.member.name, path: entry.path,
