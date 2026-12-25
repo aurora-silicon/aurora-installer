@@ -567,11 +567,11 @@ enum RecoveryActions {
     try check(
       AuraBootMode(recorded: config.bootMode) == selection.mode,
       "This installation uses \(config.bootMode) boot mode only.")
-    // Linux's first boot reads this policy; without either key setup writes
-    // none, as before. Enforcing needs Stage 1 key-block support that this
-    // build doesn't have yet, so it's refused before any startup change.
-    let policy = StartupSecurityPolicy.configured(
-      measuredBoot: config.measuredBoot, enforce: config.secureBootEnforce)
+    // Linux's first boot reads this policy; without `secureBootEnforce` setup
+    // writes none. Measured boot is always on and has no setting. Enforcing
+    // needs Stage 1 key-block support that this build doesn't have yet, so
+    // it's refused before any startup change.
+    let policy = StartupSecurityPolicy.configured(enforce: config.secureBootEnforce)
     try check(
       policy?.enforce != true,
       "Enforcing startup security isn't available in this installer yet. Nothing was changed.")

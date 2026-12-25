@@ -164,37 +164,37 @@ public struct StartupKeys {
 }
 
 /// The startup security policy Linux's first boot reads from the startup
-/// partition. Measured boot and attestation never stop a Mac from starting;
-/// enforcing refuses to start software that fails verification.
+/// partition. Measured boot and SEP attestation are always on: they only
+/// record and attest, never stop a Mac from starting, and have no switch.
+/// The one choice is enforcing, which refuses to start software that fails
+/// verification and is only ever an explicit opt-in.
 public struct StartupSecurityPolicy: Equatable {
-  public let measuredBoot: Bool
   public let enforce: Bool
 
-  public init(measuredBoot: Bool, enforce: Bool) {
-    self.measuredBoot = measuredBoot
+  public init(enforce: Bool) {
     self.enforce = enforce
   }
 
-  /// The policy an installation's configuration asks for, or nil when it sets
-  /// neither key, so setup writes no policy file and Linux keeps both off.
-  public static func configured(measuredBoot: Bool?, enforce: Bool?) -> StartupSecurityPolicy? {
-    guard measuredBoot != nil || enforce != nil else { return nil }
-    return StartupSecurityPolicy(measuredBoot: measuredBoot ?? false, enforce: enforce ?? false)
+  /// The policy an installation's configuration asks for, or nil when it
+  /// doesn't set `secureBootEnforce`, so setup writes no policy file and
+  /// enforcing stays off.
+  public static func configured(enforce: Bool?) -> StartupSecurityPolicy? {
+    enforce.map(StartupSecurityPolicy.init(enforce:))
   }
 
-  /// `MEASURED_BOOT=on|off` and `ENFORCE=on|off`, one per line.
+  /// `ENFORCE=on|off`.
   public var recordBytes: Data {
-    Data("MEASURED_BOOT=\(Self.word(measuredBoot))\nENFORCE=\(Self.word(enforce))\n".utf8)
+    Data("ENFORCE=\(Self.word(enforce))\n".utf8)
   }
 
   /// What a setup receipt records so later updates keep the same policy.
   public var receiptFields: [String: String] {
-    ["measuredBoot": Self.word(measuredBoot), "secureBootEnforce": Self.word(enforce)]
+    ["secureBootEnforce": Self.word(enforce)]
   }
 
   /// One line for the installer log.
   public var summary: String {
-    "Startup security policy: measured boot \(Self.word(measuredBoot)), enforcing \(Self.word(enforce))."
+    "Startup security policy: enforcing \(Self.word(enforce)); measured boot is always on."
   }
 
   private static func word(_ on: Bool) -> String { on ? "on" : "off" }
@@ -209,7 +209,8 @@ public enum StartupKeyFiles {
   public static let publicKey = "aurora/secboot/stage2.pub"
   /// `KEY_OWNER=aurora|owner|both`.
   public static let ownerRecord = "aurora/secboot/owner"
-  /// `MEASURED_BOOT=on|off` and `ENFORCE=on|off`. Absent means both off.
+  /// `ENFORCE=on|off`. Absent means enforcing is off. Measured boot has no
+  /// line: it is always on.
   public static let policyRecord = "aurora/secboot/policy"
 
   public struct Changed: Error, LocalizedError {
@@ -267,8 +268,9 @@ public enum StartupKeyFiles {
     else { throw Changed() }
   }
 
-  /// Removes a policy record an earlier setup left, so a setup without one
-  /// leaves both measured boot and enforcing off.
+  /// Removes a policy record an earlier setup left (including one with the
+  /// retired `MEASURED_BOOT` line), so a setup without one leaves enforcing
+  /// off.
   public static func removePolicy(esp: URL) throws {
     try removeIfPresent(esp.appendingPathComponent(policyRecord))
   }
