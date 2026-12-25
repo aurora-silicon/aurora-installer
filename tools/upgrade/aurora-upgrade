@@ -1085,7 +1085,30 @@ class Upgrade:
                 f"Once the startup selection is readable, run `{self.cancel_command()}`."
             ) from e
 
+    def require_no_one_shot(self, *, staged=False):
+        # A one-time selection can override the persistent default. The reader
+        # also exits 1 on device errors, so require its exact absent-key reply.
+        try:
+            result = subprocess.run(["aurora-nvram", "read", "system:alt-boot-volume"], capture_output=True)
+        except OSError:
+            reason = "Cannot run aurora-nvram to check the one-time startup selection."
+        else:
+            if (result.returncode, result.stdout, result.stderr) == (1, b"", b"VariableNotFound\n"):
+                return
+            if result.returncode == 0:
+                reason = "A one-time startup selection is pending."
+            else:
+                reason = "Cannot confirm the one-time startup selection with aurora-nvram."
+        self.startup_changed(reason, staged)
+
+    def startup_changed(self, reason, staged):
+        if staged:
+            raise StartupChanged(f"{reason} Do not restart. Keep the backups and recovery record. "
+                                 f"Check the startup selection before cancelling with `{self.cancel_command()}`.")
+        raise StartupChanged(f"{reason} Check the selection before starting the upgrade again.")
+
     def require_default(self, expected, *, staged=False):
+        self.require_no_one_shot(staged=staged)
         if self.stage_only:
             return
         try:
@@ -1096,10 +1119,7 @@ class Upgrade:
             if current == expected:
                 return
             reason = "The default startup volume changed during the upgrade."
-        if staged:
-            raise StartupChanged(f"{reason} Do not restart. Keep the backups and recovery record. "
-                                 f"Check the startup selection before cancelling with `{self.cancel_command()}`.")
-        raise StartupChanged(f"{reason} Check the selection before starting the upgrade again.")
+        self.startup_changed(reason, staged)
 
     def list_volumes(self):
         try:
@@ -1206,6 +1226,7 @@ class Upgrade:
         retired, self.policy_digest = self.read_policy()
         if retired:
             raise Stop("This volume already has a saved startup policy. Verify the previous upgrade first.")
+        self.require_no_one_shot()
         if not self.stage_only:
             self.default = self.get_default_volume()
             volumes = self.list_volumes()
@@ -1766,6 +1787,7 @@ class Upgrade:
     def upgrade(self):
         self.check()
         self.check_media()
+        self.require_no_one_shot()
         self.confirm()
         self.check_upgrade_record()
         self.require_default(self.default)
@@ -1799,9 +1821,11 @@ class Upgrade:
         }
         self.save_state(state)
         self.require_default(self.default, staged=True)
-        if "state: armed" in self.state and self.run("disarm", "--commit"):
-            raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
-                       f"Check recovery with `{self.cancel_command()}`.")
+        if "state: armed" in self.state:
+            if self.run("disarm", "--commit"):
+                raise Stop("The startup volume could not be prepared. Keep the backups and do not restart. "
+                           f"Check recovery with `{self.cancel_command()}`.")
+            self.require_no_one_shot(staged=True)
         failed = self.firmware("--stage", "--commit")
         journal = self.read_journal(allow_missing=bool(failed))
         if journal is not None:
@@ -1817,10 +1841,10 @@ class Upgrade:
                 raise Stop("The old firmware is back. The larger container and new partition "
                            "layout remain in place. Keep the backups.")
             raise Stop("the upgrade was not made; the old firmware is back")
+        self.require_default(self.default, staged=True)
         if self.stage_only:
             print(STAGE_ONLY_STEPS.format(target=TARGET, cancel=self.cancel_command()))
             return 0
-        self.require_default(self.default, staged=True)
         try:
             if self.switch_default:
                 print(f'Setting temporary default startup volume to "{self.fallback}" ...')
