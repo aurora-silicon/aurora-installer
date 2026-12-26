@@ -12,12 +12,24 @@
       let archive: IPSWArchive
       let members: [IPSWArchiveMember]
       let targets: [String: NativeRawImageWriterTests.Target]
-      var opened = 0
+      private let lock = NSLock()
+      private var openedCount = 0
+      /// Image writes run at once, so their targets are counted under a lock.
+      var opened: Int { lock.withLock { openedCount } }
+      /// Each write's open, its first chunk and its finish, in order.
+      private var eventLog = [String]()
+      var events: [String] { lock.withLock { eventLog } }
+      func record(_ event: String) { lock.withLock { eventLog.append(event) } }
       var changedOwner = false
       var changedSnapshot = false
       var espLabel: String?
       var extraStubVolumes = [RemovalVolume]()
       var extraMacVolumes = [RemovalVolume]()
+      /// Makes every image write fail, to stop the stage mid-write.
+      var failingAll = false
+      /// Holds each opened image until both are open (at most 5 s), so a
+      /// stage that writes one image after the other is caught.
+      var awaitBothOpens = false
       init(deviceIdentifier: String = "apple,j700", installIDs: Bool = false) async throws {
         let base = try NativeStubFileTests.ExecutionFixture(deviceIdentifier: deviceIdentifier)
         self.base = base
@@ -112,12 +124,22 @@
             containerReference: { _, _ in throw NativeOSPartitionError.changedLayout }),
           writer: NativeRawImagePlatform(
             openTarget: { partition in
-              self.opened += 1
+              self.lock.withLock { self.openedCount += 1 }
+              self.record("open " + partition.identifier)
+              if self.awaitBothOpens {
+                let deadline = Date().addingTimeInterval(5)
+                while self.opened < 2, Date() < deadline { usleep(10_000) }
+              }
               return try XCTUnwrap(self.targets[partition.identifier]).platform.openTarget(
                 partition)
-            }, writeChunk: NativeRawImagePlatform.write,
+            },
+            writeChunk: { descriptor, bytes, offset in
+              if self.failingAll { throw NativeRawImageError.writeFailed }
+              try NativeRawImagePlatform.write(descriptor, bytes, offset)
+            },
             flush: { descriptor in
               guard fsync(descriptor) == 0 else { throw NativeRawImageError.flushFailed }
+              self.record("flush")
             }),
           digest: { partition, count in
             let data = try Data(contentsOf: XCTUnwrap(self.targets[partition]).url).prefix(
@@ -236,6 +258,49 @@
         } catch {}
         XCTAssertEqual(fixture.opened, 2)
       }
+    }
+
+    /// Both images are written at once: each partition is opened before
+    /// either write finishes, and both receipts are published.
+    func testBothImagesAreWrittenAtOnce() async throws {
+      let fixture = try await Fixture()
+      fixture.awaitBothOpens = true
+      try await fixture.prepare()
+      let events = fixture.events
+      XCTAssertEqual(events.filter { $0.hasPrefix("open ") }.count, 2, "\(events)")
+      let firstFlush = try XCTUnwrap(events.firstIndex(of: "flush"), "\(events)")
+      XCTAssertEqual(
+        events[..<firstFlush].filter { $0.hasPrefix("open ") }.count, 2,
+        "the second image waited for the first: \(events)")
+      for name in ["boot", "root"] {
+        let path = URL(
+          fileURLWithPath: fixture.base.journal.path + ".native-image-" + name + ".evidence")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path), name)
+      }
+    }
+
+    /// A failing write stops the stage, leaves no receipt for an image it
+    /// didn't finish, and a later run writes the images and nothing twice.
+    func testAFailedImageLeavesNoReceiptAndTheRetryWritesWhatIsMissing() async throws {
+      let fixture = try await Fixture()
+      var failed = false
+      fixture.failingAll = true
+      do {
+        try await fixture.prepare()
+      } catch {
+        failed = true
+      }
+      XCTAssertTrue(failed, "a failing image write was accepted")
+      for name in ["boot", "root"] {
+        let path = URL(
+          fileURLWithPath: fixture.base.journal.path + ".native-image-" + name + ".evidence")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path), name)
+      }
+      fixture.failingAll = false
+      try await fixture.prepare()
+      XCTAssertEqual(fixture.opened, 4)
+      try await fixture.prepare()
+      XCTAssertEqual(fixture.opened, 4, "completed images were written again")
     }
   }
 #endif
