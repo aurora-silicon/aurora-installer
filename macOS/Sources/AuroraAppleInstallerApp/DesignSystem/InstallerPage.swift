@@ -122,6 +122,8 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
           .padding(.top, Space.m)
           .padding(.bottom, Space.l)
           .frame(width: column.size.width, alignment: .leading)
+          // Without a permanent bar the scroll view is wider than the content.
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
       .scrollBounceBehavior(.basedOnSize)
       .scrollIndicators(.automatic)
