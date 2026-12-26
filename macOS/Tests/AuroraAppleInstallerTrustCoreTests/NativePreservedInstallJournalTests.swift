@@ -5,7 +5,8 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativePreservedInstallJournalTests: XCTestCase {
-    static func transcript() throws -> (Data, ValidatedEnginePlan) {
+    /// `target` fills the digest of the retained installation's identity.
+    static func transcript(target: String = "a") throws -> (Data, ValidatedEnginePlan) {
       let resize = EngineInstallCandidate(
         kind: "resize", sourceIdentifier: "disk0s2", offsetBytes: 0,
         lengthBytes: 4096, minimumInstallBytes: 4096,
@@ -15,7 +16,7 @@
         kind: "reinstall", sourceIdentifier: "disk0s3", offsetBytes: 4096,
         lengthBytes: 8 << 20, minimumInstallBytes: 8 << 20,
         minimumContainerBytes: 0,
-        identityDigest: "sha256:" + String(repeating: "a", count: 64),
+        identityDigest: "sha256:" + String(repeating: target, count: 64),
         recommendedInstallBytes: nil, recommendedContainerBytes: nil)
       let unsigned = EngineInventoryMessage(
         layoutDigest: "", systemStoreIdentifier: "disk0", candidates: [resize, candidate])
@@ -58,7 +59,7 @@
       return (transcript, plan)
     }
 
-    private static func refreshedSpaceAdvice(_ transcript: Data) throws -> Data {
+    static func refreshedSpaceAdvice(_ transcript: Data) throws -> Data {
       var lines = Array(transcript).split(separator: UInt8(10)).map { Data($0) }
       var row = try XCTUnwrap(
         JSONSerialization.jsonObject(with: lines[1]) as? [String: Any])
@@ -125,6 +126,7 @@
         bindingDigest: binding, planDigest: plan.planDigest,
         deviceIdentifier: plan.deviceIdentifier, storeIdentifier: plan.storeIdentifier,
         installationIntent: .reinstall)
+      let refreshed = try Self.refreshedSpaceAdvice(transcript)
       let completed = receipt(plan)
       let configuration = try InstallConf(encrypt: false, lane: "edge")
       do {
@@ -133,6 +135,22 @@
         XCTAssertEqual(try journal.snapshot().state, .ready)
         try journal.bindInstallConf(configuration)
         try journal.requireInstallConf(configuration)
+      }
+      do {
+        // Refused before the first write, then tried again after macOS used
+        // more space: the saved header stays, and the same plan continues.
+        let journal = try NativePreservedInstallJournal(
+          url: journalURL, package: package, transcript: refreshed, owner: geteuid())
+        let saved = try journal.snapshot()
+        XCTAssertEqual(saved.state, .ready)
+        XCTAssertEqual(saved.transcript, transcript)
+        XCTAssertTrue(saved.continues(transcript))
+        XCTAssertTrue(saved.continues(refreshed))
+        XCTAssertFalse(saved.continues(Data(transcript.prefix(17))))
+        // A complete header of its own, for another installation.
+        let other = try Self.transcript(target: "9").0
+        XCTAssertEqual(try EngineTranscriptDecoder().decode(other).count, 3)
+        XCTAssertFalse(saved.continues(other))
         try journal.begin()
         try journal.begin()
         XCTAssertEqual(try journal.snapshot().state, .started)
@@ -159,7 +177,6 @@
           try reopened.bindInstallConf(InstallConf(encrypt: true, lane: "edge")))
         XCTAssertFalse(executor.canRetryRecoveryAuthorization(identity, in: root))
       }
-      let refreshed = try Self.refreshedSpaceAdvice(transcript)
       XCTAssertEqual(
         try AppleInstallerTrustCore().validateEngineTranscript(refreshed).plan, plan)
       do {

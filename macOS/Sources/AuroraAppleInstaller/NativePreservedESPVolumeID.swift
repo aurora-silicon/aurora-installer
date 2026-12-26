@@ -248,7 +248,7 @@
       let baseline = prepared.diskSnapshot
       guard package.installationIntent == .reinstall, state.plan == approved,
         states.contains(state.state), state.targetIdentity == target.identityDigest,
-        state.transcript.starts(with: prepared.transcript),
+        state.continues(prepared.transcript),
         target.disk == baseline.disk, baseline.disk == approved.storeIdentifier,
         target.esp.type == "EFI", UUID(uuidString: target.esp.uuid) != nil,
         target.esp.identifier.range(of: #"\Adisk[0-9]+s[0-9]+\z"#, options: .regularExpression)
