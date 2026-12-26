@@ -1328,6 +1328,15 @@
             remedy:
               "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
           )
+        case .macOSCannotShrink(let free, let estimate):
+          return FailureDisplay(
+            headline: "macOS can’t make room for Aurora yet",
+            plainDetail:
+              "The disk has \(bytes(free)) free, but macOS doesn’t allow any of it to become a partition right now. The fuller the disk, the more space macOS holds back. The disk wasn’t changed.",
+            technicalDetail: technical,
+            remedy:
+              "Free up roughly \(roughBytes(estimate)) in macOS and empty the Trash. This is an estimate, because macOS sets the limit. Let any pending macOS update finish, restart, then choose Check again."
+          )
         case .noEligibleCandidate:
           return FailureDisplay(
             headline: "There isn’t enough usable disk space",
@@ -1744,6 +1753,12 @@
     public static func bytesRoundedUp(_ value: UInt64) -> String {
       let gb: UInt64 = 1_000_000_000
       return "\(value / gb + (value % gb == 0 ? 0 : 1)) GB"
+    }
+
+    /// An estimate, rounded up to the next 10 GB so it doesn't look exact.
+    static func roughBytes(_ value: UInt64) -> String {
+      let step: UInt64 = 10_000_000_000
+      return "\((value / step + (value % step == 0 ? 0 : 1)) * 10) GB"
     }
 
     public static func shortDigest(_ value: String) -> String {

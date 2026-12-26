@@ -13,6 +13,9 @@ public enum InstallerAllocationRecommendationError:
   /// A free extent or resizable container exists, but the most it can give
   /// Aurora is below the install minimum.
   case insufficientSpace(requiredBytes: UInt64, availableBytes: UInt64)
+  /// APFS allows no shrinking of the macOS container at the moment, whatever
+  /// its free space. The amount to free is an estimate.
+  case macOSCannotShrink(freeBytes: UInt64, estimatedShortfallBytes: UInt64)
 }
 
 /// The space the person chose on the Partitions screen. Planning then
