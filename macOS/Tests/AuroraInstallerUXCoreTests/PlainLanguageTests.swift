@@ -1319,6 +1319,21 @@
       }
     }
 
+    func testAMacOSThatCannotShrinkIsNotToldAnExactAmount() {
+      let failure = PlainLanguage.failure(
+        for: InstallerAllocationRecommendationError.macOSCannotShrink(
+          freeBytes: 110_500_000_000, estimatedShortfallBytes: 55_600_000_000))
+
+      XCTAssertEqual(failure.headline, "macOS can’t make room for Aurora yet")
+      XCTAssertTrue(failure.plainDetail.contains("111 GB free"), failure.plainDetail)
+      XCTAssertTrue(failure.plainDetail.contains("The disk wasn’t changed."))
+      XCTAssertTrue(failure.remedy?.contains("roughly 60 GB") == true)
+      XCTAssertTrue(failure.remedy?.contains("restart") == true)
+      XCTAssertNil(failure.actionURL)
+      XCTAssertEqual(PlainLanguage.roughBytes(60_000_000_000), "60 GB")
+      XCTAssertEqual(PlainLanguage.roughBytes(60_000_000_001), "70 GB")
+    }
+
     func testUnconfirmedAllocationFailureDoesNotOfferSnapshotCleanupAsTheFix() {
       let failure = PlainLanguage.failure(
         for: InstallerAllocationRecommendationError.noEligibleCandidate

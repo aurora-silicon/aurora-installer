@@ -927,7 +927,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         let complete = await includingStaging(
           error, inventory: inventory, target: target, host: freshHost, assets: release.assets)
         try requirePreparation(generation)
-        throw complete
+        throw MacOSShrinkLimit.explaining(
+          complete, inventory: inventory, target: target, storage: freshHost.storage,
+          reservedBytes: planningReserve)
       }
       let chosen = recommendation.candidate
       let offset =
@@ -957,7 +959,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         let complete = await includingStaging(
           error, inventory: inventory, target: nil, host: freshHost, assets: release.assets)
         try requirePreparation(generation)
-        throw complete
+        throw MacOSShrinkLimit.explaining(
+          complete, inventory: inventory, storage: freshHost.storage,
+          reservedBytes: planningReserve)
       }
     }
     if !preservingStage1 {
@@ -1862,7 +1866,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
       return .fits(maximumBytes: recommendation.maximumBytes)
     } catch let error as InstallerAllocationRecommendationError {
-      return .shortfall(error)
+      return .shortfall(
+        MacOSShrinkLimit.explaining(
+          error, inventory: inventory, storage: host.storage, reservedBytes: reservedBytes))
     } catch {
       return nil
     }
