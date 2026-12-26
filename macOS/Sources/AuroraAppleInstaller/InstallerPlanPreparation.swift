@@ -1,5 +1,6 @@
 #if os(macOS)
   import Foundation
+  import RecoveryAccountCore
 
   public enum InstallerPlanPreparationError:
     Error, Equatable, Sendable
@@ -185,6 +186,22 @@
       )
       let planningTranscript = try await planner.plan(
         inspection: inspection, request: planRequest, identity: planIdentity)
+      let isFresh = planRequest.candidateKind != "reinstall"
+      let stubOverride = isFresh ? request.stubOverride : nil
+      let developerInstallMode = isFresh ? request.developerInstallMode : nil
+      let developerStubName = isFresh ? request.developerStubName : nil
+      let developerStage2URL = isFresh ? request.developerStage2URL : nil
+      // The approval covers the bytes read here. The handoff reads the files
+      // again and stops if they changed in between.
+      let developerInputs = DeveloperInputsBinding(
+        installMode: developerInstallMode, stubName: developerStubName,
+        stubOverride: stubOverride,
+        customStage1Digest: try request.developerStage1URL.map {
+          SHA256Digest(hashing: try MachOBootObject.loadCustomStage1(at: $0).machO).rawValue
+        },
+        customStage2Digest: try developerStage2URL.map {
+          SHA256Digest(hashing: try MachOBootObject.loadCustomStage2(at: $0)).rawValue
+        })
       let review = try reviewCoordinator.prepare(
         InstallerPlanReviewRequest(
           host: request.host,
@@ -192,7 +209,8 @@
           configuration: request.configuration,
           planningTranscript: planningTranscript,
           validationTime: request.validationTime,
-          previouslyAcceptedCatalog: request.previouslyAcceptedCatalog
+          previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
+          developerInputs: developerInputs
         )
       )
       let candidateRequest = ClosedEngineCandidateRequest(
@@ -202,17 +220,17 @@
         trustRoot: request.configuration.trustRoot,
         validationTime: request.validationTime,
         previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
-        minimumCatalogSequence: request.release.minimumCatalogSequence
+        minimumCatalogSequence: request.release.minimumCatalogSequence,
+        developerInputs: developerInputs
       )
-      let isFresh = planRequest.candidateKind != "reinstall"
       return PreparedInstallerPlanExecution(
         review: review,
         candidateRequest: candidateRequest,
-        stubOverride: isFresh ? request.stubOverride : nil,
-        developerInstallMode: isFresh ? request.developerInstallMode : nil,
-        developerStubName: isFresh ? request.developerStubName : nil,
+        stubOverride: stubOverride,
+        developerInstallMode: developerInstallMode,
+        developerStubName: developerStubName,
         developerStage1URL: request.developerStage1URL,
-        developerStage2URL: isFresh ? request.developerStage2URL : nil
+        developerStage2URL: developerStage2URL
       )
     }
   }
