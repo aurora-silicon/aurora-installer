@@ -17,6 +17,9 @@ PROFILES = tuple(f"{distribution}-{desktop}" for distribution in ("fedora", "arc
 OMARCHY_PROFILE = "omarchy-hyprland"
 DEBIAN_PROFILES = tuple(f"debian-{desktop}" for desktop in ("kde", "gnome", "minimal"))
 UBUNTU_PROFILES = ("ubuntu-gnome", "ubuntu-minimal")
+GENTOO_PROFILES = tuple(f"gentoo-{desktop}" for desktop in ("kde", "gnome", "minimal"))
+# Each group is included when the delivery has any of it, and must be complete.
+OPTIONAL_PROFILES = (DEBIAN_PROFILES, UBUNTU_PROFILES, GENTOO_PROFILES)
 INSTALLER_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?")
 
 
@@ -32,13 +35,10 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
     omarchy = os.environ.get("AURORA_ENABLE_OMARCHY", "0")
     if omarchy not in ("0", "1"):
         raise ValueError("AURORA_ENABLE_OMARCHY must be 0 or 1")
-    has_debian = any((source / profile).exists() or (source / profile).is_symlink()
-                     for profile in DEBIAN_PROFILES)
-    has_ubuntu = any((source / profile).exists() or (source / profile).is_symlink()
-                     for profile in UBUNTU_PROFILES)
-    profiles = (PROFILES + ((OMARCHY_PROFILE,) if omarchy == "1" else ())
-                + (DEBIAN_PROFILES if has_debian else ())
-                + (UBUNTU_PROFILES if has_ubuntu else ()))
+    profiles = PROFILES + ((OMARCHY_PROFILE,) if omarchy == "1" else ())
+    for group in OPTIONAL_PROFILES:
+        if any((source / profile).exists() or (source / profile).is_symlink() for profile in group):
+            profiles += group
     if signing_team is not None and not re.fullmatch(r"[A-Z0-9]{10}", signing_team):
         raise ValueError("invalid release signing team")
     if stable_release_tag is not None and INSTALLER_RELEASE_TAG.fullmatch(stable_release_tag) is None:

@@ -39,6 +39,7 @@ public struct AuroraDistribution: RawRepresentable, Hashable, Codable, Identifia
   public static let omarchy = Self(id: "omarchy")
   public static let debian = Self(id: "debian")
   public static let ubuntu = Self(id: "ubuntu")
+  public static let gentoo = Self(id: "gentoo")
 
   /// Every registered distribution, hidden ones included, in chooser order.
   public static var allCases: [Self] { DistributionRegistry.all.map(\.distribution) }

@@ -1,6 +1,6 @@
 # Adding a distribution
 
-A distribution is data: one `DistributionDescriptor` in its own file and one line in the registry. The chooser, masthead, plan, logs, known-installation matching, ESP recognition, Developer mode and payload preflight all read the registry. No view or backend code names a distribution, so adding one changes no file under `Sources/AuroraAppleInstallerApp/` or `Recovery/`.
+A distribution is data: one `DistributionDescriptor` in its own file and one line in the registry. The chooser, masthead, plan, logs, known-installation matching, ESP recognition, Developer mode and payload preflight all read the registry. No view or backend code names a distribution, so adding one changes no view under `Sources/AuroraAppleInstallerApp/` or `Recovery/`. Three tables of names do need an entry: the credits in `TrademarkNotice.swift`; for a title in the "Aurora, based on …" form, `systemDisplayName` in `Recovery/Sources/InstallConfiguration.swift`; and with a logo, `distributionMark` in `Recovery/Sources/RecoveryBranding.swift`.
 
 ## Steps
 

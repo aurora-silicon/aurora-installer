@@ -715,7 +715,7 @@ class DistributionPayloadTests(unittest.TestCase):
                 if distribution in observed:
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
-        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu'})
+        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu', 'gentoo'})
         self.assertEqual(len(set(observed.values())), 6)
         self.assertNotIn(payload.AURORA_ICON.read_bytes(), observed.values())
         for name, record in provenance.items():
@@ -765,6 +765,27 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['default_os_name'], 'Aurora, based on Ubuntu 26.04')
         self.assertEqual(metadata['name'], 'Aurora, based on Ubuntu 26.04 (minimal)')
         self.assertEqual(metadata['layout_kind'], 'ubuntu-btrfs-v1')
+
+    def test_gentoo_requires_its_layout_and_shows_its_logo(self):
+        for layout in ('alarm-btrfs-v1', 'debian-btrfs-v1', 'gentoo-ext4-v1'):
+            self.image.update(installation_profile='gentoo-gnome', layout_kind=layout)
+            (self.bundle / 'image.json').write_text(json.dumps(self.image))
+            with self.assertRaisesRegex(ValueError, 'incompatible filesystem layout'):
+                payload.assemble(self.bundle, self.app, self.root / layout, release_id='fixture')
+        self.image.update(installation_profile='gentoo-hyprland', layout_kind='gentoo-btrfs-v1')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        with self.assertRaisesRegex(ValueError, 'unknown installation profile'):
+            payload.assemble(self.bundle, self.app, self.root / 'gentoo-hyprland', release_id='fixture')
+        self.image.update(installation_profile='gentoo-gnome', layout_kind='gentoo-btrfs-v1')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'gentoo-gnome'
+        payload.assemble(self.bundle, self.app, output, release_id='fixture')
+        metadata = json.loads((output / 'installer-data-gentoo-gnome.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['default_os_name'], 'Aurora, based on Gentoo')
+        self.assertEqual(metadata['name'], 'Aurora, based on Gentoo (gnome)')
+        self.assertEqual(metadata['layout_kind'], 'gentoo-btrfs-v1')
+        with zipfile.ZipFile(output / metadata['package']) as archive:
+            self.assertEqual(archive.read(metadata['icon']), payload.DISTRIBUTION_ICONS['gentoo'].read_bytes())
 
     def test_resume_rejects_an_icon_from_another_distribution(self):
         from unittest.mock import patch

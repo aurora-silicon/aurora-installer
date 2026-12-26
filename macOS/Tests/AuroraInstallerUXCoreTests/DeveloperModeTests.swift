@@ -35,7 +35,7 @@
     }
 
     func testTheChooserHidesDeveloperOnlyDistributions() {
-      XCTAssertEqual(DeveloperMode.developerOnlyDistributions, [])
+      XCTAssertEqual(DeveloperMode.developerOnlyDistributions, [.gentoo])
       for distribution in DeveloperMode.developerOnlyDistributions {
         XCTAssertFalse(
           DeveloperMode.distributions(isOn: false).map(\.distribution).contains(distribution))
@@ -52,6 +52,8 @@
       XCTAssertEqual(DeveloperMode.selectionAfterLeaving(debian), debian)
       let ubuntu = AuroraInstallationSelection(distribution: .ubuntu, desktop: .minimal)
       XCTAssertEqual(DeveloperMode.selectionAfterLeaving(ubuntu), ubuntu)
+      let gentoo = AuroraInstallationSelection(distribution: .gentoo)
+      XCTAssertEqual(DeveloperMode.selectionAfterLeaving(gentoo), regular)
     }
 
     func testAStubOverrideExistsOnlyInDeveloperMode() {

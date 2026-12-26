@@ -31,7 +31,7 @@ ICONS = ROOT / 'Packaging/DistributionIcons'
 AURORA_ICON = ICONS / 'aurora.icns'
 DISTRIBUTION_ICONS = {
     distribution: ICONS / (distribution + '.icns')
-    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu')
+    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu', 'gentoo')
 }
 
 
@@ -485,12 +485,13 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         raise ValueError("invalid delivery release identifier")
     image = json.loads(regular(bundle / 'image.json').read_text())
     profile = image['installation_profile']
-    if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|ubuntu-(?:gnome|minimal)|omarchy-hyprland', profile):
+    if not re.fullmatch(r'(?:fedora|arch|nixos|debian|gentoo)-(?:kde|gnome|minimal)|ubuntu-(?:gnome|minimal)|omarchy-hyprland', profile):
         raise ValueError('unknown installation profile')
     stage2_members, confined, completion = boot_chain(bundle, complete_oled=True)
     distribution_icon = regular(distribution_icon_path(profile.split('-')[0]))
     expected_layout = {'fedora': 'fedora', 'arch': 'alarm', 'nixos': 'nixos', 'omarchy': 'alarm',
-                       'debian': 'debian', 'ubuntu': 'ubuntu'}[profile.split('-')[0]] + '-btrfs-v1'
+                       'debian': 'debian', 'ubuntu': 'ubuntu',
+                       'gentoo': 'gentoo'}[profile.split('-')[0]] + '-btrfs-v1'
     if image['layout_kind'] != expected_layout or image['root_subvolume'] != 'root':
         raise ValueError('incompatible filesystem layout')
     for name in ('boot.img', 'root.img'):
@@ -539,7 +540,8 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     with zipfile.ZipFile(payload) as archive:
         aurora_recovery.validate_payload(archive)
     title = {'fedora': 'Aurora Fedora Remix', 'arch': 'Aurora Alarm', 'nixos': 'Aurora NixOS', 'omarchy': 'Omarchy Aurora',
-             'debian': 'Aurora, based on Debian testing', 'ubuntu': 'Aurora, based on Ubuntu 26.04'}[profile.split('-')[0]]
+             'debian': 'Aurora, based on Debian testing', 'ubuntu': 'Aurora, based on Ubuntu 26.04',
+             'gentoo': 'Aurora, based on Gentoo'}[profile.split('-')[0]]
     # omarchy_target and omarchy-native-v1 are the published metadata contract
     # every released installer reads; they predate the Aurora name.
     template = {
