@@ -40,6 +40,12 @@
         volumeRoot: true, volumeDevice: system.identifier,
         verifyMount: environment.verifyMount)
       try verifyStage1(tree)
+      // Only a stub still waiting for Recovery is handed back to it. A finished
+      // one keeps its version visible and its launcher off, as Recovery left it.
+      let awaitsRecovery = try !tree.isAbsent(".IAPhysicalMedia")
+      func restoreHandoff() throws {
+        if awaitsRecovery { try tree.prepareForRecovery() }
+      }
       do {
         try tree.prepareForAuthorization()
         do {
@@ -49,10 +55,10 @@
               "--user", authorization.username, "--stdinpass",
             ], authorization.password + Data([10]), authorization.password)
         } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
-        try tree.prepareForRecovery()
+        try restoreHandoff()
       } catch {
         let operation = error
-        do { try tree.prepareForRecovery() } catch {
+        do { try restoreHandoff() } catch {
           throw NativePreservedBootSelectionFailure(operation: operation, cleanup: error)
         }
         throw operation
