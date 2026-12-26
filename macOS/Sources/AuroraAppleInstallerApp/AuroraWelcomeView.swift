@@ -216,9 +216,8 @@ struct AuroraWelcomeView: View {
         .auroraPrimaryButton()
         .keyboardShortcut(.defaultAction)
         .chooserFrame("continue", to: onLayoutFrame)
-    } onLayoutFrame: { id, frame in
-      onLayoutFrame?(id, frame)
     }
+    .reportingFrames(to: onLayoutFrame)
     .installerEggToast($egg)
     .coordinateSpace(.named(Layout.coordinateSpace))
     .onAppear {
@@ -582,7 +581,9 @@ private struct SelectionCardChrome<Content: View>: View {
               ? Color.primary.opacity(0.25)
               : (contrast == .increased
                 ? flavour.palette.strongBorder.color : flavour.palette.border.color)),
-          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1)
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
       }
       .overlay {
         if focused {
@@ -593,19 +594,24 @@ private struct SelectionCardChrome<Content: View>: View {
         }
       }
       .contentShape(shape)
-      .onHover { hovered = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+      .tracksHover($hovered)
   }
 }
 
 extension View {
+  /// Observes the frame only when a layout test asks for it.
+  @ViewBuilder
   fileprivate func chooserFrame(_ id: String, to report: ((String, CGRect) -> Void)?)
     -> some View
   {
-    onGeometryChange(for: CGRect.self) {
-      $0.frame(in: .named(DistributionChooserLayout.coordinateSpace))
-    } action: {
-      report?(id, $0)
+    if let report {
+      onGeometryChange(for: CGRect.self) {
+        $0.frame(in: .named(DistributionChooserLayout.coordinateSpace))
+      } action: {
+        report(id, $0)
+      }
+    } else {
+      self
     }
   }
 }
@@ -654,6 +660,6 @@ private struct SubtleBackLinkBody: View {
       .contentShape(Rectangle())
       .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 4, style: .continuous))
       .pointerStyle(isEnabled ? .link : .default)
-      .onHover { hovered = $0 }
+      .tracksHover($hovered)
   }
 }

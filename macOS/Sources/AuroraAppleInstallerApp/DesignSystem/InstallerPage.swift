@@ -49,6 +49,14 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   /// coordinate space (`InstallerPageLayoutSpace.name`), for layout tests.
   var onLayoutFrame: ((String, CGRect) -> Void)? = nil
 
+  /// This page with its frames reported to `report`; nothing is observed
+  /// without one.
+  func reportingFrames(to report: ((String, CGRect) -> Void)?) -> Self {
+    var page = self
+    page.onLayoutFrame = report
+    return page
+  }
+
   @Environment(\.installerFlavour) private var flavour
 
   var body: some View {
@@ -156,13 +164,19 @@ enum InstallerPageLayoutSpace {
 }
 
 extension View {
+  /// Observes the frame only when a layout test asks for it.
+  @ViewBuilder
   fileprivate func pageFrame(_ id: String, to report: ((String, CGRect) -> Void)?)
     -> some View
   {
-    onGeometryChange(for: CGRect.self) {
-      $0.frame(in: .named(InstallerPageLayoutSpace.name))
-    } action: {
-      report?(id, $0)
+    if let report {
+      onGeometryChange(for: CGRect.self) {
+        $0.frame(in: .named(InstallerPageLayoutSpace.name))
+      } action: {
+        report(id, $0)
+      }
+    } else {
+      self
     }
   }
 }

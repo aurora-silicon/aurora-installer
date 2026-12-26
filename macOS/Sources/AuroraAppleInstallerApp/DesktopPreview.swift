@@ -45,11 +45,9 @@ struct DesktopPreview: View {
       let image = NSImage(contentsOf: url)
     {
       if aspectRatio != nil {
-        GeometryReader { geometry in
-          Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
-        }
+        Color.clear
+          .overlay { Image(nsImage: image).resizable().interpolation(.high).scaledToFill() }
+          .clipped()
       } else {
         Image(nsImage: image)
           .resizable()

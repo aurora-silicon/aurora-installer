@@ -88,7 +88,9 @@ struct PresetChip: View {
           Capsule(style: .continuous).fill(
             selected
               ? flavour.palette.accent.color.opacity(0.14)
-              : (hovered && isEnabled ? flavour.palette.raised.color : .clear))
+              : (hovered && isEnabled ? flavour.palette.raised.color : .clear)
+          )
+          .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
         )
         .overlay(
           Capsule(style: .continuous).strokeBorder(
@@ -99,8 +101,7 @@ struct PresetChip: View {
     }
     .buttonStyle(.plain)
     .contentShape(.focusEffect, Capsule(style: .continuous))
-    .onHover { hovered = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+    .tracksHover($hovered)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

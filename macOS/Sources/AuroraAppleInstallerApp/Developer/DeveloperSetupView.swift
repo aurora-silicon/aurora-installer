@@ -459,7 +459,9 @@ private struct DeveloperOptionButton: View {
         shape.fill(
           selected
             ? flavour.palette.accent.color.opacity(contrast == .increased ? 0.18 : 0.12)
-            : (hovered ? flavour.palette.raised.color : flavour.palette.surface.color))
+            : (hovered ? flavour.palette.raised.color : flavour.palette.surface.color)
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
       )
       .overlay(
         shape.strokeBorder(
@@ -473,8 +475,7 @@ private struct DeveloperOptionButton: View {
     }
     .buttonStyle(.plain)
     .contentShape(.focusEffect, shape)
-    .onHover { hovered = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+    .tracksHover($hovered)
     .accessibilityLabel(detail.map { "\(title), \($0)" } ?? title)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }

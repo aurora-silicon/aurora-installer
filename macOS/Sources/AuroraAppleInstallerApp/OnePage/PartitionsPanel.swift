@@ -318,14 +318,15 @@ struct PartitionOptionCard: View {
               ? Color.primary.opacity(0.25)
               : (contrast == .increased
                 ? flavour.palette.strongBorder.color : flavour.palette.border.color)),
-          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
+          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1)
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
       )
       .contentShape(shape)
     }
     .buttonStyle(.plain)
     .contentShape(.focusEffect, shape)
-    .onHover { hovered = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+    .tracksHover($hovered)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
@@ -430,7 +431,7 @@ private struct PartitionRowButtonContainer: ViewModifier {
           lineWidth: contrast == .increased ? 1.5 : 1)
       )
       .contentShape(shape)
-      .onHover { hovered = $0 }
+      .tracksHover($hovered)
   }
 }
 

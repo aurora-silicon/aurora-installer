@@ -63,13 +63,15 @@ private struct InstallerButtonBody: View {
       .overlay {
         shape.strokeBorder(borderGradient, lineWidth: contrast == .increased ? 1.5 : 1)
       }
-      .brightness(hovered && isEnabled && !configuration.isPressed ? 0.05 : 0)
+      // Only the brightness follows the pointer, so only it is animated.
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+        $0.brightness(hovered && isEnabled && !configuration.isPressed ? 0.05 : 0)
+      }
       .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
       .contentShape(shape)
       .contentShape(.focusEffect, shape)
-      .onHover { hovered = $0 }
+      .tracksHover($hovered)
       .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-      .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
   }
 
   private var fill: Color {
@@ -150,7 +152,7 @@ private struct InstallerLinkBody: View {
       .contentShape(Rectangle())
       .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 4, style: .continuous))
       .pointerStyle(isEnabled ? .link : .default)
-      .onHover { hovered = $0 }
+      .tracksHover($hovered)
   }
 }
 

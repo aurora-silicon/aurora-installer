@@ -157,18 +157,20 @@ private struct InstallerChipBody: View {
       .frame(minHeight: 30)
       .background(
         shape.fill(hovered ? flavour.palette.raised.color : flavour.palette.surface.color)
+          .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
       )
       .overlay(
         shape.strokeBorder(
           hovered || contrast == .increased
             ? flavour.palette.strongBorder.color : flavour.palette.border.color,
-          lineWidth: contrast == .increased ? 1.5 : 1)
+          lineWidth: contrast == .increased ? 1.5 : 1
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
       )
       .opacity(configuration.isPressed ? 0.7 : 1)
       .contentShape(shape)
       .contentShape(.focusEffect, shape)
-      .onHover { hovered = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+      .tracksHover($hovered)
   }
 }
 
