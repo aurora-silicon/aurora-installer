@@ -43,7 +43,13 @@ public struct InstallerAllocationRecommendation:
   /// `reservedBytes` still lower the ceiling the engine checks at admission.
   /// A resize candidate withholds this share of what remains, up to the cap.
   static let resizeDriftMarginDivisor: UInt64 = 20
-  static let maximumResizeDriftMarginBytes: UInt64 = 8_589_934_592
+  #if AURORA_CUSTOM_CAPACITY_POLICY
+    // Leave the handoff reserve and live re-admission in place; only omit
+    // the extra discretionary planning margin.
+    static let maximumResizeDriftMarginBytes: UInt64 = 0
+  #else
+    static let maximumResizeDriftMarginBytes: UInt64 = 8_589_934_592
+  #endif
 
   public let candidate: ValidatedEngineCandidate
   /// The candidate's own smallest install, before any recommended size.

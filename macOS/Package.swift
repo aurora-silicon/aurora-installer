@@ -29,6 +29,23 @@ let playgroundSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_PLAYGROUND"] == "1"
   ? [.define("AURORA_PLAYGROUND")] : []
 
+// Local, explicitly opted-in Developer Build only. Signed release builds retain
+// the upstream capacity policy; the APFS minimum and real staging checks remain.
+let customCapacitySettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+    && ProcessInfo.processInfo.environment["AURORA_CUSTOM_CAPACITY_POLICY"] == "1"
+  ? [.define("AURORA_CUSTOM_CAPACITY_POLICY")] : []
+
+let compactStubSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+    && ProcessInfo.processInfo.environment["AURORA_COMPACT_STUB"] == "1"
+  ? [.define("AURORA_COMPACT_STUB")] : []
+
+let archiveSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+    && ProcessInfo.processInfo.environment["AURORA_KEEP_IMAGES"] == "1"
+  ? [.define("AURORA_KEEP_IMAGES")] : []
+
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
   platforms: [
@@ -119,7 +136,8 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCore",
       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
       path: "Sources/AuroraAppleInstaller",
-      swiftSettings: localPayloadTestSettings + omarchySettings,
+      swiftSettings: localPayloadTestSettings + omarchySettings + customCapacitySettings
+        + archiveSettings + compactStubSettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(
@@ -137,7 +155,7 @@ let package = Package(
         "RecoveryAccountCore",
       ],
       path: "Sources/AuroraAppleInstallerApp",
-      swiftSettings: flavourSettings + playgroundSettings
+      swiftSettings: flavourSettings + playgroundSettings + compactStubSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerHelper",
@@ -156,7 +174,7 @@ let package = Package(
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
-      swiftSettings: localPayloadTestSettings
+      swiftSettings: localPayloadTestSettings + customCapacitySettings + archiveSettings
     ),
     .testTarget(
       name: "AuroraInstallerLifecycleTests",

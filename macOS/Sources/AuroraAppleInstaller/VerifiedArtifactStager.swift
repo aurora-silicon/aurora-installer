@@ -224,6 +224,7 @@ public enum ArtifactStageError: Error, Equatable, Sendable {
   case digestMismatch(expected: String, actual: String)
   case destinationConflict(String)
   case bundledArtifactMissing(String)
+  case networkDownloadNotAdmitted(String)
 }
 
 /// Stages pinned artifacts into a private directory, accepting bytes only when
@@ -271,6 +272,7 @@ public struct VerifiedArtifactStager: Sendable {
   private let bundledArtifactDirectory: URL?
   private let requiresBundledArtifacts: Bool
   private let localPayloadDirectory: URL?
+  private let retainedImageDirectory: URL?
 
   public init() {
     downloader = ProgressReportingArtifactDownloader()
@@ -279,6 +281,15 @@ public struct VerifiedArtifactStager: Sendable {
     requiresBundledArtifacts =
       Bundle.main.object(forInfoDictionaryKey: "AuroraOfflineBundle") as? Bool == true
     localPayloadDirectory = InstallerLocalPayloadPolicy.directory()
+    #if AURORA_KEEP_IMAGES
+      let home =
+        geteuid() == 0
+        ? URL(fileURLWithPath: "/var/root") : FileManager.default.homeDirectoryForCurrentUser
+      retainedImageDirectory = home.appendingPathComponent(
+        "Downloads/Aurora-Images", isDirectory: true)
+    #else
+      retainedImageDirectory = nil
+    #endif
   }
 
   init(
@@ -286,7 +297,8 @@ public struct VerifiedArtifactStager: Sendable {
     promoter: AtomicArtifactFilePromoter = AtomicArtifactFilePromoter(),
     bundledArtifactDirectory: URL? = nil,
     requiresBundledArtifacts: Bool = false,
-    localPayloadDirectory: URL? = nil
+    localPayloadDirectory: URL? = nil,
+    retainedImageDirectory: URL? = nil
   ) {
     self.downloader = downloader
     self.promoter = promoter
@@ -295,6 +307,11 @@ public struct VerifiedArtifactStager: Sendable {
     self.localPayloadDirectory = localPayloadDirectory.flatMap {
       InstallerLocalPayloadPolicy.directory(requested: $0)
     }
+    #if AURORA_KEEP_IMAGES
+      self.retainedImageDirectory = retainedImageDirectory
+    #else
+      self.retainedImageDirectory = nil
+    #endif
   }
 
   public func matches(_ artifact: PinnedInstallerArtifact, at fileURL: URL) -> Bool {
@@ -306,7 +323,43 @@ public struct VerifiedArtifactStager: Sendable {
       && bundledSource(for: artifact) == nil
   }
 
+  // Keep a separate, digest-addressed archive beyond the staging directory's lifetime.
+  private func archiveURL(for artifact: PinnedInstallerArtifact) -> URL? {
+    guard artifact.role == "payload", !requiresBundledArtifacts,
+      let directory = retainedImageDirectory
+    else { return nil }
+    return directory
+      .appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)), isDirectory: true)
+      .appendingPathComponent(artifact.fileName)
+  }
+
+  private func retainVerifiedImage(_ staged: StagedInstallerArtifact) throws {
+    guard let target = archiveURL(for: staged.artifact) else { return }
+    if matches(staged.artifact, at: target) { return }
+    let manager = FileManager.default
+    let parent = target.deletingLastPathComponent()
+    try ensureSafeDirectory(parent, fileManager: manager)
+    let temporary = parent.appendingPathComponent(UUID().uuidString + ".partial")
+    defer { try? manager.removeItem(at: temporary) }
+    try manager.copyItem(at: staged.fileURL, to: temporary)
+    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+    try verify(staged.artifact, at: temporary)
+    try Task.checkCancellation()
+    // A damaged retained image is only replaced after the new copy verifies.
+    // An atomic same-directory rename also replaces a symlink, not its target.
+    guard Darwin.rename(temporary.path, target.path) == 0 else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    InstallerLog.progress("Archived verified image: " + target.path)
+  }
+
   private func localSource(for artifact: PinnedInstallerArtifact) -> URL? {
+    // The retained image is an optional cache, unlike an explicitly supplied
+    // local or offline artifact. Ignore damaged bytes before network admission.
+    if let saved = archiveURL(for: artifact), matches(artifact, at: saved) {
+      return saved
+    }
+
     guard let directory = localPayloadDirectory,
       artifact.role == "payload" || artifact.role == "metadata"
     else { return nil }
@@ -325,19 +378,27 @@ public struct VerifiedArtifactStager: Sendable {
   public func stage(
     _ artifact: PinnedInstallerArtifact,
     in stagingDirectory: URL,
+    allowNetworkDownload: Bool = true,
     progress: ArtifactStagingProgressHandler? = nil
   ) async throws -> StagedInstallerArtifact {
-    guard let log = InstallerDownloadLog.begin(artifact) else {
-      return try await stage(artifact, in: stagingDirectory, progress: progress, log: nil)
-    }
+    let log = InstallerDownloadLog.begin(artifact)
     do {
       let staged = try await stage(
-        artifact, in: stagingDirectory, progress: log.observing(progress), log: log)
-      // A reused or bundled file has already said so; this ends a download.
-      log.verified()
+        artifact, in: stagingDirectory, allowNetworkDownload: allowNetworkDownload,
+        progress: log?.observing(progress) ?? progress, log: log)
+      do {
+        try retainVerifiedImage(staged)
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        // Retention is optional. Do not discard a verified staged payload
+        // because the separate archive could not be saved or repaired.
+        InstallerLog.progress("Could not retain verified image: " + error.localizedDescription)
+      }
+      log?.verified()
       return staged
     } catch {
-      log.failed(error)
+      log?.failed(error)
       throw error
     }
   }
@@ -345,6 +406,7 @@ public struct VerifiedArtifactStager: Sendable {
   private func stage(
     _ artifact: PinnedInstallerArtifact,
     in stagingDirectory: URL,
+    allowNetworkDownload: Bool,
     progress: ArtifactStagingProgressHandler?,
     log: InstallerDownloadLog?
   ) async throws -> StagedInstallerArtifact {
@@ -401,6 +463,11 @@ public struct VerifiedArtifactStager: Sendable {
 
     guard !requiresBundledArtifacts else {
       throw ArtifactStageError.bundledArtifactMissing(artifact.fileName)
+    }
+    // A cache can change after prefetch's network/metered admission check.
+    // Do not silently start a transfer that the caller admitted as local-only.
+    guard allowNetworkDownload else {
+      throw ArtifactStageError.networkDownloadNotAdmitted(artifact.fileName)
     }
 
     guard !artifact.parts.isEmpty else {

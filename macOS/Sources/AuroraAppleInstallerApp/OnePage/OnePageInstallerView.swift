@@ -100,16 +100,23 @@ struct OnePageInstallerView: View {
     }
   #endif
 
+  private var recoveryHandoffMaintenanceAction: (() -> Void)? {
+    #if AURORA_COMPACT_STUB
+      if !session.isSimulation { return onRemoveLinux }
+    #endif
+    return preservedReinstallAction
+  }
+
   var body: some View {
     Group {
       if let account = session.recoveryAccount, let target = account.target {
         RecoveryHandoffView(
           volumeName: target.volumeName, session: session, selection: selection, device: device,
-          onReinstall: preservedReinstallAction)
+          onReinstall: recoveryHandoffMaintenanceAction)
       } else if case .awaitingRecovery = session.phase, !session.updatingBootLoader {
         RecoveryHandoffView(
           volumeName: "Aurora", session: session.isSimulation ? nil : session, selection: selection,
-          device: device)
+          device: device, onReinstall: recoveryHandoffMaintenanceAction)
       } else if case .done(let completion) = session.phase {
         // All done (unified Finish screen for both flavours): its own full-window page.
         InstallerDoneView(
