@@ -73,9 +73,10 @@ jobs:
             wait "$preview_pid"
             test -s "$output"
           }
-          for screen in welcome installing account complete error; do
+          for screen in welcome installing account complete countdown error; do
             capture_recovery "$screen-dark" --preview --preview-distro=fedora "--preview-stage=$screen" --preview-dark
           done
+          capture_recovery "countdown-light" --preview --preview-distro=fedora --preview-stage=countdown --preview-appearance=light
           capture_recovery "welcome-light" --preview --preview-distro=fedora --preview-stage=welcome --preview-appearance=light
           for screen in welcome installing complete; do
             capture_recovery "upgrader-$screen-dark" --preview --preview-distro=fedora --preview-update "--preview-stage=$screen" --preview-dark
