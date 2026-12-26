@@ -497,6 +497,19 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(p3["mode"], "none")
         self.assertEqual(p3["reason"], "no-free-extent")
 
+    def test_growth_defaults_to_the_installer_stub_size(self):
+        # The installer creates 6 GB stubs: 5722 MiB, the largest whole MiB
+        # below 6,000,000,000 bytes. aurora-stub uses the same default.
+        self.assertEqual(UG.GROW_TARGET_MB, 6_000_000_000 >> 20)
+        disk = {"partitiontable": {
+            "label": "gpt", "unit": "sectors", "device": "/dev/nvme0n1",
+            "sectorsize": 4096, "firstlba": 6, "lastlba": 2_200_000,
+            "partitions": [{"node": "/dev/nvme0n1p7", "start": 256, "size": 610_304}],
+        }}
+        plan = UG.plan_stub_growth(disk, "/dev/nvme0n1p7")
+        self.assertEqual(plan["mode"], "grow-in-place")
+        self.assertEqual(plan["new_size"] * 4096, 5722 << 20)
+
 
 class BootCheckTests(unittest.TestCase):
     def setUp(self):
@@ -2524,7 +2537,7 @@ class FlowTests(unittest.TestCase):
     def cramped_stub(self, tmp):
         env = FakeEnv(
             tmp,
-            inspect_text=sample_inspect(container_mb=2384, free_mb=162),
+            inspect_text=sample_inspect(container_mb=2384, free_mb=500),
         )
         disk_img = Path(tmp) / "nvme0n1"
         disk_img.touch()
@@ -2633,13 +2646,40 @@ class FlowTests(unittest.TestCase):
             self.assertFalse(env.backup_dir.exists())
             self.assertEqual(env.events, [])
 
+    def test_growth_refuses_a_target_that_leaves_too_little_free_space(self):
+        # (container, free, target, accepted): growth adds target - container.
+        cases = (
+            (5000, 1000, None, False),  # 1722 MiB free afterwards, 2048 needed
+            (5000, 1000, "6112", True),
+            (2384, 162, None, True),
+            (2384, 162, "4096", False),
+        )
+        for total, free, target, accepted in cases:
+            with self.subTest(total=total, free=free, target=target), \
+                    tempfile.TemporaryDirectory() as tmp:
+                env, _, _ = self.cramped_stub(tmp)
+                pt = env.sfdisk_json["partitiontable"]
+                pt["lastlba"] = 3_000_000
+                pt["partitions"].pop()
+                pt["partitions"][0]["size"] = total * 256
+                write_gpt(pt)
+                env.inspect_text = sample_inspect(container_mb=total, free_mb=free)
+                args = ["--check", "--grow-stub"] + (["--grow-target-mb", target] if target else [])
+                if accepted:
+                    self.assertEqual(self._run(env, args)[0], 0)
+                else:
+                    with self.assertRaisesRegex(UG.Stop, "would leave only.*--grow-target-mb.*Nothing was changed"):
+                        self._run(env, args)
+                self.assertFalse(env.backup_dir.exists())
+                self.assertEqual(env.events, [])
+
     def test_growth_requires_unallocated_sectors_or_larger_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             env, _, _ = self.cramped_stub(tmp)
             pt = env.sfdisk_json["partitiontable"]
             pt["lastlba"] = 255
             write_gpt(pt)
-            with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 8192 MiB.*filesystem"):
+            with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 5722 MiB.*filesystem"):
                 self._run(env, ["--check", "--grow-stub"])
             pt["lastlba"] = 3_000_000
             pt["partitions"].pop()
@@ -2899,7 +2939,7 @@ class FlowTests(unittest.TestCase):
             with self.assertRaises(UG.Stop) as ctx:
                 self._run(env, ["--check", "--grow-target-mb", "4096"])
             self.assertIn("--grow-stub", str(ctx.exception))
-            self.assertIn("only 162 MB free", str(ctx.exception))
+            self.assertIn("only 500 MB free", str(ctx.exception))
 
             # With --grow-stub --check: prints plan, writes nothing
             rc, text = self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])
