@@ -25,6 +25,9 @@
       let window: NSWindow
       let view: NSView
       var frames: [String: CGRect] = [:]
+      /// The frames after further layout, unlike `frames`.
+      var latestFrames: [String: CGRect] { box.frames }
+      private let box = FrameBox()
       var bounds: CGRect { view.bounds }
 
       init(
@@ -37,7 +40,7 @@
           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .aqua)
-        let box = FrameBox()
+        let box = self.box
         let hosting = NSHostingView(
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
@@ -104,6 +107,29 @@
           }
           // Every row stays within the window's edges.
           XCTAssertLessThanOrEqual(choices.maxX, size.width, label)
+        }
+      }
+    }
+
+    /// With permanent scroll bars the bar must not change the content's width:
+    /// the desktop pictures follow the width, so the page would switch between
+    /// fitting and not fitting without end (macOS then shows a beachball).
+    func testAPermanentScrollBarDoesNotChangeTheContentsWidth() throws {
+      func scrollViews(_ view: NSView) -> [NSScrollView] {
+        (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+      }
+      for height in stride(from: CGFloat(600), through: 720, by: 3) {
+        let hosted = host(
+          CGSize(width: 840, height: height), DistributionRegistry.all, flavour: .aurora)
+        defer { hosted.window.close() }
+        let scrolls = scrollViews(hosted.view)
+        XCTAssertFalse(scrolls.isEmpty, "\(height)")
+        for scroll in scrolls { scroll.scrollerStyle = .legacy }
+        for _ in 0..<5 {
+          hosted.view.layoutSubtreeIfNeeded()
+          RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+          let choices = try XCTUnwrap(hosted.latestFrames["choices"], "\(height)")
+          XCTAssertEqual(choices.width, 840 - 2 * 40, accuracy: 0.5, "\(height)")
         }
       }
     }
