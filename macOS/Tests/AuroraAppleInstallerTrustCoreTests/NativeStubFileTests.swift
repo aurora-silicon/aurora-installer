@@ -536,6 +536,28 @@
       } catch {}
     }
 
+    func testStubFilesAreWrittenAfterARestartRenumberedTheContainer() async throws {
+      let fixture = try ExecutionFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      let index = try XCTUnwrap(
+        fixture.snapshot.partitions.firstIndex { $0.identifier == "disk0s4" })
+      let target = fixture.snapshot.partitions[index]
+      fixture.snapshot.partitions[index] = RemovalPartition(
+        identifier: "disk0s23", uuid: target.uuid, type: target.type, offset: target.offset,
+        size: target.size, name: target.name)
+      let vector = try XCTUnwrap(vectors().vectors.first)
+      try await NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved,
+        plan: try await plan(vector), owner: geteuid(), platform: fixture.platform, cache: nil
+      ).prepare(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.bootstrap)
+      XCTAssertEqual(try Data(contentsOf: fixture.journal).split(separator: 10).count, 5)
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: fixture.journal.path + ".native-stub-files.evidence"))
+    }
+
     func testInterruptedDecodePublicationIsRetiredBeforeTheSameOperationRetries() async throws {
       let fixture = try ExecutionFixture()
       defer { try? FileManager.default.removeItem(at: fixture.directory) }
@@ -786,7 +808,7 @@
       let directory: URL, mounts: URL, journal: URL
       let package: ImportedEngineHandoffPackage
       let approved: ValidatedEnginePlan
-      let snapshot: RemovalSnapshot
+      var snapshot: RemovalSnapshot
       let bootstrap: NativeSourceBootstrap
       let authorization: MachineOwnerAuthorization
       init(deviceIdentifier: String = "apple,j700") throws {

@@ -18,6 +18,8 @@
       var espLabel: String?
       var extraStubVolumes = [RemovalVolume]()
       var extraMacVolumes = [RemovalVolume]()
+      /// Partition names a restart changed, by their earlier name.
+      var renumbered = [String: String]()
       init(deviceIdentifier: String = "apple,j700", installIDs: Bool = false) async throws {
         let base = try NativeStubFileTests.ExecutionFixture(deviceIdentifier: deviceIdentifier)
         self.base = base
@@ -93,6 +95,11 @@
                   volumes: old.volumes + self.extraMacVolumes)
               }
               if self.changedSnapshot { snapshot.partitions[1].size -= 4096 }
+              snapshot.partitions = snapshot.partitions.map {
+                RemovalPartition(
+                  identifier: self.renumbered[$0.identifier] ?? $0.identifier, uuid: $0.uuid,
+                  type: $0.type, offset: $0.offset, size: $0.size, name: $0.name)
+              }
               return snapshot
             },
             verifyPartition: { partition, disk in
@@ -119,7 +126,11 @@
             flush: { descriptor in
               guard fsync(descriptor) == 0 else { throw NativeRawImageError.flushFailed }
             }),
-          digest: { partition, count in
+          digest: { name, count in
+            // Only the live name opens the partition.
+            let partition = try XCTUnwrap(
+              self.targets.keys.first { (self.renumbered[$0] ?? $0) == name },
+              "\(name) isn’t one of the images’ partitions")
             let data = try Data(contentsOf: XCTUnwrap(self.targets[partition]).url).prefix(
               Int(count))
             return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
