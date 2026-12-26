@@ -86,6 +86,9 @@
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
     public static let encryptLinuxDiskRecoveryKey =
       "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+    /// The first start encrypts the whole disk before the login screen.
+    public static let encryptLinuxDiskFirstStart =
+      "The first start encrypts the disk. This takes a few minutes, longer on a large disk, and happens only once. Keep your Mac on power."
     public static let encryptionChoiceNotRecorded =
       "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
