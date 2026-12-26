@@ -403,7 +403,12 @@
             throw RemovalFailure(message: "The macOS account or password was not accepted.")
           }
           try validateAdministrator(authorization)
-          let executor = AuroraRemovalExecutor(disks: disks, journals: journals, collect: collect)
+          let executor = AuroraRemovalExecutor(
+            disks: disks, journals: journals, collect: collect,
+            retireJournals: {
+              try retireExecutionJournals(
+                in: workingDirectory, removal: approved.ticket.id, overlapping: $0)
+            })
           try executor.execute(approved.plan, authorization: authorization) { next in
             // The private journal is durable before each mutation, without credentials.
             let journal = RemovalJournal(plan: approved.plan, phase: next)
@@ -454,8 +459,17 @@
               stopped.removed.isEmpty
               ? "Erase stopped: \(stopped.detail) Nothing was erased, and the disk is as it was."
               : "Erase stopped after \(stopped.removed.count) of its \(stopped.total) partitions of “\(erased.name)” were erased: \(stopped.detail) The rest is as it was; check the disk again to erase it."
-          } else {
+          } else if plan.kind == .freeSpace {
+            message =
+              "macOS didn’t take the free space. \(stopped.detail) The space is still unallocated. Check the disk again to retry."
+          } else if stopped.removed.isEmpty {
             message = "\(stopped.detail) No disk changes were made."
+          } else {
+            let name = plan.installation?.name ?? plan.partial?.name ?? "Aurora"
+            message =
+              stopped.removed.count == stopped.total
+              ? "“\(name)” was removed, but macOS didn’t take its space. \(stopped.detail) The space is unallocated. Choose Erase Linux… again to return it to macOS, or install into it."
+              : "Removal stopped after \(stopped.removed.count) of the \(stopped.total) partitions of “\(name)” were deleted. \(stopped.detail) The rest is as it was. Erase it on the Partitions screen."
           }
           if plan.startup != nil {
             message += " Your Mac now starts up from macOS “\(plan.macOSName)”."

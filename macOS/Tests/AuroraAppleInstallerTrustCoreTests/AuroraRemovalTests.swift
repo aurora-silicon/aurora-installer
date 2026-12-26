@@ -1360,9 +1360,12 @@
       let result = try await service.removal(
         ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization())
       XCTAssertFalse(result.completed)
-      XCTAssertTrue(result.requiresReview)
-      XCTAssertTrue(result.message.hasPrefix("macOS couldn’t confirm it took the free space."))
+      XCTAssertFalse(result.requiresReview)
+      XCTAssertTrue(result.message.hasPrefix("macOS didn’t take the free space."), result.message)
       XCTAssertFalse(result.message.contains("Aurora"))
+      let next = try await server(root: root, disk: disk).removal(
+        ticketID: nil, confirmation: "", authorization: nil)
+      XCTAssertEqual(next.ticket?.kind, .freeSpace)
     }
 
     func testServerRefusalCarriesTheExactFinding() async throws {
@@ -1445,7 +1448,10 @@
     func testInterruptedJournalBlocksNewRequestsAfterHelperRestart() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
-      let disk = FakeRemovalDisk(failAt: 3)
+      // The tool fails after the partition is already gone: the disk isn't the
+      // reviewed layout minus what the helper knows it removed.
+      let disk = FakeRemovalDisk()
+      disk.removesThenFails = try AuroraRemovalPlan(disks: disk).members[1].uuid
       let first = server(root: root, disk: disk)
       let inspection = try await first.removal(ticketID: nil, confirmation: "", authorization: nil)
       let result = try await first.removal(
@@ -1458,6 +1464,63 @@
         _ = try await restarted.removal(ticketID: nil, confirmation: "", authorization: nil)
         XCTFail("Interrupted removal was ignored")
       } catch { XCTAssertTrue(error.localizedDescription.contains("earlier removal")) }
+    }
+
+    func testFailedDeletionOrResizeDoesNotBlockTheInstallerWhenTheDiskIsAsExpected() async throws {
+      for failAt in 2...5 {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FakeRemovalDisk(failAt: failAt)
+        let members = try AuroraRemovalPlan(disks: disk).members
+        let journals = root.appendingPathComponent("execution-journals", isDirectory: true)
+        try FileManager.default.createDirectory(at: journals, withIntermediateDirectories: false)
+        let line = try JSONSerialization.data(withJSONObject: [
+          "type": "plan",
+          "payload": ["offset_bytes": members[0].offset, "length_bytes": members[0].size],
+        ])
+        let journal = journals.appendingPathComponent("earlier.jsonl")
+        try (line + Data([10])).write(to: journal)
+
+        let first = server(root: root, disk: disk)
+        let inspection = try await first.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(inspection.ticket)
+        let result = try await first.removal(
+          ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization())
+        XCTAssertFalse(result.completed, "\(failAt)")
+        XCTAssertFalse(result.requiresReview, result.message)
+        XCTAssertTrue(result.message.contains("injected command failure"), result.message)
+        // The removed installation's journal must not make a later install at
+        // the same size look finished.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path), "\(failAt)")
+        let retired = "retired-execution-journals/\(ticket.id.uuidString)/earlier.jsonl"
+        XCTAssertTrue(
+          FileManager.default.fileExists(atPath: root.appendingPathComponent(retired).path))
+
+        let restarted = server(root: root, disk: disk)
+        do {
+          let next = try await restarted.removal(
+            ticketID: nil, confirmation: "", authorization: nil)
+          XCTAssertNotNil(next.ticket, next.message)
+        } catch {
+          // Part of an installation is erased by its row, not by this review.
+          XCTAssertLessThan(failAt, 5, error.localizedDescription)
+          XCTAssertFalse(
+            error.localizedDescription.contains("earlier removal"), error.localizedDescription)
+        }
+      }
+    }
+
+    func testAJournalThatCannotBeMovedAsideKeepsTheRemovalForReview() throws {
+      let disk = FakeRemovalDisk(failAt: 3)
+      let plan = try AuroraRemovalPlan(disks: disk)
+      var phases = [String]()
+      let executor = AuroraRemovalExecutor(
+        disks: disk, retireJournals: { _ in throw RemovalFailure(message: "read-only") })
+      XCTAssertThrowsError(try executor.execute(plan) { phases.append($0) }) {
+        XCTAssertEqual(($0 as? RemovalFailure)?.message, "injected command failure")
+      }
+      XCTAssertFalse(phases.contains("stopped"))
     }
 
     func testCompleteJournalFromEarlierVersionDoesNotBlock() async throws {
