@@ -129,6 +129,23 @@
       XCTAssertTrue(FileManager.default.fileExists(atPath: disabled.path))
       XCTAssertFalse(FileManager.default.fileExists(atPath: version.path))
       try selector.verify(target)
+
+      // Recovery finished: the version is visible and the launcher is disabled.
+      let marker = systemRoot.appendingPathComponent(".IAPhysicalMedia")
+      let disabledMarker = systemRoot.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+      try FileManager.default.moveItem(at: disabled, to: version)
+      try FileManager.default.moveItem(at: marker, to: disabledMarker)
+      func assertStillFinished(_ message: String) {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: version.path), message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disabled.path), message)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: disabledMarker.path), message)
+        XCTAssertTrue(RecoveryAccountHandoff.launcherInactive(system: systemRoot), message)
+      }
+      XCTAssertThrowsError(try failing.select(target, authorization: authorization))
+      assertStillFinished("a refused password")
+      try selector.select(target, authorization: authorization)
+      assertStillFinished("a completed Reset")
+      try selector.verify(target)
       try Data("changed Stage 1".utf8).write(to: stage1URL)
       XCTAssertThrowsError(try selector.verify(target))
     }
