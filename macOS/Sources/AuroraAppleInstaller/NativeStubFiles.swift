@@ -517,7 +517,7 @@
           volume.identifier, uuid: volume.uuid, writable: true, browsable: browsable)
         let tree = try NativeHandoffFileTree(
           root, protected: true, owner: owner,
-          volumeRoot: true, volumeDevice: volume.identifier,
+          volumeRoot: true, ownedVolumeRoot: role == "System", volumeDevice: volume.identifier,
           verifyMount: platform.environment.verifyMount)
         roots[role] = root
         stores[role] = NativeStubFileStore(tree: tree, owner: owner, namespace: approved.planDigest)
