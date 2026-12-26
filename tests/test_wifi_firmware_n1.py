@@ -264,6 +264,7 @@ class N1UpdateTest(Case):
         text = "centauri 0000:01:00.0: Direct firmware load for apple/centauri/k114s-ftab.bin failed"
         self.assertTrue(awf.failure(text, ["centauri"]))
         self.assertIsNone(awf.failure("centauri: link up", ["centauri"]))
+        self.assertIsNone(awf.failure("usb 1-1: Product: " + text, ["centauri"]))
 
     def test_esp_wifi_digest_tracks_n1_firmware(self):
         esp = n1_esp(self.root)

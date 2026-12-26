@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tarfile
 import shutil
@@ -651,6 +652,51 @@ class VerifyRevertTest(Case):
         self.assertEqual(r, "reverted")
         self.assertEqual(awf.tree_hashes(esp), old)
         self.assertEqual(awf.read_state(self.state)["refused_build"], "25C56")
+
+    def verdict(self, text):
+        esp, _, st = self.changed()
+        return awf.verify(st, esp, out=self.out.append, log_text=text, wait=0,
+                          unpacked_sha=lambda n: st["pending"]["expect"][n],
+                          state_dir=self.state, swap=lambda a, b: False)
+
+    def test_every_form_of_the_drivers_own_report_reverts(self):
+        for line in ("brcmfmac 0000:01:00.0: brcmf_pcie_setup: Dongle setup failed",
+                     "brcmfmac: brcmf_pcie_setup: Dongle setup failed",
+                     "ieee80211 phy0: brcmf_fw_crashed: Firmware has halted or crashed",
+                     "[   12.345678] ieee80211 phy0: brcmf_fw_crashed: Firmware has halted or crashed",
+                     "[Sun Dec 13 00:05:54 2026] brcmfmac 0000:01:00.0: "
+                     "brcmf_pcie_download_fw_nvram: FW failed to initialize"):
+            with self.subTest(line):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.verdict(self.UP_LINE + line + "\n"), "reverted")
+
+    def test_the_drivers_words_in_another_line_do_not_count(self):
+        for line in ("usb 1-1: Product: Dongle setup failed",
+                     "usb 1-1: Product: brcmfmac: brcmf_fw_crashed",
+                     "[   12.345678] usb 1-1: Manufacturer: brcmfmac 0000:01:00.0: Dongle setup failed",
+                     "               brcmfmac: Dongle setup failed"):
+            with self.subTest(line):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.verdict(self.UP_LINE + line + "\n"), "ok")
+
+    def test_the_kernel_log_keeps_one_line_for_each_message(self):
+        messages = ["usb 1-1: Product: x\nbrcmfmac: Dongle setup failed", self.UP_LINE.strip(),
+                    list(b"usb 1-2: Product: \xff\nbrcmfmac: Dongle setup failed"), None]
+        journal = "".join(json.dumps({"MESSAGE": m}) + "\n" for m in messages)
+
+        def run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, journal if cmd[0] == "journalctl" else "", "")
+        text = awf.kernel_log(run)
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIsNone(awf.failure(text, ["wifi"]))
+        self.assertTrue(awf.radio_probe("brcmfmac", text))
+
+        # Without a usable journal the ring buffer is read as it is.
+        def ring(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, "" if cmd[0] == "journalctl" else "[ 1.0] a: b\n", "")
+        self.assertEqual(awf.kernel_log(ring), "[ 1.0] a: b\n")
 
     def test_no_report_reverts(self):
         esp, old, st = self.changed()

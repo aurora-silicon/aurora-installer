@@ -140,20 +140,30 @@
       let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
 
       try writeRelease(profile: "omarchy-hyprland", key: key, in: resources)
-      XCTAssertTrue(LiveInstallerEnvironment.carriesRelease(for: .omarchy, resources: resources))
+      XCTAssertTrue(carries(.omarchy, resources, key))
 
       try writeRelease(profile: "fedora-gnome", key: key, in: resources)
-      XCTAssertFalse(LiveInstallerEnvironment.carriesRelease(for: .fedora, resources: resources))
+      XCTAssertFalse(carries(.fedora, resources, key))
       try writeRelease(profile: "fedora-kde", key: key, in: resources)
       try writeRelease(profile: "fedora-minimal", key: key, in: resources)
-      XCTAssertTrue(LiveInstallerEnvironment.carriesRelease(for: .fedora, resources: resources))
+      XCTAssertTrue(carries(.fedora, resources, key))
 
       // A descriptor without its trust root is not a verified release.
       let arch = try writeRelease(profile: "arch-kde", key: key, in: resources)
       try FileManager.default.removeItem(at: arch.appendingPathComponent("trust-root.ed25519.pub"))
       try writeRelease(profile: "arch-gnome", key: key, in: resources)
       try writeRelease(profile: "arch-minimal", key: key, in: resources)
-      XCTAssertFalse(LiveInstallerEnvironment.carriesRelease(for: .arch, resources: resources))
+      XCTAssertFalse(carries(.arch, resources, key))
+    }
+
+    private func carries(_ target: DistributionDescriptor, _ resources: URL, _ key: Data) -> Bool {
+      LiveInstallerEnvironment.carriesRelease(
+        for: target, resources: resources,
+        locator: InstallerReleaseConfigurationLocator(trustRootFingerprint: fingerprint(key)))
+    }
+
+    private func fingerprint(_ key: Data) -> String {
+      "sha256:" + SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
     }
 
     private func makeResources() throws -> URL {
@@ -173,15 +183,13 @@
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
-      let fingerprint =
-        "sha256:" + SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
       let helper = InstallerProductIdentity.helperIdentifier
       let base = "https://releases.aurora.example/Profiles/\(profile)/channels"
       let paths = ["stable": "stable", "rc": "rc", "testing": "testing", "edge": "edge-alpha"]
       let channels = paths.mapValues { ["catalog_url": "\(base)/\($0)/catalog.signed.json"] }
       let descriptor: [String: Any] = [
         "schema_version": 3, "default_channel": "testing", "channels": channels,
-        "trust_root_fingerprint": fingerprint, "helper_mach_service_name": helper,
+        "trust_root_fingerprint": fingerprint(key), "helper_mach_service_name": helper,
         "helper_code_signing_requirement": "identifier \"\(helper)\"",
       ]
       try JSONSerialization.data(withJSONObject: descriptor).write(

@@ -277,6 +277,9 @@
       let sourceURL: String
       /// The exact restore image, when the version can't name it alone.
       let pin: NativeFirmwarePin?
+      /// SHA-256 of the image's `BuildManifest.plist`, as `sha256:<hex>`, for
+      /// an entry without a pin.
+      let manifestSHA256: String?
     }
     let runtimeVersion: String
     let sourceSHA256: String

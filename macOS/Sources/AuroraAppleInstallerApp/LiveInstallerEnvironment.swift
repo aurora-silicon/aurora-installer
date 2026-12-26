@@ -169,7 +169,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// channel: `Release/Profiles/<profile>/`.
   static func releaseConfiguration(
     for selection: AuroraInstallationSelection,
-    resources: URL? = Bundle.main.resourceURL
+    resources: URL? = Bundle.main.resourceURL,
+    locator: InstallerReleaseConfigurationLocator = InstallerReleaseConfigurationLocator()
   ) throws -> InstallerReleaseConfiguration {
     guard let resources else {
       throw AuroraProfileError.unavailable(selection.summary)
@@ -179,19 +180,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard FileManager.default.fileExists(atPath: directory.path) else {
       throw AuroraProfileError.unavailable(selection.summary)
     }
-    return try InstallerReleaseConfigurationLocator().load(from: directory)
+    return try locator.load(from: directory)
   }
 
   /// Whether this app carries a verified release for every profile of
   /// `target`. Without one, preparing its installation fails before anything
   /// starts, so a live launch never offers it.
   static func carriesRelease(
-    for target: DistributionDescriptor, resources: URL? = Bundle.main.resourceURL
+    for target: DistributionDescriptor, resources: URL? = Bundle.main.resourceURL,
+    locator: InstallerReleaseConfigurationLocator = InstallerReleaseConfigurationLocator()
   ) -> Bool {
     guard !target.desktops.isEmpty else { return false }
     return target.desktops.allSatisfy { desktop in
       let selection = AuroraInstallationSelection(target, desktop: desktop.desktop)
-      return (try? releaseConfiguration(for: selection, resources: resources)) != nil
+      return
+        (try? releaseConfiguration(for: selection, resources: resources, locator: locator)) != nil
     }
   }
 

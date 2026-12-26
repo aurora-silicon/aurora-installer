@@ -51,7 +51,8 @@ Packaging/build-developer-pkg.sh "./test_build/Aurora Installer.app" ./test_buil
 Install the resulting local package and open Aurora Installer from Applications. For normal use, download the signed app from [the installer releases](https://github.com/aurora-silicon/aurora-installer/releases).
 
 Provide a directory containing the production-owned `release.json` and the exact
-32-byte `trust-root.ed25519.pub` named by that descriptor:
+32-byte `trust-root.ed25519.pub` named by that descriptor. It must be the root
+`identity.conf` names, which the build compiles into the app:
 
 ```sh
 Packaging/build-app.sh /absolute/path/to/release-inputs /absolute/path/to/output
