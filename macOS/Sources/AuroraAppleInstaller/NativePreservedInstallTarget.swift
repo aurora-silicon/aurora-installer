@@ -14,6 +14,8 @@
     /// from the selected release on a same-distro Reset. Update Boot Loader
     /// re-enrolls the current Stage 1.
     case earlierStage1
+    /// Recovery never finished setting up this installation.
+    case setupUnfinished
     /// The Linux root partition belongs to a multi-device Btrfs filesystem,
     /// so Reset would overwrite only one member and orphan the others.
     case multiDeviceRoot(rootIdentifier: String, deviceCount: UInt64, peerIdentifiers: [String])
