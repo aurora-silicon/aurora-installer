@@ -4,6 +4,7 @@
 with synthetic APFS containers). The loop-device run with a real btrfs root
 is tools/whole-disk/image-test.sh."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -83,7 +84,9 @@ class StartupMarkers(unittest.TestCase):
             for marked in (False, True):
                 with open(image, "wb") as f:
                     f.write(fx.container(fx.MAC_VOLUMES, startup_marker=marked))
-                self.assertEqual(wd.holds_macos(wd.container_info(image)), not marked)
+                vols = wd.container_info(image)
+                self.assertEqual(wd.looks_like_macos(vols), not marked)
+                self.assertIsNone(wd.macos_problem(vols))
             # Damage the fs tree without touching the container or volume roles.
             with open(image, "r+b") as f:
                 f.seek(-1, os.SEEK_END)
@@ -848,6 +851,7 @@ class Initramfs(unittest.TestCase):
 
         patches = mock.patch.multiple(
             wd, read_chosen=lambda path: fixture.chosen, read_gpt=lambda disk: self.gpt,
+            RUN_DIR=os.path.join(self.temp.name, "run"),
             container_info=fixture.inspect, esp_mounted=esp_mount,
             disk_locked=lambda disk: contextlib.nullcontext(),
             exclusive=lambda *args: contextlib.nullcontext(), gpt_edit=edit, Direct=direct,
@@ -1592,6 +1596,8 @@ exit "${FAKE_RC:-0}"
         script = script.replace("/run/aurora-whole-disk", run_dir)
         script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
         script = script.replace("/dev/kmsg", "/dev/null")
+        # Root, or a Mac's user, can write the real one: the output would go there.
+        script = script.replace("/dev/console", os.path.join(root, "console"))
         hook = os.path.join(root, "hook.sh")
         with open(hook, "w") as f:
             f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
@@ -1929,6 +1935,8 @@ build
             "symlink:/usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service>"
             "../aurora-whole-disk-initramfs.service", added)
 
+    @unittest.skipIf(sys.platform == "darwin" or not shutil.which("make"),
+                     "needs make and the GNU install and sed")
     def test_make_install_wires_mkinitcpio_and_the_shared_runner(self):
         with tempfile.TemporaryDirectory() as d:
             result = subprocess.run(
@@ -2023,8 +2031,8 @@ class InitramfsHelpers(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(wd, "REMOVE_MACOS_ENABLED", True), \
                 mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(wd.main(["initramfs"]), 5)
+                tempfile.TemporaryDirectory() as run_dir, contextlib.redirect_stderr(err):
+            self.assertEqual(wd.main(["--run-dir", run_dir, "initramfs"]), 5)
         self.assertIn("not visible", err.getvalue())
 
     def test_root_format_refusals_are_explicitly_fallback_eligible(self):
@@ -2129,21 +2137,33 @@ class InitramfsHelpers(unittest.TestCase):
                 direct.assert_not_called()
 
 
+def sfdisk_has_sector_size():
+    """Ubuntu 24.04's sfdisk (2.39) has no --sector-size."""
+    return "--sector-size" in subprocess.run(["sfdisk", "--help"], capture_output=True,
+                                             text=True).stdout
+
+
+@unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
 class RawGpt(unittest.TestCase):
     """The tool's own GPT editor on an image file (both sector sizes): only
     the planned fields change, every other byte of every entry (attribute
     bits 3-47 too) stays, in both copies."""
 
     def make(self, sector):
+        self.sfdisk = ["sfdisk"]
+        if sector != 512:
+            if not sfdisk_has_sector_size():
+                self.skipTest("needs an sfdisk with --sector-size")
+            self.sfdisk += ["--sector-size", str(sector)]
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
         self.img = os.path.join(self.dir, "disk.img")
         with open(self.img, "wb") as f:
             f.truncate(15 << 30)
-        subprocess.run(["sfdisk", "--quiet", "--sector-size", str(sector), self.img],
+        subprocess.run([*self.sfdisk, "--quiet", self.img],
                        input=fx.sfdisk_script(sector), text=True, check=True)
         self.ss = sector
-        t = json.loads(subprocess.run(["sfdisk", "--json", "--sector-size", str(sector), self.img],
+        t = json.loads(subprocess.run([*self.sfdisk, "--json", self.img],
                                       capture_output=True, text=True, check=True).stdout)
         self.by = {p["name"]: {"uuid": p["uuid"].upper(), "start": p["start"] * sector,
                                "size": p["size"] * sector, "node": p["node"]}
@@ -2216,8 +2236,8 @@ class RawGpt(unittest.TestCase):
                 isc = self.by["isc"]["uuid"]
                 self.assertEqual(wd.entry_info(bytes.fromhex(after[isc]["backup"][1]))["attrs"],
                                  0x1000000000000021)
-                v = subprocess.run(["sfdisk", "--verify", "--sector-size", str(sector),
-                                    self.img], capture_output=True, text=True)
+                v = subprocess.run([*self.sfdisk, "--verify", self.img],
+                                   capture_output=True, text=True)
                 self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
 
     def test_add_and_merge(self):
@@ -2758,7 +2778,7 @@ class EncryptedRoot(unittest.TestCase):
             note.assert_not_called()
             with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds"):
                 wd.crypt_move(a, "/dev/vda", dict(parts=[part]), plan, crypt, note)
-            freeze.assert_called_once_with(a.root)
+            freeze.assert_called_once_with(a.root, None)
             run.assert_not_called()
             direct.assert_not_called()
 
@@ -2797,6 +2817,8 @@ class EncryptedRoot(unittest.TestCase):
                 stack.enter_context(mock.patch.object(wd, "gpt_edit", side_effect=edit))
                 stack.enter_context(mock.patch.object(wd, "PROGRESS"))
                 stack.enter_context(mock.patch.object(wd, "test_stop"))
+                stack.enter_context(mock.patch.object(wd, "root_has_async_discard",
+                                                      return_value=False))
                 stack.enter_context(mock.patch.object(wd.fcntl, "ioctl"))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -2841,6 +2863,182 @@ class EncryptedRoot(unittest.TestCase):
             kernel.return_value = {"6": (MIB, MIB)}
             self.assertEqual(wd.cmd_thaw(a), 0)
             thaw.assert_called_once()
+
+    def test_root_has_async_discard_parses_mount_options(self):
+        btrfs_async = ("rw,relatime,seclabel,compress=zstd:1,ssd,"
+                       "discard=async,space_cache=v2,subvol=/root\n")
+        btrfs_nodiscard = "rw,relatime,seclabel,compress=zstd:1,ssd,space_cache=v2,subvol=/root\n"
+        btrfs_sync = "rw,relatime,ssd,discard,space_cache=v2\n"
+        with mock.patch.object(wd, "run", return_value=btrfs_async) as run:
+            self.assertTrue(wd.root_has_async_discard("/"))
+            run.assert_called_once_with(["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", "/"])
+        with mock.patch.object(wd, "run", return_value=btrfs_nodiscard):
+            self.assertFalse(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value=btrfs_sync):
+            self.assertFalse(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value=btrfs_nodiscard + btrfs_async):
+            self.assertTrue(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value="\n"):
+            with self.assertRaisesRegex(wd.Refusal, "mount options"):
+                wd.root_has_async_discard("/")
+
+    def test_frozen_disables_and_restores_async_discard_around_freeze(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            events = []
+
+            def fake_run(argv, **kw):
+                events.append(argv)
+                if argv[0] == "findmnt":
+                    # Async discard is active initially, gone after remount,nodiscard.
+                    if ["mount", "-o", "remount,nodiscard", td] in events:
+                        return "rw,relatime,ssd,space_cache=v2\n"
+                    return "rw,relatime,ssd,discard=async,space_cache=v2\n"
+                return ""
+
+            def fake_ioctl(_fd, req, _arg):
+                events.append(("ioctl", req))
+
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=fake_ioctl):
+                with wd.frozen(td, run_dir):
+                    self.assertTrue(os.path.isfile(marker))
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(events, [
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ["mount", "-o", "remount,nodiscard", td],
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ("ioctl", wd.FIFREEZE),
+                ("ioctl", wd.FITHAW),
+                ["mount", "-o", "remount,discard=async", td],
+            ])
+
+            # Without discard=async, frozen() skips remounting and writes no marker.
+            events.clear()
+            with mock.patch.object(wd, "run", side_effect=lambda argv, **kw: (
+                    events.append(argv) or "rw,relatime,ssd,space_cache=v2\n")), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=fake_ioctl):
+                with wd.frozen(td, run_dir):
+                    self.assertFalse(os.path.exists(marker))
+            self.assertEqual(events, [
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ("ioctl", wd.FIFREEZE),
+                ("ioctl", wd.FITHAW),
+            ])
+
+    def test_frozen_skips_restore_after_switch_or_when_thaw_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            remounts = []
+
+            def fake_run(argv, **kw):
+                if argv[0] == "findmnt":
+                    return "rw,ssd\n" if remounts else "rw,ssd,discard=async\n"
+                remounts.append(argv)
+                return ""
+
+            # After switching(), restart_now() runs without thawing or remounting.
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl"), \
+                    mock.patch.object(wd, "thaw") as thaw, \
+                    mock.patch.object(wd, "restart_now") as restart:
+                with wd.frozen(td, run_dir) as switching:
+                    switching()
+                restart.assert_called_once_with()
+                thaw.assert_not_called()
+            self.assertEqual(remounts, [["mount", "-o", "remount,nodiscard", td]])
+            self.assertTrue(os.path.isfile(marker))
+
+            # If FITHAW fails unexpectedly, do not remount a still-frozen fs.
+            remounts.clear()
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl"), \
+                    mock.patch.object(wd, "thaw", return_value=None):
+                with wd.frozen(td, run_dir):
+                    pass
+            self.assertEqual(remounts, [["mount", "-o", "remount,nodiscard", td]])
+            self.assertTrue(os.path.isfile(marker))
+
+    def test_frozen_failure_paths_and_restores_on_freeze_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+
+            # Remount nodiscard fails -> refuse before FIFREEZE, clear marker.
+            def fail_nodiscard(argv, **kw):
+                if argv[0] == "findmnt":
+                    return "rw,discard=async\n"
+                raise wd.Refusal("mount failed")
+
+            with mock.patch.object(wd, "run", side_effect=fail_nodiscard), \
+                    mock.patch.object(wd.fcntl, "ioctl") as ioctl:
+                with self.assertRaisesRegex(wd.Refusal, "disable async discard"):
+                    with wd.frozen(td, run_dir):
+                        pass
+                ioctl.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+
+            # discard=async still active after remount -> refuse before FIFREEZE.
+            with mock.patch.object(wd, "run", return_value="rw,discard=async\n"), \
+                    mock.patch.object(wd.fcntl, "ioctl") as ioctl:
+                with self.assertRaisesRegex(wd.Refusal, "still active"):
+                    with wd.frozen(td, run_dir):
+                        pass
+                ioctl.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+
+            # FIFREEZE fails after remount,nodiscard -> restore discard=async and clear marker.
+            calls = []
+
+            def ok_remount(argv, **kw):
+                calls.append(argv)
+                if argv[0] == "findmnt":
+                    if ["mount", "-o", "remount,nodiscard", td] in calls:
+                        return "rw,ssd\n"
+                    return "rw,ssd,discard=async\n"
+                return ""
+
+            with mock.patch.object(wd, "run", side_effect=ok_remount), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EBUSY, "busy")):
+                with self.assertRaisesRegex(wd.Refusal, "Couldn't freeze"):
+                    with wd.frozen(td, run_dir):
+                        pass
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(calls[-1], ["mount", "-o", "remount,discard=async", td])
+
+    def test_cmd_thaw_restores_async_discard_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            part = {"node": self.CRYPT["part"], "uuid": "U", "start": MIB, "size": MIB}
+            a = types.SimpleNamespace(chosen="/unused", disk="/dev/vda", root=td, run_dir=run_dir)
+            for thaw_result, expect_restore in ((True, True), (False, True), (None, False)):
+                with self.subTest(thaw_result=thaw_result):
+                    wd._write_discard_marker(run_dir)
+                    with mock.patch.dict(os.environ, {wd.TEST_NO_RESTART: ""}), \
+                            mock.patch.object(wd, "read_chosen"), \
+                            mock.patch.object(wd, "read_gpt", return_value={"parts": [part]}), \
+                            mock.patch.object(wd, "root_crypt", return_value=self.CRYPT), \
+                            mock.patch.object(wd, "kernel_parts", return_value={"6": (MIB, MIB)}), \
+                            mock.patch.object(wd, "thaw", return_value=thaw_result), \
+                            mock.patch.object(wd, "run") as run, \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(wd.cmd_thaw(a), 0)
+                    if expect_restore:
+                        run.assert_called_once_with(["mount", "-o", "remount,discard=async", td])
+                        self.assertFalse(os.path.exists(marker))
+                    else:
+                        run.assert_not_called()
+                        self.assertTrue(os.path.isfile(marker))
+
+        with mock.patch.object(wd.fcntl, "ioctl", return_value=0):
+            self.assertIs(wd.thaw(0), True)
+        with mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EINVAL, "not frozen")):
+            self.assertIs(wd.thaw(0), False)
+        with mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EPERM, "denied")):
+            self.assertIsNone(wd.thaw(0))
 
     def test_crypt_table(self):
         line = "0 419397632 crypt aes-xts-plain64 :64:logon:cryptsetup:x-d0 0 259:6 32768 " \

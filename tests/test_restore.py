@@ -9,6 +9,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,23 @@ class Plans(DiskImage):
         self.assertEqual(p["gap"]["start"], self.byname["root"]["start"] + self.byname["root"]["size"])
         self.assertEqual(p["gap"]["size"], 3072 * MIB)
         self.assertIn("already has the free space", ar.plan_text(p))
+
+    def test_apply_cannot_reserve_a_gap_already_due_to_the_root(self):
+        layout = [("gap", None, 3072) if row[0] == "macos" else row for row in fx.LAYOUT]
+        self.make(layout, {k: v for k, v in fx.CONTENTS.items() if k != "macos"})
+        plan = self.plan("alongside")
+        self.assertIsNone(plan["shrink"])
+        self.assertEqual(plan["predecessor"]["uuid"], self.byname["isc"]["uuid"])
+        record = {"schema": 1, "phase": "removed", "espUUID": self.chosen["esp"],
+                  "installationStoreUUID": self.byname["stub"]["uuid"],
+                  "removedPartitionUUID": "00000000-0000-4000-8000-000000000002",
+                  "freeOffset": plan["gap"]["start"], "freeSize": plan["gap"]["size"]}
+        wd.write_atomic(os.path.join(self.dir, wd.RECORD), record)
+        with mock.patch.object(ar, "build", return_value=(self.chosen, plan)), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ar.main(["--esp", self.dir, "apply", "27", "--yes"]), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, ar.REQUEST_DIR)))
+        self.assertEqual(wd.read_record(os.path.join(self.dir, wd.RECORD)), record)
 
     def test_alongside_refusals(self):
         self.make()
@@ -1020,6 +1038,7 @@ class Cancel(unittest.TestCase):
     def setUp(self):
         self.esp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.esp)
+        self.enterContext(mock.patch.object(wd, "RUN_DIR", os.path.join(self.esp, "test-run")))
         self.d = os.path.join(self.esp, ar.REQUEST_DIR)
         os.makedirs(self.d)
         for n in ("request.json", "restore.sh"):
@@ -1051,6 +1070,572 @@ class Cancel(unittest.TestCase):
                 ar.cmd_cancel(self.args(True))
 
 
+class WholeDiskReservations(unittest.TestCase):
+    ESP = "00000000-0000-4000-8000-000000000004"
+    CLAIM = {"schema": 1, "phase": "claimed", "espUUID": ESP,
+             "removedPartitionUUID": "00000000-0000-4000-8000-000000000002",
+             "removedContainerUUID": "00000000-0000-4000-8000-000000000022",
+             "removedOffset": GIB, "removedSize": 79 * GIB,
+             "installationStoreUUID": "00000000-0000-4000-8000-000000000003",
+             "freeOffset": GIB, "freeSize": 80 * GIB,
+             "claimedPartitionUUID": "00000000-0000-4000-8000-000000000006",
+             "claimedNode": "test-disk6", "claimedSize": 80 * GIB}
+
+    def setUp(self):
+        self.esp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.esp)
+        self.enterContext(mock.patch.object(wd, "RUN_DIR", os.path.join(self.esp, "test-run")))
+        self.chosen = {"esp": self.ESP, "group": fx.STUB_GROUP.upper()}
+        self.own = {"uuid": self.CLAIM["installationStoreUUID"], "node": os.path.join(self.esp, "stub"),
+                    "start": GIB, "size": GIB}
+        with open(self.own["node"], "wb") as f:
+            f.write(fx.container(fx.STUB_VOLUMES, empty_system_tree=True))
+        self.parts = [self.own, {"uuid": self.ESP, "start": 100 * GIB, "size": GIB}]
+        self.plan = {"digest": "example", "disk": "test-disk", "partitions": self.parts, "sector": 4096,
+                     "own": self.own["uuid"],
+                     "shrink": {"node": "test-disk6"}, "installer": SMALL}
+        self.enterContext(mock.patch.object(ar, "build", return_value=(self.chosen, self.plan)))
+        self.enterContext(mock.patch.object(wd, "read_chosen", return_value=self.chosen))
+        self.enterContext(mock.patch.object(wd, "read_gpt", return_value={"parts": self.parts, "sector": 4096}))
+        self.classify = wd.classify
+        self.regrow = ar.regrow_plan
+        self.enterContext(mock.patch.object(wd, "classify", return_value={"own": self.own}))
+        self.enterContext(mock.patch.object(ar, "root_crypt", return_value=None))
+        root = {"node": "test-disk6", "start": GIB, "size": GIB}
+        self.enterContext(mock.patch.object(ar, "regrow_plan", return_value=(root, GIB)))
+        for name in ("plan_text", "phrase", "recovery_script", "enter_recovery", "recovery_line"):
+            self.enterContext(mock.patch.object(ar, name, return_value="test"))
+        for name in ("run", "grow_fs", "shrink"):
+            self.enterContext(mock.patch.object(ar, name, side_effect=AssertionError(name)))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.err = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def write(self, path, body):
+        path = os.path.join(self.esp, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(body)
+        return path
+
+    def cli(self, *args):
+        for output in (self.out, self.err):
+            output.seek(0)
+            output.truncate()
+        return ar.main(["--esp", self.esp, "--disk", "test-disk", *args])
+
+    def test_reserved_space_blocks_apply_and_regrow_before_changes(self):
+        requests = [self.write(os.path.join(ar.REQUEST_DIR, name), "keep")
+                    for name in ("request.json", "restore.sh")]
+        for marker in (wd.RECORD, wd.LUKS_GROW, wd.DONE):
+            path = self.write(marker, '{"phase":"moving"}')
+            for args in (("apply", "27", "--dry-run"), ("apply", "27", "--yes"),
+                         ("apply", "27", "--replace", "--yes"), ("cancel", "--regrow"),
+                         ("cancel", "--regrow", "--dry-run")):
+                with self.subTest(marker=marker, args=args):
+                    self.assertEqual(self.cli(*args), 2)
+                    self.assertIn(marker, self.err.getvalue())
+                    for file in [*requests, path]:
+                        with open(file) as f:
+                            expected = "keep" if file in requests else '{"phase":"moving"}'
+                            self.assertEqual(f.read(), expected)
+            os.unlink(path)
+
+    def test_ambiguous_claims_refuse(self):
+        data = json.dumps(self.CLAIM)
+        for bad in ("{", "null", "[]", "{}", '{"phase":"claimed"}',
+                    '{"phase":"moving",' + data[1:],
+                    *(json.dumps(dict(self.CLAIM, **change)) for change in (
+                        {"schema": True}, {"espUUID": self.CLAIM["claimedPartitionUUID"]},
+                        {"installationStoreUUID": self.CLAIM["removedContainerUUID"]},
+                        {"claimedSize": 0}, {"pendingVerify": {}}, {"pendingESP": {}},
+                        {"claimedPartitionUUID": self.ESP}, {"layout": "unknown"},
+                        {"removedPartitionUUID": None}, {"installationStoreUUID": self.ESP},
+                        {"fault": "post-switch-mismatch"}))):
+            with self.subTest(bad=bad):
+                self.write(wd.DONE, bad)
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+
+    def test_finished_claim_is_history_until_another_marker_appears(self):
+        for layout in (None, "one-root", "two-devices", "initramfs"):
+            with self.subTest(layout=layout):
+                claim = dict(self.CLAIM)
+                if layout:
+                    claim["layout"] = layout
+                self.write(wd.DONE, json.dumps(claim))
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+                self.assertEqual(self.cli("cancel", "--regrow", "--dry-run"), 0)
+        for marker in (wd.RECORD, wd.LUKS_GROW):
+            path = self.write(marker, "")
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+            os.unlink(path)
+
+    def test_marker_after_confirmation_stops_before_shrink(self):
+        def confirm(_):
+            self.write(wd.RECORD, "{}")
+            return "test"
+
+        with mock.patch("builtins.input", side_effect=confirm):
+            self.assertEqual(self.cli("apply", "27"), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.esp, ar.REQUEST_DIR)))
+
+    def test_claim_record_must_be_readable_and_regular(self):
+        path = self.write(wd.DONE, json.dumps(self.CLAIM))
+        os.rename(path, path + ".old")
+        os.symlink(path + ".old", path)
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        with mock.patch.object(os, "lstat", side_effect=PermissionError):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+
+    def test_free_gap_request_rechecked_without_a_shrink(self):
+        self.plan["shrink"] = None
+        request = os.path.join(self.esp, ar.REQUEST_DIR, "request.json")
+
+        def confirm(_):
+            self.write(wd.LUKS_GROW, "{}")
+            return "test"
+
+        with mock.patch("builtins.input", side_effect=confirm):
+            self.assertEqual(self.cli("apply", "27"), 2)
+        self.assertFalse(os.path.exists(request))
+        os.unlink(os.path.join(self.esp, wd.LUKS_GROW))
+        self.write(wd.DONE, json.dumps(self.CLAIM))
+        self.assertEqual(self.cli("apply", "27", "--yes"), 0)
+        self.assertTrue(os.path.isfile(request))
+
+    def test_regrow_rechecks_before_growing_an_unlocked_volume(self):
+        def geometry(*args, **kwargs):
+            self.write(wd.LUKS_GROW, "{}")
+            return {"node": "test-disk6", "size": GIB}, 0
+
+        with mock.patch.object(ar, "root_crypt", return_value={"node": "mapping"}), \
+                mock.patch.object(ar, "regrow_plan", side_effect=geometry):
+            self.assertEqual(self.cli("cancel", "--regrow"), 2)
+        self.assertIn(wd.LUKS_GROW, self.err.getvalue())
+
+    def test_plan_and_simple_cancel_remain_available(self):
+        path = self.write(wd.RECORD, "{}")
+        request = self.write(os.path.join(ar.REQUEST_DIR, "request.json"), "request")
+        self.assertEqual(self.cli("plan", "27"), 0)
+        self.assertEqual(self.cli("cancel"), 0)
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse(os.path.exists(request))
+        self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_interrupted_restore_can_be_withdrawn_before_retirement(self):
+        done = self.retirement_fixture()
+        other = self.write(ar.REQUEST_DIR + "/unrelated.tmp", "keep")
+        with self.journal(json.dumps(done).encode()):
+            for names in (("request.json.tmp",), ("request.json", "restore.sh.tmp"),
+                          ("restore.sh", "request.json", "request.json.tmp", "restore.sh.tmp")):
+                with self.subTest(names=names):
+                    files = [self.write(os.path.join(ar.REQUEST_DIR, name), "unfinished") for name in names]
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+                    self.assertEqual(self.cli("cancel", "--regrow"), 2)
+                    self.assertEqual(self.cli("cancel", "--dry-run"), 0)
+                    for name, path in zip(names, files):
+                        self.assertIn(name, self.out.getvalue())
+                        self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(self.cli("cancel"), 0)
+                    self.assertFalse(any(os.path.exists(p) for p in files))
+                    self.assertTrue(os.path.isfile(other))
+                    self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+
+    def test_cancel_cannot_take_a_request_while_it_is_being_published(self):
+        self.plan["shrink"] = None
+        path = self.write(ar.REQUEST_DIR + "/request.json.tmp", "pending")
+        with wd.reservation_locked(wd.RUN_DIR):
+            self.assertEqual(self.cli("cancel"), 2)
+            self.assertEqual(self.cli("apply", "27", "--yes"), 2)
+            self.assertEqual(self.cli("cancel", "--dry-run"), 0)
+        self.assertEqual(ar.read_small_record(path), b"pending")
+
+    def test_cancel_checks_all_request_files_before_removing_any(self):
+        self.write(wd.RECORD, "{}")
+        script = self.write(ar.REQUEST_DIR + "/restore.sh", "keep")
+        temp = os.path.join(self.esp, ar.REQUEST_DIR, "request.json.tmp")
+        os.symlink(script, temp)
+        for args in (("cancel", "--dry-run"), ("cancel",)):
+            self.assertEqual(self.cli(*args), 2)
+            self.assertTrue(os.path.islink(temp))
+            self.assertTrue(os.path.isfile(script))
+        os.unlink(temp)
+        with mock.patch.object(os, "unlink", side_effect=OSError("write failed")):
+            self.assertEqual(self.cli("cancel"), 2)
+            self.assertNotIn("Removed the request.", self.out.getvalue())
+        self.assertEqual(ar.read_small_record(script), b"keep")
+
+    @contextlib.contextmanager
+    def journal(self, raw):
+        info = {"mode": 0o100600, "size": len(raw)}
+        with mock.patch.object(apfs_ro.Volume, "resolve", return_value=(42, 8)) as lookup, \
+                mock.patch.object(apfs_ro.Volume, "inode", return_value=info), \
+                mock.patch.object(apfs_ro.Volume, "read_file", return_value=raw) as read:
+            yield read
+            lookup.assert_called_with("/Aurora/Recovery/State/whole-disk-removal.json")
+
+    def retirement_fixture(self):
+        # MacOSRemoval.journal and linuxRecord as written by alpha.27. Start
+        # with the entire contiguous gap between the iSC and startup container.
+        record = {k: v for k, v in self.CLAIM.items() if k not in (
+            "claimedPartitionUUID", "claimedNode", "claimedSize")}
+        record.update(phase="removed", removedAt="2026-01-31T16:45:00Z")
+        parts = []
+        for i, kind, start, size in ((1, wd.ISC, 0, 1), (3, wd.APFS, 81, 6), (4, wd.EFI, 87, 1),
+                                     (5, wd.LINUX, 88, 1), (6, wd.LINUX, 89, 100),
+                                     (7, wd.RECOVERY, 189, 5)):
+            parts.append({"node": "test-disk" + str(i), "uuid": self.ESP[:-1] + str(i),
+                          "type": kind, "start": start * GIB, "size": size * GIB})
+        parts[1]["node"] = self.own["node"]
+        self.gpt = {"disk": "test-disk", "sector": 4096, "first": 0,
+                    "last": 194 * GIB, "parts": parts}
+        self.layout = {"own": parts[1], "macos": None}
+        self.enterContext(mock.patch.object(wd, "classify", return_value=self.layout))
+        self.enterContext(mock.patch.object(wd, "read_gpt", return_value=self.gpt))
+        self.enterContext(mock.patch.object(wd, "disk_of", return_value="test-disk"))
+        self.enterContext(mock.patch.object(wd, "disk_locked", side_effect=contextlib.nullcontext))
+        self.enterContext(mock.patch.object(wd, "esp_mount", return_value=self.esp))
+        self.enterContext(mock.patch.object(ar, "check_retirement_mount"))
+        self.enterContext(mock.patch.object(wd, "run", side_effect=AssertionError("no tool calls")))
+        self.saved = os.path.join(self.esp, os.path.dirname(wd.RECORD),
+                                  f"retired-{record['removedPartitionUUID']}.json")
+        self.raw = json.dumps(record)
+        self.path = self.write(wd.RECORD, self.raw)
+        self.confirm = "retire " + ar.hashlib.sha256(self.raw.encode()).hexdigest()[:12]
+        kept = [{"uuid": p["uuid"], "type": ar.KEPT_TYPES[p["type"]],
+                 "offset": p["start"], "size": p["size"]} for p in parts]
+        return dict(record, phase="complete", kept=kept, disk="disk0")
+
+    def test_retirement_is_separate_and_keeps_the_original_bytes(self):
+        journal = self.retirement_fixture()
+        with self.journal(json.dumps(journal).encode()):
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+            self.assertFalse(os.path.exists(self.saved))
+            self.assertFalse(os.path.exists(wd.RUN_DIR))
+            with mock.patch("builtins.input", return_value="yes"):
+                self.assertEqual(ar.main(["retire-removal"]), 1)
+            self.assertFalse(os.path.exists(self.saved))
+            self.assertTrue(os.path.exists(self.path))
+            with mock.patch("builtins.input", return_value=self.confirm):
+                self.assertEqual(ar.main(["retire-removal"]), 0, self.err.getvalue())
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(ar.read_small_record(self.saved), self.raw.encode())
+        self.assertIsNone(ar.whole_disk_reservation(self.esp, self.ESP))
+        self.assertFalse(os.path.exists(os.path.join(self.esp, ar.REQUEST_DIR)))
+
+    def test_retirement_requires_the_original_gap_and_retained_partitions(self):
+        done = self.retirement_fixture()
+        self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)  # no journal
+        for change in ({"phase": "deleting"}, {"kept": []}, {"removedAt": "yesterday"},
+                       {"disk": None}, {"disk": []}, {"disk": "disk0s2"}, {"disk": ""},
+                       {"kept": [dict(p, type="EFI") for p in done["kept"]]},
+                       {"kept": [dict(p, offset=float(p["offset"])) for p in done["kept"]]},
+                       {"freeSize": 79 * GIB}, {"espUUID": done["removedPartitionUUID"]},
+                       {"removedPartitionUUID": self.ESP}, {"unknownStep": True}):
+            with self.subTest(change=change), self.journal(json.dumps(dict(done, **change)).encode()):
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.gpt["parts"][-2]["size"] -= GIB
+        with self.journal(json.dumps(done).encode()):
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.gpt["parts"][-2]["size"] += GIB
+        self.gpt["parts"][1]["start"] -= GIB
+        done["kept"][1]["offset"] -= GIB  # both kept lists agree but the extent is smaller
+        with self.journal(json.dumps(done).encode()):
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_with_other_retained_partition_types(self):
+        done = self.retirement_fixture()
+        boot = self.gpt["parts"][3]
+        saved = done["kept"][3]
+        swap = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"
+        extra = "AD23E231-5924-4D51-B48C-FC3F3C777316"
+        for guid, label in ((wd.XBOOTLDR, "XBOOTLDR"), (wd.XBOOTLDR, wd.XBOOTLDR.lower()),
+                            (swap, "Linux Swap"), (swap, swap), (extra, "Other data")):
+            boot["type"] = guid
+            saved["type"] = label
+            with self.subTest(guid=guid, label=label), self.journal(json.dumps(done).encode()):
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+                self.assertEqual("manually" in self.out.getvalue(), guid == extra)
+                self.out.seek(0)
+                self.out.truncate()
+            for change in ({"offset": 0}, {"size": 1}, {"uuid": self.ESP}, {"type": "EFI"},
+                           {"type": wd.LINUX}, {"type": None}, {"type": " "}, {"extra": 1},
+                           {"type": "Linux Swap" if guid != swap else "XBOOTLDR"}):
+                with self.subTest(label=label, change=change), mock.patch.dict(saved, change), \
+                        self.journal(json.dumps(done).encode()):
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_checks_newer_boot_fields_and_rejects_ambiguous_records(self):
+        done = self.retirement_fixture()
+        old = json.loads(self.raw)
+        missed = dict(boot_mode="single_boot", one_shot_initramfs=True,
+                      lastMissedInitramfsBoot="bdbfc022-40bf-46ad-89cd-0fc987cb3c84")
+        with self.journal(json.dumps(done).encode()):
+            for flags in ({"boot_mode": "dual_boot"},
+                          {"boot_mode": "single_boot", "one_shot_initramfs": True},
+                          dict(missed, missedInitramfsBoots=1),
+                          dict(missed, missedInitramfsBoots=1, one_shot_initramfs=False,
+                               initramfsFallback="root-too-large"),
+                          dict(missed, missedInitramfsBoots=2, migrationBackend="userland"),
+                          {"boot_mode": "single_boot", "initramfsFallback": "root-too-large"},
+                          {"boot_mode": "single_boot", "one_shot_initramfs": False,
+                           "initramfsFallback": "root-unsupported"}):
+                self.write(wd.RECORD, json.dumps(dict(old, **flags)))
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0)
+            for body in ("{", "[]", " " * 65537, '{"schema": 1,' + self.raw[1:],
+                         *(json.dumps(dict(old, **change)) for change in (
+                            {"schema": True}, {"phase": "claiming"}, {"one_shot_initramfs": 1},
+                            {"removedPartitionUUID": self.ESP}, {"removedAt": "stale"},
+                            {"freeSize": float(old["freeSize"])}, {"pendingVerify": {}},
+                            {"boot_mode": "other"}, {"initramfsFallback": True},
+                            {"boot_mode": "dual_boot", "one_shot_initramfs": True},
+                            {"boot_mode": "single_boot", "one_shot_initramfs": True,
+                             "initramfsFallback": "layout-not-supported"},
+                            {"boot_mode": "single_boot", "one_shot_initramfs": None,
+                             "initramfsFallback": "root-unsupported"},
+                            {"migrationBackend": "userland"}, dict(missed, missedInitramfsBoots=True),
+                            dict(missed, missedInitramfsBoots=2), dict(missed, missedInitramfsBoots=4),
+                            dict(missed, missedInitramfsBoots=2, migrationBackend="other")))):
+                with self.subTest(prefix=body[:40]):
+                    self.write(wd.RECORD, body)
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertFalse(os.path.exists(self.saved))
+
+    def test_retirement_after_a_fresh_macos_keeps_it_and_allows_a_separate_regrow(self):
+        done = self.retirement_fixture()
+        gpt = self.gpt
+        # Recovery's original gap is on the left. The Linux root already
+        # had a different 2 GiB gap before System Recovery.
+        gpt["parts"][-2]["size"] -= 2 * GIB
+        done["kept"][-2]["size"] -= 2 * GIB
+        node = os.path.join(self.esp, "new-macos")
+        with open(node, "wb") as f:
+            f.write(fx.container(fx.MAC_VOLUMES))
+        new = {"node": node, "type": wd.APFS, "start": GIB + MIB, "size": 79 * GIB,
+               "uuid": self.ESP[:-1] + "8"}
+        gpt["parts"].insert(1, new)
+        self.layout.update(self.classify(gpt, self.chosen))
+        self.assertEqual(self.layout["macos"]["uuid"], new["uuid"])
+        device = os.path.realpath(gpt["parts"][-2]["node"])
+        # Use the actual regrow planner with the encrypted mapping's lower
+        # partition as the root, without ever growing a device.
+        with self.journal(json.dumps(done).encode()), \
+                mock.patch.object(ar, "regrow_plan", self.regrow), \
+                mock.patch.object(wd, "root_devices", return_value=[device]), \
+                mock.patch.object(wd, "read_gpt", return_value=gpt), \
+                mock.patch("builtins.input", return_value=self.confirm):
+            self.assertEqual(self.cli("cancel", "--regrow", "--dry-run"), 2)
+            before = json.dumps(gpt)
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+            self.assertIn("already in the old space", self.out.getvalue())
+            self.assertEqual(ar.main(["retire-removal"]), 0, self.err.getvalue())
+            self.assertEqual(self.cli("cancel", "--regrow", "--dry-run"), 0, self.err.getvalue())
+            self.assertIn("Grow test-disk6", self.out.getvalue())
+            self.assertEqual(json.dumps(gpt), before)
+        self.assertEqual(ar.read_small_record(self.saved), self.raw.encode())
+
+    def test_retirement_refuses_anything_else_in_the_gap_or_macos_elsewhere(self):
+        done = self.retirement_fixture()
+        part = {"node": "test-disk8", "type": wd.LINUX, "start": GIB, "size": 79 * GIB,
+                "uuid": self.ESP[:-1] + "8"}
+        self.gpt["parts"].insert(1, part)
+        with self.journal(json.dumps(done).encode()):
+            for kind in (wd.LINUX, wd.APFS, wd.EFI):
+                part["type"] = kind
+                # A generic APFS partition or even another Aurora is not macOS.
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+            part["type"] = wd.APFS
+            self.layout["macos"] = part
+            for start, size in ((0, GIB), (80 * GIB, GIB), (81 * GIB, GIB), (GIB, 81 * GIB)):
+                part.update(start=start, size=size)
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+            part.update(start=GIB, size=79 * GIB, uuid=done["removedPartitionUUID"])
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_refuses_pending_claim_grow_request_or_partial_write(self):
+        self.retirement_fixture()
+        with mock.patch("builtins.input", side_effect=AssertionError("should refuse before confirmation")):
+            for name in (wd.DONE, wd.LUKS_GROW, wd.DONE + ".tmp", wd.RECORD + ".tmp",
+                         wd.LUKS_GROW + ".tmp", ar.REQUEST_DIR + "/request.json",
+                         ar.REQUEST_DIR + "/restore.sh.tmp"):
+                marker = self.write(name, "{}")
+                self.assertEqual(ar.main(["retire-removal"]), 2)
+                os.unlink(marker)
+            self.layout["macos"] = {}
+            self.assertEqual(ar.main(["retire-removal"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_rechecks_under_lock_and_preserves_competing_records(self):
+        done = self.retirement_fixture()
+
+        def answer(prompt):
+            self.write(wd.DONE, "started")
+            return self.confirm
+
+        with self.journal(json.dumps(done).encode()), mock.patch("builtins.input", side_effect=answer):
+            self.assertEqual(ar.main(["retire-removal"]), 2)
+        self.assertIn(wd.DONE, self.err.getvalue())
+        self.assertFalse(os.path.exists(self.saved))
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_never_overwrites_an_unrelated_backup(self):
+        done = self.retirement_fixture()
+        self.write(os.path.relpath(self.saved, self.esp), "other")
+        with self.journal(json.dumps(done).encode()):
+            self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertEqual(ar.read_small_record(self.saved), b"other")
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_retries_an_interruption_after_archiving(self):
+        done = self.retirement_fixture()
+        with self.journal(json.dumps(done).encode()), mock.patch("builtins.input", return_value=self.confirm):
+            with mock.patch.object(os, "unlink", side_effect=OSError("interrupted")):
+                self.assertEqual(ar.main(["retire-removal"]), 2)
+            self.assertEqual(ar.read_small_record(self.saved), self.raw.encode())
+            self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+            with mock.patch.object(os, "fsync", side_effect=OSError("not durable")) as sync:
+                self.assertEqual(ar.main(["retire-removal"]), 2)
+                sync.assert_called_once()
+            self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+            self.assertEqual(ar.main(["retire-removal"]), 0)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(ar.read_small_record(self.saved), self.raw.encode())
+
+    def test_retirement_and_claim_never_share_the_reservation(self):
+        done = self.retirement_fixture()
+        with self.journal(json.dumps(done).encode()), mock.patch("builtins.input", return_value=self.confirm), \
+                wd.reservation_locked(wd.RUN_DIR):
+            self.assertEqual(ar.main(["retire-removal"]), 2)
+            self.assertIn("Another whole-disk operation", self.err.getvalue())
+            with mock.patch.object(wd, "require_enabled"), \
+                    mock.patch.object(wd, "cmd_claim", side_effect=AssertionError("entered claim")):
+                self.assertEqual(wd.main(["--run-dir", wd.RUN_DIR, "claim", "--yes"]), 2)
+        self.assertFalse(os.path.exists(self.saved))
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_no_confirmation_shortcut_or_disk_override(self):
+        self.retirement_fixture()
+        with mock.patch("builtins.input", side_effect=AssertionError("no prompt")):
+            for option in ("--yes", "--replace"):
+                with self.assertRaises(SystemExit) as stopped:
+                    ar.main(["retire-removal", option])
+                self.assertEqual(stopped.exception.code, 2)
+            for override in ("--disk", "--chosen", "--esp", "--root"):
+                self.assertEqual(ar.main([override, "/wrong", "retire-removal"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_preserves_the_reservation_on_a_late_change(self):
+        done = self.retirement_fixture()
+        original = ar.read_small_record
+
+        def change(path, sync=False):
+            data = original(path, sync=sync)
+            if sync and path == self.saved:
+                self.write(wd.LUKS_GROW, "pending")
+            return data
+
+        with self.journal(json.dumps(done).encode()), mock.patch("builtins.input", return_value=self.confirm), \
+                mock.patch.object(ar, "read_small_record", side_effect=change):
+            self.assertEqual(ar.main(["retire-removal"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+        self.assertEqual(ar.read_small_record(self.saved), self.raw.encode())
+
+    def test_retirement_does_not_withdraw_if_saved_copy_disappears(self):
+        done = self.retirement_fixture()
+        original = ar.read_small_record
+
+        def lose(path, sync=False):
+            data = original(path, sync=sync)
+            if sync and path == self.saved:
+                os.unlink(path)
+            return data
+
+        with self.journal(json.dumps(done).encode()), mock.patch("builtins.input", return_value=self.confirm), \
+                mock.patch.object(ar, "read_small_record", side_effect=lose):
+            self.assertEqual(ar.main(["retire-removal"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_recovery_can_be_pending_before_the_efi_record_exists(self):
+        request = self.write(os.path.join(ar.REQUEST_DIR, "request.json"), "keep")
+        with self.journal(json.dumps(dict(self.CLAIM, phase="deleting")).encode()):
+            for args in (("apply", "27", "--yes"), ("apply", "27", "--dry-run"),
+                         ("apply", "27", "--replace", "--yes"), ("cancel", "--regrow")):
+                with self.subTest(args=args):
+                    self.assertEqual(self.cli(*args), 2)
+                    self.assertIn("unfinished macOS removal", self.err.getvalue())
+                    self.assertTrue(os.path.exists(request))
+            self.assertEqual(self.cli("cancel"), 0)
+            self.assertFalse(os.path.exists(request))
+            self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_only_completed_local_journal_allows_a_restore(self):
+        record = dict(self.CLAIM, phase="complete")
+        with self.journal(json.dumps(record).encode()):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+            self.assertEqual(self.cli("cancel", "--regrow", "--dry-run"), 0)
+        for change in ({"espUUID": self.own["uuid"]}, {"installationStoreUUID": self.ESP},
+                       {"phase": "unknown"}, {"schema": True}):
+            with self.subTest(change=change), self.journal(json.dumps(dict(record, **change)).encode()):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        for raw in (b'{}', b'{"phase":"deleting",' + json.dumps(record).encode()[1:], b'\xff'):
+            with self.journal(raw):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        with self.journal(b" " * 65537) as read:
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+            read.assert_not_called()
+
+    def test_unreadable_checkpoint_cannot_establish_absence(self):
+        # The block-zero tree has no journal. A later checkpoint may have one.
+        image = fx.container(fx.STUB_VOLUMES, empty_system_tree=True)
+        base = len(image) // fx.BS
+        nx = bytearray(image[:fx.BS])
+        struct.pack_into("<Q", nx, 40, base + 1)
+        struct.pack_into("<I", nx, 104, 1)
+        struct.pack_into("<Q", nx, 112, base)
+        with open(self.own["node"], "wb") as f:
+            f.write(fx._seal(nx) + image[fx.BS:] + bytes(fx.BS))
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+        pread = os.pread
+        for short in (True, False):
+            def read(fd, length, offset):
+                if offset == base * fx.BS:
+                    if short:
+                        return b""
+                    raise OSError("checkpoint read failed")
+                return pread(fd, length, offset)
+
+            with self.subTest(short=short), mock.patch.object(os, "pread", read):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+                self.assertEqual(self.cli("cancel", "--regrow"), 2)
+                self.assertEqual(self.cli("cancel"), 0)
+                self.assertNotIn("--regrow", self.out.getvalue())
+
+    def test_completed_removal_has_an_original_extent_and_the_partition_is_gone(self):
+        done = dict(self.CLAIM, phase="complete")
+        for change in ({"removedOffset": False}, {"removedSize": -4096},
+                       {"removedSize": 1}, {"freeSize": 60 * GIB}, {"freeSize": 120 * GIB},
+                       {"freeOffset": 2 * GIB}, {"removedContainerUUID": "invalid"}):
+            with self.subTest(change=change), self.journal(json.dumps(dict(done, **change)).encode()):
+                self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+                self.assertEqual(self.cli("cancel", "--regrow"), 2)
+        self.parts.insert(1, {"uuid": done["removedPartitionUUID"], "start": GIB, "size": 79 * GIB})
+        with self.journal(json.dumps(done).encode()):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+
+    def test_only_missing_paths_mean_no_journal(self):
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 0)
+        with mock.patch.object(apfs_ro.Volume, "resolve", side_effect=apfs_ro.ApfsError("read failed")):
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        with self.journal(b"{}") as read:
+            read.side_effect = OSError
+            self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+        self.chosen["group"] = self.ESP
+        self.assertEqual(self.cli("apply", "27", "--dry-run"), 2)
+
+
 class ServerErrors(unittest.TestCase):
     def test_bad_catalog_and_dist_are_refusals(self):
         with self.assertRaisesRegex(ar.Refusal, "isn't a property list"):
@@ -1076,6 +1661,17 @@ class ServerErrors(unittest.TestCase):
         self.addCleanup(setattr, R, "HTTPFile", saved)
         with self.assertRaisesRegex(ar.Refusal, "Couldn't check the installer.*RemoteError"):
             ar.check_manifest(SMALL, "J314sAP")
+
+    def test_cut_off_catalog_is_a_refusal(self):
+        import http.client
+        from unittest import mock
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"part", 10)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(ar.urllib.request, "urlopen", return_value=reply):
+            with self.assertRaisesRegex(ar.Refusal, r"(?s)Couldn't read Apple's Software Update catalog.*IncompleteRead"):
+                ar.load_catalog(refresh=True, cache=td)
 
 
 class Cli(unittest.TestCase):
