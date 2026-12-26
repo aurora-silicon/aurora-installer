@@ -70,7 +70,9 @@ struct RecoveryPrimaryAction: Equatable {
         isEnabled: wait == nil && inputs.accountFormValid, wait: wait)
     case .complete:
       return RecoveryPrimaryAction(
-        title: inputs.offersAccount ? "Create Recovery Account" : "Restart",
+        title: inputs.offersAccount
+          ? (inputs.accountAlreadyStarted ? "Finish Recovery Account" : "Create Recovery Account")
+          : "Restart",
         isEnabled: wait == nil, wait: wait)
     }
   }
