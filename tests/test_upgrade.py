@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Host unit tests for tools/upgrade/aurora-upgrade."""
+import errno
 import fcntl
 import hashlib
 import importlib.machinery
@@ -1208,10 +1209,11 @@ class FlowTests(unittest.TestCase):
             with self.subTest(board=board), tempfile.TemporaryDirectory() as tmp:
                 env = FakeEnv(tmp)
                 env.compatible.write_bytes(f"apple,{board}\0".encode())
-                self.assertEqual(self._run(env, ["--ipsw", "local.ipsw"])[0], 0)
+                with mock.patch.object(UG, "retain_local_media", return_value=mock.Mock(fileno=lambda: 42)):
+                    self.assertEqual(self._run(env, ["--ipsw", "local.ipsw"])[0], 0)
                 for cmd in env.stub_calls:
                     if cmd[1] in ("check-firmware", "update-firmware"):
-                        self.assertEqual(cmd[-4:], ["--build", build, "--ipsw", "local.ipsw"])
+                        self.assertEqual(cmd[-4:], ["--build", build, "--ipsw", "/proc/self/fd/42"])
                 env.compatible.unlink()
                 self.assertEqual(self._run(env, ["--cancel"])[0], 0)
 
@@ -1233,7 +1235,15 @@ class FlowTests(unittest.TestCase):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
                 env = FakeEnv(tmp)
                 opts = ["--ipsw", "local restore.ipsw", "--basesystem", "local image.dmg"]
-                self.assertEqual(self._run(env, [*flags, *opts])[0], 0)
+                with mock.patch.object(UG, "retain_local_media", side_effect=[
+                    mock.Mock(fileno=lambda: 42), mock.Mock(fileno=lambda: 43),
+                ]) as retain:
+                    self.assertEqual(self._run(env, [*flags, *opts])[0], 0)
+                if "--check" in flags:
+                    retain.assert_not_called()
+                else:
+                    self.assertEqual([call.args[0] for call in retain.call_args_list], opts[1::2])
+                    opts = ["--ipsw", "/proc/self/fd/42", "--basesystem", "/proc/self/fd/43"]
                 calls = [c for c in env.stub_calls if c[1] in ("check-firmware", "update-firmware")]
                 expected = ["update-firmware"] if "--check" in flags else ["check-firmware", "update-firmware"]
                 self.assertEqual([c[1] for c in calls], expected)
@@ -1245,6 +1255,85 @@ class FlowTests(unittest.TestCase):
                     env.stub_calls.clear()
                     self.assertEqual(self._run(env, ["--cancel"])[0], 0)
                     self.assertFalse(any(c[1] == "check-firmware" for c in env.stub_calls))
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "Linux descriptor paths")
+    def test_local_media_reaches_both_helpers_unchanged_across_confirmation(self):
+        for mode in ("installed", "armed", "growth"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                if mode == "growth":
+                    env, _, _ = self.cramped_stub(tmp)
+                    args = ["--grow-stub", "--grow-target-mb", "4096"]
+                else:
+                    env = FakeEnv(tmp, inspect_text=sample_inspect(state=mode))
+                    args = []
+                ipsw, base = env.tmp / "local restore.ipsw", env.tmp / "local.dmg"
+                ipsw.write_bytes(b"restore")
+                base.write_bytes(b"recovery")
+                run = env.fake_run
+                observed = []
+
+                def read_inputs(cmd, **kw):
+                    if cmd[1] in ("check-firmware", "update-firmware"):
+                        inputs = [cmd[cmd.index(arg) + 1] for arg in ("--ipsw", "--basesystem")]
+                        child = real_subprocess_run(["cat", *inputs], capture_output=True, check=True,
+                                                    pass_fds=kw["pass_fds"])
+                        observed.append((cmd[1], child.stdout))
+                    return run(cmd, **kw)
+
+                def replace_inputs(upgrade):
+                    replacement = env.tmp / "other"
+                    replacement.write_bytes(b"changed")
+                    replacement.replace(ipsw)
+                    base.write_bytes(b"modified")
+
+                env.fake_run = read_inputs
+                force_copy = mock.patch.object(UG.fcntl, "ioctl", side_effect=OSError(errno.EXDEV, "cross-device"))
+                with (mock.patch.object(UG.Upgrade, "confirm", replace_inputs),
+                      force_copy if mode == "growth" else nullcontext()):
+                    self.assertEqual(self._run(env, [*args, "--ipsw", str(ipsw), "--basesystem", str(base)])[0], 0)
+                self.assertEqual(observed, [("check-firmware", b"restorerecovery"),
+                                            ("update-firmware", b"restorerecovery")])
+                self.assertEqual(ipsw.read_bytes(), b"changed")
+                self.assertEqual(base.read_bytes(), b"modified")
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "Linux descriptor paths")
+    def test_failed_media_check_closes_the_private_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, stub_rcs={"check-firmware": 1})
+            source = env.tmp / "source.ipsw"
+            source.write_bytes(b"original")
+            with self.assertRaisesRegex(UG.Stop, "Could not verify"):
+                self._run(env, ["--ipsw", str(source)])
+            command = next(cmd for cmd in env.stub_calls if cmd[1] == "check-firmware")
+            self.assertFalse(Path(command[command.index("--ipsw") + 1]).exists())
+            self.assertTrue(source.exists())
+            self.assertFalse(env.backup_dir.exists())
+
+    def test_local_media_copy_refuses_insufficient_space_before_the_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            source = env.tmp / "local.ipsw"
+            source.write_bytes(b"restore")
+            with (mock.patch.object(UG.fcntl, "ioctl", side_effect=OSError(errno.EXDEV, "cross-device")),
+                  mock.patch.object(UG.os, "fstatvfs", create=True, return_value=mock.Mock(f_bavail=0, f_frsize=4096)),
+                  mock.patch.object(UG.Upgrade, "confirm") as confirm):
+                with self.assertRaisesRegex(UG.Stop, "local.ipsw.*not enough space"):
+                    self._run(env, ["--ipsw", str(source)])
+                confirm.assert_not_called()
+            self.assertFalse(env.events)
+            self.assertFalse(env.backup_dir.exists())
+
+    def test_https_restore_stays_remote_and_bad_local_input_blocks_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            url = "https://example.org/restore.ipsw"
+            with self.assertRaisesRegex(UG.Stop, "Cannot retain local restore file"):
+                self._run(env, ["--ipsw", url, "--basesystem", str(env.tmp / "missing.dmg")])
+            self.assertFalse(env.events)
+            self.assertFalse(env.backup_dir.exists())
+            self.assertEqual(self._run(env, ["--ipsw", url])[0], 0)
+            calls = [cmd for cmd in env.stub_calls if "--ipsw" in cmd]
+            self.assertEqual([cmd[cmd.index("--ipsw") + 1] for cmd in calls], [url, url])
 
     def test_check_refuses_below_system_fw_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
