@@ -39,5 +39,6 @@ compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
 compile_run recovery-disk-token Sources/Account/RecoveryDiskToken.swift Tests/RecoveryDiskTokenCheck.swift
 compile_run macos-removal Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
+compile_run restart-countdown Sources/RecoveryRestartCountdown.swift Tests/RecoveryRestartCountdownCheck.swift
 compile_run timing Sources/RecoveryTiming.swift Tests/RecoveryTimingCheck.swift
 compile_run distribution-logo Sources/DistributionLogo.swift Tests/DistributionLogoCheck.swift

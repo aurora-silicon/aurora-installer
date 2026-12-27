@@ -97,10 +97,12 @@ final class RecoveryTiming {
   }
 
   /// Opens a phase that another call finishes, such as a wait for the person.
-  func begin(_ phase: String) {
+  /// With `keepOpen`, a phase that is already open keeps its earlier start.
+  func begin(_ phase: String, keepOpen: Bool = false) {
+    let name = Self.clean(phase)
     let now = clock()
     lock.lock()
-    open[Self.clean(phase)] = now
+    if !keepOpen || open[name] == nil { open[name] = now }
     lock.unlock()
   }
 

@@ -462,12 +462,16 @@ public enum RecoveryAccountInstaller {
   }
 
   public static func pairedDataUUID(systemUUID: String, groupUUID: String) throws -> String {
-    guard UUID(uuidString: systemUUID) != nil, UUID(uuidString: groupUUID) != nil,
-      (try AccountNativeCommand.disk(systemUUID)["VolumeUUID"] as? String)?.uppercased()
-        == systemUUID,
-      (try AccountNativeCommand.disk(systemUUID)["APFSVolumeGroupID"] as? String)?.uppercased()
-        == groupUUID
-    else { throw AccountSetupFailure("The System volume does not match its recorded APFS group.") }
+    let mismatch = AccountSetupFailure(
+      "The System volume does not match its recorded APFS group.")
+    guard UUID(uuidString: systemUUID) != nil, UUID(uuidString: groupUUID) != nil else {
+      throw mismatch
+    }
+    // One reading for both fields; each `diskutil info` takes about 0.1 s.
+    let system = try AccountNativeCommand.disk(systemUUID)
+    guard (system["VolumeUUID"] as? String)?.uppercased() == systemUUID,
+      (system["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    else { throw mismatch }
     let bytes = try AccountNativeCommand.checked("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
     guard
       let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)

@@ -45,6 +45,8 @@
     precondition(resolve(complete).wait == .restarting && !resolve(complete).isEnabled)
     complete = Inputs(stage: .complete, offersAccount: true)
     precondition(resolve(complete).title == "Create Recovery Account")
+    complete = Inputs(stage: .complete, countingDown: true)
+    precondition(resolve(complete) == .init(title: "Restart Now", isEnabled: true, wait: nil))
 
     // Every wait has something to tell VoiceOver.
     for wait in [RecoveryWait.verifying, .preparing, .creatingAccount, .restarting] {
