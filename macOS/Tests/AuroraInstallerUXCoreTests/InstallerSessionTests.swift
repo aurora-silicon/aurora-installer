@@ -2519,6 +2519,42 @@
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
     }
 
+    func testMeteredDownloadWithoutHelperHandoffStaysOnPlanUntilVerified() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.supportsParallelPayloadDownload = false
+      environment.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
+      let gate = OperationGate()
+      environment.prefetchGate = gate
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await gate.waitUntilEntered()
+      await waitUntil { session.canApproveMeteredPrefetch }
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+      XCTAssertEqual(environment.prefetchApproveMeteredCount, 0)
+
+      session.approveMeteredPrefetch()
+      XCTAssertEqual(environment.prefetchApproveMeteredCount, 1)
+      environment.emitPrefetchState(.downloading(completed: 1, total: 4096, metered: true))
+      await waitUntil { session.prefetchState == environment.payloadPrefetchState }
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+      environment.emitPrefetchState(.verifying)
+      await waitUntil { session.prefetchState == .verifying }
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertFalse(session.canStartInstallation)
+
+      await gate.release()
+      await waitUntil { session.prefetchState == .verified }
+      XCTAssertTrue(session.canStartInstallation)
+      session.presentInstallCredentials()
+      XCTAssertNotNil(session.credentialSheet.context)
+    }
+
     func testParallelPayloadDownloadAllowsFreshInstallWhileDownloadingWithoutWaiting()
       async throws
     {

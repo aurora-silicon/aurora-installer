@@ -469,9 +469,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   var supportsParallelPayloadDownload: Bool {
-    guard let payload = lock.withLock({ plannedPayload }) else { return false }
-    return VerifiedArtifactStager().requiresNetwork(for: payload.artifact)
+    Self.canDeferPayload(
+      lock.withLock { plannedPayload?.artifact }, inRecovery: AuroraRecoveryInstall.isActive)
   }
+
+  // Recovery cannot hand off a partial download. Keep the plan, including
+  // the metered download prompt, on screen until the payload is verified.
+  static func canDeferPayload(_ payload: PinnedInstallerArtifact?, inRecovery: Bool) -> Bool {
+    guard !inRecovery, let payload else { return false }
+    return VerifiedArtifactStager().requiresNetwork(for: payload)
+  }
+
   // MARK: Fail-closed gates
 
   var installationBlocked: Bool {
