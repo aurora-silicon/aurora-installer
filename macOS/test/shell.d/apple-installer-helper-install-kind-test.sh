@@ -91,7 +91,7 @@ plistlib.dump({
     "MachServices": {sys.argv[2]: True},
     "UserName": "root",
     "EnvironmentVariables": {
-        "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic",
+        "AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic",
         sys.argv[3]: "SMJobBless",
     },
 }, open(sys.argv[1], "wb"))
@@ -100,7 +100,7 @@ PY
   fail "derive-daemon-plist derives the package's job"
 derived=$(env_of "$test_tmp/package.plist")
 ! grep -Fq "$marker" <<<"$derived" || fail "a package's job never marks an SMJobBless install" "$derived"
-grep -Fq OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT <<<"$derived" ||
+grep -Fq AURORA_CLIENT_CODE_SIGNING_REQUIREMENT <<<"$derived" ||
   fail "a package's job keeps its client requirement" "$derived"
 for builder in "$ROOT/Packaging/build-developer-pkg.sh" \
   "$ROOT/Packaging/private-test/build-review-pkg.sh" "$ROOT/Packaging/private-test/build-tester-pkg.sh"; do

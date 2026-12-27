@@ -437,6 +437,15 @@
         NativeRecoveryTemplate.requirement(environment: [
           "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": pin
         ]), pin)
+      XCTAssertEqual(
+        NativeRecoveryTemplate.requirement(environment: [
+          "AURORA_RECOVERY_TEMPLATE_REQUIREMENT": pin
+        ]), pin)
+      XCTAssertNil(
+        NativeRecoveryTemplate.requirement(environment: [
+          "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT": pin,
+          "AURORA_RECOVERY_TEMPLATE_REQUIREMENT": "invalid",
+        ]))
       let client =
         "anchor apple generic and identifier \"\(InstallerProductIdentity.appIdentifier)\" and certificate leaf[subject.OU] = \"ABCDE12345\""
       let requirement = NativeRecoveryTemplate.requirement(environment: [

@@ -39,10 +39,8 @@
     static let archiveFileName = "native-recovery.json"
     static let stagingDirectoryPrefix = "native-recovery-"
     static let maximumArchiveBytes: UInt64 = 64 << 20
-    /// The helper's launchd environment names the bundled template's code
-    /// hash here. Earlier packages installed launchd jobs that carry this
-    /// exact name, so it stays as it is.
-    static let requirementEnvironmentVariable = "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT"
+    static let legacyRequirement = "OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT"
+    static let requirementEnvironmentVariable = "AURORA_RECOVERY_TEMPLATE_REQUIREMENT"
 
     static func bundledURL() -> URL {
       Bundle.main.bundleURL.appendingPathComponent(
@@ -365,12 +363,15 @@
     }
 
     static func requirement(environment: [String: String]) -> String? {
-      if let pinned = environment[requirementEnvironmentVariable] {
+      let current = environment[requirementEnvironmentVariable]
+      let legacy = environment[legacyRequirement]
+      guard current == nil || legacy == nil else { return nil }
+      if let pinned = current ?? legacy {
         return pinned.range(
           of: "\\Acdhash H\"[0-9a-f]{40}(?:[0-9a-f]{24})?\"\\z", options: .regularExpression) != nil
           ? pinned : nil
       }
-      guard let client = environment[InstallerProductIdentity.clientRequirementEnvironmentVariable],
+      guard let client = InstallerProductIdentity.clientRequirement(in: environment),
         let team = teamIdentifier(in: client)
       else { return nil }
       return "anchor apple generic and identifier \"org.aurorasilicon.recovery.recovery\""

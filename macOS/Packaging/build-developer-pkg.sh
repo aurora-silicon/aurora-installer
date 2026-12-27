@@ -27,14 +27,15 @@ plist="$work/root/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 # The root daemon runs the helper's copy in /Library/PrivilegedHelperTools.
 "$directory/pkg/derive-daemon-plist" "$staged_app" "$plist" \
   "$work/root/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER" >/dev/null
-requirement="$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist")"
+client_key=$(python3 "$directory/pkg/client-requirement-key.py" "$plist")
+requirement="$(/usr/bin/plutil -extract "EnvironmentVariables.$client_key" raw -o - "$plist")"
 [[ $requirement == "never" ]] \
   || fail "developer app must deny clients until its package installs an exact requirement"
 # This plist is outside the signed app. Embedding the app's own cdhash in its
 # resources would change that hash and create a signing dependency cycle.
 requirement=$(installer_code_requirement "$staged_app" "$INSTALLER_APP_IDENTIFIER") \
   || fail "cannot determine the exact signed app identity"
-/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+/usr/bin/plutil -replace "EnvironmentVariables.$client_key" \
   -string "$requirement" "$plist"
 /usr/bin/codesign --verify --strict -R="$requirement" "$staged_app"
 chmod 0644 "$plist"

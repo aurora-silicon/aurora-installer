@@ -13,7 +13,7 @@
   </dict>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT</key>
+    <key>AURORA_CLIENT_CODE_SIGNING_REQUIREMENT</key>
     <string>REPLACED_DURING_PACKAGING</string>
   </dict>
   <key>UserName</key>

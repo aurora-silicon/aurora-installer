@@ -14,7 +14,34 @@
         RestoreImageHelper.identifier.hasPrefix(InstallerProductIdentity.appIdentifier + "."))
       XCTAssertEqual(
         RestoreImageHelper.bundledURL(in: URL(fileURLWithPath: "/Applications/X.app")).path,
-        "/Applications/X.app/Contents/Helpers/omarchy-restore-image")
+        "/Applications/X.app/Contents/Helpers/aurora-restore-image")
+    }
+
+    func testEarlierLaunchJobsAndDecoderNamesRemainReadable() throws {
+      let client = "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT"
+      XCTAssertEqual(InstallerProductIdentity.clientRequirement(in: [client: "old"]), "old")
+      XCTAssertNil(
+        InstallerProductIdentity.clientRequirement(in: [
+          client: "old", "AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": "new",
+        ]))
+      let pin = RestoreImageHelper.developerIDRequirement(team: team)
+      let old = "OMARCHY_RESTORE_IMAGE_REQUIREMENT"
+      XCTAssertEqual(RestoreImageHelper.requirement(environment: [old: pin]), pin)
+      XCTAssertNil(
+        RestoreImageHelper.requirement(environment: [
+          old: pin, "AURORA_RESTORE_IMAGE_REQUIREMENT": "invalid",
+        ]))
+      let fm = FileManager.default
+      let app = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? fm.removeItem(at: app) }
+      let helpers = app.appendingPathComponent("Contents/Helpers")
+      try fm.createDirectory(at: helpers, withIntermediateDirectories: true)
+      let legacy = helpers.appendingPathComponent("omarchy-restore-image")
+      try Data().write(to: legacy)
+      XCTAssertEqual(RestoreImageHelper.bundledURL(in: app), legacy)
+      let current = helpers.appendingPathComponent("aurora-restore-image")
+      try Data().write(to: current)
+      XCTAssertEqual(RestoreImageHelper.bundledURL(in: app), current)
     }
 
     func testADeveloperIDClientImpliesTheSameTeamForTheDecoder() {

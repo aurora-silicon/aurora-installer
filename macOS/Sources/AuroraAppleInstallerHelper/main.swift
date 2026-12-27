@@ -45,9 +45,8 @@ do {
     throw HelperBootstrapError.rootRequired
   }
   guard
-    let clientRequirement = ProcessInfo.processInfo.environment[
-      InstallerProductIdentity.clientRequirementEnvironmentVariable
-    ], !clientRequirement.isEmpty
+    let clientRequirement = InstallerProductIdentity.clientRequirement(
+      in: ProcessInfo.processInfo.environment), !clientRequirement.isEmpty
   else {
     throw HelperBootstrapError.missingClientRequirement
   }

@@ -9,15 +9,15 @@
   "sources": [
     {
       "path": "Package.swift",
-      "sha256": "ba1323a131a50a5f9ed8277945925e0c7e7d06fb061aa0b995f2bd5a442a25ab"
+      "sha256": "56decc43e940e21d3f6516f23539af7ec79c4a89398adc2b522757bbdc56b5fa"
     },
     {
       "path": "build.sh",
-      "sha256": "de28517738c69512dc066699ea24ea040b0e020f26204a847f6077b8a767f823"
+      "sha256": "5009436fa36c0ff255d10ee207a1fc5d8dc8d14849c9824b109b82201ee8afa6"
     },
     {
       "path": "Sources/RestoreImageCLI/CLI.swift",
-      "sha256": "7cc39d3c2f0578354a8a94fe51b35d8be364551879486893e5c2ebc5cd00fbb7"
+      "sha256": "13e6199284d85e9931c9f0d3ab94d3616a4f6027d1c4dde6a6f8c139741d6ef0"
     },
     {
       "path": "Sources/RestoreImageCore/Archive.swift",
@@ -45,9 +45,9 @@
     },
     {
       "path": "Sources/RestoreImageCore/WorkDirectory.swift",
-      "sha256": "45008e07ab13a7c03959aae7ed6ff49d4fc5068a63760f78c1de9dc8a810c6b8"
+      "sha256": "9155e3a7bad6bbc21103dcc9dad01cea9f8045d65fc4df17de63f938a40c6d91"
     }
   ],
-  "binary_sha256": "f443d4c4477b9d80800390d2398655c64406022754d4ab34cea577a8ffa0b64c",
-  "binary_size": 470648
+  "binary_sha256": "b46fb06959aec0eb52f686b2beae93dac3150ad75c879275902434d30811f511",
+  "binary_size": 471016
 }

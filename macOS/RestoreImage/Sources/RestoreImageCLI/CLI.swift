@@ -15,7 +15,7 @@ import RestoreImageCore
         || (args.count == 4 && ["firmware-ranges", "verify-stage1"].contains(args[0]))
     else {
       FileHandle.standardError.write(
-        Data("usage: omarchy-restore-image INPUT_AEA INPUT_SHA256 OUTPUT_DMG\n".utf8))
+        Data("usage: aurora-restore-image INPUT_AEA INPUT_SHA256 OUTPUT_DMG\n".utf8))
       exit(64)
     }
     let task = Task {
@@ -46,7 +46,7 @@ import RestoreImageCore
     }
     do { try await task.value } catch {
       FileHandle.standardError.write(
-        Data("omarchy-restore-image: \(error.localizedDescription)\n".utf8))
+        Data("aurora-restore-image: \(error.localizedDescription)\n".utf8))
       exit((error as? RestoreFailure)?.fallback == true ? 75 : 1)
     }
   }

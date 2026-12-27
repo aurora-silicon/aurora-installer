@@ -463,20 +463,27 @@ print(json.loads(base64.b64decode(d["catalog"]))["sequence"])
 pass "promoting rc does not disturb stable"
 
 # --- the app zip publishes to an immutable key and the channel -------------
-# make_app_zip OUT [FILLER BYTES] [EXTRA TOP-LEVEL ENTRY] [VERSION] [BUILD] [DECLARES HELPER 1/0]
+# make_app_zip OUT [FILLER BYTES] [EXTRA TOP-LEVEL ENTRY] [VERSION] [BUILD] [DECLARES HELPER 1/0] [CLIENT KEYS]
 make_app_zip() {
   python3 - "$1" "$INSTALLER_APP_NAME.app" "${2:-4096}" "${3:-}" "${4:-2.0.0}" "${5:-1}" \
-    "${6:-1}" "$INSTALLER_HELPER_IDENTIFIER" "$INSTALLER_APP_IDENTIFIER" "$INSTALLER_TEAM_ID" <<'PY'
+    "${6:-1}" "$INSTALLER_HELPER_IDENTIFIER" "$INSTALLER_APP_IDENTIFIER" "$INSTALLER_TEAM_ID" "${7:-current}" <<'PY'
 import plistlib, sys, zipfile
-out, app, filler, extra, version, build, declares, helper, app_id, team = sys.argv[1:11]
+out, app, filler, extra, version, build, declares, helper, app_id, team, keys = sys.argv[1:]
 helper_req = f'anchor apple generic and identifier "{helper}" and certificate leaf[subject.OU] = "{team}"'
 app_req = f'anchor apple generic and identifier "{app_id}" and certificate leaf[subject.OU] = "{team}"'
 info = {"CFBundleShortVersionString": version, "CFBundleVersion": build}
 if declares == "1":
     info["SMPrivilegedExecutables"] = {helper: helper_req}
 helper_info = {"CFBundleIdentifier": helper, "CFBundleVersion": build, "SMAuthorizedClients": [app_req]}
-job = {"Label": helper, "MachServices": {helper: True},
-       "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": app_req}}
+current = "AURORA_CLIENT_CODE_SIGNING_REQUIREMENT"
+legacy = "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT"
+environment = {
+    "current": {current: app_req},
+    "legacy": {legacy: app_req},
+    "mixed": {current: app_req, legacy: app_req},
+    "wrong": {legacy: "never"},
+}[keys]
+job = {"Label": helper, "MachServices": {helper: True}, "EnvironmentVariables": environment}
 with zipfile.ZipFile(out, "w") as archive:
     archive.writestr(f"{app}/Contents/Info.plist", plistlib.dumps(info))
     archive.writestr(f"{app}/Contents/MacOS/app", b"\0" * int(filler))
@@ -552,7 +559,9 @@ pass "only a zip of the signed, stapled app is uploaded"
 make_app_zip "$WORK/WrongVersion.zip" 4096 "" 2.0.9 5
 make_app_zip "$WORK/NoHelper.zip" 4096 "" 2.0.2 5 0
 make_app_zip "$WORK/OldBuild.zip" 5000 "" 2.0.2 1
-for case in WrongVersion:2.0.2 NoHelper:2.0.2 OldBuild:2.0.2; do
+make_app_zip "$WORK/MixedKeys.zip" 4096 "" 2.0.2 5 1 mixed
+make_app_zip "$WORK/WrongClient.zip" 4096 "" 2.0.2 5 1 wrong
+for case in WrongVersion:2.0.2 NoHelper:2.0.2 OldBuild:2.0.2 MixedKeys:2.0.2 WrongClient:2.0.2; do
   : >"$CALLS"
   name=${case%%:*} version=${case#*:}
   if AURORA_PUBLISH_ASSUME_YES=installer-v$version "$PUBLISHER" app-publish \
@@ -560,6 +569,10 @@ for case in WrongVersion:2.0.2 NoHelper:2.0.2 OldBuild:2.0.2; do
     fail "a $name zip is refused"
   fi
   grep -q "^aws s3 cp" "$CALLS" && fail "a $name zip uploads nothing"
+done
+for name in MixedKeys WrongClient; do
+  grep -q "does not require this app as its client" "$WORK/$name.log" ||
+    fail "the refusal names the client requirement" "$(cat "$WORK/$name.log")"
 done
 grep -q "version 2.0.9, not 2.0.2" "$WORK/WrongVersion.log" ||
   fail "the refusal names the version" "$(cat "$WORK/WrongVersion.log")"
@@ -697,7 +710,8 @@ pass "an identical zip never skips the metadata check"
 
 # --- a build with a leading zero compares as decimal, not octal
 # (on edge, so the stable and rc checks below are undisturbed)
-make_app_zip "$WORK/Eight.zip" 6050 "" 2.0.4 8
+# The previous zip has a legacy helper job. Its successor uses the current key.
+make_app_zip "$WORK/Eight.zip" 6050 "" 2.0.4 8 1 legacy
 AURORA_PUBLISH_ASSUME_YES=installer-v2.0.4 "$PUBLISHER" app-publish \
   --zip "$WORK/Eight.zip" --version 2.0.4 --to testing >"$WORK/eight.log" 2>&1 ||
   fail "build 8 publishes to edge" "$(cat "$WORK/eight.log")"
@@ -705,7 +719,7 @@ make_app_zip "$WORK/Octal.zip" 6100 "" 2.0.6 09
 AURORA_PUBLISH_ASSUME_YES=installer-v2.0.6 "$PUBLISHER" app-publish \
   --zip "$WORK/Octal.zip" --version 2.0.6 --to testing >"$WORK/octal.log" 2>&1 ||
   fail "build 09 is compared as nine, above eight" "$(cat "$WORK/octal.log")"
-pass "build numbers compare as decimal"
+pass "build numbers compare as decimal across helper key generations"
 
 # --- the helper's pieces must be valid, not just present
 python3 - "$WORK/BadHelper.zip" "$INSTALLER_APP_NAME.app" "$INSTALLER_HELPER_IDENTIFIER" "$INSTALLER_TEAM_ID" <<'PY'

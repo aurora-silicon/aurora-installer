@@ -736,9 +736,14 @@
     }
 
     func testLiveNestedDecoderWorkspaceIsNeverRetired() throws {
+      try checkWorkspace(".omarchy-restore-Ab12Cd")
+      try checkWorkspace(".aurora-restore-Ab12Cd")
+    }
+
+    private func checkWorkspace(_ name: String) throws {
       let directory = try root()
       defer { try? FileManager.default.removeItem(at: directory) }
-      let workspace = directory.appendingPathComponent(".omarchy-restore-Ab12Cd")
+      let workspace = directory.appendingPathComponent(name)
       try FileManager.default.createDirectory(
         at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       let descriptor = open(
