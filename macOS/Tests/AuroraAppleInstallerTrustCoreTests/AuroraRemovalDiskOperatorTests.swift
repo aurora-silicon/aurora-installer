@@ -496,10 +496,12 @@
         says("D01: macOS doesn’t report its startup volume as internal"))
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0"] = ["VirtualOrPhysical": "Virtual"] },
-        says("D08: the details of disk0 don’t match the disk list"))
+        says("D08: VirtualOrPhysical of disk0 is Virtual, not Physical"))
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0s2"] = ["Size": 4096] },
-        says("D11: the details of disk0s2 don’t match the disk list"))
+        says(
+          "D11: Size of disk0s2 is 4096, not "
+            + "\(F.converged().partitions.first { $0.identifier == "disk0s2" }!.size)"))
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
         says("D23: disk0s2 has no DiskUUID"))

@@ -158,14 +158,23 @@
             }
           })
       }
-      guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
-        try string(diskInfo, "DeviceIdentifier") == disk,
-        try number(diskInfo, "Size") == number(entry, "Size"),
-        diskInfo["Internal"] as? Bool == true,
-        diskInfo["WholeDisk"] as? Bool == true,
-        ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
-        diskInfo["Content"] as? String == "GUID_partition_scheme"
-      else { throw unreadable("D08", "the details of \(disk) don’t match the disk list") }
+      guard let diskInfo = try reads.value(diskIndex) as? [String: Any] else {
+        throw unreadable("D10", "\(disk) has no details")
+      }
+      let kind = diskInfo["VirtualOrPhysical"] as? String ?? "missing"
+      try requireMatch(
+        "D08", disk,
+        [
+          ("DeviceIdentifier", string(diskInfo, "DeviceIdentifier", of: disk), disk),
+          (
+            "Size", "\(number(diskInfo, "Size", of: disk))",
+            "\(number(entry, "Size", of: "\(disk) in the disk list"))"
+          ),
+          ("Internal", "\(diskInfo["Internal"] as? Bool == true)", "true"),
+          ("WholeDisk", "\(diskInfo["WholeDisk"] as? Bool == true)", "true"),
+          ("VirtualOrPhysical", kind, kind == "Unknown" ? kind : "Physical"),
+          ("Content", diskInfo["Content"] as? String ?? "missing", "GUID_partition_scheme"),
+        ])
       guard let physical = try reads.value(storeIndex) as? [String: Any],
         try string(physical, "ParentWholeDisk") == disk
       else { throw unreadable("D09", "\(store) isn’t reported as part of \(disk)") }
@@ -176,12 +185,24 @@
         }
         // A BSD name may have been reassigned between list and info.
         let listed = records[index]
-        guard try string(info, "ParentWholeDisk", of: part) == disk,
-          try string(info, "DeviceIdentifier", of: part) == identifiers[index],
-          try uuid(info, "DiskUUID", of: part) == uuid(listed, "DiskUUID", of: part),
-          try string(info, "Content", of: part) == string(listed, "Content", of: part),
-          try number(info, "Size", of: part) == number(listed, "Size", of: part)
-        else { throw unreadable("D11", "the details of \(part) don’t match the disk list") }
+        try requireMatch(
+          "D11", part,
+          [
+            ("ParentWholeDisk", string(info, "ParentWholeDisk", of: part), disk),
+            ("DeviceIdentifier", string(info, "DeviceIdentifier", of: part), part),
+            (
+              "DiskUUID", uuid(info, "DiskUUID", of: part),
+              uuid(listed, "DiskUUID", of: "\(part) in the disk list")
+            ),
+            (
+              "Content", string(info, "Content", of: part),
+              string(listed, "Content", of: "\(part) in the disk list")
+            ),
+            (
+              "Size", "\(number(info, "Size", of: part))",
+              "\(number(listed, "Size", of: "\(part) in the disk list"))"
+            ),
+          ])
         let offset = try number(info, "PartitionMapPartitionOffset", of: part)
         let size = try number(info, "Size", of: part)
         guard size > 0, !offset.addingReportingOverflow(size).overflow else {
@@ -722,6 +743,16 @@
         throw unreadable("D25", "\(subject) has no valid \(key)")
       }
       return result.uint64Value
+    }
+
+    /// Refuses when two answers about one disk or partition differ, naming the
+    /// first field that does and both of its values.
+    private func requireMatch(
+      _ code: String, _ subject: String, _ fields: [(name: String, found: String, listed: String)]
+    ) throws {
+      guard let field = fields.first(where: { $0.found != $0.listed }) else { return }
+      throw unreadable(
+        code, "\(field.name) of \(subject) is \(field.found), not \(field.listed)")
     }
 
     /// A refusal while reading the disk. The code stands for one check, so a
