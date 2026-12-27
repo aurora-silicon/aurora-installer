@@ -848,8 +848,12 @@
       _ code: String, _ subject: String, _ fields: [(name: String, found: String, listed: String)]
     ) throws {
       guard let field = fields.first(where: { $0.found != $0.listed }) else { return }
+      // The first part of an ID tells two of them apart; the page may be posted.
+      let shown = { (value: String) in
+        UUID(uuidString: value) == nil ? value : "\(value.prefix(8))…"
+      }
       throw unreadable(
-        code, "\(field.name) of \(subject) is \(field.found), not \(field.listed)")
+        code, "\(field.name) of \(subject) is \(shown(field.found)), not \(shown(field.listed))")
     }
 
     /// A refusal while reading the disk. The code stands for one check, so a
