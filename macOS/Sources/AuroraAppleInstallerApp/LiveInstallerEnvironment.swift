@@ -1151,6 +1151,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     await helperProbe()
   }
 
+  func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws {
+    try await InstallerHelperSetup.ensureWithSystemDialog(
+      reenablingSwitchedOff: reenablingSwitchedOff)
+  }
+
   func ensureHelper(
     _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
   ) async throws {
@@ -1330,6 +1335,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       journalProgress: journal)
     // A helper the installer package just replaced may still be starting.
     try await client.waitForHelper()
+    // A relaunched app must take over the lease before observing a job.
+    try await InstallerHelperSetup.ensureSessionLease()
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
@@ -1509,9 +1516,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
     }
-    if operation == .startHelperToResume {
-      throw InstallerAppError.approvalUnavailable
-    }
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw NSError(
         domain: "AuroraPrivateTest", code: 1,
@@ -1603,7 +1607,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
-          case .updateBootLoader, .startHelperToResume:
+          case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
             return try await coordinator.retryRecoveryAuthorization(

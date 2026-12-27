@@ -151,6 +151,7 @@
     }
     public func refreshHelperStatus() -> HelperDisplay { helperStatus }
     public func probeHelperStatus() async -> HelperDisplay { helperStatus }
+    public func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws {}
     public func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws {}

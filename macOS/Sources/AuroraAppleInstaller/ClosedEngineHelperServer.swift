@@ -83,6 +83,22 @@
 
     private let lock = NSLock()
     private var phase = Phase.idle
+    private weak var lifecycle: HelperSessionLifecycle?
+
+    func attach(_ lifecycle: HelperSessionLifecycle) {
+      lock.withLock { self.lifecycle = lifecycle }
+    }
+
+    /// A quit can land while a job owns the gate. Notify outside the lock
+    /// so finishing a request can never wait on the retirement gate.
+    private func release(_ matches: (Phase) -> Bool) {
+      let detached = lock.withLock { () -> HelperSessionLifecycle? in
+        guard matches(phase) else { return nil }
+        phase = .idle
+        return lifecycle
+      }
+      detached?.scheduleRetireIfDetached()
+    }
     /// A hold that is neither renewed nor released (a crashed app) stops
     /// blocking work after this long. The holder renews it immediately before
     /// it replaces the helper, so a lapse never lets it replace a working one.
@@ -113,8 +129,9 @@
     }
 
     func endJob() {
-      lock.withLock {
-        if case .working = phase { phase = .idle }
+      release { phase in
+        if case .working = phase { return true }
+        return false
       }
     }
 
@@ -135,10 +152,31 @@
       }
     }
 
+    /// A replacement client can also crash. Wake the detached helper at
+    /// the hold's own deadline, unless a newer hold has superseded it.
+    func watchReplacement(token: String) {
+      let deadline = lock.withLock { () -> ContinuousClock.Instant? in
+        guard lifecycle != nil, case .replacing(let holder, let since) = phase,
+          holder == token
+        else { return nil }
+        return since + .seconds(replacementLapse)
+      }
+      guard let deadline else { return }
+      Task.detached { [weak self] in
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        guard let self else { return }
+        self.release { phase in
+          guard case .replacing(let holder, let since) = phase else { return false }
+          return holder == token && since + .seconds(self.replacementLapse) == deadline
+        }
+      }
+    }
+
     /// Releases the hold, only for the app that holds it.
     func cancelReplacement(token: String) {
-      lock.withLock {
-        if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
+      release { phase in
+        if case .replacing(let holder, _) = phase { return holder == token }
+        return false
       }
     }
 
@@ -165,6 +203,7 @@
     private var activeSessions = Set<UUID>()
     private var hadSession = false
     private var retiring = false
+    private var finishedDuringCheck = false
     private var retireGeneration: UInt64 = 0
     private var pendingRetireTask: Task<Void, Never>?
     private var orphanWatchdogTask: Task<Void, Never>?
@@ -236,6 +275,7 @@
       lock.withLock {
         guard !retiring, activeSessions.isEmpty else { return false }
         retiring = true
+        finishedDuringCheck = false
         retireGeneration &+= 1
         pendingRetireTask?.cancel()
         pendingRetireTask = nil
@@ -246,7 +286,12 @@
     }
 
     func cancelRetirement() {
-      lock.withLock { retiring = false }
+      lock.withLock {
+        retiring = false
+        if finishedDuringCheck && activeSessions.isEmpty {
+          scheduleDisconnectRetireLocked()
+        }
+      }
     }
 
     public func unregister(session id: UUID, scheduleGrace: Bool = true) {
@@ -257,13 +302,17 @@
       }
     }
 
-    /// Schedules an idle retirement check after a background job completes
-    /// work that needs no further helper interaction while no app session is
-    /// connected.
+    /// The last disconnect may already have tried to retire during a job.
+    /// Remember a concurrent finish even if that check has yet to release
+    /// its reservation. A new lease still cancels the pending retirement.
     public func scheduleRetireIfDetached() {
       lock.withLock {
-        guard !retiring, activeSessions.isEmpty else { return }
-        scheduleDisconnectRetireLocked()
+        guard hadSession, activeSessions.isEmpty else { return }
+        if retiring {
+          finishedDuringCheck = true
+        } else {
+          scheduleDisconnectRetireLocked()
+        }
       }
     }
 
@@ -423,6 +472,7 @@
 
     public nonisolated func attachSessionLifecycle(_ lifecycle: HelperSessionLifecycle) {
       lifecycleBox.set(lifecycle)
+      work.attach(lifecycle)
     }
 
     /// Run once when the helper starts, before it accepts a connection:
@@ -951,14 +1001,6 @@
       if let cleanup = jobs.finish(identifier, result: result) {
         try? FileManager.default.removeItem(at: cleanup)
       }
-      // Only a fully installed system lets a detached helper retire on its own;
-      // Recovery handoff and retryable failures wait for the reopened app.
-      if case .success(let (transcript, _)) = result,
-        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(transcript),
-        validated.completion == .installed
-      {
-        lifecycleBox.current?.scheduleRetireIfDetached()
-      }
     }
 
     /// Every attempt reports where its time went in the Installer Log, and
@@ -1285,7 +1327,12 @@
     public func prepareForReplacement(
       token: String, reply: @escaping @Sendable (Bool) -> Void
     ) {
-      reply(!token.isEmpty && server.work.beginReplacement(token: token))
+      guard UUID(uuidString: token) != nil, server.work.beginReplacement(token: token) else {
+        reply(false)
+        return
+      }
+      server.work.watchReplacement(token: token)
+      reply(true)
     }
 
     public func cancelReplacement(token: String, reply: @escaping @Sendable () -> Void) {

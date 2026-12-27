@@ -1364,18 +1364,14 @@
       }
       XCTAssertEqual(stoppedFailure.headline, "The installer helper stopped")
 
-      // Presenting credentials opens startHelperToResume; wrong password reopens in place.
-      session.presentResumeHelperCredentials()
-      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
-      environment.ensureHelperError = EngineXPCSubmissionError.machineOwnerCredentialsRejected
-      await session.submit(try authorization())
-      XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
-      XCTAssertTrue(session.helperResumeAvailable)
+      environment.ensureHelperError = InstallerHelperSetupError.cancelled
+      await session.startHelperToResume()
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertTrue(session.canStartHelperToResume)
       XCTAssertEqual(environment.resumeCount, 0)
 
-      // Valid password starts the helper and loads the saved job with its non-password failure.
-      await session.submit(try authorization())
-      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner"])
+      await session.startHelperToResume()
+      XCTAssertEqual(environment.calls, ["dialog", "dialog"])
       XCTAssertEqual(environment.resumeCount, 1)
       XCTAssertFalse(session.helperResumeAvailable)
       XCTAssertNil(session.credentialSheet.context)
@@ -1401,10 +1397,9 @@
       await session.inspect()
 
       XCTAssertTrue(session.canStartHelperToResume)
-      session.presentResumeHelperCredentials()
-      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
-      await session.submit(try authorization())
-      XCTAssertEqual(environment.calls, ["ensureHelper:owner"])
+      await session.startHelperToResume()
+      XCTAssertEqual(environment.calls, ["dialog"])
+      XCTAssertNil(session.credentialSheet.context)
       XCTAssertEqual(environment.resumeCount, 1)
     }
 
@@ -1419,13 +1414,11 @@
 
       XCTAssertEqual(environment.resumeCount, 0)
       XCTAssertTrue(session.helperResumeAvailable)
-      session.presentResumeHelperCredentials()
-      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
-      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
-
+      await session.startHelperToResume()
+      XCTAssertEqual(environment.calls, ["dialog:reenable"])
+      XCTAssertEqual(session.credentialSheet.context?.kind, .retryRecoveryAuthorization)
+      XCTAssertEqual(environment.executeCount, 0)
       await session.submit(try authorization())
-      XCTAssertEqual(
-        environment.calls, ["ensureHelper:owner:reenable", "ensureHelper:owner", "execute"])
       XCTAssertEqual(environment.resumeCount, 1)
       XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
     }
@@ -1437,15 +1430,15 @@
       environment.pendingRecoveryRetry = true
       let session = InstallerSession(environment: environment)
       await session.inspect()
-      session.presentResumeHelperCredentials()
+      await session.startHelperToResume()
       return session
     }
 
-    func testThePasswordThatStartsTheHelperAlsoFinishesTheSavedJob() async throws {
+    func testOnlyTheSavedOwnerStepAsksForAPassword() async throws {
       let environment = MockInstallerEnvironment()
       let session = await pausedSession(environment)
       await session.submit(try authorization())
-      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner", "execute"])
+      XCTAssertEqual(environment.calls, ["dialog", "ensureHelper:owner", "execute"])
       XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
       XCTAssertEqual(environment.resumeCount, 1)
       XCTAssertNil(session.credentialSheet.context)
@@ -2737,6 +2730,14 @@
     func probeHelperStatus() async -> HelperDisplay { probedHelper ?? helper }
 
     var onEnsureHelper: (@Sendable () async -> Void)?
+
+    func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws {
+      calls.append(reenablingSwitchedOff ? "dialog:reenable" : "dialog")
+      if let ensureHelperError {
+        self.ensureHelperError = nil
+        throw ensureHelperError
+      }
+    }
 
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool

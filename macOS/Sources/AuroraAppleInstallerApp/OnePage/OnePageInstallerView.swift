@@ -853,7 +853,7 @@ struct OnePageInstallerView: View {
           .keyboardShortcut(.defaultAction)
       } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
-          session.presentResumeHelperCredentials()
+          Task { await session.startHelperToResume() }
         }
         .auroraPrimaryButton()
         .disabled(!session.canStartHelperToResume)

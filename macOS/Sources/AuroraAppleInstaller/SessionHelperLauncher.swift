@@ -68,32 +68,19 @@
       with authorization: MachineOwnerAuthorization,
       confirm: @escaping @Sendable () async -> Bool
     ) async -> InstallerHelperBlessResult {
-      await start(credentials: authorization, allowingDialog: false, confirm: confirm)
+      // An owner password supplied for a disk operation is never a
+      // credential for launchd. Older provisioners fall back to the dialog.
+      .refused
     }
 
     public func blessWithDialog(
       confirm: @escaping @Sendable () async -> Bool
     ) async -> InstallerHelperBlessResult {
-      await start(credentials: nil, allowingDialog: true, confirm: confirm)
-    }
-
-    /// Authorizes (a dialog may take minutes), then confirms, then replaces
-    /// at once, so the confirmation describes the helper that is replaced.
-    private func start(
-      credentials: MachineOwnerAuthorization?,
-      allowingDialog: Bool,
-      confirm: @escaping @Sendable () async -> Bool
-    ) async -> InstallerHelperBlessResult {
       let sessionAuthorization = sessionAuthorization
       let authorized = await Task.detached {
-        if credentials == nil && allowingDialog {
-          return sessionAuthorization.authorize(
-            rights: [Self.modifyDaemonsRight, SessionAuthorization.adminRight],
-            allowingDialog: true)
-        }
-        return LaunchAuthorization.authorize(
-          right: Self.modifyDaemonsRight, credentials: credentials,
-          allowingDialog: allowingDialog)
+        sessionAuthorization.authorize(
+          rights: [Self.modifyDaemonsRight, SessionAuthorization.adminRight],
+          allowingDialog: true)
       }.value
       let rights: LaunchAuthorization
       switch authorized {

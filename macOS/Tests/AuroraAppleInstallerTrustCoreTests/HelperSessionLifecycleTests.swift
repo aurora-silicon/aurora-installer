@@ -323,6 +323,64 @@
       XCTAssertEqual(uninstaller.calls, 1)
     }
 
+    func testDisconnectWhileBusyRetiresWhenTheGateIsReleased() async throws {
+      let uninstaller = SessionRecordingUninstaller()
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: SessionUnusedExecutor(),
+        credentialValidator: SessionAcceptingCredentials(), removalDisks: FakeRemovalDisk(),
+        removalAdminValidator: { _ in }, selfUninstaller: uninstaller)
+      let lifecycle = HelperSessionLifecycle(disconnectGrace: .zero) { [weak service] in
+        guard let service else { return false }
+        return await service.retireIfIdle()
+      }
+      service.attachSessionLifecycle(lifecycle)
+      let id = UUID()
+      XCTAssertTrue(lifecycle.register(session: id))
+      try service.work.beginJob()
+      lifecycle.unregister(session: id, scheduleGrace: false)
+      let busy = await service.retireIfIdle()
+      XCTAssertFalse(busy)
+      XCTAssertEqual(uninstaller.calls, 0)
+      service.work.endJob()
+      for _ in 0..<100 where uninstaller.calls == 0 {
+        try await Task.sleep(for: .milliseconds(15))
+      }
+      XCTAssertEqual(uninstaller.calls, 1)
+    }
+
+    func testCrashedReplacementStopsHoldingTheHelperAtExpiry() async throws {
+      let work = HelperWorkState(replacementLapse: 0.05)
+      let retired = expectation(description: "retirement after replacement expires")
+      let lifecycle = HelperSessionLifecycle(disconnectGrace: .zero) {
+        XCTAssertTrue(work.isIdle)
+        retired.fulfill()
+        return true
+      }
+      work.attach(lifecycle)
+      let id = UUID()
+      XCTAssertTrue(lifecycle.register(session: id))
+      let token = UUID().uuidString
+      XCTAssertTrue(work.beginReplacement(token: token))
+      work.watchReplacement(token: token)
+      lifecycle.unregister(session: id, scheduleGrace: false)
+      await fulfillment(of: [retired], timeout: 2)
+    }
+
+    func testFinishRacingRetirementIsRemembered() async throws {
+      let retired = expectation(description: "retire when the reservation is released")
+      let lifecycle = HelperSessionLifecycle(disconnectGrace: .zero) {
+        retired.fulfill()
+        return true
+      }
+      let id = UUID()
+      XCTAssertTrue(lifecycle.register(session: id))
+      lifecycle.unregister(session: id, scheduleGrace: false)
+      XCTAssertTrue(lifecycle.tryBeginRetirement())
+      lifecycle.scheduleRetireIfDetached()
+      lifecycle.cancelRetirement()
+      await fulfillment(of: [retired], timeout: 2)
+    }
+
     func testOrphanWatchdogRetiresIdleHelperWhenNoSessionAttaches() async throws {
       let uninstaller = SessionRecordingUninstaller()
       let service = ClosedEngineHelperServer(
@@ -395,6 +453,16 @@
         third.holdSession { c.resume(returning: $0) }
       }
       XCTAssertFalse(thirdHeld)
+    }
+
+    func testSessionLauncherNeverUsesAnOwnerPasswordToStartLaunchd() async throws {
+      let launcher = SessionHelperLauncher(helperRequirement: { "unused" })
+      let owner = try MachineOwnerAuthorization(username: "owner", password: Data("test".utf8))
+      let result = await launcher.blessSilently(with: owner) {
+        XCTFail("No launch should be attempted")
+        return false
+      }
+      XCTAssertEqual(result, .refused)
     }
 
     func testSessionAuthorizationResetIsIdempotent() {
