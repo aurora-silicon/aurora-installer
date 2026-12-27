@@ -476,7 +476,7 @@ if declares == "1":
     info["SMPrivilegedExecutables"] = {helper: helper_req}
 helper_info = {"CFBundleIdentifier": helper, "CFBundleVersion": build, "SMAuthorizedClients": [app_req]}
 job = {"Label": helper, "MachServices": {helper: True},
-       "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": app_req}}
+       "EnvironmentVariables": {"AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": app_req}}
 with zipfile.ZipFile(out, "w") as archive:
     archive.writestr(f"{app}/Contents/Info.plist", plistlib.dumps(info))
     archive.writestr(f"{app}/Contents/MacOS/app", b"\0" * int(filler))

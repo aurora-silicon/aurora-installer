@@ -45,7 +45,7 @@ if [[ -n $client_requirement ]]; then
   /usr/bin/plutil -insert MachServices -json "{\"$helper_identifier\":true}" "$launchd"
   /usr/bin/plutil -insert UserName -string root "$launchd"
   /usr/bin/plutil -insert EnvironmentVariables -json "{}" "$launchd"
-  /usr/bin/plutil -insert EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+  /usr/bin/plutil -insert EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT \
     -string "$client_requirement" "$launchd"
   # Only this job, which SMJobBless registers, marks the install kind: the
   # helper removes the package's app only when SMJobBless installed it.

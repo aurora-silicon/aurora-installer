@@ -24,7 +24,7 @@ plistlib.dump({
     "MachServices": {sys.argv[3]: True},
     "UserName": "root",
     "KeepAlive": False,
-    "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic"},
+    "EnvironmentVariables": {"AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic"},
 }, open(sys.argv[1], "wb"))
 PY
 }
@@ -48,7 +48,7 @@ grep -Fq "\"Program\": \"/Library/PrivilegedHelperTools/$helper_id\"" <<<"$deriv
 grep -Fq "\"Label\": \"$helper_id\"" <<<"$derived" || fail "the derived plist keeps the Label"
 grep -Fq "\"$helper_id\": true" <<<"$derived" || fail "the derived plist keeps the Mach service"
 grep -Fq '"UserName": "root"' <<<"$derived" || fail "the derived plist keeps the root UserName"
-grep -Fq 'OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT' <<<"$derived" || fail "the derived plist keeps the client requirement"
+grep -Fq 'AURORA_CLIENT_CODE_SIGNING_REQUIREMENT' <<<"$derived" || fail "the derived plist keeps the client requirement"
 cmp -s "$helper_copy" "$app/Contents/Library/LaunchServices/$helper_id" ||
   fail "the app's helper is copied to the helper output"
 [[ $(stat -c %a "$helper_copy" 2>/dev/null || stat -f %Lp "$helper_copy") == 755 ]] ||

@@ -39,7 +39,7 @@ elif kind == 'shasum':
     print(('wrong' if case == 'plist-hash' else '@PLIST_SHA256@') + '  plist')
 elif kind == 'plutil':
     key = args[1]
-    values = {'Program': os.environ['TEST_HELPER'], 'EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT': 'identifier "%s" and cdhash H"@APP_HASH@"' % os.environ['INSTALLER_APP_IDENTIFIER'], 'Label': os.environ['INSTALLER_HELPER_IDENTIFIER'], 'UserName': 'root'}
+    values = {'Program': os.environ['TEST_HELPER'], 'EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT': 'identifier "%s" and cdhash H"@APP_HASH@"' % os.environ['INSTALLER_APP_IDENTIFIER'], 'Label': os.environ['INSTALLER_HELPER_IDENTIFIER'], 'UserName': 'root'}
     print('wrong' if case == key else values[key])
 elif kind == 'launchctl':
     with open(os.environ['TEST_TRACE'], 'a') as out:
@@ -52,7 +52,7 @@ elif kind == 'launchctl':
     script = work / 'postinstall'
     script.write_text(source)
     trace = work / 'trace'
-    for case in ('ok', 'owner', 'mode', 'signature', 'plist-hash', 'Program', 'EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT', 'Label', 'UserName', 'bootstrap', 'symlink'):
+    for case in ('ok', 'owner', 'mode', 'signature', 'plist-hash', 'Program', 'EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT', 'Label', 'UserName', 'bootstrap', 'symlink'):
         trace.write_text('')
         if case == 'symlink':
             helper.unlink()

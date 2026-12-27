@@ -40,7 +40,7 @@ with (app / "Contents/Info.plist").open("wb") as output:
 with (app / "Contents/Library/LaunchDaemons" / (helper + ".plist")).open("wb") as output:
     plistlib.dump({"Label": helper, "BundleProgram": "Contents/Library/LaunchServices/" + helper,
                    "MachServices": {helper: True}, "UserName": "root",
-                   "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": "never"}}, output)
+                   "EnvironmentVariables": {"AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": "never"}}, output)
 release = app / "Contents/Resources/Release"
 profiles = [distribution + "-" + desktop for distribution in ("fedora", "arch", "nixos")
             for desktop in ("kde", "gnome", "minimal")] + ["omarchy-hyprland"]
@@ -65,7 +65,7 @@ if /usr/bin/plutil -extract SMPrivilegedExecutables raw -o - "$app/Contents/Info
   fail 'ad-hoc app must remain package-only'
 fi
 embedded="$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
-[[ $(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$embedded") == "never" ]] \
+[[ $(/usr/bin/plutil -extract EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$embedded") == "never" ]] \
   || fail 'embedded ad-hoc daemon must deny clients'
 app_requirement=$(installer_code_requirement "$app" "$INSTALLER_APP_IDENTIFIER")
 helper="$app/Contents/Library/LaunchServices/$INSTALLER_HELPER_IDENTIFIER"
@@ -116,7 +116,7 @@ assert len(matches) == 1, matches
 print(matches[0])
 PY
 )
-installed_requirement=$(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist")
+installed_requirement=$(/usr/bin/plutil -extract EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist")
 [[ $(/usr/bin/plutil -extract Program raw -o - "$plist") == "/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER" ]] \
   || fail 'developer daemon does not run the helper from /Library/PrivilegedHelperTools'
 packaged_helper="$(dirname "$(dirname "$plist")")/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER"
@@ -146,7 +146,7 @@ PY
 
 # A signed but permissive old developer bundle is not admitted by the builder.
 /usr/bin/ditto "$app" "$work/Permissive.app"
-/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+/usr/bin/plutil -replace EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT \
   -string "identifier \"$INSTALLER_APP_IDENTIFIER\"" \
   "$work/Permissive.app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 /usr/bin/codesign --force --sign - --timestamp=none --options runtime "$work/Permissive.app"
@@ -180,6 +180,6 @@ private_helper="$(dirname "$(dirname "$private_plist")")/PrivilegedHelperTools/$
   || fail 'private review daemon claims an SMJobBless install'
 /usr/sbin/pkgutil --expand "$work/private-review.pkg" "$work/private-bom"
 "$root/Packaging/pkg/check-helper-bom" "$work/private-bom/Bom" "$INSTALLER_HELPER_IDENTIFIER"
-[[ $(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$private_plist") == "$(installer_code_requirement "$work/Private.app" "$INSTALLER_APP_IDENTIFIER")" ]] \
+[[ $(/usr/bin/plutil -extract EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$private_plist") == "$(installer_code_requirement "$work/Private.app" "$INSTALLER_APP_IDENTIFIER")" ]] \
   || fail 'private review package does not pin the final app cdhash'
 printf 'Developer peer binding: exact app/helper accepted; same-identifier impostors rejected; package-only behavior preserved\n'

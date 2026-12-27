@@ -18,7 +18,7 @@ plist_digest=$(/usr/bin/shasum -a 256 "$plist")
 /usr/bin/codesign --verify --strict -R="$helper_requirement" "$helper"
 /usr/bin/codesign --verify --deep --strict -R="$app_requirement" "$app"
 [[ $(/usr/bin/plutil -extract Program raw -o - "$plist") == "$helper" ]] || exit 1
-[[ $(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist") == "$app_requirement" ]] || exit 1
+[[ $(/usr/bin/plutil -extract EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$plist") == "$app_requirement" ]] || exit 1
 [[ $(/usr/bin/plutil -extract Label raw -o - "$plist") == "$label" ]] || exit 1
 [[ $(/usr/bin/plutil -extract UserName raw -o - "$plist") == "root" ]] || exit 1
 # Preinstall has already rejected an existing service. Never unload or replace it.

@@ -355,11 +355,11 @@ if [[ $signing_identity == "-" ]]; then
 fi
 
 mkdir -p "$contents/Helpers"
-restore_image_path="$contents/Helpers/omarchy-restore-image"
+restore_image_path="$contents/Helpers/aurora-restore-image"
 install -m 0755 "$restore_image_source" "$restore_image_path"
 python3 "$package_directory/RestoreImage/verify-build.py" "$restore_image_path" >/dev/null \
   || fail "the decoder copy differs from its recorded build"
-install -m 0444 "$package_directory/RestoreImage/LICENSE" "$resources/omarchy-restore-image.LICENSE"
+install -m 0444 "$package_directory/RestoreImage/LICENSE" "$resources/aurora-restore-image.LICENSE"
 install -m 0755 "$app_binary" "$contents/MacOS/$packaged_executable_name"
 install -m 0755 "$helper_binary" "$helper_path"
 # Strip only installed Swift executables, before any final signature or cdhash.
@@ -483,12 +483,12 @@ if [[ $signing_identity == "-" ]]; then
   # signed builds start their helper in memory via SMJobSubmit and omit
   # Contents/Library/LaunchDaemons so macOS never shows a Background Items
   # notification.
-  plutil -replace EnvironmentVariables.OMARCHY_RESTORE_IMAGE_REQUIREMENT \
+  plutil -replace EnvironmentVariables.AURORA_RESTORE_IMAGE_REQUIREMENT \
     -string "$restore_image_requirement" "$contents/Library/LaunchDaemons/$daemon_plist_name"
-  plutil -replace EnvironmentVariables.OMARCHY_RECOVERY_TEMPLATE_REQUIREMENT \
+  plutil -replace EnvironmentVariables.AURORA_RECOVERY_TEMPLATE_REQUIREMENT \
     -string "cdhash H\"$recovery_hash\"" "$contents/Library/LaunchDaemons/$daemon_plist_name"
   plutil -replace \
-    EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+    EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT \
     -string "$client_requirement" \
     "$contents/Library/LaunchDaemons/$daemon_plist_name"
   plutil -lint "$contents/Library/LaunchDaemons/$daemon_plist_name" >/dev/null

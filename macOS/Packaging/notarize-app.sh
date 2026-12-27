@@ -59,7 +59,10 @@ unexpected_engine=$(/usr/bin/find "$app_path" \( -name '*.py' -o -name '*.pyc' -
   -o -name 'python3*' -o -name 'installer-*.tar.gz' -o -path "$app_path/Contents/Resources/Engine" \) \
   -print -quit)
 [[ -z $unexpected_engine ]] || fail "release app contains Python or an engine archive: $unexpected_engine"
-decoder="$app_path/Contents/Helpers/omarchy-restore-image"
+decoder="$app_path/Contents/Helpers/aurora-restore-image"
+if [[ ! -e $decoder && ! -L $decoder ]]; then
+  decoder="$app_path/Contents/Helpers/omarchy-restore-image"
+fi
 verify_release_code "$decoder" "$INSTALLER_RESTORE_IMAGE_IDENTIFIER"
 recovery="$app_path/Contents/Resources/RecoveryTemplate/$INSTALLER_APP_NAME.app"
 recovery_identifier=$(plutil -extract CFBundleIdentifier raw -o - "$recovery/Contents/Info.plist")

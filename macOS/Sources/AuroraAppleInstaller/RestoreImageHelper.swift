@@ -18,18 +18,23 @@
   /// the helper imports it into its root-only package directory and checks
   /// the copy's signature against the requirement below before every use.
   public enum RestoreImageHelper {
-    /// The pinned, reproducible build in RestoreImage/bin carries this name
-    /// and the handoff package names its copy after it, so it stays as is.
-    public static let fileName = "omarchy-restore-image"
+    public static let fileName = "aurora-restore-image"
+    static let legacyFileName = "omarchy-restore-image"
     public static let identifier = InstallerBuildConfiguration.restoreImageIdentifier
-    /// Earlier packages installed launchd jobs that set this exact name, so
-    /// it stays as is.
-    public static let requirementEnvironmentVariable = "OMARCHY_RESTORE_IMAGE_REQUIREMENT"
+    static let legacyRequirement = "OMARCHY_RESTORE_IMAGE_REQUIREMENT"
+    public static let requirementEnvironmentVariable = "AURORA_RESTORE_IMAGE_REQUIREMENT"
     /// The build is about 0.5 MB; anything near this is not the decoder.
     public static let maximumBytes: UInt64 = 33_554_432
 
     public static func bundledURL(in bundle: URL = Bundle.main.bundleURL) -> URL {
-      bundle.appendingPathComponent("Contents/Helpers/\(fileName)", isDirectory: false)
+      let helpers = bundle.appendingPathComponent("Contents/Helpers", isDirectory: true)
+      let current = helpers.appendingPathComponent(fileName, isDirectory: false)
+      let legacy = helpers.appendingPathComponent(legacyFileName, isDirectory: false)
+      var status = stat()
+      guard lstat(current.path, &status) != 0, errno == ENOENT,
+        lstat(legacy.path, &status) == 0
+      else { return current }
+      return legacy
     }
 
     /// The designated requirement of a Developer ID build of the decoder: a
@@ -50,18 +55,21 @@
     }
 
     /// The requirement the privileged helper holds the decoder to, from its
-    /// launchd environment. An explicit `OMARCHY_RESTORE_IMAGE_REQUIREMENT`
+    /// launchd environment. An explicit `AURORA_RESTORE_IMAGE_REQUIREMENT`
     /// (the signing scripts and the ad hoc blesser record it) wins and must
     /// be one of the two forms above. Otherwise a helper whose client is
     /// pinned to a Developer ID team (a helper the app started, whose embedded
     /// job carries only that) holds the decoder to the same team. Anything
     /// else has no decoder identity, and installs that need one are refused.
     public static func requirement(environment: [String: String]) -> String? {
-      if let pinned = environment[requirementEnvironmentVariable] {
+      let current = environment[requirementEnvironmentVariable]
+      let legacy = environment[legacyRequirement]
+      guard current == nil || legacy == nil else { return nil }
+      if let pinned = current ?? legacy {
         return isAccepted(pinned) ? pinned : nil
       }
       guard
-        let client = environment[InstallerProductIdentity.clientRequirementEnvironmentVariable],
+        let client = InstallerProductIdentity.clientRequirement(in: environment),
         let team = teamIdentifier(inClientRequirement: client)
       else {
         return nil

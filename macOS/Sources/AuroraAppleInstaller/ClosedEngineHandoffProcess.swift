@@ -123,7 +123,7 @@
       "identity.json",
       "parts",
       ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName,
-      RestoreImageHelper.fileName,
+      RestoreImageHelper.fileName, RestoreImageHelper.legacyFileName,
       NativeRecoveryTemplate.archiveFileName,
       MachOBootObject.customStage1FileName,
       MachOBootObject.customStage2FileName,
