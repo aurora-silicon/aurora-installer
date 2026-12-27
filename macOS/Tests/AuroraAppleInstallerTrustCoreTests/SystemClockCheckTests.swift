@@ -182,6 +182,23 @@
       }
     }
 
+    func testRecoveryDownloadClockGuidanceKeepsTheWarningWithoutDesktopSettings() {
+      for code in [URLError.Code.serverCertificateNotYetValid, .serverCertificateHasBadDate] {
+        let message = PayloadPrefetchFailure.reason(
+          for: URLError(code), now: sampleNow, timeZone: utc, inRecovery: true)
+        XCTAssertTrue(
+          message.contains(SystemClockCheck.formattedLocalDate(sampleNow, timeZone: utc)))
+        XCTAssertTrue(message.contains("return to Recovery"))
+        XCTAssertTrue(message.contains("do not change it"))
+        XCTAssertTrue(message.contains("may not be secure"))
+        XCTAssertFalse(message.contains("System Settings"))
+      }
+      for code in [URLError.Code.serverCertificateUntrusted, .secureConnectionFailed, .timedOut] {
+        let message = PayloadPrefetchFailure.reason(for: URLError(code), inRecovery: true)
+        XCTAssertFalse(message.contains(SystemClockCheck.recoveryGuidance))
+      }
+    }
+
     func testPayloadPrefetchFailureShowsFormattedDateAndSecurityWarningOnlyForCertDateErrors() {
       let formattedDate = SystemClockCheck.formattedLocalDate(sampleNow, timeZone: utc)
       let untrustedExpired = URLError(

@@ -98,7 +98,8 @@
     public static func reason(
       for error: any Error,
       now: Date = Date(),
-      timeZone: TimeZone = .current
+      timeZone: TimeZone = .current,
+      inRecovery: Bool = AuroraRecoveryInstall.isActive
     ) -> String {
       switch error {
       case PayloadPrefetchError.failed(let message):
@@ -130,10 +131,12 @@
       case let urlError as URLError:
         if SystemClockCheck.isCertificateDateError(urlError) {
           let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
-          return "The download couldn’t verify the server’s security certificate for this "
-            + "Mac’s current date and time (\(formattedDate)). Check System Settings → General "
-            + "→ Date & Time, then try again. If this date and time is correct, do not change "
-            + "it — your network connection may not be secure."
+          let detail =
+            "The download couldn’t verify the server’s security certificate for this "
+            + "Mac’s current date and time (\(formattedDate)). "
+          if inRecovery { return detail + SystemClockCheck.recoveryGuidance }
+          return detail + "Check System Settings → General → Date & Time, then try again. "
+            + "If this date and time is correct, do not change it — your network connection may not be secure."
         }
         return "The download was interrupted: \(urlError.localizedDescription)"
       default:

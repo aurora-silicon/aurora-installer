@@ -1147,7 +1147,8 @@
       for error: any Error,
       retryRecoveryAvailable: Bool = false,
       now: Date = Date(),
-      timeZone: TimeZone = .current
+      timeZone: TimeZone = .current,
+      inRecovery: Bool = AuroraRecoveryInstall.isActive
     ) -> FailureDisplay {
       let technical = String(describing: error)
 
@@ -1363,7 +1364,8 @@
       }
       if let urlError = error as? URLError {
         if SystemClockCheck.isCertificateDateError(urlError) {
-          return certificateDateFailure(technicalDetail: technical, now: now, timeZone: timeZone)
+          return certificateDateFailure(
+            technicalDetail: technical, now: now, timeZone: timeZone, inRecovery: inRecovery)
         }
         return FailureDisplay(
           headline: "The network connection failed",
@@ -1553,11 +1555,12 @@
             remedy: "Open Details, then try again."
           )
         case .catalogCertificateDateInvalid:
-          return certificateDateFailure(technicalDetail: technical, now: now, timeZone: timeZone)
+          return certificateDateFailure(
+            technicalDetail: technical, now: now, timeZone: timeZone, inRecovery: inRecovery)
         case .catalogUnreachable(let code):
           if SystemClockCheck.isCertificateDateURLErrorCode(code) {
             return certificateDateFailure(
-              technicalDetail: technical, now: now, timeZone: timeZone)
+              technicalDetail: technical, now: now, timeZone: timeZone, inRecovery: inRecovery)
           }
           return FailureDisplay(
             headline: "The release list couldn’t be downloaded",
@@ -1610,7 +1613,8 @@
         switch catalog {
         case .notYetValid, .expired:
           return catalogDateFailure(
-            technicalDetail: String(describing: catalog), now: now, timeZone: timeZone)
+            technicalDetail: String(describing: catalog), now: now, timeZone: timeZone,
+            inRecovery: inRecovery)
         default:
           return FailureDisplay(
             headline: "The release list couldn’t be verified",
@@ -1632,11 +1636,15 @@
       )
     }
 
+    private static let desktopClockGuidance =
+      "Check this Mac’s date and time in System Settings → General → Date & Time, then choose Check again. If this date and time is correct, do not change it — your network connection may not be secure."
+
     /// A TLS certificate date mismatch reported directly by the TLS error chain.
     private static func certificateDateFailure(
       technicalDetail: String,
       now: Date,
-      timeZone: TimeZone
+      timeZone: TimeZone,
+      inRecovery: Bool
     ) -> FailureDisplay {
       let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
       return FailureDisplay(
@@ -1644,10 +1652,9 @@
         plainDetail:
           "The installer couldn’t verify the server’s security certificate for this Mac’s current date and time (\(formattedDate)). Nothing was installed.",
         technicalDetail: technicalDetail,
-        remedy:
-          "Check this Mac’s date and time in System Settings → General → Date & Time, then choose Check again. If this date and time is correct, do not change it — your network connection may not be secure.",
-        actionURL: dateTimeSettingsURL,
-        actionTitle: openDateAndTime
+        remedy: inRecovery ? SystemClockCheck.recoveryGuidance : desktopClockGuidance,
+        actionURL: inRecovery ? nil : dateTimeSettingsURL,
+        actionTitle: inRecovery ? nil : openDateAndTime
       )
     }
 
@@ -1655,7 +1662,8 @@
     private static func catalogDateFailure(
       technicalDetail: String,
       now: Date,
-      timeZone: TimeZone
+      timeZone: TimeZone,
+      inRecovery: Bool
     ) -> FailureDisplay {
       let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
       return FailureDisplay(
@@ -1663,10 +1671,9 @@
         plainDetail:
           "The signed release list couldn’t be verified for this Mac’s current date and time (\(formattedDate)). Nothing was installed.",
         technicalDetail: technicalDetail,
-        remedy:
-          "Check this Mac’s date and time in System Settings → General → Date & Time, then choose Check again. If this date and time is correct, do not change it — your network connection may not be secure.",
-        actionURL: dateTimeSettingsURL,
-        actionTitle: openDateAndTime
+        remedy: inRecovery ? SystemClockCheck.recoveryGuidance : desktopClockGuidance,
+        actionURL: inRecovery ? nil : dateTimeSettingsURL,
+        actionTitle: inRecovery ? nil : openDateAndTime
       )
     }
 

@@ -8,6 +8,10 @@
   /// (`serverCertificateUntrusted`) errors without an explicit cert-date status code are never
   /// treated as clock problems.
   public enum SystemClockCheck {
+    public static let recoveryGuidance =
+      "If the date or time is wrong, restart in macOS to correct it, then return to Recovery. "
+      + "If it’s correct, do not change it. Your network connection may not be secure."
+
     /// Underlying SSL/Security status codes that indicate a certificate validity-date mismatch.
     ///
     /// Covers `errSSLCertExpired` (`-9814`), `errSSLCertNotYetValid` (`-9815`),

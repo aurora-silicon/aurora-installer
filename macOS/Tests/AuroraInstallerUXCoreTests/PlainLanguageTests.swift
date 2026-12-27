@@ -307,6 +307,31 @@
       XCTAssertEqual(download.headline, "The network connection failed")
     }
 
+    func testRecoveryDateFailuresKeepCheckAgainWithoutOpeningDesktopSettings() {
+      let errors: [any Error] = [
+        URLError(.serverCertificateNotYetValid),
+        InstallerReleaseConfigurationError.catalogCertificateDateInvalid(
+          URLError.serverCertificateUntrusted.rawValue),
+        InstallerReleaseConfigurationError.catalogUnreachable(
+          URLError.serverCertificateHasBadDate.rawValue),
+        SupportCatalogError.notYetValid, SupportCatalogError.expired,
+      ]
+      let now = Date(timeIntervalSince1970: 1_797_662_400)
+      for error in errors {
+        let desktop = PlainLanguage.failure(for: error, now: now, inRecovery: false)
+        let recovery = PlainLanguage.failure(for: error, now: now, inRecovery: true)
+        XCTAssertEqual(recovery.headline, desktop.headline)
+        XCTAssertEqual(recovery.plainDetail, desktop.plainDetail)
+        XCTAssertEqual(recovery.technicalDetail, desktop.technicalDetail)
+        XCTAssertEqual(recovery.remedy, SystemClockCheck.recoveryGuidance)
+        XCTAssertNil(recovery.actionURL)
+        XCTAssertNil(recovery.actionTitle)
+        XCTAssertTrue(PlainLanguage.checkAgainCanHelp(recovery))
+        XCTAssertEqual(desktop.actionURL, PlainLanguage.dateTimeSettingsURL)
+        XCTAssertEqual(desktop.actionTitle, PlainLanguage.openDateAndTime)
+      }
+    }
+
     func testCertificateDateAndSignedCatalogTimeErrorsShowDateAndSecurityGuidance() {
       let sampleNow = Date(timeIntervalSince1970: 1_797_662_400)
       let utc = TimeZone(secondsFromGMT: 0)!
