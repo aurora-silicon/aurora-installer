@@ -13,7 +13,7 @@ This document maps upstream Omarchy (`omacom/omarchy @885482ad`, `omacom/omarchy
 | Reboot / Stage 2 handoff (macOS-specific) | `RecoveryHandoffView` + Stage 2 Recovery (`AuroraRecoveryApp`) | Apple silicon requires one macOS shutdown + power-button hold into 1TR to enrol Stage 1 (no equivalent on x86 ISO). Power-button art + overlaid Shut Down dialog. |
 | Finish (`omarchy-install-dashboard` `render_finish`: `ttfx laseretch` + `finish.title` + `finish.reboot`) | `InstallerDoneView` | **Omarchy flavour**: `OmarchyLaserEtch` wordmark reveal + `finish.title` (`Installed Omarchy`) + `finish.reboot` (`Reboot Now`) + `Powered by Aurora`. **Aurora flavour**: Aurora + target marks + `Restart`. |
 
-## Reused Upstream i18n Keys (`Resources/OmarchyI18n/*.json`, 40 languages)
+## Reused Upstream i18n Keys (`Resources/AuroraI18n/*.json`, 40 languages)
 - Greeter: `greeter.tagline`, `greeter.hint`
 - Navigation & Review: `common.back`, `common.change`, `summary.field`, `summary.value`, `summary.prompt`, `install.yes`, `disk.intro`
 - Installing tips: `progress.tipLine`, and all 21 arm64-relevant `progress.tip.*` keys (`progress.tip.windows` omitted on Apple silicon, matching upstream's `uname -m == x86_64` check)

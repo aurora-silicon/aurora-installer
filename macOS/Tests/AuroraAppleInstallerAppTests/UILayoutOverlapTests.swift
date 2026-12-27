@@ -232,9 +232,9 @@
                     plan: spacePlan, targetName: target.shortTitle,
                     onSizeChosen: { _ in })
                 } note: {
-                  Text(OmarchyStrings.current.diskIntro)
+                  Text(AuroraStrings.current.diskIntro)
                 } actions: {
-                  Button(OmarchyStrings.current.back) {}.auroraSecondaryButton()
+                  Button(AuroraStrings.current.back) {}.auroraSecondaryButton()
                   Button("Continue") {}.auroraPrimaryButton()
                 }
               }
@@ -251,7 +251,7 @@
                   header: InstallerPageHeader(device: .simulation, channel: .testing),
                   step: .review,
                   title: flavour.id == .omarchy
-                    ? OmarchyStrings.current.summaryPrompt : "Ready to install",
+                    ? AuroraStrings.current.summaryPrompt : "Ready to install",
                   scrolls: true
                 ) {
                   ReadyToInstallView(
@@ -272,8 +272,8 @@
                 } note: {
                   Text(p.releaseDescription)
                 } actions: {
-                  Button(OmarchyStrings.current.changeIt) {}.auroraSecondaryButton()
-                  Button(OmarchyStrings.current.installYes) {}.auroraPrimaryButton()
+                  Button(AuroraStrings.current.changeIt) {}.auroraSecondaryButton()
+                  Button(AuroraStrings.current.installYes) {}.auroraPrimaryButton()
                 }
               }
             }
@@ -304,11 +304,11 @@
             ) {
               InstallerDoneView(
                 headline: flavour.id == .omarchy
-                  ? OmarchyStrings.current.finishTitle : "You’re all set",
+                  ? AuroraStrings.current.finishTitle : "You’re all set",
                 detail: "Restart your Mac to start \(target.shortTitle).",
                 targetName: target.shortTitle, restartMessage: nil
               ) {
-                Button(flavour.id == .omarchy ? OmarchyStrings.current.finishReboot : "Restart") {}
+                Button(flavour.id == .omarchy ? AuroraStrings.current.finishReboot : "Restart") {}
                   .auroraPrimaryButton()
               }
             }

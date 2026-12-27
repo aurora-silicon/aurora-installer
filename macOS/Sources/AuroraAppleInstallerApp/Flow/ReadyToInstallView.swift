@@ -27,7 +27,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var onChangeSpace: (() -> Void)?
   /// Nil hides the statistics row (a plan or build with no report to share).
   var installStats: InstallStatsChoice?
-  var strings: OmarchyStrings = .current
+  var strings: AuroraStrings = .current
   @ViewBuilder var acknowledgement: () -> Acknowledgement
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.colorSchemeContrast) private var contrast

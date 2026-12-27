@@ -114,7 +114,7 @@ struct OnePageInstallerView: View {
         // All done (unified Finish screen for both flavours): its own full-window page.
         InstallerDoneView(
           headline: flavour.id == .omarchy && completion.nextAction == .verifyInstalledSystem
-            ? OmarchyStrings.current.finishTitle : completion.headline,
+            ? AuroraStrings.current.finishTitle : completion.headline,
           detail: completion.nextAction == .verifyInstalledSystem
             ? "Restart your Mac to start \(targetName)." : completion.subheadline,
           targetName: targetName, restartMessage: session.restartMessage
@@ -276,10 +276,10 @@ struct OnePageInstallerView: View {
         if flavour.id == .omarchy {
           Text(plan.releaseDescription)
         } else {
-          Text("\(OmarchyStrings.current.summaryPrompt) · \(plan.releaseDescription)")
+          Text("\(AuroraStrings.current.summaryPrompt) · \(plan.releaseDescription)")
         }
       } else if isSpace, flavour.id == .omarchy {
-        Text(OmarchyStrings.current.diskIntro)
+        Text(AuroraStrings.current.diskIntro)
       }
     } actions: {
       if session.phase != .inspecting && !showsActionsInline { actions }
@@ -362,7 +362,7 @@ struct OnePageInstallerView: View {
         return "Review the reset"
       }
       if isReview || !Self.usesSpaceScreen(plan) {
-        return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
+        return flavour.id == .omarchy ? AuroraStrings.current.summaryPrompt : "Ready to install"
       }
       return "How much space for \(targetName)?"
     case .awaitingInstall(let plan, _, _):
@@ -372,7 +372,7 @@ struct OnePageInstallerView: View {
       if plan.preservesStage1 {
         return "Review the reset"
       }
-      return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
+      return flavour.id == .omarchy ? AuroraStrings.current.summaryPrompt : "Ready to install"
     default:
       return nil
     }
@@ -423,7 +423,7 @@ struct OnePageInstallerView: View {
   /// Label for the back-to-first-screen button: never names a distribution
   /// chooser in a single-target flavour (Omarchy).
   private var returnToStartLabel: String {
-    flavour.allowsDistributionPicker ? PlainLanguage.chooseSystem : OmarchyStrings.current.back
+    flavour.allowsDistributionPicker ? PlainLanguage.chooseSystem : AuroraStrings.current.back
   }
 
   /// Buttons end at the column's right edge; the install screen's warning
@@ -732,11 +732,11 @@ struct OnePageInstallerView: View {
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       } else if session.canReturnToPartitions {
-        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+        Button(AuroraStrings.current.back, action: session.returnToPartitions)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       } else if let onChooseSystem {
-        Button(OmarchyStrings.current.back, action: onChooseSystem)
+        Button(AuroraStrings.current.back, action: onChooseSystem)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       }
@@ -749,11 +749,11 @@ struct OnePageInstallerView: View {
 
     case .planReview(let plan, let acknowledged):
       if Self.usesSpaceScreen(plan) {
-        Button(OmarchyStrings.current.changeIt) { showsReview = false }
+        Button(AuroraStrings.current.changeIt) { showsReview = false }
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       } else if session.canReturnToPartitions {
-        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+        Button(AuroraStrings.current.back, action: session.returnToPartitions)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       }
@@ -786,7 +786,7 @@ struct OnePageInstallerView: View {
 
     case .awaitingInstall(let plan, _, _):
       if session.canReturnToPartitions {
-        Button(OmarchyStrings.current.back, action: session.returnToPartitions)
+        Button(AuroraStrings.current.back, action: session.returnToPartitions)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
       }
@@ -811,7 +811,7 @@ struct OnePageInstallerView: View {
 
     case .done(let completion):
       if completion.nextAction == .verifyInstalledSystem {
-        Button(flavour.id == .omarchy ? OmarchyStrings.current.finishReboot : "Restart") {
+        Button(flavour.id == .omarchy ? AuroraStrings.current.finishReboot : "Restart") {
           session.restartInstalledSystem()
         }
         .auroraPrimaryButton()
@@ -1051,7 +1051,7 @@ struct OnePageInstallerView: View {
     if plan.updatesBootLoader { return PlainLanguage.bootLoaderUpdateAction }
     if plan.preservesStage1 { return "Reset Linux" }
     return Self.usesSpaceScreen(plan)
-      ? OmarchyStrings.current.installYes : PlainLanguage.planInstall
+      ? AuroraStrings.current.installYes : PlainLanguage.planInstall
   }
 
   private func acknowledgement(_ acknowledged: Bool, plan: PlanDisplay) -> some View {

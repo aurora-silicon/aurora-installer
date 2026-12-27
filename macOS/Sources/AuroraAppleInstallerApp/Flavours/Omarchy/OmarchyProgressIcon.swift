@@ -268,7 +268,7 @@ struct OmarchyProgressMark: View {
 struct OmarchyInstallingView: View {
   let progress: InstallProgressDisplay
   let targetName: String
-  var strings: OmarchyStrings = .current
+  var strings: AuroraStrings = .current
 
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

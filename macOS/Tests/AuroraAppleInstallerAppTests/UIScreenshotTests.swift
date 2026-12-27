@@ -228,13 +228,13 @@
             Self.window(developerMode: false) {
               InstallerDoneView(
                 headline: InstallerFlavour.current.id == .omarchy
-                  ? OmarchyStrings.current.finishTitle : "You’re all set",
+                  ? AuroraStrings.current.finishTitle : "You’re all set",
                 detail: "Restart your Mac to start \(targetName).",
                 targetName: targetName, restartMessage: nil
               ) {
                 Button(
                   InstallerFlavour.current.id == .omarchy
-                    ? OmarchyStrings.current.finishReboot : "Restart"
+                    ? AuroraStrings.current.finishReboot : "Restart"
                 ) {}
                 .auroraPrimaryButton()
               }

@@ -147,7 +147,7 @@ struct AuroraWelcomeView: View {
       ) {
         welcome.view
       } note: {
-        Text(OmarchyStrings.current.greeterHint)
+        Text(AuroraStrings.current.greeterHint)
       } actions: {
         Button("Install \(welcome.target.shortTitle)") {
           select(welcome.target)

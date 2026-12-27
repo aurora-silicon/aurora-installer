@@ -34,7 +34,7 @@ export CARGO_BUILD_JOBS="$build_jobs"
 # The front end (Package.swift reads the same variable): picks the app icon.
 # Resources/Flavours/Omarchy/ (including THIRD_PARTY_NOTICES-Omarchy.txt) is
 # bundled in both flavours because Aurora compiles the shared Omarchy views and
-# bundles OmarchyI18n.
+# bundles AuroraI18n.
 export AURORA_FLAVOUR="${AURORA_FLAVOUR:-aurora}"
 omarchy_flavour_resources="$package_directory/Resources/Flavours/Omarchy"
 case $AURORA_FLAVOUR in
@@ -380,8 +380,8 @@ for asset in "$package_directory"/Resources/*.png; do
 done
 /usr/bin/ditto "$package_directory/Resources/BrandSources" "$resources/BrandSources"
 /usr/bin/ditto "$package_directory/Resources/DistributionLogos" "$resources/DistributionLogos"
-if [[ -d "$package_directory/Resources/OmarchyI18n" ]]; then
-  /usr/bin/ditto "$package_directory/Resources/OmarchyI18n" "$resources/OmarchyI18n"
+if [[ -d "$package_directory/Resources/AuroraI18n" ]]; then
+  /usr/bin/ditto "$package_directory/Resources/AuroraI18n" "$resources/AuroraI18n"
 fi
 # OmarchyResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
 /usr/bin/ditto "$omarchy_flavour_resources" "$resources/Flavours/Omarchy"

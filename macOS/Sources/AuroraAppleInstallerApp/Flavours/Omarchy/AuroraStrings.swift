@@ -5,8 +5,8 @@ import Foundation
 /// MIT, © Anton Hvornum). Resolves the user's preferred macOS language when a
 /// bundled catalog matches, falling back to English for missing keys.
 @MainActor
-struct OmarchyStrings: Sendable {
-  static let subdirectory = "OmarchyI18n"
+struct AuroraStrings: Sendable {
+  static let subdirectory = "AuroraI18n"
 
   /// The 21 tips shown during install on Apple silicon, in upstream
   /// `omarchy-install-dashboard` order (the x86-only `progress.tip.windows`
@@ -78,16 +78,16 @@ struct OmarchyStrings: Sendable {
     "finish.reboot": "Reboot Now",
   ]
 
-  /// Catalog codes bundled in `Resources/OmarchyI18n/`.
+  /// Catalog codes bundled in `Resources/AuroraI18n/`.
   nonisolated static let bundledCodes: Set<String> = [
     "bg", "ca", "cs", "da", "de", "el", "en", "es-MX", "et", "fi", "fil", "fr", "ga", "hr",
     "hu", "id", "is", "it", "ja", "ko", "lt", "lv", "ms", "nl", "no", "pl", "pt", "pt-BR",
     "ro", "ru", "sk", "sl", "sr", "sv", "sw", "tr", "uk", "uz", "zh-CN", "zh-TW",
   ]
 
-  static let current: OmarchyStrings = {
+  static let current: AuroraStrings = {
     let code = preferredCatalogCode(for: Locale.preferredLanguages)
-    return OmarchyStrings(languageCode: code)
+    return AuroraStrings(languageCode: code)
   }()
 
   let languageCode: String

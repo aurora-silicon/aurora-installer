@@ -39,8 +39,8 @@ cp "$binary" "$app/Contents/MacOS/$executable"
 cp "$root/Resources/"*.png "$app/Contents/Resources/"
 cp -R "$root/Resources/BrandSources" "$app/Contents/Resources/BrandSources"
 cp -R "$root/Resources/DistributionLogos" "$app/Contents/Resources/DistributionLogos"
-if [[ -d "$root/Resources/OmarchyI18n" ]]; then
-  cp -R "$root/Resources/OmarchyI18n" "$app/Contents/Resources/OmarchyI18n"
+if [[ -d "$root/Resources/AuroraI18n" ]]; then
+  cp -R "$root/Resources/AuroraI18n" "$app/Contents/Resources/AuroraI18n"
 fi
 if [[ "$flavour" == "omarchy" && -d "$root/Resources/Flavours/Omarchy" ]]; then
   mkdir -p "$app/Contents/Resources/Flavours"
