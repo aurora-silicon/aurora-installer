@@ -42,7 +42,7 @@ import AppKit
       command(
         "/usr/sbin/diskutil", ["apfs", "listUsers", data, "-plist"], output: ["<plist>"],
         seconds: 0.27, log: log)
-      log.append("Authorizing owner: preview (8B4F2C1A-0D3E-4A6B-9C5D-1E7F3A2B6C90)")
+      log.append("Resolved the volume owner for authorization.")
     }
 
     /// One simulated setup step. Steps that authorize or enroll run a

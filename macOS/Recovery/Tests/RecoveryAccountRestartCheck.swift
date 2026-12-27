@@ -18,6 +18,39 @@ struct RecoveryFailure: Error { let message: String }
         precondition(updated["stage1SHA256"] as? String == "unchanged")
       }, restart: { calls.append("restart") })
     precondition(calls == ["persist", "restart"])
+    var skipped = original
+    skipped["recoveryAccountDeferred"] = true
+    for phase in ["prepared", "awaiting-ownership"] {
+      var writes = 0
+      try RecoveryAccountRestart.resume(phase: phase, receipt: skipped) { updated in
+        writes += 1
+        precondition(updated["recoveryAccountDeferred"] as? Bool == false)
+        precondition(updated["recoveryAccountRequired"] as? Bool == true)
+        precondition(updated["stage1SHA256"] as? String == "unchanged")
+        precondition(updated["status"] as? String == "installed")
+      }
+      precondition(writes == 1)
+      try RecoveryAccountRestart.resume(phase: phase, receipt: original) { _ in
+        preconditionFailure("An ordinary setup rewrote the receipt")
+      }
+      do {
+        try RecoveryAccountRestart.resume(phase: phase, receipt: skipped) { _ in
+          throw Injected.failure
+        }
+        preconditionFailure("Offered Startup Disk after losing the resume request")
+      } catch Injected.failure {}
+      do {
+        try RecoveryAccountRestart.resume(phase: phase, receipt: ["status": "installed"]) { _ in
+          preconditionFailure("Changed a receipt without an account request")
+        }
+        preconditionFailure("Resumed an unrelated receipt")
+      } catch is RecoveryFailure {}
+    }
+    for phase in ["allocating", "creating", "finalized"] {
+      try RecoveryAccountRestart.resume(phase: phase, receipt: skipped) { _ in
+        preconditionFailure("Changed deferral outside the authorization handoff")
+      }
+    }
     for (receipt, pending) in [
       (["status": "prepared"], false), (["status": "installed"], true),
     ] {

@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import RecoveryAccountCore
 import SwiftUI
 
 struct RecoveryHandoffView: View {
@@ -13,6 +14,7 @@ struct RecoveryHandoffView: View {
   /// in the window, for layout tests.
   var onLayoutFrame: ((String, CGRect) -> Void)? = nil
   @State private var busy = false
+  @State private var useRecovery = false
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
@@ -58,6 +60,8 @@ struct RecoveryHandoffView: View {
     return PlainLanguage.recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
   }
 
+  private var finishingAccount: Bool { session?.recoveryAccount?.record != nil }
+
   private var handoffWarning: String? {
     if case .awaitingRecovery(let handoff) = session?.phase {
       return handoff.warning
@@ -102,11 +106,13 @@ struct RecoveryHandoffView: View {
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
     static let reinstallNote =
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
-    static func steps(pick name: String) -> [String] {
+    static func steps(pick name: String, finishingAccount: Bool = false) -> [String] {
       [
         "Shut down with the button below.",
         "Hold the power button, don’t just press it, until you see “Loading startup options”.",
-        "Pick \(name), then Finish Installation, and sign in.",
+        finishingAccount
+          ? "Pick \(name), then Finish Installation. Enter your recovery password twice and click Continue."
+          : "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
     /// Holding the power button, the step people miss: drawn stronger.
@@ -135,6 +141,16 @@ struct RecoveryHandoffView: View {
   }
 
   var body: some View {
+    if finishingAccount, let session, !useRecovery {
+      FinishRecoveryUserView(session: session, volume: pickName) { useRecovery = true }
+        .id(session.recoveryAccount?.ticket)
+        .frame(maxHeight: .infinity)
+    } else {
+      handoff
+    }
+  }
+
+  private var handoff: some View {
     InstallerPage(
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
@@ -172,9 +188,11 @@ struct RecoveryHandoffView: View {
         .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
       if !showingShutdownConfirmation {
         // Return brings the dialog back; the dialog guards the shutdown.
-        Button(PlainLanguage.recoveryShutDown) { presentDialog() }
-          .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
-          .focused($shutDownButtonFocused)
+        Button(PlainLanguage.recoveryShutDown) {
+          presentDialog()
+        }
+        .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
+        .focused($shutDownButtonFocused)
       }
     }
     .overlay(alignment: .bottom) {
@@ -250,15 +268,16 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      Text(Copy.title)
-        .font(Font.largeTitle.weight(.bold))
+    let steps = Copy.steps(pick: pickName, finishingAccount: finishingAccount)
+    return VStack(alignment: .leading, spacing: Space.s) {
+      Text(finishingAccount ? "Your recovery user isn’t finished yet" : Copy.title)
+        .font((finishingAccount ? Font.title2 : Font.largeTitle).weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
       if let warning = handoffWarning {
         CautionCallout(text: warning)
       }
-      ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
+      ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
         HStack(alignment: .top, spacing: Space.m) {
           Text("\(index + 1)")
             .font(.system(size: 12, weight: .bold, design: .rounded))
@@ -410,6 +429,96 @@ struct RecoveryHandoffView: View {
         failure = error.localizedDescription
         InstallerLog.error("Didn’t ask macOS to shut down: \(error.localizedDescription)")
         showingFailure = true
+      }
+    }
+  }
+}
+
+/// Never put this credential in the macOS administrator sheet, session model,
+/// app preferences, diagnostics or the shutdown request.
+private struct FinishRecoveryUserView: View {
+  let session: InstallerSession
+  let volume: String
+  let useRecovery: () -> Void
+  @State private var password = ""
+  @State private var editing = false
+  @State private var submitting = false
+  @State private var finished = false
+  @State private var problem: String?
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    if finished {
+      InstallerMessage(
+        symbol: "checkmark.circle",
+        headline: "Your recovery user is ready",
+        lines: [
+          "Aurora verified the recovery user for “\(volume)” in Preboot.",
+          "Keep macOS. To check sign-in, shut down, hold the power button, choose Options and sign in to Utilities with your recovery password.",
+        ]
+      ) {
+        EmptyView()
+      } actions: {
+        Button("Quit Installer") { NSApp.terminate(nil) }
+          .auroraPrimaryButton().keyboardShortcut(.defaultAction)
+      }
+    } else {
+      InstallerMessage(
+        symbol: "person.crop.circle.badge.clock",
+        headline: "Your recovery user isn’t finished yet",
+        lines: [
+          "Startup Disk authorized the user for “\(volume)”.",
+          "Use the password you created in Recovery to finish here. Your Mac won’t restart.",
+        ]
+      ) {
+        if editing {
+          SecureField("Recovery password", text: $password)
+            .textFieldStyle(.roundedBorder).textContentType(.password)
+            .privacySensitive().focused($focused)
+            .disabled(submitting).frame(maxWidth: 300)
+            .onAppear { focused = true }.onSubmit(submit)
+            .onDisappear { password = "" }
+        }
+        if let problem {
+          Text(problem).font(InstallerTheme.detail).fixedSize(horizontal: false, vertical: true)
+        }
+      } actions: {
+        Button(editing ? "Cancel" : "Finish in Recovery…") {
+          password = ""
+          problem = nil
+          if editing { editing = false } else { useRecovery() }
+        }.auroraSecondaryButton().disabled(submitting || session.isBusy)
+        if submitting {
+          ProgressView().controlSize(.small).accessibilityLabel("Finishing recovery setup")
+        }
+        Button(editing ? "Finish" : "Finish the recovery user…") {
+          if editing { submit() } else { editing = true }
+        }.auroraPrimaryButton().keyboardShortcut(.defaultAction)
+          .disabled(submitting || session.isBusy || (editing && password.isEmpty))
+      }
+    }
+  }
+
+  private func submit() {
+    guard !submitting, !session.isBusy, !password.isEmpty else { return }
+    var bytes = Data(password.utf8)
+    password = ""
+    problem = nil
+    submitting = true
+    Task { @MainActor in
+      defer {
+        bytes.resetBytes(in: bytes.startIndex..<bytes.endIndex)
+        submitting = false
+      }
+      do {
+        try await session.finalizeRecoveryAccount(password: bytes)
+        finished = true
+      } catch {
+        problem =
+          (error as? AccountSetupFailure)?.message == RecoveryAccountInstaller.passwordRejected
+          ? RecoveryAccountInstaller.passwordRejected
+          : "Couldn’t confirm the recovery user. Keep macOS. Try again or cancel and finish in Recovery."
+        focused = true
       }
     }
   }

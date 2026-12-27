@@ -25,7 +25,7 @@ struct AccountSetupFailure: Error {
       readPassword: { _ in preconditionFailure("Finalized account prompted") },
       resume: { _, _ in preconditionFailure("Finalized account resumed") },
       report: { reported.append($0) })
-    precondition(reported == ["Recovery account aurora is already finalized."])
+    precondition(reported == ["The recovery account is already finalized."])
 
     // A live ownership failure propagates instead of reporting success.
     do {
@@ -78,7 +78,7 @@ struct AccountSetupFailure: Error {
     precondition(resumed)
     precondition(
       reported == [
-        "Recovery account aurora is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
+        "The recovery account is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
       ])
 
     // A resume that finalized reports readiness.
@@ -90,7 +90,7 @@ struct AccountSetupFailure: Error {
       report: { reported.append($0) })
     precondition(
       reported == [
-        "Recovery account aurora is finalized and ready to authorize startup security."
+        "The recovery account is finalized and ready to authorize startup security."
       ])
 
     print("RecoveryAccountFinishCheck passed")

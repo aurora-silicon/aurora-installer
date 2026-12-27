@@ -182,7 +182,8 @@
     private nonisolated let retirement = HelperRetirementFlag()
     private var completedInstallPlan: CompletedEngineInstallPlan?
     private var installConfConsumed = false
-    private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
+    private var recoveryAccountTargets:
+      [String: (CompletedRecoveryInstallation, Date, RecoveryAccountRecord?)] = [:]
     private var removalPlan: (ticket: AuroraRemovalTicket, plan: AuroraRemovalPlan, expires: Date)?
 
     public init(
@@ -251,6 +252,14 @@
       jobs.removeUnusedPackages()
     }
 
+    private func rememberInspection(
+      _ completed: CompletedRecoveryInstallation, record: RecoveryAccountRecord?, ticket: String
+    ) {
+      let now = Date()
+      recoveryAccountTargets = recoveryAccountTargets.filter { $0.value.1 > now }
+      recoveryAccountTargets[ticket] = (completed, now.addingTimeInterval(1800), record)
+    }
+
     nonisolated func retireUnmutatedAPFSStartJournal(
       for identity: InstallerJobPlanIdentity, retirement: UUID
     ) {
@@ -300,14 +309,14 @@
           }).value
         else { return RecoveryAccountReply() }
         let id = UUID().uuidString
-        recoveryAccountTargets = recoveryAccountTargets.filter { $0.value.1 > Date() }
-        recoveryAccountTargets[id] = (completed, Date().addingTimeInterval(1800))
         let record = try await Task.detached {
-          try RecoveryAccountInstaller.inspect(completed.target)
+          let owner = try RecoveryAccountInstaller.unfinishedAccount(completed.target)
+          await self.rememberInspection(completed, record: owner, ticket: id)
+          return owner
         }.value
         return RecoveryAccountReply(ticket: id, target: completed.target, record: record)
       }
-      guard let (approved, expiry) = recoveryAccountTargets[ticket], expiry > Date(),
+      guard let (approved, expiry, approvedOwner) = recoveryAccountTargets[ticket], expiry > Date(),
         let observed = try await Task.detached(operation: {
           try RecoveryAccountHandoff.discover(in: directory, binding: approved.binding)
         }).value,
@@ -335,7 +344,7 @@
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
           try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
-          return try RecoveryAccountInstaller.inspect(observed.target)
+          return try RecoveryAccountInstaller.unfinishedAccount(observed.target)
         }
         if action == "prepare" {
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
@@ -343,9 +352,14 @@
           return try RecoveryAccountInstaller.prepare(
             observed.target, username: username, password: password)
         }
-        return try RecoveryAccountInstaller.finalize(observed.target, password: password)
+        guard let approvedOwner, approvedOwner.target == observed.target,
+          try RecoveryAccountHandoff.discover(in: directory) == observed
+        else {
+          throw AccountSetupFailure("Check the recovery user for this installation again.")
+        }
+        return try RecoveryAccountInstaller.finishOwnedAccount(approvedOwner, password: password)
       }.value
-      recoveryAccountTargets[ticket] = (observed, Date().addingTimeInterval(1800))
+      recoveryAccountTargets[ticket] = (observed, Date().addingTimeInterval(1800), nil)
       return RecoveryAccountReply(ticket: ticket, target: observed.target, record: record)
     }
 
