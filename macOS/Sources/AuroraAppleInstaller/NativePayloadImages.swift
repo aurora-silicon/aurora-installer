@@ -136,7 +136,7 @@
       }
       if let windows {
         // Setup's partition is made here, from Microsoft's file and the
-        // signed payload, because it names the two partitions just created.
+        // signed payload, because it names the partitions just created.
         let name = "native-image-boot"
         if try file.containsEvidence(name) {
           let saved = try JSONDecoder().decode(
@@ -153,7 +153,8 @@
         } else {
           let receipt = try InstallerPerformance.measure("windows_setup_write") {
             try windows.write(
-              to: liveParts[1], windows: liveParts[2], platform: platform, verify: verify)
+              to: liveParts[1], windows: liveParts[2], esp: liveParts[0], platform: platform,
+              verify: verify)
           }
           try file.publishEvidence(encode(receipt), identifier: name)
         }

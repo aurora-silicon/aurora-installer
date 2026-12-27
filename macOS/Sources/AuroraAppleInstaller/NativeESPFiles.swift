@@ -148,10 +148,13 @@
     /// Developer mode's custom Aura Stage 2 binary in place of the release's
     /// `stage2Path` ESP file.
     mutating func useCustomStage2(_ data: Data) throws {
-      guard !data.isEmpty, UInt64(data.count) <= MachOBootObject.maximumCustomStage2Bytes else {
+      let headroom: UInt64 = windows != nil ? WindowsSetupContract.stage2ConfigurationHeadroom : 0
+      guard !data.isEmpty,
+        UInt64(data.count) <= MachOBootObject.maximumCustomStage2Bytes - headroom
+      else {
         throw NativeBootChainError.missingConfinedStage2
       }
-      if executeWindow, UInt64(data.count) > ExecuteWindow.auraSlot {
+      if executeWindow, UInt64(data.count) > ExecuteWindow.auraSlot - headroom {
         throw NativeBootChainError.confinedStage2TooLarge
       }
       if windows != nil, data.suffix(8) != Data("STACKBOT".utf8) {
@@ -606,13 +609,13 @@
     }
 
     /// A Windows release adds its start line to Stage 2, so that file may be
-    /// up to 256 bytes longer than its member.
+    /// up to `stage2ConfigurationHeadroom` (256) bytes longer than its member.
     private static func checkMember(
       _ identity: NativeStubFileIdentity, _ entry: NativeESPPayloadPlan.Entry,
       store: NativeESPFileStore
     ) throws {
       guard identity.bytes >= entry.member.sizeBytes,
-        identity.bytes <= entry.member.sizeBytes + 256,
+        identity.bytes <= entry.member.sizeBytes + Int(WindowsSetupContract.stage2ConfigurationHeadroom),
         try store.identity(entry.path, maximum: identity.bytes) == identity
       else { throw NativeHandoffValidationError.changedContent }
     }

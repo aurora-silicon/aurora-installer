@@ -10,25 +10,32 @@ Aurora never ships anything from Microsoft. The signed release names one Microso
 
    | Name | Type | Holds |
    | --- | --- | --- |
-   | EFI | EFI | Aurora's Stage 2 and Windows' firmware (`aurora-windows/Mu.fd`) |
-   | Boot | EFI | Windows Setup's image with Aurora's start files in it, Windows itself and the drivers |
+   | EFI | EFI | Aurora's Stage 2, Windows' firmware (`aurora-windows/Mu.fd`), and this Mac's verified vendor firmware bundle (`vendorfw/firmware.tar` and `vendorfw/manifest.txt`) |
+   | Boot | EFI | Windows Setup's image with Aurora's start files, storage driver, and optional HAL extension in it, Windows itself and the drivers |
    | Root | Microsoft basic data | Nothing yet |
 
-2. The helper makes Boot from the disc image and the signed payload. It is written in Swift (`AuroraWindowsMedia`): no disk tool, script or VM runs. It also adds one line to the installed Stage 2 that names the firmware by the EFI partition's ID.
+2. The helper makes Boot from the disc image and the signed payload. It is written in Swift (`AuroraWindowsMedia`): no disk tool, script or VM runs. It writes `aurora/target.cmd` on Boot with the GPT partition IDs for Boot (`AURORA_SETUP_VOLUME`), Root (`AURORA_WINDOWS_VOLUME`), and Partition 0 (`AURORA_ESP_VOLUME`, the EFI partition), and injects `windows/winpe/storage/*` and optional `windows/winpe/halext/*` into `boot.wim` under `X:\aurora\storage\` and `X:\aurora\halext\`. It also adds one line to the installed Stage 2 that names the firmware by the EFI partition's ID (reserving 256 bytes of headroom inside the execute-window Stage 2 slot).
 3. The person finishes in Recovery and restarts. Stage 2 starts the firmware, which starts Windows Setup's image from Boot.
-4. `tools/windows-payload/winpe/install.cmd` formats Root, copies Windows there, adds the storage driver and makes Boot start Windows. Then it restarts.
-5. Windows' own first start adds the other drivers, then shows its welcome pages. When setup ends, the copy of Windows on Boot is deleted.
+4. `tools/windows-payload/winpe/install.cmd` formats Root, copies Windows there, adds the storage driver (and optional HAL extension from `X:\aurora\halext\` when shipped) and makes Boot start Windows. Then it restarts.
+5. Windows' own first start (`drivers.cmd`) imports the driver-signing certificate chain, uses `AURORA_ESP_VOLUME` from `target.cmd` to mount Partition 0 (`EFI`) and run `firmware.ps1` so `vendorfw/firmware.tar` and `vendorfw/manifest.txt` are verified and staged into `C:\Windows\System32\drivers\aurora-firmware\` (see [windows-vendor-firmware.md](windows-vendor-firmware.md)), then adds the remaining drivers before showing Windows' welcome pages. When setup ends, the copy of Windows on Boot is deleted.
 
 ## What protects the disk
 
-- Boot and Root are found by the partition IDs the helper recorded when it made them. Setup doesn't search for a disk.
+- Boot, Root, and EFI (`AURORA_ESP_VOLUME`) are found by the partition IDs the helper recorded in `aurora/target.cmd` when it made them. Setup and `drivers.cmd` do not search blindly for a disk or ESP.
 - Setup refuses a Root partition that holds anything, unless an earlier run of the same setup put it there.
 - Until Windows can start, a restart runs setup again from the beginning.
 - Erase removes Windows only when its two partitions directly follow Aurora's startup container and EFI partition. Any other Microsoft partition is still refused.
 
 ## Building a payload
 
-`tools/windows-payload/assemble.py` builds an unsigned payload and its metadata from a released payload (for Stage 1 and the icon), a Windows Stage 2 without a configuration, `Mu.fd`, signed driver packages, the public signing certificate and startup choices made by `make-setup-bcd.cmd`. Run it with `--help` for its inputs. Signing a catalog for it is a separate release step.
+`tools/windows-payload/assemble.py` builds an unsigned payload and its metadata from a released payload (for Stage 1 and the icon), a Windows Stage 2 without a configuration, `Mu.fd`, signed driver packages, the public signing certificate chain and startup choices made by `make-setup-bcd.cmd`. Run it with `--help` for its inputs. Signing a catalog for it is a separate release step.
+
+Key options:
+
+- `--hal-driver`: optional HAL extension package folder (such as `AicHal` containing `HalExtAppleInterruptController.dll`, its `.inf`, and `.cat`), staged into `windows/winpe/halext/` in the payload and injected into `boot.wim` at `X:\aurora\halext\`.
+- Repeatable DER certificate flags merged into `certificate.reg`: `--root-certificate` (Root CA store), `--intermediate-certificate` (Intermediate CA store), and `--certificate` (TrustedPublisher / leaf signing certificates, repeatable for separate storage and HAL test-signing certs).
+
+`tools/windows-payload/stage-glass.py` stages a board's Glass/AuroraSilicon build outputs (Stage 2, `Mu.fd`, storage driver, optional `AicHal` HAL extension, setup drivers, certificate chain, and `firmware.ps1`) and invokes `assemble.py` to produce the board payload ZIP and `installer_data.json`.
 
 Drivers are test-signed, so both setup and the installed Windows start with test signing on.
 

@@ -200,7 +200,10 @@
           })?.key,
           let file = members[confined], file.sizeBytes > 0
         else { throw NativeBootChainError.missingConfinedStage2 }
-        guard UInt64(file.sizeBytes) <= ExecuteWindow.auraSlot else {
+        let headroom: UInt64 =
+          try WindowsSetupContract(metadata: metadata) != nil
+          ? WindowsSetupContract.stage2ConfigurationHeadroom : 0
+        guard UInt64(file.sizeBytes) <= ExecuteWindow.auraSlot - headroom else {
           throw NativeBootChainError.confinedStage2TooLarge
         }
       }

@@ -99,6 +99,8 @@
     private static let maximumFilesBytes = 1 << 30
     /// The startup choices setup runs with. Windows writes its own later.
     static let startChoices = "windows/BCD"
+    private static let storageFolder = "storage/"
+    private static let halextFolder = "halext/"
     private static let requiredStartFiles = [
       "start.cmd", "install.cmd", "driver.cmd", "certificate.reg", "winpeshl.ini",
     ]
@@ -118,11 +120,19 @@
       var start = [String: Data]()
       var setup = [String: Data]()
       var choices: Data?
+      var seenNames = Set<String>()
       var total = 0
       for member in archive.members where !member.isDirectory && member.name.hasPrefix("windows/") {
         guard NativeESPPayloadPlan.safeFATPath(member.name),
           member.sizeBytes <= Self.maximumFileBytes
         else { throw WindowsSetupError.invalidPayload }
+        let canonical = member.name.precomposedStringWithCanonicalMapping.lowercased()
+        guard !seenNames.contains(canonical),
+          !seenNames.contains(where: {
+            canonical.hasPrefix($0 + "/") || $0.hasPrefix(canonical + "/")
+          })
+        else { throw WindowsSetupError.invalidPayload }
+        seenNames.insert(canonical)
         total += member.sizeBytes
         guard total <= Self.maximumFilesBytes else { throw WindowsSetupError.invalidPayload }
         // Graphics drivers are larger than the archive reads in one piece.
@@ -141,10 +151,18 @@
           throw WindowsSetupError.invalidPayload
         }
       }
+      let halextKeys = start.keys.filter { $0.hasPrefix(Self.halextFolder) }
       guard let choices, !choices.isEmpty,
         Self.requiredStartFiles.allSatisfy({ start[$0]?.isEmpty == false }),
         Self.requiredSetupFiles.allSatisfy({ setup[$0]?.isEmpty == false }),
-        start.keys.contains(where: { $0.hasPrefix("storage/") && $0.hasSuffix(".inf") })
+        start.keys.contains(where: {
+          $0.hasPrefix(Self.storageFolder) && $0.lowercased().hasSuffix(".inf")
+        }),
+        halextKeys.isEmpty
+          || halextKeys.contains(where: {
+            let lower = $0.lowercased()
+            return lower.hasSuffix(".inf") || lower.hasSuffix(".dll")
+          })
       else { throw WindowsSetupError.invalidPayload }
       self.contract = contract
       self.edition = edition
@@ -153,11 +171,27 @@
       self.choices = choices
     }
 
+    /// Files injected into Microsoft's `boot.wim` setup image: `X:\aurora\...`
+    /// (including required `storage/` and optional `halext/` driver files) plus
+    /// `X:\Windows\System32\winpeshl.ini`.
+    func bootImageAdditions() -> [String: Data] {
+      var additions = [String: Data]()
+      for (path, content) in start where path != "winpeshl.ini" {
+        additions["aurora/" + path] = content
+      }
+      additions["Windows/System32/winpeshl.ini"] = start["winpeshl.ini"]!
+      return additions
+    }
+
     /// The partition's files, on a volume of exactly `bytes`. Setup writes to
     /// the Windows partition named here and to no other.
     func volume(
-      disc: URL, bytes: UInt64, offset: UInt64, setupPartition: String, windowsPartition: String
+      disc: URL, bytes: UInt64, offset: UInt64, setupPartition: String, windowsPartition: String,
+      espPartition: String? = nil
     ) throws -> FAT32Volume {
+      if let espPartition, UUID(uuidString: espPartition) == nil {
+        throw NativeRawImageError.invalidTarget
+      }
       let image: WindowsImage
       let installer: WindowsImage
       do {
@@ -167,11 +201,7 @@
         throw WindowsSetupError.unreadableImage
       }
       guard edition <= image.imageCount else { throw WindowsSetupError.missingEdition }
-      var additions = [String: Data]()
-      for (path, content) in start where path != "winpeshl.ini" {
-        additions["aurora/" + path] = content
-      }
-      additions["Windows/System32/winpeshl.ini"] = start["winpeshl.ini"]!
+      let additions = bootImageAdditions()
       func file(_ path: String) throws -> WindowsMediaFile {
         do { return try WindowsMediaFile(contentsOf: disc.appendingPathComponent(path)) } catch {
           throw WindowsSetupError.unreadableImage
@@ -191,7 +221,7 @@
           content: .init(
             Self.target(
               setupPartition: setupPartition, windowsPartition: windowsPartition,
-              edition: edition))),
+              edition: edition, espPartition: espPartition))),
       ]
       for (index, part) in try image.split(maximumBytes: Self.partBytes).enumerated() {
         files.append(
@@ -208,16 +238,23 @@
     }
 
     /// Windows names a volume by its partition's ID.
-    static func target(setupPartition: String, windowsPartition: String, edition: Int) -> Data {
+    static func target(
+      setupPartition: String, windowsPartition: String, edition: Int,
+      espPartition: String? = nil
+    ) -> Data {
       func volume(_ partition: String) -> String {
         #"\\?\Volume{"# + partition.lowercased() + #"}\"#
       }
-      return Data(
-        [
-          "set AURORA_SETUP_VOLUME=" + volume(setupPartition),
-          "set AURORA_WINDOWS_VOLUME=" + volume(windowsPartition),
-          "set AURORA_WINDOWS_INDEX=\(edition)", "",
-        ].joined(separator: "\r\n").utf8)
+      var lines = [
+        "set AURORA_SETUP_VOLUME=" + volume(setupPartition),
+        "set AURORA_WINDOWS_VOLUME=" + volume(windowsPartition),
+        "set AURORA_WINDOWS_INDEX=\(edition)",
+      ]
+      if let espPartition, UUID(uuidString: espPartition) != nil {
+        lines.append("set AURORA_ESP_VOLUME=" + volume(espPartition))
+      }
+      lines.append("")
+      return Data(lines.joined(separator: "\r\n").utf8)
     }
   }
 
@@ -256,7 +293,7 @@
       try WindowsDiscImage.withContents(image) { disc in
         _ = try media.volume(
           disc: disc, bytes: partitionBytes, offset: 0, setupPartition: Self.unassigned,
-          windowsPartition: Self.unassigned)
+          windowsPartition: Self.unassigned, espPartition: Self.unassigned)
       }
     }
 
@@ -276,15 +313,25 @@
     /// Writes the partition and reads it back.
     func write(
       to partition: RemovalPartition, windows: RemovalPartition,
+      esp: RemovalPartition? = nil,
       platform: NativePayloadImagePlatform, verify: (RemovalPartition) throws -> Void
     ) throws -> NativeRawImageReceipt {
       guard partition.type == NativePartitionType.efi.reportedName,
-        windows.type == NativePartitionType.windows.reportedName, partition.uuid != windows.uuid
+        windows.type == NativePartitionType.windows.reportedName,
+        partition.uuid.lowercased() != windows.uuid.lowercased()
       else { throw NativeRawImageError.invalidTarget }
+      if let esp {
+        guard esp.type == NativePartitionType.efi.reportedName,
+          UUID(uuidString: esp.uuid) != nil,
+          esp.uuid.lowercased() != partition.uuid.lowercased(),
+          esp.uuid.lowercased() != windows.uuid.lowercased()
+        else { throw NativeRawImageError.invalidTarget }
+      }
       let written = try WindowsDiscImage.withContents(image) { disc in
         let volume = try media.volume(
           disc: disc, bytes: partition.size, offset: partition.offset,
-          setupPartition: partition.uuid, windowsPartition: windows.uuid)
+          setupPartition: partition.uuid, windowsPartition: windows.uuid,
+          espPartition: esp?.uuid)
         try verify(partition)
         let descriptor = try platform.writer.openTarget(partition)
         defer { close(descriptor) }
@@ -304,6 +351,10 @@
   }
 
   extension WindowsSetupContract {
+    /// Headroom reserved in `ExecuteWindow.auraSlot` for the appended `winmu=...`
+    /// Stage 2 configuration line. Matches `NativeESPFilesExecution.checkMember`.
+    static let stage2ConfigurationHeadroom: UInt64 = 256
+
     /// What the startup partition holds for a payload's file: Stage 2 also
     /// says where Windows' firmware is, on this very partition.
     static func startupContent(
@@ -316,7 +367,13 @@
       guard bytes.suffix(8) == Data("STACKBOT".utf8), UUID(uuidString: espUUID) != nil else {
         throw NativeBootChainError.missingStage2
       }
-      return bytes + startLine(espUUID: espUUID)
+      let configured = bytes + startLine(espUUID: espUUID)
+      if path == AuraStage1Format.confinedStage2Path,
+        UInt64(configured.count) > ExecuteWindow.auraSlot
+      {
+        throw NativeBootChainError.confinedStage2TooLarge
+      }
+      return configured
     }
   }
 #endif

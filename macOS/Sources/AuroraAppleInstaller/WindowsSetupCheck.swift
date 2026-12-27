@@ -30,10 +30,11 @@
       package var offset: UInt64
       package var setupPartition: String
       package var windowsPartition: String
+      package var espPartition: String?
 
       package init(
         payload: URL, metadata: URL, image: URL, edition: Int, output: URL, offset: UInt64,
-        setupPartition: String, windowsPartition: String
+        setupPartition: String, windowsPartition: String, espPartition: String? = nil
       ) {
         self.payload = payload
         self.metadata = metadata
@@ -43,6 +44,7 @@
         self.offset = offset
         self.setupPartition = setupPartition
         self.windowsPartition = windowsPartition
+        self.espPartition = espPartition
       }
     }
 
@@ -82,7 +84,8 @@
       try WindowsDiscImage.withContents(link) { disc in
         try media.volume(
           disc: disc, bytes: bytes, offset: request.offset,
-          setupPartition: request.setupPartition, windowsPartition: request.windowsPartition
+          setupPartition: request.setupPartition, windowsPartition: request.windowsPartition,
+          espPartition: request.espPartition
         ).write(to: FileOutput(handle))
       }
     }
