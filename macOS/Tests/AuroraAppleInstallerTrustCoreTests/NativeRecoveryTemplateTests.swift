@@ -41,7 +41,8 @@
       XCTAssertEqual(try tree.read(path, maximum: 65536), NativeRecoveryLauncher.current)
       for name in ["OmarchyRecovery", "AuroraRecovery"] {
         let binary = root.appendingPathComponent("Aurora Installer.app/Contents/MacOS/" + name)
-        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(
+          at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("#!/bin/sh\n[ \"$1\" = \"\(name) test\" ]\n".utf8).write(to: binary)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
         let process = Process()
