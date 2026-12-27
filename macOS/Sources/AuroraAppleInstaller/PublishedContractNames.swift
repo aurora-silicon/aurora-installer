@@ -21,14 +21,23 @@ public enum PublishedContractNames {
   static let legacyRecoveryGUI = "omarchy-native-v1"
   /// The volume icon name payloads declared before per-distribution icons.
   public static let legacyVolumeIcon = "omarchy-volume.icns"
-  /// The released Recovery app's executable.
-  public static let recoveryExecutableName = "OmarchyRecovery"
-  /// The Recovery app's executable, relative to its bundle.
+  public static let recoveryExecutableName = "AuroraRecovery"
   public static let recoveryExecutablePath = "Contents/MacOS/" + recoveryExecutableName
-  /// The Recovery app's Info.plist marker for its build mode.
-  public static let recoveryBuildModeKey = "OmarchyRecoveryBuildMode"
-  /// The Recovery app's Info.plist marker for its install-data layout.
-  public static let recoveryDataLayoutKey = "OmarchyRecoveryDataLayout"
-  /// The Recovery app's inventory manifest, shipped beside it in payloads.
-  public static let recoveryManifestName = "omarchy-recovery-app.json"
+  public static let recoveryBuildModeKey = "AuroraRecoveryBuildMode"
+  public static let recoveryDataLayoutKey = "AuroraRecoveryDataLayout"
+  public static let recoveryManifestName = "aurora-recovery-app.json"
+  static let legacyExecutableName = "OmarchyRecovery"
+  static let legacyExecutablePath = "Contents/MacOS/" + legacyExecutableName
+
+  /// The signed executable and both markers must describe the same build.
+  static func recoveryPath(in info: [String: Any]) -> String? {
+    guard let name = info["CFBundleExecutable"] as? String,
+      name == recoveryExecutableName || name == legacyExecutableName,
+      info[name + "BuildMode"] as? String == "recovery",
+      info[name + "DataLayout"] as? String == "external-install-data-v1"
+    else { return nil }
+    let other = name == recoveryExecutableName ? legacyExecutableName : recoveryExecutableName
+    guard info[other + "BuildMode"] == nil, info[other + "DataLayout"] == nil else { return nil }
+    return "Contents/MacOS/" + name
+  }
 }

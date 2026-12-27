@@ -12,7 +12,6 @@ import gzip
 import io
 import json
 from pathlib import Path
-import plistlib
 import re
 import struct
 import sys
@@ -498,9 +497,6 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         if image['images'][name] != {'bytes': path.stat().st_size, 'sha256': digest(path)}:
             raise ValueError('filesystem image identity mismatch: ' + name)
     recovery_manifest = aurora_recovery.app_inventory(recovery)
-    info = plistlib.loads(regular(recovery / 'Contents/Info.plist').read_bytes())
-    if info.get('OmarchyRecoveryBuildMode') != 'recovery' or info.get('OmarchyRecoveryDataLayout') != 'external-install-data-v1':
-        raise ValueError('requires the real native Recovery build')
     if output.exists() and not reuse_payload:
         raise ValueError('output exists; use a new release directory')
     output.mkdir(parents=True, exist_ok=reuse_payload)
@@ -516,11 +512,11 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     for path in sorted(recovery.rglob('*')):
         if path.is_file():
             files[prefix + aurora_recovery.APP_NAME + '/' + path.relative_to(recovery).as_posix()] = path
-    manifest_name = prefix + aurora_recovery.MANIFEST_NAME
     manifest_data = (json.dumps(recovery_manifest, sort_keys=True, indent=2) + '\n').encode()
     if reuse_payload:
         # Interrupted metadata assembly can reuse only a closed, fully verified ZIP.
         with zipfile.ZipFile(payload) as archive:
+            manifest_name = aurora_recovery.manifest_member(archive)
             if set(archive.namelist()) != set(files) | {manifest_name}:
                 raise ValueError('existing payload member inventory differs')
             if archive.read(manifest_name) != manifest_data:

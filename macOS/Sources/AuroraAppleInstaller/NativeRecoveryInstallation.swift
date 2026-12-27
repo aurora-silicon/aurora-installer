@@ -129,6 +129,9 @@
       let configuration = try json(config)
       let payloadManifest = try json(manifest)
       let templateIdentity = try NativeRecoveryTemplate.templateIdentity(template, owner: owner)
+      // A resumed job may have a receipt for the earlier launcher. Check
+      // its app before recording publication, then recheck at the checkpoint.
+      try verifyLauncher(in: system)
       let publication = try json([
         "plan_digest": approved.planDigest, "binding_digest": package.bindingDigest,
         "configuration": config, "manifest": manifest,
@@ -181,15 +184,7 @@
         template,
         to: systemRoot.appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName),
         owner: owner, parentIsVolumeRoot: true, verify: { try verifyApp($0, template.requirement) })
-      let launcher = try system.read(
-        "Finish Installation.app/Contents/Resources/step2.sh", maximum: 65536)
-      guard
-        String(data: launcher, encoding: .utf8)?.contains(
-          "../../../Aurora Installer.app/" + PublishedContractNames.recoveryExecutablePath) == true,
-        let marker = try PropertyListSerialization.propertyList(
-          from: system.read(".IAPhysicalMedia", maximum: 65536), format: nil) as? [String: Any],
-        marker["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
-      else { throw NativeHandoffValidationError.changedContent }
+      try verifyLauncher(in: system)
       try target.verifyUnchanged()
       try file.publishEvidence(
         json([
@@ -197,6 +192,20 @@
           "publication_sha256": NativeStubFileStore.hash(publication),
         ]),
         identifier: "native-recovery-staged")
+    }
+
+    private func verifyLauncher(in system: NativeHandoffFileTree) throws {
+      let launcher = try system.read(NativeRecoveryLauncher.relativePath, maximum: 65536)
+      let legacyPath = PublishedContractNames.legacyExecutablePath
+      let legacyApp = template.app.appendingPathComponent(legacyPath)
+      guard
+        launcher == NativeRecoveryLauncher.current
+          || (launcher == NativeRecoveryLauncher.legacy
+            && FileManager.default.isExecutableFile(atPath: legacyApp.path)),
+        let marker = try PropertyListSerialization.propertyList(
+          from: system.read(".IAPhysicalMedia", maximum: 65536), format: nil) as? [String: Any],
+        marker["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName
+      else { throw NativeHandoffValidationError.changedContent }
     }
 
     private func verifyData(_ root: URL, expected: [String: NativeStubFileIdentity]) throws {

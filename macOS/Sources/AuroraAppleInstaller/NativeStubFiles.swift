@@ -4,6 +4,42 @@
   import Foundation
   import IOKit
 
+  enum NativeRecoveryLauncher {
+    static let relativePath = "Finish Installation.app/Contents/Resources/step2.sh"
+    private static let header =
+      "#!/bin/sh\nset -eu\nresources=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+    private static let app = "$resources/../../../" + InstallerProductIdentity.recoveryAppBundleName
+    private static let currentPath = app + "/" + PublishedContractNames.recoveryExecutablePath
+    private static let oldPath = app + "/" + PublishedContractNames.legacyExecutablePath
+    private static let fallback = "exec \"\(oldPath)\" \"$@\"\n"
+    static let legacy = Data((header + fallback).utf8)
+    private static let preferred =
+      "if [ -x \"\(currentPath)\" ]; then exec \"\(currentPath)\" \"$@\"; fi\n"
+    static let current = Data((header + preferred + fallback).utf8)
+
+    // Install the dual launcher before exchanging apps so either side of a
+    // rollback remains launchable. Never replace an unrelated script.
+    static func upgradeIfNeeded(in tree: NativeHandoffFileTree) throws {
+      guard try !tree.isAbsent(relativePath),
+        try tree.read(relativePath, maximum: 65536) == legacy
+      else { return }
+      let (parent, leaf) = try tree.writableParent(relativePath)
+      defer { close(parent) }
+      let temporary = ".step2-" + UUID().uuidString
+      let fd = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { throw NativeStubFileError.writeFailed }
+      defer {
+        close(fd)
+        unlinkat(parent, temporary, 0)
+      }
+      let count = current.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+      guard count == current.count, fchmod(fd, 0o755) == 0, fsync(fd) == 0,
+        renameat(parent, temporary, parent, leaf) == 0, fsync(parent) == 0,
+        try tree.read(relativePath, maximum: 65536) == current
+      else { throw NativeStubFileError.writeFailed }
+    }
+  }
+
   protocol NativeStubFilesExecuting: Sendable {
     var firmwarePlan: NativeStubFilePlan? { get }
     /// Refuses, before the first disk change, a stage macOS lacks the free
@@ -614,11 +650,8 @@
       ) {
         try await $0.data(plan.systemVersion, at: $1)
       }
-      let launcher =
-        "#!/bin/sh\nset -eu\nresources=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
-        + "exec \"$resources/../../../\(InstallerProductIdentity.recoveryAppBundleName)/\(PublishedContractNames.recoveryExecutablePath)\" \"$@\"\n"
-      try await copy("System", "Finish Installation.app/Contents/Resources/step2.sh") {
-        try await $0.data(Data(launcher.utf8), at: $1, mode: 0o755)
+      try await copy("System", NativeRecoveryLauncher.relativePath) {
+        try await $0.data(NativeRecoveryLauncher.current, at: $1, mode: 0o755)
       }
       let marker = try PropertyListSerialization.data(
         fromPropertyList: [

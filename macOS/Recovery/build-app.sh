@@ -32,13 +32,13 @@ while IFS= read -r -d '' object; do
 done < <(find .build/release/ -name '*.o' -print0)
 ./Tools/require-macos13.sh .build/release/AuroraRecovery
 ./test-all.sh "$OUT/checks"
-# Released templates and the payloads built from them name the executable
-# OmarchyRecovery, and installers check that name, so the bundle keeps it.
-cp .build/release/AuroraRecovery "$APP/Contents/MacOS/OmarchyRecovery"
-[[ "$("$APP/Contents/MacOS/OmarchyRecovery" --build-mode)" == "$MODE" ]]
+# Remove only the previous build's executable when reusing the output directory.
+rm -f "$APP/Contents/MacOS/OmarchyRecovery" "$OUT/omarchy-recovery-app.json"
+cp .build/release/AuroraRecovery "$APP/Contents/MacOS/AuroraRecovery"
+[[ "$("$APP/Contents/MacOS/AuroraRecovery" --build-mode)" == "$MODE" ]]
 # The small Recovery OS may omit frameworks present in a full macOS install.
 # Recovery stubs can omit UI and hashing frameworks present in full macOS.
-dependencies=$(xcrun otool -L "$APP/Contents/MacOS/OmarchyRecovery")
+dependencies=$(xcrun otool -L "$APP/Contents/MacOS/AuroraRecovery")
 if [[ $dependencies == *'/SwiftUI.framework/'* ||
       $dependencies == *'/Combine.framework/'* ||
       $dependencies == *'/CryptoKit.framework/'* ||
@@ -66,10 +66,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>OmarchyRecovery</string>
+<key>CFBundleExecutable</key><string>AuroraRecovery</string>
 <key>CFBundleIdentifier</key><string>org.aurorasilicon.recovery.$MODE</string>
-<key>OmarchyRecoveryBuildMode</key><string>$MODE</string>
-<key>OmarchyRecoveryDataLayout</key><string>external-install-data-v1</string>
+<key>AuroraRecoveryBuildMode</key><string>$MODE</string>
+<key>AuroraRecoveryDataLayout</key><string>external-install-data-v1</string>
 <key>CFBundleName</key><string>Aurora Installer</string>
 <key>CFBundleDisplayName</key><string>Aurora Installer</string>
 <key>CFBundleIconFile</key><string>AuroraInstaller.icns</string>
@@ -86,6 +86,6 @@ codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework AppKit Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"
 "$OUT/bundle-lookup-check" "$(cd "$APP" && pwd)"
 if [[ "$MODE" == "recovery" ]]; then
-  python3 ../scripts/recovery_payload.py "$APP" "$OUT/omarchy-recovery-app.json"
+  python3 ../scripts/recovery_payload.py "$APP" "$OUT/aurora-recovery-app.json"
 fi
 printf 'Built %s\n' "$APP"

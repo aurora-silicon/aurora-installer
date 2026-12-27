@@ -340,9 +340,9 @@ def template_seeds():
     info = plistlib.dumps(
         {
             "CFBundleDisplayName": "Aurora Installer",
-            "CFBundleExecutable": "OmarchyRecovery",
-            "OmarchyRecoveryBuildMode": "recovery",
-            "OmarchyRecoveryDataLayout": "external-install-data-v1",
+            "CFBundleExecutable": "AuroraRecovery",
+            "AuroraRecoveryBuildMode": "recovery",
+            "AuroraRecoveryDataLayout": "external-install-data-v1",
         }
     )
 
@@ -352,7 +352,7 @@ def template_seeds():
 
     app = {
         "Contents/Info.plist": info,
-        "Contents/MacOS/OmarchyRecovery": b"\xcf\xfa\xed\xfe synthetic",
+        "Contents/MacOS/AuroraRecovery": b"\xcf\xfa\xed\xfe synthetic",
         "Contents/Resources/a/b.txt": b"resource",
     }
     return {

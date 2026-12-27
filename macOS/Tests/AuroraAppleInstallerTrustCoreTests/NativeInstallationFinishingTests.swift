@@ -32,6 +32,7 @@
       init(
         machine: String = "j700", machO: Bool = false, secureStage1StandIn: Bool = false,
         customStage1: Data? = nil, installIDs: Bool = false,
+        recoveryName: String = PublishedContractNames.recoveryExecutableName,
         preparedSource: URL = URL(string: "https://example.test/restore.ipsw")!
       ) async throws {
         self.machine = machine
@@ -96,13 +97,13 @@
           attributes: [.posixPermissions: 0o700])
         try PropertyListSerialization.data(
           fromPropertyList: [
-            "CFBundleExecutable": "OmarchyRecovery",
+            "CFBundleExecutable": recoveryName,
             "CFBundleDisplayName": InstallerProductIdentity.appName,
-            "OmarchyRecoveryBuildMode": "recovery",
-            "OmarchyRecoveryDataLayout": "external-install-data-v1",
+            recoveryName + "BuildMode": "recovery",
+            recoveryName + "DataLayout": "external-install-data-v1",
           ], format: .xml, options: 0
         ).write(to: app.appendingPathComponent("Contents/Info.plist"))
-        let executable = app.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+        let executable = app.appendingPathComponent("Contents/MacOS/" + recoveryName)
         try Data("synthetic Recovery executable".utf8).write(to: executable)
         try FileManager.default.setAttributes(
           [.posixPermissions: 0o700], ofItemAtPath: executable.path)
@@ -686,6 +687,50 @@
       XCTAssertEqual(
         try NativeStubFileStore.hash(Data(contentsOf: fallback)),
         expected.installerData["asahi/all_firmware.tar.gz"]?.sha256)
+    }
+
+    func testRecoveryChecksLauncherBeforeRecordingOrPublishing() async throws {
+      let fixture = try await Fixture()
+      _ = try await fixture.prepareVendor()
+      let script = fixture.system.appendingPathComponent(NativeRecoveryLauncher.relativePath)
+      func hasEvidence(_ identifier: String) throws -> Bool {
+        let journal = try NativeInstallJournalFile(
+          url: fixture.base.journal, package: fixture.base.package, owner: geteuid())
+        return try journal.containsEvidence(identifier)
+      }
+      for bytes in [NativeRecoveryLauncher.legacy, Data("unrelated".utf8)] {
+        try bytes.write(to: script)
+        do {
+          try await fixture.prepareRecovery()
+          XCTFail("Published an app with an incompatible launcher")
+        } catch NativeHandoffValidationError.changedContent {}
+        XCTAssertEqual(try Data(contentsOf: script), bytes)
+        XCTAssertFalse(try hasEvidence("native-recovery-publication"))
+        XCTAssertFalse(try hasEvidence("native-recovery-staged"))
+        for path in ["Aurora/Recovery/InstallData", InstallerProductIdentity.recoveryAppBundleName]
+        {
+          XCTAssertFalse(
+            FileManager.default.fileExists(atPath: fixture.system.appendingPathComponent(path).path)
+          )
+        }
+      }
+      try NativeRecoveryLauncher.current.write(to: script)
+      try await fixture.prepareRecovery()
+      XCTAssertTrue(try hasEvidence("native-recovery-staged"))
+    }
+
+    func testRecoveryCanStageMatchingEarlierAppWithoutChangingLauncher() async throws {
+      let fixture = try await Fixture(recoveryName: PublishedContractNames.legacyExecutableName)
+      _ = try await fixture.prepareVendor()
+      let script = fixture.system.appendingPathComponent(NativeRecoveryLauncher.relativePath)
+      try NativeRecoveryLauncher.legacy.write(to: script)
+      try await fixture.prepareRecovery()
+      try await fixture.prepareRecovery()
+      XCTAssertEqual(try Data(contentsOf: script), NativeRecoveryLauncher.legacy)
+      let app = fixture.system.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName)
+      let path = app.appendingPathComponent(PublishedContractNames.legacyExecutablePath)
+      XCTAssertTrue(FileManager.default.isExecutableFile(atPath: path.path))
     }
 
     func testRecoveryResumesPartialDataAndMissingAppWithoutReplacingSystem() async throws {

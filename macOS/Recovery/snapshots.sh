@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 [[ $(uname -s) == Darwin ]] || { echo 'Recovery snapshots need macOS' >&2; exit 1; }
 app="${1:-build/Aurora Installer.app}"
 out="${2:-build/snapshots}"
-binary="$app/Contents/MacOS/OmarchyRecovery"
+binary="$app/Contents/MacOS/AuroraRecovery"
 [[ "$("$binary" --build-mode)" == "preview" ]] || { echo "$app is not a preview build" >&2; exit 1; }
 mkdir -p "$out"
 for flavour in aurora omarchy; do
