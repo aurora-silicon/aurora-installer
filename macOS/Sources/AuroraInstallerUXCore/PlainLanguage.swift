@@ -18,6 +18,23 @@
       "Aurora installs next to macOS. To switch between them, hold the power button when your Mac starts."
     public static let checkContinue = "Continue"
     public static let checkAgain = "Check again"
+
+    static func recoveryInspectionFailure(_ message: String) -> FailureDisplay {
+      // Only display known guidance. A helper error can contain private details.
+      if message == RecoveryAccountReply.multipleInstallations {
+        return FailureDisplay(
+          headline: "Choose an installation in Recovery",
+          plainDetail: RecoveryAccountReply.multipleInstallations)
+      }
+      return FailureDisplay(
+        headline: "Couldn’t check Recovery setup",
+        plainDetail:
+          "Aurora couldn’t tell whether an earlier installation still needs a recovery user.",
+        remedy:
+          "Choose Check again. If that fails, keep macOS and report only this message on the installer’s GitHub Issues page."
+      )
+    }
+
     /// Back to the distribution and desktop chooser.
     public static let chooseSystem = "Choose a system"
     public static let inspectingHeadline = "Checking this Mac…"
