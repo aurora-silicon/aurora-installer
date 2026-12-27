@@ -227,12 +227,12 @@
     static func updateRecoveryApp(
       for target: RecoveryAccountTarget, resumeAccount: Bool = false
     ) throws {
-      let source = URL(fileURLWithPath: InstallerProductIdentity.installedRecoveryTemplateDirectory)
+      let source = URL(fileURLWithPath: NativeRecoveryTemplate.storagePath)
         .appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName)
       let fm = FileManager.default
       guard fm.fileExists(atPath: source.path),
         let requirement = NativeRecoveryTemplate.requirement(
-          environment: ProcessInfo.processInfo.environment)
+          environment: AuroraRecoveryInstall.signingEnvironment)
       else {
         throw AccountSetupFailure(
           "This helper is missing its verified native Recovery template. Reinstall the updated installer."

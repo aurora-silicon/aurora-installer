@@ -21,12 +21,17 @@ enum InstallerHelperSetup {
   )
 
   static var display: HelperDisplay {
-    HelperDisplay(status: provisioner.registrationStatus, canInstall: canInstall)
+    if AuroraRecoveryInstall.isActive {
+      return HelperDisplay(
+        status: AuroraRecoveryInstall.isReady ? .current : .missing, canInstall: false)
+    }
+    return HelperDisplay(status: provisioner.registrationStatus, canInstall: canInstall)
   }
 
   /// Asks the helper itself, so a switched-off helper shows as `.disabled`.
   static func probeDisplay() async -> HelperDisplay {
-    HelperDisplay(status: await provisioner.probeStatus(), canInstall: canInstall)
+    if AuroraRecoveryInstall.isActive { return display }
+    return HelperDisplay(status: await provisioner.probeStatus(), canInstall: canInstall)
   }
 
   @Sendable static func configuration() throws -> InstallerReleaseConfiguration {
@@ -68,6 +73,10 @@ enum InstallerHelperSetup {
   /// stays alive across operations while the app is open and retires if the
   /// app crashes.
   static func ensureSessionLease() async throws {
+    if AuroraRecoveryInstall.isActive {
+      guard AuroraRecoveryInstall.isReady else { throw InstallerHelperSetupError.unavailable }
+      return
+    }
     guard await currentOrCreateLease()?.acquire() == true else {
       throw InstallerHelperSetupError.unavailable
     }
@@ -77,6 +86,7 @@ enum InstallerHelperSetup {
   /// helper when idle on normal app termination. Package-installed helpers on
   /// ad hoc builds are left registered.
   static func retireSessionOnQuit() {
+    guard !AuroraRecoveryInstall.isActive else { return }
     SessionAuthorization.shared.reset()
     let existing = sessionLeaseLock.withLock { () -> HelperSessionLease? in
       defer { sessionLease = nil }
@@ -96,6 +106,10 @@ enum InstallerHelperSetup {
   static func ensure(
     _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool = false
   ) async throws {
+    if AuroraRecoveryInstall.isActive {
+      guard AuroraRecoveryInstall.isReady else { throw InstallerHelperSetupError.unavailable }
+      return
+    }
     // This credential belongs to the owner-only operation. Never use it to
     // obtain launchd rights, even when installation is the first action.
     do {
@@ -109,6 +123,10 @@ enum InstallerHelperSetup {
   /// Makes the helper ready using macOS's standard administrator dialog so the
   /// app never prompts for or holds raw passwords.
   static func ensureWithSystemDialog(reenablingSwitchedOff: Bool = false) async throws {
+    if AuroraRecoveryInstall.isActive {
+      guard AuroraRecoveryInstall.isReady else { throw InstallerHelperSetupError.unavailable }
+      return
+    }
     try await mapOutcome(
       await provisioner.ensureCurrentWithDialog(reenablingSwitchedOff: reenablingSwitchedOff))
   }

@@ -185,6 +185,10 @@
     /// service launchd cannot keep alive answers nothing at all, which is
     /// what the timeout is for.
     public func ping(timeout: Duration = .seconds(8)) async throws {
+      if AuroraRecoveryInstall.isActive {
+        _ = try AuroraRecoveryInstall.requireSession()
+        return
+      }
       let connection = makeConnection()
       let connectionHandle = SendableXPCConnection(connection)
       let timer = Task {
@@ -591,6 +595,12 @@
       let template =
         action == "handoff" || action == "prepare"
         ? try NativeRecoveryTemplate.archiveData(from: NativeRecoveryTemplate.bundledURL()) : Data()
+      if AuroraRecoveryInstall.isActive {
+        let service = try AuroraRecoveryInstall.requireSession().server
+        return try await service.recoveryAccount(
+          action: action, ticket: ticket, username: username,
+          password: password, recoveryTemplate: template)
+      }
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
       let timer = Task {
@@ -663,6 +673,9 @@
         fileDescriptor: descriptor,
         closeOnDealloc: true
       )
+      if AuroraRecoveryInstall.isActive && jobContext == nil {
+        throw AuroraRecoveryError.unavailable
+      }
       if let jobContext {
         return try await submitPersistentJob(
           directoryHandle: directoryHandle, authorization: authorization,
@@ -736,6 +749,21 @@
           any ClosedEngineXPCService, @escaping @Sendable (Data?, NSError?) -> Void
         ) -> Void
     ) async throws -> InstallerJobSnapshot {
+      if AuroraRecoveryInstall.isActive {
+        let endpoint = try AuroraRecoveryInstall.requireSession().endpoint
+        let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+          invoke(endpoint) { data, error in
+            if let error {
+              continuation.resume(throwing: InstallerJobXPCCodec.decodedError(error))
+            } else if let data, data.count <= 12 * 1_048_576 {
+              continuation.resume(returning: data)
+            } else {
+              continuation.resume(throwing: InstallerJobError.unsafeState)
+            }
+          }
+        }
+        return try JSONDecoder().decode(InstallerJobSnapshot.self, from: bytes)
+      }
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
       var timer: Task<Void, any Error>?

@@ -319,7 +319,7 @@
     var arguments: [String] {
       switch self {
       case .rootDiskInfo:
-        ["info", "-plist", "/"]
+        ["info", "-plist", AuroraRecoveryInstall.system]
       case .apfsResizeLimits(let container):
         ["apfs", "resizeContainer", container.rawValue, "limits", "-plist"]
       case .apfsVolumes(let container):

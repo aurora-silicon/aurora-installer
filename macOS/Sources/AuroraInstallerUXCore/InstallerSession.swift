@@ -1941,6 +1941,9 @@
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }
       recoveryAccount = reply
+      if AuroraRecoveryInstall.isActive {
+        return try await Task.detached { try AuroraRecoveryInstall.finish(target) }.value
+      }
       return environment.requestShutdown()
     }
 

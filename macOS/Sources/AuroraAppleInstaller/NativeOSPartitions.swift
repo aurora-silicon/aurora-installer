@@ -204,6 +204,23 @@
       }
       let layout = try NativeOSPartitionPlan(
         metadata: bytes, available: approved.lengthBytes - firmware.stubBytes)
+      if AuroraRecoveryInstall.isActive {
+        let session = try AuroraRecoveryInstall.requireSession()
+        let source = session.choice.source
+        guard layout.parts.count == 3 else { throw NativeOSPartitionError.invalidMetadata }
+        let sizes = layout.parts.map(\.bytes)
+        let request = FreshWholeDiskRequest(
+          stubBytes: firmware.stubBytes, espBytes: sizes[0],
+          bootBytes: sizes[1], rootMinimumBytes: NativeInspectionMath.alignDown(sizes[2]),
+          label: "Aurora")
+        let rows = try source.checkExtent(
+          kind: approved.candidateKind, source: approved.sourceIdentifier,
+          offset: approved.offsetBytes, length: approved.lengthBytes, request: request,
+          recordedResume: session.checkedResume(package, plan: approved))
+        guard rows.map(\.size) == [firmware.stubBytes] + sizes else {
+          throw AuroraRecoveryError.changed
+        }
+      }
       return NativeOSPartitionsExecution(
         package: package, approved: approved, layout: layout,
         stubBytes: firmware.stubBytes, owner: owner, platform: platform)

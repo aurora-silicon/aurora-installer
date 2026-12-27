@@ -38,8 +38,9 @@ struct AuroraRecoverySource: Equatable, Sendable {
     account: String, administrators: Data, users: [String: Any]
   ) throws -> String {
     let parsed = try FreshFirstOwner.parseUsers(users)
-    guard case .existingOwnerAvailable(let owners) = FreshFirstOwner.decide(
-      macOSPresent: true, startupContainerFound: true, users: parsed),
+    guard
+      case .existingOwnerAvailable(let owners) = FreshFirstOwner.decide(
+        macOSPresent: true, startupContainerFound: true, users: parsed),
       let entries = try PropertyListSerialization.propertyList(
         from: administrators, format: nil) as? [String: Any],
       let entry = entries[account] as? [String: Any],
@@ -51,14 +52,16 @@ struct AuroraRecoverySource: Equatable, Sendable {
 
   func checkExtent(
     kind: String, source: String, offset: UInt64, length: UInt64,
-    request: FreshWholeDiskRequest
+    request: FreshWholeDiskRequest, recordedResume: Bool = false
   ) throws -> [FreshWholeDiskRow] {
     let end = offset.addingReportingOverflow(length)
     let macEnd = partition.offset.addingReportingOverflow(partition.size)
     guard admits(kind, source: source), !end.overflow, !macEnd.overflow,
       request.espBytes >= FreshWholeDiskRequest.minimumESPBytes,
       kind == "resize"
-        ? offset > partition.offset && end.partialValue == macEnd.partialValue
+        ? (recordedResume
+          ? offset == macEnd.partialValue
+          : offset > partition.offset && end.partialValue == macEnd.partialValue)
         : end.partialValue <= partition.offset || offset >= macEnd.partialValue
     else { throw AuroraRecoveryError.changed }
     return try FreshWholeDisk.rows(extentOffset: offset, extentSize: length, request: request)
@@ -70,12 +73,16 @@ public enum AuroraRecoveryError: Error, LocalizedError {
   public var errorDescription: String? {
     switch self {
     case .unavailable: "Open the installer from Terminal in macOS Recovery."
-    case .firmware: "Update macOS in Software Update to get the required firmware, then start Recovery again."
-    case .changed: "The selected macOS installation changed. Quit and check the disk in Disk Utility."
+    case .firmware:
+      "Update macOS in Software Update to get the required firmware, then start Recovery again."
+    case .changed:
+      "The selected macOS installation changed. Quit and check the disk in Disk Utility."
     case .locked: "Unlock and mount the macOS Data volume in Disk Utility, then check again."
     case .owner: "Enter the short name and password of an owner of the selected macOS volume."
-    case .trust: "Aurora couldn’t verify the signed installer. Download it again from the Aurora website."
-    case .storage: "Check that the macOS Data volume is writable and has free space. Keep macOS installed."
+    case .trust:
+      "Aurora couldn’t verify the signed installer. Download it again from the Aurora website."
+    case .storage:
+      "Check that the macOS Data volume is writable and has free space. Keep macOS installed."
     }
   }
 }

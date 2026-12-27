@@ -1468,10 +1468,12 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
         fd: fd, fileURL: resumeData, isResumePath: true, hasher: SHA256(), resumedOffset: 0,
         validator: nil)
     }
-    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "aurora-artifact-download-\(UUID().uuidString.lowercased())",
-      isDirectory: false
-    )
+    let tempURL =
+      (AuroraRecoveryInstall.applicationSupport ?? FileManager.default.temporaryDirectory)
+      .appendingPathComponent(
+        "aurora-artifact-download-\(UUID().uuidString.lowercased())",
+        isDirectory: false
+      )
     let fd = open(tempURL.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else {
       throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

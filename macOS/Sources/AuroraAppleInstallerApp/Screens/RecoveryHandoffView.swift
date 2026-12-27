@@ -188,8 +188,10 @@ struct RecoveryHandoffView: View {
         .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
       if !showingShutdownConfirmation {
         // Return brings the dialog back; the dialog guards the shutdown.
-        Button(PlainLanguage.recoveryShutDown) {
-          presentDialog()
+        Button(
+          AuroraRecoveryInstall.isActive ? "Continue in Recovery" : PlainLanguage.recoveryShutDown
+        ) {
+          if AuroraRecoveryInstall.isActive { shutDown() } else { presentDialog() }
         }
         .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
         .focused($shutDownButtonFocused)
@@ -285,12 +287,22 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    let steps = Copy.steps(pick: pickName, finishingAccount: finishingAccount)
+    let steps =
+      AuroraRecoveryInstall.isActive
+      ? [
+        "Continue to check whether this Recovery belongs to the new installation.",
+        "If it doesn’t, shut down and hold the power button until startup options appear.",
+        "Pick \(pickName), then Finish Installation, and sign in.",
+      ] : Copy.steps(pick: pickName, finishingAccount: finishingAccount)
     return VStack(alignment: .leading, spacing: Space.s) {
-      Text(finishingAccount ? "Your recovery user isn’t finished yet" : Copy.title)
-        .font((finishingAccount ? Font.title2 : Font.largeTitle).weight(.bold))
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityAddTraits(.isHeader)
+      Text(
+        AuroraRecoveryInstall.isActive
+          ? "Finish in Recovery"
+          : (finishingAccount ? "Your recovery user isn’t finished yet" : Copy.title)
+      )
+      .font((finishingAccount ? Font.title2 : Font.largeTitle).weight(.bold))
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityAddTraits(.isHeader)
       if let warning = handoffWarning {
         CautionCallout(text: warning)
       }
@@ -434,7 +446,10 @@ struct RecoveryHandoffView: View {
           choosingStartupDisk: owner)
         startupDiskSheet = nil
         if !accepted {
-          shutdownNote = Self.declinedShutdownNote
+          shutdownNote =
+            AuroraRecoveryInstall.isActive
+            ? "This Recovery isn’t paired with the new system. Choose Apple menu → Shut Down, then follow the steps above."
+            : Self.declinedShutdownNote
         }
       } catch {
         if error.localizedDescription.contains(RecoveryStartupDiskRefusal.notChanged) {

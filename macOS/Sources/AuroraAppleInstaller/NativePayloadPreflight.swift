@@ -101,8 +101,8 @@
       for (index, name) in ["boot.img", "root.img"].enumerated() {
         guard let size = partitions[index + 1]["size"] as? String,
           let capacity = try? NativeInstallationMetadata.bytes(size),
-          let member = members[name], UInt64(member.sizeBytes) <= capacity,
-          member.sizeBytes % 4096 == 0
+          let member = members[name], member.sizeBytes > 0,
+          FreshWholeDiskRequest.fits(image: UInt64(member.sizeBytes), partition: capacity)
         else { throw NativePayloadPreflightError.invalidPartitions }
         if let filesystem {
           let header = try await archive.readPrefix(member, maximumBytes: 0x11000)

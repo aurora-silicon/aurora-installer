@@ -621,7 +621,8 @@
               observed.target, authorization: startup,
               accepts: {
                 (try? validator.validate($0)) != nil
-                  && OpenDirectoryAdministratorMembership().isAdministrator($0.username)
+                  && (AuroraRecoveryInstall.isActive
+                    || OpenDirectoryAdministratorMembership().isAdministrator($0.username))
               })
           }
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
@@ -1033,6 +1034,9 @@
       operation: EngineHandoffOperation, progress: (any EngineJournalProgressSink)?,
       installConf: InstallConf?
     ) async throws -> (Data, InstallConfHandoff) {
+      if AuroraRecoveryInstall.isActive {
+        try AuroraRecoveryInstall.requireSession().admit(package, configuration: installConf)
+      }
       // A Stage 1 update runs only on a Reset package, which writes no install.conf.
       if operation == .updateStage1 {
         guard package.installationIntent == .reinstall, installConf == nil else {

@@ -48,7 +48,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     stagingEstimate: (@Sendable (String, StagedInstallerArtifact) async throws -> UInt64)? = nil,
     startupCheck: (@Sendable (String, StagedInstallerArtifact) throws -> Void)? = nil,
     macOSFreeBytes: @escaping @Sendable () throws -> UInt64 = {
-      try MacOSStagingVolume.freeBytes()
+      if let directory = AuroraRecoveryInstall.workingDirectory {
+        return try MacOSStagingVolume.freeBytes(directory: directory)
+      }
+      return try MacOSStagingVolume.freeBytes()
     },
     stubVersion: String? = DeveloperMode.shared.requestedStubVersion
   ) {
@@ -1294,9 +1297,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// This build profile's private Application Support folder.
   private static func pendingJobStoreDirectory() throws -> URL {
     guard
-      let support = FileManager.default.urls(
-        for: .applicationSupportDirectory, in: .userDomainMask
-      ).first
+      let support = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory, in: .userDomainMask
+        ).first
     else { throw InstallerAppError.workspaceUnavailable }
     let base = support.appendingPathComponent(
       InstallerBuildProfile.current.workspaceName, isDirectory: true)
@@ -1583,7 +1587,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return "The installation service reported: \(error)"
     }
     let deferredStagingDirectory: URL?
-    if operation == .install,
+    if AuroraRecoveryInstall.isActive && operation == .install {
+      guard bootMode == .dualBoot else { throw AuroraRecoveryError.changed }
+      try await waitUntilPayloadVerified()
+      deferredStagingDirectory = nil
+    } else if operation == .install,
       ["free", "resize"].contains(prepared.review.plan.candidateKind),
       VerifiedArtifactStager().requiresNetwork(for: prepared.review.assets.payload.artifact)
     {
@@ -1733,9 +1741,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// is needed. Keeping them took several GB from every later installation.
   private func discardDownloadsIfFinished(_ next: InstallerNextAction) {
     guard Self.finishedOnMac(next),
-      let support = FileManager.default.urls(
-        for: .applicationSupportDirectory, in: .userDomainMask
-      ).first
+      let support = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory, in: .userDomainMask
+        ).first
     else { return }
     lock.withLock { reusableAssets = nil }
     StubPrefetchOrchestrator.shared.cancelAndDiscard()
@@ -2034,10 +2043,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     buildProfile: InstallerBuildProfile, selection: AuroraInstallationSelection
   ) throws -> (staging: URL, scratch: URL, state: URL, handoff: URL) {
     guard
-      let applicationSupport = FileManager.default.urls(
-        for: .applicationSupportDirectory,
-        in: .userDomainMask
-      ).first
+      let applicationSupport = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory,
+          in: .userDomainMask
+        ).first
     else {
       throw InstallerAppError.workspaceUnavailable
     }

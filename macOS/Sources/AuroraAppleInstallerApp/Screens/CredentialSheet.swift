@@ -120,7 +120,8 @@ struct CredentialSheet: View {
     .background(flavour.palette.background.color)
     .disabled(context.isVerifying)
     .onAppear {
-      input.username = isSimulation ? "simulation" : NSUserName()
+      input.username =
+        isSimulation ? "simulation" : (AuroraRecoveryInstall.isActive ? "" : NSUserName())
       if isSimulation { input.password = "simulation-only" }
       if !isSimulation { focus = input.username.isEmpty ? .username : .password }
     }
@@ -147,6 +148,10 @@ struct CredentialSheet: View {
   }
 
   private var sheetDescription: String {
+    if AuroraRecoveryInstall.isActive {
+      return
+        "Enter an administrator’s short name and password for the selected macOS disk. The administrator must own this volume."
+    }
     if isSimulation {
       return "This simulation uses a test account. No real password is needed."
     }

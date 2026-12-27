@@ -50,6 +50,9 @@
         device: { try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier },
         command: { try InstallerLoggedCommand.checked($0, $1) },
         ownerUUID: { name in
+          if AuroraRecoveryInstall.isActive {
+            return try AuroraRecoveryInstall.requireSession().owner.identity(name)
+          }
           let user = try localUser(name, attributes: [kODAttributeTypeGUID])
           let values = try user.values(forAttribute: kODAttributeTypeGUID) as? [String]
           guard values?.count == 1, let value = values?.first, let id = UUID(uuidString: value)
@@ -65,6 +68,10 @@
         mountIsBrowsable: NativeHandoffMounts.isBrowsable,
         keepsRunningSystem: true,
         ownerName: { name in
+          if AuroraRecoveryInstall.isActive {
+            _ = try AuroraRecoveryInstall.requireSession().owner.identity(name)
+            return name
+          }
           guard let recordName = try localUser(name, attributes: []).recordName,
             !recordName.isEmpty
           else { throw NativeHandoffValidationError.invalidOwner }
@@ -89,6 +96,10 @@
     func disk(_ identifier: String) throws -> [String: Any] {
       let arguments = ["info", "-plist", identifier]
       guard keepsRunningSystem, identifier == "/" else { return try plist(arguments) }
+      if AuroraRecoveryInstall.isActive {
+        let choice = try AuroraRecoveryInstall.requireSession().choice
+        return try choice.info(choice.system, uuid: choice.source.system.uuid)
+      }
       return try RunningSystemInfo.read { try plist(arguments) }
     }
     private static func dictionary(_ output: Data) throws -> [String: Any] {

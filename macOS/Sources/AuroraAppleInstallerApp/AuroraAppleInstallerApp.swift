@@ -26,7 +26,9 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
   private var windowCloseGuards = [ObjectIdentifier: MainWindowCloseGuard]()
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if Self.removalInProgress {
+    if Self.removalInProgress || AuroraRecoveryInstall.isBusy
+      || (AuroraRecoveryInstall.isActive && Self.installationInProgress)
+    {
       NSSound.beep()
       return .terminateCancel
     }
@@ -48,7 +50,9 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     _ sender: NSWindow,
     wrappedShouldClose: () -> Bool
   ) -> Bool {
-    if Self.removalInProgress {
+    if Self.removalInProgress || AuroraRecoveryInstall.isBusy
+      || (AuroraRecoveryInstall.isActive && Self.installationInProgress)
+    {
       NSSound.beep()
       return false
     }
@@ -192,7 +196,7 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    if !Self.isSimulatedLaunch {
+    if !Self.isSimulatedLaunch && !AuroraRecoveryInstall.isActive {
       StubPrefetchOrchestrator.shared.cancelForQuit()
       if !Self.installationInProgress {
         InstallerHelperSetup.retireSessionOnQuit()
@@ -209,7 +213,9 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         return false
       }
     #endif
-    if Self.removalInProgress {
+    if Self.removalInProgress || AuroraRecoveryInstall.isBusy
+      || (AuroraRecoveryInstall.isActive && Self.installationInProgress)
+    {
       return false
     }
     if Self.installationInProgress {
@@ -341,6 +347,7 @@ struct AuroraAppleInstallerApp: App {
   /// Testers switch to a pre-release channel here. The choice only picks among
   /// the URLs already signed into this build; changing it restarts the check so
   /// nothing planned against one channel is installed from the other.
+  @State private var recoveryReady = !AuroraRecoveryInstall.isActive
   @State private var liveSession: InstallerSession?
   @State private var selection: AuroraInstallationSelection
 
@@ -459,7 +466,9 @@ struct AuroraAppleInstallerApp: App {
   /// The removal sheet, from Developer setup's tools, when the Installation
   /// menu's Erase Linux… could open it too.
   private var developerErase: (() -> Void)? {
-    guard !removalNeedsReview, !showsRemoval, liveSession?.canChangeChannel == true else {
+    guard !AuroraRecoveryInstall.isActive, !removalNeedsReview, !showsRemoval,
+      liveSession?.canChangeChannel == true
+    else {
       return nil
     }
     return {
@@ -595,12 +604,14 @@ struct AuroraAppleInstallerApp: App {
       onSessionAvailable: {
         liveSession = $0
         recoveryCheck = nil
-      }, onRemoveLinux: { showsRemoval = true },
+      }, onRemoveLinux: { if !AuroraRecoveryInstall.isActive { showsRemoval = true } },
       onEraseInstallation: {
+        guard !AuroraRecoveryInstall.isActive else { return }
         removalTarget = $0
         showsRemoval = true
       },
       onReturnSpace: {
+        guard !AuroraRecoveryInstall.isActive else { return }
         removalReturnsSpace = true
         showsRemoval = true
       },
@@ -632,7 +643,9 @@ struct AuroraAppleInstallerApp: App {
         showsMasthead: showsMasthead
       ) {
         Group {
-          if removalNeedsReview {
+          if !recoveryReady {
+            AuroraRecoverySourceView { recoveryReady = true }
+          } else if removalNeedsReview {
             VStack {
               ContentUnavailableView(
                 "Removal needs a check", systemImage: "externaldrive.badge.exclamationmark",
@@ -646,8 +659,8 @@ struct AuroraAppleInstallerApp: App {
         }
         .id(generation)
       }
-      .task(id: selection.profileID + channelCheck.uuidString) {
-        guard !isSimulation else { return }
+      .task(id: selection.profileID + channelCheck.uuidString + String(recoveryReady)) {
+        guard recoveryReady, !isSimulation else { return }
         // Another profile's channel says nothing about this one.
         channel = nil
         chooserReport = nil
@@ -660,8 +673,8 @@ struct AuroraAppleInstallerApp: App {
         guard !Task.isCancelled else { return }
         chooserReport = report
       }
-      .task {
-        guard !isSimulation, !checkedPendingInstallation else { return }
+      .task(id: recoveryReady) {
+        guard recoveryReady, !isSimulation, !checkedPendingInstallation else { return }
         checkedPendingInstallation = true
         defer { checkedRecoveryReminder = true }
         do {
@@ -791,7 +804,9 @@ struct AuroraAppleInstallerApp: App {
           removalReturnsSpace = false
           showsRemoval = true
         }
-        .disabled(removalNeedsReview || showsRemoval || liveSession?.canChangeChannel != true)
+        .disabled(
+          AuroraRecoveryInstall.isActive || removalNeedsReview || showsRemoval
+            || liveSession?.canChangeChannel != true)
         Divider()
         Toggle(PlainLanguage.developerModeMenuItem, isOn: developerModeBinding)
           .keyboardShortcut("d", modifiers: .command)
@@ -942,7 +957,7 @@ struct AuroraAppleInstallerApp: App {
   /// Developer mode can be turned on or off while the user is choosing a
   /// system or reviewing a plan, never while an installation or removal runs.
   private var canToggleDeveloperMode: Bool {
-    !removalNeedsReview && !showsRemoval && !removalBusy
+    !AuroraRecoveryInstall.isActive && !removalNeedsReview && !showsRemoval && !removalBusy
       && (choosingSystem || liveSession?.canChangeChannel == true)
   }
 

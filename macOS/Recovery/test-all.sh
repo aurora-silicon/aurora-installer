@@ -59,6 +59,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/Res
 Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
 compile_run fresh-whole-disk Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Tests/FreshWholeDiskCheck.swift
 compile_run fresh-whole-disk-gate Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift
+compile_run recovery-source Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift ../Sources/AuroraAppleInstaller/AuroraRecoverySource.swift Tests/AuroraRecoverySourceCheck.swift
 compile_run fresh-first-owner Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tests/FreshFirstOwnerCheck.swift
 compile_run fresh-payload-check -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
   Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift \

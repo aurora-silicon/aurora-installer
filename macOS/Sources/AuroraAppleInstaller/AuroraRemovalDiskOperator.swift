@@ -59,6 +59,12 @@
     /// Native installation inspection uses the same neutral disk graph without
     /// imposing the removal workflow's small, deliberately bounded layout.
     func snapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
+      if AuroraRecoveryInstall.isActive {
+        let choice = try AuroraRecoveryInstall.requireSession().choice
+        let snapshot = try readSnapshot(maximumPartitions: maximumPartitions, system: choice.system)
+        try choice.checked(snapshot)
+        return snapshot
+      }
       if let layoutCache,
         let kept = layoutCache.snapshot(maximumPartitions: maximumPartitions)
       {
@@ -82,7 +88,7 @@
       return snapshot
     }
 
-    private func readSnapshot(maximumPartitions: Int) throws -> RemovalSnapshot {
+    func readSnapshot(maximumPartitions: Int, system: String = "/") throws -> RemovalSnapshot {
       _ = try targetType().lowercased()
       // The queries below run on other threads, which don't inherit the
       // task's log; each takes it along so every query is recorded.
@@ -96,7 +102,7 @@
           Result { () throws -> Any in
             try log.run { () throws -> Any in
               switch index {
-              case 0: return try plist(["info", "-plist", "/"])
+              case 0: return try plist(["info", "-plist", system])
               case 1: return try plist(["list", "-plist", "internal", "physical"])
               case 2: return try volumeGroups()
               default: return try plist(["apfs", "list", "-plist"])

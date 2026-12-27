@@ -4,6 +4,10 @@
 
   extension NativeInspectionHardware {
     static func live() throws -> Self {
+      try live(selected: AuroraRecoveryInstall.session?.choice)
+    }
+
+    static func live(selected: AuroraRecoveryChoice?) throws -> Self {
       let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen")
       guard entry != 0 else { throw NativeInspectionError.invalidPolicy }
       defer { IOObjectRelease(entry) }
@@ -26,6 +30,38 @@
             as? [String: Any]
         else { return nil }
         return plist[key] as? String
+      }
+      if let selected {
+        let disks = MacRemovalDiskOperator()
+        let snapshot = try disks.readSnapshot(maximumPartitions: 4096, system: selected.system)
+        try selected.checked(snapshot)
+        let stores = snapshot.partitions.filter { $0.type == "Apple_APFS_ISC" }
+        guard stores.count == 1, let store = stores.first,
+          let isc = snapshot.containers.first(where: { $0.storeUUID == store.uuid }),
+          isc.volumes.filter({ $0.name == "iSCPreboot" }).count == 1,
+          let preboot = isc.volumes.first(where: { $0.name == "iSCPreboot" })
+        else { throw AuroraRecoveryError.firmware }
+        return try disks.withVolume(
+          preboot.identifier, uuid: preboot.uuid,
+          belongs: { info in
+            let stores = info["APFSPhysicalStores"] as? [[String: Any]]
+            return stores?.count == 1
+              && stores?.first?["APFSPhysicalStore"] as? String == store.identifier
+          }
+        ) { tree in
+          func field(_ file: String, _ key: String) throws -> String {
+            guard let bytes = try tree.read(["SFR", "current", file], limit: 65536),
+              let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+                as? [String: Any],
+              let result = plist[key] as? String, !result.isEmpty
+            else { throw AuroraRecoveryError.firmware }
+            return result
+          }
+          return try Self(
+            chipID: chipID, bootVersion: boot, macOSVersion: selected.version,
+            recoveryVersion: field("RestoreVersion.plist", "RestoreLongVersion"),
+            mainFirmwareVersion: field("SystemVersion.plist", "ProductVersion"))
+        }
       }
       return Self(
         chipID: chipID, bootVersion: boot,

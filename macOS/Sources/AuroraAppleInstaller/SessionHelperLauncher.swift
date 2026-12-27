@@ -245,7 +245,7 @@
       }
     }
 
-    private static func embeddedLaunchdJob(at path: String) throws -> Data? {
+    static func embeddedLaunchdJob(at path: String) throws -> Data? {
       MachOSection.contents(
         segment: "__TEXT", section: "__launchd_plist",
         of: try Data(contentsOf: URL(fileURLWithPath: path)))
