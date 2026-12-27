@@ -158,6 +158,69 @@
     func set() { lock.withLock { value = true } }
   }
 
+  /// Coordinates bounded pre-write cancellation for a direct helper submission
+  /// (such as Stage 1 update) so client disconnect can cancel the helper task
+  /// ONLY before disk mutation begins, never mid-write.
+  final class HelperCancellationBoundary: @unchecked Sendable {
+    @TaskLocal static var current: HelperCancellationBoundary?
+
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var cancellationRequested = false
+    private var diskMutationStarted = false
+    private var detached = false
+
+    /// Registers the spawned submission task; if cancellation was already
+    /// requested before disk mutation, cancels it immediately.
+    func attach(_ task: Task<Void, Never>) {
+      let shouldCancel = lock.withLock { () -> Bool in
+        guard !detached else { return false }
+        self.task = task
+        return cancellationRequested && !diskMutationStarted
+      }
+      if shouldCancel {
+        task.cancel()
+      }
+    }
+
+    /// Requests cancellation (for example when the client's XPC connection
+    /// drops). Cancels the task only when disk mutation has not started yet.
+    /// Returns true if cancellation was accepted pre-write, false once locked out.
+    @discardableResult
+    func cancelIfSafe() -> Bool {
+      let (accepted, taskToCancel): (Bool, Task<Void, Never>?) = lock.withLock {
+        guard !diskMutationStarted else { return (false, nil) }
+        cancellationRequested = true
+        return (true, task)
+      }
+      taskToCancel?.cancel()
+      return accepted
+    }
+
+    /// Atomically locks out cancellation right before disk writes begin.
+    /// Throws `CancellationError` if cancellation was already requested.
+    func beginDiskMutation() throws {
+      try lock.withLock {
+        if cancellationRequested || Task.isCancelled {
+          throw CancellationError()
+        }
+        diskMutationStarted = true
+      }
+    }
+
+    var isCancellationLockedOut: Bool {
+      lock.withLock { diskMutationStarted }
+    }
+
+    /// Releases the task reference once the submission finishes.
+    func detach() {
+      lock.withLock {
+        detached = true
+        task = nil
+      }
+    }
+  }
+
   public actor ClosedEngineHelperServer {
 
     private let workingDirectory: URL
@@ -520,7 +583,15 @@
       guard !isRetiring else { throw ClosedEngineHelperError.retiring }
       try work.beginJob()
       defer { work.endJob() }
-      return try await InstallerTimingRecorder.attempt(operation.rawValue) {
+      let observe: (@Sendable (String) -> Void)? = progress.map { sink in
+        { step in sink.stepDidBegin(step) }
+      }
+      let observeDetail: (@Sendable (String?) -> Void)? = progress.map { sink in
+        { detail in sink.statusDetailDidUpdate(detail) }
+      }
+      return try await InstallerTimingRecorder.attempt(
+        operation.rawValue, observe: observe, observeDetail: observeDetail
+      ) {
         try await executeSubmittedPackage(
           packageDirectory: packageDirectory, authorization: authorization, operation: operation,
           progress: progress, jobIdentifier: nil, installConf: nil)
@@ -1011,36 +1082,55 @@
       reply: @escaping @Sendable (Data?, NSError?) -> Void
     ) {
       // NSXPCConnection.current() is only valid synchronously inside the
-      // exported method, so the client proxy is captured before the Task.
+      // exported method, so the client proxy and connection are captured before
+      // the Task.
+      let connection = NSXPCConnection.current()
       let client =
-        NSXPCConnection.current()?
+        connection?
         .remoteObjectProxyWithErrorHandler { _ in
           // The peer exports no progress client: streaming stays off and the
           // authoritative reply path is untouched.
         } as? ClosedEngineProgressClient
       let sink = client.map(XPCJournalProgressSink.init(client:))
+      let parsedOperation = EngineHandoffOperation(rawValue: operation)
+      let boundary: HelperCancellationBoundary?
+      if parsedOperation == .updateStage1 {
+        let created = HelperCancellationBoundary()
+        connection?.invalidationHandler = {
+          created.cancelIfSafe()
+        }
+        connection?.interruptionHandler = {
+          created.cancelIfSafe()
+        }
+        boundary = created
+      } else {
+        boundary = nil
+      }
       let server = server
-      Task {
+      let task = Task {
+        defer { boundary?.detach() }
         do {
-          guard let operation = EngineHandoffOperation(rawValue: operation)
-          else {
+          guard let operation = parsedOperation else {
             throw ClosedEngineHelperError.invalidOperation
           }
           let authorization = try MachineOwnerAuthorization(
             username: machineOwner,
             password: password
           )
-          let response = try await server.submit(
-            packageDirectory: packageDirectory,
-            authorization: authorization,
-            operation: operation,
-            progress: sink
-          )
+          let response = try await HelperCancellationBoundary.$current.withValue(boundary) {
+            try await server.submit(
+              packageDirectory: packageDirectory,
+              authorization: authorization,
+              operation: operation,
+              progress: sink
+            )
+          }
           reply(response, nil)
         } catch {
           reply(nil, EngineXPCErrorBridge.serviceError(for: error))
         }
       }
+      boundary?.attach(task)
     }
 
     public func startJob(

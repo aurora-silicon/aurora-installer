@@ -325,8 +325,10 @@ struct OmarchyInstallingView: View {
           .truncationMode(.tail)
           .accessibilityAddTraits(.isHeader)
 
+        let liveDetail = progress.statusDetail.flatMap { $0.isEmpty ? nil : $0 }
         if reduceMotion || settled {
-          Text(progress.resizeNote(at: progress.startedAt) ?? strings.tipLine(at: 0))
+          Text(
+            liveDetail ?? progress.resizeNote(at: progress.startedAt) ?? strings.tipLine(at: 0))
             .font(InstallerTheme.detail)
             .foregroundStyle(flavour.palette.tertiaryText.color)
             .multilineTextAlignment(.center)
@@ -335,7 +337,8 @@ struct OmarchyInstallingView: View {
         } else {
           TimelineView(.periodic(from: progress.startedAt, by: 8)) { context in
             let elapsed = max(0, Int(context.date.timeIntervalSince(progress.startedAt)))
-            Text(progress.resizeNote(at: context.date) ?? strings.tipLine(at: elapsed))
+            Text(
+              liveDetail ?? progress.resizeNote(at: context.date) ?? strings.tipLine(at: elapsed))
               .font(InstallerTheme.detail)
               .foregroundStyle(flavour.palette.tertiaryText.color)
               .multilineTextAlignment(.center)

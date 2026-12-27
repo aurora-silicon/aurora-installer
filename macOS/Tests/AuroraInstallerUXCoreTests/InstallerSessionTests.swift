@@ -2821,6 +2821,13 @@
 
     var preparationSteps: [String] = []
     var statusDetails: [String?] = []
+    var executeHandler:
+      (
+        @Sendable (
+          InstallOperationKind, @escaping @Sendable (String) -> Void,
+          @escaping @Sendable (String?) -> Void
+        ) async throws -> CompletionDisplay
+      )?
     func execute(
       operation: InstallOperationKind,
       authorization: MachineOwnerAuthorization,
@@ -2829,6 +2836,14 @@
       preparation: @escaping @Sendable (String) -> Void,
       statusDetail: @escaping @Sendable (String?) -> Void
     ) async throws -> CompletionDisplay {
+      if let executeHandler {
+        executeCount += 1
+        calls.append("execute")
+        lastEncryptLinuxDisk = encryptLinuxDisk
+        lastOperation = operation
+        savedJournal = journal
+        return try await executeHandler(operation, preparation, statusDetail)
+      }
       for step in preparationSteps { preparation(step) }
       for detail in statusDetails { statusDetail(detail) }
       return try await execute(

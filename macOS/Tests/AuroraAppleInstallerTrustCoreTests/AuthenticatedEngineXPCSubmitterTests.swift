@@ -119,5 +119,65 @@
         )
       )
     }
+
+    func testCancellationErrorCrossesXPCBridge() {
+      let serviceError = EngineXPCErrorBridge.serviceError(for: CancellationError())
+      XCTAssertTrue(EngineXPCErrorBridge.isCancelled(serviceError))
+      XCTAssertFalse(
+        EngineXPCErrorBridge.isCancelled(
+          EngineXPCErrorBridge.serviceError(
+            for: NativeInstallerExecutionError.recoveryAuthorizationFailed)))
+    }
+
+    func testCancellableReplyInvalidatesAndResumesExactlyOnceAcrossRaces() async throws {
+      final class Counter: @unchecked Sendable {
+        let lock = NSLock()
+        var invalidations = 0
+        func increment() { lock.withLock { invalidations += 1 } }
+        var count: Int { lock.withLock { invalidations } }
+      }
+
+      // 1. Cancel before attach immediately resumes with CancellationError.
+      let beforeCounter = Counter()
+      let before = EngineXPCCancellableReply(invalidate: { beforeCounter.increment() })
+      before.cancel()
+      do {
+        _ = try await withCheckedThrowingContinuation { continuation in
+          XCTAssertFalse(before.attach(continuation))
+        }
+        XCTFail("Expected CancellationError")
+      } catch is CancellationError {}
+      // Subsequent reply or error after cancel is a safe no-op.
+      before.resume(returning: Data("late".utf8))
+      before.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+      XCTAssertGreaterThanOrEqual(beforeCounter.count, 1)
+
+      // 2. Cancel after attach invalidates and ignores late reply/error.
+      let afterCounter = Counter()
+      let after = EngineXPCCancellableReply(invalidate: { afterCounter.increment() })
+      do {
+        _ = try await withCheckedThrowingContinuation { continuation in
+          XCTAssertTrue(after.attach(continuation))
+          after.cancel()
+          after.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+          after.resume(returning: Data("late".utf8))
+        }
+        XCTFail("Expected CancellationError")
+      } catch is CancellationError {}
+      XCTAssertEqual(afterCounter.count, 1)
+
+      // 3. Normal reply before cancel returns data and late cancel is a no-op.
+      let replyCounter = Counter()
+      let normal = EngineXPCCancellableReply(invalidate: { replyCounter.increment() })
+      let expected = Data("transcript".utf8)
+      let received = try await withCheckedThrowingContinuation { continuation in
+        XCTAssertTrue(normal.attach(continuation))
+        normal.resume(returning: expected)
+        normal.cancel()
+        normal.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+      }
+      XCTAssertEqual(received, expected)
+      XCTAssertEqual(replyCounter.count, 1)
+    }
   }
 #endif

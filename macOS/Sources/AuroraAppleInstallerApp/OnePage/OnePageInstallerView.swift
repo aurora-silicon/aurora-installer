@@ -798,9 +798,15 @@ struct OnePageInstallerView: View {
       .keyboardShortcut(.defaultAction)
 
     case .installing:
-      Text(PlainLanguage.installWarning)
-        .font(InstallerTheme.detail.weight(.medium))
-        .foregroundStyle(InstallerTheme.secondaryText)
+      if session.canCancelBootLoaderUpdate {
+        Button("Cancel", action: session.cancelBootLoaderUpdate)
+          .auroraSecondaryButton()
+          .keyboardShortcut(.cancelAction)
+      } else {
+        Text(PlainLanguage.installWarning)
+          .font(InstallerTheme.detail.weight(.medium))
+          .foregroundStyle(InstallerTheme.secondaryText)
+      }
 
     case .awaitingRecovery:
       if !session.isSimulation {

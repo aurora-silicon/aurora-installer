@@ -656,5 +656,644 @@
           error.summary.count, EngineFailureNotice.maximumSummaryCharacters, "\(error)")
       }
     }
+
+    // MARK: Fallback download progress & bounded pre-write cancel
+
+    private final class RecordedEvents: @unchecked Sendable {
+      private let lock = NSLock()
+      private var stepsStorage: [String] = []
+      private var detailsStorage: [String?] = []
+      private var commandsStorage: [(String, [String])] = []
+
+      func recordStep(_ step: String) { lock.withLock { stepsStorage.append(step) } }
+      func recordDetail(_ detail: String?) { lock.withLock { detailsStorage.append(detail) } }
+      func recordCommand(_ tool: String, _ args: [String]) {
+        lock.withLock { commandsStorage.append((tool, args)) }
+      }
+
+      var steps: [String] { lock.withLock { stepsStorage } }
+      var details: [String?] { lock.withLock { detailsStorage } }
+      var commands: [(String, [String])] { lock.withLock { commandsStorage } }
+    }
+
+    private final class CoordinatorTestStager: NativeDeferredPayloadStaging, @unchecked Sendable {
+      private let lock = NSLock()
+      private var callCountStorage = 0
+      private let handler:
+        @Sendable (
+          PinnedInstallerArtifact, ImportedEngineHandoffPackage, uid_t,
+          (@Sendable (ArtifactStagingProgress) -> Void)?
+        ) async throws -> Void
+
+      init(
+        _ handler:
+          @escaping @Sendable (
+            PinnedInstallerArtifact, ImportedEngineHandoffPackage, uid_t,
+            (@Sendable (ArtifactStagingProgress) -> Void)?
+          ) async throws -> Void
+      ) {
+        self.handler = handler
+      }
+
+      var callCount: Int { lock.withLock { callCountStorage } }
+
+      func stage(
+        _ artifact: PinnedInstallerArtifact,
+        in package: ImportedEngineHandoffPackage,
+        owner: uid_t,
+        onProgress: (@Sendable (ArtifactStagingProgress) -> Void)?
+      ) async throws {
+        lock.withLock { callCountStorage += 1 }
+        try await handler(artifact, package, owner, onProgress)
+      }
+    }
+
+    private final class TestSignal: @unchecked Sendable {
+      private let lock = NSLock()
+      private var signaled = false
+      private var waiters: [CheckedContinuation<Void, Never>] = []
+
+      func signal() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+          signaled = true
+          let current = waiters
+          waiters.removeAll()
+          return current
+        }
+        for waiter in pending { waiter.resume() }
+      }
+
+      func wait() async {
+        await withCheckedContinuation { continuation in
+          let already = lock.withLock { () -> Bool in
+            if signaled { return true }
+            waiters.append(continuation)
+            return false
+          }
+          if already { continuation.resume() }
+        }
+      }
+    }
+
+    private final class WriteRecorder: @unchecked Sendable {
+      private let lock = NSLock()
+      private var recoveryUpdatesStorage = 0
+      private var blessCallsStorage = 0
+      private var cancelAcceptedStorage: Bool?
+      private var lockedOutStorage = false
+
+      func recordRecoveryUpdate(cancelAccepted: Bool? = nil, lockedOut: Bool = false) {
+        lock.withLock {
+          recoveryUpdatesStorage += 1
+          cancelAcceptedStorage = cancelAccepted
+          lockedOutStorage = lockedOut
+        }
+      }
+
+      func recordBless() { lock.withLock { blessCallsStorage += 1 } }
+
+      var recoveryUpdates: Int { lock.withLock { recoveryUpdatesStorage } }
+      var blessCalls: Int { lock.withLock { blessCallsStorage } }
+      var cancelAcceptedDuringWrite: Bool? { lock.withLock { cancelAcceptedStorage } }
+      var lockedOutDuringWrite: Bool { lock.withLock { lockedOutStorage } }
+    }
+
+    private struct CoordinatorFixture: Sendable {
+      let root: URL
+      let systemURL: URL
+      let espURL: URL
+      let package: ImportedEngineHandoffPackage
+      let payloadBytes: Data
+      let disks: NativeAPFSPlatform
+      let environment: NativeHandoffEnvironment
+      let events: RecordedEvents
+    }
+
+    private func makeCoordinatorFixture(
+      localMatch: Bool
+    ) async throws -> CoordinatorFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "stage1-coord-\(UUID().uuidString.lowercased())", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+      let (rawMetadata, payloadZip, stage1Object) = try await NativeMachOStage1Tests.payload {
+        NativeMachOStage1Tests.object(wrapping: $0)
+      }
+      let matchingDigest = try XCTUnwrap(
+        NativeStage1Identity.normalizedDigest(stage1Object)
+      ).hexadecimal
+      let advertisedDigest =
+        localMatch ? matchingDigest : String(repeating: "0", count: 64)
+      var metadataObject =
+        try JSONSerialization.jsonObject(with: rawMetadata) as! [String: Any]
+      var templates = metadataObject["os_list"] as! [[String: Any]]
+      templates[0]["aurora_macho_boot"] = [
+        "kind": "padded-ctxr-v1",
+        "stage1_member": "esp/aurora/stage1.macho",
+        "confined_members": ["esp/m1n1/boot-ctxr.bin"],
+      ]
+      templates[0]["aurora_stage1_identity"] = [
+        "kind": "macho-cfg01-v1",
+        "sha256": advertisedDigest,
+      ]
+      metadataObject["os_list"] = templates
+      let metadata = try JSONSerialization.data(
+        withJSONObject: metadataObject, options: [.sortedKeys, .withoutEscapingSlashes])
+
+      let systemURL = try stub()
+      let coreServices = systemURL.appendingPathComponent(
+        "System/Library/CoreServices", isDirectory: true)
+      try FileManager.default.createDirectory(at: coreServices, withIntermediateDirectories: true)
+      try Data("plist".utf8).write(to: coreServices.appendingPathComponent("SystemVersion.plist"))
+      try Data("media".utf8).write(
+        to: systemURL.appendingPathComponent("IAPhysicalMedia-disabled.plist"))
+
+      if localMatch {
+        let archive = try await IPSWArchive.open(
+          NativeRawImageWriterTests.Source(bytes: payloadZip))
+        let plan = try XCTUnwrap(
+          try await NativeESPPayloadPlan.make(
+            metadata: metadata, archive: archive, device: "apple,j700", firmware: "26.6.2",
+            executeWindow: true))
+        let candidate = try NativeStage1UpdateCandidate(plan: plan, espUUID: Self.espUUID)
+        let staging = try self.staging(systemURL)
+        let oldRecords = try staging.records(binding: Self.binding)
+        try await staging.stage(candidate, records: oldRecords, stage2Baseline: Self.stage2)
+        try Self.receipt(
+          stage1: candidate.enrolled, stage2Path: candidate.stage2Path,
+          executeWindowSize: ExecuteWindow.size
+        ).write(to: systemURL.appendingPathComponent(NativeStage1Update.receiptPath))
+      }
+
+      let espURL = root.appendingPathComponent("esp", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: espURL.appendingPathComponent("m1n1", isDirectory: true),
+        withIntermediateDirectories: true)
+      try Data(repeating: 0xAB, count: 4096).write(
+        to: espURL.appendingPathComponent("m1n1/boot-ctxr.bin"))
+
+      let macOSStoreUUID = "AAAAAAAA-0000-4000-8000-000000000001"
+      let macOSContainerUUID = "AAAAAAAA-0000-4000-8000-000000000002"
+      let macOSGroupUUID = "AAAAAAAA-0000-4000-8000-000000000003"
+      let stubStoreUUID = "AAAAAAAA-0000-4000-8000-000000000500"
+      let stubContainerUUID = "AAAAAAAA-0000-4000-8000-000000000580"
+      let dataVolumeUUID = "44444444-4444-4444-8444-444444444444"
+      let recoveryVolumeUUID = "55555555-5555-4555-8555-555555555555"
+
+      let sector: UInt64 = 4096
+      let macOSOffset: UInt64 = 314_572_800
+      let macOSSize: UInt64 = 200_000_000_000
+      let stubOffset = macOSOffset + macOSSize
+      let stubSize: UInt64 = 2_499_805_184
+      let espOffset = stubOffset + stubSize
+      let espSize: UInt64 = 524_288_000
+      let bootOffset = espOffset + espSize
+      let bootSize: UInt64 = 1 << 30
+      let rootOffset = bootOffset + bootSize
+      let rootSize: UInt64 = 4 << 30
+      let recoveryOffset = rootOffset + rootSize
+      let recoverySize: UInt64 = 5_368_709_120
+      let diskSize = recoveryOffset + recoverySize + 100 * sector
+
+      let snapshot = RemovalSnapshot(
+        disk: "disk0", devicePath: "/dev/disk0", diskSize: diskSize,
+        macOSStoreUUID: macOSStoreUUID, macOSContainerUUID: macOSContainerUUID,
+        partitions: [
+          RemovalPartition(
+            identifier: "disk0s1", uuid: "AAAAAAAA-0000-4000-8000-000000000010",
+            type: "Apple_APFS_ISC", offset: 24_576, size: macOSOffset - 24_576, name: ""),
+          RemovalPartition(
+            identifier: "disk0s2", uuid: macOSStoreUUID, type: "Apple_APFS",
+            offset: macOSOffset, size: macOSSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s4", uuid: stubStoreUUID, type: "Apple_APFS",
+            offset: stubOffset, size: stubSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s5", uuid: Self.espUUID, type: "EFI",
+            offset: espOffset, size: espSize, name: "EFI - AUROR"),
+          RemovalPartition(
+            identifier: "disk0s6", uuid: "AAAAAAAA-0000-4000-8000-000000000520",
+            type: "Linux Filesystem", offset: bootOffset, size: bootSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s7", uuid: "AAAAAAAA-0000-4000-8000-000000000530",
+            type: "Linux Filesystem", offset: rootOffset, size: rootSize, name: ""),
+          RemovalPartition(
+            identifier: "disk0s3", uuid: "AAAAAAAA-0000-4000-8000-000000000099",
+            type: "Apple_APFS_Recovery", offset: recoveryOffset, size: recoverySize, name: ""),
+        ],
+        containers: [
+          RemovalContainer(
+            uuid: macOSContainerUUID, storeUUID: macOSStoreUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: "AAAAAAAA-0000-4000-8000-000000000011", name: "Macintosh HD",
+                roles: ["System"], group: macOSGroupUUID, identifier: "disk3s1"),
+              RemovalVolume(
+                uuid: "AAAAAAAA-0000-4000-8000-000000000012", name: "Data",
+                roles: ["Data"], group: macOSGroupUUID, identifier: "disk3s5"),
+            ]),
+          RemovalContainer(
+            uuid: stubContainerUUID, storeUUID: stubStoreUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: Self.binding.systemUUID, name: "Aurora Alarm", roles: ["System"],
+                group: Self.binding.groupUUID, identifier: "disk5s1"),
+              RemovalVolume(
+                uuid: dataVolumeUUID, name: "Aurora Alarm - Data", roles: ["Data"],
+                group: Self.binding.groupUUID, identifier: "disk5s2"),
+              RemovalVolume(
+                uuid: Self.binding.prebootUUID, name: "Preboot", roles: ["Preboot"],
+                identifier: "disk5s3"),
+              RemovalVolume(
+                uuid: recoveryVolumeUUID, name: "Recovery", roles: ["Recovery"],
+                identifier: "disk5s4"),
+            ]),
+        ])
+      let containers = [
+        NativeContainerFacts(
+          storeUUID: macOSStoreUUID, capacity: macOSSize, free: 100_000_000_000,
+          preferredMinimum: 50_000_000_000,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: macOSGroupUUID, label: "Macintosh HD", stub: false, version: "26.6.2")
+          ]),
+        NativeContainerFacts(
+          storeUUID: stubStoreUUID, capacity: stubSize, free: 500_000_000,
+          preferredMinimum: 0,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Self.binding.groupUUID, label: "Aurora Alarm", stub: true, version: "26.6.2")
+          ]),
+      ]
+      let collectedDisk = NativeCollectedDisk(snapshot: snapshot, containers: containers)
+      let hardware = NativeInspectionHardware(
+        chipID: 0x8140, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
+        recoveryVersion: "25.7.83.0.0,0")
+      let firmware = try NativeFirmwareSelection.chooseForPreservedInstall(
+        deviceIdentifier: "apple,j700",
+        facts: .init(deviceIdentifier: "apple,j700", hardware: hardware),
+        metadata: NativeInstallationMetadata(data: metadata),
+        policy: NativeInspectionPolicy.sealed())
+      let inspection = try AppleInstallerTrustCore().validateEngineTranscript(
+        NativeDiskInventory.transcript(
+          device: "apple,j700", snapshot: snapshot, containers: containers,
+          metadata: NativeInstallationMetadata(data: metadata), stubBytes: firmware.stubBytes))
+      let inventory = try XCTUnwrap(inspection.inventory)
+      let reinstallCandidate = try XCTUnwrap(
+        inventory.candidates.first { $0.kind == "reinstall" && $0.sourceIdentifier == "disk0s4" })
+      let metadataDigest = SHA256Digest(hashing: metadata).rawValue
+      let payloadDigest = SHA256Digest(hashing: payloadZip).rawValue
+      let planRequest = try NativePlanRequest(
+        inventory: inventory, candidate: reinstallCandidate,
+        requestedLengthBytes: reinstallCandidate.lengthBytes)
+      let planIdentity = try NativePlanIdentity(
+        engineVersion: NativeExecutionIdentity.version,
+        engineDigest: NativeExecutionIdentity.digest,
+        metadataDigest: metadataDigest, payloadDigest: payloadDigest)
+      let plannedTranscript = try NativeInstallerPlanner.transcript(
+        inspection: inspection, request: planRequest, identity: planIdentity)
+      let approved = try XCTUnwrap(
+        try AppleInstallerTrustCore().validateEngineTranscript(plannedTranscript).plan)
+
+      let packageDir = root.appendingPathComponent("package", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: packageDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      func writePrivate(_ data: Data, named name: String) throws -> URL {
+        let url = packageDir.appendingPathComponent(name)
+        try data.write(to: url, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+        return url
+      }
+      let metadataURL = try writePrivate(metadata, named: "installer-data.json")
+      let decoderBytes = Data("decoder".utf8)
+      let restoreImageURL = try writePrivate(decoderBytes, named: RestoreImageHelper.fileName)
+      let templateBytes = Data("recovery-template".utf8)
+      let recoveryTemplateURL = try writePrivate(
+        templateBytes, named: NativeRecoveryTemplate.archiveFileName)
+      let bindingDigest = SHA256Digest(hashing: Data("stage1-binding".utf8)).rawValue
+
+      let deferredPayload = try PinnedInstallerArtifact(
+        role: "payload",
+        sourceURL: URL(string: "https://example.invalid/aurora-payload.zip")!,
+        fileName: "aurora-payload.zip",
+        expectedDigest: payloadDigest,
+        expectedSizeBytes: UInt64(payloadZip.count))
+      let manifestJSON = try Self.json([
+        "format": 2,
+        "binding_digest": bindingDigest,
+        "request_file": "request.json",
+        "identity_file": "identity.json",
+        "metadata": [
+          "file_name": "installer-data.json", "digest": metadataDigest,
+          "size_bytes": metadata.count,
+        ],
+        "payload": [
+          "file_name": deferredPayload.fileName, "digest": payloadDigest,
+          "size_bytes": payloadZip.count,
+        ],
+        "restore_image": [
+          "file_name": RestoreImageHelper.fileName,
+          "digest": SHA256Digest(hashing: decoderBytes).rawValue,
+          "size_bytes": decoderBytes.count,
+        ],
+        "recovery_template": [
+          "file_name": NativeRecoveryTemplate.archiveFileName,
+          "digest": SHA256Digest(hashing: templateBytes).rawValue,
+          "size_bytes": templateBytes.count,
+        ],
+      ])
+      let requestJSON = try Self.json([
+        "format": 1,
+        "operation": ImportedInstallationIntent.reinstallOperation,
+        "plan_digest": approved.planDigest,
+        "device_identifier": approved.deviceIdentifier,
+        "store_identifier": approved.storeIdentifier,
+        "layout_digest": approved.layoutDigest,
+        "candidate_kind": approved.candidateKind,
+        "source_identifier": approved.sourceIdentifier,
+        "offset_bytes": approved.offsetBytes,
+        "length_bytes": approved.lengthBytes,
+        "engine_version": approved.engineVersion,
+        "required_human_steps": approved.requiredHumanSteps,
+      ])
+      let identityJSON = try Self.json([
+        "format": 1,
+        "binding_digest": bindingDigest,
+        "trust_root_fingerprint": SHA256Digest(hashing: Data("root".utf8)).rawValue,
+        "catalog_sequence": 42,
+        "catalog_payload_digest": SHA256Digest(hashing: Data("catalog".utf8)).rawValue,
+        "plan_digest": approved.planDigest,
+        "engine_digest": approved.engineDigest,
+        "metadata_digest": approved.metadataDigest,
+        "payload_digest": approved.payloadDigest,
+      ])
+      let manifestURL = try writePrivate(manifestJSON, named: "manifest.json")
+      let requestURL = try writePrivate(requestJSON, named: "request.json")
+      let identityURL = try writePrivate(identityJSON, named: "identity.json")
+      let package = ImportedEngineHandoffPackage(
+        packageURL: packageDir, manifestURL: manifestURL, requestURL: requestURL,
+        identityURL: identityURL, metadataURL: metadataURL,
+        payloadURL: packageDir.appendingPathComponent(deferredPayload.fileName),
+        restoreImageURL: restoreImageURL, recoveryTemplateURL: recoveryTemplateURL,
+        deferredPayload: deferredPayload, bindingDigest: bindingDigest,
+        planDigest: approved.planDigest, deviceIdentifier: approved.deviceIdentifier,
+        storeIdentifier: approved.storeIdentifier, installationIntent: .reinstall)
+
+      let facts = NativeAPFSFacts(
+        deviceIdentifier: "apple,j700", hardware: hardware, disk: collectedDisk)
+      let disks = NativeAPFSPlatform(
+        collect: { facts },
+        snapshot: { snapshot },
+        verifyPartition: { _, _ in },
+        verifySourceOwner: { _, _, _, _ in },
+        command: { _ in },
+        containerReference: { _, _ in "disk5" })
+
+      let events = RecordedEvents()
+      let systemPath = systemURL.path
+      let espPath = espURL.path
+      let systemUUID = Self.binding.systemUUID
+      let groupUUID = Self.binding.groupUUID
+      let espUUID = Self.espUUID
+      let environment = NativeHandoffEnvironment(
+        snapshot: { snapshot },
+        device: { "apple,j700" },
+        command: { tool, args in
+          events.recordCommand(tool, args)
+          if tool == "/usr/sbin/diskutil", args == ["info", "-plist", "disk5s1"] {
+            return try PropertyListSerialization.data(
+              fromPropertyList: [
+                "VolumeUUID": systemUUID, "MountPoint": systemPath,
+                "APFSVolumeGroupID": groupUUID,
+              ], format: .xml, options: 0)
+          }
+          if tool == "/usr/sbin/diskutil", args == ["info", "-plist", "disk0s5"] {
+            return try PropertyListSerialization.data(
+              fromPropertyList: ["DiskUUID": espUUID, "MountPoint": espPath],
+              format: .xml, options: 0)
+          }
+          if tool == "/usr/sbin/bless", args == ["--getBoot", "--plist"] {
+            return try PropertyListSerialization.data(
+              fromPropertyList: ["Boot Volume": "disk5s1"], format: .xml, options: 0)
+          }
+          return Data()
+        },
+        ownerUUID: { _ in "66666666-6666-4666-8666-666666666666" },
+        rawDigest: { _, _ in String(repeating: "0", count: 64) },
+        verifyRecovery: { _, _ in },
+        owner: getuid(),
+        mountRoot: root,
+        sourcePrebootMount: root,
+        verifyMount: { _, _, _ in })
+
+      return CoordinatorFixture(
+        root: root, systemURL: systemURL, espURL: espURL, package: package,
+        payloadBytes: payloadZip, disks: disks, environment: environment, events: events)
+    }
+
+    func testFallbackDownloadForwardsStatusDetailAndCancelsCleanlyBeforeDiskWrite() async throws {
+      let fixture = try await makeCoordinatorFixture(localMatch: false)
+      let configBefore = try Data(
+        contentsOf: fixture.systemURL.appendingPathComponent(
+          NativeStage1Update.installData + "/install-config.json"))
+      let enteredDownload = TestSignal()
+      let stager = CoordinatorTestStager { artifact, _, _, onProgress in
+        onProgress?(
+          ArtifactStagingProgress(
+            role: artifact.role, fileName: artifact.fileName, phase: .downloading,
+            bytesCompleted: 512 << 20, totalBytes: 2 << 30))
+        enteredDownload.signal()
+        try await Task.sleep(for: .seconds(10))
+      }
+      let writes = WriteRecorder()
+      let rootURL = fixture.root
+      let coordinator = NativeStage1UpdateCoordinator(
+        owner: getuid(),
+        disks: fixture.disks,
+        environment: fixture.environment,
+        payloadStager: stager,
+        validateMetadata: { _, _ in },
+        validatePayload: { _ in },
+        validateSourceOwner: { _, _ in },
+        prepareRecoveryTemplate: { _ in
+          let dir = rootURL.appendingPathComponent("rec-\(UUID().uuidString)")
+          try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          return PreparedNativeRecoveryTemplate(
+            directory: dir, app: dir, manifest: dir, requirement: "")
+        },
+        updateRecoveryApp: { _ in writes.recordRecoveryUpdate() },
+        bless: { _, _, _ in writes.recordBless() })
+
+      let boundary = HelperCancellationBoundary()
+      let authorization = try MachineOwnerAuthorization(
+        username: "owner", password: Data("pw".utf8))
+      let events = fixture.events
+
+      let caughtCancellation = TestSignal()
+      let running = Task {
+        defer { boundary.detach() }
+        do {
+          _ = try await HelperCancellationBoundary.$current.withValue(boundary) {
+            try await InstallerTimingRecorder.attempt(
+              EngineHandoffOperation.updateStage1.rawValue,
+              observe: { events.recordStep($0) },
+              observeDetail: { events.recordDetail($0) }
+            ) {
+              try await coordinator.execute(fixture.package, authorization: authorization)
+            }
+          }
+          XCTFail("Expected fallback download cancellation")
+        } catch is CancellationError {
+          caughtCancellation.signal()
+        } catch {
+          XCTFail("Expected CancellationError, got \(error)")
+        }
+      }
+      boundary.attach(running)
+
+      await enteredDownload.wait()
+      XCTAssertTrue(
+        events.details.contains { $0?.contains("Downloading OS image") == true },
+        "\(events.details)")
+      XCTAssertTrue(boundary.cancelIfSafe())
+      await running.value
+      await caughtCancellation.wait()
+
+      XCTAssertEqual(stager.callCount, 1)
+      XCTAssertNil(events.details.last ?? "non-nil", "statusDetail must clear after cancel")
+      XCTAssertFalse(events.steps.contains(NativeStage1UpdatePhase.diskMutationStep))
+      XCTAssertFalse(
+        events.commands.contains { $0.0 == "/sbin/mount" && $0.1.contains("-w") },
+        "cancel before disk write must never remount read-write")
+      XCTAssertEqual(writes.recoveryUpdates, 0)
+      XCTAssertEqual(writes.blessCalls, 0)
+      XCTAssertEqual(
+        try Data(
+          contentsOf: fixture.systemURL.appendingPathComponent(
+            NativeStage1Update.installData + "/install-config.json")),
+        configBefore)
+
+      // NativeInstallerExecutor propagates pre-write CancellationError without
+      // turning it into an engineFailed failure report.
+      struct CancellingUpdate: NativeStage1UpdateExecuting {
+        func execute(
+          _: ImportedEngineHandoffPackage, authorization _: MachineOwnerAuthorization
+        ) async throws -> Data {
+          throw CancellationError()
+        }
+      }
+      let executor = NativeInstallerExecutor(
+        effectiveUserID: { 0 }, stage1Update: CancellingUpdate())
+      do {
+        _ = try await executor.execute(
+          Self.package(), authorization: authorization, operation: .updateStage1, installConf: nil)
+        XCTFail("Expected CancellationError")
+      } catch is CancellationError {
+      } catch {
+        XCTFail("Expected CancellationError, got \(error)")
+      }
+    }
+
+    func testDiskMutationEmitsWriteStepAndLocksOutCancel() async throws {
+      let fixture = try await makeCoordinatorFixture(localMatch: false)
+      let payloadBytes = fixture.payloadBytes
+      let stager = CoordinatorTestStager { artifact, package, _, onProgress in
+        onProgress?(
+          ArtifactStagingProgress(
+            role: artifact.role, fileName: artifact.fileName, phase: .downloading,
+            bytesCompleted: UInt64(payloadBytes.count), totalBytes: UInt64(payloadBytes.count)))
+        try payloadBytes.write(to: package.payloadURL, options: .withoutOverwriting)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o400], ofItemAtPath: package.payloadURL.path)
+      }
+      let boundary = HelperCancellationBoundary()
+      let events = fixture.events
+      let writes = WriteRecorder()
+      let rootURL = fixture.root
+      let coordinator = NativeStage1UpdateCoordinator(
+        owner: getuid(),
+        disks: fixture.disks,
+        environment: fixture.environment,
+        payloadStager: stager,
+        validateMetadata: { _, _ in },
+        validatePayload: { _ in },
+        validateSourceOwner: { _, _ in },
+        prepareRecoveryTemplate: { _ in
+          let dir = rootURL.appendingPathComponent("rec-\(UUID().uuidString)")
+          try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          return PreparedNativeRecoveryTemplate(
+            directory: dir, app: dir, manifest: dir, requirement: "")
+        },
+        updateRecoveryApp: { _ in
+          let accepted = boundary.cancelIfSafe()
+          let locked = boundary.isCancellationLockedOut
+          writes.recordRecoveryUpdate(cancelAccepted: accepted, lockedOut: locked)
+        },
+        bless: { _, _, _ in writes.recordBless() })
+
+      let authorization = try MachineOwnerAuthorization(
+        username: "owner", password: Data("pw".utf8))
+      let transcript = try await HelperCancellationBoundary.$current.withValue(boundary) {
+        try await InstallerTimingRecorder.attempt(
+          EngineHandoffOperation.updateStage1.rawValue,
+          observe: { events.recordStep($0) },
+          observeDetail: { events.recordDetail($0) }
+        ) {
+          try await coordinator.execute(fixture.package, authorization: authorization)
+        }
+      }
+
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      XCTAssertEqual(validated.completion, .awaitingRecovery)
+      XCTAssertEqual(stager.callCount, 1)
+      XCTAssertTrue(
+        events.details.contains { $0?.contains("Downloading OS image") == true },
+        "\(events.details)")
+      XCTAssertTrue(events.steps.contains(NativeStage1UpdatePhase.diskMutationStep))
+      XCTAssertEqual(writes.cancelAcceptedDuringWrite, false)
+      XCTAssertTrue(writes.lockedOutDuringWrite)
+      XCTAssertEqual(writes.blessCalls, 1)
+    }
+
+    func testLocalMatchFastPathSkipsFallbackDownloadAndEmitsNoDownloadDetail() async throws {
+      let fixture = try await makeCoordinatorFixture(localMatch: true)
+      let stager = CoordinatorTestStager { _, _, _, _ in
+        XCTFail("Local Stage 1 match must not download the OS image")
+      }
+      let events = fixture.events
+      let coordinator = NativeStage1UpdateCoordinator(
+        owner: getuid(),
+        disks: fixture.disks,
+        environment: fixture.environment,
+        payloadStager: stager,
+        validateMetadata: { _, _ in },
+        validatePayload: { _ in XCTFail("Local Stage 1 match must not validate payload") },
+        validateSourceOwner: { _, _ in },
+        prepareRecoveryTemplate: { _ in
+          XCTFail("Local Stage 1 match must not prepare recovery template")
+          throw NativeStage1UpdateError.changedInstallation
+        },
+        updateRecoveryApp: { _ in XCTFail("Local Stage 1 match must not touch Recovery") },
+        bless: { _, _, _ in XCTFail("Local Stage 1 match must not bless") })
+
+      let authorization = try MachineOwnerAuthorization(
+        username: "owner", password: Data("pw".utf8))
+      let transcript = try await InstallerTimingRecorder.attempt(
+        EngineHandoffOperation.updateStage1.rawValue,
+        observe: { events.recordStep($0) },
+        observeDetail: { events.recordDetail($0) }
+      ) {
+        try await coordinator.execute(fixture.package, authorization: authorization)
+      }
+
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
+      XCTAssertEqual(validated.completion, .installed)
+      XCTAssertEqual(stager.callCount, 0)
+      XCTAssertTrue(events.details.isEmpty)
+      XCTAssertFalse(events.steps.contains(NativeStage1UpdatePhase.diskMutationStep))
+      XCTAssertFalse(events.commands.contains { $0.0 == "/sbin/mount" && $0.1.contains("-w") })
+    }
   }
 #endif

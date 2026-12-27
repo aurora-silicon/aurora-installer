@@ -1,5 +1,6 @@
 #if os(macOS)
   import AuroraAppleInstallerTrustCore
+  import Foundation
   import XCTest
 
   @testable import AuroraInstallerUXCore
@@ -157,6 +158,134 @@
         XCTAssertEqual(display.plainDetail.contains("The disk wasn’t changed."), unchanged)
         XCTAssertEqual(display.plainDetail.contains("Recovery files may have"), !unchanged)
         XCTAssertFalse(display.replanAvailable)
+      }
+    }
+
+    func testFallbackDownloadShowsStatusDetailAndCanCancelCleanlyToPlanReview() async throws {
+      let environment = environment(LayoutFixture.mixed().display())
+      environment.payloadPrefetchRequired = true
+      environment.localBootLoaderCheck = true
+      let detailText = "Downloading OS image (256 MB of 1.8 GB)…"
+      final class CancelFlag: @unchecked Sendable {
+        let lock = NSLock()
+        var cancelled = false
+        func markCancelled() { lock.withLock { cancelled = true } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
+      }
+      let cancelFlag = CancelFlag()
+      let staged = Self.staged
+      environment.executeHandler = { operation, _, statusDetail in
+        XCTAssertEqual(operation, .updateBootLoader)
+        statusDetail(detailText)
+        do {
+          try await Task.sleep(for: .seconds(10))
+          return staged
+        } catch is CancellationError {
+          statusDetail(nil)
+          cancelFlag.markCancelled()
+          throw CancellationError()
+        }
+      }
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      let plan = try await reviewed(session, row: "disk0s4")
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      let authorization = try MachineOwnerAuthorization(
+        username: "owner", password: Data("pw".utf8))
+      let running = Task { await session.submit(authorization) }
+
+      // Wait until the handler has emitted statusDetail and the MainActor hop landed.
+      let deadline = Date().addingTimeInterval(5)
+      while Date() < deadline {
+        if case .installing(let progress) = session.phase, progress.statusDetail == detailText {
+          break
+        }
+        await Task.yield()
+      }
+      guard case .installing(let progress) = session.phase else {
+        return XCTFail("Expected installing phase, got \(session.phase)")
+      }
+      XCTAssertEqual(progress.statusDetail, detailText)
+      XCTAssertTrue(session.canCancelBootLoaderUpdate)
+
+      session.cancelBootLoaderUpdate()
+      XCTAssertFalse(session.canCancelBootLoaderUpdate)
+      await running.value
+      XCTAssertTrue(cancelFlag.isCancelled)
+
+      guard case .planReview(let returnedPlan, let acknowledged) = session.phase else {
+        return XCTFail("Expected clean return to planReview, got \(session.phase)")
+      }
+      XCTAssertEqual(returnedPlan, plan)
+      XCTAssertFalse(acknowledged)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertFalse(session.isExecuting)
+      XCTAssertFalse(environment.hasApprovedPlan)
+      XCTAssertTrue(session.canReturnToPartitions)
+
+      // The person can re-acknowledge and start the update again after cancelling.
+      environment.executeHandler = nil
+      environment.executeResults = [.success(Self.staged)]
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(authorization)
+      guard case .awaitingRecovery = session.phase else {
+        return XCTFail("Expected Recovery handoff after retry, got \(session.phase)")
+      }
+    }
+
+    func testCancelIsDisabledOnceDiskMutationStartsAndUpdateFinishes() async throws {
+      let environment = environment(LayoutFixture.mixed().display())
+      environment.payloadPrefetchRequired = true
+      environment.localBootLoaderCheck = true
+      let writeGate = OperationGate()
+      final class CancellationTracker: @unchecked Sendable {
+        let lock = NSLock()
+        var wasCancelled = false
+        func markCancelled() { lock.withLock { wasCancelled = true } }
+        var cancelled: Bool { lock.withLock { wasCancelled } }
+      }
+      let tracker = CancellationTracker()
+      let staged = Self.staged
+      environment.executeHandler = { _, preparation, statusDetail in
+        statusDetail("Downloading OS image (1.8 GB of 1.8 GB)…")
+        statusDetail(nil)
+        preparation(NativeStage1UpdatePhase.diskMutationStep)
+        await writeGate.wait()
+        if Task.isCancelled { tracker.markCancelled() }
+        return staged
+      }
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      _ = try await reviewed(session, row: "disk0s4")
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      let authorization = try MachineOwnerAuthorization(
+        username: "owner", password: Data("pw".utf8))
+      let running = Task { await session.submit(authorization) }
+
+      await writeGate.waitUntilEntered()
+      // Wait for MainActor to process the diskMutationStep update.
+      let deadline = Date().addingTimeInterval(5)
+      while session.canCancelBootLoaderUpdate && Date() < deadline {
+        await Task.yield()
+      }
+      XCTAssertFalse(session.canCancelBootLoaderUpdate)
+
+      // Calling cancelBootLoaderUpdate after disk mutation starts is a no-op.
+      session.cancelBootLoaderUpdate()
+      await writeGate.release()
+      await running.value
+
+      XCTAssertFalse(tracker.cancelled)
+      guard case .awaitingRecovery = session.phase else {
+        return XCTFail("Expected Recovery handoff after protected write, got \(session.phase)")
       }
     }
   }

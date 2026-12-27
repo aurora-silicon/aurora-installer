@@ -68,7 +68,9 @@
       approval: CandidateBoundPlanApproval,
       configuration: InstallerReleaseConfiguration,
       handoffDirectory: URL,
-      machineOwnerAuthorization: MachineOwnerAuthorization
+      machineOwnerAuthorization: MachineOwnerAuthorization,
+      preparation: (@Sendable (String) -> Void)? = nil,
+      statusDetail: (@Sendable (String?) -> Void)? = nil
     ) async throws -> InstallerExecutionProgress {
       guard prepared.review.plan.candidateKind == "reinstall" else {
         throw InstallerPreSubmissionFailure(ClosedEngineHelperError.invalidOperation)
@@ -81,7 +83,9 @@
         machineOwnerAuthorization: machineOwnerAuthorization,
         operation: .updateStage1,
         journalProgress: nil,
-        jobContext: nil
+        jobContext: nil,
+        statusDetail: statusDetail,
+        helperStep: preparation
       )
     }
 
@@ -95,14 +99,18 @@
       journalProgress: (@Sendable (Data) -> Void)?,
       jobContext: InstallerJobExecutionContext?,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      statusDetail: (@Sendable (String?) -> Void)? = nil,
+      helperStep: (@Sendable (String) -> Void)? = nil
     ) async throws -> InstallerExecutionProgress {
       let submitter = try AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
         helperCodeSigningRequirement:
           configuration.helperCodeSigningRequirement,
         journalProgress: journalProgress,
-        jobContext: jobContext
+        jobContext: jobContext,
+        statusDetail: statusDetail,
+        helperStep: helperStep
       )
       // Nothing leaves the app until the helper has answered.
       try await submitter.ping()

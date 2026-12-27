@@ -1527,7 +1527,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
     }
     if operation == .updateBootLoader {
-      return try await updateBootLoader(authorization: authorization)
+      return try await updateBootLoader(
+        authorization: authorization, preparation: preparation, statusDetail: statusDetail)
     }
     if operation == .startHelperToResume {
       throw InstallerAppError.approvalUnavailable
@@ -1678,9 +1679,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   /// Stages the approved Reset plan's Stage 1 for its installation. The helper
   /// checks everything again; Recovery enrolls it after the owner's password.
-  private func updateBootLoader(authorization: MachineOwnerAuthorization) async throws
-    -> CompletionDisplay
-  {
+  private func updateBootLoader(
+    authorization: MachineOwnerAuthorization,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let (prepared, approval, configuration, host) = lock.withLock {
       (preparedPlan, planApproval, releaseConfiguration, hostInspection)
     }
@@ -1696,6 +1699,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       "Handing the approved plan \(prepared.review.identity.bindingDigest.prefix(12)) to the "
         + "installation service to update the boot loader")
     let failure: (any Error) -> String? = { error in
+      if error is CancellationError { return nil }
       if case .engineFailed = error as? EngineXPCSubmissionError { return nil }
       return "The installation service reported: \(error)"
     }
@@ -1704,7 +1708,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       progress = try await InstallerLog.redacting(authorization, failure: failure) {
         try await InstallerExecutionCoordinator().updateStage1(
           prepared, approval: approval, configuration: configuration,
-          handoffDirectory: workspace.handoff, machineOwnerAuthorization: authorization)
+          handoffDirectory: workspace.handoff, machineOwnerAuthorization: authorization,
+          preparation: preparation, statusDetail: statusDetail)
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {
       EngineFailureUserLog.write(notice, operation: "update-stage1")

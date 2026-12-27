@@ -901,6 +901,8 @@
         return try await InstallerPerformance.measuring("stage1_update") {
           try await stage1Update.execute(package, authorization: authorization)
         }
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
         let failure = error as? NativeStage1UpdateFailure
         let underlying = failure?.underlying ?? error

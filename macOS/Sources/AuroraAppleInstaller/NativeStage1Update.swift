@@ -47,6 +47,14 @@
     }
   }
 
+  /// Shared step names reported during a Stage 1 boot loader update.
+  public enum NativeStage1UpdatePhase {
+    /// Emitted through the helper step channel right before the stub System
+    /// volume is remounted read-write. Once this step starts, cancelling the
+    /// boot loader update is locked out so disk staging finishes intact.
+    public static let diskMutationStep = "stage1_update_write"
+  }
+
   /// A failure that says whether the stub's Recovery files had started to change.
   struct NativeStage1UpdateFailure: Error, Sendable {
     let underlying: any Error
@@ -447,6 +455,9 @@
     var disks: NativeAPFSPlatform = .live
     var environment: NativeHandoffEnvironment = .live
     var payloadStager: any NativeDeferredPayloadStaging = NativeDeferredPayloadStager()
+    var validateMetadata: @Sendable (ImportedEngineHandoffPackage, uid_t) throws -> Void = {
+      _ = try NativePayloadPreflight.checkMetadataOnly($0, owner: $1)
+    }
     var validatePayload: @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
       try await NativePayloadPreflight.check($0)
     }
@@ -490,10 +501,15 @@
             try await payloadStager.stage(payload, in: package, owner: owner) { progress in
               timing?.detail(NativeDeferredPayloadStager.statusDetail(for: progress))
             }
+            try Task.checkCancellation()
           }
         }
         return try await run(
           package, authorization: authorization, changed: &changed, localCheck: false)
+      } catch is CancellationError where !changed {
+        throw CancellationError()
+      } catch let error as URLError where error.code == .cancelled && !changed {
+        throw CancellationError()
       } catch {
         throw NativeStage1UpdateFailure(underlying: error, diskChanged: changed)
       }
@@ -505,12 +521,13 @@
       _ package: ImportedEngineHandoffPackage, authorization: MachineOwnerAuthorization,
       changed: inout Bool, localCheck: Bool
     ) async throws -> Data {
+      try Task.checkCancellation()
       guard package.installationIntent == .reinstall else {
         throw NativePreservedInstallError.unavailable
       }
       let approved = try EngineHandoffPackageImporter().stage1UpdatePlan(package, owner: owner)
       if localCheck {
-        try NativePayloadPreflight.checkMetadataOnly(package, owner: owner)
+        try validateMetadata(package, owner)
       } else {
         try await validatePayload(package)
       }
@@ -548,6 +565,7 @@
         espUUID: target.esp.uuid, executeWindow: executeWindow)
 
       let mounts = NativeHandoffMounts(environment)
+      defer { mounts.unmountOwned() }
       let systemURL = try mounts.mounted(volumes.system.identifier, uuid: volumes.system.uuid)
       let system = try NativeHandoffFileTree(
         systemURL, protected: true, owner: owner, volumeRoot: true,
@@ -622,38 +640,47 @@
         prebootUUID: binding.prebootUUID)
       try accountTarget.validate()
       // Nothing above wrote to the disk.
+      if let boundary = HelperCancellationBoundary.current {
+        try boundary.beginDiskMutation()
+      } else {
+        try Task.checkCancellation()
+      }
+      InstallerTimingRecorder.current?.begin(NativeStage1UpdatePhase.diskMutationStep)
       _ = try environment.command("/sbin/mount", ["-u", "-w", systemURL.path])
       changed = true
-      try await staging.stage(candidate, records: records, stage2Baseline: baseline)
-      InstallerLog.progress(
-        "Staged the new \(candidate.mode.rawValue) Stage 1 \(candidate.enrolledSHA256.prefix(12)) "
-          + "for Recovery.")
-      try updateRecoveryApp(accountTarget)
-      if decision == .restage {
-        try system.prepareForStartup()
-        InstallerLog.progress("The boot loader was already enrolled; Recovery's copy now matches.")
+      let stage2Baseline = baseline
+      return try await Task {
+        try await staging.stage(candidate, records: records, stage2Baseline: stage2Baseline)
+        InstallerLog.progress(
+          "Staged the new \(candidate.mode.rawValue) Stage 1 \(candidate.enrolledSHA256.prefix(12)) "
+            + "for Recovery.")
+        try updateRecoveryApp(accountTarget)
+        if decision == .restage {
+          try system.prepareForStartup()
+          InstallerLog.progress("The boot loader was already enrolled; Recovery's copy now matches.")
+          return try NativeStage1Update.transcript(
+            base, planDigest: approved.planDigest, staged: nil)
+        }
+        // As the installation's own handoff: start this volume's Recovery next.
+        try system.prepareForAuthorization()
+        do {
+          try bless(
+            [
+              "--setBoot", "--device", "/dev/" + volumes.system.identifier,
+              "--user", authorization.username, "--stdinpass",
+            ], authorization.password + Data([10]), authorization.password)
+        } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
+        let selected = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
+        guard
+          let selection = try PropertyListSerialization.propertyList(from: selected, format: nil)
+            as? [String: Any], let volume = selection["Boot Volume"] as? String
+        else { throw NativeHandoffValidationError.invalidTarget }
+        try RecoveryAccountHandoff.requireStartupSelection(
+          accountTarget, info: environment.disk(volume))
+        try system.prepareForRecovery()
         return try NativeStage1Update.transcript(
-          base, planDigest: approved.planDigest, staged: nil)
-      }
-      // As the installation's own handoff: start this volume's Recovery next.
-      try system.prepareForAuthorization()
-      do {
-        try bless(
-          [
-            "--setBoot", "--device", "/dev/" + volumes.system.identifier,
-            "--user", authorization.username, "--stdinpass",
-          ], authorization.password + Data([10]), authorization.password)
-      } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
-      let selected = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
-      guard
-        let selection = try PropertyListSerialization.propertyList(from: selected, format: nil)
-          as? [String: Any], let volume = selection["Boot Volume"] as? String
-      else { throw NativeHandoffValidationError.invalidTarget }
-      try RecoveryAccountHandoff.requireStartupSelection(
-        accountTarget, info: environment.disk(volume))
-      try system.prepareForRecovery()
-      return try NativeStage1Update.transcript(
-        base, planDigest: approved.planDigest, staged: candidate)
+          base, planDigest: approved.planDigest, staged: candidate)
+      }.value
     }
   }
 #endif

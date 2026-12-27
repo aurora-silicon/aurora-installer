@@ -93,6 +93,10 @@
     private var preparationTask: Task<PlanPreparationDisplay, any Error>?
     private var preparationDrain: Task<Void, Never>?
     private var pendingPreparation: PreparationRequest?
+    private var bootLoaderUpdateTask: Task<CompletionDisplay, any Error>?
+    private var bootLoaderUpdateDiskMutationStarted = false
+    private var bootLoaderUpdateCancelRequested = false
+    @ObservationIgnored private var bootLoaderUpdateMutationFlag: SessionAtomicFlag?
 
     private struct PreparationRequest: Sendable {
       let id: UUID
@@ -782,6 +786,24 @@
       refusedPlan = nil
       phase = .planReview(plan, acknowledged: false)
       await replan(auroraBytes: plan.auroraBytes)
+    }
+
+    public var canCancelBootLoaderUpdate: Bool {
+      guard updatingBootLoader, isExecuting, !bootLoaderUpdateDiskMutationStarted,
+        !bootLoaderUpdateCancelRequested, bootLoaderUpdateTask != nil,
+        !(bootLoaderUpdateMutationFlag?.isSet ?? false)
+      else { return false }
+      if case .installing = phase { return true }
+      return false
+    }
+
+    public func cancelBootLoaderUpdate() {
+      guard canCancelBootLoaderUpdate else { return }
+      bootLoaderUpdateCancelRequested = true
+      if prefetchState != .verified {
+        environment.cancelPayloadPrefetch()
+      }
+      bootLoaderUpdateTask?.cancel()
     }
 
     public var canCancelPlanPreparation: Bool {
@@ -1523,8 +1545,22 @@
       } else {
         beginStats(plan: plan)
       }
+      let bootLoaderMutationFlag = SessionAtomicFlag()
+      if context.kind == .updateBootLoader {
+        bootLoaderUpdateDiskMutationStarted = false
+        bootLoaderUpdateCancelRequested = false
+        bootLoaderUpdateMutationFlag = bootLoaderMutationFlag
+      }
       isExecuting = true
-      defer { isExecuting = false }
+      defer {
+        isExecuting = false
+        if context.kind == .updateBootLoader {
+          bootLoaderUpdateTask = nil
+          bootLoaderUpdateDiskMutationStarted = false
+          bootLoaderUpdateCancelRequested = false
+          bootLoaderUpdateMutationFlag = nil
+        }
+      }
 
       do {
         // Helper setup comes first: it checks the credentials in the app and
@@ -1537,48 +1573,92 @@
         // refusal of the credentials reopens the sheet.
         journal.prepare(step: PlainLanguage.installPreparationHandoffStep)
         beginInstallingIfNeeded()
-        // Recovery retry revalidates the original helper-owned package. A
-        // reopened app has no download to wait for and must not start one.
-        // Fresh installs with parallel helper download hand off any verified
-        // parts so disk preparation overlaps the remaining download.
-        let defersPayloadToHelper =
-          context.kind == .install
-          && plan.map({ canStartWithCurrentPrefetch(for: $0) && prefetchState != .verified })
-            == true
-        if defersPayloadToHelper {
-          // Stop watching before handing off to the helper, so pausing the
-          // app-side prefetch does not mark the UI download state as failed.
-          forgetPrefetchWatcher()
-        } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
-          // Submitting an install confirms downloading even if a hotspot
-          // dropped during helper setup and returns before any byte arrived.
-          environment.approveMeteredPayloadPrefetch()
-          try await environment.waitUntilPayloadVerified()
-          prefetchState = .verified
+        let completion: CompletionDisplay
+        if context.kind == .updateBootLoader {
+          let environment = self.environment
+          let encryptLinuxDisk = self.encryptLinuxDisk
+          let statusDetailHandler = makeStatusDetailHandler(operation: currentOperation)
+          let task: Task<CompletionDisplay, any Error> = Task {
+            if self.prefetchState != .verified {
+              environment.approveMeteredPayloadPrefetch()
+              try await environment.waitUntilPayloadVerified()
+              self.prefetchState = .verified
+            }
+            return try await environment.execute(
+              operation: context.kind,
+              authorization: authorization,
+              encryptLinuxDisk: encryptLinuxDisk,
+              bootMode: .dualBoot,
+              journal: { [weak self] chunk in
+                receivedJournal.append(chunk)
+                Task { @MainActor in
+                  guard let self, self.operationID == currentOperation else { return }
+                  self.drainJournal(receivedJournal)
+                }
+              },
+              preparation: { [weak self] step in
+                if step == NativeStage1UpdatePhase.diskMutationStep {
+                  bootLoaderMutationFlag.set()
+                }
+                lastHelperStep.set(step)
+                Task { @MainActor in
+                  guard let self, self.operationID == currentOperation else { return }
+                  if step == NativeStage1UpdatePhase.diskMutationStep {
+                    self.bootLoaderUpdateDiskMutationStarted = true
+                  }
+                  self.journal.prepare(helperStep: step)
+                  self.showPreparation()
+                }
+              },
+              statusDetail: statusDetailHandler
+            )
+          }
+          bootLoaderUpdateTask = task
+          completion = try await task.value
+        } else {
+          // Recovery retry revalidates the original helper-owned package. A
+          // reopened app has no download to wait for and must not start one.
+          // Fresh installs with parallel helper download hand off any verified
+          // parts so disk preparation overlaps the remaining download.
+          let defersPayloadToHelper =
+            context.kind == .install
+            && plan.map({ canStartWithCurrentPrefetch(for: $0) && prefetchState != .verified })
+              == true
+          if defersPayloadToHelper {
+            // Stop watching before handing off to the helper, so pausing the
+            // app-side prefetch does not mark the UI download state as failed.
+            forgetPrefetchWatcher()
+          } else if context.kind != .retryRecoveryAuthorization, prefetchState != .verified {
+            // Submitting an install confirms downloading even if a hotspot
+            // dropped during helper setup and returns before any byte arrived.
+            environment.approveMeteredPayloadPrefetch()
+            try await environment.waitUntilPayloadVerified()
+            prefetchState = .verified
+          }
+          completion = try await environment.execute(
+            operation: context.kind,
+            authorization: authorization,
+            encryptLinuxDisk: encryptLinuxDisk,
+            bootMode: plan.map { $0.preservesStage1 || $0.updatesBootLoader ? .dualBoot : bootMode }
+              ?? .dualBoot,
+            journal: { [weak self] chunk in
+              receivedJournal.append(chunk)
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.drainJournal(receivedJournal)
+              }
+            },
+            preparation: { [weak self] step in
+              lastHelperStep.set(step)
+              Task { @MainActor in
+                guard let self, self.operationID == currentOperation else { return }
+                self.journal.prepare(helperStep: step)
+                self.showPreparation()
+              }
+            },
+            statusDetail: makeStatusDetailHandler(operation: currentOperation)
+          )
         }
-        let completion = try await environment.execute(
-          operation: context.kind,
-          authorization: authorization,
-          encryptLinuxDisk: encryptLinuxDisk,
-          bootMode: plan.map { $0.preservesStage1 || $0.updatesBootLoader ? .dualBoot : bootMode }
-            ?? .dualBoot,
-          journal: { [weak self] chunk in
-            receivedJournal.append(chunk)
-            Task { @MainActor in
-              guard let self, self.operationID == currentOperation else { return }
-              self.drainJournal(receivedJournal)
-            }
-          },
-          preparation: { [weak self] step in
-            lastHelperStep.set(step)
-            Task { @MainActor in
-              guard let self, self.operationID == currentOperation else { return }
-              self.journal.prepare(helperStep: step)
-              self.showPreparation()
-            }
-          },
-          statusDetail: makeStatusDetailHandler(operation: currentOperation)
-        )
         guard operationID == currentOperation else { return }
         drainJournal(receivedJournal)
         operationID = UUID()
@@ -1588,6 +1668,26 @@
       } catch {
         drainJournal(receivedJournal)
         operationID = UUID()
+        if context.kind == .updateBootLoader,
+          error is CancellationError || Self.stoppedDownload(error),
+          !bootLoaderUpdateDiskMutationStarted,
+          !bootLoaderMutationFlag.isSet
+        {
+          hasExecutionStarted = false
+          environment.discardApproval()
+          recoveryRetryAvailable = false
+          forgetStats()
+          journal.reset()
+          if let plan {
+            phase = .planReview(plan, acknowledged: false)
+            if prefetchState != .verified {
+              startPrefetchIfNeeded()
+            }
+          } else if let host = lastHost {
+            phase = preparationReturn(host: host, partitions: true)
+          }
+          return
+        }
         let reason = failureReason(error, lastHelperStep)
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         var failure: SavedInstallStats.Failure?
@@ -2185,6 +2285,14 @@
     }
     var value: String? { lock.withLock { step } }
   }
+  /// Synchronously shared boolean between nonisolated callbacks and MainActor.
+  private final class SessionAtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var isSet: Bool { lock.withLock { flag } }
+    func set() { lock.withLock { flag = true } }
+  }
+
   /// Assigns strictly increasing per-operation sequence numbers synchronously on
   /// callback threads so out-of-order main-actor tasks drop stale status details.
   final class SessionStatusDetailSequencer: @unchecked Sendable {

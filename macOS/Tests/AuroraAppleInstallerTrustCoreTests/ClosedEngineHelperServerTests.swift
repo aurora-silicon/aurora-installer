@@ -305,6 +305,151 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testSubmitForwardsStatusDetailAndStepsThroughProgressRelay() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let executor = DetailReportingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator()
+      )
+      final class RecordedRelay: @unchecked Sendable {
+        let lock = NSLock()
+        var details: [String?] = []
+        var steps: [String] = []
+      }
+      let recorded = RecordedRelay()
+      let relay = EngineProgressClientRelay(
+        handler: { _ in },
+        statusDetail: { detail in recorded.lock.withLock { recorded.details.append(detail) } },
+        step: { step in recorded.lock.withLock { recorded.steps.append(step) } }
+      )
+      let sink = XPCJournalProgressSink(client: relay)
+
+      let result = try await server.submit(
+        packageDirectory: source,
+        authorization: try machineOwnerAuthorization(),
+        progress: sink
+      )
+
+      XCTAssertEqual(result, fixture.transcript)
+      let details = recorded.lock.withLock { recorded.details }
+      let steps = recorded.lock.withLock { recorded.steps }
+      XCTAssertEqual(details, ["Downloading OS image (128 MB of 1.8 GB)…", nil])
+      XCTAssertTrue(steps.contains("credential_validation"), "\(steps)")
+      XCTAssertTrue(steps.contains("helper_import"), "\(steps)")
+      XCTAssertTrue(steps.contains(NativeStage1UpdatePhase.diskMutationStep), "\(steps)")
+    }
+
+    func testHelperCancellationBoundaryCancelsPreWriteAndBlocksPostWrite() async throws {
+      final class HelperTestSignal: @unchecked Sendable {
+        private let lock = NSLock()
+        private var signaled = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func signal() {
+          let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            signaled = true
+            let current = waiters
+            waiters.removeAll()
+            return current
+          }
+          for waiter in pending { waiter.resume() }
+        }
+
+        func wait() async {
+          await withCheckedContinuation { continuation in
+            let already = lock.withLock { () -> Bool in
+              if signaled { return true }
+              waiters.append(continuation)
+              return false
+            }
+            if already { continuation.resume() }
+          }
+        }
+      }
+
+      // 1. Pre-write cancellation interrupts cleanly and leaves work idle.
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let entered = HelperTestSignal()
+      let executor = CancellableHandoffExecutor(
+        result: fixture.transcript,
+        lockOutBeforeWait: false,
+        onEntered: { entered.signal() }
+      )
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator()
+      )
+      let boundary = HelperCancellationBoundary()
+      let cancelled = HelperTestSignal()
+      let auth = try machineOwnerAuthorization()
+      let running = Task {
+        defer { boundary.detach() }
+        do {
+          _ = try await HelperCancellationBoundary.$current.withValue(boundary) {
+            try await server.submit(packageDirectory: source, authorization: auth)
+          }
+          XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+          cancelled.signal()
+        } catch {
+          XCTFail("Expected CancellationError, got \(error)")
+        }
+      }
+      boundary.attach(running)
+      await entered.wait()
+      XCTAssertTrue(boundary.cancelIfSafe())
+      await running.value
+      await cancelled.wait()
+      XCTAssertTrue(server.work.isIdle)
+      XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
+
+      // 2. Once disk mutation starts, cancelIfSafe returns false and the work finishes.
+      let secondFixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: secondFixture.root) }
+      let secondSource = try openDirectory(secondFixture.source)
+      defer { try? secondSource.close() }
+      let enteredWrite = HelperTestSignal()
+      let secondExecutor = CancellableHandoffExecutor(
+        result: secondFixture.transcript,
+        lockOutBeforeWait: true,
+        onEntered: { enteredWrite.signal() }
+      )
+      let secondServer = ClosedEngineHelperServer(
+        workingDirectory: secondFixture.destination,
+        executor: secondExecutor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator()
+      )
+      let secondBoundary = HelperCancellationBoundary()
+      let completed = HelperTestSignal()
+      let writeTask = Task {
+        defer { secondBoundary.detach() }
+        do {
+          let data = try await HelperCancellationBoundary.$current.withValue(secondBoundary) {
+            try await secondServer.submit(packageDirectory: secondSource, authorization: auth)
+          }
+          XCTAssertEqual(data, secondFixture.transcript)
+          completed.signal()
+        } catch {
+          XCTFail("Post-write cancel must not fail submission: \(error)")
+        }
+      }
+      secondBoundary.attach(writeTask)
+      await enteredWrite.wait()
+      XCTAssertFalse(secondBoundary.cancelIfSafe())
+      await writeTask.value
+      await completed.wait()
+      XCTAssertTrue(secondServer.work.isIdle)
+    }
+
     func testEveryAttemptThatReachesItsJournalReportsWhereItsTimeWent() async throws {
       for fails in [false, true] {
         let fixture = try makeFixture()
@@ -1023,6 +1168,43 @@
       operation: EngineHandoffOperation
     ) async throws -> Data {
       throw error
+    }
+  }
+
+  private struct DetailReportingHandoffExecutor: ImportedEngineHandoffExecuting {
+    let result: Data
+
+    func execute(
+      _ package: ImportedEngineHandoffPackage,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation
+    ) async throws -> Data {
+      InstallerTimingRecorder.current?.detail("Downloading OS image (128 MB of 1.8 GB)…")
+      InstallerTimingRecorder.current?.detail(nil)
+      InstallerTimingRecorder.current?.begin(NativeStage1UpdatePhase.diskMutationStep)
+      return result
+    }
+  }
+
+  private struct CancellableHandoffExecutor: ImportedEngineHandoffExecuting {
+    let result: Data
+    let lockOutBeforeWait: Bool
+    let onEntered: @Sendable () -> Void
+
+    func execute(
+      _ package: ImportedEngineHandoffPackage,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation
+    ) async throws -> Data {
+      if lockOutBeforeWait {
+        try HelperCancellationBoundary.current?.beginDiskMutation()
+        onEntered()
+        try await Task.sleep(for: .milliseconds(50))
+        return result
+      }
+      onEntered()
+      try await Task.sleep(for: .seconds(10))
+      return result
     }
   }
 

@@ -109,12 +109,16 @@
     private let helperCodeSigningRequirement: String
     private let journalProgress: (@Sendable (Data) -> Void)?
     private let jobContext: InstallerJobExecutionContext?
+    private let statusDetail: (@Sendable (String?) -> Void)?
+    private let helperStep: (@Sendable (String) -> Void)?
 
     public init(
       machServiceName: String,
       helperCodeSigningRequirement: String,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
-      jobContext: InstallerJobExecutionContext? = nil
+      jobContext: InstallerJobExecutionContext? = nil,
+      statusDetail: (@Sendable (String?) -> Void)? = nil,
+      helperStep: (@Sendable (String) -> Void)? = nil
     ) throws {
       guard Self.isMachServiceName(machServiceName) else {
         throw EngineXPCSubmissionError.invalidMachServiceName
@@ -130,6 +134,8 @@
       self.helperCodeSigningRequirement = helperCodeSigningRequirement
       self.journalProgress = journalProgress
       self.jobContext = jobContext
+      self.statusDetail = statusDetail
+      self.helperStep = helperStep
     }
 
     /// A privileged connection to the helper, pinned to its code-signing
@@ -484,6 +490,7 @@
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation
     ) async throws -> Data {
+      try Task.checkCancellation()
       let descriptor = Darwin.open(
         handoff.packageURL.path,
         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
@@ -512,63 +519,76 @@
       }
       let connection = makeConnection()
       let connectionHandle = SendableXPCConnection(connection)
-      if let journalProgress {
+      if journalProgress != nil || statusDetail != nil || helperStep != nil {
         connection.exportedInterface = NSXPCInterface(
           with: ClosedEngineProgressClient.self
         )
         connection.exportedObject = EngineProgressClientRelay(
-          handler: journalProgress
+          handler: journalProgress ?? { _ in },
+          statusDetail: statusDetail,
+          step: helperStep
         )
       }
 
-      return try await withCheckedThrowingContinuation { continuation in
-        let gate = EngineXPCReplyGate(continuation: continuation)
-        connection.interruptionHandler = {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-        }
-        connection.invalidationHandler = {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-        }
-        connection.activate()
+      let replyState = EngineXPCCancellableReply(invalidate: {
+        connectionHandle.invalidate()
+      })
+      return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          guard replyState.attach(continuation) else { return }
+          connection.interruptionHandler = {
+            replyState.resume(
+              throwing: EngineXPCSubmissionError.connectionFailed
+            )
+          }
+          connection.invalidationHandler = {
+            replyState.resume(
+              throwing: EngineXPCSubmissionError.connectionFailed
+            )
+          }
+          connection.activate()
 
-        guard
-          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            gate.resume(
+          guard
+            let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+              replyState.resume(
+                throwing: EngineXPCSubmissionError.connectionFailed
+              )
+              connectionHandle.invalidate()
+            }) as? ClosedEngineXPCService
+          else {
+            replyState.resume(
               throwing: EngineXPCSubmissionError.connectionFailed
             )
             connectionHandle.invalidate()
-          }) as? ClosedEngineXPCService
-        else {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-          connectionHandle.invalidate()
-          return
-        }
+            return
+          }
 
-        proxy.submit(
-          packageDirectory: directoryHandle,
-          operation: operation.rawValue,
-          machineOwner: authorization.username,
-          password: authorization.password
-        ) { response, error in
-          defer { connectionHandle.invalidate() }
-          if let error {
-            gate.resume(
-              throwing: EngineXPCErrorBridge.submissionError(error)
-            )
-          } else if let response, !response.isEmpty {
-            gate.resume(returning: response)
-          } else {
-            gate.resume(
-              throwing: EngineXPCSubmissionError.emptyResponse
-            )
+          proxy.submit(
+            packageDirectory: directoryHandle,
+            operation: operation.rawValue,
+            machineOwner: authorization.username,
+            password: authorization.password
+          ) { response, error in
+            defer { connectionHandle.invalidate() }
+            if let error {
+              if EngineXPCErrorBridge.isCancelled(error) {
+                replyState.resume(throwing: CancellationError())
+              } else {
+                replyState.resume(
+                  throwing: EngineXPCErrorBridge.submissionError(error)
+                )
+              }
+            } else if let response, !response.isEmpty {
+              replyState.resume(returning: response)
+            } else {
+              replyState.resume(
+                throwing: EngineXPCSubmissionError.emptyResponse
+              )
+            }
           }
         }
+      } onCancel: {
+        replyState.cancel()
       }
     }
 
@@ -957,11 +977,20 @@
     // bounded summary line. Never the stderr tail, never credentials.
     // Skew-safe like the domain above: an older app sees helperRejected.
     static let engineFailureDomain = InstallerProductIdentity.appIdentifier + ".engine-failure"
+    static let cancelledDomain = InstallerProductIdentity.appIdentifier + ".cancelled"
+    static let cancelledCode = 1
     static let exitStatusKey = "exitStatus"
     static let diskUnchangedKey = "diskUnchanged"
     static let summaryKey = "summary"
 
     static func serviceError(for error: any Error) -> NSError {
+      if error is CancellationError {
+        return NSError(
+          domain: cancelledDomain,
+          code: cancelledCode,
+          userInfo: [:]
+        )
+      }
       if let executionError = error as? NativeInstallerExecutionError,
         case .engineFailed(let report) = executionError
       {
@@ -1030,6 +1059,10 @@
         domain: error.domain,
         code: error.code
       )
+    }
+
+    static func isCancelled(_ error: NSError) -> Bool {
+      error.domain == cancelledDomain && error.code == cancelledCode
     }
   }
 
@@ -1143,6 +1176,79 @@
       continuation = nil
       lock.unlock()
       candidate?.resume(returning: value)
+    }
+  }
+
+  /// One-shot reply gate for cancellable XPC submissions. Guarantees the
+  /// continuation is resumed at most once across reply, error/invalidation,
+  /// and Swift task cancellation, and invalidates the connection on cancel.
+  final class EngineXPCCancellableReply: @unchecked Sendable {
+    private let lock = NSLock()
+    private let invalidateConnection: @Sendable () -> Void
+    private var continuation: CheckedContinuation<Data, any Error>?
+    private var cancelled = false
+    private var finished = false
+
+    init(invalidate: @escaping @Sendable () -> Void) {
+      invalidateConnection = invalidate
+    }
+
+    /// Installs the continuation. Returns false and immediately resumes with
+    /// `CancellationError` if cancellation already arrived.
+    func attach(_ continuation: CheckedContinuation<Data, any Error>) -> Bool {
+      let alreadyCancelled: Bool = lock.withLock {
+        if cancelled || Task.isCancelled {
+          cancelled = true
+          finished = true
+          return true
+        }
+        self.continuation = continuation
+        return false
+      }
+      if alreadyCancelled {
+        invalidateConnection()
+        continuation.resume(throwing: CancellationError())
+        return false
+      }
+      return true
+    }
+
+    func cancel() {
+      let pending: CheckedContinuation<Data, any Error>? = lock.withLock {
+        cancelled = true
+        guard !finished else { return nil }
+        finished = true
+        let candidate = continuation
+        continuation = nil
+        return candidate
+      }
+      invalidateConnection()
+      pending?.resume(throwing: CancellationError())
+    }
+
+    func resume(returning data: Data) {
+      takeContinuation()?.resume(returning: data)
+    }
+
+    func resume(throwing error: any Error) {
+      let (candidate, wasCancelled): (CheckedContinuation<Data, any Error>?, Bool) = lock.withLock {
+        guard !finished else { return (nil, cancelled) }
+        finished = true
+        let candidate = continuation
+        continuation = nil
+        return (candidate, cancelled)
+      }
+      candidate?.resume(throwing: wasCancelled ? CancellationError() : error)
+    }
+
+    private func takeContinuation() -> CheckedContinuation<Data, any Error>? {
+      lock.withLock {
+        guard !finished else { return nil }
+        finished = true
+        let candidate = continuation
+        continuation = nil
+        return candidate
+      }
     }
   }
 
