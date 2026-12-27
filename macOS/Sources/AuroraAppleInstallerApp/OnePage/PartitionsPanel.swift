@@ -679,12 +679,16 @@ struct ResetInstallationSheet: View {
   @Environment(\.installerFlavour) private var flavour
   @AccessibilityFocusState private var titleFocused: Bool
 
+  static func title(for row: DiskLayoutDisplay.Row) -> String {
+    "Reset \(row.name)?"
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       HStack(alignment: .top, spacing: Space.m) {
         InstallationIcon(icon: row.icon, size: 44)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          Text("Reset \(row.name)?")
+          Text(Self.title(for: row))
             .font(InstallerTheme.sheetTitle)
             .accessibilityAddTraits(.isHeader)
             .accessibilityFocused($titleFocused)

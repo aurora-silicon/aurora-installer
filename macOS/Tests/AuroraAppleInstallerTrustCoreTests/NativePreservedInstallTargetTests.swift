@@ -353,5 +353,164 @@
         XCTAssertEqual(error as? NativePreservedInstallError, .unavailable)
       }
     }
+
+    func testNumberedCopiesOfTheSameDistributionAreOfferedAndAdmittedForReset() async throws {
+      let base = try fixture(title: AuroraDistribution.fedora.title)
+      var snapshot = base.snapshot
+      let original = base.snapshot.partitions.filter {
+        ["disk0s4", "disk0s5", "disk0s6", "disk0s7"].contains($0.identifier)
+      }
+      var cursor = try XCTUnwrap(original.last).end
+      var facts = base.containers
+      for (copyIndex, numberedTitle) in [
+        (0, "Aurora Fedora Remix 2"),
+        (1, "Aurora Fedora Remix 3"),
+      ] {
+        var added = [RemovalPartition]()
+        for (partIndex, part) in original.enumerated() {
+          let size: UInt64 = partIndex == 3 ? 4 << 30 : part.size
+          added.append(
+            RemovalPartition(
+              identifier: "disk0s\(8 + copyIndex * 4 + partIndex)",
+              uuid: UUID().uuidString, type: part.type, offset: cursor, size: size,
+              name: partIndex == 1
+                ? NativeKnownInstallations.espLabel(for: numberedTitle) : part.name))
+          cursor += size
+        }
+        snapshot.partitions += added
+        let group = UUID().uuidString
+        let template = base.containers[1]
+        facts.append(
+          NativeContainerFacts(
+            storeUUID: added[0].uuid, capacity: added[0].size, free: template.free,
+            preferredMinimum: template.preferredMinimum,
+            systems: [
+              NativeSystemVolumeFacts(
+                group: group, label: numberedTitle, stub: true, version: "26.6.2")
+            ]))
+        snapshot.containers.append(
+          RemovalContainer(
+            uuid: UUID().uuidString, storeUUID: added[0].uuid,
+            volumes: [
+              RemovalVolume(
+                uuid: UUID().uuidString, name: numberedTitle, roles: ["System"], group: group,
+                identifier: "disk\(9 + copyIndex)s1"),
+              RemovalVolume(
+                uuid: UUID().uuidString, name: numberedTitle + " - Data", roles: ["Data"],
+                group: group, identifier: "disk\(9 + copyIndex)s2"),
+              RemovalVolume(
+                uuid: UUID().uuidString, name: "Preboot", roles: ["Preboot"],
+                identifier: "disk\(9 + copyIndex)s3"),
+              RemovalVolume(
+                uuid: UUID().uuidString, name: "Recovery", roles: ["Recovery"],
+                identifier: "disk\(9 + copyIndex)s4"),
+            ]))
+      }
+      let disk = NativeCollectedDisk(snapshot: snapshot, containers: facts)
+
+      // All three installations get their own Reset target and full name.
+      let first = try NativePreservedInstallTarget.recognize(disk, sourceIdentifier: "disk0s4")
+      let second = try NativePreservedInstallTarget.recognize(disk, sourceIdentifier: "disk0s8")
+      let third = try NativePreservedInstallTarget.recognize(disk, sourceIdentifier: "disk0s12")
+      XCTAssertEqual(first.title, "Aurora Fedora Remix")
+      XCTAssertEqual(second.title, "Aurora Fedora Remix 2")
+      XCTAssertEqual(third.title, "Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        Set([first.identityDigest, second.identityDigest, third.identityDigest]).count, 3)
+      XCTAssertThrowsError(
+        try NativePreservedInstallTarget.recognize(
+          disk, sourceIdentifier: "disk0s12", title: "Aurora Fedora Remix"))
+
+      // Coordinator system-volume admission accepts every numbered copy with the same rule.
+      XCTAssertEqual(
+        try NativePreservedInstallCoordinator.admittedSystemVolume(
+          in: disk.snapshot, sourceIdentifier: "disk0s4"
+        ).name,
+        "Aurora Fedora Remix")
+      XCTAssertEqual(
+        try NativePreservedInstallCoordinator.admittedSystemVolume(
+          in: disk.snapshot, sourceIdentifier: "disk0s8"
+        ).name,
+        "Aurora Fedora Remix 2")
+      XCTAssertEqual(
+        try NativePreservedInstallCoordinator.admittedSystemVolume(
+          in: disk.snapshot, sourceIdentifier: "disk0s12"
+        ).name,
+        "Aurora Fedora Remix 3")
+
+      // Inventory emits a distinct reinstall candidate for every copy.
+      let (baseMetadata, payload, _) = try NativeESPFileTests.inputs()
+      var document = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: baseMetadata) as? [String: Any])
+      var templates = try XCTUnwrap(document["os_list"] as? [[String: Any]])
+      templates[0]["default_os_name"] = AuroraDistribution.fedora.title
+      document["os_list"] = templates
+      let metadata = try JSONSerialization.data(withJSONObject: document)
+      let inspection = try AppleInstallerTrustCore().validateEngineTranscript(
+        NativeDiskInventory.transcript(
+          device: "apple,j314s", snapshot: disk.snapshot, containers: disk.containers,
+          metadata: try NativeInstallationMetadata(data: metadata), stubBytes: 2_499_805_184))
+      let reinstalls = try XCTUnwrap(inspection.inventory).candidates.filter {
+        $0.kind == "reinstall"
+      }
+      XCTAssertEqual(reinstalls.map(\.sourceIdentifier), ["disk0s4", "disk0s8", "disk0s12"])
+      XCTAssertEqual(
+        reinstalls.map(\.identityDigest),
+        [first.identityDigest, second.identityDigest, third.identityDigest])
+
+      // Preflight admission recognizes "Aurora Fedora Remix 3" as the same distribution
+      // as Fedora Remix (exact Stage 1 required; modified Stage 1 rejected).
+      let thirdCandidate = try XCTUnwrap(reinstalls.last)
+      let transcript = try NativeInstallerPlanner.transcript(
+        inspection: inspection,
+        request: NativePlanRequest(
+          inventory: try XCTUnwrap(inspection.inventory), candidate: thirdCandidate,
+          requestedLengthBytes: thirdCandidate.lengthBytes),
+        identity: NativePlanIdentity(
+          engineVersion: "test", engineDigest: "sha256:" + String(repeating: "a", count: 64),
+          metadataDigest: SHA256Digest(hashing: metadata).rawValue,
+          payloadDigest: SHA256Digest(hashing: payload).rawValue))
+      let approved = try XCTUnwrap(
+        AppleInstallerTrustCore().validateEngineTranscript(transcript).plan)
+      let archive = try await IPSWArchive.open(NativeRawImageWriterTests.Source(bytes: payload))
+      let possibleESP = try await NativeESPPayloadPlan.make(
+        metadata: metadata, archive: archive, device: "apple,j314s", firmware: "26.6.2",
+        legacyStage1: { NativeESPFileTests.legacyBase })
+      let esp = try XCTUnwrap(possibleESP)
+      let installed = try NativeLegacyStage1.fill(
+        esp.stage1, uuid: third.esp.uuid.lowercased(), path: "m1n1/boot.bin")
+      let prepared = try await NativePreservedInstallAdmission.check(
+        approved: approved, metadata: metadata, archive: archive, disk: disk,
+        stubBytes: 2_499_805_184, firmwareVersion: "26.6.2",
+        installedStage1: installed, enrolledExecuteWindow: nil,
+        legacyStage1: { NativeESPFileTests.legacyBase })
+      XCTAssertEqual(prepared.target.title, "Aurora Fedora Remix 3")
+
+      var tampered = installed
+      tampered[0] ^= 1
+      do {
+        _ = try await NativePreservedInstallAdmission.check(
+          approved: approved, metadata: metadata, archive: archive, disk: disk,
+          stubBytes: 2_499_805_184, firmwareVersion: "26.6.2",
+          installedStage1: tampered, enrolledExecuteWindow: nil,
+          legacyStage1: { NativeESPFileTests.legacyBase })
+        XCTFail("Modified Stage 1 was admitted for same-distribution numbered copy")
+      } catch {}
+
+      // Non-matching suffixes stay rejected everywhere.
+      for invalid in [
+        "Aurora Fedora Remix Old", "Aurora Fedora Remix 0", "Aurora Fedora Remix 1",
+        "Aurora Fedora Remix ",
+      ] {
+        let invalidDisk = try fixture(title: invalid)
+        XCTAssertThrowsError(
+          try NativePreservedInstallTarget.recognize(invalidDisk, sourceIdentifier: "disk0s4"),
+          invalid)
+        XCTAssertThrowsError(
+          try NativePreservedInstallCoordinator.admittedSystemVolume(
+            in: invalidDisk.snapshot, sourceIdentifier: "disk0s4"),
+          invalid)
+      }
+    }
   }
 #endif

@@ -180,6 +180,23 @@
       XCTAssertNil(layout.removableStartupContainerUUID)
     }
 
+    func testNumberedCopiesOfTheSameDistributionAreRecognizedWithTheirFullNames() throws {
+      let base = try vectorDisk()
+      let recovery = try XCTUnwrap(
+        base.snapshot.partitions.first { $0.type == "Apple_APFS_Recovery" })
+      var disk = adding(
+        "Aurora Fedora Remix 3", espName: "EFI - AUROR", ending: recovery.offset,
+        number: 8, to: base)
+      disk = adding(
+        "Aurora Fedora Remix", espName: "EFI - AUROR", ending: recovery.offset - 9_000_000_000,
+        number: 4, to: disk)
+      let layout = try NativeDiskLayout(disk)
+      let linux = layout.regions.filter { $0.kind == .linux }
+      XCTAssertEqual(linux.map(\.name), ["Aurora Fedora Remix", "Aurora Fedora Remix 3"])
+      XCTAssertEqual(linux.map(\.recognized), [true, true])
+      XCTAssertEqual(linux.map(\.identifier), ["disk0s4", "disk0s8"])
+    }
+
     /// The Neo after an upgrade grew its startup volume and moved it behind
     /// the Linux partitions: EFI, boot, root, startup container, Recovery.
     private func movedStartupVolume(

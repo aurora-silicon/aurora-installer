@@ -28,6 +28,24 @@
       NativeBtrfsSuperblock.read(identifier: $0.identifier, size: $0.size)
     }
 
+    static func admittedSystemVolume(
+      in snapshot: RemovalSnapshot, sourceIdentifier: String
+    ) throws -> RemovalVolume {
+      let stubs = snapshot.partitions.filter { $0.identifier == sourceIdentifier }
+      guard stubs.count == 1, let stub = stubs.first,
+        stub.type == "Apple_APFS",
+        let container = snapshot.containers.first(where: { $0.storeUUID == stub.uuid }),
+        snapshot.containers.filter({ $0.storeUUID == stub.uuid }).count == 1,
+        let system = container.volumes.first(where: {
+          $0.roles == ["System"] && NativeKnownInstallations.isRecognizedTitle($0.name)
+        }),
+        container.volumes.filter({
+          $0.roles == ["System"] && $0.name == system.name
+        }).count == 1
+      else { throw NativePreservedInstallError.changedLayout }
+      return system
+    }
+
     func execute(
       _ package: ImportedEngineHandoffPackage, journal journalURL: URL,
       authorization: MachineOwnerAuthorization, installConf: InstallConf
@@ -55,19 +73,8 @@
         facts: .init(deviceIdentifier: facts.deviceIdentifier, hardware: facts.hardware),
         metadata: NativeInstallationMetadata(data: metadata),
         policy: NativeInspectionPolicy.sealed())
-      let snapshot = facts.disk.snapshot
-      let stubs = snapshot.partitions.filter { $0.identifier == approved.sourceIdentifier }
-      guard stubs.count == 1, let stub = stubs.first,
-        stub.type == "Apple_APFS",
-        let container = snapshot.containers.first(where: { $0.storeUUID == stub.uuid }),
-        snapshot.containers.filter({ $0.storeUUID == stub.uuid }).count == 1,
-        let system = container.volumes.first(where: {
-          $0.roles == ["System"] && NativeKnownInstallations.recognizedTitles.contains($0.name)
-        }),
-        container.volumes.filter({
-          $0.roles == ["System"] && $0.name == system.name
-        }).count == 1
-      else { throw NativePreservedInstallError.changedLayout }
+      let system = try Self.admittedSystemVolume(
+        in: facts.disk.snapshot, sourceIdentifier: approved.sourceIdentifier)
       func systemTree() throws -> NativeHandoffFileTree {
         let systemMounts = NativeHandoffMounts(environment)
         let systemURL = try systemMounts.mounted(system.identifier, uuid: system.uuid)

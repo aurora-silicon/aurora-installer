@@ -77,12 +77,17 @@
       guard !signedPaths.contains(configurationPath) else {
         throw NativeHandoffValidationError.unsafePath
       }
+      let targetBaseTitle =
+        DistributionRegistry.recognizedBaseTitle(for: target.title) ?? target.title
+      let selectedStartupName = DistributionRegistry.startupVolumeName(
+        forPayloadName: selected.name)
       let stage1 = try esp.admitPreservedStage1(
         installedStage1, espUUID: target.esp.uuid,
         // The volume may carry the payload's name or the startup name this
-        // installer gives it; either is the same installation.
-        allowDifferentStage1Code: target.title != selected.name
-          && target.title != DistributionRegistry.startupVolumeName(forPayloadName: selected.name),
+        // installer gives it, with or without a copy number; any of those is
+        // the same distribution.
+        allowDifferentStage1Code: targetBaseTitle != selected.name
+          && targetBaseTitle != selectedStartupName,
         enrolledExecuteWindow: enrolledExecuteWindow)
       let transcript = try approvedTranscript(
         approved: approved, metadata: metadata, disk: disk, stubBytes: stubBytes,

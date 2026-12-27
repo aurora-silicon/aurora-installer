@@ -98,6 +98,23 @@
       XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
     }
 
+    func testNumberedCopiesOfTheSameDistributionOfferResetWithTheirFullNames() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      let first = disk.add(.linux, "Aurora Fedora Remix", 60 * gb, recognized: true)
+      let third = disk.add(.linux, "Aurora Fedora Remix 3", 60 * gb, recognized: true)
+      let layout = disk.display()
+      let firstRow = try XCTUnwrap(layout.row(first))
+      let thirdRow = try XCTUnwrap(layout.row(third))
+      XCTAssertEqual(firstRow.kind, .aurora)
+      XCTAssertEqual(firstRow.name, "Aurora Fedora Remix")
+      XCTAssertEqual(firstRow.reset, .available)
+      XCTAssertEqual(thirdRow.kind, .aurora)
+      XCTAssertEqual(thirdRow.name, "Aurora Fedora Remix 3")
+      XCTAssertEqual(thirdRow.reset, .available)
+      XCTAssertEqual(thirdRow.detail, "60 GB")
+    }
+
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {
       let layout = LayoutFixture.mixed().display()
       XCTAssertEqual(

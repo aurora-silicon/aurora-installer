@@ -142,10 +142,7 @@
       /// A second copy of a system gets a number after its name ("Aurora
       /// Fedora Remix 2"): this app made it too.
       static func isNumberedCopy(_ name: String) -> Bool {
-        guard let space = name.lastIndex(of: " "),
-          let number = Int(name[name.index(after: space)...]), number > 1
-        else { return false }
-        return DistributionRegistry.recognizedTitles.contains(String(name[..<space]))
+        DistributionRegistry.recognizedBaseTitle(for: name).map { $0 != name } ?? false
       }
 
       /// The line under the name: its size, and what is unusual about it.

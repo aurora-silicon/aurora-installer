@@ -20,6 +20,29 @@ public enum DistributionRegistry {
     all.flatMap { [$0.title, $0.startupName] + $0.legacyTitles }
   }
 
+  private static let recognizedTitleSet = Set(recognizedTitles)
+
+  /// Returns the recognized base title when `title` is either a known title or
+  /// a numbered copy (`"<title> N"`, with `N >= 2`) created when a
+  /// distribution is installed beside an earlier copy of the same one.
+  public static func recognizedBaseTitle(for title: String) -> String? {
+    if recognizedTitleSet.contains(title) { return title }
+    guard let space = title.lastIndex(of: " ") else { return nil }
+    let suffix = title[title.index(after: space)...]
+    guard let first = suffix.first, first != "0",
+      suffix.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let number = Int(suffix), number >= 2
+    else { return nil }
+    let base = String(title[..<space])
+    return recognizedTitleSet.contains(base) ? base : nil
+  }
+
+  /// Whether `title` names an installation made by this installer, including
+  /// numbered copies such as "Aurora Fedora Remix 2" or "Aurora Fedora Remix 3".
+  public static func isRecognizedTitle(_ title: String) -> Bool {
+    recognizedBaseTitle(for: title) != nil
+  }
+
   /// The name a new startup volume gets for a payload's `default_os_name`:
   /// the entry's startup name when the payload names the entry by its full
   /// name, and the payload's own name otherwise (earlier and unknown names
