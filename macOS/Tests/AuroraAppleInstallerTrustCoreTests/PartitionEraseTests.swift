@@ -1199,6 +1199,100 @@
       XCTAssertEqual(fixture.disk.operations.count, 4)
     }
 
+    func testEraseThenReturnOnlyTheErasedBytesBesideThreeLinuxSystems() async throws {
+      let fixture = try Fixture.base()
+      // M2 Air erase. There was already a gap in front of the three
+      // surviving installations before the fourth was installed.
+      let existingGap: UInt64 = 1_499_996_160
+      let erasedBytes: UInt64 = 12_423_528_448
+      fixture.addInstallation(
+        "Aurora Fedora Remix", espName: "EFI - AUROR", at: 0, base: 400,
+        sizes: [5_999_951_872, 524_288_000, 1 << 30, 4_825_546_752])
+      fixture.addInstallation("Fedora Linux", espName: "EFI - FEDOR", at: existingGap, base: 800)
+      fixture.addInstallation("Linux B", espName: "EFI - B", at: 0, base: 1200)
+      fixture.addInstallation("Linux C", espName: "EFI - C", at: 0, base: 1600)
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let disk = fixture.disk
+      let before = disk.state
+      let form = Data(repeating: 0x29, count: 32)
+      let service = ClosedEngineHelperServer(
+        workingDirectory: root, executor: NoHandoff(),
+        credentialValidator: AcceptingCredentials(), removalDisks: disk,
+        removalCollect: fixture.collect, removalAdminValidator: { _ in },
+        sessionAdminValidator: { $0 == form })
+      let scan = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil, erasing: Fixture.auroraStub)
+      let erase = try XCTUnwrap(scan.ticket)
+      let result = try await service.removalAuthorized(
+        ticketID: erase.id, confirmation: erase.confirmation,
+        authorizationExternalForm: form, erasing: Fixture.auroraStub)
+      XCTAssertTrue(result.completed, result.message)
+      let wire = try JSONEncoder().encode(result)
+      let reply = try JSONDecoder().decode(AuroraRemovalReply.self, from: wire)
+      let growth = try XCTUnwrap(reply.spaceReview, reply.message)
+      XCTAssertNotEqual(erase.id, growth.id)
+      XCTAssertEqual(growth.kind, .freeSpace)
+      XCTAssertEqual(growth.reclaimBytes, erasedBytes)
+      XCTAssertTrue(growth.deletions.isEmpty)
+      XCTAssertNil(growth.startupDisk)
+      XCTAssertEqual(disk.state.partitions[1], before.partitions[1])
+      XCTAssertEqual(disk.operations.count, 4)
+      do {
+        _ = try await service.removalAuthorized(
+          ticketID: growth.id, confirmation: erase.confirmation, authorizationExternalForm: form)
+        XCTFail("An erase phrase authorized growth")
+      } catch is RemovalFailure {}
+      XCTAssertEqual(disk.operations.count, 4)
+      let returned = try await service.removalAuthorized(
+        ticketID: growth.id, confirmation: growth.confirmation, authorizationExternalForm: form)
+      XCTAssertTrue(returned.completed, returned.message)
+      XCTAssertNil(returned.spaceReview)
+      XCTAssertEqual(disk.operations.count, 5)
+      XCTAssertEqual(disk.state.partitions[1].size, before.partitions[1].size + erasedBytes)
+      XCTAssertEqual(disk.state.partitions[2].offset - disk.state.partitions[1].end, existingGap)
+      XCTAssertEqual(
+        Array(disk.state.partitions.dropFirst(2)), Array(before.partitions.dropFirst(6)))
+      XCTAssertEqual(
+        disk.state.containers, before.containers.filter { $0.storeUUID != Fixture.auroraStub })
+      XCTAssertTrue(disk.startupWrites.isEmpty)
+    }
+
+    func testEraseBeyondAnotherSystemNeverOffersAnUnrelatedGap() async throws {
+      let fixture = try Fixture.twoInstallations()
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let service = server(root: root, fixture: fixture)
+      let review = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil, erasing: Fixture.fedoraStub)
+      let ticket = try XCTUnwrap(review.ticket)
+      let reply = try await service.removal(
+        ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization(),
+        erasing: Fixture.fedoraStub)
+      XCTAssertTrue(reply.completed, reply.message)
+      XCTAssertNil(reply.spaceReview)
+      XCTAssertTrue(reply.message.contains("isn’t directly after"), reply.message)
+      XCTAssertFalse(fixture.disk.operations.contains { $0.hasPrefix("grow:") })
+    }
+
+    func testFailedGrowthPreflightDoesNotUndoOrRepeatTheErase() async throws {
+      let fixture = try Fixture.twoInstallations()
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let service = server(root: root, fixture: fixture)
+      let review = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil, erasing: Fixture.auroraStub)
+      let ticket = try XCTUnwrap(review.ticket)
+      fixture.disk.limitOverride = fixture.disk.state.partitions[1].size
+      let reply = try await service.removal(
+        ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization(),
+        erasing: Fixture.auroraStub)
+      XCTAssertTrue(reply.completed, reply.message)
+      XCTAssertNil(reply.spaceReview)
+      XCTAssertTrue(reply.message.contains("grow"), reply.message)
+      XCTAssertEqual(fixture.disk.operations.count, 4)
+    }
+
     // MARK: Helpers
 
     private func server(root: URL, fixture: Fixture) -> ClosedEngineHelperServer {
@@ -1298,9 +1392,11 @@
       return fixture
     }
 
-    func addInstallation(_ title: String, espName: String, at gap: UInt64, base: Int) {
+    func addInstallation(
+      _ title: String, espName: String, at gap: UInt64, base: Int,
+      sizes: [UInt64] = [2_499_805_184, 524_288_000, 1 << 30, 4 << 30]
+    ) {
       let group = Self.uuid(base + 90)
-      let sizes: [UInt64] = [2_499_805_184, 524_288_000, 1 << 30, 4 << 30]
       let types = ["Apple_APFS", "EFI", "Linux Filesystem", "Linux Filesystem"]
       cursor += gap
       for index in sizes.indices {
