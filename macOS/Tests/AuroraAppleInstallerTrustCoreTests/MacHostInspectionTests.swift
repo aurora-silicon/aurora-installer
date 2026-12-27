@@ -19,6 +19,18 @@
       }
     }
 
+    func testRecoveryAndExternalMacOSRemainBlockedWithDifferentInstructions() {
+      XCTAssertEqual(
+        AppleSiliconHostInspector.nonInternalStorageBlock(inRecovery: true),
+        .blocked(
+          reason:
+            "Installing from Recovery isn't possible yet. Restart into macOS and open the installer there."
+        ))
+      XCTAssertEqual(
+        AppleSiliconHostInspector.nonInternalStorageBlock(inRecovery: false),
+        .blocked(reason: "Start this installer from macOS on your Mac’s internal storage."))
+    }
+
     func testSupportedM1InspectionRemainsCatalogGated() throws {
       let inspector = makeInspector(target: "J314s")
 
