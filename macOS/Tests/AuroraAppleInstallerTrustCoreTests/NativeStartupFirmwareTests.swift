@@ -1044,8 +1044,9 @@
         manifestSHA256: SHA256Digest(hashing: Self.manifest).rawValue)
       XCTAssertNoThrow(try recorded.requirePinnedSource(bytes: 1))
       XCTAssertNoThrow(try recorded.requirePinnedManifest(Self.manifest, buildNumber: "26B123"))
+      // The message names the expected build, not the one Apple sent.
       XCTAssertThrowsError(
-        try recorded.requirePinnedManifest(Data("other".utf8), buildNumber: "26B123")
+        try recorded.requirePinnedManifest(Data("other".utf8), buildNumber: "26B130")
       ) {
         XCTAssertEqual($0 as? NativeFirmwareSelectionError, .pinnedSourceMismatch(build: "26B123"))
       }
