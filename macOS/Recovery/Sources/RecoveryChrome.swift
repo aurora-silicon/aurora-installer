@@ -422,7 +422,7 @@ final class RecoveryChecklistRow: NSView {
   private let label: NSTextField
 
   var text: String { label.stringValue }
-  var accessibilityStatus: String? { label.accessibilityValue() as? String }
+  var accessibilityStatus: String? { accessibilityValue() as? String }
   var markSymbolName: String? { mark.symbolName }
   var stepNumberText: String? { mark.numberText }
   var isSpinning: Bool { !mark.isSpinnerHidden }
@@ -436,6 +436,10 @@ final class RecoveryChecklistRow: NSView {
     self.state = state
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
+    setAccessibilityElement(true)
+    setAccessibilityRole(.staticText)
+    setAccessibilityLabel(text)
+    label.setAccessibilityElement(false)
     addSubview(mark)
     addSubview(label)
     NSLayoutConstraint.activate([
@@ -457,19 +461,19 @@ final class RecoveryChecklistRow: NSView {
     case .done:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("Done")
+      setAccessibilityValue("Done")
     case .current:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklistCurrent)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("In progress")
+      setAccessibilityValue("In progress")
     case .planned(let number):
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("Step \(number)")
+      setAccessibilityValue("Step \(number)")
     case .ahead:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.secondaryText
-      label.setAccessibilityValue("Not started")
+      setAccessibilityValue("Not started")
     }
   }
 

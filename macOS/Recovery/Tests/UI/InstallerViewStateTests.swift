@@ -335,6 +335,10 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(welcomeCard.rows.map(\.stepNumberText), ["1", "2", "3"])
     XCTAssertEqual(welcomeCard.rows.map(\.markSymbolName), [nil, nil, nil])
     XCTAssertEqual(welcomeCard.rows.map(\.isSpinning), [false, false, false])
+    XCTAssertTrue(welcomeCard.rows.allSatisfy { $0.isAccessibilityElement() })
+    XCTAssertEqual(
+      welcomeCard.rows.map { $0.accessibilityLabel() },
+      ["Approve on your Mac", "Setting up Aurora to start", "Restart into Aurora"])
     XCTAssertEqual(welcomeCard.rows.map(\.accessibilityStatus), ["Step 1", "Step 2", "Step 3"])
     XCTAssertEqual(welcomeCard.rows[0].text, "Approve on your Mac")
     XCTAssertFalse(
