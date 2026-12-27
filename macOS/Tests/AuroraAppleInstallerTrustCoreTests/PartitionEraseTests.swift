@@ -1194,7 +1194,7 @@
       XCTAssertTrue(result.completed, result.message)
       XCTAssertEqual(
         result.message,
-        "“Aurora Fedora Remix” was erased. Its space is now \(RemovalText.size(approved.freedBytes!)) of unallocated free space that you can install into."
+        "“Aurora Fedora Remix” was erased. macOS wasn’t resized."
       )
       XCTAssertEqual(fixture.disk.operations.count, 4)
     }
@@ -1234,6 +1234,11 @@
       XCTAssertNotEqual(erase.id, growth.id)
       XCTAssertEqual(growth.kind, .freeSpace)
       XCTAssertEqual(growth.reclaimBytes, erasedBytes)
+      XCTAssertTrue(growth.returnsOnlySpaceErased(by: erase))
+      let wholeGap = AuroraRemovalTicket(
+        id: UUID(), kind: .freeSpace, reclaimBytes: erasedBytes + existingGap,
+        macOSBytesAfter: growth.macOSBytesAfter + existingGap)
+      XCTAssertFalse(wholeGap.returnsOnlySpaceErased(by: erase))
       XCTAssertTrue(growth.deletions.isEmpty)
       XCTAssertNil(growth.startupDisk)
       XCTAssertEqual(disk.state.partitions[1], before.partitions[1])
@@ -1290,6 +1295,29 @@
       XCTAssertTrue(reply.completed, reply.message)
       XCTAssertNil(reply.spaceReview)
       XCTAssertTrue(reply.message.contains("grow"), reply.message)
+      XCTAssertTrue(reply.message.contains("was erased"), reply.message)
+      XCTAssertFalse(reply.message.contains("Nothing was changed"), reply.message)
+      XCTAssertFalse(reply.message.contains("The disk wasn’t changed"), reply.message)
+      XCTAssertEqual(fixture.disk.operations.count, 4)
+    }
+
+    func testChangedNeighbourDuringPostEraseReviewDoesNotOfferStaleSpace() async throws {
+      let fixture = try Fixture.twoInstallations()
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let service = server(root: root, fixture: fixture)
+      let review = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil, erasing: Fixture.auroraStub)
+      let ticket = try XCTUnwrap(review.ticket)
+      fixture.disk.duringLimit = { $0.state.partitions.remove(at: 2) }
+      let reply = try await service.removal(
+        ticketID: ticket.id, confirmation: ticket.confirmation, authorization: authorization(),
+        erasing: Fixture.auroraStub)
+      XCTAssertTrue(reply.completed, reply.message)
+      XCTAssertNil(reply.spaceReview)
+      XCTAssertTrue(reply.message.contains("was erased"), reply.message)
+      XCTAssertTrue(reply.message.contains("couldn’t verify"), reply.message)
+      XCTAssertFalse(reply.message.contains("install into"), reply.message)
       XCTAssertEqual(fixture.disk.operations.count, 4)
     }
 
