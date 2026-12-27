@@ -166,7 +166,8 @@ struct OnePageInstallerView: View {
           onSubmit: { authorization in
             Task { await session.submit(authorization) }
           },
-          onCheckHelper: { await session.checkWhetherHelperIsSwitchedOff() }
+          onCheckHelper: { await session.checkWhetherHelperIsSwitchedOff() },
+          systemName: targetName
         )
       }
     }
@@ -359,7 +360,8 @@ struct OnePageInstallerView: View {
         return PlainLanguage.bootLoaderUpdateReviewTitle
       }
       if plan.preservesStage1 {
-        return "Review the reset"
+        return PlainLanguage.resetReviewTitle(
+          installationName: session.targetInstallationName(for: plan))
       }
       if isReview || !Self.usesSpaceScreen(plan) {
         return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
@@ -370,7 +372,8 @@ struct OnePageInstallerView: View {
         return PlainLanguage.bootLoaderUpdateReviewTitle
       }
       if plan.preservesStage1 {
-        return "Review the reset"
+        return PlainLanguage.resetReviewTitle(
+          installationName: session.targetInstallationName(for: plan))
       }
       return flavour.id == .omarchy ? OmarchyStrings.current.summaryPrompt : "Ready to install"
     default:
@@ -597,7 +600,8 @@ struct OnePageInstallerView: View {
       }
 
     case .awaitingInstall(let plan, let helper, _):
-      DiskSplitPanel(plan: plan, editable: false, onSizeChosen: { _ in })
+      DiskSplitPanel(
+        plan: plan, targetName: targetName, editable: false, onSizeChosen: { _ in })
       PrefetchStrip(
         state: session.prefetchState,
         onRetry: session.canRetryPrefetch ? { session.retryPrefetch() } : nil,

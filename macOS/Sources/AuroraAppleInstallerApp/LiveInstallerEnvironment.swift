@@ -1945,7 +1945,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     case .otherContainerResize:
       targetDescription = "Internal storage · Resize " + (sourceName ?? "another APFS container")
     case .preservedInstall:
-      targetDescription = "Existing Aurora installation · Reset without resizing"
+      let existing = sourceName ?? "Existing Aurora installation"
+      targetDescription = "\(existing) · Reset without resizing"
     }
 
     return PlanDisplay(
@@ -1969,7 +1970,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         ? nil : recommendation.candidate.recommendedInstallBytes,
       allocationSource: source,
       baselineMacOSBytes: geometry?.macOSBytes,
-      otherAllocatedBytes: otherAfter
+      otherAllocatedBytes: otherAfter,
+      targetInstallationName: source == .preservedInstall ? sourceName : nil
     )
   }
 

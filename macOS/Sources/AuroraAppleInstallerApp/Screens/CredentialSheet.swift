@@ -18,6 +18,8 @@ struct CredentialSheet: View {
   let onSubmit: (MachineOwnerAuthorization) -> Void
   /// Asks whether the helper is switched off, as the sheet appears.
   var onCheckHelper: () async -> Void = {}
+  /// The new system's name, shown when approving a fresh installation.
+  var systemName: String?
   /// Words for a password that isn't about an installation.
   var copy: Copy?
 
@@ -136,56 +138,22 @@ struct CredentialSheet: View {
     }
   }
 
-  private var sheetTitle: String {
+  var sheetTitle: String {
     if let copy { return copy.title }
-    return switch context.kind {
-    case .retryRecoveryAuthorization:
-      PlainLanguage.authorizeRetryTitle
-    case .startHelperToResume:
-      PlainLanguage.authorizeStartHelperTitle
-    case .install, .updateBootLoader:
-      PlainLanguage.authorizeTitle
-    }
+    return PlainLanguage.authorizeSheetTitle(for: context)
   }
 
-  private var sheetDescription: String {
+  var sheetDescription: String {
     if isSimulation {
       return "This simulation uses a test account. No real password is needed."
     }
     if let copy { return copy.description }
-    switch context.kind {
-    case .updateBootLoader:
-      return
-        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
-    case .startHelperToResume:
-      return
-        "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
-    case .install, .retryRecoveryAuthorization:
-      return
-        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
-    }
+    return PlainLanguage.authorizeSheetDescription(for: context, systemName: systemName)
   }
 
-  private var primaryTitle: String {
+  var primaryTitle: String {
     if let copy { return copy.action }
-    if context.helperSwitchedOff && !isSimulation {
-      switch context.kind {
-      case .retryRecoveryAuthorization:
-        return PlainLanguage.authorizeTurnOnAndRetry
-      case .startHelperToResume:
-        return PlainLanguage.authorizeTurnOnAndStartHelper
-      case .install, .updateBootLoader:
-        return PlainLanguage.authorizeTurnOnAndInstall
-      }
-    }
-    switch context.kind {
-    case .updateBootLoader:
-      return "Update"
-    case .retryRecoveryAuthorization, .startHelperToResume:
-      return "Continue"
-    case .install:
-      return "Install"
-    }
+    return PlainLanguage.authorizeSheetAction(for: context, isSimulation: isSimulation)
   }
 
   private var errorMessage: String? {

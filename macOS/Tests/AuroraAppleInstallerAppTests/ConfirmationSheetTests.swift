@@ -54,5 +54,46 @@
       XCTAssertEqual(PlainLanguage.recoveryShutDown, "Shut Down…")
       XCTAssertEqual(PlainLanguage.shutdownConfirmationAction, "Shut Down")
     }
+
+    func testCredentialSheetNamesResetActionAndSystemAndFreshInstallSystem() {
+      let resetSheet = CredentialSheet(
+        context: CredentialSheetContext(
+          kind: .install, bindingDigest: "digest", isReset: true,
+          installationName: "Aurora Debian Testing"),
+        isSimulation: false, onCancel: {}, onSubmit: { _ in }, systemName: "Debian Testing")
+      XCTAssertEqual(resetSheet.sheetTitle, "Reset Aurora Debian Testing")
+      XCTAssertEqual(
+        resetSheet.sheetDescription,
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation."
+      )
+      XCTAssertEqual(resetSheet.primaryTitle, "Reset")
+
+      let numberedResetSheet = CredentialSheet(
+        context: CredentialSheetContext(
+          kind: .install, bindingDigest: "digest", isReset: true,
+          installationName: "Aurora Fedora Remix 3"),
+        isSimulation: false, onCancel: {}, onSubmit: { _ in }, systemName: "Fedora Remix")
+      XCTAssertEqual(numberedResetSheet.sheetTitle, "Reset Aurora Fedora Remix 3")
+      XCTAssertEqual(numberedResetSheet.primaryTitle, "Reset")
+
+      let freshSheet = CredentialSheet(
+        context: CredentialSheetContext(kind: .install, bindingDigest: "digest"),
+        isSimulation: false, onCancel: {}, onSubmit: { _ in }, systemName: "Debian Testing")
+      XCTAssertEqual(freshSheet.sheetTitle, "Approve installation")
+      XCTAssertEqual(
+        freshSheet.sheetDescription,
+        "Use a macOS administrator account. Your password approves installing Debian Testing and the disk changes you reviewed."
+      )
+      XCTAssertEqual(freshSheet.primaryTitle, "Install")
+
+      let customCopySheet = CredentialSheet(
+        context: CredentialSheetContext(kind: .retryRecoveryAuthorization, bindingDigest: ""),
+        isSimulation: false, onCancel: {}, onSubmit: { _ in },
+        copy: CredentialSheet.Copy(
+          title: "Choose the startup disk", description: "Custom copy", action: "Shut Down"))
+      XCTAssertEqual(customCopySheet.sheetTitle, "Choose the startup disk")
+      XCTAssertEqual(customCopySheet.sheetDescription, "Custom copy")
+      XCTAssertEqual(customCopySheet.primaryTitle, "Shut Down")
+    }
   }
 #endif
