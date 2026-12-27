@@ -1,6 +1,6 @@
 # Installer firmware inputs
 
-The installer prepares the peripheral snapshot before partition changes and builds the vendor firmware archives during finishing. Fedora, ALARM and NixOS consume the same archives. Each distribution must preserve required inputs and use only this Mac’s own calibration.
+The installer prepares the peripheral snapshot before partition changes and builds the vendor firmware archives during finishing. Fedora, ALARM, NixOS, Debian, Ubuntu, and Windows 11 (`windows-desktop`) consume the same archives (`vendorfw/firmware.tar` and `vendorfw/manifest.txt`). Each distribution must preserve required inputs and use only this Mac’s own calibration. See [Windows vendor firmware](windows-vendor-firmware.md) for the Windows 11 NTFS staging rules and driver paths.
 
 Per-model firmware data comes only from Apple's restore image (IPSW), through sealed range recipes (authenticated partial downloads), never from the installed or running macOS and with no fallback to it. Only per-unit values are read from the machine; `NativeMachineUnitInputs` lists them, with the factory-data readers below. Missing restore-image data is an error, never a guessed or locally substituted value.
 

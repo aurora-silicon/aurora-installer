@@ -32,7 +32,7 @@ protocol InstallTarget: Sendable {
 
 extension DistributionDescriptor: InstallTarget {
   var targetID: String { id }
-  var family: InstallTargetFamily { .linux }
+  var family: InstallTargetFamily { targetFamily == .windows ? .windows : .linux }
   var displayName: String { shortTitle }
   var logoResource: String? { logo }
   var offersDesktopChoice: Bool { supportsDesktop }

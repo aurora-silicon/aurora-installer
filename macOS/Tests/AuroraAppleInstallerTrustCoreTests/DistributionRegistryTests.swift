@@ -246,6 +246,11 @@
       for profile in ["fedora-kde", "arch-gnome", "debian-minimal", "omarchy-hyprland", "nixos"] {
         XCTAssertFalse(DistributionRegistry.requiresPortableGRUB(profile), profile)
       }
+      XCTAssertEqual(DistributionRegistry.targetFamily(forProfile: "windows-desktop"), .windows)
+      XCTAssertEqual(DistributionRegistry.targetFamily(forProfile: "fedora-gnome"), .linux)
+      XCTAssertEqual(DistributionRegistry.targetFamily(forProfile: "arch-kde"), .linux)
+      XCTAssertNil(DistributionRegistry.targetFamily(forProfile: "windows-kde"))
+      XCTAssertNil(DistributionRegistry.targetFamily(forProfile: "unknown-profile"))
     }
 
     func testLogosAreOnlyThoseTheProjectsTermsAllow() {

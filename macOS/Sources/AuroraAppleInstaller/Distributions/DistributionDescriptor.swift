@@ -5,6 +5,12 @@ import Foundation
 /// them names a distribution. Adding one is a file in this folder and an
 /// entry in `DistributionRegistry.all` (see docs/adding-a-distribution.md).
 public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
+  /// The operating system family an entry installs.
+  public enum TargetFamily: String, Hashable, Sendable {
+    case linux
+    case windows
+  }
+
   /// Who sees the distribution in the chooser.
   public enum Availability: Hashable, Sendable {
     /// Every user.
@@ -62,6 +68,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   public let payloadLayouts: [PayloadLayout]
   public let capabilities: Capabilities
   public let availability: Availability
+  public let targetFamily: TargetFamily
   /// A few words under the name in the chooser's list ("Rolling, hands
   /// on"), or nil.
   public let summary: String?
@@ -86,6 +93,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     defaultDesktop: AuroraDesktop? = nil, noticeMarkdown: String,
     legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
     capabilities: Capabilities = [.desktopChoice], availability: Availability,
+    targetFamily: TargetFamily = .linux,
     summary: String? = nil, pitch: String? = nil, encryptsByDefault: Bool = false,
     logo: String? = nil
   ) {
@@ -99,6 +107,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     self.payloadLayouts = payloadLayouts
     self.capabilities = capabilities
     self.availability = availability
+    self.targetFamily = targetFamily
     self.summary = summary
     self.pitch = pitch
     self.encryptsByDefault = encryptsByDefault

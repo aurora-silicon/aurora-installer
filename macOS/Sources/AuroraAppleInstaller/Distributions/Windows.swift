@@ -10,6 +10,6 @@ extension DistributionDescriptor {
       + "provided or endorsed by Microsoft. You download Windows from Microsoft and need your "
       + "own license.",
     payloadLayouts: [.init(WindowsSetupContract.layoutKind, filesystem: "ntfs")],
-    capabilities: [.microsoftImage], availability: .developerOnly,
+    capabilities: [.microsoftImage], availability: .developerOnly, targetFamily: .windows,
     summary: "Experimental, from Microsoft’s image")
 }
