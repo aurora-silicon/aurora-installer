@@ -648,12 +648,9 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
-<<<<<<< HEAD
     var duplicateGroupOnMacOS = false
-=======
     /// Containers whose volumes `diskutil` lists without their roles.
     var volumesWithoutRoles = Set<String>()
->>>>>>> origin/main
     var nvram: String
     var bless: String? = "/dev/disk3s1\n"
     var rootGroup: String? = RemovalFixtures.macGroup
