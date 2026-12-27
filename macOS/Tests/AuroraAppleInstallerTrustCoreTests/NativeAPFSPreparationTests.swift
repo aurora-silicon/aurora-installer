@@ -591,6 +591,337 @@
       }
     }
 
+    func testResizeWatchdogNeverInterruptsLongResizeWhileStorageKitDaemonStaysAlive() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let clock = ManualWatchdogClock(0)
+      let base = fixture.platform
+      var platform = base
+      platform.storageKitDaemonPIDs = { [412] }
+      platform.resizeWatchdog = APFSResizeWatchdogConfig(
+        pollInterval: 0.01, gracePeriod: 30, now: { clock.current })
+      platform.monitoredResizeCommand = { arguments, onLine, _, _, shouldAbort in
+        // Initial launch capture.
+        XCTAssertFalse(shouldAbort())
+        onLine("Shrinking APFS data structures")
+        // Simulate 65 minutes of silent block relocation with the same PID alive.
+        for _ in 0..<390 {
+          clock.advance(by: 10)
+          XCTAssertFalse(shouldAbort(), "Live storagekitd must never be aborted")
+        }
+        onLine("Finished APFS operation")
+        try base.command(arguments)
+      }
+      let execution = NativeAPFSExecution(
+        package: fixture.package, owner: geteuid(), approved: fixture.approved,
+        metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+      try execution.prepareTarget(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.sourceBootstrap)
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(
+        Data(contentsOf: fixture.journal))
+      XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+    }
+
+    func testResizeWatchdogAllowsCompletionWithinGraceWindowAfterStorageKitDaemonExits() throws {
+      for afterExitPIDs: [Int32] in [[], [901]] {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        let clock = ManualWatchdogClock(100)
+        let pids = LockedPIDState([412])
+        let base = fixture.platform
+        var platform = base
+        platform.storageKitDaemonPIDs = { pids.current }
+        platform.resizeWatchdog = APFSResizeWatchdogConfig(
+          pollInterval: 0.01, gracePeriod: 30, now: { clock.current })
+        platform.monitoredResizeCommand = { arguments, onLine, _, _, shouldAbort in
+          XCTAssertFalse(shouldAbort())
+          onLine("Shrinking APFS Container")
+          // storagekitd exits (or respawns as a different PID), then diskutil
+          // finishes cleanly within the 30-second grace window.
+          pids.set(afterExitPIDs)
+          clock.advance(by: 10)
+          XCTAssertFalse(shouldAbort())
+          clock.advance(by: 29)
+          XCTAssertFalse(shouldAbort())
+          onLine("Finished APFS operation")
+          try base.command(arguments)
+        }
+        let execution = NativeAPFSExecution(
+          package: fixture.package, owner: geteuid(), approved: fixture.approved,
+          metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+        try execution.prepareTarget(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.sourceBootstrap)
+        let validated = try AppleInstallerTrustCore().validateEngineTranscript(
+          Data(contentsOf: fixture.journal))
+        XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+      }
+    }
+
+    func testResizeWatchdogResetsGraceWindowOnOutputAndAbortsOnlyAfterSilence() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let clock = ManualWatchdogClock(0)
+      let pids = LockedPIDState([500])
+      let terminated = LockedBool()
+      var platform = fixture.platform
+      platform.storageKitDaemonPIDs = { pids.current }
+      platform.resizeWatchdog = APFSResizeWatchdogConfig(
+        pollInterval: 0.01, gracePeriod: 30, now: { clock.current })
+      platform.inspectContainerSize = { source in
+        APFSContainerSizeCheck(
+          partitionIdentifier: source.identifier,
+          partitionBytes: source.size,
+          containerBytes: source.size,
+          freeBytes: 50_000_000_000)
+      }
+      platform.monitoredResizeCommand = { _, onLine, onErrorLine, _, shouldAbort in
+        XCTAssertFalse(shouldAbort())
+        // storagekitd exits at t=10.
+        pids.set([600])
+        clock.advance(by: 10)
+        XCTAssertFalse(shouldAbort())
+        // Stdout line at t=30 resets the 30s grace window to t=60.
+        clock.advance(by: 20)
+        onLine("[ + 0%..10%..20%.. ]")
+        clock.advance(by: 25)  // t=55 (< 60)
+        XCTAssertFalse(shouldAbort())
+        // Stderr line at t=55 resets the 30s grace window to t=85.
+        onErrorLine("waiting on disk service")
+        clock.advance(by: 29)  // t=84 (< 85)
+        XCTAssertFalse(shouldAbort())
+        // Silent through t=85 -> grace window expires.
+        clock.advance(by: 1)  // t=85 (>= 85)
+        XCTAssertTrue(shouldAbort())
+        terminated.set(true)
+        throw MacRemovalDiskOperator.ProcessStalled()
+      }
+      let execution = NativeAPFSExecution(
+        package: fixture.package, owner: geteuid(), approved: fixture.approved,
+        metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+      XCTAssertThrowsError(
+        try execution.prepareTarget(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.sourceBootstrap)
+      ) { error in
+        XCTAssertEqual(
+          error as? APFSResizeHelperStalledFailure,
+          APFSResizeHelperStalledFailure(
+            containerSmallerThanPartition: nil, layoutUnchanged: true))
+      }
+      XCTAssertTrue(terminated.value)
+    }
+
+    func testResizeWatchdogStallWithContainerSmallerThanPartitionReportsTrappedSpace() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let clock = ManualWatchdogClock(0)
+      let pids = LockedPIDState([777])
+      let terminated = LockedBool()
+      let partitionBytes: UInt64 = 1_995_165_736_960
+      let containerBytes: UInt64 = 1_887_791_554_560
+      let freeBytes: UInt64 = 200_000_000_000
+      let expectedTarget: UInt64 = 1_888_865_296_384
+      var platform = fixture.platform
+      platform.storageKitDaemonPIDs = { pids.current }
+      platform.resizeWatchdog = APFSResizeWatchdogConfig(
+        pollInterval: 0.01, gracePeriod: 0.05, now: { clock.current })
+      platform.inspectContainerSize = { source in
+        APFSContainerSizeCheck(
+          partitionIdentifier: source.identifier,
+          partitionBytes: partitionBytes,
+          containerBytes: containerBytes,
+          freeBytes: freeBytes)
+      }
+      platform.monitoredResizeCommand = { _, onLine, _, _, shouldAbort in
+        XCTAssertFalse(shouldAbort())
+        onLine("Shrinking APFS Container")
+        pids.set([888])
+        clock.advance(by: 0.01)
+        XCTAssertFalse(shouldAbort())
+        clock.advance(by: 0.05)
+        XCTAssertTrue(shouldAbort())
+        terminated.set(true)
+        throw MacRemovalDiskOperator.ProcessStalled()
+      }
+      let execution = NativeAPFSExecution(
+        package: fixture.package, owner: geteuid(), approved: fixture.approved,
+        metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+      let expectedTrapped = APFSResizeHelperStalledFailure.TrappedSpace(
+        partition: "disk0s2",
+        partitionBytes: partitionBytes,
+        containerBytes: containerBytes,
+        freeBytes: freeBytes)
+      let expectedFailure = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: expectedTrapped,
+        layoutUnchanged: false)
+      XCTAssertThrowsError(
+        try execution.prepareTarget(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.sourceBootstrap)
+      ) { error in
+        guard let stalled = error as? APFSResizeHelperStalledFailure else {
+          return XCTFail("Expected APFSResizeHelperStalledFailure, got \(error)")
+        }
+        XCTAssertEqual(stalled, expectedFailure)
+        XCTAssertEqual(stalled.containerSmallerThanPartition?.repairTargetBytes, expectedTarget)
+        XCTAssertLessThanOrEqual(
+          stalled.summary.count, EngineFailureNotice.maximumSummaryCharacters)
+        XCTAssertTrue(
+          stalled.summary.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value < 127 })
+        XCTAssertEqual(
+          APFSResizeHelperStalledFailure.parsedTrappedSpace(inSummary: stalled.summary),
+          APFSResizeHelperStalledFailure.ParsedTrappedSpaceSummary(
+            partition: "disk0s2",
+            containerBytes: containerBytes,
+            partitionBytes: partitionBytes,
+            repairTargetBytes: expectedTarget))
+      }
+      XCTAssertTrue(terminated.value)
+      let journalData = try Data(contentsOf: fixture.journal)
+      XCTAssertFalse(NativeInstallAdmission.provesNoMutation(journalData))
+      XCTAssertTrue(
+        try AppleInstallerTrustCore().validateEngineTranscript(journalData).checkpoints.isEmpty)
+
+      // When free space is smaller than the partition shrink delta, or the gap
+      // is at most 1 GiB, no Terminal repair target is emitted.
+      let smallFree = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: .init(
+          partition: "disk0s2",
+          partitionBytes: partitionBytes,
+          containerBytes: containerBytes,
+          freeBytes: partitionBytes - expectedTarget - 4096),
+        layoutUnchanged: false)
+      XCTAssertNil(smallFree.containerSmallerThanPartition?.repairTargetBytes)
+      XCTAssertFalse(smallFree.summary.contains("sudo diskutil"))
+      XCTAssertEqual(
+        APFSResizeHelperStalledFailure.parsedTrappedSpace(inSummary: smallFree.summary),
+        APFSResizeHelperStalledFailure.ParsedTrappedSpaceSummary(
+          partition: "disk0s2",
+          containerBytes: containerBytes,
+          partitionBytes: partitionBytes,
+          repairTargetBytes: nil))
+    }
+
+    func testResizeWatchdogStallWithUnchangedContainerReportsSafeToRetry() throws {
+      for inspectReturnsSize in [true, false] {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        let clock = ManualWatchdogClock(0)
+        let pids = LockedPIDState([310])
+        let terminated = LockedBool()
+        var platform = fixture.platform
+        platform.storageKitDaemonPIDs = { pids.current }
+        platform.resizeWatchdog = APFSResizeWatchdogConfig(
+          pollInterval: 0.01, gracePeriod: 0.05, now: { clock.current })
+        platform.inspectContainerSize =
+          inspectReturnsSize
+          ? { source in
+            APFSContainerSizeCheck(
+              partitionIdentifier: source.identifier,
+              partitionBytes: source.size,
+              containerBytes: source.size,
+              freeBytes: 100_000_000_000)
+          } : { _ in nil }
+        platform.monitoredResizeCommand = { _, _, _, _, shouldAbort in
+          XCTAssertFalse(shouldAbort())
+          pids.set([])
+          clock.advance(by: 0.01)
+          XCTAssertFalse(shouldAbort())
+          clock.advance(by: 0.05)
+          XCTAssertTrue(shouldAbort())
+          terminated.set(true)
+          throw MacRemovalDiskOperator.ProcessStalled()
+        }
+        let execution = NativeAPFSExecution(
+          package: fixture.package, owner: geteuid(), approved: fixture.approved,
+          metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+        XCTAssertThrowsError(
+          try execution.prepareTarget(
+            journal: fixture.journal, authorization: fixture.authorization,
+            sourceBootstrap: fixture.sourceBootstrap)
+        ) { error in
+          let expected = APFSResizeHelperStalledFailure(
+            containerSmallerThanPartition: nil, layoutUnchanged: inspectReturnsSize)
+          XCTAssertEqual(error as? APFSResizeHelperStalledFailure, expected)
+          XCTAssertLessThanOrEqual(
+            expected.summary.count, EngineFailureNotice.maximumSummaryCharacters)
+          XCTAssertTrue(
+            expected.summary.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value < 127 })
+          XCTAssertEqual(
+            APFSResizeHelperStalledFailure.isLayoutUnchangedSummary(expected.summary),
+            inspectReturnsSize)
+          XCTAssertNil(
+            APFSResizeHelperStalledFailure.parsedTrappedSpace(inSummary: expected.summary))
+        }
+        XCTAssertTrue(terminated.value)
+      }
+    }
+
+    func testResizeWatchdogFallsBackGracefullyWhenInitialPIDProbeUnavailableOrEmpty() throws {
+      for initial: [Int32]? in [nil, []] {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        let clock = ManualWatchdogClock(0)
+        let base = fixture.platform
+        var platform = base
+        platform.storageKitDaemonPIDs = { initial }
+        platform.resizeWatchdog = APFSResizeWatchdogConfig(
+          pollInterval: 0.01, gracePeriod: 0.05, now: { clock.current })
+        platform.monitoredResizeCommand = { arguments, _, _, _, shouldAbort in
+          XCTAssertFalse(shouldAbort())
+          for _ in 0..<20 {
+            clock.advance(by: 600)
+            XCTAssertFalse(shouldAbort())
+          }
+          try base.command(arguments)
+        }
+        let execution = NativeAPFSExecution(
+          package: fixture.package, owner: geteuid(), approved: fixture.approved,
+          metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+        try execution.prepareTarget(
+          journal: fixture.journal, authorization: fixture.authorization,
+          sourceBootstrap: fixture.sourceBootstrap)
+        let validated = try AppleInstallerTrustCore().validateEngineTranscript(
+          Data(contentsOf: fixture.journal))
+        XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+      }
+
+      // Transient probe failure mid-resize never triggers a false stall.
+      let clock = ManualWatchdogClock(0)
+      let pids = LockedPIDState([100])
+      let watchdog = APFSResizeWatchdog(
+        probePIDs: { pids.current },
+        config: APFSResizeWatchdogConfig(
+          pollInterval: 10, gracePeriod: 30, now: { clock.current }))
+      XCTAssertFalse(watchdog.poll())
+      pids.set(nil)
+      clock.advance(by: 10)
+      XCTAssertFalse(watchdog.poll())
+      clock.advance(by: 600)
+      XCTAssertFalse(watchdog.poll())
+    }
+
+    func testAPFSResizeHelperStalledSummaryParserRejectsMalformedOrUntrustedInputs() {
+      for invalid in [
+        "",
+        "storagekitd restarted during resize; disk0 container 100 B < partition 200 B.",
+        "storagekitd restarted during resize; disk0s2;rm container 100 B < partition 200 B.",
+        "storagekitd restarted during resize; disk0s2 container 200 B < partition 200 B.",
+        "storagekitd restarted during resize; disk0s2 container 300 B < partition 200 B.",
+        "storagekitd restarted during resize; disk0s2 container 100 B < partition 200 B. "
+          + "sudo diskutil apfs resizeContainer disk0s3 150",
+        "storagekitd restarted during resize; disk0s2 container 100 B < partition 200 B. "
+          + "sudo diskutil apfs resizeContainer disk0s2 200",
+        "storagekitd restarted during resize; disk0s2 container 100 B < partition 200 B. "
+          + "sudo rm -rf /",
+      ] {
+        XCTAssertNil(
+          APFSResizeHelperStalledFailure.parsedTrappedSpace(inSummary: invalid), invalid)
+      }
+    }
+
     func testInterruptedInitialHeaderCanResumeButForeignBytesCannot() throws {
       for length in [0, 1, 50, 200] {
         let fixture = try InputFixture(kind: "free")
@@ -1705,5 +2036,28 @@
     private var items: [String] = []
     var values: [String] { lock.withLock { items } }
     func append(_ item: String) { lock.withLock { items.append(item) } }
+  }
+
+  private final class ManualWatchdogClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval
+    init(_ initial: TimeInterval) { value = initial }
+    var current: TimeInterval { lock.withLock { value } }
+    func advance(by delta: TimeInterval) { lock.withLock { value += delta } }
+  }
+
+  private final class LockedPIDState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pids: [Int32]?
+    init(_ initial: [Int32]?) { pids = initial }
+    var current: [Int32]? { lock.withLock { pids } }
+    func set(_ next: [Int32]?) { lock.withLock { pids = next } }
+  }
+
+  private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool { lock.withLock { flag } }
+    func set(_ next: Bool) { lock.withLock { flag = next } }
   }
 #endif

@@ -112,6 +112,10 @@
           engineFailure(.earlierInstallationPresent), ["source_owner", "payload_preflight"],
           "getting_ready", "earlier_installation_present"
         ),
+        (
+          engineFailure(.apfsResizeHelperStalled, diskUnchanged: false), ["apfs_preflight"],
+          "checking_mac", "apfs_resize_helper_stalled"
+        ),
         (engineFailure(.unclassified), ["source_owner"], "getting_ready", "source_owner"),
         (
           engineFailure(.unclassified), ["source_owner", "stub_files_preflight"],

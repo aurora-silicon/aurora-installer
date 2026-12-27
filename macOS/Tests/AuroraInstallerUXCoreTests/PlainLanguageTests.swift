@@ -903,6 +903,85 @@
       XCTAssertFalse(unchanged.replanAvailable)
     }
 
+    func testAPFSResizeHelperStalledExplainsServiceRestartAndTrappedSpaceRecovery() throws {
+      let trappedWithCommand = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: .init(
+          partition: "disk0s2",
+          partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560,
+          freeBytes: 200_000_000_000),
+        layoutUnchanged: false)
+      let trappedDisplay = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeHelperStalled, exitStatus: 1, diskUnchanged: false,
+          summary: trappedWithCommand.summary),
+        technicalDetail: "detail")
+      XCTAssertEqual(
+        trappedDisplay.headline, "macOS’s disk service restarted during the resize")
+      XCTAssertTrue(trappedDisplay.plainDetail.contains("storagekitd"), trappedDisplay.plainDetail)
+      XCTAssertTrue(
+        trappedDisplay.plainDetail.contains("macOS and your files are intact"),
+        trappedDisplay.plainDetail)
+      XCTAssertTrue(
+        trappedDisplay.plainDetail.contains("smaller than its partition"),
+        trappedDisplay.plainDetail)
+      let trappedRemedy = try XCTUnwrap(trappedDisplay.remedy)
+      XCTAssertTrue(trappedRemedy.contains("Restart this Mac"), trappedRemedy)
+      XCTAssertTrue(
+        trappedRemedy.contains("sudo diskutil apfs resizeContainer disk0s2 1888865296384"),
+        trappedRemedy)
+      XCTAssertFalse(trappedDisplay.replanAvailable)
+
+      let trappedNoCommand = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: .init(
+          partition: "disk0s2",
+          partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560,
+          freeBytes: 100_000_000),
+        layoutUnchanged: false)
+      let trappedNoCmdDisplay = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeHelperStalled, exitStatus: 1, diskUnchanged: false,
+          summary: trappedNoCommand.summary),
+        technicalDetail: "detail")
+      XCTAssertTrue(
+        trappedNoCmdDisplay.plainDetail.contains("smaller than its partition"),
+        trappedNoCmdDisplay.plainDetail)
+      let noCmdRemedy = try XCTUnwrap(trappedNoCmdDisplay.remedy)
+      XCTAssertTrue(noCmdRemedy.contains("Restart this Mac"), noCmdRemedy)
+      XCTAssertFalse(noCmdRemedy.contains("Terminal"), noCmdRemedy)
+
+      let unchangedFailure = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: nil, layoutUnchanged: true)
+      let unchangedDisplay = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeHelperStalled, exitStatus: 1, diskUnchanged: false,
+          summary: unchangedFailure.summary),
+        technicalDetail: "detail")
+      XCTAssertTrue(
+        unchangedDisplay.plainDetail.contains("storagekitd"), unchangedDisplay.plainDetail)
+      XCTAssertTrue(
+        unchangedDisplay.plainDetail.contains("macOS and your files are intact"),
+        unchangedDisplay.plainDetail)
+      XCTAssertTrue(
+        unchangedDisplay.plainDetail.contains("match the pre-resize layout"),
+        unchangedDisplay.plainDetail)
+      let unchangedRemedy = try XCTUnwrap(unchangedDisplay.remedy)
+      XCTAssertTrue(
+        unchangedRemedy.contains("safe to restart this Mac and try installing again"),
+        unchangedRemedy)
+      XCTAssertFalse(unchangedRemedy.contains("Terminal"), unchangedRemedy)
+
+      // Malformed trapped-space summary must never interpolate into Terminal guidance.
+      let malformedDisplay = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeHelperStalled, exitStatus: 1, diskUnchanged: false,
+          summary:
+            "storagekitd restarted during resize; disk0s2;id container 1 B < partition 2 B."),
+        technicalDetail: "detail")
+      XCTAssertFalse(try XCTUnwrap(malformedDisplay.remedy).contains("Terminal"))
+    }
+
     func testAPrebootAdminListRefusalTellsHowMacOSRebuildsTheList() throws {
       let prefix = "The current macOS volume owner could not be verified: "
       for summary in [

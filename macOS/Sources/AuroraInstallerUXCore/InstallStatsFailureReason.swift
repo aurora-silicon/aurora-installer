@@ -19,6 +19,7 @@ enum InstallStatsFailureReason: String, CaseIterable, Codable, Sendable {
   case apfsVerificationFailed = "apfs_verification_failed"
   case apfsResizeFailed = "apfs_resize_failed"
   case earlierInstallationPresent = "earlier_installation_present"
+  case apfsResizeHelperStalled = "apfs_resize_helper_stalled"
 
   // Stopped in the app, before the helper had anything to do.
   case download
@@ -102,6 +103,7 @@ enum InstallStatsFailureReason: String, CaseIterable, Codable, Sendable {
       case .apfsVerificationFailed: self = .apfsVerificationFailed
       case .apfsResizeFailed: self = .apfsResizeFailed
       case .earlierInstallationPresent: self = .earlierInstallationPresent
+      case .apfsResizeHelperStalled: self = .apfsResizeHelperStalled
       }
     }
   }

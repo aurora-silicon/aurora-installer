@@ -759,6 +759,9 @@
       if let resize = error as? APFSResizeContainerFailure {
         return (.apfsResizeFailed, resize.summary)
       }
+      if let stalled = error as? APFSResizeHelperStalledFailure {
+        return (.apfsResizeHelperStalled, stalled.summary)
+      }
       if let copies = error as? NativeSharedImageIDRefusal {
         return (.earlierInstallationPresent, copies.summary)
       }
