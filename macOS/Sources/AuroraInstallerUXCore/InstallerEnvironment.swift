@@ -260,8 +260,7 @@
     /// The privileged helper is in place.
     public var isCurrent: Bool { status == .current }
 
-    /// Installation may be authorized: the helper is in place, or it will be
-    /// installed with the credentials the person types.
+    /// The helper is ready or this build can request approval from macOS.
     public var isReady: Bool { isCurrent || canInstall }
 
     /// The person switched the helper off in Login Items, and this build can
@@ -567,9 +566,8 @@
     /// stays up (fields locked) so a rejection appears in place instead of the
     /// sheet closing, the screen flipping, and the sheet coming back.
     public let isVerifying: Bool
-    /// The helper is switched off in Login Items. The sheet says so, and
-    /// authorizing from it turns the helper back on with the typed password;
-    /// the person can open Login Items instead.
+    /// The helper is switched off. Offer macOS approval to turn it back on
+    /// or let the person open Login Items.
     public let helperSwitchedOff: Bool
 
     public init(

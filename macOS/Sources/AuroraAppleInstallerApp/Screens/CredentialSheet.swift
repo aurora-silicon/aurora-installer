@@ -151,14 +151,7 @@ struct CredentialSheet: View {
       return "This simulation uses a test account. No real password is needed."
     }
     if let copy { return copy.description }
-    switch context.kind {
-    case .updateBootLoader:
-      return
-        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
-    case .install, .retryRecoveryAuthorization:
-      return
-        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
-    }
+    return PlainLanguage.authorizeDescription(context)
   }
 
   private var primaryTitle: String {
