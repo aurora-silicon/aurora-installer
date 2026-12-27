@@ -4,18 +4,20 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 source "$root/Packaging/identity.conf"
 export INSTALLER_APP_NAME INSTALLER_APP_IDENTIFIER INSTALLER_HELPER_IDENTIFIER
-python3 - "$root" <<'PY'
+for client_key in AURORA_CLIENT_CODE_SIGNING_REQUIREMENT OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT; do
+  python3 - "$root" "$client_key" <<'PY'
 from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
 root = Path(sys.argv[1])
+client_key = 'EnvironmentVariables.' + sys.argv[2]
 app_name, helper_id = os.environ['INSTALLER_APP_NAME'], os.environ['INSTALLER_HELPER_IDENTIFIER']
 with tempfile.TemporaryDirectory() as work:
     work = Path(work)
     subprocess.run(['bash', str(root / 'Packaging/private-test/render-identity.sh'), str(root / 'Packaging/private-test/scripts/postinstall'), str(work / 'rendered')], check=True)
-    source = (work / 'rendered').read_text()
+    source = (work / 'rendered').read_text().replace('@CLIENT_KEY@', sys.argv[2])
     assert '@APP_NAME@' not in source and '@APP_IDENTIFIER@' not in source and '@HELPER_IDENTIFIER@' not in source
     source = source.replace('(( EUID == 0 )) || exit 1', '# Unprivileged fixture only')
     source = source.replace('/Library', str(work / 'Library')).replace('/Applications', str(work / 'Applications'))
@@ -39,7 +41,7 @@ elif kind == 'shasum':
     print(('wrong' if case == 'plist-hash' else '@PLIST_SHA256@') + '  plist')
 elif kind == 'plutil':
     key = args[1]
-    values = {'Program': os.environ['TEST_HELPER'], 'EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT': 'identifier "%s" and cdhash H"@APP_HASH@"' % os.environ['INSTALLER_APP_IDENTIFIER'], 'Label': os.environ['INSTALLER_HELPER_IDENTIFIER'], 'UserName': 'root'}
+    values = {'Program': os.environ['TEST_HELPER'], os.environ['TEST_KEY']: 'identifier "%s" and cdhash H"@APP_HASH@"' % os.environ['INSTALLER_APP_IDENTIFIER'], 'Label': os.environ['INSTALLER_HELPER_IDENTIFIER'], 'UserName': 'root'}
     print('wrong' if case == key else values[key])
 elif kind == 'launchctl':
     with open(os.environ['TEST_TRACE'], 'a') as out:
@@ -52,12 +54,12 @@ elif kind == 'launchctl':
     script = work / 'postinstall'
     script.write_text(source)
     trace = work / 'trace'
-    for case in ('ok', 'owner', 'mode', 'signature', 'plist-hash', 'Program', 'EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT', 'Label', 'UserName', 'bootstrap', 'symlink'):
+    for case in ('ok', 'owner', 'mode', 'signature', 'plist-hash', 'Program', client_key, 'Label', 'UserName', 'bootstrap', 'symlink'):
         trace.write_text('')
         if case == 'symlink':
             helper.unlink()
             helper.symlink_to(plist)
-        result = subprocess.run(['bash', str(script)], env=dict(os.environ, TEST_CASE=case, TEST_HELPER=str(helper), TEST_TRACE=str(trace)), capture_output=True, text=True)
+        result = subprocess.run(['bash', str(script)], env=dict(os.environ, TEST_CASE=case, TEST_KEY=client_key, TEST_HELPER=str(helper), TEST_TRACE=str(trace)), capture_output=True, text=True)
         assert (result.returncode == 0) == (case == 'ok'), (case, result.stderr)
         events = trace.read_text().splitlines()
         if case == 'ok':
@@ -68,3 +70,4 @@ elif kind == 'launchctl':
             assert not events, (case, events)
 print('PASS: invalid owner/mode/signature/plist/symlink never reaches bootstrap; registration failure propagates')
 PY
+done

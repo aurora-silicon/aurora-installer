@@ -36,7 +36,7 @@ done
 /usr/bin/plutil -insert AuroraPrivateExactBuild -bool true "$app/Contents/Info.plist"
 # The external system daemon is generated only after the app is sealed. Never
 # leave a usable identifier-only registration path inside the signed bundle.
-/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+/usr/bin/plutil -replace EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT \
   -string 'never' "$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 /usr/bin/codesign --force --sign - --timestamp=none --options runtime "$app"
 /usr/bin/codesign --verify --deep --strict "$app"

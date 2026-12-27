@@ -21,7 +21,7 @@ class NotaryPreflightTests(unittest.TestCase):
                                    (ROOT / "Packaging/identity.conf").read_text(), re.MULTILINE))
         self.app = self.root / (identity["INSTALLER_APP_NAME"] + ".app")
         self.helper = self.app / "Contents/Library/LaunchServices" / identity["INSTALLER_HELPER_IDENTIFIER"]
-        self.decoder = self.app / "Contents/Helpers/omarchy-restore-image"
+        self.decoder = self.app / "Contents/Helpers/aurora-restore-image"
         self.recovery = self.app / "Contents/Resources/RecoveryTemplate" / self.app.name
         self.recovery.mkdir(parents=True)
         for path in (self.helper, self.decoder):
@@ -92,6 +92,16 @@ elif tool != "spctl":
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls.read_text(), "")
         self.assertEqual(list(self.root.glob("aurora-notary.*")), [])
+
+    def test_legacy_decoder_receives_the_same_preflight(self):
+        legacy = self.decoder.with_name("omarchy-restore-image")
+        self.decoder.rename(legacy)
+        self.signatures[str(legacy)] = self.signatures.pop(str(self.decoder))
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.signatures[str(legacy)]["flags"] = "0x0"
+        self.assertNotEqual(self.run_preflight().returncode, 0)
+        self.assertEqual(self.calls.read_text(), "")
 
     def test_every_nested_executable_requires_hardened_runtime(self):
         for path in (self.app, self.helper, self.decoder, self.recovery):

@@ -560,7 +560,10 @@ if app_requirement not in (helper_info.get("SMAuthorizedClients") or []):
     sys.exit("the app's helper does not authorize this app")
 if not (job.get("MachServices") or {}).get(helper):
     sys.exit("the app's helper job does not publish its service")
-client = (job.get("EnvironmentVariables") or {}).get("OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT")
+environment = job.get("EnvironmentVariables") or {}
+clients = [environment[key] for key in ("AURORA_CLIENT_CODE_SIGNING_REQUIREMENT",
+                                        "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT") if key in environment]
+client = clients[0] if len(clients) == 1 else None
 if client != app_requirement:
     sys.exit("the app's helper job does not require this app as its client")
 print(int(build))

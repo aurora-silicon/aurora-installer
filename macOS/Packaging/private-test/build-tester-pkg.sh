@@ -29,7 +29,9 @@ for descriptor in "$release_dir/release.json" "$release_dir/Profiles/"*/release.
   [[ -f $descriptor ]] || continue
   [[ $(/usr/bin/plutil -extract helper_code_signing_requirement raw -o - "$descriptor") == "$helper_requirement" ]] || exit 1
 done
-[[ $(/usr/bin/plutil -extract EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT raw -o - "$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist") == "never" ]] || exit 1
+embedded="$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
+client_key=$(python3 "$root/Packaging/pkg/client-requirement-key.py" "$embedded")
+[[ $(/usr/bin/plutil -extract "EnvironmentVariables.$client_key" raw -o - "$embedded") == "never" ]] || exit 1
 /usr/bin/codesign --verify --strict -R="$app_requirement" "$app"
 /usr/bin/codesign --verify --strict -R="$helper_requirement" "$helper"
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
@@ -42,7 +44,7 @@ staged_app="$work/root/Applications/$INSTALLER_APP_NAME.app"
 plist="$work/root/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
 /bin/bash "$root/Packaging/pkg/derive-daemon-plist" "$staged_app" "$plist" \
   "$work/root/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER" >/dev/null
-/usr/bin/plutil -replace EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT \
+/usr/bin/plutil -replace "EnvironmentVariables.$client_key" \
   -string "$app_requirement" "$plist"
 /bin/bash "$root/Packaging/private-test/render-identity.sh" "$root/Packaging/private-test/scripts/preinstall" "$work/scripts/preinstall"
 /bin/bash "$root/Packaging/private-test/render-identity.sh" "$root/Packaging/private-test/scripts/postinstall" "$work/postinstall.template"
@@ -51,6 +53,7 @@ plist_digest=${plist_digest%% *}
 /usr/bin/sed \
   -e "s/@APP_HASH@/$(private_code_hash "$app")/g" \
   -e "s/@HELPER_HASH@/$(private_code_hash "$helper")/g" \
+  -e "s/@CLIENT_KEY@/$client_key/g" \
   -e "s/@PLIST_SHA256@/$plist_digest/g" \
   "$work/postinstall.template" > "$work/scripts/postinstall"
 chmod 755 "$work/scripts/"*

@@ -7,8 +7,10 @@ import Foundation
 final class RestoreWorkspace {
   let url: URL
   let lease: FileHandle
-  private static let prefix = ".omarchy-restore-"
-  private static let marker = Data("omarchy-restore-workspace-v1\n".utf8)
+  private static let prefix = ".aurora-restore-"
+  private static let legacyPrefix = ".omarchy-restore-"
+  private static let legacyMarker = Data("omarchy-restore-workspace-v1\n".utf8)
+  private static let marker = Data("aurora-restore-workspace-v1\n".utf8)
 
   init(beside output: URL) throws {
     Self.removeAbandoned(beside: output)
@@ -45,8 +47,10 @@ final class RestoreWorkspace {
     else { return }
     for entry in entries {
       let name = entry.lastPathComponent
-      guard name.hasPrefix(prefix) else { continue }
-      let suffix = name.dropFirst(prefix.count)
+      let legacy = name.hasPrefix(legacyPrefix)
+      guard legacy || name.hasPrefix(prefix) else { continue }
+      let suffix = name.dropFirst(legacy ? legacyPrefix.count : prefix.count)
+      let expectedMarker = legacy ? legacyMarker : marker
       guard
         suffix.count == 6
           && suffix.utf8.allSatisfy({
@@ -56,7 +60,7 @@ final class RestoreWorkspace {
       var before = stat()
       guard lstat(entry.path, &before) == 0, before.st_mode & S_IFMT == S_IFDIR,
         before.st_uid == geteuid(), before.st_mode & 0o777 == 0o700,
-        (try? readRegular(entry.appendingPathComponent(".workspace"), maximum: 128)) == marker
+        (try? readRegular(entry.appendingPathComponent(".workspace"), maximum: 128)) == expectedMarker
       else { continue }
       let fd = open(
         entry.appendingPathComponent(".lease").path,

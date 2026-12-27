@@ -68,9 +68,9 @@
       XCTAssertEqual(
         snapshot.packageFileNames,
         [
-          "aurora.img.zst", "identity.json", "installer-data.json", "manifest.json",
-          RestoreImageHelper.fileName, "request.json",
-        ])
+          RestoreImageHelper.fileName, "aurora.img.zst", "identity.json", "installer-data.json",
+          "manifest.json", "request.json",
+        ].sorted())
       XCTAssertEqual(identity["engine_digest"] as? String, NativeExecutionIdentity.digest)
       XCTAssertEqual(request["engine_version"] as? String, NativeExecutionIdentity.version)
       // The app's own decoder travels with the package, executable by its owner only.

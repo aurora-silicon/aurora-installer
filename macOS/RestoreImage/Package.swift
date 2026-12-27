@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
   name: "RestoreImage",
   platforms: [.macOS(.v14)],
-  products: [.executable(name: "omarchy-restore-image", targets: ["RestoreImageCLI"])],
+  products: [.executable(name: "aurora-restore-image", targets: ["RestoreImageCLI"])],
   targets: [
     .target(name: "RestoreImageCore"),
     .executableTarget(name: "RestoreImageCLI", dependencies: ["RestoreImageCore"]),

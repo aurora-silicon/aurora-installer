@@ -41,11 +41,33 @@ class RestoreProvenanceTests(unittest.TestCase):
                 self.assertIn('toolchain differs from build-record.json', result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_build_jobs_accept_the_old_setting_and_prefer_the_new_one(self):
+        record = json.loads((HELPER / 'build-record.json').read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+                       TEST_SWIFT=record['swift'], TEST_SDK=record['sdk'])
+            env.pop('AURORA_BUILD_JOBS', None)
+            (root / 'uname').write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo arm64;; esac\n')
+            (root / 'xcrun').write_text(
+                '#!/bin/sh\ncase "$*" in "swift --version") echo "$TEST_SWIFT";; '
+                '--show-sdk-version) echo "$TEST_SDK";; *) echo "$*"; exit 97;; esac\n')
+            for tool in root.iterdir():
+                tool.chmod(0o755)
+            env['OMARCHY_BUILD_JOBS'] = '3'
+            for expected in (3, 7):
+                if expected == 7:
+                    env['AURORA_BUILD_JOBS'] = '7'
+                result = subprocess.run(['bash', str(HELPER / 'build.sh'), str(root / 'output')],
+                                        capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 97)
+                self.assertIn(f'--jobs {expected} ', result.stdout)
+
     def test_source_and_binary_are_bound_to_build_record(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'RestoreImage'
             (root / 'Sources').mkdir(parents=True)
-            binary = root / 'bin/omarchy-restore-image'
+            binary = root / 'bin/aurora-restore-image'
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'synthetic executable')
             paths = [root / 'Package.swift', root / 'build.sh', root / 'Sources/main.swift']
@@ -74,7 +96,7 @@ class RestoreProvenanceTests(unittest.TestCase):
                 MODULE.verify(root)
             binary.write_bytes(b'synthetic executable')
             # An unsigned app's copy must be the same bytes; a link is not a copy.
-            copy = root.parent / 'Helpers/omarchy-restore-image'
+            copy = root.parent / 'Helpers/aurora-restore-image'
             copy.parent.mkdir()
             copy.write_bytes(b'synthetic executable')
             MODULE.verify_binary(root, copy)

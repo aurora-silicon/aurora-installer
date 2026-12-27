@@ -1,6 +1,6 @@
 # Restore image helper
 
-This Swift port lives with the installer and implements `omarchy-restore-image` without a Go runtime or third-party codec. It uses CryptoKit for HPKE, HKDF and authentication, CommonCrypto for AEA AES-CTR, Apple's Compression framework for LZFSE/LZVN, zlib for APFS zlib storage, and Apple's `aea` tool for full-image decoding. The authenticated range path retains six concurrent requests and avoids downloading the entire restore image.
+This Swift port lives with the installer and implements `aurora-restore-image` without a Go runtime or third-party codec. It uses CryptoKit for HPKE, HKDF and authentication, CommonCrypto for AEA AES-CTR, Apple's Compression framework for LZFSE/LZVN, zlib for APFS zlib storage, and Apple's `aea` tool for full-image decoding. The authenticated range path retains six concurrent requests and avoids downloading the entire restore image.
 
 The implementation and recipe format derive from [Eryk Wieliczko's macos-firmware-extract](https://github.com/erykwieliczko/macos-firmware-extract/tree/71b413af680edec1808a709cb7addfbde5c21cfc) (MIT). Original implementation copyright Eryk Wieliczko; Swift changes copyright Aurora Silicon contributors. The pinned reference imports the original production helper from installer revision `bae75007c3b6247e5a14a2f653c15693092a7841`. Development-only commands are intentionally absent.
 
@@ -16,10 +16,10 @@ DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer bash RestoreImage/
 The command-line interface remains:
 
 ```sh
-omarchy-restore-image INPUT_AEA INPUT_SHA256 OUTPUT_DMG
-omarchy-restore-image firmware-ranges RECIPE RECIPE_SHA256 OUTPUT_DIR
-omarchy-restore-image verify-stage1 FILE SHA256 SIZE
-omarchy-restore-image capabilities
+aurora-restore-image INPUT_AEA INPUT_SHA256 OUTPUT_DMG
+aurora-restore-image firmware-ranges RECIPE RECIPE_SHA256 OUTPUT_DIR
+aurora-restore-image verify-stage1 FILE SHA256 SIZE
+aurora-restore-image capabilities
 ```
 
 Exit 75 permits the caller's fully pinned whole-image fallback only after recipe admission and a remote/decode failure. Local admission, publication, cancellation and total-deadline failures exit 1. Usage errors exit 64. Outputs are staged privately and published without replacing an existing destination.

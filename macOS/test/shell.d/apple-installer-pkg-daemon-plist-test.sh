@@ -24,7 +24,7 @@ plistlib.dump({
     "MachServices": {sys.argv[3]: True},
     "UserName": "root",
     "KeepAlive": False,
-    "EnvironmentVariables": {"OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic"},
+    "EnvironmentVariables": {"AURORA_CLIENT_CODE_SIGNING_REQUIREMENT": "anchor apple generic"},
 }, open(sys.argv[1], "wb"))
 PY
 }
@@ -48,12 +48,51 @@ grep -Fq "\"Program\": \"/Library/PrivilegedHelperTools/$helper_id\"" <<<"$deriv
 grep -Fq "\"Label\": \"$helper_id\"" <<<"$derived" || fail "the derived plist keeps the Label"
 grep -Fq "\"$helper_id\": true" <<<"$derived" || fail "the derived plist keeps the Mach service"
 grep -Fq '"UserName": "root"' <<<"$derived" || fail "the derived plist keeps the root UserName"
-grep -Fq 'OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT' <<<"$derived" || fail "the derived plist keeps the client requirement"
+grep -Fq 'AURORA_CLIENT_CODE_SIGNING_REQUIREMENT' <<<"$derived" || fail "the derived plist keeps the client requirement"
 cmp -s "$helper_copy" "$app/Contents/Library/LaunchServices/$helper_id" ||
   fail "the app's helper is copied to the helper output"
 [[ $(stat -c %a "$helper_copy" 2>/dev/null || stat -f %Lp "$helper_copy") == 755 ]] ||
   fail "the helper copy is mode 0755"
 pass "the system daemon plist runs the helper's copy in /Library/PrivilegedHelperTools"
+
+python3 - "$pkg_dir" "$app" "$helper_id" "$out" <<'PY'
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+
+pkg, app, helper_id, output = sys.argv[1:]
+embedded = Path(app) / "Contents/Library/LaunchDaemons" / (helper_id + ".plist")
+job = plistlib.loads(embedded.read_bytes())
+current = "AURORA_CLIENT_CODE_SIGNING_REQUIREMENT"
+legacy = "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT"
+
+
+def select(path):
+    return subprocess.run([sys.executable, str(Path(pkg) / "client-requirement-key.py"), str(path)],
+                          capture_output=True, text=True)
+
+
+for key in (current, legacy):
+    for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+        environment = {key: "never", "OTHER_SETTING": "fixture"}
+        job["EnvironmentVariables"] = environment
+        embedded.write_bytes(plistlib.dumps(job, fmt=fmt))
+        subprocess.run([str(Path(pkg) / "derive-daemon-plist"), app, output],
+                       check=True, stdout=subprocess.DEVNULL)
+        assert plistlib.loads(Path(output).read_bytes())["EnvironmentVariables"] == environment
+        for path in (embedded, output):
+            result = select(path)
+            assert result.returncode == 0 and result.stdout == key + "\n", result.stderr
+
+for invalid in ({}, [], {"UNKNOWN": "never"}, {legacy: False}, {current: " "},
+                {current: "never", legacy: "never"}, {current: "never", legacy: "different"}):
+    job["EnvironmentVariables"] = invalid
+    embedded.write_bytes(plistlib.dumps(job))
+    result = select(embedded)
+    assert result.returncode != 0 and not result.stdout
+PY
+pass "packaging preserves either helper client key and rejects missing, malformed or mixed requirements"
 
 app_missing="$test_tmp/Missing.app"
 make_app "$app_missing" Contents/Library/LaunchServices/$helper_id

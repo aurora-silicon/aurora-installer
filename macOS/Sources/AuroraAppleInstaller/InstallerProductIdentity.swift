@@ -33,10 +33,16 @@ public enum InstallerProductIdentity {
   public static let sessionJobPath = sessionJobDirectory + "/" + helperDaemonPlistName
   public static let helperWorkingDirectory =
     "/var/db/" + appIdentifier
-  /// Earlier packages installed launchd jobs that set this exact name, and
-  /// the helper such a job launches must still find it, so it stays as is.
-  public static let clientRequirementEnvironmentVariable =
-    "OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT"
+  public static let clientRequirementEnvironmentVariable = "AURORA_CLIENT_CODE_SIGNING_REQUIREMENT"
+
+  /// Earlier launchd jobs survive upgrades. Reject ambiguous pins.
+  public static func clientRequirement(in environment: [String: String]) -> String? {
+    let current = environment[clientRequirementEnvironmentVariable]
+    let legacy = environment["OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT"]
+    guard current == nil || legacy == nil else { return nil }
+    return current ?? legacy
+  }
+
   /// Set only in the launchd job linked into the helper for SMJobBless, so a
   /// helper can tell an SMJobBless install from a package install: both put
   /// the same helper at the same path in /Library/PrivilegedHelperTools.

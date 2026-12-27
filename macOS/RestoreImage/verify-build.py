@@ -4,7 +4,7 @@
 
 This build-time check runs on the packaging host; it is not part of the app.
 The app ships the helper in Contents/Helpers (Packaging/build-app.sh). The
-tracked unsigned build, bin/omarchy-restore-image, and any copy given as an
+tracked unsigned build, bin/aurora-restore-image, and any copy given as an
 argument (the one in an unsigned app) must be the exact bytes build-record.json
 pins. Signing changes those bytes, so a signed copy is identified by its code
 signature instead.
@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 import sys
 
-BINARY = 'bin/omarchy-restore-image'
+BINARY = 'bin/aurora-restore-image'
 
 
 def record(root: Path) -> dict:

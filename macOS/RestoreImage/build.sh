@@ -24,8 +24,8 @@ print(swift.splitlines()[0] + '; SDK ' + sdk)
 PYTOOLS
 mkdir -p "$1"
 output=$(cd "$1" && pwd -P)
-jobs=${OMARCHY_BUILD_JOBS:-10}
-[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "Invalid OMARCHY_BUILD_JOBS" >&2; exit 1; }
+jobs=${AURORA_BUILD_JOBS:-${OMARCHY_BUILD_JOBS:-10}}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "Invalid AURORA_BUILD_JOBS" >&2; exit 1; }
 stage=$(mktemp -d "$output/.restore-image-build.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 export ZERO_AR_DATE=1
@@ -38,7 +38,7 @@ for variant in first second; do
   binary_directory=$(xcrun swift build --build-system native --package-path "$package" \
     --scratch-path "$stage/$variant" --configuration release \
     --triple arm64-apple-macosx14.0 --show-bin-path)
-  cp "$binary_directory/omarchy-restore-image" "$stage/$variant.bin"
+  cp "$binary_directory/aurora-restore-image" "$stage/$variant.bin"
 done
 if ! cmp "$stage/first.bin" "$stage/second.bin"; then
   cp "$stage/first.bin" "$output/first-unqualified.bin"
@@ -48,9 +48,9 @@ if ! cmp "$stage/first.bin" "$stage/second.bin"; then
   echo "Release builds differ; both candidates retained for diagnosis" >&2
   exit 1
 fi
-cp "$stage/first.bin" "$output/omarchy-restore-image"
-chmod 755 "$output/omarchy-restore-image"
-"$output/omarchy-restore-image" capabilities
+cp "$stage/first.bin" "$output/aurora-restore-image"
+chmod 755 "$output/aurora-restore-image"
+"$output/aurora-restore-image" capabilities
 python3 - "$package" "$output" <<'PY'
 import hashlib
 import json
@@ -59,7 +59,7 @@ import subprocess
 import sys
 root, output = map(Path, sys.argv[1:])
 paths = [root / 'Package.swift', root / 'build.sh', *sorted((root / 'Sources').rglob('*.swift'))]
-binary = output / 'omarchy-restore-image'
+binary = output / 'aurora-restore-image'
 record = {
     'schema': 1,
     'reference_repository': 'https://github.com/erykwieliczko/macos-firmware-extract',

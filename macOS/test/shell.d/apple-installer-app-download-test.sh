@@ -34,7 +34,7 @@ mkdir "$named"
   fail "the launchd job publishes the helper's Mach service"
 [[ $(plist_value "$named/helper-launchd.plist" UserName) == root ]] ||
   fail "the launchd job runs as root"
-[[ $(plist_value "$named/helper-launchd.plist" EnvironmentVariables.OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT) == 'identifier "client.probe"' ]] ||
+[[ $(plist_value "$named/helper-launchd.plist" EnvironmentVariables.AURORA_CLIENT_CODE_SIGNING_REQUIREMENT) == 'identifier "client.probe"' ]] ||
   fail "the launchd job gives the helper the client requirement"
 ! /usr/bin/plutil -extract Program raw -o - "$named/helper-launchd.plist" >/dev/null 2>&1 ||
   fail "the launchd job leaves Program to the app, which runs the root-owned copy"

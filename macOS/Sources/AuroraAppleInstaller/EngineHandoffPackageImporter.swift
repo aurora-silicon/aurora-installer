@@ -457,7 +457,7 @@
         _ = try readRetainedFile(
           artifact.fileName, from: descriptor, control: false,
           expectedBytes: artifact.sizeBytes, expectedDigest: artifact.digest,
-          executable: artifact.fileName == RestoreImageHelper.fileName)
+          executable: artifact.fileName == manifest.restoreImage.fileName)
       }
       return ImportedEngineHandoffPackage(
         packageURL: package, manifestURL: package.appendingPathComponent("manifest.json"),
@@ -826,7 +826,8 @@
             ]
           ),
           manifest.artifacts.allSatisfy(validArtifact),
-          manifest.restoreImage.fileName == RestoreImageHelper.fileName,
+          manifest.restoreImage.fileName == RestoreImageHelper.fileName
+            || manifest.restoreImage.fileName == RestoreImageHelper.legacyFileName,
           manifest.restoreImage.sizeBytes <= RestoreImageHelper.maximumBytes,
           manifest.recoveryTemplate == nil
             || (manifest.recoveryTemplate?.fileName == NativeRecoveryTemplate.archiveFileName

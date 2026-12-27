@@ -322,9 +322,8 @@
           as? [String: Any],
         job["Label"] as? String == label,
         (job["MachServices"] as? [String: Any])?[label] as? Bool == true,
-        let environment = job["EnvironmentVariables"] as? [String: Any],
-        let client = environment[InstallerProductIdentity.clientRequirementEnvironmentVariable]
-          as? String,
+        let environment = job["EnvironmentVariables"] as? [String: String],
+        let client = InstallerProductIdentity.clientRequirement(in: environment),
         EngineCodeSigningRequirement.isValid(client),
         job["Program"] == nil, job["ProgramArguments"] == nil, job["BundleProgram"] == nil
       else {

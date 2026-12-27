@@ -16,6 +16,9 @@ helper_requirement=$(private_code_requirement "$helper" "$INSTALLER_HELPER_IDENT
 /usr/bin/codesign --verify --deep --strict -R="$app_requirement" "$app"
 /usr/bin/codesign --verify --strict -R="$helper_requirement" "$helper"
 /usr/sbin/pkgutil --expand-full "$package" "$work/expanded"
+embedded="$app/Contents/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
+client_key=$(python3 "$root/Packaging/pkg/client-requirement-key.py" "$embedded")
+export PRIVATE_TEST_CLIENT_KEY="$client_key"
 export PRIVATE_TEST_APP_REQUIREMENT="$app_requirement"
 export PRIVATE_TEST_HELPER_REQUIREMENT="$helper_requirement"
 python3 - "$work/expanded" "$app" <<'PY'
@@ -35,7 +38,13 @@ def files(path):
     return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file()}
 assert files(installed) == files(original)
 plist = plistlib.loads(daemon.read_bytes())
-assert plist == {'Label': helper_id, 'Program': '/Library/PrivilegedHelperTools/' + helper_id, 'MachServices': {helper_id: True}, 'UserName': 'root', 'EnvironmentVariables': {'OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT': os.environ['PRIVATE_TEST_APP_REQUIREMENT']}}
+client_key = os.environ['PRIVATE_TEST_CLIENT_KEY']
+embedded = original / 'Contents/Library/LaunchDaemons' / (helper_id + '.plist')
+environment = plistlib.loads(embedded.read_bytes())['EnvironmentVariables']
+assert environment[client_key] == 'never'
+environment.pop('AURORA_HELPER_INSTALLED_BY', None)
+environment[client_key] = os.environ['PRIVATE_TEST_APP_REQUIREMENT']
+assert plist == {'Label': helper_id, 'Program': '/Library/PrivilegedHelperTools/' + helper_id, 'MachServices': {helper_id: True}, 'UserName': 'root', 'EnvironmentVariables': environment}
 helper = expanded / 'Payload/Library/PrivilegedHelperTools' / helper_id
 assert helper.read_bytes() == (original / 'Contents/Library/LaunchServices' / helper_id).read_bytes()
 assert helper.stat().st_mode & 0o777 == 0o755
@@ -47,6 +56,7 @@ descriptor = json.loads((installed / 'Contents/Resources/Release/release.json').
 assert descriptor['helper_code_signing_requirement'] == os.environ['PRIVATE_TEST_HELPER_REQUIREMENT']
 postinstall = (expanded / 'Scripts/postinstall').read_text()
 assert '@' not in postinstall
+assert 'EnvironmentVariables.' + client_key in postinstall
 assert hashlib.sha256(daemon.read_bytes()).hexdigest() in postinstall
 assert os.environ['PRIVATE_TEST_APP_REQUIREMENT'] in postinstall
 assert os.environ['PRIVATE_TEST_HELPER_REQUIREMENT'] in postinstall

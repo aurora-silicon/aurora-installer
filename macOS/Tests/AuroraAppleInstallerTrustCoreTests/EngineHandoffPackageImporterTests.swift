@@ -114,6 +114,20 @@
       XCTAssertThrowsError(
         try EngineHandoffPackageImporter().prepare(from: source, in: fixture.destination))
     }
+    func testRetainedDecoderWithPublishedNameReopens() throws {
+      let fixture = try makeFixture(decoderName: "omarchy-restore-image")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let importer = EngineHandoffPackageImporter()
+      let package = try importer.prepare(from: source, in: fixture.destination)
+      let reopened = try importer.reopenRetained(
+        named: package.packageURL.lastPathComponent, in: fixture.destination)
+      let decoder = try XCTUnwrap(reopened.restoreImageURL)
+      XCTAssertEqual(decoder.lastPathComponent, "omarchy-restore-image")
+      XCTAssertEqual(try mode(decoder), 0o500)
+    }
+
     func testDecoderIsExecutableAndRetainedRetryRejectsChangedOrNonExecutableBytes() throws {
       for change in ["bytes", "execute-bit"] {
         let fixture = try makeFixture()
@@ -822,6 +836,7 @@
 
     private func makeFixture(
       extraManifestField: Bool = false,
+      decoderName: String = RestoreImageHelper.fileName,
       corruptPayload: Bool = false,
       symlinkMetadata: Bool = false,
       nulMetadataFileName: Bool = false,
@@ -919,10 +934,10 @@
         ? ",\"repair_manifest\":{\"file_name\":\"repair.json\",\"digest\":\"\(repairDigest)\",\"size_bytes\":\(repairManifest.count)}"
         : ""
       let decoder = Data("decoder".utf8)
-      try writePrivate(decoder, to: source.appendingPathComponent(RestoreImageHelper.fileName))
+      try writePrivate(decoder, to: source.appendingPathComponent(decoderName))
       let manifest = Data(
         """
-        {"format":\(native ? 2 : 1),"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json"\(engineField),"metadata":{"file_name":"\(metadataFileName)","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"aurora.img.zst","digest":"\(payloadDigest)","size_bytes":\(payload.count)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(digest(decoder))","size_bytes":\(decoder.count)}\(repairManifestField)\(extraField)}
+        {"format":\(native ? 2 : 1),"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json"\(engineField),"metadata":{"file_name":"\(metadataFileName)","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"aurora.img.zst","digest":"\(payloadDigest)","size_bytes":\(payload.count)},"restore_image":{"file_name":"\(decoderName)","digest":"\(digest(decoder))","size_bytes":\(decoder.count)}\(repairManifestField)\(extraField)}
         """.utf8
       )
       let operation: String
