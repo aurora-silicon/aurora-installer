@@ -450,11 +450,11 @@ def assemble_uefi_only(bundle, output):
     # Boot files alone establish no machine or firmware qualification.
     payload = output / 'uefi-only.zip'
     template = {
-        'omarchy_target': 'apple-silicon-uefi-only', 'name': 'UEFI environment only',
+        'aurora_target': 'apple-silicon-uefi-only', 'name': 'UEFI environment only',
         'default_os_name': 'Aurora UEFI', 'installation_profile': 'uefi-only',
         'layout_kind': 'uefi-only-v1', 'package': payload.name, 'icon': 'aurora-volume.icns',
         'boot_object': 'aura.bin', 'next_object': 'm1n1/boot.bin',
-        'recovery_gui': 'omarchy-native-v1',
+        'recovery_gui': 'aurora-native-v1',
         'partitions': [
             {'name': 'EFI', 'type': 'EFI', 'size': f'{UEFI_ESP_BYTES}B', 'format': 'fat',
              'source': 'esp', 'copy_firmware': True, 'copy_installer_data': True, 'expand': False},
@@ -540,13 +540,11 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
         aurora_recovery.validate_payload(archive)
     title = {'fedora': 'Aurora Fedora Remix', 'arch': 'Aurora Alarm', 'nixos': 'Aurora NixOS', 'omarchy': 'Omarchy Aurora',
              'debian': 'Aurora, based on Debian testing', 'ubuntu': 'Aurora, based on Ubuntu 26.04'}[profile.split('-')[0]]
-    # omarchy_target and omarchy-native-v1 are the published metadata contract
-    # every released installer reads; they predate the Aurora name.
     template = {
-        'omarchy_target': 'apple-silicon-full-os', 'name': title + ' (' + profile.split('-')[1] + ')',
+        'aurora_target': 'apple-silicon-full-os', 'name': title + ' (' + profile.split('-')[1] + ')',
         'default_os_name': title, 'boot_object': 'm1n1.bin', 'next_object': 'm1n1/boot.bin',
         'package': payload.name, 'icon': 'aurora-volume.icns', 'layout_kind': image['layout_kind'],
-        'installation_profile': profile, 'recovery_gui': 'omarchy-native-v1',
+        'installation_profile': profile, 'recovery_gui': 'aurora-native-v1',
         # Developer machine/firmware admission; device qualification is separate.
         'partitions': [
             {'name': 'EFI', 'type': 'EFI', 'size': str(image['efi_bytes']) + 'B', 'format': 'fat',

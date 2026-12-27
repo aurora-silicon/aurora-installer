@@ -53,6 +53,30 @@
       }
     }
 
+    func testPublishedAndCurrentMetadataSelectTheSameSystem() throws {
+      let vectors = try fixture().vectors
+      let vector = try XCTUnwrap(vectors.first { $0.name == "alarm-btrfs-v1-kde" })
+      let original = Data(vector.metadata.utf8)
+      var template = try NativePayloadPreflight.target(original)
+      XCTAssertEqual(template["omarchy_target"] as? String, "apple-silicon-full-os")
+      XCTAssertEqual(template["recovery_gui"] as? String, "omarchy-native-v1")
+      let old = try NativePayloadPreflight.validateMetadata(original, payloadName: "payload.zip")
+      template["default_os_name"] = "Arch"
+      func metadata() throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["os_list": [template]])
+      }
+      _ = try NativeInstallationMetadata(data: metadata())
+      template["aurora_target"] = template.removeValue(forKey: "omarchy_target")
+      template["recovery_gui"] = "aurora-native-v1"
+      let current = try NativePayloadPreflight.validateMetadata(
+        metadata(), payloadName: "payload.zip")
+      XCTAssertEqual(old.icon, current.icon)
+      _ = try NativeInstallationMetadata(data: metadata())
+      template["omarchy_target"] = "apple-silicon-uefi-only"
+      XCTAssertThrowsError(try NativePayloadPreflight.target(metadata()))
+      XCTAssertThrowsError(try NativeInstallationMetadata(data: metadata()))
+    }
+
     func testOmarchyReusesOnlyTheBoundAlarmBtrfsContract() async throws {
       let fixture = try fixture()
       let vector = try XCTUnwrap(fixture.vectors.first { $0.name == "alarm-btrfs-v1-kde" })

@@ -228,7 +228,8 @@
         template["icon"] as? String == icon
       else { throw NativePayloadPreflightError.invalidMetadata }
       if let mode = template["recovery_gui"], !(mode is NSNull),
-        mode as? String != PublishedContractNames.nativeRecoveryGUI
+        mode as? String != PublishedContractNames.nativeRecoveryGUI,
+        mode as? String != PublishedContractNames.legacyRecoveryGUI
       {
         throw NativePayloadPreflightError.unsupportedRecovery
       }
@@ -256,9 +257,7 @@
         let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
         Set(document.keys) == ["os_list"], let templates = document["os_list"] as? [[String: Any]]
       else { throw NativePayloadPreflightError.invalidMetadata }
-      let matches = templates.filter {
-        $0[PublishedContractNames.osTargetKey] as? String == PublishedContractNames.fullOSTarget
-      }
+      let matches = PublishedContractNames.fullOSTemplates(templates)
       guard matches.count == 1, let template = matches.first else {
         throw NativePayloadPreflightError.invalidMetadata
       }

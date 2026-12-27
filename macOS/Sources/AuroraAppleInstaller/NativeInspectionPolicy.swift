@@ -73,13 +73,16 @@
         let size: String
         let expand: Bool?
       }
-      let target: String?
+      let currentTarget: String?
+      let legacyTarget: String?
+      var target: String? { currentTarget ?? legacyTarget }
       let name: String
       let partitions: [Partition]
       let supportedFirmware: [String]?
       enum CodingKeys: String, CodingKey {
         // PublishedContractNames.osTargetKey: published payload metadata.
-        case target = "omarchy_target"
+        case currentTarget = "aurora_target"
+        case legacyTarget = "omarchy_target"
         case name = "default_os_name"
         case supportedFirmware = "supported_fw"
         case partitions
@@ -92,7 +95,12 @@
       let value: Template?
       init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Template.CodingKeys.self)
-        if (try? container.decode(String.self, forKey: .target)) == "apple-silicon-full-os" {
+        guard !container.contains(.currentTarget) || !container.contains(.legacyTarget) else {
+          throw NativeInspectionError.invalidMetadata
+        }
+        let key: Template.CodingKeys = container.contains(.currentTarget)
+          ? .currentTarget : .legacyTarget
+        if (try? container.decode(String.self, forKey: key)) == PublishedContractNames.fullOSTarget {
           value = try Template(from: decoder)
         } else {
           value = nil
