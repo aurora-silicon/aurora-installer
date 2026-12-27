@@ -376,11 +376,17 @@ public enum RecoveryAccountInstaller {
       saved.generatedUID != "00000000-0000-0000-0000-000000000000",
       pendingOwner || needsFinish()
     else { return false }
-    let matches = try liveUsers().filter {
-      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == saved.generatedUID
+    return try confirmedVolumeOwner(saved, in: liveUsers())
+  }
+
+  /// A later check must require the same single matching owner as inspection.
+  static func confirmedVolumeOwner(
+    _ record: RecoveryAccountRecord, in users: [[String: Any]]
+  ) throws -> Bool {
+    let matches = users.filter {
+      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
     }
     guard let match = matches.first else { return false }
-    // An inconclusive owner check must not discard a saved Recovery reminder.
     guard matches.count == 1, let owner = volumeOwnerFlag(match) else {
       throw AccountSetupFailure("Couldn’t verify the recovery account’s volume ownership.")
     }
@@ -1064,12 +1070,9 @@ public enum RecoveryAccountInstaller {
       guard chown(destination.path, 0, 0) == 0,
         try protectedRead(destination, limit: RecoveryDiskToken.maximumBytes) == token
       else { throw AccountSetupFailure("Recovery’s native disk token did not verify.") }
-      guard
-        try users(target).contains(where: {
-          ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
-            && isVolumeOwner($0)
-        })
-      else { throw AccountSetupFailure("Recovery ownership changed during finalization.") }
+      guard try confirmedVolumeOwner(record, in: users(target)) else {
+        throw AccountSetupFailure("Recovery ownership changed during finalization.")
+      }
       let relocated = try RecoveryVersionMetadata.finishAccountSetup(
         system: ctx.system, installationPending: installationPending)
       record.phase = "finalized"
@@ -1114,10 +1117,7 @@ public enum RecoveryAccountInstaller {
 
   public static func requireOwnership(_ record: RecoveryAccountRecord) throws {
     guard record.phase == "finalized",
-      try users(record.target).contains(where: {
-        ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
-          && isVolumeOwner($0)
-      })
+      try confirmedVolumeOwner(record, in: users(record.target))
     else {
       throw AccountSetupFailure(
         "Authorize the recovery account in Startup Disk first. Select the installation, click Restart, and choose Authorize Users. After the restart, finish the account in Aurora Installer or run the installation’s aura finish-recovery-account command in paired Recovery."

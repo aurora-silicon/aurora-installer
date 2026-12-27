@@ -133,6 +133,25 @@ final class RecoveryStatusTests: XCTestCase {
     }
   }
 
+  func testFinalOwnerCheckRequiresOneUnambiguousMatch() throws {
+    let fixture = Fixture()
+    let yes = try XCTUnwrap(fixture.users?.first)
+    let id = fixture.saved.generatedUID.lowercased()
+    let no: [String: Any] = ["APFSCryptoUserUUID": id, "VolumeOwner": false]
+    let other: [String: Any] = ["APFSCryptoUserUUID": UUID().uuidString, "VolumeOwner": true]
+    func confirmed(_ users: [[String: Any]]) throws -> Bool {
+      try RecoveryAccountInstaller.confirmedVolumeOwner(fixture.saved, in: users)
+    }
+    XCTAssertTrue(try confirmed([other, yes]))
+    XCTAssertFalse(try confirmed([no, other]))
+    XCTAssertFalse(try confirmed([other]))
+    XCTAssertThrowsError(try confirmed([yes, yes]))
+    XCTAssertThrowsError(try confirmed([no, yes]))
+    XCTAssertThrowsError(try confirmed([yes, no]))
+    XCTAssertThrowsError(try confirmed([["APFSCryptoUserUUID": id], yes]))
+    XCTAssertThrowsError(try confirmed([["APFSCryptoUserUUID": id, "VolumeOwner": 1]]))
+  }
+
   func testResumeAcrossAccountAndPublicationInterruptions() {
     var f = Fixture()
     for phase in ["allocating", "creating", "prepared", "awaiting-ownership"] {
