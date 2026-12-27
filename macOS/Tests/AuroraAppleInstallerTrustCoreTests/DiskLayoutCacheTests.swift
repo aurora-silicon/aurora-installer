@@ -285,5 +285,112 @@
       let started = buffer.snapshot().filter { $0.message.hasPrefix("Started #") }
       XCTAssertEqual(started.count, perSnapshot)
     }
+
+    /// Records diskutil queries across the snapshot's worker threads.
+    private final class Queries: @unchecked Sendable {
+      private let lock = NSLock()
+      private var started = [[String]]()
+      private var answered = [String: Int]()
+      private var early = false
+      /// Whether the listing saw the details already asked for.
+      var sawDetailsDuringListing: Bool {
+        get { lock.withLock { early } }
+        set { lock.withLock { early = newValue } }
+      }
+      func start(_ arguments: [String]) { lock.withLock { started.append(arguments) } }
+      var all: [[String]] { lock.withLock { started } }
+      /// How often `key` was answered before, counting this time.
+      func answer(_ key: String) -> Int {
+        lock.withLock {
+          answered[key, default: 0] += 1
+          return answered[key]!
+        }
+      }
+      func waitFor(_ arguments: [String], seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+          if lock.withLock({ started.contains(arguments) }) { return true }
+          usleep(5_000)
+        }
+        return false
+      }
+    }
+
+    /// After one read, a fresh read asks for each partition's details while
+    /// the listing is still running, with no more queries than before.
+    func testAFreshReadAsksForPartitionDetailsWithTheListing() throws {
+      let model = F.converged()
+      let perSnapshot = try queriesPerSnapshot(model)
+      let (fake, base, _, _) = fixture(model)
+      _ = try base.snapshot(maximumPartitions: 4096)
+      let queries = Queries()
+      let lastPartition = try XCTUnwrap(model.partitions.last).identifier
+      var disks = base
+      disks.commands = { arguments in
+        queries.start(arguments)
+        if arguments == ["list", "-plist", "internal", "physical"] {
+          let seen = queries.waitFor(["info", "-plist", lastPartition], seconds: 3)
+          queries.sawDetailsDuringListing = seen
+        }
+        return try base.commands(arguments)
+      }
+      let before = fake.log.count
+      XCTAssertEqual(
+        try DiskLayoutCache.fresh { try disks.snapshot(maximumPartitions: 4096) }, model)
+      XCTAssertTrue(queries.sawDetailsDuringListing, "details waited for the listing")
+      XCTAssertEqual(fake.log.count - before, perSnapshot)
+    }
+
+    /// An early answer that disagrees with the listing (a partition that
+    /// changed while the queries ran) is never used: the read asks again
+    /// after the listing and returns what that says.
+    func testAnEarlyAnswerThatDisagreesIsAskedAgain() throws {
+      let model = F.converged()
+      let perSnapshot = try queriesPerSnapshot(model)
+      let (fake, base, _, _) = fixture(model)
+      _ = try base.snapshot(maximumPartitions: 4096)
+      let partition = try XCTUnwrap(model.partitions.first).identifier
+      let queries = Queries()
+      var disks = base
+      disks.commands = { arguments in
+        queries.start(arguments)
+        let data = try base.commands(arguments)
+        // The first answer about this partition reports another size.
+        guard arguments == ["info", "-plist", partition],
+          queries.answer(partition) == 1,
+          var info = try PropertyListSerialization.propertyList(from: data, format: nil)
+            as? [String: Any],
+          let size = info["Size"] as? Int
+        else { return data }
+        info["Size"] = size - 4096
+        return try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+      }
+      let before = fake.log.count
+      XCTAssertEqual(
+        try DiskLayoutCache.fresh { try disks.snapshot(maximumPartitions: 4096) }, model)
+      // The guessed details, then every detail again after the listing.
+      XCTAssertEqual(fake.log.count - before, perSnapshot + model.partitions.count + 1)
+      XCTAssertEqual(
+        queries.all.filter { $0 == ["info", "-plist", partition] }.count, 2)
+    }
+
+    /// A guess from another layout is only a guess: a read of a disk that
+    /// now lists other partitions returns that disk's layout.
+    func testAGuessFromAnotherLayoutIsNotUsed() throws {
+      let (_, first, cache, _) = fixture(F.converged())
+      _ = try first.snapshot(maximumPartitions: 4096)
+      let other = FakeDiskutil(F.alarm())
+      var disks = other.makeOperator()
+      disks.layoutCache = cache
+      XCTAssertNotEqual(
+        F.alarm().partitions.map(\.identifier), F.converged().partitions.map(\.identifier))
+      XCTAssertEqual(
+        try DiskLayoutCache.fresh { try disks.snapshot(maximumPartitions: 4096) }, F.alarm())
+      // And the next read guesses the new layout.
+      let next = other.log.count
+      XCTAssertEqual(
+        try DiskLayoutCache.fresh { try disks.snapshot(maximumPartitions: 4096) }, F.alarm())
+      XCTAssertEqual(other.log.count - next, try queriesPerSnapshot(F.alarm()))
+    }
   }
 #endif

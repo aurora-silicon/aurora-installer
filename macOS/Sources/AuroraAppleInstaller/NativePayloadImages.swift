@@ -113,33 +113,52 @@
         }
         try self.platform.disks.verifyPartition(partition, baseline.disk)
       }
+      // Completed images are checked first, one at a time, as before.
+      var pending = [(member: IPSWArchiveMember, partition: RemovalPartition, name: String)]()
       for (member, partition) in zip(members, liveParts.dropFirst()) {
         let name = "native-image-" + String(member.name.dropLast(4))
-        let identity: NativeRawImageReceipt
-        if try file.containsEvidence(name) {
-          identity = try JSONDecoder().decode(
-            NativeRawImageReceipt.self, from: file.readEvidence(name))
-          guard identity.partitionUUID == partition.uuid.lowercased(),
-            identity.partitionSizeBytes == partition.size,
-            identity.installedBytes == UInt64(member.sizeBytes),
-            identity.verification == "source-sha256-write-flushed-v1"
-          else { throw NativeRawImageError.invalidTarget }
-          try verify(partition)
-          guard
-            try platform.digest(partition.identifier, identity.installedBytes)
-              == identity.contentSHA256
-          else {
-            throw NativeHandoffValidationError.changedContent
+        guard try file.containsEvidence(name) else {
+          pending.append((member, partition, name))
+          continue
+        }
+        let identity = try JSONDecoder().decode(
+          NativeRawImageReceipt.self, from: file.readEvidence(name))
+        guard identity.partitionUUID == partition.uuid.lowercased(),
+          identity.partitionSizeBytes == partition.size,
+          identity.installedBytes == UInt64(member.sizeBytes),
+          identity.verification == "source-sha256-write-flushed-v1"
+        else { throw NativeRawImageError.invalidTarget }
+        try verify(partition)
+        guard
+          try platform.digest(partition.identifier, identity.installedBytes)
+            == identity.contentSHA256
+        else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        try verify(partition)
+      }
+      // The images still to write go to their own partitions at once. Each
+      // write decodes its member on its own (one core each), checks the
+      // layout before and after as it always did, and flushes its partition
+      // before it counts as done. A receipt is published as each write
+      // finishes, so a later failure or a stop leaves every finished image
+      // resumable; the first failure stops the other write.
+      let archive = archive
+      let writer = platform.writer
+      try await withThrowingTaskGroup(of: (String, NativeRawImageReceipt).self) { group in
+        for item in pending {
+          group.addTask {
+            let identity = try await InstallerPerformance.measuring(
+              "payload_image_write", bytes: UInt64(item.member.sizeBytes)
+            ) {
+              try await NativeRawImageWriter.write(
+                archive: archive, member: item.member,
+                partition: item.partition, platform: writer, verify: verify)
+            }
+            return (item.name, identity)
           }
-          try verify(partition)
-        } else {
-          identity = try await InstallerPerformance.measuring(
-            "payload_image_write", bytes: UInt64(member.sizeBytes)
-          ) {
-            try await NativeRawImageWriter.write(
-              archive: archive, member: member,
-              partition: partition, platform: platform.writer, verify: verify)
-          }
+        }
+        for try await (name, identity) in group {
           try file.publishEvidence(encode(identity), identifier: name)
         }
       }

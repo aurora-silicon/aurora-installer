@@ -88,9 +88,15 @@
       // task's log; each takes it along so every query is recorded.
       let log = InstallerLog.carried()
       // Wave 1: root volume info, internal physical disk listing, and both
-      // APFS listings are independent read-only queries.
-      let initial = ParallelReads(count: 4)
-      DispatchQueue.concurrentPerform(iterations: 4) { index in
+      // APFS listings are independent read-only queries. When the layout
+      // cache remembers what the last read listed, each of those partitions'
+      // details and the whole disk's are asked for in this wave too; they
+      // are used only if this read's own listing names exactly the same
+      // disk and partitions (see `DiskLayoutCache.layoutGuess`).
+      let guess = layoutCache?.layoutGuess()
+      let early = guess.map { $0.partitions + [$0.disk] } ?? []
+      let initial = ParallelReads(count: 4 + early.count)
+      DispatchQueue.concurrentPerform(iterations: 4 + early.count) { index in
         initial.set(
           index,
           Result { () throws -> Any in
@@ -99,7 +105,8 @@
               case 0: return try plist(["info", "-plist", "/"])
               case 1: return try plist(["list", "-plist", "internal", "physical"])
               case 2: return try volumeGroups()
-              default: return try plist(["apfs", "list", "-plist"])
+              case 3: return try plist(["apfs", "list", "-plist"])
+              default: return try plist(["info", "-plist", early[index - 4]])
               }
             }
           })
@@ -134,53 +141,76 @@
       else { throw invalid() }
       // Wave 2: whole-disk info and each partition's info (including the root
       // APFS physical store, queried once instead of twice) are independent.
-      let diskIndex = identifiers.count
-      let reads = ParallelReads(count: identifiers.count + 1)
-      DispatchQueue.concurrentPerform(iterations: identifiers.count + 1) { index in
-        reads.set(
-          index,
-          Result { () throws -> Any in
-            try log.run { () throws -> Any in
-              if index == diskIndex {
-                return try plist(["info", "-plist", disk])
+      // Wave 1 already asked for them when it guessed this disk and these
+      // partitions; any other listing asks for them now.
+      func askDetails() -> ParallelReads {
+        let reads = ParallelReads(count: identifiers.count + 1)
+        DispatchQueue.concurrentPerform(iterations: identifiers.count + 1) { index in
+          reads.set(
+            index,
+            Result { () throws -> Any in
+              try log.run { () throws -> Any in
+                if index == identifiers.count {
+                  return try plist(["info", "-plist", disk])
+                }
+                return try plist(["info", "-plist", identifiers[index]])
               }
-              return try plist(["info", "-plist", identifiers[index]])
-            }
-          })
+            })
+        }
+        return reads
       }
-      guard let diskInfo = try reads.value(diskIndex) as? [String: Any],
-        try string(diskInfo, "DeviceIdentifier") == disk,
-        try number(diskInfo, "Size") == number(entry, "Size"),
-        diskInfo["Internal"] as? Bool == true,
-        diskInfo["WholeDisk"] as? Bool == true,
-        ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
-        diskInfo["Content"] as? String == "GUID_partition_scheme"
-      else { throw invalid() }
-      guard let physical = try reads.value(storeIndex) as? [String: Any],
-        try string(physical, "ParentWholeDisk") == disk
-      else { throw invalid() }
-      let parts = try records.indices.map { index -> RemovalPartition in
-        guard let info = try reads.value(index) as? [String: Any] else { throw invalid() }
-        // A BSD name may have been reassigned between list and info.
-        let listed = records[index]
-        guard try string(info, "ParentWholeDisk") == disk,
-          try string(info, "DeviceIdentifier") == identifiers[index],
-          try uuid(info, "DiskUUID") == uuid(listed, "DiskUUID"),
-          try string(info, "Content") == string(listed, "Content"),
-          try number(info, "Size") == number(listed, "Size")
+      func details(_ reads: ParallelReads, first: Int) throws -> (
+        diskInfo: [String: Any], physical: [String: Any], parts: [RemovalPartition]
+      ) {
+        guard let diskInfo = try reads.value(first + identifiers.count) as? [String: Any],
+          try string(diskInfo, "DeviceIdentifier") == disk,
+          try number(diskInfo, "Size") == number(entry, "Size"),
+          diskInfo["Internal"] as? Bool == true,
+          diskInfo["WholeDisk"] as? Bool == true,
+          ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
+          diskInfo["Content"] as? String == "GUID_partition_scheme"
         else { throw invalid() }
-        let offset = try number(info, "PartitionMapPartitionOffset")
-        let size = try number(info, "Size")
-        guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
-        return RemovalPartition(
-          identifier: try string(info, "DeviceIdentifier"), uuid: try uuid(info, "DiskUUID"),
-          type: try string(info, "Content"), offset: offset, size: size,
-          name: info["VolumeName"] as? String ?? "")
-      }.sorted { $0.offset < $1.offset }
-      guard Set(parts.map(\.uuid)).count == parts.count,
-        try parts.last?.end ?? 0 <= number(diskInfo, "Size"),
-        zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset })
-      else { throw invalid() }
+        guard let physical = try reads.value(first + storeIndex) as? [String: Any],
+          try string(physical, "ParentWholeDisk") == disk
+        else { throw invalid() }
+        let parts = try records.indices.map { index -> RemovalPartition in
+          guard let info = try reads.value(first + index) as? [String: Any] else {
+            throw invalid()
+          }
+          // A BSD name may have been reassigned between list and info.
+          let listed = records[index]
+          guard try string(info, "ParentWholeDisk") == disk,
+            try string(info, "DeviceIdentifier") == identifiers[index],
+            try uuid(info, "DiskUUID") == uuid(listed, "DiskUUID"),
+            try string(info, "Content") == string(listed, "Content"),
+            try number(info, "Size") == number(listed, "Size")
+          else { throw invalid() }
+          let offset = try number(info, "PartitionMapPartitionOffset")
+          let size = try number(info, "Size")
+          guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
+          return RemovalPartition(
+            identifier: try string(info, "DeviceIdentifier"), uuid: try uuid(info, "DiskUUID"),
+            type: try string(info, "Content"), offset: offset, size: size,
+            name: info["VolumeName"] as? String ?? "")
+        }.sorted { $0.offset < $1.offset }
+        guard Set(parts.map(\.uuid)).count == parts.count,
+          try parts.last?.end ?? 0 <= number(diskInfo, "Size"),
+          zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset })
+        else { throw invalid() }
+        return (diskInfo, physical, parts)
+      }
+      let found: (diskInfo: [String: Any], physical: [String: Any], parts: [RemovalPartition])
+      if let guess, guess.disk == disk, guess.partitions == identifiers,
+        let early = try? details(initial, first: 4)
+      {
+        found = early
+      } else {
+        // No guess, another listing, or an early answer that disagrees with
+        // this listing (a query that ran before a change finished): ask after
+        // the listing, as a read without a guess does, and judge only that.
+        found = try details(askDetails(), first: 0)
+      }
+      let (diskInfo, physical, parts) = (found.diskInfo, found.physical, found.parts)
       guard let groups = try initial.value(2) as? [String: String],
         let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
@@ -211,6 +241,7 @@
           RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
       }
       guard let rootUUID else { throw invalid() }
+      layoutCache?.remember(disk: disk, partitions: identifiers)
       return RemovalSnapshot(
         disk: disk, devicePath: try string(diskInfo, "DeviceTreePath"),
         diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
