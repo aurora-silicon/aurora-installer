@@ -229,6 +229,7 @@
       try lock.withLock {
         guard current == nil else { throw AuroraRecoveryError.unavailable }
         RestoreImageCacheHousekeeping.run(in: session.directory)
+        session.server.jobs.removeOrphanedRecoveryImports()
         session.server.removeOrphanedRecoveryStaging()
         current = session
       }

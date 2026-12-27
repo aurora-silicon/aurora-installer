@@ -970,6 +970,68 @@
       }
     }
 
+    /// Before publishing the Recovery session, reclaim imports left between
+    /// copying the payload and recording the package. The desktop helper also
+    /// uses this directory. Never decide retry eligibility for it here.
+    func removeOrphanedRecoveryImports() {
+      lock.withLock {
+        guard loaded, loadError == nil, work.isIdle else { return }
+        let fm = FileManager.default
+        let kept = Set(records.values.compactMap(\.retainedPackageName))
+        guard kept.allSatisfy(EngineHandoffPackageImporter.isImportedPackageName) else { return }
+        var parent = stat()
+        guard lstat(workingDirectory.path, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR,
+          parent.st_uid == geteuid(), parent.st_mode & 0o077 == 0,
+          let names = try? fm.contentsOfDirectory(atPath: workingDirectory.path)
+        else { return }
+
+        let candidates = names.filter {
+          EngineHandoffPackageImporter.isImportedPackageName($0) && !kept.contains($0)
+        }
+        guard !candidates.isEmpty, savedImportsMatch() else { return }
+        for name in candidates {
+          let package = workingDirectory.appendingPathComponent(name, isDirectory: true)
+          var info = stat()
+          guard lstat(package.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+            info.st_uid == parent.st_uid, info.st_dev == parent.st_dev, info.st_mode & 0o077 == 0,
+            let files = try? fm.contentsOfDirectory(atPath: package.path),
+            files.contains("manifest.json"), files.contains("request.json"),
+            files.contains("identity.json")
+          else { continue }
+          // Recovery imports are flat. Leave nested staging, links and
+          // unfamiliar layouts to the normal helper.
+          guard
+            files.allSatisfy({ file in
+              var item = stat()
+              return lstat(package.appendingPathComponent(file).path, &item) == 0
+                && item.st_mode & S_IFMT == S_IFREG && item.st_dev == parent.st_dev
+                && item.st_uid == parent.st_uid && item.st_mode & 0o077 == 0 && item.st_nlink == 1
+            })
+          else { continue }
+          for file in files { _ = unlink(package.appendingPathComponent(file).path) }
+          _ = rmdir(package.path)
+        }
+      }
+    }
+
+    // Display can ignore an incomplete write. Before removing anything,
+    // require the same files and package references as at session startup.
+    private func savedImportsMatch() -> Bool {
+      guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
+        names.count == records.count,
+        let files = try? PrivateInstallerJobFiles(directory: directory)
+      else { return false }
+      return names.allSatisfy { name in
+        guard let data = try? files.read(name, maximumBytes: Self.maximumRecordBytes),
+          let saved = try? JSONDecoder().decode(InstallerJobRecord.self, from: data),
+          saved.format == 1, name == saved.identifier.uuidString.lowercased() + ".json",
+          let previous = records[saved.identifier]
+        else { return false }
+        return saved.retainedPackageName == previous.retainedPackageName
+          && saved.phase == previous.phase && saved.bindingDigest == previous.bindingDigest
+      }
+    }
+
     /// Imported packages hold a full payload. Before any request, keep only
     /// those a job can still retry or inspect: a finished job that can no
     /// longer be retried gives up its package, and a package no job names is

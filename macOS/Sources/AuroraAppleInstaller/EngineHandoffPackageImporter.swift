@@ -369,6 +369,13 @@
       )
     }
 
+    static func isImportedPackageName(_ name: String) -> Bool {
+      guard name.hasPrefix(importedPrefix),
+        let id = UUID(uuidString: String(name.dropFirst(importedPrefix.count)))
+      else { return false }
+      return name == importedPrefix + id.uuidString.lowercased()
+    }
+
     /// Revalidates the original helper-owned snapshot in place. Recovery retry
     /// cannot supply another package, and never duplicates its payload. A
     /// snapshot an older helper retained with an engine archive is still
@@ -377,11 +384,7 @@
     func reopenRetained(named name: String, in directory: URL) throws
       -> ImportedEngineHandoffPackage
     {
-      let prefix = Self.importedPrefix
-      guard name.hasPrefix(prefix),
-        let identifier = UUID(uuidString: String(name.dropFirst(prefix.count))),
-        name == prefix + identifier.uuidString.lowercased()
-      else { throw EngineHandoffImportError.invalidManifest }
+      guard Self.isImportedPackageName(name) else { throw EngineHandoffImportError.invalidManifest }
       try validateDestinationDirectory(directory)
       var parentStatus = stat()
       guard lstat(directory.path, &parentStatus) == 0, parentStatus.st_uid == geteuid() else {

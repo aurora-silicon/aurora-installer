@@ -57,6 +57,20 @@
         }
       }
     }
+
+    private func imported(in root: URL) throws -> URL {
+      let fm = FileManager.default
+      let url = root.appendingPathComponent("imported-handoff-" + UUID().uuidString.lowercased())
+      try fm.createDirectory(
+        at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      for file in ["manifest.json", "request.json", "identity.json", "payload.zip"] {
+        let target = url.appendingPathComponent(file)
+        try Data("fixture".utf8).write(to: target)
+        try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: target.path)
+      }
+      return url
+    }
+
     func testStartUpRemovesImportsThatNoJobCanUse() throws {
       final class Eligibility: @unchecked Sendable {
         private let lock = NSLock()
@@ -71,17 +85,9 @@
       let jobs = InstallerJobRegistry(
         workingDirectory: root, work: HelperWorkState(),
         retryEligibility: { _ in eligibility.value })
-      func imported() throws -> URL {
-        let url = root.appendingPathComponent(
-          "imported-handoff-" + UUID().uuidString.lowercased())
-        try FileManager.default.createDirectory(
-          at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        try Data("payload".utf8).write(to: url.appendingPathComponent("payload.zip"))
-        return url
-      }
       let request = try request()
       XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
-      let retained = try imported()
+      let retained = try imported(in: root)
       try jobs.admitted(
         request.ticket.identifier,
         package: ImportedEngineHandoffPackage(
@@ -97,7 +103,7 @@
             summary: "Handoff did not complete"),
           redactedStandardErrorTail: ""))
       XCTAssertNil(jobs.finish(request.ticket.identifier, result: .failure(failure)))
-      let orphan = try imported()
+      let orphan = try imported(in: root)
       let unrelated = root.appendingPathComponent("native-stub-cache-plan")
       try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: false)
       let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
@@ -114,6 +120,24 @@
       let restarted = InstallerJobRegistry(
         workingDirectory: root, work: HelperWorkState(),
         retryEligibility: { _ in eligibility.value })
+      // Recovery cannot decide whether macOS can still retry this job.
+      let another = try imported(in: root)
+      let files = try PrivateInstallerJobFiles(
+        directory: root.appendingPathComponent("installation-jobs"))
+      let name = request.ticket.identifier.uuidString.lowercased() + ".json"
+      let saved = try XCTUnwrap(files.read(name, maximumBytes: 65536))
+      var changed = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: saved) as? [String: Any])
+      changed["retainedPackageName"] = another.lastPathComponent
+      try files.write(
+        JSONSerialization.data(withJSONObject: changed), name: name, maximumBytes: 65536)
+      restarted.removeOrphanedRecoveryImports()
+      XCTAssertTrue(FileManager.default.fileExists(atPath: another.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: retained.path))
+      try files.write(saved, name: name, maximumBytes: 65536)
+      restarted.removeOrphanedRecoveryImports()
+      XCTAssertFalse(FileManager.default.fileExists(atPath: another.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: retained.path))
       restarted.removeUnusedPackages()
       XCTAssertFalse(FileManager.default.fileExists(atPath: retained.path))
       XCTAssertFalse(try restarted.status(status, initiatingUID: 501).recoveryRetryAvailable)
@@ -326,6 +350,38 @@
       XCTAssertNil(
         try priorBoot.abandon(
           InstallerJobAbandonRequest(ticket: request.ticket), initiatingUID: 501))
+    }
+
+    func testRecoveryReclaimsOnlyUnreferencedFlatImportsWhileIdle() throws {
+      let root = try workspace()
+      let fm = FileManager.default
+      let orphan = try imported(in: root)
+      let nested = try imported(in: root)
+      try fm.createDirectory(
+        at: nested.appendingPathComponent("staging"), withIntermediateDirectories: false)
+      let link = try imported(in: root)
+      try fm.createSymbolicLink(
+        at: link.appendingPathComponent("other"), withDestinationURL: nested)
+      let unknown = root.appendingPathComponent("imported-handoff-backup")
+      try fm.moveItem(at: imported(in: root), to: unknown)
+      let history = root.appendingPathComponent("installation-jobs")
+      let files = try PrivateInstallerJobFiles(directory: history)
+      let pending = history.appendingPathComponent(".pending-job")
+      try Data("{".utf8).write(to: pending)
+      let work = HelperWorkState()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: work)
+      jobs.removeOrphanedRecoveryImports()
+      XCTAssertTrue(fm.fileExists(atPath: orphan.path))
+      try files.remove(pending.lastPathComponent)
+      try work.beginJob()
+      jobs.removeOrphanedRecoveryImports()
+      XCTAssertTrue(fm.fileExists(atPath: orphan.path))
+      work.endJob()
+      jobs.removeOrphanedRecoveryImports()
+      XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+      for url in [nested, link, unknown] {
+        XCTAssertTrue(fm.fileExists(atPath: url.appendingPathComponent("payload.zip").path))
+      }
     }
 
     func testUnreadableJobHistoryKeepsWorkHeld() throws {

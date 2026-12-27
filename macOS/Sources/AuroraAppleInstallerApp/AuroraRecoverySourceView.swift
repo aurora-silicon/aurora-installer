@@ -33,7 +33,7 @@ struct AuroraRecoverySourceView: View {
         "Connect to Wi-Fi or Ethernet and check the date. If FileVault is on, unlock and mount the Data volume in Disk Utility."
       )
       Text(
-        "Follow Apple’s prompts for Activation Lock. You’ll still need a volume owner’s short name and password. If there’s too little space, free space in macOS first."
+        "Follow Apple’s prompts for Activation Lock. You’ll still need a volume owner’s short name and password. Free up space in macOS first if needed. If you stop, downloads can take up several GB on the disk you choose."
       )
       .foregroundStyle(.secondary)
       if let failure {
