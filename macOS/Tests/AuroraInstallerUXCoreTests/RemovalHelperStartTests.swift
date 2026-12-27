@@ -121,6 +121,10 @@
       XCTAssertFalse(
         PlainLanguage.removalServiceNotResponding.contains(PlainLanguage.installerPackage))
       XCTAssertFalse(PlainLanguage.removalCredentialsFirst.contains(PlainLanguage.installerPackage))
+      XCTAssertTrue(
+        PlainLanguage.removalAuthorizationCancelled.hasSuffix("The disk wasn’t changed."))
+      XCTAssertTrue(
+        PlainLanguage.removalAuthorizationRefused.hasSuffix("The disk wasn’t changed."))
     }
   }
 #endif

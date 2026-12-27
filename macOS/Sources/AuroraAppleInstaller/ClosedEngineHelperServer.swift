@@ -83,6 +83,22 @@
 
     private let lock = NSLock()
     private var phase = Phase.idle
+    private weak var lifecycle: HelperSessionLifecycle?
+
+    func attach(_ lifecycle: HelperSessionLifecycle) {
+      lock.withLock { self.lifecycle = lifecycle }
+    }
+
+    /// A quit can land while a job owns the gate. Notify outside the lock
+    /// so finishing a request can never wait on the retirement gate.
+    private func release(_ matches: (Phase) -> Bool) {
+      let detached = lock.withLock { () -> HelperSessionLifecycle? in
+        guard matches(phase) else { return nil }
+        phase = .idle
+        return lifecycle
+      }
+      detached?.scheduleRetireIfDetached()
+    }
     /// A hold that is neither renewed nor released (a crashed app) stops
     /// blocking work after this long. The holder renews it immediately before
     /// it replaces the helper, so a lapse never lets it replace a working one.
@@ -113,8 +129,9 @@
     }
 
     func endJob() {
-      lock.withLock {
-        if case .working = phase { phase = .idle }
+      release { phase in
+        if case .working = phase { return true }
+        return false
       }
     }
 
@@ -135,10 +152,31 @@
       }
     }
 
+    /// A replacement client can also crash. Wake the detached helper at
+    /// the hold's own deadline, unless a newer hold has superseded it.
+    func watchReplacement(token: String) {
+      let deadline = lock.withLock { () -> ContinuousClock.Instant? in
+        guard lifecycle != nil, case .replacing(let holder, let since) = phase,
+          holder == token
+        else { return nil }
+        return since + .seconds(replacementLapse)
+      }
+      guard let deadline else { return }
+      Task.detached { [weak self] in
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        guard let self else { return }
+        self.release { phase in
+          guard case .replacing(let holder, let since) = phase else { return false }
+          return holder == token && since + .seconds(self.replacementLapse) == deadline
+        }
+      }
+    }
+
     /// Releases the hold, only for the app that holds it.
     func cancelReplacement(token: String) {
-      lock.withLock {
-        if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
+      release { phase in
+        if case .replacing(let holder, _) = phase { return holder == token }
+        return false
       }
     }
 
@@ -158,6 +196,186 @@
     func set() { lock.withLock { value = true } }
   }
 
+  /// Tracks live installer sessions attached over XPC so one helper serves the
+  /// entire open app session and retires after quit or crash when idle.
+  public final class HelperSessionLifecycle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeSessions = Set<UUID>()
+    private var hadSession = false
+    private var retiring = false
+    private var finishedDuringCheck = false
+    private var retireGeneration: UInt64 = 0
+    private var pendingRetireTask: Task<Void, Never>?
+    private var orphanWatchdogTask: Task<Void, Never>?
+    private let disconnectGrace: Duration
+    private let orphanTimeout: Duration
+    private let onIdleRetire: @Sendable () async -> Bool
+
+    public init(
+      disconnectGrace: Duration = .seconds(10),
+      orphanTimeout: Duration = .seconds(300),
+      onIdleRetire: @escaping @Sendable () async -> Bool
+    ) {
+      self.disconnectGrace = disconnectGrace
+      self.orphanTimeout = orphanTimeout
+      self.onIdleRetire = onIdleRetire
+    }
+
+    deinit {
+      pendingRetireTask?.cancel()
+      orphanWatchdogTask?.cancel()
+    }
+
+    public var hasActiveSessions: Bool {
+      lock.withLock { !activeSessions.isEmpty }
+    }
+
+    public var activeSessionCount: Int {
+      lock.withLock { activeSessions.count }
+    }
+
+    /// Arms an idle timeout for a helper started via `SMJobSubmit` whose app
+    /// exited or crashed before opening a session lease.
+    public func startOrphanWatchdog() {
+      lock.withLock {
+        guard !retiring, !hadSession, activeSessions.isEmpty else { return }
+        scheduleOrphanWatchdogLocked()
+      }
+    }
+
+    /// Resets the orphan timeout when a client without a session lease sends
+    /// an operation.
+    func noteActivity() {
+      lock.withLock {
+        guard !retiring, !hadSession, orphanWatchdogTask != nil else { return }
+        scheduleOrphanWatchdogLocked()
+      }
+    }
+
+    /// Registers a live app session unless retirement has already begun.
+    /// Cancels any pending disconnect or orphan retirement timer.
+    @discardableResult
+    public func register(session id: UUID) -> Bool {
+      lock.withLock {
+        guard !retiring else { return false }
+        hadSession = true
+        activeSessions.insert(id)
+        retireGeneration &+= 1
+        pendingRetireTask?.cancel()
+        pendingRetireTask = nil
+        orphanWatchdogTask?.cancel()
+        orphanWatchdogTask = nil
+        return true
+      }
+    }
+
+    /// Atomically reserves retirement when no session is active. Paired with
+    /// `cancelRetirement()` if the server turns out to be busy.
+    func tryBeginRetirement() -> Bool {
+      lock.withLock {
+        guard !retiring, activeSessions.isEmpty else { return false }
+        retiring = true
+        finishedDuringCheck = false
+        retireGeneration &+= 1
+        pendingRetireTask?.cancel()
+        pendingRetireTask = nil
+        orphanWatchdogTask?.cancel()
+        orphanWatchdogTask = nil
+        return true
+      }
+    }
+
+    func cancelRetirement() {
+      lock.withLock {
+        retiring = false
+        if finishedDuringCheck && activeSessions.isEmpty {
+          scheduleDisconnectRetireLocked()
+        }
+      }
+    }
+
+    public func unregister(session id: UUID, scheduleGrace: Bool = true) {
+      lock.withLock {
+        let removed = activeSessions.remove(id) != nil
+        guard removed, !retiring, activeSessions.isEmpty, scheduleGrace else { return }
+        scheduleDisconnectRetireLocked()
+      }
+    }
+
+    /// The last disconnect may already have tried to retire during a job.
+    /// Remember a concurrent finish even if that check has yet to release
+    /// its reservation. A new lease still cancels the pending retirement.
+    public func scheduleRetireIfDetached() {
+      lock.withLock {
+        guard hadSession, activeSessions.isEmpty else { return }
+        if retiring {
+          finishedDuringCheck = true
+        } else {
+          scheduleDisconnectRetireLocked()
+        }
+      }
+    }
+
+    private func scheduleDisconnectRetireLocked() {
+      pendingRetireTask?.cancel()
+      retireGeneration &+= 1
+      let generation = retireGeneration
+      let grace = disconnectGrace
+      let retire = onIdleRetire
+      pendingRetireTask = Task.detached { [weak self] in
+        if grace > .zero {
+          try? await Task.sleep(for: grace)
+        }
+        guard !Task.isCancelled, let self else { return }
+        let shouldRetire = self.lock.withLock { () -> Bool in
+          guard self.retireGeneration == generation, !self.retiring else { return false }
+          self.pendingRetireTask = nil
+          return self.activeSessions.isEmpty
+        }
+        guard shouldRetire else { return }
+        _ = await retire()
+      }
+    }
+
+    private func scheduleOrphanWatchdogLocked() {
+      orphanWatchdogTask?.cancel()
+      let timeout = orphanTimeout
+      let retire = onIdleRetire
+      orphanWatchdogTask = Task.detached { [weak self] in
+        if timeout > .zero {
+          try? await Task.sleep(for: timeout)
+        }
+        guard !Task.isCancelled, let self else { return }
+        let shouldRetire = self.lock.withLock {
+          !self.retiring && !self.hadSession && self.activeSessions.isEmpty
+        }
+        guard shouldRetire else { return }
+        let retired = await retire()
+        if !retired {
+          self.lock.withLock {
+            if !self.retiring && !self.hadSession && self.activeSessions.isEmpty {
+              self.scheduleOrphanWatchdogLocked()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Holds an optional `HelperSessionLifecycle` without requiring actor hops.
+  private final class HelperSessionLifecycleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lifecycle: HelperSessionLifecycle?
+
+    var current: HelperSessionLifecycle? {
+      lock.withLock { lifecycle }
+    }
+
+    func set(_ value: HelperSessionLifecycle?) {
+      lock.withLock { lifecycle = value }
+    }
+  }
+
   public actor ClosedEngineHelperServer {
 
     private let workingDirectory: URL
@@ -168,6 +386,7 @@
     /// Erase to free space reads the disk with container facts, as inspection does.
     private let removalCollect: @Sendable () throws -> NativeCollectedDisk
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
+    private let sessionAdminValidator: @Sendable (Data) -> Bool
     private let espDisks: any InstallConfESPDiskOperating
     private let selfUninstaller: any HelperSelfUninstalling
     private let retirementCollect:
@@ -175,6 +394,9 @@
     /// Jobs and replacement share this state; see `HelperWorkState`.
     nonisolated let work: HelperWorkState
     nonisolated let jobs: InstallerJobRegistry
+    private nonisolated let lifecycleBox = HelperSessionLifecycleBox()
+    /// Session lifecycle attached to this server, if configured.
+    public nonisolated var sessionLifecycle: HelperSessionLifecycle? { lifecycleBox.current }
     /// Set once a completed operation starts retiring the helper. A retiring
     /// helper answers pings with no, so the app treats it as gone, and the
     /// replacement gate already refuses new work.
@@ -182,7 +404,8 @@
     private nonisolated let retirement = HelperRetirementFlag()
     private var completedInstallPlan: CompletedEngineInstallPlan?
     private var installConfConsumed = false
-    private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
+    private var recoveryAccountTargets:
+      [String: (CompletedRecoveryInstallation, Date, RecoveryAccountRecord?)] = [:]
     private var removalPlan: (ticket: AuroraRemovalTicket, plan: AuroraRemovalPlan, expires: Date)?
 
     public init(
@@ -205,6 +428,7 @@
         try NativeDiskCollector().collect(host: AppleSiliconHostInspector().inspect())
       }
       removalAdminValidator = requireRemovalAdministrator
+      sessionAdminValidator = SessionAuthorization.verifyAdmin(externalForm:)
       espDisks = DiskutilInstallConfESPOperator()
       retirementCollect = { try NativeAPFSStartJournalRetirement.LiveDiskFacts.live() }
     }
@@ -217,6 +441,8 @@
         throw RemovalFailure(message: RemovalText.eraseUnreadable)
       },
       removalAdminValidator: @escaping @Sendable (MachineOwnerAuthorization) throws -> Void,
+      sessionAdminValidator: @escaping @Sendable (Data) -> Bool =
+        SessionAuthorization.verifyAdmin(externalForm:),
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
       work: HelperWorkState = HelperWorkState(),
@@ -240,8 +466,14 @@
       self.removalDisks = removalDisks
       self.removalCollect = removalCollect
       self.removalAdminValidator = removalAdminValidator
+      self.sessionAdminValidator = sessionAdminValidator
       self.espDisks = espDisks
       self.retirementCollect = retirementCollect
+    }
+
+    public nonisolated func attachSessionLifecycle(_ lifecycle: HelperSessionLifecycle) {
+      lifecycleBox.set(lifecycle)
+      work.attach(lifecycle)
     }
 
     /// Run once when the helper starts, before it accepts a connection:
@@ -249,6 +481,14 @@
     /// removed. Each holds a full payload.
     public nonisolated func removeUnusedImports() {
       jobs.removeUnusedPackages()
+    }
+
+    private func rememberInspection(
+      _ completed: CompletedRecoveryInstallation, record: RecoveryAccountRecord?, ticket: String
+    ) {
+      let now = Date()
+      recoveryAccountTargets = recoveryAccountTargets.filter { $0.value.1 > now }
+      recoveryAccountTargets[ticket] = (completed, now.addingTimeInterval(1800), record)
     }
 
     nonisolated func retireUnmutatedAPFSStartJournal(
@@ -276,6 +516,58 @@
       selfUninstaller.uninstallAfterRemoval()
     }
 
+    /// Retires the helper when configured to self-uninstall and no session,
+    /// installation job, or privileged operation is active. Returns true when
+    /// retirement has started (or was already underway).
+    @discardableResult
+    public func retireIfIdle() -> Bool {
+      guard selfUninstaller.shouldRetire else { return false }
+      guard !isRetiring else { return true }
+      let lifecycle = lifecycleBox.current
+      if let lifecycle {
+        guard lifecycle.tryBeginRetirement() else { return false }
+      }
+      var retired = false
+      defer {
+        if !retired { lifecycle?.cancelRetirement() }
+      }
+      guard !jobs.hasUnfinishedWork else { return false }
+      let token = UUID().uuidString
+      guard work.beginReplacement(token: token) else { return false }
+      guard !jobs.hasUnfinishedWork else {
+        work.cancelReplacement(token: token)
+        return false
+      }
+      retirement.set()
+      retired = true
+      selfUninstaller.uninstallAfterRemoval()
+      return true
+    }
+
+    /// Reads the durable removal journal phase (`"complete"`, `"stopped"`, or
+    /// empty when absent) for connection-loss recovery while the helper stays
+    /// alive across operations.
+    public nonisolated func removalStatus(ticketID: UUID) -> String {
+      let url = workingDirectory.appendingPathComponent(
+        "removal-\(ticketID.uuidString).json")
+      let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard fd >= 0 else { return "" }
+      defer { Darwin.close(fd) }
+      var status = stat()
+      guard fstat(fd, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_uid == geteuid(),
+        status.st_nlink == 1,
+        status.st_size > 0, status.st_size <= 1_048_576,
+        let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+          .read(upToCount: 1_048_576),
+        let journal = try? JSONDecoder().decode(RemovalJournalPhase.self, from: data)
+      else {
+        return ""
+      }
+      return journal.phase
+    }
+
     public func recoveryAccount(
       action: String, ticket: String, username: String, password: Data,
       recoveryTemplate: Data
@@ -300,14 +592,15 @@
           }).value
         else { return RecoveryAccountReply() }
         let id = UUID().uuidString
-        recoveryAccountTargets = recoveryAccountTargets.filter { $0.value.1 > Date() }
-        recoveryAccountTargets[id] = (completed, Date().addingTimeInterval(1800))
         let record = try await Task.detached {
-          try RecoveryAccountInstaller.inspect(completed.target)
+          let owner = try RecoveryAccountInstaller.unfinishedAccount(completed.target)
+          await self.rememberInspection(completed, record: owner, ticket: id)
+          return owner
         }.value
-        return RecoveryAccountReply(ticket: id, target: completed.target, record: record)
+        return RecoveryAccountReply(
+          ticket: id, target: completed.target, record: record, jobBinding: completed.binding)
       }
-      guard let (approved, expiry) = recoveryAccountTargets[ticket], expiry > Date(),
+      guard let (approved, expiry, approvedOwner) = recoveryAccountTargets[ticket], expiry > Date(),
         let observed = try await Task.detached(operation: {
           try RecoveryAccountHandoff.discover(in: directory, binding: approved.binding)
         }).value,
@@ -335,7 +628,7 @@
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
           try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
-          return try RecoveryAccountInstaller.inspect(observed.target)
+          return try RecoveryAccountInstaller.unfinishedAccount(observed.target)
         }
         if action == "prepare" {
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
@@ -343,10 +636,20 @@
           return try RecoveryAccountInstaller.prepare(
             observed.target, username: username, password: password)
         }
-        return try RecoveryAccountInstaller.finalize(observed.target, password: password)
+        guard let approvedOwner, approvedOwner.target == observed.target,
+          try RecoveryAccountHandoff.discover(in: directory) == observed
+        else {
+          throw AccountSetupFailure("Check the recovery user for this installation again.")
+        }
+        return try RecoveryAccountInstaller.finishOwnedAccount(approvedOwner, password: password)
       }.value
-      recoveryAccountTargets[ticket] = (observed, Date().addingTimeInterval(1800))
+      recoveryAccountTargets[ticket] = (observed, Date().addingTimeInterval(1800), nil)
       return RecoveryAccountReply(ticket: ticket, target: observed.target, record: record)
+    }
+
+    private enum RemovalApproval: Sendable {
+      case machineOwner(MachineOwnerAuthorization)
+      case sessionAuthorization(Data)
     }
 
     /// - Parameter erasing: Erase on the Partitions screen: the chosen row's
@@ -356,6 +659,44 @@
       ticketID: UUID?, confirmation: String, authorization: MachineOwnerAuthorization?,
       erasing: String? = nil
     ) async throws -> AuroraRemovalReply {
+      try await performRemoval(
+        ticketID: ticketID, confirmation: confirmation,
+        approval: authorization.map(RemovalApproval.machineOwner), erasing: erasing)
+    }
+
+    /// Executes an approved removal or erase ticket authorized by a macOS
+    /// `AuthorizationExternalForm` verified against `securityd`. Refuses any
+    /// plan that requires changing the startup disk (`bless --setBoot`), which
+    /// requires local owner credentials.
+    public func removalAuthorized(
+      ticketID: UUID, confirmation: String, authorizationExternalForm: Data,
+      erasing: String? = nil
+    ) async throws -> AuroraRemovalReply {
+      try await performRemoval(
+        ticketID: ticketID, confirmation: confirmation,
+        approval: .sessionAuthorization(authorizationExternalForm), erasing: erasing)
+    }
+
+    /// Plans giving the free space directly after macOS back to it, also when
+    /// other systems follow. Read-only: the ticket is executed like removal's,
+    /// with its own phrase and approval, and has nothing it could delete.
+    public func freeSpaceReview() async throws -> AuroraRemovalReply {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      try work.beginJob()
+      defer { work.endJob() }
+      try requireNoInterruptedRemoval()
+      let disks = removalDisks
+      removalPlan = nil
+      let plan = try await Task.detached { try AuroraRemovalPlan(returningSpaceOn: disks) }.value
+      let ticket = plan.ticket(id: UUID())
+      removalPlan = (ticket, plan, Date().addingTimeInterval(300))
+      return AuroraRemovalReply(ticket: ticket, message: plan.summary)
+    }
+
+    private func performRemoval(
+      ticketID: UUID?, confirmation: String, approval: RemovalApproval?,
+      erasing: String?
+    ) async throws -> AuroraRemovalReply {
       guard !isRetiring else { throw ClosedEngineHelperError.retiring }
       try work.beginJob()
       defer { work.endJob() }
@@ -363,6 +704,7 @@
       let disks = removalDisks
       let collect = removalCollect
       let validateAdministrator = removalAdminValidator
+      let validateSessionAdmin = sessionAdminValidator
       // A partial fresh install is removed only on its own journal's proof.
       let journals = NativeRemovalInstallJournals(
         workingDirectory: workingDirectory, owner: geteuid())
@@ -380,7 +722,7 @@
       }
       // A ticket is used only by the request that asked for its kind: an
       // erase ticket never runs as removal, nor removal as an erase.
-      guard let authorization, let approved = removalPlan,
+      guard let approval, let approved = removalPlan,
         approved.ticket.id == ticketID, approved.expires > Date(),
         confirmation == approved.ticket.confirmation,
         approved.plan.erased?.anchor == erasing?.uppercased()
@@ -399,12 +741,27 @@
       let reply = await Task.detached {
         var phase = "checking"
         do {
-          do { try validator.validate(authorization) } catch {
-            throw RemovalFailure(message: "The macOS account or password was not accepted.")
+          let ownerAuthorization: MachineOwnerAuthorization?
+          switch approval {
+          case .machineOwner(let authorization):
+            do { try validator.validate(authorization) } catch {
+              throw RemovalFailure(message: "The macOS account or password was not accepted.")
+            }
+            try validateAdministrator(authorization)
+            ownerAuthorization = authorization
+          case .sessionAuthorization(let externalForm):
+            guard approved.plan.startup == nil else {
+              throw RemovalFailure(
+                message: "Setting the startup disk needs a macOS administrator account.")
+            }
+            guard validateSessionAdmin(externalForm) else {
+              throw RemovalFailure(
+                message: "Administrator authorization was not accepted or has expired.")
+            }
+            ownerAuthorization = nil
           }
-          try validateAdministrator(authorization)
           let executor = AuroraRemovalExecutor(disks: disks, journals: journals, collect: collect)
-          try executor.execute(approved.plan, authorization: authorization) { next in
+          try executor.execute(approved.plan, authorization: ownerAuthorization) { next in
             // The private journal is durable before each mutation, without credentials.
             let journal = RemovalJournal(plan: approved.plan, phase: next)
             try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
@@ -425,7 +782,7 @@
           var message: String
           if let erased = approved.plan.erased {
             message =
-              "“\(erased.name)” was erased. Its space is now \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
+              "“\(erased.name)” was erased. macOS wasn’t resized."
           } else {
             message =
               name.map {
@@ -437,6 +794,9 @@
               try retireExecutionJournals(
                 in: workingDirectory, removal: approved.ticket.id,
                 overlapping: erased.extent(of: approved.plan.members))
+            } else if let returned = approved.plan.returnedExtent {
+              try retireExecutionJournals(
+                in: workingDirectory, removal: approved.ticket.id, overlapping: returned)
             } else {
               try retireExecutionJournals(in: workingDirectory, removal: approved.ticket.id)
             }
@@ -484,9 +844,23 @@
           return AuroraRemovalReply(requiresReview: phase != "checking", message: message)
         }
       }.value
-      // The installer stays usable after erasing Linux. Keep its administrator
-      // process and completed journal so the same app can install again.
-      return reply
+      guard reply.completed, approved.plan.kind == .eraseToFreeSpace else { return reply }
+      // The old approval has been consumed. A second, read-only scan may
+      // offer growth, but a refusal must never turn a finished erase into
+      // a failed one or make a different gap eligible.
+      do {
+        let growth = try await Task.detached {
+          try AuroraRemovalPlan(returningSpaceOn: disks, after: approved.plan)
+        }.value
+        let ticket = growth.ticket(id: UUID())
+        removalPlan = (ticket, growth, Date().addingTimeInterval(300))
+        return AuroraRemovalReply(completed: true, spaceReview: ticket, message: reply.message)
+      } catch {
+        let reason =
+          (error as? PostEraseSpaceRefusal)?.message
+          ?? "The installer couldn’t verify the new disk layout or the APFS size limit. Check the partitions again before using the space."
+        return AuroraRemovalReply(completed: true, message: reply.message + " " + reason)
+      }
     }
 
     private func requireNoInterruptedRemoval() throws {
@@ -837,13 +1211,15 @@
   }
 
   public final class ClosedEngineXPCServiceEndpoint:
-    NSObject, ClosedEngineXPCService
+    NSObject, ClosedEngineXPCService, @unchecked Sendable
   {
     private let server: ClosedEngineHelperServer
     private let version: String
     private let retirement: PackageInstalledAppRetirement
     private let mayRetirePackageApps: Bool
     private let initiatingUID: UInt32?
+    private let sessionLifecycle: HelperSessionLifecycle?
+    private let sessionID = UUID()
 
     /// - Parameter version: the helper's build version, or empty when it
     ///   carries none.
@@ -857,13 +1233,19 @@
       server: ClosedEngineHelperServer, version: String = "",
       retirement: PackageInstalledAppRetirement = PackageInstalledAppRetirement(),
       mayRetirePackageApps: Bool = ClosedEngineXPCServiceEndpoint.installedBySMJobBless(),
-      initiatingUID: UInt32? = nil
+      initiatingUID: UInt32? = nil,
+      sessionLifecycle: HelperSessionLifecycle? = nil
     ) {
       self.server = server
       self.version = version
       self.retirement = retirement
       self.mayRetirePackageApps = mayRetirePackageApps
       self.initiatingUID = initiatingUID
+      self.sessionLifecycle = sessionLifecycle ?? server.sessionLifecycle
+    }
+
+    func handleConnectionInvalidated() {
+      sessionLifecycle?.unregister(session: sessionID, scheduleGrace: true)
     }
 
     public static func runsFromPrivilegedHelperTools(
@@ -898,6 +1280,35 @@
       reply(server.isRetiring ? "" : version)
     }
 
+    public func holdSession(reply: @escaping @Sendable (Bool) -> Void) {
+      guard !server.isRetiring else {
+        reply(false)
+        return
+      }
+      if let sessionLifecycle {
+        reply(sessionLifecycle.register(session: sessionID))
+        return
+      }
+      reply(true)
+    }
+
+    public func retireIfIdle(reply: @escaping @Sendable (Bool) -> Void) {
+      sessionLifecycle?.unregister(session: sessionID, scheduleGrace: false)
+      let server = server
+      Task {
+        let retired = await server.retireIfIdle()
+        reply(retired)
+      }
+    }
+
+    public func removalStatus(ticket: String, reply: @escaping @Sendable (String) -> Void) {
+      guard let ticketID = UUID(uuidString: ticket) else {
+        reply("")
+        return
+      }
+      reply(server.removalStatus(ticketID: ticketID))
+    }
+
     public func recoveryAccount(
       action: String, ticket: String, username: String, password: Data,
       recoveryTemplate: Data,
@@ -930,7 +1341,12 @@
     public func prepareForReplacement(
       token: String, reply: @escaping @Sendable (Bool) -> Void
     ) {
-      reply(!token.isEmpty && server.work.beginReplacement(token: token))
+      guard UUID(uuidString: token) != nil, server.work.beginReplacement(token: token) else {
+        reply(false)
+        return
+      }
+      server.work.watchReplacement(token: token)
+      reply(true)
     }
 
     public func cancelReplacement(token: String, reply: @escaping @Sendable () -> Void) {
@@ -961,6 +1377,21 @@
         password: password, reply: reply)
     }
 
+    public func freeSpaceReview(reply: @escaping @Sendable (Data?, NSError?) -> Void) {
+      sessionLifecycle?.noteActivity()
+      let server = server
+      Task {
+        do {
+          reply(try JSONEncoder().encode(try await server.freeSpaceReview()), nil)
+        } catch {
+          let message =
+            (error as? RemovalFailure)?.message
+            ?? "The helper could not read the free space. Make sure no installation is running. Nothing was changed."
+          reply(try? JSONEncoder().encode(AuroraRemovalReply(message: message)), nil)
+        }
+      }
+    }
+
     public func erase(
       partition: String, ticket: String, confirmation: String, machineOwner: String,
       password: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void
@@ -975,10 +1406,34 @@
         machineOwner: machineOwner, password: password, reply: reply)
     }
 
+    public func removalAuthorized(
+      ticket: String, confirmation: String, authorizationExternalForm: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      removalAuthorized(
+        erasing: nil, ticket: ticket, confirmation: confirmation,
+        authorizationExternalForm: authorizationExternalForm, reply: reply)
+    }
+
+    public func eraseAuthorized(
+      partition: String, ticket: String, confirmation: String, authorizationExternalForm: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      guard let uuid = UUID(uuidString: partition) else {
+        let message = RemovalText.eraseTargetGone
+        reply(try? JSONEncoder().encode(AuroraRemovalReply(message: message)), nil)
+        return
+      }
+      removalAuthorized(
+        erasing: uuid.uuidString, ticket: ticket, confirmation: confirmation,
+        authorizationExternalForm: authorizationExternalForm, reply: reply)
+    }
+
     private func removal(
       erasing: String?, ticket: String, confirmation: String, machineOwner: String,
       password: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void
     ) {
+      sessionLifecycle?.noteActivity()
       let server = server
       Task {
         do {
@@ -992,7 +1447,30 @@
             ticketID: UUID(uuidString: ticket), confirmation: confirmation,
             authorization: authorization, erasing: erasing)
           reply(try JSONEncoder().encode(result), nil)
-          if result.completed { await server.retireAfterCompletion() }
+        } catch {
+          let message =
+            (error as? RemovalFailure)?.message
+            ?? "The helper could not prepare removal. Make sure this version of the app and its helper are installed and no installation is running."
+          reply(try? JSONEncoder().encode(AuroraRemovalReply(message: message)), nil)
+        }
+      }
+    }
+
+    private func removalAuthorized(
+      erasing: String?, ticket: String, confirmation: String, authorizationExternalForm: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      sessionLifecycle?.noteActivity()
+      let server = server
+      Task {
+        do {
+          guard let ticketID = UUID(uuidString: ticket), confirmation.utf8.count <= 256 else {
+            throw ClosedEngineHelperError.invalidOperation
+          }
+          let result = try await server.removalAuthorized(
+            ticketID: ticketID, confirmation: confirmation,
+            authorizationExternalForm: authorizationExternalForm, erasing: erasing)
+          reply(try JSONEncoder().encode(result), nil)
         } catch {
           let message =
             (error as? RemovalFailure)?.message
@@ -1093,6 +1571,7 @@
     }
 
     public func jobStatus(request: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void) {
+      sessionLifecycle?.noteActivity()
       do {
         guard let initiatingUID, request.count <= 65_536 else {
           throw InstallerJobError.invalidRequest
@@ -1100,9 +1579,9 @@
         let request = try JSONDecoder().decode(InstallerJobStatusRequest.self, from: request)
         let snapshot = try server.jobs.status(request, initiatingUID: initiatingUID)
         reply(try JSONEncoder().encode(snapshot), nil)
-        if snapshot.endsHelperWork {
+        if snapshot.endsHelperWork, sessionLifecycle?.hasActiveSessions != true {
           let server = server
-          Task { await server.retireAfterCompletion() }
+          Task { _ = await server.retireIfIdle() }
         }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))
@@ -1322,8 +1801,13 @@
       connection.exportedInterface = NSXPCInterface(
         with: ClosedEngineXPCService.self
       )
-      connection.exportedObject = ClosedEngineXPCServiceEndpoint(
-        server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier)
+      let endpoint = ClosedEngineXPCServiceEndpoint(
+        server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier,
+        sessionLifecycle: server.sessionLifecycle)
+      connection.exportedObject = endpoint
+      connection.invalidationHandler = {
+        endpoint.handleConnectionInvalidated()
+      }
       connection.activate()
       return true
     }

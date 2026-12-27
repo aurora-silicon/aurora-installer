@@ -35,6 +35,10 @@
       "There’s free space to install into. You don’t need to erase anything or shrink macOS."
     public static let partitionsFreeSpace = "Free space"
     public static let partitionsFreeSpaceTooSmall = "too small to install into"
+    public static let returnSpaceButton = "Give to macOS…"
+    public static let returnSpaceHelp =
+      "Make macOS bigger by this free space. Nothing is deleted, and other systems stay as they are."
+    public static let returnSpaceChecking = "Checking the free space after macOS…"
     public static let partitionsAddHeading = "Where to install"
     public static let partitionsNoRoomTitle = "No room for another installation"
     /// Linux this app didn't install: by hand, with another installer, or
@@ -161,6 +165,23 @@
     public static let authorizeTitle =
       "Approve installation"
     public static let authorizeRetryTitle = "Approve the Recovery step"
+    public static func authorizeDescription(_ context: CredentialSheetContext) -> String {
+      let purpose: String
+      switch context.kind {
+      case .install:
+        purpose =
+          "Use your macOS administrator password to approve the disk changes and final setup."
+      case .updateBootLoader:
+        purpose =
+          "Use your macOS administrator password to prepare the boot loader and select the startup disk."
+      case .retryRecoveryAuthorization:
+        purpose = "Use your macOS administrator password to retry the Recovery step."
+      }
+      // The Login Items notice already explains the separate approval.
+      if context.helperSwitchedOff { return purpose }
+      return purpose + " macOS may ask separately for permission to start the installation service."
+    }
+
     public static let authorizeUsernameLabel = "User name"
     public static let authorizeChecking = "Checking your macOS account…"
     public static let authorizePasswordLabel = "Password"
@@ -168,12 +189,12 @@
     public static let authorizeRejected =
       "The user name or password was incorrect."
     public static let authorizeHelperCancelled =
-      "The installation service wasn’t set up. The disk wasn’t changed. Try again and approve the macOS password prompt."
+      "The installation service didn’t start. The disk wasn’t changed. Try again and approve the request from macOS."
     public static let authorizeHelperSwitchedOff =
-      "The installation service is off in Login Items. Enter your password to turn it on, or turn it on in Login Items and try again."
+      "The installation service is off in Login Items. Approve the macOS dialog to turn it on, or turn it on in Login Items and try again."
     /// Shown on the sheet when the person switched the helper off.
     public static let authorizeHelperSwitchedOffNotice =
-      "The installation service is off in Login Items, and the installer needs it to change the disk. Your password turns it back on. It’s removed with Aurora."
+      "The installation service is off in Login Items, and the installer needs it to change the disk. macOS will ask for approval to turn it back on."
     public static let authorizeTurnOnAndInstall = "Turn on and install"
     public static let authorizeTurnOnAndRetry = "Turn on and continue"
     public static let openLoginItems = "Open Login Items"
@@ -193,9 +214,9 @@
     public static let helperBeingReplacedHeadline = "The installation service is being updated"
     public static let helperBeingReplacedDetail =
       "Another copy of the installer is updating the service. The disk wasn’t changed. Try again in a moment."
-    public static let helperRetiringHeadline = "The installation service was removed a moment ago"
+    public static let helperRetiringHeadline = "The installation service is closing"
     public static let helperRetiringDetail =
-      "Aurora was removed, and its installation service is removing itself. The disk wasn’t changed. Try again in a moment. Your password sets the service up again."
+      "The previous session is ending. The disk wasn’t changed. Try again in a moment."
     public static let authorizeNotAdministrator =
       "This account isn’t an administrator. Use a macOS administrator account."
     public static let authorizeHelperBusy =
@@ -1071,8 +1092,6 @@
     }
 
     public static let startHelperToResumeAction = "Start helper"
-    public static let authorizeStartHelperTitle = "Start the installer helper"
-    public static let authorizeTurnOnAndStartHelper = "Turn on and continue"
 
     /// Shown when a saved installation exists after a reboot (or after the
     /// helper was turned off in Login Items) and this build can start the
@@ -1087,7 +1106,7 @@
           : "Your saved installation is safe. After a restart, macOS stops the session helper until you start it again.",
         remedy: switchedOff
           ? "Choose \(startHelperToResumeAction) to turn the helper back on and check your saved installation."
-          : "Choose \(startHelperToResumeAction) and enter your macOS administrator password to check your saved installation."
+          : "Choose \(startHelperToResumeAction) and approve the macOS dialog to check your saved installation."
       )
     }
 

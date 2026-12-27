@@ -186,9 +186,14 @@
         removalDisks: UnusedRemovalDisks(), removalAdminValidator: { _ in },
         work: work)
       let endpoint = ClosedEngineXPCServiceEndpoint(server: server)
+      let token = UUID().uuidString
+      let malformed = await withCheckedContinuation { c in
+        endpoint.prepareForReplacement(token: "invalid") { c.resume(returning: $0) }
+      }
+      XCTAssertFalse(malformed)
       func prepare() async -> Bool {
         await withCheckedContinuation { c in
-          endpoint.prepareForReplacement(token: "A") { c.resume(returning: $0) }
+          endpoint.prepareForReplacement(token: token) { c.resume(returning: $0) }
         }
       }
       try work.beginJob()
@@ -203,7 +208,7 @@
       } catch let error as ClosedEngineHelperError {
         XCTAssertEqual(error, .beingReplaced)
       }
-      await withCheckedContinuation { c in endpoint.cancelReplacement(token: "A") { c.resume() } }
+      await withCheckedContinuation { c in endpoint.cancelReplacement(token: token) { c.resume() } }
       XCTAssertNoThrow(try work.beginJob())
     }
 
@@ -1069,7 +1074,7 @@
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 { 0 }
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws {}
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {}
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {}
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws {}
   }
 
   private final class RecordingESPDisks: InstallConfESPDiskOperating, @unchecked Sendable {

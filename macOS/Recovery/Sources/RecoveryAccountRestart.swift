@@ -3,6 +3,24 @@ import Foundation
 /// Deferring the separate account never marks its ownership as completed.
 /// Keep the normal Recovery resume path available after the restart.
 enum RecoveryAccountRestart {
+  /// An explicit, authenticated attempt supersedes an earlier Skip. Otherwise
+  /// the macOS helper will skip this installation even after Startup Disk
+  /// grants ownership. Only the finalizer can mark the account complete.
+  static func resume(
+    phase: String, receipt: [String: Any], persist: ([String: Any]) throws -> Void
+  ) throws {
+    guard phase == "prepared" || phase == "awaiting-ownership" else { return }
+    guard receipt["status"] as? String == "installed",
+      receipt["recoveryAccountRequired"] as? Bool == true
+    else {
+      throw RecoveryFailure(message: "Couldn’t verify the recovery account setup request.")
+    }
+    guard receipt["recoveryAccountDeferred"] as? Bool == true else { return }
+    var resumed = receipt
+    resumed["recoveryAccountDeferred"] = false
+    try persist(resumed)
+  }
+
   static func perform(
     receipt: [String: Any], hasPendingInstallation: Bool,
     isTargetDefault: () throws -> Bool,

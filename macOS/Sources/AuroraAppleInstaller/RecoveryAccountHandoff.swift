@@ -9,15 +9,103 @@
     public let target: RecoveryAccountTarget?
     public let record: RecoveryAccountRecord?
     public let message: String?
+    /// The completed journal identity, never the short-lived XPC ticket.
+    public let jobBinding: String?
+
+    public var reminder: RecoveryReminder? {
+      guard let jobBinding, let target, let ticket, !ticket.isEmpty, message == nil,
+        (try? target.validate()) != nil, let volume = UUID(uuidString: target.systemUUID)
+      else { return nil }
+      let reminder = RecoveryReminder(jobBinding: jobBinding, systemVolume: volume)
+      return reminder.valid ? reminder : nil
+    }
 
     public init(
       ticket: String? = nil, target: RecoveryAccountTarget? = nil,
-      record: RecoveryAccountRecord? = nil, message: String? = nil
+      record: RecoveryAccountRecord? = nil, message: String? = nil, jobBinding: String? = nil
     ) {
       self.ticket = ticket
       self.target = target
       self.record = record
       self.message = message
+      self.jobBinding = jobBinding
+    }
+  }
+
+  /// An untrusted display hint. Never send either field to the helper.
+  public struct RecoveryReminder: Codable, Equatable, Sendable {
+    let jobBinding: String
+    let systemVolume: UUID
+
+    // This observation belongs to this launch only, never the saved record.
+    enum CodingKeys: String, CodingKey { case jobBinding, systemVolume }
+    enum Status: Sendable { case waiting, disabled, missing, unknown }
+    var observedStatus: Status = .unknown
+    public var launcherActive: Bool { observedStatus == .waiting }
+    // Enrollment can disable the launcher before account setup finishes.
+    // Keep a manual check available until the helper verifies completion.
+    public var manualCheckOnly: Bool { observedStatus == .disabled }
+
+    public func identifiesSameInstallation(as other: RecoveryReminder) -> Bool {
+      other.jobBinding == jobBinding && other.systemVolume == systemVolume
+    }
+
+    public func matches(_ reply: RecoveryAccountReply) -> Bool {
+      guard let fresh = reply.reminder else { return false }
+      return identifiesSameInstallation(as: fresh)
+    }
+
+    var valid: Bool {
+      jobBinding.utf8.count == 64
+        && jobBinding.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Read-only. Never mount a volume to decide whether to offer Continue.
+    /// A failed inventory is not proof that the volume was erased.
+    func status() throws -> Status {
+      let bytes = try AccountNativeCommand.checked(
+        "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+      guard try Self.containsSystemVolume(systemVolume, in: bytes) else { return .missing }
+      guard let info = try? AccountNativeCommand.disk(systemVolume.uuidString),
+        let identity = info["VolumeUUID"] as? String, UUID(uuidString: identity) == systemVolume,
+        let mount = info["MountPoint"] as? String, mount.hasPrefix("/")
+      else { return .unknown }
+      return Self.launcherStatus(at: URL(fileURLWithPath: mount, isDirectory: true))
+    }
+
+    /// Recovery's receipt is root-only. Check only the names at the volume
+    /// root. An unmounted volume or an unreadable directory proves nothing.
+    static func launcherStatus(at system: URL?) -> Status {
+      guard let system,
+        let names = try? FileManager.default.contentsOfDirectory(atPath: system.path)
+      else { return .unknown }
+      if names.contains(".IAPhysicalMedia") { return .waiting }
+      return names.contains("IAPhysicalMedia-disabled.plist") ? .disabled : .unknown
+    }
+
+    static func containsSystemVolume(_ id: UUID, in bytes: Data) throws -> Bool {
+      guard
+        let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+          as? [String: Any], let containers = plist["Containers"] as? [[String: Any]],
+        !containers.isEmpty
+      else { throw InstallerJobError.unavailable }
+      for container in containers {
+        guard let volumes = container["Volumes"] as? [[String: Any]] else {
+          throw InstallerJobError.unavailable
+        }
+        for volume in volumes {
+          guard let uuid = volume["APFSVolumeUUID"] as? String,
+            let identity = UUID(uuidString: uuid)
+          else { throw InstallerJobError.unavailable }
+          if identity == id {
+            guard let roles = volume["Roles"] as? [String] else {
+              throw InstallerJobError.unavailable
+            }
+            return roles.contains("System")
+          }
+        }
+      }
+      return false
     }
   }
 
@@ -450,13 +538,20 @@
               espUUID: identity.esp))
         }
       }
+      return try uniqueInstallation(found)
+    }
+
+    static func uniqueInstallation(_ found: [CompletedRecoveryInstallation]) throws
+      -> CompletedRecoveryInstallation?
+    {
       // Historical completed journals may name the same still-live target.
-      let identities = Set(found.map { $0.target.systemUUID + ":" + $0.espUUID })
-      guard identities.count <= 1 else {
+      guard let first = found.first else { return nil }
+      guard found.allSatisfy({ $0.target == first.target && $0.espUUID == first.espUUID }) else {
         throw AccountSetupFailure(
-          "Choose which completed installation should receive a recovery account.")
+          "More than one installation needs attention. Open Recovery for the installation you want to finish."
+        )
       }
-      return found.first
+      return first
     }
 
     /// An installed receipt can precede account finalization in paired Recovery.

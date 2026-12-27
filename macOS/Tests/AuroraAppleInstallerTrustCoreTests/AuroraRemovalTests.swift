@@ -253,7 +253,7 @@
       disk.limitOverride = 461_584_287_744
       assertRefusal(
         disk,
-        "32.8 GB directly after macOS is unallocated, but macOS reports it can only grow to 461.6 GB. Nothing was changed."
+        "APFS won’t let macOS grow right now. Nothing was changed."
       )
     }
 
@@ -341,8 +341,126 @@
         ])
       assertRefusal(
         FakeRemovalDisk(snapshot, install: nil),
-        "Found disk0s3 (EFI partition, “EFI - ASAHI”, 524.3 MB); disk0s4 (Linux partition, 29.8 GB) without a startup container. This looks like a partly removed installation and needs a manual check. Nothing was changed."
+        "Found disk0s3 (EFI partition, “EFI - ASAHI”, 524.3 MB); disk0s4 (Linux partition, 29.8 GB) without a startup container. This looks like a partly removed installation and needs a manual check. The 2.5 GB free directly after macOS can still go back to it: choose Give to macOS… next to that free space. Nothing was changed."
       )
+    }
+
+    /// Free space after macOS, then two installations and Windows' data
+    /// partition: nothing removal would touch.
+    private func spaceBeforeSeveral(_ free: UInt64 = 50_000_000_000) -> RemovalSnapshot {
+      F.snapshot(
+        macOSSize: 300_000_000_000,
+        [
+          .free(free),
+          .part(F.alarmInstall.stub, "Apple_APFS", 2_499_805_184),
+          .part(F.alarmInstall.esp, "EFI", 524_288_000, name: "EFI - ASAHI"),
+          .part(F.alarmInstall.linux[0], "Linux Filesystem", 29_776_412_672),
+          .free(20_000_000_000),
+          .part(F.uefiInstall.stub, "Apple_APFS", 2_499_805_184),
+          .part(F.uefiInstall.esp, "EFI", 500_170_752, name: "EFI - UEFI"),
+          .part(F.id(43), "Microsoft Basic Data", 1_000_000_000, name: "BOOTCAMP"),
+        ], installs: [F.alarmInstall, F.uefiInstall])
+    }
+
+    func testSpaceReturnsToMacOSWithSeveralSystemsAfterIt() throws {
+      let disk = FakeRemovalDisk(spaceBeforeSeveral(), install: nil)
+      let before = disk.state
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      XCTAssertEqual(plan.kind, .freeSpace)
+      XCTAssertTrue(plan.members.isEmpty)
+      XCTAssertEqual(plan.reclaimBytes, 50_000_000_000)
+      XCTAssertEqual(
+        plan.summary,
+        "50.0 GB directly after macOS is free. macOS can take it back. Nothing is deleted.")
+      let ticket = plan.ticket(id: UUID())
+      XCTAssertTrue(ticket.deletions.isEmpty)
+      XCTAssertNil(ticket.startupDisk)
+      XCTAssertEqual(ticket.confirmation, "return free space to macos")
+      XCTAssertEqual(ticket.kept.last?.title, "6 other partitions")
+      XCTAssertEqual(
+        ticket.notes.last,
+        "macOS grows only up to disk0s3. Every partition from there on stays as it is.")
+      try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in }
+      XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
+      XCTAssertEqual(disk.state.partitions[1].end, before.partitions[2].offset)
+      XCTAssertEqual(
+        Array(disk.state.partitions.dropFirst(2)), Array(before.partitions.dropFirst(2)))
+      XCTAssertEqual(disk.state.containers, before.containers)
+    }
+
+    func testSpaceReturnNeverErasesASingleInstallationBehindIt() throws {
+      let snapshot = F.snapshot(
+        macOSSize: 400_000_000_000,
+        [
+          .free(20_000_000_000),
+          .part(F.alarmInstall.stub, "Apple_APFS", 2_499_805_184),
+          .part(F.alarmInstall.esp, "EFI", 524_288_000, name: "EFI - ASAHI"),
+          .part(F.alarmInstall.linux[0], "Linux Filesystem", 29_776_412_672),
+        ], installs: [F.alarmInstall])
+      let disk = FakeRemovalDisk(snapshot, install: F.alarmInstall)
+      XCTAssertEqual(try AuroraRemovalPlan(disks: disk).kind, .installation)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      XCTAssertEqual(plan.kind, .freeSpace)
+      try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in }
+      XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
+    }
+
+    func testSpaceReturnRefusesASmallGapAndADiskThatChanged() throws {
+      XCTAssertThrowsError(
+        try AuroraRemovalPlan(
+          returningSpaceOn: FakeRemovalDisk(spaceBeforeSeveral(16_777_216), install: nil))
+      ) {
+        XCTAssertEqual(
+          ($0 as? RemovalFailure)?.message,
+          "The 16.8 MB free directly after macOS is too small to give back. The disk wasn’t changed."
+        )
+      }
+      let disk = FakeRemovalDisk(spaceBeforeSeveral(), install: nil)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      disk.state.partitions.removeLast(2)
+      XCTAssertThrowsError(try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in })
+      XCTAssertEqual(disk.operations, [])
+    }
+
+    func testGrowthChecksTheNextPartitionAgainAfterReadingTheLimit() throws {
+      let disk = FakeRemovalDisk(spaceBeforeSeveral(), install: nil)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      disk.duringLimit = { $0.state.partitions.remove(at: 2) }
+      var journal = [String]()
+      XCTAssertThrowsError(
+        try AuroraRemovalExecutor(disks: disk).execute(plan) { journal.append($0) })
+      XCTAssertTrue(journal.isEmpty)
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
+    func testServerReturnsSpaceAndKeepsTheOtherSystemsJournals() async throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let disk = FakeRemovalDisk(spaceBeforeSeveral(), install: nil)
+      let parts = disk.state.partitions
+      let journals = root.appendingPathComponent("execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(at: journals, withIntermediateDirectories: false)
+      func plan(_ name: String, offset: UInt64, length: UInt64) throws {
+        let line: [String: Any] = [
+          "type": "plan", "payload": ["offset_bytes": offset, "length_bytes": length],
+        ]
+        try JSONSerialization.data(withJSONObject: line).write(
+          to: journals.appendingPathComponent(name))
+      }
+      try plan("gone.jsonl", offset: parts[1].end, length: 40_000_000_000)
+      try plan("kept.jsonl", offset: parts[2].offset, length: 32_000_000_000)
+      let service = server(root: root, disk: disk)
+      let reply = try await service.freeSpaceReview()
+      let ticket = try XCTUnwrap(reply.ticket)
+      XCTAssertEqual(ticket.kind, .freeSpace)
+      let result = try await service.removal(
+        ticketID: ticket.id, confirmation: "return free space to macos",
+        authorization: authorization())
+      XCTAssertTrue(result.completed)
+      XCTAssertEqual(result.message, "The free space is now part of macOS.")
+      XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
+      XCTAssertEqual(
+        try FileManager.default.contentsOfDirectory(atPath: journals.path), ["kept.jsonl"])
     }
 
     // MARK: Partial installations
@@ -1012,6 +1130,37 @@
       XCTAssertEqual(disk.state.partitions[1].size, 494_384_793_600)
     }
 
+    func testGrowthOneByteOutsideToleranceExplainsShortfallBeforeAnyWrite() throws {
+      let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      let limit = plan.targetMacOSBytes - 1_048_577
+      XCTAssertEqual(RemovalText.size(limit), RemovalText.size(plan.targetMacOSBytes))
+      disk.limitOverride = limit
+      let reason =
+        "APFS can’t grow macOS by the full amount. The requested size exceeds its limit by 1.0 MB."
+      XCTAssertThrowsError(try AuroraRemovalPlan(returningSpaceOn: disk)) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, reason + " Nothing was changed.")
+      }
+      var journal = [String]()
+      XCTAssertThrowsError(
+        try AuroraRemovalExecutor(disks: disk).execute(plan) { journal.append($0) }
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, reason)
+      }
+      XCTAssertTrue(journal.isEmpty)
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
+    func testGrowthAtToleranceUsesTheSmallerAPFSLimit() throws {
+      let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let limit: UInt64 = 494_384_793_600 - 1_048_576
+      disk.limitOverride = limit
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in }
+      XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
+      XCTAssertEqual(disk.state.partitions[1].size, limit)
+    }
+
     func testFreeSpaceGrowthLimitAtExecutionLeavesNoJournal() throws {
       let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
       let plan = try AuroraRemovalPlan(disks: disk)
@@ -1216,7 +1365,7 @@
       XCTAssertFalse(ping)
     }
 
-    func testRemovalReplyTriggersHelperRetirement() async throws {
+    func testRemovalReplyKeepsHelperAliveUntilIdleRetirement() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
       let uninstaller = RecordingSelfUninstaller()
@@ -1243,9 +1392,18 @@
         }
       }
       XCTAssertTrue(try JSONDecoder().decode(AuroraRemovalReply.self, from: response).completed)
-      for _ in 0..<50 where uninstaller.calls == 0 {
-        try await Task.sleep(for: .milliseconds(10))
+      XCTAssertEqual(uninstaller.calls, 0, "completed removal keeps session helper alive")
+      XCTAssertFalse(service.isRetiring)
+      let ping = await withCheckedContinuation { c in endpoint.ping { c.resume(returning: $0) } }
+      XCTAssertTrue(ping)
+      let phase = await withCheckedContinuation { c in
+        endpoint.removalStatus(ticket: ticket.id.uuidString) { c.resume(returning: $0) }
       }
+      XCTAssertEqual(phase, "complete")
+      let retired = await withCheckedContinuation { c in
+        endpoint.retireIfIdle { c.resume(returning: $0) }
+      }
+      XCTAssertTrue(retired)
       XCTAssertEqual(uninstaller.calls, 1)
       let record = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
       XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
@@ -1652,8 +1810,8 @@
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
       try self.disk.erasePartition(partition, disk: disk)
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      try self.disk.growContainer(macOS, disk: disk)
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws {
+      try self.disk.growContainer(macOS, disk: disk, to: bytes)
     }
   }
 

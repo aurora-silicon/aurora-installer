@@ -101,7 +101,7 @@
     }
 
     /// A failure is one group in the middle of the page: as much room above
-    /// it as below, and its button right under its text, at the smallest,
+    /// it as below, and its actions in one row, at the smallest,
     /// default and a large window.
     func testAFailurePageIsCentredWithItsButtonUnderTheText() {
       let failure = FailureDisplay(
@@ -124,16 +124,18 @@
           InstallerMessage(
             symbol: "xmark.octagon.fill", tint: InstallerTheme.danger,
             headline: failure.headline, lines: PlainLanguage.messageLines(failure.plainDetail),
-            remedy: PlainLanguage.messageLines(failure.remedy ?? "")
+            remedy: PlainLanguage.messageLines(failure.remedy ?? ""),
+            technical: failure.technicalDetail
           ) {
-            InstallerDetailsButton(title: "Details", text: failure.technicalDetail ?? "")
+            EmptyView()
+          } actions: {
+            Button("Choose a system", action: {}).auroraSecondaryButton()
               .background(
                 GeometryReader { proxy in
-                  let _ = frames.record("details", proxy.frame(in: .named("page")))
+                  let _ = frames.record("choose", proxy.frame(in: .named("page")))
                   Color.clear
                 })
-          } actions: {
-            Button(PlainLanguage.checkAgain, action: {})
+            Button(PlainLanguage.checkAgain, action: {}).auroraSecondaryButton()
               .background(
                 GeometryReader { proxy in
                   let _ = frames.record("button", proxy.frame(in: .named("page")))
@@ -154,16 +156,27 @@
         let above = message.minY - frames["masthead"].maxY
         let below = height - message.maxY
         XCTAssertEqual(above, below, accuracy: Space.xl, "\(width)x\(height)")
-        XCTAssertLessThanOrEqual(
-          frames["button"].minY - frames["details"].maxY, Space.xl + 1, "\(width)x\(height)")
-        // The group sits on the page's centre line: the text column inside it
-        // is capped at InstallerMessage.textWidth, and the Details and action
-        // buttons line up under its middle.
-        for name in ["details", "button"] {
-          XCTAssertEqual(
-            frames[name].midX, message.midX, accuracy: 1, "\(name) \(width)x\(height)")
-        }
+        let choose = frames["choose"]
+        let check = frames["button"]
+        let details = size(Button("Details…", action: {}).auroraSecondaryButton())
+        XCTAssertEqual(choose.midY, check.midY, accuracy: 1)
+        XCTAssertEqual(choose.height, details.height, accuracy: 1)
+        XCTAssertEqual(check.height, details.height, accuracy: 1)
+        XCTAssertEqual(check.minX - choose.maxX, Space.m, accuracy: 1)
+        // The row is centred. Its leading control must take up exactly
+        // as much space as the full-size Details button plus one gap.
+        let leadingEdge = message.midX * 2 - check.maxX
+        XCTAssertEqual(choose.minX - leadingEdge, details.width + Space.m, accuracy: 2)
+        XCTAssertGreaterThanOrEqual(leadingEdge, message.minX)
+        XCTAssertLessThanOrEqual(check.maxX, message.maxX)
       }
+    }
+
+    func testRepeatedDetailsLeaveNoButtonOrEmptySpace() {
+      let reason = "Start this installer from macOS on your Mac’s internal storage."
+      let button = Button(PlainLanguage.checkAgain, action: {}).auroraSecondaryButton()
+      let row = InstallerActionRow(technical: reason, visible: [reason]) { button }
+      XCTAssertEqual(size(row), size(button))
     }
 
     /// Short pages sit in the middle with their buttons under them; pages

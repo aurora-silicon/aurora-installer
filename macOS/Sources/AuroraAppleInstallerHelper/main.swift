@@ -58,6 +58,16 @@ do {
     executor: NativeInstallerExecutor(),
     selfUninstaller: LaunchdHelperSelfUninstaller()
   )
+  if ClosedEngineXPCServiceEndpoint.installedBySMJobBless() {
+    let sessionLifecycle = HelperSessionLifecycle(
+      onIdleRetire: { [weak server] in
+        guard let server else { return false }
+        return await server.retireIfIdle()
+      }
+    )
+    server.attachSessionLifecycle(sessionLifecycle)
+    sessionLifecycle.startOrphanWatchdog()
+  }
   server.removeUnusedImports()
   server.removeOrphanedRecoveryStaging()
   let delegate = try AuthenticatedEngineXPCListenerDelegate(

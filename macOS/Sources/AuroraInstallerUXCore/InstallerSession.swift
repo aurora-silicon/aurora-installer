@@ -70,6 +70,55 @@
     @ObservationIgnored private var sharedStats: SavedInstallStats?
     @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
     public private(set) var recoveryAccount: RecoveryAccountReply?
+    /// A manual check also works after an upgrade from a version that
+    /// never wrote a reminder. Only the helper can discover a target.
+    public enum RecoveryCheck: Sendable {
+      case saved(RecoveryReminder)
+      case discover
+      case finishOwner(RecoveryReminder)
+
+      public var requestedByUser: Bool {
+        switch self {
+        case .saved: false
+        case .discover, .finishOwner: true
+        }
+      }
+    }
+
+    /// Never launch or upgrade a helper just to populate the welcome page.
+    /// An older installation may have no local reminder. Its protected
+    /// records are visible only to the authenticated service.
+    public static func unfinishedOwnerOnLaunch(in environment: any InstallerEnvironment) async
+      -> RecoveryReminder?
+    {
+      guard !environment.isSimulation, (try? environment.hasPendingInstallation()) == false,
+        await environment.probeHelperStatus().isCurrent,
+        let reply = try? await environment.inspectRecoveryAccount()
+      else { return nil }
+      return ownerReminder(reply)
+    }
+
+    /// The helper returns an account only after checking the matching
+    /// volume owner and outstanding work. Keep just the installation
+    /// identity for display. Check the account again when Finish is clicked.
+    private static func ownerReminder(_ reply: RecoveryAccountReply) -> RecoveryReminder? {
+      guard let record = reply.record, record.target == reply.target,
+        ["prepared", "awaiting-ownership", "finalized"].contains(record.phase),
+        (try? record.validate()) != nil
+      else { return nil }
+      return reply.reminder
+    }
+
+    private var recoveryCheck: RecoveryCheck?
+    public var waitingForRecovery: Bool { recoveryCheck != nil }
+    public var recoveryResumeHeadline: String {
+      if case .saved(let reminder) = recoveryCheck, reminder.launcherActive {
+        return "Your installation is waiting for its last step"
+      }
+      return "Check your last installation"
+    }
+    public private(set) var recoveryResumeMessage: String?
+    public private(set) var recoveryResumeSwitchedOff = false
 
     /// Live per-artifact download progress keyed by role, published from the
     /// stager's handler after a main-actor hop.
@@ -147,7 +196,8 @@
 
     public var isSimulation: Bool { environment.isSimulation }
     public var canInspect: Bool {
-      !isBusy && preparationDrain == nil && !isExecuting && !hasExecutionStarted
+      !waitingForRecovery && !isBusy && preparationDrain == nil && !isExecuting
+        && !hasExecutionStarted
     }
     public var canChangeChannel: Bool {
       recoveryAccount == nil && canInspect && !isEditingSize && credentialSheet.context == nil
@@ -415,6 +465,10 @@
     // MARK: Inspection
 
     public func inspect() async {
+      await inspect(recoveryCheck: nil)
+    }
+
+    public func inspect(recoveryCheck check: RecoveryCheck?) async {
       guard canInspect else { return }
       operationID = UUID()
       resetForInspection()
@@ -439,6 +493,11 @@
         // inventory does not recognize the distribution's stub volume name.
         // Resume before checking whether another fresh installation could fit.
         if host.supported, !environment.installationBlocked {
+          if let check {
+            lastHost = host
+            recoveryCheck = check
+            return
+          }
           recoveryAccount = try await environment.inspectRecoveryAccount()
         }
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
@@ -494,6 +553,57 @@
       }
     }
 
+    /// True asks the window to return to the chooser. Only a fresh helper
+    /// reply can enter the handoff. A saved check must still match its
+    /// original job and volume. No saved ticket, owner credential or
+    /// shutdown action is involved.
+    public func resumeWaitingRecovery() async -> Bool {
+      guard let check = recoveryCheck, let host = lastHost, !isBusy else { return false }
+      isBusy = true
+      defer { isBusy = false }
+      do {
+        try await environment.startHelperWithDialog(
+          reenablingSwitchedOff: recoveryResumeSwitchedOff)
+        let result = try await environment.inspectRecoveryAccount()
+        switch check {
+        case .saved(let reminder):
+          guard let result, reminder.matches(result) else {
+            recoveryCheck = nil
+            return true
+          }
+        case .finishOwner(let reminder):
+          guard let result, reminder.matches(result), Self.ownerReminder(result) != nil else {
+            recoveryCheck = nil
+            return true
+          }
+        case .discover:
+          guard result != nil else {
+            recoveryResumeMessage = "No installation was found with a Recovery step left to finish."
+            return false
+          }
+        }
+        guard let reply = result, reply.reminder != nil else {
+          throw InstallerJobError.identityMismatch
+        }
+        recoveryCheck = nil
+        recoveryResumeMessage = nil
+        recoveryAccount = reply
+        layoutListsRecoveryTarget = true
+        phase = .existingInstallRefused(host: host)
+      } catch {
+        switch error as? InstallerHelperSetupError {
+        case .cancelled: recoveryResumeMessage = "You cancelled. Continue when you’re ready."
+        case .busy: recoveryResumeMessage = PlainLanguage.authorizeHelperBusy
+        case .switchedOff:
+          recoveryResumeSwitchedOff = true
+          recoveryResumeMessage = PlainLanguage.authorizeHelperSwitchedOff
+        default:
+          recoveryResumeMessage = "The installer couldn’t verify the last step. Try again."
+        }
+      }
+      return false
+    }
+
     private static func helperCanBeStartedToResume(_ helper: HelperDisplay) -> Bool {
       helper.canInstall && (helper.status == .missing || helper.status == .disabled)
     }
@@ -507,11 +617,9 @@
         PlainLanguage.savedInstallationHelperStopped(switchedOff: helper.canTurnBackOn))
     }
 
-    /// Loads the saved job. With `continuing`, the person has just typed the
-    /// password: a job that waits only for it is reported by returning true,
-    /// without stopping on the paused screen.
+    /// Return true only when a freshly resumed job needs owner approval.
     @discardableResult
-    private func resumePendingInstallation(continuing: Bool = false) async -> Bool {
+    private func resumePendingInstallation(promptForOwner: Bool = false) async -> Bool {
       operationID = UUID()
       let currentOperation = operationID
       hasExecutionStarted = true
@@ -566,7 +674,7 @@
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
-          if continuing { return true }
+          if promptForOwner { return true }
           await pauseForRecoveryAuthorization()
         case .requiresRecoveryRetry(let failure):
           restoredRecoveryRetry = true
@@ -1105,19 +1213,33 @@
       )
     }
 
-    /// Presents the administrator password sheet to start the session helper
-    /// so a saved installation can be loaded after a reboot.
-    public func presentResumeHelperCredentials() {
-      guard canStartHelperToResume else {
+    /// Administrator approval only opens the saved job. Ask for an owner
+    /// credential separately if the helper reports an unfinished owner step.
+    public func startHelperToResume() async {
+      guard canStartHelperToResume else { return }
+      isBusy = true
+      defer { isBusy = false }
+      do {
+        try await environment.startHelperWithDialog(reenablingSwitchedOff: helperResumeSwitchedOff)
+      } catch {
+        let setup = error as? InstallerHelperSetupError
+        let detail: String
+        switch setup {
+        case .cancelled: detail = PlainLanguage.authorizeHelperCancelled
+        case .busy: detail = PlainLanguage.authorizeHelperBusy
+        case .switchedOff:
+          helperResumeSwitchedOff = true
+          detail = PlainLanguage.authorizeHelperSwitchedOff
+        default: detail = PlainLanguage.authorizeHelperFailed
+        }
+        phase = .failed(
+          FailureDisplay(headline: "The installer helper didn’t start", plainDetail: detail))
         return
       }
-      retrySheet = .presented(
-        CredentialSheetContext(
-          kind: .startHelperToResume,
-          bindingDigest: "",
-          helperSwitchedOff: helperResumeSwitchedOff
-        )
-      )
+      if await resumePendingInstallation(promptForOwner: true) {
+        await pauseForRecoveryAuthorization()
+        presentRecoveryRetryCredentials()
+      }
     }
 
     /// Run by the credential sheet as it appears: asks the helper itself and,
@@ -1411,11 +1533,8 @@
       await run(context, authorization: authorization)
     }
 
-    /// With `continuing`, the saved job goes on with the password that just
-    /// started the helper, so there is no sheet to show as verifying.
     private func run(
-      _ context: CredentialSheetContext, authorization: MachineOwnerAuthorization,
-      continuing: Bool = false
+      _ context: CredentialSheetContext, authorization: MachineOwnerAuthorization
     ) async {
       switch context.kind {
       case .install, .updateBootLoader:
@@ -1443,52 +1562,6 @@
           )
           return
         }
-      case .startHelperToResume:
-        guard helperResumeAvailable, !isBusy else {
-          dismissCredentials()
-          return
-        }
-        retrySheet = .presented(context.verifying())
-        isExecuting = true
-        do {
-          try await environment.ensureHelper(
-            authorization, reenablingSwitchedOff: context.helperSwitchedOff)
-        } catch {
-          isExecuting = false
-          if let submission = error as? EngineXPCSubmissionError,
-            submission == .machineOwnerCredentialsRejected
-          {
-            retrySheet = .presented(context.failed(.credentialsRejected))
-            return
-          }
-          if let setup = error as? InstallerHelperSetupError {
-            let sheetError = Self.credentialSheetError(for: setup)
-            if sheetError == .helperSwitchedOff {
-              helperResumeSwitchedOff = true
-            }
-            retrySheet = .presented(context.failed(sheetError))
-            return
-          }
-          retrySheet = .hidden
-          phase = .failed(PlainLanguage.failure(for: error))
-          return
-        }
-        retrySheet = .hidden
-        helperResumeAvailable = false
-        helperResumeSwitchedOff = false
-        isExecuting = false
-        isBusy = true
-        let needsOnlyPassword = await resumePendingInstallation(continuing: true)
-        isBusy = false
-        guard needsOnlyPassword else { return }
-        guard canRetryRecoveryAuthorization else {
-          await pauseForRecoveryAuthorization()
-          return
-        }
-        await run(
-          CredentialSheetContext(kind: .retryRecoveryAuthorization, bindingDigest: ""),
-          authorization: authorization, continuing: true)
-        return
       }
 
       operationID = UUID()
@@ -1505,7 +1578,7 @@
       // journal chunk) or the run ends without one.
       if context.kind != .retryRecoveryAuthorization, let plan {
         phase = .awaitingInstall(plan, helper: helper, sheet: .presented(context.verifying()))
-      } else if !continuing {
+      } else {
         retrySheet = .presented(context.verifying())
       }
       journal.reset()
@@ -1821,11 +1894,24 @@
     }
 
     public func finalizeRecoveryAccount(password: Data) async throws {
-      guard !isBusy, let ticket = recoveryAccount?.ticket else { return }
+      guard !isBusy, let original = recoveryAccount, let ticket = original.ticket,
+        !ticket.isEmpty, original.message == nil, let account = original.record,
+        account.target == original.target,
+        ["prepared", "awaiting-ownership", "finalized"].contains(account.phase)
+      else { throw AccountSetupFailure("Check the recovery user again.") }
+      try account.validate()
+      try RecoveryAccountInstaller.validatePassword(password)
       isBusy = true
       defer { isBusy = false }
-      recoveryAccount = try await environment.finalizeRecoveryAccount(
+      let reply = try await environment.finalizeRecoveryAccount(
         ticket: ticket, password: password)
+      guard recoveryAccount == original, reply.message == nil, reply.ticket == ticket,
+        reply.target == account.target, let result = reply.record,
+        result.target == account.target, result.username == account.username,
+        result.generatedUID == account.generatedUID, result.phase == "finalized"
+      else { throw AccountSetupFailure("Couldn’t confirm the recovery user. Check again.") }
+      try result.validate()
+      recoveryAccount = reply
     }
 
     public func openStartupDisk() -> Bool { environment.openStartupDisk() }
