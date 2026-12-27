@@ -123,6 +123,14 @@ class UnreadableArchive(Refused):
         self.digest = digest
 
 
+class VendorLoss(Refused):
+    """Rebuilding would change files outside the radio set."""
+
+    def __init__(self, message, digest):
+        super().__init__(message)
+        self.digest = digest
+
+
 class NoSpace(Refused):
     """The ESP lacks the free space a change needs; nothing was changed."""
 
@@ -1174,6 +1182,17 @@ def tar_modes(path):
         return out
 
 
+def vendor_digest(vendorfw):
+    """Inputs to the file preservation check. The cpio is an output only."""
+    try:
+        vendor = pathlib.Path(vendorfw)
+        inputs = [file_sha256(vendor / "manifest.txt"), file_sha256(vendor / "firmware.tar"),
+                  package_extras(vendor)]
+        return sha256(json.dumps(inputs, sort_keys=True).encode())
+    except OSError:
+        return None
+
+
 def check_package(old_dir, new_dir, files, owns=None):
     """Refuse unless the new package keeps every old file outside the
     replaced set by path, hash and mode and holds exactly the new set."""
@@ -1187,8 +1206,9 @@ def check_package(old_dir, new_dir, files, owns=None):
     old_x, new_x = package_extras(old_dir), package_extras(new_dir)
     lost += [k for k in sorted(old_x) if new_x.get(k) != old_x[k]]
     if lost:
-        raise Refused(f"the rebuilt vendorfw would lose or change {len(lost)} other file(s): "
-                      + ", ".join(lost[:6]) + (" ..." if len(lost) > 6 else ""))
+        reason = (f"the rebuilt vendorfw would lose or change {len(lost)} other file(s): "
+                  + ", ".join(lost[:6]) + (" ..." if len(lost) > 6 else ""))
+        raise VendorLoss(reason, vendor_digest(old_dir))
     want = {k: v.sha for k, v in files.items()}
     if {k: v for k, v in new.items() if owns(k)} != want:
         raise Refused("the rebuilt vendorfw does not hold exactly the converted set")
@@ -2077,6 +2097,8 @@ def refusal(error, macos, esp):
         record["missing"] = error.name
     elif isinstance(error, UnreadableArchive):
         record["unreadable_raw"] = error.digest
+    elif isinstance(error, VendorLoss):
+        record["vendor_loss"] = error.digest
     elif isinstance(error, NoSpace):
         record["vendor_need"] = error.vendor_need
         record["space_inputs"] = error.inputs
@@ -2110,6 +2132,9 @@ def refusal_stands(refused, key, esp):
     if "unreadable_raw" in refused:
         digest = refused["unreadable_raw"]
         return bool(digest) and digest == raw_digest(esp_all_firmware(esp))
+    if "vendor_loss" in refused:
+        digest = refused["vendor_loss"]
+        return bool(digest) and digest == vendor_digest(pathlib.Path(esp) / "vendorfw")
     need = refused.get("need")
     if need is None:
         return True

@@ -1308,6 +1308,30 @@ class MainTest(Case):
     def test_boot_retries_after_raw_archive_is_repaired(self):
         self.check_repaired_input(awf.esp_all_firmware(self.esp), b"incomplete")
 
+    def test_boot_retries_after_a_non_radio_manifest_entry_is_repaired(self):
+        path = self.esp / "vendorfw" / "manifest.txt"
+        data = path.read_bytes()
+        digest = awf.parse_manifest(data.decode("ascii"))["asmedia/asm2214a-apple.bin"]
+        self.check_repaired_input(path, data.replace(digest.encode(), b"0" * 64))
+
+    def test_boot_retries_after_a_non_radio_tar_member_is_repaired(self):
+        path = self.esp / "vendorfw" / "firmware.tar"
+        with tarfile.open(path) as tar:
+            pos = tar.getmember("asmedia/asm2214a-apple.bin").offset_data
+        data = path.read_bytes()
+        self.check_repaired_input(path, data[:pos] + b"X" + data[pos + 1:])
+
+    def test_boot_retries_after_an_extra_file_is_removed(self):
+        extra = self.esp / "vendorfw" / "extra.txt"
+        extra.write_bytes(b"keep")
+        self.assertEqual(self.run_main("boot"), 1)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        with mock.patch.object(awf, "restore_image", side_effect=AssertionError("source read")):
+            self.assertEqual(self.run_main("boot"), 1)
+        extra.unlink()
+        self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.read_state()["result"], "updated")
+
     def test_unreadable_archive_without_a_digest_is_rechecked(self):
         raw = awf.esp_all_firmware(self.esp)
         raw.write_bytes(b"incomplete")
