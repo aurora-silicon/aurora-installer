@@ -810,6 +810,22 @@ class NativeInstallerDmgWorkflowTagTests(unittest.TestCase):
                             self.assertEqual(names["artifact"], "test-local-payload-installer-dmg")
                             self.assertEqual(names["filename"], "Aurora-Installer-0.2.0-local-test.dmg")
 
+    def test_recovery_install_build_never_uses_release_artifact_or_filename(self):
+        outputs = self.root / "outputs"
+        outputs.write_text("")
+        result = self.run_step("Select DMG artifact", {
+            "APP_VERSION": "0.2.0",
+            "AURORA_FLAVOUR": "aurora",
+            "AURORA_PLAYGROUND": "0",
+            "AURORA_RECOVERY_INSTALL": "1",
+            "AURORA_LOCAL_PAYLOAD_TEST_BUILD": "0",
+            "GITHUB_OUTPUT": str(outputs),
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+        self.assertEqual(names["artifact"], "test-recovery-installer-dmg")
+        self.assertEqual(names["filename"], "Aurora-Installer-0.2.0-recovery.dmg")
+
     def test_publish_rejects_wrong_or_extra_dmg_before_release_creation(self):
         download = self.root / "download"
         download.mkdir()

@@ -361,7 +361,7 @@ jobs:
           suffix=
           if [[ $AURORA_FLAVOUR == omarchy ]]; then suffix+=-omarchy; fi
           if [[ $AURORA_PLAYGROUND == 1 ]]; then suffix+=-playground; fi
-          if [[ $AURORA_RECOVERY_INSTALL == 1 ]]; then suffix+=-recovery; fi
+          if [[ ${AURORA_RECOVERY_INSTALL:-0} == 1 ]]; then suffix+=-recovery; fi
           if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then suffix+=-local-test; fi
           artifact=notarized-installer-dmg
           if [[ -n $suffix ]]; then artifact="test${suffix}-installer-dmg"; fi
