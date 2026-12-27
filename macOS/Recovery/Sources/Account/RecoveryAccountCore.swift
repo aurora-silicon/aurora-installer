@@ -954,7 +954,7 @@ public enum RecoveryAccountInstaller {
       })
     else {
       throw AccountSetupFailure(
-        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users."
+        "Authorize the recovery account in Startup Disk first. Select the installation, click Restart, and choose Authorize Users."
       )
     }
   }

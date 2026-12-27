@@ -179,7 +179,11 @@ enum RecoveryActions {
   @discardableResult static func run(
     _ path: String, _ args: [String], timeout: TimeInterval? = nil
   ) throws -> Data {
-    let logged = path != "/usr/sbin/nvram"
+    // These reports can identify the owner or device before we know which
+    // fields to redact. Keep them in memory only.
+    let logged =
+      path != "/usr/sbin/nvram" && !(path == "/usr/bin/bputil" && args.contains("-d"))
+      && !(path == "/usr/sbin/diskutil" && args.contains("-plist"))
     let log = logged ? CommandLog(path, args) : nil
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
@@ -333,7 +337,7 @@ enum RecoveryActions {
         else { throw RecoveryOwnerError.noOwner }
         return (info, users, snapshots)
       })
-    InstallerLog.shared.append("Authorizing owner: \(owner.username) (\(owner.uuid.uuidString))")
+    InstallerLog.shared.append("Resolved the volume owner for authorization.")
     return owner
   }
   static func recoveryOnly() throws {
@@ -441,7 +445,8 @@ enum RecoveryActions {
   private static func runAuthorized(
     _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
   ) -> (status: Int32, output: String) {
-    let log = CommandLog(executable, arguments, secrets: [password])
+    let log = CommandLog(
+      executable, arguments, secrets: [password, owner.username, owner.uuid.uuidString])
     let buffer = AuthorizedOutputBuffer(log: log)
     let context = Unmanaged.passUnretained(buffer).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
