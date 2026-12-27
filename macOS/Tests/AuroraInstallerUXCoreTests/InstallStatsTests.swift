@@ -276,7 +276,7 @@
       environment.pendingRecoveryRetry = true
 
       let session = await reopened(environment)
-      session.presentResumeHelperCredentials()
+      await session.startHelperToResume()
       XCTAssertTrue(environment.sentStats.isEmpty)
       try await install(session)
       XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)

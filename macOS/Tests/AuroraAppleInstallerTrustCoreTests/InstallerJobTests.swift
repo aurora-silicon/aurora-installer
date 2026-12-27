@@ -462,6 +462,65 @@
       }
     }
 
+    func testRecoveryReminderKeepsOnlyTheJournalAndSystemVolumeAcrossQuit() throws {
+      let root = try workspace()
+      let store = PendingInstallerJobStore(directory: root)
+      let hint = PendingInstallerJob(
+        ticket: try request().ticket,
+        helperMachServiceName: InstallerProductIdentity.helperMachServiceName,
+        helperCodeSigningRequirement: "identifier \"(InstallerProductIdentity.helperIdentifier)\"")
+      try store.save(hint)
+      let reminder = RecoveryReminder(
+        jobBinding: String(repeating: "c", count: 64), systemVolume: UUID())
+      try store.saveRecoveryReminder(reminder)
+      try store.clear()
+      let reopened = PendingInstallerJobStore(directory: root)
+      XCTAssertNil(try reopened.load())
+      let bytes = try Data(contentsOf: root.appendingPathComponent("waiting-for-recovery.json"))
+      let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: String])
+      XCTAssertEqual(
+        fields,
+        ["jobBinding": reminder.jobBinding, "systemVolume": reminder.systemVolume.uuidString])
+      XCTAssertThrowsError(
+        try reopened.waitingForRecovery { _ in throw InstallerJobError.unavailable })
+      XCTAssertEqual(try reopened.waitingForRecovery { _ in true }, reminder)
+      try reopened.saveRecoveryReminder(nil)
+      XCTAssertNil(
+        try reopened.waitingForRecovery { _ in
+          XCTFail("Finished step still offered")
+          return true
+        })
+    }
+
+    func testRecoveryReminderDropsAnErasedVolumeAndNeverFollowsItsName() throws {
+      let store = PendingInstallerJobStore(directory: try workspace())
+      let volume = UUID()
+      let reminder = RecoveryReminder(
+        jobBinding: String(repeating: "f", count: 64), systemVolume: volume)
+      try store.saveRecoveryReminder(reminder)
+      func list(_ id: UUID, role: String) throws -> Data {
+        let entry: [String: Any] = [
+          "Name": "Aurora", "APFSVolumeUUID": id.uuidString, "Roles": [role],
+        ]
+        return try PropertyListSerialization.data(
+          fromPropertyList: ["Containers": [["Volumes": [entry]]]], format: .binary, options: 0)
+      }
+      XCTAssertTrue(
+        try RecoveryReminder.containsSystemVolume(volume, in: list(volume, role: "System")))
+      XCTAssertFalse(
+        try RecoveryReminder.containsSystemVolume(volume, in: list(volume, role: "Data")))
+      XCTAssertThrowsError(try RecoveryReminder.containsSystemVolume(volume, in: Data()))
+      let other = try list(UUID(), role: "System")
+      XCTAssertNil(
+        try store.waitingForRecovery {
+          try RecoveryReminder.containsSystemVolume($0.systemVolume, in: other)
+        })
+      XCTAssertNil(try store.waitingForRecovery { _ in true })
+      XCTAssertThrowsError(
+        try store.saveRecoveryReminder(
+          RecoveryReminder(jobBinding: "invalid", systemVolume: volume)))
+    }
+
     func testClearingATerminalHintCannotClearAnotherJob() throws {
       let store = PendingInstallerJobStore(directory: try workspace())
       let first = PendingInstallerJob(

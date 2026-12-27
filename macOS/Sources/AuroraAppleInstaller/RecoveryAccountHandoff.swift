@@ -9,15 +9,77 @@
     public let target: RecoveryAccountTarget?
     public let record: RecoveryAccountRecord?
     public let message: String?
+    /// The completed journal identity, never the short-lived XPC ticket.
+    public let jobBinding: String?
+
+    public var reminder: RecoveryReminder? {
+      guard let jobBinding, let target, ticket != nil,
+        let volume = UUID(uuidString: target.systemUUID)
+      else { return nil }
+      return RecoveryReminder(jobBinding: jobBinding, systemVolume: volume)
+    }
 
     public init(
       ticket: String? = nil, target: RecoveryAccountTarget? = nil,
-      record: RecoveryAccountRecord? = nil, message: String? = nil
+      record: RecoveryAccountRecord? = nil, message: String? = nil, jobBinding: String? = nil
     ) {
       self.ticket = ticket
       self.target = target
       self.record = record
       self.message = message
+      self.jobBinding = jobBinding
+    }
+  }
+
+  /// An untrusted display hint. Never send either field to the helper.
+  public struct RecoveryReminder: Codable, Equatable, Sendable {
+    let jobBinding: String
+    let systemVolume: UUID
+
+    var valid: Bool {
+      jobBinding.utf8.count == 64
+        && jobBinding.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Read-only. Never mount a volume to decide whether to offer Continue.
+    /// A failed inventory is not proof that the volume was erased.
+    func stillWaiting() throws -> Bool {
+      let bytes = try AccountNativeCommand.checked(
+        "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+      guard try Self.containsSystemVolume(systemVolume, in: bytes) else { return false }
+      guard let info = try? AccountNativeCommand.disk(systemVolume.uuidString),
+        let identity = info["VolumeUUID"] as? String, UUID(uuidString: identity) == systemVolume,
+        let mount = info["MountPoint"] as? String, mount.hasPrefix("/")
+      else { return true }
+      // Leave account eligibility to the helper. Only a definite completed
+      // receipt with no further account work can suppress the local prompt.
+      return !RecoveryAccountHandoff.recoveryFinished(
+        system: URL(fileURLWithPath: mount, isDirectory: true), authorized: { true })
+    }
+
+    static func containsSystemVolume(_ id: UUID, in bytes: Data) throws -> Bool {
+      guard
+        let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+          as? [String: Any], let containers = plist["Containers"] as? [[String: Any]],
+        !containers.isEmpty
+      else { throw InstallerJobError.unavailable }
+      for container in containers {
+        guard let volumes = container["Volumes"] as? [[String: Any]] else {
+          throw InstallerJobError.unavailable
+        }
+        for volume in volumes {
+          guard let uuid = volume["APFSVolumeUUID"] as? String,
+            let identity = UUID(uuidString: uuid)
+          else { throw InstallerJobError.unavailable }
+          if identity == id {
+            guard let roles = volume["Roles"] as? [String] else {
+              throw InstallerJobError.unavailable
+            }
+            return roles.contains("System")
+          }
+        }
+      }
+      return false
     }
   }
 

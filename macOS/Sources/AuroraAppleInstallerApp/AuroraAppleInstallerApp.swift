@@ -194,6 +194,11 @@ final class InstallerApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
   func applicationWillTerminate(_ notification: Notification) {
     if !Self.isSimulatedLaunch {
       StubPrefetchOrchestrator.shared.cancelForQuit()
+      if !Self.installationInProgress {
+        InstallerHelperSetup.retireSessionOnQuit()
+      } else {
+        SessionAuthorization.shared.reset()
+      }
     }
   }
 
@@ -371,6 +376,7 @@ struct AuroraAppleInstallerApp: App {
 
   @State private var choosingSystem = true
   @State private var checkedPendingInstallation = false
+  @State private var recoveryReminder: RecoveryReminder?
   @State private var showsRemoval = false
   /// The startup container chosen with Erase on the Partitions screen.
   @State private var removalTarget: DiskLayoutDisplay.EraseTarget?
@@ -537,8 +543,11 @@ struct AuroraAppleInstallerApp: App {
   private var liveContent: some View {
     OnePageInstallerView(
       environment: LiveInstallerEnvironment(selection: selection), channel: channel,
-      selection: selection, startAtPlan: true,
-      onSessionAvailable: { liveSession = $0 }, onRemoveLinux: { showsRemoval = true },
+      selection: selection, startAtPlan: true, recoveryReminder: recoveryReminder,
+      onSessionAvailable: {
+        liveSession = $0
+        recoveryReminder = nil
+      }, onRemoveLinux: { showsRemoval = true },
       onEraseInstallation: {
         removalTarget = $0
         showsRemoval = true
@@ -599,8 +608,17 @@ struct AuroraAppleInstallerApp: App {
         guard !isSimulation, !checkedPendingInstallation else { return }
         checkedPendingInstallation = true
         do {
-          if let hint = try LiveInstallerEnvironment.pendingJobStore().load() {
+          let store = try LiveInstallerEnvironment.pendingJobStore()
+          if let hint = try store.load() {
             selection = InstallerFlavour.current.clampSelection(hint.ticket.selection)
+            choosingSystem = false
+          } else if let reminder = await Task.detached(
+            priority: .userInitiated,
+            operation: {
+              try? store.waitingForRecovery()
+            }
+          ).value, !Task.isCancelled, choosingSystem, !showsRemoval, !removalNeedsReview {
+            recoveryReminder = reminder
             choosingSystem = false
           }
         } catch {

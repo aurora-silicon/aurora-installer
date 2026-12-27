@@ -177,6 +177,36 @@
       try PrivateInstallerJobFiles(directory: directory).remove("pending-installation.json")
     }
 
+    private static let reminderName = "waiting-for-recovery.json"
+
+    public func saveRecoveryReminder(_ reminder: RecoveryReminder?) throws {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      guard let reminder else {
+        try files.remove(Self.reminderName)
+        return
+      }
+      guard reminder.valid else { throw InstallerJobError.unsafeState }
+      try files.write(JSONEncoder().encode(reminder), name: Self.reminderName, maximumBytes: 512)
+    }
+
+    public func waitingForRecovery() throws -> RecoveryReminder? {
+      try waitingForRecovery { try $0.stillWaiting() }
+    }
+
+    func waitingForRecovery(check: (RecoveryReminder) throws -> Bool) throws -> RecoveryReminder? {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      guard let data = try files.read(Self.reminderName, maximumBytes: 512) else { return nil }
+      let reminder = try JSONDecoder().decode(RecoveryReminder.self, from: data)
+      guard reminder.valid else { throw InstallerJobError.unsafeState }
+      guard try check(reminder) else {
+        if try files.read(Self.reminderName, maximumBytes: 512) == data {
+          try files.remove(Self.reminderName)
+        }
+        return nil
+      }
+      return reminder
+    }
+
     /// The report a shared installation sends once its result is known. It
     /// decides nothing about the job.
     public func loadInstallStats() throws -> Data? {
@@ -916,6 +946,19 @@
     }
 
     func canRetryNow(_ identity: InstallerJobPlanIdentity) -> Bool { retryEligibility(identity) }
+
+    /// True while any installation job is preparing, running, held for same-boot
+    /// inspection, or persistent job state couldn't be read.
+    var hasUnfinishedWork: Bool {
+      lock.withLock {
+        if loadError != nil { return true }
+        if !loaded {
+          do { try load() } catch { return true }
+        }
+        if !interruptedWorkHoldJobIDs.isEmpty { return true }
+        return records.values.contains { $0.phase == .preparing || $0.phase == .running }
+      }
+    }
 
     /// Imported packages hold a full payload. Before any request, keep only
     /// those a job can still retry or inspect: a finished job that can no
