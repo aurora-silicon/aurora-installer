@@ -247,7 +247,7 @@
           // container, a partition is still listed and still in the way, and
           // Erase refuses it because its contents can't be reviewed.
           InstallerLog.record(
-            .info, source: "diskutil", "\(container) is left out. \(failure.message)")
+            .error, source: "diskutil", "\(container) is left out. \(failure.message)")
         }
       }
       guard let rootUUID else {
