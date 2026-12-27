@@ -330,6 +330,84 @@
       XCTAssertEqual(NativeStage1Update.decide(candidate, records: leftover), .restage)
     }
 
+    private func identity(for digest: SHA256Digest) throws -> NativeStage1Identity {
+      let metadata = try Self.json([
+        "os_list": [
+          [
+            "omarchy_target": "apple-silicon-full-os",
+            "aurora_macho_boot": [
+              "kind": "padded-ctxr-v1", "stage1_member": "esp/aurora/stage1.macho",
+              "confined_members": ["esp/m1n1/boot-ctxr.bin"],
+            ],
+            "aurora_stage1_identity": ["kind": "macho-cfg01-v1", "sha256": digest.hexadecimal],
+          ]
+        ]
+      ])
+      return try XCTUnwrap(NativeStage1Identity(metadata: metadata))
+    }
+
+    func testLocalCheckMatchesTheReleaseBeforeAndAfterPersonalization() throws {
+      let raw = NativeMachOStage1Tests.customRaw()
+      let original = NativeMachOStage1Tests.object(wrapping: raw)
+      let expected = SHA256Digest(hashing: original)
+      let candidate = try NativeStage1UpdateCandidate(
+        stage1: raw, machO: original, executeWindow: false,
+        windowMilliseconds: 0, legacy: false, espUUID: Self.espUUID)
+      XCTAssertNotEqual(candidate.machO, original)
+      XCTAssertEqual(NativeStage1Identity.normalizedDigest(candidate.machO), expected)
+      var changed = original
+      changed[0] ^= 1
+      XCTAssertNotEqual(NativeStage1Identity.normalizedDigest(changed), expected)
+      XCTAssertNil(NativeStage1Identity.normalizedDigest(NativeMachOStage1Tests.configurationMagic))
+      XCTAssertNil(NativeStage1Identity.normalizedDigest(original + original))
+      XCTAssertNil(
+        NativeStage1Identity.normalizedDigest(
+          NativeMachOStage1Tests.configurationBlock(version: 2)))
+      XCTAssertNil(
+        NativeStage1Identity(
+          metadata: try Self.json([
+            "os_list": [
+              [
+                "omarchy_target": "apple-silicon-full-os"
+              ]
+            ]
+          ])))
+    }
+
+    func testLocalCheckRequiresTheCurrentFilesReceiptWindowAndESP() async throws {
+      let candidate = try await Self.candidate()
+      let digest = try XCTUnwrap(NativeStage1Identity.normalizedDigest(candidate.machO))
+      let identity = try identity(for: digest)
+      let root = try stub()
+      let staging = try staging(root)
+      let old = try staging.records(binding: Self.binding)
+      XCTAssertFalse(identity.unchanged(staging: staging, records: old, binding: Self.binding))
+      try await staging.stage(candidate, records: old, stage2Baseline: Self.stage2)
+      let pending = try staging.records(binding: Self.binding)
+      XCTAssertFalse(identity.unchanged(staging: staging, records: pending, binding: Self.binding))
+      let receipt = root.appendingPathComponent(NativeStage1Update.receiptPath)
+      for window: UInt64? in [nil, ExecuteWindow.size] {
+        try Self.receipt(
+          stage1: candidate.enrolled, stage2Path: candidate.stage2Path, executeWindowSize: window
+        ).write(to: receipt)
+        let records = try staging.records(binding: Self.binding)
+        XCTAssertEqual(
+          identity.unchanged(staging: staging, records: records, binding: Self.binding),
+          window != nil)
+      }
+      let current = try staging.records(binding: Self.binding)
+      let other = NativeStage1UpdateBinding(
+        systemUUID: Self.binding.systemUUID, groupUUID: Self.binding.groupUUID,
+        prebootUUID: Self.binding.prebootUUID, espUUID: "55555555-5555-4555-8555-555555555555",
+        executeWindow: true)
+      XCTAssertFalse(identity.unchanged(staging: staging, records: current, binding: other))
+      let newer = try self.identity(for: SHA256Digest(hashing: Data("new release".utf8)))
+      XCTAssertFalse(newer.unchanged(staging: staging, records: current, binding: Self.binding))
+      let payloads = root.appendingPathComponent(NativeStage1Update.installData + "/AuraPayloads")
+      try FileManager.default.removeItem(at: payloads.appendingPathComponent("raw/aura-raw.bin"))
+      XCTAssertFalse(identity.unchanged(staging: staging, records: current, binding: Self.binding))
+    }
+
     func testTheResultIsAValidTranscriptForTheApprovedPlan() async throws {
       let (base, plan) = try NativePreservedInstallJournalTests.transcript()
       let candidate = try await Self.candidate()

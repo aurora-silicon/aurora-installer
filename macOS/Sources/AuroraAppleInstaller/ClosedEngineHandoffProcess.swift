@@ -91,6 +91,7 @@
         handoff = try InstallerPerformance.measure("app_handoff") {
           try ClosedEngineHandoffBuilder().prepare(
             invocation: invocation,
+            operation: operation,
             assets: assets,
             restoreImage: restoreImage,
             recoveryTemplate: recoveryTemplate,
@@ -132,6 +133,7 @@
 
     func prepare(
       invocation: ClosedEngineInvocation,
+      operation: EngineHandoffOperation,
       assets: PreparedInstallerAssets,
       restoreImage: URL,
       recoveryTemplate: URL?,
@@ -241,7 +243,13 @@
         && invocation.pinnedInstaller.operation == "install"
         && ["free", "resize"].contains(invocation.plan.candidateKind)
         && !FileManager.default.fileExists(atPath: assets.payload.fileURL.path)
-      if canDeferPayload, let stagingDirectory = deferredPayloadStagingDirectory {
+      if operation == .updateStage1, invocation.plan.candidateKind == "reinstall",
+        recoveryArtifact != nil, customStage1Artifact == nil, customStage2Artifact == nil,
+        assets.canCheckStage1Locally
+      {
+        payloadSource = EngineHandoffPayloadSource(
+          artifact: assets.payload.artifact, stagedParts: [])
+      } else if canDeferPayload, let stagingDirectory = deferredPayloadStagingDirectory {
         let stagedPartNames = try copyStagedPayloadParts(
           for: assets.payload.artifact,
           from: stagingDirectory,

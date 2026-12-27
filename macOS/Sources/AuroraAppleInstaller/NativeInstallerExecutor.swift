@@ -923,6 +923,7 @@
     }
 
     static func stage1UpdateSummary(for error: any Error) -> String {
+      if let shortfall = error as? MacOSFreeSpaceShortfall { return shortfall.summary }
       if let refusal = error as? NativeStage1UpdateError { return refusal.summary }
       if let chain = error as? NativeBootChainError, chain.releaseLacksMachO {
         return NativeBootChainError.releaseLacksMachOSummary

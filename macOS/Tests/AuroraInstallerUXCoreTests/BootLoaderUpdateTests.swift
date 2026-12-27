@@ -89,6 +89,8 @@
 
     func testAnUnchangedBootLoaderEndsWithoutRecovery() async throws {
       let environment = environment(LayoutFixture.mixed().display())
+      environment.payloadPrefetchRequired = true
+      environment.localBootLoaderCheck = true
       environment.executeResults = [
         .success(
           CompletionDisplay(
@@ -108,6 +110,8 @@
         return XCTFail("Expected the up-to-date screen, got \(session.phase)")
       }
       XCTAssertEqual(completion.headline, PlainLanguage.bootLoaderUpToDateHeadline)
+      XCTAssertEqual(environment.prefetchStartCount, 0)
+      XCTAssertEqual(environment.prefetchWaitCount, 0)
       XCTAssertFalse(session.restartInstalledSystem())
     }
 

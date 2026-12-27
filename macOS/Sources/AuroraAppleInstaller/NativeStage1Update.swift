@@ -446,6 +446,7 @@
     var owner: uid_t = 0
     var disks: NativeAPFSPlatform = .live
     var environment: NativeHandoffEnvironment = .live
+    var payloadStager: any NativeDeferredPayloadStaging = NativeDeferredPayloadStager()
     var validatePayload: @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
       try await NativePayloadPreflight.check($0)
     }
@@ -469,21 +470,50 @@
     {
       var changed = false
       do {
-        return try await run(package, authorization: authorization, changed: &changed)
+        if let payload = package.deferredPayload {
+          do {
+            return try await run(
+              package, authorization: authorization, changed: &changed, localCheck: true)
+          } catch is NeedsPayload {
+            // The read-only mounts have gone away. Repeat recognition, owner
+            // checks and the approved plan after the potentially long download.
+            try Task.checkCancellation()
+            let required = VerifiedArtifactStager.requiredFreeBytes(
+              forPayloadSize: payload.expectedSizeBytes)
+            let free = try StagingVolumeFreeSpace(directory: package.packageURL).availableBytes()
+            guard free >= required else {
+              throw MacOSFreeSpaceShortfall(requiredBytes: required, availableBytes: free)
+            }
+            InstallerLog.progress("Downloading the image to verify the boot loader update")
+            let timing = InstallerTimingRecorder.current
+            defer { timing?.detail(nil) }
+            try await payloadStager.stage(payload, in: package, owner: owner) { progress in
+              timing?.detail(NativeDeferredPayloadStager.statusDetail(for: progress))
+            }
+          }
+        }
+        return try await run(
+          package, authorization: authorization, changed: &changed, localCheck: false)
       } catch {
         throw NativeStage1UpdateFailure(underlying: error, diskChanged: changed)
       }
     }
 
+    private struct NeedsPayload: Error {}
+
     private func run(
       _ package: ImportedEngineHandoffPackage, authorization: MachineOwnerAuthorization,
-      changed: inout Bool
+      changed: inout Bool, localCheck: Bool
     ) async throws -> Data {
       guard package.installationIntent == .reinstall else {
         throw NativePreservedInstallError.unavailable
       }
       let approved = try EngineHandoffPackageImporter().stage1UpdatePlan(package, owner: owner)
-      try await validatePayload(package)
+      if localCheck {
+        try NativePayloadPreflight.checkMetadataOnly(package, owner: owner)
+      } else {
+        try await validatePayload(package)
+      }
       try validateSourceOwner(package, authorization)
       let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
       let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65_536)
@@ -517,18 +547,6 @@
         prebootUUID: try NativeSourceBootstrap.uuid(volumes.preboot.uuid),
         espUUID: target.esp.uuid, executeWindow: executeWindow)
 
-      let archive = try await IPSWArchive.open(
-        NativePayloadRangeReader(package.payloadURL, owner: owner))
-      guard
-        var plan = try await NativeESPPayloadPlan.make(
-          metadata: metadata, archive: archive, device: approved.deviceIdentifier,
-          firmware: firmware.version.components(separatedBy: " ")[0], executeWindow: executeWindow)
-      else { throw NativeStage1UpdateError.unsupportedStage1 }
-      if let customURL = package.customStage1URL {
-        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
-      }
-      let candidate = try NativeStage1UpdateCandidate(plan: plan, espUUID: target.esp.uuid)
-
       let mounts = NativeHandoffMounts(environment)
       let systemURL = try mounts.mounted(volumes.system.identifier, uuid: volumes.system.uuid)
       let system = try NativeHandoffFileTree(
@@ -544,6 +562,31 @@
         // Missing or unreadable records aren't an installation this can update.
         throw NativeStage1UpdateError.changedInstallation
       }
+      if localCheck {
+        guard package.customStage1URL == nil,
+          let identity = NativeStage1Identity(metadata: metadata),
+          try NativeBootChain.machORefusal(
+            metadata: metadata, deviceIdentifier: approved.deviceIdentifier,
+            firmware: firmware.version.components(separatedBy: " ")[0],
+            executeWindow: executeWindow) == nil,
+          identity.unchanged(staging: staging, records: records, binding: binding)
+        else { throw NeedsPayload() }
+        InstallerLog.progress("The boot loader is current. No image download was needed.")
+        return try NativeStage1Update.transcript(base, planDigest: approved.planDigest, staged: nil)
+      }
+
+      let archive = try await IPSWArchive.open(
+        NativePayloadRangeReader(package.payloadURL, owner: owner))
+      guard
+        var plan = try await NativeESPPayloadPlan.make(
+          metadata: metadata, archive: archive, device: approved.deviceIdentifier,
+          firmware: firmware.version.components(separatedBy: " ")[0], executeWindow: executeWindow)
+      else { throw NativeStage1UpdateError.unsupportedStage1 }
+      if let customURL = package.customStage1URL {
+        try plan.useCustomStage1(tree.read(customURL.lastPathComponent, maximum: 64 << 20))
+      }
+      let candidate = try NativeStage1UpdateCandidate(plan: plan, espUUID: target.esp.uuid)
+
       let decision = NativeStage1Update.decide(candidate, records: records)
       if decision == .unchanged {
         InstallerLog.progress("The boot loader is already up to date. Nothing was changed.")

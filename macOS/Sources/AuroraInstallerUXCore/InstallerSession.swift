@@ -871,6 +871,10 @@
             }
           }
           if request.preservingStage1, let source = request.preservedSource {
+            if request.updatingBootLoader {
+              return try await environment.prepareBootLoaderUpdatePlan(
+                sourceIdentifier: source, progress: progress)
+            }
             return try await environment.preparePreservedReinstallPlan(
               sourceIdentifier: source, progress: progress)
           }

@@ -2700,6 +2700,16 @@
     private(set) var targets = [InstallerPlanTarget]()
     private(set) var preservedSources = [String]()
 
+    var localBootLoaderCheck = false
+    func prepareBootLoaderUpdatePlan(
+      sourceIdentifier: String,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay {
+      if localBootLoaderCheck { payloadPrefetchRequired = false }
+      return try await preparePreservedReinstallPlan(
+        sourceIdentifier: sourceIdentifier, progress: progress)
+    }
+
     func preparePlan(
       auroraBytes: UInt64?, target: InstallerPlanTarget,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
