@@ -646,6 +646,53 @@ class UpdateTest(Case):
         with self.assertRaisesRegex(awf.Refused, "no Wi-Fi firmware for this Mac's board"):
             self.update(esp, self.macos(wifi_tree("new")))
 
+    def test_failed_fallback_rename_undoes_even_a_partial_swap(self):
+        # A file followed by a directory, with three renames per swap.
+        for failure in range(1, 7):
+            with self.subTest(failure=failure):
+                root = self.root / str(failure)
+                esp, staged = root / "esp", root / "staged"
+                for base, content in ((esp, b"old"), (staged, b"new")):
+                    (base / "vendorfw").mkdir(parents=True)
+                    (base / "archive").write_bytes(content)
+                    (base / "vendorfw" / "manifest").write_bytes(content)
+                pairs = [(staged / n, esp / n) for n in ("archive", "vendorfw")]
+                before = awf.tree_hashes(esp)
+                real = os.rename
+                calls = []
+
+                def rename(src, dst):
+                    calls.append((src, dst))
+                    if len(calls) == failure:
+                        raise OSError("rename failed")
+                    real(src, dst)
+
+                with mock.patch.object(os, "rename", side_effect=rename):
+                    with self.assertRaisesRegex(awf.Transient, "was undone"):
+                        awf.commit(esp, pairs, self.backups, swap=lambda a, b: False)
+                self.assertEqual(awf.tree_hashes(esp), before)
+                self.assertEqual(sorted(p.name for p in esp.iterdir()), ["archive", "vendorfw"])
+
+    def test_failed_fallback_undo_names_the_backup(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        staged = self.root / "replacement"
+        staged.write_bytes(b"new")
+        archive = esp / "asahi" / "all_firmware.tar.gz"
+        real = os.rename
+        calls = []
+
+        def rename(src, dst):
+            calls.append((src, dst))
+            if len(calls) in (2, 3):
+                raise OSError("rename failed")
+            real(src, dst)
+
+        with mock.patch.object(os, "rename", side_effect=rename):
+            with self.assertRaisesRegex(awf.Transient, "could not be undone.*restore from") as raised:
+                awf.commit(esp, [(staged, archive)], self.backups, swap=lambda a, b: False)
+        self.assertIn(str(self.backups), str(raised.exception))
+        self.assertTrue(archive.with_name(archive.name + ".old").is_file())
+
     def test_failed_swap_leaves_esp(self):
         esp = make_esp(self.root, wifi_tree("old"))
         before = awf.tree_hashes(esp)

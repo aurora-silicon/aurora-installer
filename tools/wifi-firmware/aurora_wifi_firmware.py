@@ -1263,26 +1263,33 @@ def exchange(a, b):
     raise OSError(e, os.strerror(e), str(a))
 
 
-def swap_in(new, cur, swap=exchange):
-    """Put new at cur; the old content ends at new. Returns an undo."""
+def swap_in(new, cur, undo, swap=exchange):
+    """Put new at cur and record how to undo even a partial swap."""
     if swap(new, cur):
-        return lambda: swap(new, cur) or (_ for _ in ()).throw(OSError("could not swap back"))
+        def swap_back():
+            if not swap(new, cur):
+                raise OSError("could not swap back")
+
+        undo.append(swap_back)
+        return
+
     old = pathlib.Path(str(cur) + ".old")
     if os.path.lexists(old):
         raise Transient(f"{old} is in the way; move it aside first")
-    os.rename(cur, old)
-    try:
-        os.rename(new, cur)
-    except BaseException:
-        os.rename(old, cur)
-        raise
-    os.rename(old, new)
 
-    def undo():
-        os.rename(cur, old)
-        os.rename(new, cur)
-        os.rename(old, new)
-    return undo
+    # The third rename can fail after the new content is already live.
+    # Stop at the first failed undo for this pair, so a later rename
+    # cannot overwrite the only remaining copy of a file.
+    moves = []
+
+    def undo_moves():
+        for src, dst in reversed(moves):
+            os.rename(dst, src)
+
+    undo.append(undo_moves)
+    for src, dst in ((cur, old), (new, cur), (old, new)):
+        os.rename(src, dst)
+        moves.append((src, dst))
 
 
 def fsync_tree(path):
@@ -1356,7 +1363,7 @@ def commit(esp, pairs, backup, swap=exchange):
             copy_verified(src, new)
         os.sync()
         for _, new, cur in staging:
-            undo.append(swap_in(new, cur, swap))
+            swap_in(new, cur, undo, swap)
     except BaseException as e:
         failed = []
         for u in reversed(undo):
