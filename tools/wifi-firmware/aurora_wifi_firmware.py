@@ -114,10 +114,11 @@ class Refused(Exception):
 class NoSpace(Refused):
     """The ESP lacks the free space a change needs; nothing was changed."""
 
-    def __init__(self, need):
+    def __init__(self, need, vendor_need=0):
         mib = (need + (1 << 20) - 1) >> 20
         super().__init__(f"the ESP needs {need:,} bytes of free space ({mib} MiB rounded up)")
         self.need = need
+        self.vendor_need = vendor_need
 
 
 class Transient(Refused):
@@ -1087,9 +1088,9 @@ def free_space(esp):
     return st.f_bavail * st.f_frsize + sum(allocated_size(p) for p in leftovers(esp))
 
 
-def require_space(esp, need):
+def require_space(esp, need, *, vendor_need=0):
     if free_space(esp) < need:
-        raise NoSpace(need)
+        raise NoSpace(need, vendor_need)
 
 
 def raw_wifi(all_fw):
@@ -1690,7 +1691,10 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         # fewer files). This floor stays under that check's need: tar and cpio
         # headers move it by kilobytes, the check adds 4 MiB.
         growth = files_bytes(files) - owned_bytes(vendorfw, owns)
-        require_space(esp, max(0, tree_size(vendorfw) + 2 * growth))
+        floor = max(0, tree_size(vendorfw) + 2 * growth)
+        # If only the raw archive differs, replacing it elsewhere could
+        # leave nothing to update, even below the vendorfw estimate.
+        require_space(esp, floor, vendor_need=0 if same else floor)
 
         staged = tmp / "vendorfw"
         staged.mkdir()
@@ -1714,8 +1718,9 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             text = (log_text if log_text is not None else kernel_log()) if optional else ""
             required = sorted({x for part in parts for x in part.always}
                               | {x for x in optional if probe(x, text)})
-        require_space(esp, tree_size(staged) + (0 if raw_same else new_fw.stat().st_size)
-                      + (4 << 20))
+        vendor_need = tree_size(staged) + (4 << 20)
+        require_space(esp, vendor_need + (0 if raw_same else new_fw.stat().st_size),
+                      vendor_need=0 if same else vendor_need)
         out("Check passed: the rebuilt vendorfw keeps every other file by path, hash and mode "
             "and holds exactly the converted set.")
         if dry_run:
@@ -2004,14 +2009,34 @@ def remembered(error):
     return isinstance(error, Refused) and not isinstance(error, Transient)
 
 
+def space_inputs(esp, include_raw):
+    """What can change the staging requirement without changing the radios."""
+    vendor = pathlib.Path(esp) / "vendorfw"
+    # The new package keeps the other files too. The early estimate uses
+    # the current package size, and the raw archive might no longer need
+    # replacing. A FAT timestamp and length can miss a replacement.
+    try:
+        inputs = {"manifest": file_sha256(vendor / "manifest.txt"), "size": tree_size(vendor)}
+        if include_raw:
+            raw = esp_all_firmware(esp)
+            inputs["raw"] = file_sha256(raw) if raw.is_file() else None
+        return inputs
+    except OSError:
+        return None
+
+
 def refusal(error, macos, esp):
     """What a refused boot remembers: the reason, and the inputs that decide
     it (the macOS build, the ESP's radio set and this tool's code) so an
     unchanged Mac does not read, convert and stage the same trees at every
     boot."""
-    return {"build": macos.build, "device": macos.device, "board": macos.board, "version": macos.version,
-            "esp_wifi": esp_wifi_digest(esp),
-            "tool": tool_digest(), "reason": str(error), "need": getattr(error, "need", None)}
+    record = {"build": macos.build, "device": macos.device, "board": macos.board,
+              "version": macos.version, "esp_wifi": esp_wifi_digest(esp),
+              "tool": tool_digest(), "reason": str(error), "need": getattr(error, "need", None)}
+    if isinstance(error, NoSpace):
+        record["vendor_need"] = error.vendor_need
+        record["space_inputs"] = space_inputs(esp, error.vendor_need < error.need)
+    return record
 
 
 def source_key():
@@ -2028,9 +2053,8 @@ def same_source(record, key):
 def refusal_stands(refused, key, esp):
     """True while nothing a remembered refusal depended on has changed: the
     same board and stub firmware version (so the same restore image), the
-    same ESP radio set, the same tool and,
-    for a lack of space, still too little free space on the ESP (counting
-    what an earlier run's leftovers hold, which the next try removes)."""
+    same ESP radio set, the same tool and, for a lack of space, unchanged
+    staging inputs and still too little space after removing leftovers."""
     if not same_source(refused, key) \
             or not refused.get("esp_wifi") or refused["esp_wifi"] != esp_wifi_digest(esp) \
             or refused.get("tool") != tool_digest():
@@ -2038,7 +2062,17 @@ def refusal_stands(refused, key, esp):
     need = refused.get("need")
     if need is None:
         return True
-    return free_space(esp) < need
+    free = free_space(esp)
+    inputs = refused.get("space_inputs")
+    if free >= need or not inputs:
+        return False
+    # Do not read a large raw archive at every boot when even the
+    # vendorfw copy alone would still be refused.
+    include_raw = free >= refused.get("vendor_need", 0)
+    if not include_raw:
+        inputs = dict(inputs)
+        inputs.pop("raw", None)
+    return inputs == space_inputs(esp, include_raw)
 
 
 def wait_for_network():

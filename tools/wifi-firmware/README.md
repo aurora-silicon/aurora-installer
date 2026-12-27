@@ -138,8 +138,12 @@ read again while the build, that set and the tool stay the same; a newer
 tool (one that follows more radios or converts differently) checks it once.
 A refusal is remembered with the macOS build, the ESP's radio
 set and the tool (a digest of its code and the converters) it was made
-for; later boots skip the work until one of them changes or, for a lack of
-space, the ESP has the space. A copy or swap that failed is not
+for. Later boots skip the work until one of them changes. For a space
+refusal, the tool also retries when the ESP has enough room, when the
+vendorfw manifest or package size changes, or when the raw archive
+changes and the update could now fit. A cached space refusal skips
+reading that archive when even the required vendor package cannot fit.
+A copy or swap that failed is not
 remembered: the next boot tries again. `aurora-wifi-firmware update`
 always tries again.
 

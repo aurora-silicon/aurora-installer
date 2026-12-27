@@ -180,9 +180,9 @@ def needs(fn):
     """Runs fn() and returns what each require_space asked for, in order."""
     asked, real = [], awf.require_space
 
-    def record(esp, need):
+    def record(esp, need, **kwargs):
         asked.append(need)
-        return real(esp, need)
+        return real(esp, need, **kwargs)
     with mock.patch.object(awf, "require_space", side_effect=record):
         fn()
     return asked
@@ -1316,6 +1316,66 @@ class MainTest(Case):
             self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.read_state()["result"], "updated")
         self.assertEqual(awf.leftovers(self.esp), [])
+
+    def test_space_refusal_tracks_the_raw_archive(self):
+        raw = awf.esp_all_firmware(self.esp)
+        ref = make_esp(self.root / "ref", wifi_tree("new"))
+        replacement = awf.esp_all_firmware(ref).read_bytes()
+        # FAT timestamps and lengths alone cannot identify the archive.
+        size = max(raw.stat().st_size, len(replacement))
+        raw.write_bytes(raw.read_bytes().ljust(size, b"\0"))
+        stamp = raw.stat().st_mtime_ns
+        need = max(needs(lambda: self.update(self.esp, self.mac, dry_run=True)))
+        with Disk(self.esp, awf.tree_size(self.esp) + need - 1).patch():
+            self.assertEqual(self.run_main("boot"), 1)
+            with mock.patch.object(awf, "restore_image", side_effect=AssertionError("retried")):
+                self.assertEqual(self.run_main("boot"), 1)
+            # The raw files now match. Only vendorfw needs staging.
+            raw.write_bytes(replacement.ljust(size, b"\0"))
+            os.utime(raw, ns=(stamp, stamp))
+            self.assertEqual(self.run_main("check"), 0)
+            self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.read_state()["result"], "updated")
+        self.assertEqual(raw.read_bytes(), replacement.ljust(size, b"\0"))
+
+    def test_space_refusal_tracks_other_files_in_vendorfw(self):
+        original = self.esp
+        self.esp = make_esp(self.root / "large", wifi_tree("old"), {
+            "asmedia/other.bin": FWFile("other", b"x" * 32768)})
+        shutil.copyfile(awf.esp_all_firmware(original), awf.esp_all_firmware(self.esp))
+        need = max(needs(lambda: self.update(self.esp, self.mac, dry_run=True)))
+        with Disk(self.esp, awf.tree_size(self.esp) + need - 1).patch():
+            self.assertEqual(self.run_main("boot"), 1)
+        # A smaller package with the same radio entries now fits.
+        self.esp = original
+        with Disk(self.esp, awf.tree_size(self.esp) + need - 1).patch():
+            self.assertEqual(self.run_main("check"), 0)
+            self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.read_state()["result"], "updated")
+
+    def test_space_refusal_skips_the_raw_archive_below_the_vendor_floor(self):
+        raw = awf.esp_all_firmware(self.esp)
+        digest = awf.file_sha256
+
+        def small_only(path):
+            self.assertNotEqual(path, raw)
+            return digest(path)
+
+        with Disk(self.esp, awf.tree_size(self.esp)).patch(), \
+                mock.patch.object(awf, "file_sha256", side_effect=small_only):
+            self.assertEqual(self.run_main("boot"), 1)
+            with mock.patch.object(awf, "restore_image", side_effect=AssertionError("retried")):
+                self.assertEqual(self.run_main("boot"), 1)
+
+    def test_raw_only_change_can_clear_even_a_full_esp_refusal(self):
+        ref = make_esp(self.root / "ref", wifi_tree("new"))
+        shutil.copytree(ref / "vendorfw", self.esp / "vendorfw", dirs_exist_ok=True)
+        with Disk(self.esp, 0).patch():
+            self.assertEqual(self.run_main("boot"), 1)
+            shutil.copyfile(awf.esp_all_firmware(ref), awf.esp_all_firmware(self.esp))
+            self.assertEqual(self.run_main("boot"), 0)
+            self.assertEqual(awf.read_state()["result"], "identical")
+        self.assertFalse(self.backups.exists())
 
     def test_a_refusal_for_another_tool_is_tried_again(self):
         old = awf.refusal(awf.Refused("an old converter's bug"), self.mac, self.esp)
