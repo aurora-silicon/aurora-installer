@@ -30,9 +30,7 @@
       guard let document = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
         let templates = document["os_list"] as? [[String: Any]]
       else { throw NativeOSPartitionError.invalidMetadata }
-      let selected = templates.filter {
-        $0[PublishedContractNames.osTargetKey] as? String == PublishedContractNames.fullOSTarget
-      }
+      let selected = PublishedContractNames.fullOSTemplates(templates)
       guard selected.count == 1, let template = selected.first,
         let label = template["default_os_name"] as? String, !label.isEmpty,
         let rows = template["partitions"] as? [[String: Any]], rows.count == 3,

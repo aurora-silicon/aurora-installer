@@ -95,7 +95,7 @@
     /// been fetched (for example, speculative stub prefetch on app open).
     private static let unrestrictedMetadata: NativeInstallationMetadata = {
       let payload =
-        #"{"os_list":[{"omarchy_target":"apple-silicon-full-os","#
+        #"{"os_list":[{"aurora_target":"apple-silicon-full-os","#
         + #""default_os_name":"Aurora","partitions":[{"size":"1GiB"}]}]}"#
       return try! NativeInstallationMetadata(data: Data(payload.utf8))
     }()

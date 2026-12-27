@@ -90,9 +90,7 @@
             "installed_bytes", "verification", "content_sha256",
           ])
       }
-      let matching = templates.filter {
-        $0[PublishedContractNames.osTargetKey] as? String == PublishedContractNames.fullOSTarget
-      }
+      let matching = PublishedContractNames.fullOSTemplates(templates)
       guard matching.count == 1, let template = matching.first,
         let partitions = template["partitions"] as? [[String: Any]], partitions.count == 3,
         template["icon"] as? String == installed.startupVolumeIcon.member,

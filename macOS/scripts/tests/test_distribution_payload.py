@@ -103,6 +103,9 @@ class DistributionPayloadTests(unittest.TestCase):
         output = self.root / 'output'
         payload.assemble(self.bundle, self.app, output, release_id="fixture")
         metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['aurora_target'], 'apple-silicon-full-os')
+        self.assertNotIn('omarchy_target', metadata)
+        self.assertEqual(metadata['recovery_gui'], 'aurora-native-v1')
         self.assertEqual(metadata['installation_profile'], 'fedora-kde')
         self.assertEqual(metadata['partitions'][0]['volume_id'], '0xA1B2C3D4')
         with zipfile.ZipFile(output / metadata['package']) as archive:
@@ -148,7 +151,7 @@ class DistributionPayloadTests(unittest.TestCase):
         payload.assemble_uefi_only(self.bundle, output)
         metadata = output / 'installer-data-uefi-only.json'
         template, = json.loads(metadata.read_text())['os_list']
-        self.assertEqual(template['omarchy_target'], 'apple-silicon-uefi-only')
+        self.assertEqual(template['aurora_target'], 'apple-silicon-uefi-only')
         self.assertEqual(template['installation_profile'], 'uefi-only')
         self.assertEqual(template['layout_kind'], 'uefi-only-v1')
         self.assertEqual(template['aurora_stage1']['qualified_machines'], {})
