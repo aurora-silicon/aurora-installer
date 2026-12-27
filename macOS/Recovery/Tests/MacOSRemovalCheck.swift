@@ -69,7 +69,8 @@ import Foundation
   }
   static func layout(
     partitions: [(String, [String: Any])] = basePartitions,
-    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil
+    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil,
+    checkStartupVolume: (String, String) throws -> Bool = { _, _ in false }
   ) throws -> WholeDiskLayout {
     let list: [String: Any] = [
       "AllDisksAndPartitions": [
@@ -117,7 +118,8 @@ import Foundation
     ]
     return try WholeDiskLayout.parse(
       disk: "disk0", diskSize: 251_000_193_024, list: list,
-      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg)
+      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg,
+      checkStartupVolume: checkStartupVolume)
   }
   static func refused(_ text: String, _ body: () throws -> Void) {
     do {
@@ -130,7 +132,20 @@ import Foundation
 
   static func main() throws {
     // The normal case: exactly macOS goes; six partitions stay.
-    let before = try layout()
+    var probes = [String]()
+    let before = try layout { id, reference in
+      precondition(id == macSystem)
+      probes.append(reference)
+      return false
+    }
+    precondition(probes == ["disk3"])  // No external disk, no unrelated volume.
+    refused("couldn’t check System") {
+      _ = try layout { _, _ in throw MacOSRemovalRefusal(message: "couldn’t check System") }
+    }
+    refused("no macOS") {
+      let startup = try layout { _, _ in true }
+      _ = try MacOSRemoval.plan(startup, installation: installation)
+    }
     let plan = try MacOSRemoval.plan(before, installation: installation)
     precondition(plan.partition.uuid == macStore && plan.partition.identifier == "disk0s2")
     precondition(plan.kept.map(\.uuid) == [isc, stubStore, esp, boot, root, recovery])
@@ -425,6 +440,18 @@ import Foundation
     ]
     try MacOSRemoval.requireRecoveryReady(
       readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    for fakeFlag in [0, 1, 2] {
+      let user: [String: Any] = ["APFSCryptoUserUUID": ownerGUID, "VolumeOwner": fakeFlag]
+      precondition(
+        !MacOSRemoval.hasVolumeOwner(generatedUID: ownerGUID, usersPlist: ["Users": [user]]))
+    }
+    let duplicate = ownerOnlyUsers["Users"] as! [[String: Any]]
+    precondition(
+      !MacOSRemoval.hasVolumeOwner(
+        generatedUID: ownerGUID, usersPlist: ["Users": duplicate + duplicate]))
+    precondition(
+      !MacOSRemoval.hasRecoveryKey(
+        usersPlist: ["Users": [["APFSCryptoUserType": "PersonalRecovery"]]]))
     refused("still marked as installing") {
       try MacOSRemoval.requireRecoveryReady(
         WholeDiskRecoveryReadiness(
@@ -481,6 +508,60 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
+    for outcome in [notStarted, finish, done] {
+      var writes = [String]()
+      let preview = outcome.apply(
+        dryRun: true, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      precondition(writes.isEmpty)
+      if outcome == .finish { precondition(preview?.contains("Dry run") == true) }
+      _ = outcome.apply(
+        dryRun: false, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      switch outcome {
+      case .notStarted: precondition(writes == ["discard"])
+      case .finish: precondition(writes == ["publish"])
+      case .complete: precondition(writes.isEmpty)
+      }
+    }
+    refused("doesn’t match the disk") {
+      _ = try MacOSRemoval.resume(journal: complete, installation: installation, now: before)
+    }
+    // A stale claim flag in a journal must never reach Linux's record.
+    var stale = roundTrip
+    stale["one_shot_initramfs"] = true
+    stale["initramfsFallback"] = "stale"
+    stale["unknown"] = true
+    let clean = MacOSRemoval.linuxRecord(stale, bootMode: .dualBoot)
+    precondition(
+      clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
+        && clean["unknown"] == nil)
+    let cleanSingle = MacOSRemoval.linuxRecord(stale, bootMode: .singleBoot)
+    precondition(
+      cleanSingle["boot_mode"] as? String == "single_boot"
+        && cleanSingle["one_shot_initramfs"] as? Bool == true
+        && cleanSingle["initramfsFallback"] == nil && cleanSingle["unknown"] == nil)
+    for (change, problem) in [
+      (["schema": true], "unreadable"),
+      (["freeSize": 123.75], "incomplete"),
+      (["freeOffset": false], "incomplete"),
+      (["removedSize": 0], "incomplete"),
+      (["removedOffset": UInt64.max], "incomplete"),
+      (["freeSize": UInt64.max], "incomplete"),
+      (["freeOffset": free.offset - 4096, "freeSize": free.size + 4096], "doesn’t match"),
+      (["freeSize": free.size + 4096], "doesn’t match"),
+      (["removedSize": free.size + 4096], "doesn’t match"),
+    ] as [([String: Any], String)] {
+      refused(problem) {
+        _ = try MacOSRemoval.resume(
+          journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
+      }
+    }
+    var shrunken = roundTrip
+    shrunken["removedSize"] = plan.partition.size - 4096
+    refused("doesn’t match") {
+      _ = try MacOSRemoval.resume(journal: shrunken, installation: installation, now: before)
+    }
     let linux = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
@@ -566,7 +647,10 @@ import Foundation
           journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
       }
     }
-    for key in ["removedPartitionUUID", "removedContainerUUID", "kept"] {
+    for key in [
+      "removedPartitionUUID", "removedContainerUUID", "kept", "removedOffset", "removedSize",
+      "freeOffset", "freeSize",
+    ] {
       var missing = roundTrip
       missing.removeValue(forKey: key)
       refused("incomplete") {
