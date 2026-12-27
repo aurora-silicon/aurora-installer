@@ -384,6 +384,37 @@
       }
     }
 
+    func testRecoveryCanFinishAnInterruptedImportCleanup() throws {
+      let root = try workspace()
+      _ = try PrivateInstallerJobFiles(directory: root.appendingPathComponent("installation-jobs"))
+      let orphan = try imported(in: root)
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let controls = ["manifest.json", "request.json", "identity.json"]
+      let fm = FileManager.default
+      for stop in ["payload.zip", "manifest.json"] {
+        var attempted: [String] = []
+        jobs.removeOrphanedRecoveryImports { path in
+          let name = URL(fileURLWithPath: path).lastPathComponent
+          attempted.append(name)
+          return name == stop ? -1 : unlink(path)
+        }
+        XCTAssertEqual(attempted, stop == "payload.zip" ? [stop] : ["payload.zip", stop])
+        for file in controls {
+          XCTAssertTrue(fm.fileExists(atPath: orphan.appendingPathComponent(file).path))
+        }
+      }
+      XCTAssertFalse(fm.fileExists(atPath: orphan.appendingPathComponent("payload.zip").path))
+
+      let restarted = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      var remaining: [String] = []
+      restarted.removeOrphanedRecoveryImports { path in
+        remaining.append(URL(fileURLWithPath: path).lastPathComponent)
+        return unlink(path)
+      }
+      XCTAssertEqual(remaining, controls)
+      XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+    }
+
     func testUnreadableJobHistoryKeepsWorkHeld() throws {
       let root = try workspace()
       let fresh = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())

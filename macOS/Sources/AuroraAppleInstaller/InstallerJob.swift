@@ -973,7 +973,7 @@
     /// Before publishing the Recovery session, reclaim imports left between
     /// copying the payload and recording the package. The desktop helper also
     /// uses this directory. Never decide retry eligibility for it here.
-    func removeOrphanedRecoveryImports() {
+    func removeOrphanedRecoveryImports(unlinkFile: (String) -> Int32 = { unlink($0) }) {
       lock.withLock {
         guard loaded, loadError == nil, work.isIdle else { return }
         let fm = FileManager.default
@@ -989,14 +989,14 @@
           EngineHandoffPackageImporter.isImportedPackageName($0) && !kept.contains($0)
         }
         guard !candidates.isEmpty, savedImportsMatch() else { return }
-        for name in candidates {
+        let controls = ["manifest.json", "request.json", "identity.json"]
+        packages: for name in candidates {
           let package = workingDirectory.appendingPathComponent(name, isDirectory: true)
           var info = stat()
           guard lstat(package.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
             info.st_uid == parent.st_uid, info.st_dev == parent.st_dev, info.st_mode & 0o077 == 0,
             let files = try? fm.contentsOfDirectory(atPath: package.path),
-            files.contains("manifest.json"), files.contains("request.json"),
-            files.contains("identity.json")
+            controls.allSatisfy(files.contains)
           else { continue }
           // Recovery imports are flat. Leave nested staging, links and
           // unfamiliar layouts to the normal helper.
@@ -1008,7 +1008,14 @@
                 && item.st_uid == parent.st_uid && item.st_mode & 0o077 == 0 && item.st_nlink == 1
             })
           else { continue }
-          for file in files { _ = unlink(package.appendingPathComponent(file).path) }
+          // Keep the import recognizable on restart until every payload
+          // file is gone, even if a removal fails partway through.
+          let payloads = files.filter { !controls.contains($0) }
+          for file in payloads + controls {
+            guard unlinkFile(package.appendingPathComponent(file).path) == 0 else {
+              continue packages
+            }
+          }
           _ = rmdir(package.path)
         }
       }
