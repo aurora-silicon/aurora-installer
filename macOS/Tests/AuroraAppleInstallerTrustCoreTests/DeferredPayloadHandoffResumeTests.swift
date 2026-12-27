@@ -89,7 +89,8 @@
         process: process
       )
 
-      let captured = try XCTUnwrap(await submitter.captured)
+      let recordedCapture = await submitter.captured
+      let captured = try XCTUnwrap(recordedCapture)
       let manifest = try XCTUnwrap(
         try JSONSerialization.jsonObject(with: captured.manifestData) as? [String: Any])
       let payloadSource = try XCTUnwrap(manifest["payload_source"] as? [String: Any])
@@ -412,7 +413,8 @@
         authorization: AlwaysGrantAuthorization(),
         process: process
       )
-      return try XCTUnwrap(await submitter.captured?.imported)
+      let recordedCapture = await submitter.captured
+      return try XCTUnwrap(recordedCapture?.imported)
     }
 
     private func makeFixture(
