@@ -663,6 +663,22 @@
         approval: .sessionAuthorization(authorizationExternalForm), erasing: erasing)
     }
 
+    /// Plans giving the free space directly after macOS back to it, also when
+    /// other systems follow. Read-only: the ticket is executed like removal's,
+    /// with its own phrase and approval, and has nothing it could delete.
+    public func freeSpaceReview() async throws -> AuroraRemovalReply {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      try work.beginJob()
+      defer { work.endJob() }
+      try requireNoInterruptedRemoval()
+      let disks = removalDisks
+      removalPlan = nil
+      let plan = try await Task.detached { try AuroraRemovalPlan(returningSpaceOn: disks) }.value
+      let ticket = plan.ticket(id: UUID())
+      removalPlan = (ticket, plan, Date().addingTimeInterval(300))
+      return AuroraRemovalReply(ticket: ticket, message: plan.summary)
+    }
+
     private func performRemoval(
       ticketID: UUID?, confirmation: String, approval: RemovalApproval?,
       erasing: String?
@@ -764,6 +780,9 @@
               try retireExecutionJournals(
                 in: workingDirectory, removal: approved.ticket.id,
                 overlapping: erased.extent(of: approved.plan.members))
+            } else if let returned = approved.plan.returnedExtent {
+              try retireExecutionJournals(
+                in: workingDirectory, removal: approved.ticket.id, overlapping: returned)
             } else {
               try retireExecutionJournals(in: workingDirectory, removal: approved.ticket.id)
             }
@@ -1328,6 +1347,21 @@
       removal(
         erasing: nil, ticket: ticket, confirmation: confirmation, machineOwner: machineOwner,
         password: password, reply: reply)
+    }
+
+    public func freeSpaceReview(reply: @escaping @Sendable (Data?, NSError?) -> Void) {
+      sessionLifecycle?.noteActivity()
+      let server = server
+      Task {
+        do {
+          reply(try JSONEncoder().encode(try await server.freeSpaceReview()), nil)
+        } catch {
+          let message =
+            (error as? RemovalFailure)?.message
+            ?? "The helper could not read the free space. Make sure no installation is running. Nothing was changed."
+          reply(try? JSONEncoder().encode(AuroraRemovalReply(message: message)), nil)
+        }
+      }
     }
 
     public func erase(

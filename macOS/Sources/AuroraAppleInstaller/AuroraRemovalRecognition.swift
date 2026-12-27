@@ -22,7 +22,34 @@
     ]
     static let maximumESP: UInt64 = 1 << 30
 
-    static func recognize(_ snapshot: RemovalSnapshot) throws -> RemovalLayout {
+    /// The unallocated space directly after the running macOS, whatever
+    /// follows it. Giving it back deletes nothing and moves nothing: macOS
+    /// grows only up to the next partition, so other systems don't matter.
+    static func spaceAfterMacOS(_ snapshot: RemovalSnapshot) throws -> (
+      macOS: RemovalPartition, target: UInt64
+    ) {
+      let parts = try consistentPartitions(snapshot)
+      guard parts.count >= 3, parts[0].type == "Apple_APFS_ISC",
+        parts[parts.count - 1].type == "Apple_APFS_Recovery",
+        let index = parts.firstIndex(where: { $0.uuid == snapshot.macOSStoreUUID }),
+        parts[index].type == "Apple_APFS",
+        snapshot.containers.filter({
+          $0.storeUUID == parts[index].uuid && $0.uuid == snapshot.macOSContainerUUID
+        }).count == 1
+      else {
+        throw RemovalFailure(message: RemovalText.unexpectedFrame(parts, snapshot))
+      }
+      let macOS = parts[index]
+      let next = parts[index + 1]
+      guard next.offset - macOS.end >= minimumFreeSpace else {
+        throw RemovalFailure(message: RemovalText.nothingToReturn(gap: next.offset - macOS.end))
+      }
+      return (macOS, next.offset - macOS.offset)
+    }
+
+    private static func consistentPartitions(_ snapshot: RemovalSnapshot) throws
+      -> [RemovalPartition]
+    {
       let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
       guard !parts.isEmpty, parts.count <= 32,
         Set(parts.map(\.uuid)).count == parts.count,
@@ -32,6 +59,11 @@
       else {
         throw RemovalFailure(message: RemovalText.inconsistent(parts, snapshot))
       }
+      return parts
+    }
+
+    static func recognize(_ snapshot: RemovalSnapshot) throws -> RemovalLayout {
+      let parts = try consistentPartitions(snapshot)
       guard parts.count >= 3, parts[0].type == "Apple_APFS_ISC",
         parts[parts.count - 1].type == "Apple_APFS_Recovery",
         parts[1].type == "Apple_APFS", parts[1].uuid == snapshot.macOSStoreUUID,
@@ -54,8 +86,11 @@
       }
 
       let stranded = strandedFreeSpace(middle: middle, recovery: recovery)
+      let gap = middle[0].offset - macOS.end
       func refuse(_ finding: String) -> RemovalFailure {
-        RemovalFailure(message: RemovalText.refusal(finding, stranded: stranded, snapshot))
+        RemovalFailure(
+          message: RemovalText.refusal(
+            finding, stranded: stranded, returnable: gap >= minimumFreeSpace ? gap : nil, snapshot))
       }
       let kinds = middle.map { classify($0, snapshot) }
       let others = zip(middle, kinds).filter { $0.1 == .otherSystem }.map(\.0)
@@ -387,7 +422,7 @@
 
     static func refusal(
       _ finding: String, stranded: (bytes: UInt64, behind: [RemovalPartition])?,
-      _ snapshot: RemovalSnapshot
+      returnable: UInt64? = nil, _ snapshot: RemovalSnapshot
     ) -> String {
       var message = finding
       if let stranded {
@@ -395,7 +430,17 @@
         message +=
           " \(size(stranded.bytes)) of unallocated space isn’t directly after macOS: \(ids) \(stranded.behind.count == 1 ? "sits" : "sit") between them, so macOS can’t grow into it."
       }
+      if let returnable {
+        message +=
+          " The \(size(returnable)) free directly after macOS can still go back to it: choose Give to macOS… next to that free space."
+      }
       return message + " Nothing was changed."
+    }
+
+    static func nothingToReturn(gap: UInt64) -> String {
+      gap == 0
+        ? "There’s no free space directly after macOS. The disk wasn’t changed."
+        : "The \(size(gap)) free directly after macOS is too small to give back. The disk wasn’t changed."
     }
 
     static func inconsistent(_ parts: [RemovalPartition], _ snapshot: RemovalSnapshot) -> String {

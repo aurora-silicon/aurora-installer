@@ -35,6 +35,10 @@
       "There’s free space to install into. You don’t need to erase anything or shrink macOS."
     public static let partitionsFreeSpace = "Free space"
     public static let partitionsFreeSpaceTooSmall = "too small to install into"
+    public static let returnSpaceButton = "Give to macOS…"
+    public static let returnSpaceHelp =
+      "Make macOS bigger by this free space. Nothing is deleted, and other systems stay as they are."
+    public static let returnSpaceChecking = "Checking the free space after macOS…"
     public static let partitionsAddHeading = "Where to install"
     public static let partitionsNoRoomTitle = "No room for another installation"
     /// Linux this app didn't install: by hand, with another installer, or

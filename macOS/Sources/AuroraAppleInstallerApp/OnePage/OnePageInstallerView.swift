@@ -43,6 +43,8 @@ struct OnePageInstallerView: View {
   /// Erase one installation: the removal service's review, which must find
   /// the startup container with this partition UUID.
   let onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void
+  /// Give the free space directly after macOS back to it.
+  let onReturnSpace: () -> Void
   let onChooseSystem: (() -> Void)?
   /// Rendering an already driven session: no inspection on appear and no
   /// sheets, which the renderer draws on their own.
@@ -58,6 +60,7 @@ struct OnePageInstallerView: View {
     onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in },
     onRemoveLinux: @escaping () -> Void = {},
     onEraseInstallation: @escaping (DiskLayoutDisplay.EraseTarget) -> Void = { _ in },
+    onReturnSpace: @escaping () -> Void = {},
     onChooseSystem: (() -> Void)? = nil
   ) {
     _session = State(
@@ -76,6 +79,7 @@ struct OnePageInstallerView: View {
     self.onSessionAvailable = onSessionAvailable
     self.onRemoveLinux = onRemoveLinux
     self.onEraseInstallation = onEraseInstallation
+    self.onReturnSpace = onReturnSpace
     self.onChooseSystem = onChooseSystem
   }
 
@@ -98,6 +102,7 @@ struct OnePageInstallerView: View {
       onSessionAvailable = { _ in }
       onRemoveLinux = {}
       onEraseInstallation = { _ in }
+      onReturnSpace = {}
       onChooseSystem = {}
       rendersExistingSession = true
     }
@@ -558,7 +563,8 @@ struct OnePageInstallerView: View {
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
-        onOpenStartupDisk: { _ = session.openStartupDisk() })
+        onOpenStartupDisk: { _ = session.openStartupDisk() },
+        onReturnSpace: onReturnSpace)
 
     case .preparingPlan(let update):
       DownloadPanel(update: update)
