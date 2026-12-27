@@ -21,7 +21,7 @@ struct RecoveryHandoffView: View {
   @State var showingShutdownConfirmation = false
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
-  @State private var showingDetails = false
+  @State private var requestStartupDiskAfterFailure = false
   /// The password sheet that chooses the new system as the startup disk again.
   @State private var startupDiskSheet: CredentialSheetContext?
   @Environment(\.installerFlavour) private var flavour
@@ -200,14 +200,34 @@ struct RecoveryHandoffView: View {
     } message: {
       Text("The installed app shuts down here.\nThis simulation keeps your Mac running.")
     }
-    .alert("Couldn’t prepare to shut down", isPresented: $showingFailure) {
-      if Copy.needsStartupDisk(failure) {
-        Button(Copy.enterPassword) { startupDiskSheet = Self.startupDiskContext() }
+    .sheet(
+      isPresented: $showingFailure,
+      onDismiss: {
+        if requestStartupDiskAfterFailure {
+          requestStartupDiskAfterFailure = false
+          startupDiskSheet = Self.startupDiskContext()
+        }
       }
-      Button("Show Details") { showingDetails = true }
-      Button("Close", role: .cancel) {}
-    } message: {
-      Text(Copy.failure(failure, pick: startupDiskName))
+    ) {
+      InstallerMessage(
+        headline: "Couldn’t prepare to shut down",
+        lines: [Copy.failure(failure, pick: startupDiskName)],
+        technical: failure
+      ) {
+        EmptyView()
+      } actions: {
+        Button("Close", role: .cancel) { showingFailure = false }
+          .auroraSecondaryButton().keyboardShortcut(.cancelAction)
+        if Copy.needsStartupDisk(failure) {
+          Button(Copy.enterPassword) {
+            requestStartupDiskAfterFailure = true
+            showingFailure = false
+          }.auroraSecondaryButton()
+        }
+      }
+      .padding(Space.xl).frame(width: 520)
+      .foregroundStyle(flavour.palette.text.color)
+      .background(flavour.palette.background.color)
     }
     .sheet(
       isPresented: Binding(
@@ -220,9 +240,6 @@ struct RecoveryHandoffView: View {
           onSubmit: { shutDown(choosingStartupDisk: $0) },
           copy: Copy.startupDisk(pick: startupDiskName))
       }
-    }
-    .sheet(isPresented: $showingDetails) {
-      InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
     }
   }
 

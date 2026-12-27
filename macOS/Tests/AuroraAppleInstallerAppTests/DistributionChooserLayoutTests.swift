@@ -33,7 +33,8 @@
       init(
         size: CGSize, distributions: [DistributionDescriptor],
         selection: AuroraInstallationSelection, flavour: InstallerFlavour = .featuringOmarchy,
-        channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil
+        channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
+        checkRecovery: Bool = false, unfinishedOwner: Bool = false
       ) {
         window = NSWindow(
           contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -45,7 +46,8 @@
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
             channel: channel, availability: availability,
-            distributions: distributions, onContinue: {},
+            distributions: distributions, unfinishedOwner: unfinishedOwner,
+            onCheckRecovery: checkRecovery ? {} : nil, onContinue: {},
             onLayoutFrame: { id, frame in box.frames[id] = frame }
           )
           .environment(\.colorScheme, .light)
@@ -77,6 +79,25 @@
       flavour: InstallerFlavour = .featuringOmarchy
     ) -> Hosted {
       Hosted(size: size, distributions: distributions, selection: selection, flavour: flavour)
+    }
+
+    func testRecoveryUserCheckFitsBesideContinueOnTheWelcomePage() throws {
+      for owner in [false, true] {
+        for size in Self.sizes {
+          let hosted = Hosted(
+            size: size, distributions: Self.lists[0],
+            selection: AuroraInstallationSelection(), checkRecovery: true, unfinishedOwner: owner)
+          defer { hosted.window.close() }
+          let check = try XCTUnwrap(hosted.frames["check-recovery"])
+          let next = try XCTUnwrap(hosted.frames["continue"])
+          let notice = try XCTUnwrap(hosted.frames["notice"])
+          XCTAssertGreaterThan(check.width, 0)
+          XCTAssertTrue(hosted.bounds.contains(check))
+          XCTAssertFalse(check.intersects(next))
+          XCTAssertFalse(check.intersects(notice))
+          XCTAssertTrue(hosted.bounds.contains(notice))
+        }
+      }
     }
 
     func testTilesAreEqualFixedSizeAndWrapFourToARow() throws {

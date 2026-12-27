@@ -35,7 +35,7 @@ struct OnePageInstallerView: View {
   /// the bundle has no release descriptor to fetch from.
   let selection: AuroraInstallationSelection
   let startAtPlan: Bool
-  private var recoveryReminder: RecoveryReminder?
+  private var recoveryCheck: InstallerSession.RecoveryCheck?
   let channel: ReleaseChannel?
   let onChannelAvailability: (Bool) -> Void
   let onSessionAvailable: (InstallerSession) -> Void
@@ -55,7 +55,7 @@ struct OnePageInstallerView: View {
     channel: ReleaseChannel?,
     selection: AuroraInstallationSelection = AuroraInstallationSelection(),
     startAtPlan: Bool = false,
-    recoveryReminder: RecoveryReminder? = nil,
+    recoveryCheck: InstallerSession.RecoveryCheck? = nil,
     onChannelAvailability: @escaping (Bool) -> Void = { _ in },
     onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in },
     onRemoveLinux: @escaping () -> Void = {},
@@ -73,7 +73,7 @@ struct OnePageInstallerView: View {
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection
     self.startAtPlan = startAtPlan
-    self.recoveryReminder = recoveryReminder
+    self.recoveryCheck = recoveryCheck
     self.channel = channel
     self.onChannelAvailability = onChannelAvailability
     self.onSessionAvailable = onSessionAvailable
@@ -166,9 +166,17 @@ struct OnePageInstallerView: View {
     }
     .task {
       guard !rendersExistingSession else { return }
-      let reminder = recoveryReminder
+      let check = recoveryCheck
       onSessionAvailable(session)
-      await session.inspect(recoveryReminder: reminder)
+      await session.inspect(recoveryCheck: check)
+      // Discovery comes only from an explicit click on the welcome page
+      // or menu. A reminder on launch waits for Continue.
+      if check?.requestedByUser == true, !Task.isCancelled,
+        await session.resumeWaitingRecovery()
+      {
+        onChooseSystem?()
+        return
+      }
       await session.refreshChannelAvailability()
     }
     .onChange(of: channel) { previous, current in
@@ -1034,11 +1042,9 @@ struct OnePageInstallerView: View {
       tint: isError ? InstallerTheme.danger : InstallerTheme.caution,
       headline: headline,
       lines: PlainLanguage.messageLines(detail),
-      remedy: remedy.map(PlainLanguage.messageLines) ?? []
+      remedy: remedy.map(PlainLanguage.messageLines) ?? [],
+      technical: technical
     ) {
-      if let technical {
-        InstallerDetailsButton(title: "Details", text: technical)
-      }
       if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
           text: session.canRemoveUnfinishedInstallation
@@ -1225,8 +1231,10 @@ struct PrefetchStrip: View {
               .auroraHelpText()
               .textSelection(.enabled)
             if let onRetry {
-              Button(PlainLanguage.prefetchRetry, action: onRetry)
-                .auroraSecondaryButton(size: .regular)
+              InstallerActionRow {
+                Button(PlainLanguage.prefetchRetry, action: onRetry)
+                  .auroraSecondaryButton()
+              }
             }
           } else if case .awaitingMeteredConfirmation = state {
             if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {

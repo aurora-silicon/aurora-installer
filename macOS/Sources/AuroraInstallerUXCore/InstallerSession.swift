@@ -70,11 +70,52 @@
     @ObservationIgnored private var sharedStats: SavedInstallStats?
     @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
     public private(set) var recoveryAccount: RecoveryAccountReply?
-    private var recoveryReminder: RecoveryReminder?
-    public var waitingForRecovery: Bool { recoveryReminder != nil }
+    /// A manual check also works after an upgrade from a version that
+    /// never wrote a reminder. Only the helper can discover a target.
+    public enum RecoveryCheck: Sendable {
+      case saved(RecoveryReminder)
+      case discover
+      case finishOwner(RecoveryReminder)
+
+      public var requestedByUser: Bool {
+        switch self {
+        case .saved: false
+        case .discover, .finishOwner: true
+        }
+      }
+    }
+
+    /// Never launch or upgrade a helper just to populate the welcome page.
+    /// An older installation may have no local reminder. Its protected
+    /// records are visible only to the authenticated service.
+    public static func unfinishedOwnerOnLaunch(in environment: any InstallerEnvironment) async
+      -> RecoveryReminder?
+    {
+      guard !environment.isSimulation, (try? environment.hasPendingInstallation()) == false,
+        await environment.probeHelperStatus().isCurrent,
+        let reply = try? await environment.inspectRecoveryAccount()
+      else { return nil }
+      return ownerReminder(reply)
+    }
+
+    /// The helper returns an account only after checking the matching
+    /// volume owner and outstanding work. Keep just the installation
+    /// identity for display. Check the account again when Finish is clicked.
+    private static func ownerReminder(_ reply: RecoveryAccountReply) -> RecoveryReminder? {
+      guard let record = reply.record, record.target == reply.target,
+        ["prepared", "awaiting-ownership", "finalized"].contains(record.phase),
+        (try? record.validate()) != nil
+      else { return nil }
+      return reply.reminder
+    }
+
+    private var recoveryCheck: RecoveryCheck?
+    public var waitingForRecovery: Bool { recoveryCheck != nil }
     public var recoveryResumeHeadline: String {
-      recoveryReminder?.launcherActive == true
-        ? "Your installation is waiting for its last step" : "Check your last installation"
+      if case .saved(let reminder) = recoveryCheck, reminder.launcherActive {
+        return "Your installation is waiting for its last step"
+      }
+      return "Check your last installation"
     }
     public private(set) var recoveryResumeMessage: String?
     public private(set) var recoveryResumeSwitchedOff = false
@@ -424,10 +465,10 @@
     // MARK: Inspection
 
     public func inspect() async {
-      await inspect(recoveryReminder: nil)
+      await inspect(recoveryCheck: nil)
     }
 
-    public func inspect(recoveryReminder reminder: RecoveryReminder?) async {
+    public func inspect(recoveryCheck check: RecoveryCheck?) async {
       guard canInspect else { return }
       operationID = UUID()
       resetForInspection()
@@ -452,9 +493,9 @@
         // inventory does not recognize the distribution's stub volume name.
         // Resume before checking whether another fresh installation could fit.
         if host.supported, !environment.installationBlocked {
-          if let reminder {
+          if let check {
             lastHost = host
-            recoveryReminder = reminder
+            recoveryCheck = check
             return
           }
           recoveryAccount = try await environment.inspectRecoveryAccount()
@@ -513,22 +554,38 @@
     }
 
     /// True asks the window to return to the chooser. Only a fresh helper
-    /// reply for this job and volume can enter the handoff. No saved ticket,
-    /// owner credential or shutdown action is involved.
+    /// reply can enter the handoff. A saved check must still match its
+    /// original job and volume. No saved ticket, owner credential or
+    /// shutdown action is involved.
     public func resumeWaitingRecovery() async -> Bool {
-      guard let reminder = recoveryReminder, let host = lastHost, !isBusy else { return false }
+      guard let check = recoveryCheck, let host = lastHost, !isBusy else { return false }
       isBusy = true
       defer { isBusy = false }
       do {
         try await environment.startHelperWithDialog(
           reenablingSwitchedOff: recoveryResumeSwitchedOff)
-        guard let reply = try await environment.inspectRecoveryAccount(),
-          reminder.matches(reply)
-        else {
-          recoveryReminder = nil
-          return true
+        let result = try await environment.inspectRecoveryAccount()
+        switch check {
+        case .saved(let reminder):
+          guard let result, reminder.matches(result) else {
+            recoveryCheck = nil
+            return true
+          }
+        case .finishOwner(let reminder):
+          guard let result, reminder.matches(result), Self.ownerReminder(result) != nil else {
+            recoveryCheck = nil
+            return true
+          }
+        case .discover:
+          guard result != nil else {
+            recoveryResumeMessage = "No installation was found with a Recovery step left to finish."
+            return false
+          }
         }
-        recoveryReminder = nil
+        guard let reply = result, reply.reminder != nil else {
+          throw InstallerJobError.identityMismatch
+        }
+        recoveryCheck = nil
         recoveryResumeMessage = nil
         recoveryAccount = reply
         layoutListsRecoveryTarget = true
