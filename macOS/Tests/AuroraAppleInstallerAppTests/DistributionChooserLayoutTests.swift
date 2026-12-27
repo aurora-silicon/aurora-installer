@@ -195,10 +195,11 @@
       }
     }
 
-    /// Both Astra (default) and Neon (swappable) presets lay out cleanly
-    /// without cutting off the bottom desktop card at any window size.
-    func testBothAstraAndNeonPresetsFitAllDesktopCardsAboveFooter() throws {
-      for preset in [DistributionChooserStyle.astra, .neon] {
+    /// Astra (default), Mix (Astra list + 52% edge-to-edge desktops) and Neon
+    /// presets all lay out cleanly without cutting off the bottom desktop card
+    /// at any window size.
+    func testAllStylePresetsFitAllDesktopCardsAboveFooter() throws {
+      for preset in [DistributionChooserStyle.astra, .mix, .neon] {
         for size in Self.sizes {
           let hosted = Hosted(
             size: size, distributions: DistributionRegistry.all,

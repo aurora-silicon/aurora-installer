@@ -116,6 +116,19 @@ struct DistributionChooserStyle: Sendable, Equatable {
     hoverFillOpacityLight: 0.04,
     hoverFillOpacityDark: 0.06)
 
+  /// Mix preset: Astra's grouped distribution list (65% logos, tint + outline +
+  /// selected-only checkmark) paired with Neon's full-bleed edge-to-edge
+  /// desktop pictures at 52% of the card width.
+  static let mix: DistributionChooserStyle = {
+    var value = astra
+    value.listWidthFraction = 0.315
+    value.desktopPicturePresentation = .edgeToEdge
+    value.desktopCardPadding = 0
+    value.desktopPictureMaxWidthFraction = 0.52
+    value.desktopPictureCornerRadius = 0
+    return value
+  }()
+
   /// Neon swappable preset: individual stacked distribution cards, full-bleed
   /// edge-to-edge desktop pictures (53% width), leading accent capsule +
   /// selected-only checkmark. Desktop rows still share `paneHeight` cleanly
