@@ -170,8 +170,12 @@
               Region(
                 kind: .other, identifier: part.identifier, uuid: part.uuid,
                 offsetBytes: part.offset, lengthBytes: part.size,
-                name: volumes.first(where: { $0.roles.isEmpty || $0.roles == ["Data"] })?.name
-                  ?? (part.name.isEmpty ? "APFS container" : part.name),
+                name: volumes.first(where: {
+                  $0.roles == ["System"] && !$0.name.isEmpty
+                })?.name
+                  ?? volumes.first(where: {
+                    ($0.roles.isEmpty || $0.roles == ["Data"]) && !$0.name.isEmpty
+                  })?.name ?? (part.name.isEmpty ? "APFS container" : part.name),
                 freeBytes: facts?.free))
           }
         case "EFI", "Linux Filesystem":

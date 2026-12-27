@@ -471,10 +471,22 @@
       }
     }
 
-    func testVolumeInTwoGroupsIsRejected() {
-      let fake = FakeDiskutil(F.alarm())
-      fake.duplicateGroupMembership = true
-      XCTAssertThrowsError(try fake.makeOperator().snapshot())
+    func testVolumeInTwoGroupsIsRejectedOnMacOSAndOmittedOnSiblingContainer() throws {
+      let model = F.alarm()
+      let stub = try XCTUnwrap(
+        model.containers.first {
+          $0.uuid != model.macOSContainerUUID && $0.volumes.contains { $0.roles == ["System"] }
+        })
+      let sibling = FakeDiskutil(model)
+      sibling.duplicateGroupMembership = true
+      let snapshot = try sibling.makeOperator().snapshot()
+      XCTAssertEqual(snapshot.partitions, model.partitions.sorted { $0.offset < $1.offset })
+      XCTAssertFalse(snapshot.containers.contains { $0.uuid == stub.uuid })
+      XCTAssertTrue(snapshot.containers.contains { $0.uuid == model.macOSContainerUUID })
+
+      let macOS = FakeDiskutil(model)
+      macOS.duplicateGroupOnMacOS = true
+      XCTAssertThrowsError(try macOS.makeOperator().snapshot())
     }
 
     // MARK: Safe file access
@@ -573,6 +585,7 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
+    var duplicateGroupOnMacOS = false
     var nvram: String
     var bless: String? = "/dev/disk3s1\n"
     var rootGroup: String? = RemovalFixtures.macGroup
@@ -735,9 +748,10 @@
                 },
               ]
             }
-            if duplicateGroupMembership, let first = listed.first,
-              container.uuid != model.macOSContainerUUID
-            {
+            let injectDuplicate =
+              (duplicateGroupMembership && container.uuid != model.macOSContainerUUID)
+              || (duplicateGroupOnMacOS && container.uuid == model.macOSContainerUUID)
+            if injectDuplicate, let first = listed.first {
               var copy = first
               copy["APFSVolumeGroupUUID"] = RemovalFixtures.id(990)
               listed.append(copy)

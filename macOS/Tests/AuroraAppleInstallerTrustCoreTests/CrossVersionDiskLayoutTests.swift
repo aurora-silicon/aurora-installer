@@ -15,7 +15,6 @@
     private static let macContainerUUID = "26270000-0000-4000-8000-000000000102"
     private static let stubContainerUUID = "26270000-0000-4000-8000-000000000103"
     private static let stubGroupUUID = "26270000-0000-4000-8000-000000000300"
-    private static let stubSystemUUID = "26270000-0000-4000-8000-000000000302"
 
     func testMacOS27BaselineFixtureParsesAndCollectsCleanly() throws {
       let fixture = try CrossVersionFixture()
@@ -126,9 +125,17 @@
       XCTAssertTrue(collected.snapshot.partitions.contains { $0.uuid == Self.stubStoreUUID })
       XCTAssertEqual(collected.containers.map(\.storeUUID), [Self.macStoreUUID])
 
-      // EFI remains protected while the uninspected 27.2 stub stays on disk.
+      // Both the unmountable sibling container and EFI remain protected on the
+      // Partitions screen (never offered as an erasable Data partition).
+      let stub = try XCTUnwrap(
+        collected.snapshot.partitions.first { $0.uuid == Self.stubStoreUUID })
       let esp = try XCTUnwrap(collected.snapshot.partitions.first { $0.uuid == Self.espUUID })
+      XCTAssertNotNil(NativePartitionErase.refusal(members: [stub], disk: collected))
       XCTAssertNotNil(NativePartitionErase.refusal(members: [esp], disk: collected))
+      let layout = try NativeDiskLayout(collected)
+      let stubRegion = try XCTUnwrap(layout.regions.first { $0.uuid == Self.stubStoreUUID })
+      XCTAssertFalse(stubRegion.isErasable)
+      XCTAssertEqual(stubRegion.name, "Aurora")
     }
 
     func testEraseLinuxStaysReachableWhen272StubIsUnmountableWithNativeJournal() throws {
@@ -257,6 +264,10 @@
       let fixture = try CrossVersionFixture(apfsList: "apfs-list-26-empty-volumes.plist")
       let collected = try NativeDiskCollector(disks: fixture.makeOperator()).collect(
         host: fixture.host())
+      // Empty Volumes: [] with 1.5 GB used is treated as unreadable (omitted
+      // from snapshot.containers), so it is never offered for resize or Erase.
+      XCTAssertFalse(
+        collected.snapshot.containers.contains { $0.uuid == Self.stubContainerUUID })
       let stub = try XCTUnwrap(
         collected.snapshot.partitions.first { $0.uuid == Self.stubStoreUUID })
       let esp = try XCTUnwrap(collected.snapshot.partitions.first { $0.uuid == Self.espUUID })
@@ -266,17 +277,32 @@
       )
       XCTAssertNotNil(NativePartitionErase.refusal(members: [esp], disk: collected))
 
-      // A genuinely empty APFS container (<= 64 MiB overhead) stays erasable.
-      let emptyFacts = collected.containers.map { facts -> NativeContainerFacts in
-        facts.storeUUID == Self.stubStoreUUID
-          ? NativeContainerFacts(
-            storeUUID: facts.storeUUID, capacity: facts.capacity,
-            free: facts.capacity - 8_388_608, preferredMinimum: 0, systems: [])
-          : facts
+      // Erase Linux stays reachable for it when a digest-bound journal proves it.
+      let baseline = try CrossVersionFixture().makeOperator().snapshot()
+      let journal = try fixture.makeNativeJournal(for: baseline)
+      defer { try? FileManager.default.removeItem(at: journal.working) }
+      let plan = try AuroraRemovalPlan(disks: fixture.makeOperator(), journals: journal.journals)
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertEqual(
+        plan.members.map(\.uuid),
+        [Self.stubStoreUUID, Self.espUUID, Self.bootUUID, Self.rootUUID])
+
+      // A genuinely empty APFS container (<= 64 MiB overhead) stays listed and erasable.
+      let emptyFixture = try CrossVersionFixture(apfsList: "apfs-list-26-empty-volumes.plist")
+      emptyFixture.mutateAPFSList = { listing in
+        var copy = listing
+        var containers = copy["Containers"] as! [[String: Any]]
+        let index = containers.firstIndex { $0["ContainerReference"] as? String == "disk5" }!
+        let ceiling = containers[index]["CapacityCeiling"] as! NSNumber
+        containers[index]["CapacityFree"] = ceiling.uint64Value - 8_388_608
+        copy["Containers"] = containers
+        return copy
       }
-      let genuinelyEmpty = NativeCollectedDisk(
-        snapshot: collected.snapshot, containers: emptyFacts)
-      XCTAssertNil(NativePartitionErase.refusal(members: [stub], disk: genuinelyEmpty))
+      let genuinelyEmpty = try NativeDiskCollector(disks: emptyFixture.makeOperator()).collect(
+        host: emptyFixture.host())
+      let emptyStub = try XCTUnwrap(
+        genuinelyEmpty.snapshot.partitions.first { $0.uuid == Self.stubStoreUUID })
+      XCTAssertNil(NativePartitionErase.refusal(members: [emptyStub], disk: genuinelyEmpty))
     }
   }
 
@@ -402,6 +428,13 @@
       if arguments.count == 5, arguments[0...1] == ["apfs", "resizeContainer"],
         arguments[3...] == ["limits", "-plist"]
       {
+        if arguments[2] == "disk0s3" {
+          return try Self.encodePlist([
+            "CurrentSize": 5_999_951_872 as UInt64,
+            "MinimumSizePreferred": 100_000_000 as UInt64,
+            "MaximumSize": 5_999_951_872 as UInt64,
+          ])
+        }
         return try Self.encodePlist([
           "CurrentSize": 177_509_482_496 as UInt64,
           "MinimumSizePreferred": 120_000_000_000 as UInt64,

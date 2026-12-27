@@ -101,6 +101,59 @@
         macOS: macOS, target: growthEnd - macOS.offset)
     }
 
+    /// Structural candidate for an Aurora installation whose APFS startup
+    /// container couldn't be listed by the running macOS. Never authority on
+    /// its own: removal admits this only when a released, digest-bound native
+    /// execution journal proves exact partition identities and sizes.
+    static func unlistedInstallationCandidate(in snapshot: RemovalSnapshot) -> (
+      stub: RemovalPartition, esp: RemovalPartition, linux: [RemovalPartition],
+      macOS: RemovalPartition, target: UInt64
+    )? {
+      let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
+      guard !parts.isEmpty, parts.count <= 32,
+        Set(parts.map(\.uuid)).count == parts.count,
+        parts.allSatisfy({ $0.size > 0 && !$0.offset.addingReportingOverflow($0.size).overflow }),
+        zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset }),
+        parts[parts.count - 1].end <= snapshot.diskSize,
+        parts.count >= 3, parts[0].type == "Apple_APFS_ISC",
+        parts[parts.count - 1].type == "Apple_APFS_Recovery",
+        parts[1].type == "Apple_APFS", parts[1].uuid == snapshot.macOSStoreUUID,
+        snapshot.containers.filter({
+          $0.storeUUID == parts[1].uuid && $0.uuid == snapshot.macOSContainerUUID
+        }).count == 1
+      else { return nil }
+      let macOS = parts[1]
+      let recovery = parts[parts.count - 1]
+      let middle = Array(parts[2..<(parts.count - 1)])
+      guard middle.count >= 4 else { return nil }
+      let stub = middle[0]
+      guard stub.type == "Apple_APFS", stub.uuid != snapshot.macOSStoreUUID,
+        !snapshot.containers.contains(where: { $0.storeUUID == stub.uuid }),
+        stubSizes.contains(where: { $0.contains(stub.size) })
+      else { return nil }
+      let rest = Array(middle.dropFirst())
+      let restKinds = rest.map { classify($0, snapshot) }
+      guard !restKinds.contains(.otherSystem), !restKinds.contains(.foreign) else { return nil }
+      let boundary = restKinds.firstIndex(of: .stub) ?? rest.count
+      let preservedTail = boundary < rest.count && restKinds[boundary...].allSatisfy { $0 == .stub }
+      let tailParts = preservedTail ? Array(rest[..<boundary]) : rest
+      let tailKinds = preservedTail ? Array(restKinds[..<boundary]) : restKinds
+      let growthEnd = preservedTail ? rest[boundary].offset : recovery.offset
+      guard tailParts.count == 3, tailKinds == [.esp, .linux, .linux],
+        tailParts[0].size <= maximumESP
+      else { return nil }
+      let installationParts = [stub] + tailParts
+      guard
+        zip(installationParts, installationParts.dropFirst()).allSatisfy({
+          $1.offset - $0.end < memberGap
+        })
+      else { return nil }
+      return (
+        stub: stub, esp: tailParts[0], linux: Array(tailParts.dropFirst()), macOS: macOS,
+        target: growthEnd - macOS.offset
+      )
+    }
+
     enum Kind: Equatable { case stub, esp, linux, otherSystem, foreign }
 
     static func classify(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Kind {
@@ -374,9 +427,11 @@
           let right = order.firstIndex(of: $1.roles.first ?? "") ?? order.count
           return left == right ? $0.name < $1.name : left < right
         }
+        let namedVolumes = volumes.filter { !$0.name.isEmpty }
         facts.append(
-          volumes.isEmpty
-            ? "no volumes" : "volumes " + volumes.map { "“\($0.name)”" }.joined(separator: ", "))
+          namedVolumes.isEmpty
+            ? "no volumes"
+            : "volumes " + namedVolumes.map { "“\($0.name)”" }.joined(separator: ", "))
       }
       return "\(part.identifier) (\(facts.joined(separator: ", ")))"
     }
@@ -482,10 +537,14 @@
     /// Volume or partition names for BSD identifiers, as the snapshot has them.
     static func volumeNames(_ identifiers: [String], _ snapshot: RemovalSnapshot) -> [String] {
       identifiers.map { identifier in
-        snapshot.containers.flatMap(\.volumes).first { $0.identifier == identifier }?.name
-          ?? snapshot.partitions.first { $0.identifier == identifier }.map {
-            $0.name.isEmpty ? $0.identifier : $0.name
-          } ?? identifier
+        if let volume = snapshot.containers.flatMap(\.volumes).first(where: {
+          $0.identifier == identifier
+        }), !volume.name.isEmpty {
+          return volume.name
+        }
+        return snapshot.partitions.first { $0.identifier == identifier }.map {
+          $0.name.isEmpty ? $0.identifier : $0.name
+        } ?? identifier
       }
     }
 
@@ -514,13 +573,15 @@
             || (volume.roles == ["Data"]
               && !systems.contains { $0.group != nil && $0.group == volume.group })
         }
-        let shown = systems + others
-        let list = (shown.isEmpty ? Array(volumes.prefix(1)) : shown)
+        let shown = (systems + others).filter { !$0.name.isEmpty }
+        let namedVolumes = volumes.filter { !$0.name.isEmpty }
+        let list = (shown.isEmpty ? Array(namedVolumes.prefix(1)) : shown)
           .map { "“\($0.name)”" }.joined(separator: ", ")
         let title =
           systems.isEmpty
-          ? "APFS container\(list.isEmpty ? named : " \(list)")" : "Startup container \(list)"
-        let names = volumes.map { "“\($0.name)”" }.joined(separator: ", ")
+          ? "APFS container\(list.isEmpty ? named : " \(list)")"
+          : (list.isEmpty ? "Startup container\(named)" : "Startup container \(list)")
+        let names = namedVolumes.map { "“\($0.name)”" }.joined(separator: ", ")
         return AuroraRemovalItem(
           title: title,
           detail: "\(part.identifier) · APFS" + (names.isEmpty ? "" : " · volumes \(names)"),

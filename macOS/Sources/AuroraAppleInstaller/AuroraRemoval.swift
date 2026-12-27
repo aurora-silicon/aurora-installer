@@ -246,6 +246,9 @@
     /// A fresh install that stopped after creating its startup container,
     /// proved by the installer's own journal.
     let partial: RemovalPartialInstallation?
+    /// An installation whose APFS startup container couldn't be listed by the
+    /// running macOS, proved by the installer's own journal.
+    var unlisted: RemovalUnlistedInstallation? = nil
     /// The binding of the native installer journal that proves `installation`
     /// is its own, when the asahi installer's files on it don't.
     let nativeJournal: String?
@@ -264,7 +267,32 @@
     init(disks: any RemovalDiskOperating, journals: (any RemovalInstallJournals)? = nil) throws {
       let snapshot = try disks.snapshot()
       self.snapshot = snapshot
-      switch try RemovalLayout.recognize(snapshot) {
+      let layout: RemovalLayout
+      do {
+        layout = try RemovalLayout.recognize(snapshot)
+      } catch let recognitionError {
+        guard let journals,
+          let candidate = RemovalLayout.unlistedInstallationCandidate(in: snapshot),
+          let match = try journals.unlistedInstaller(
+            stub: candidate.stub, esp: candidate.esp, linux: candidate.linux, in: snapshot)
+        else { throw recognitionError }
+        let found = RemovalUnlistedInstallation(
+          name: match.name, stub: candidate.stub, esp: candidate.esp, linux: candidate.linux,
+          journal: match.journal)
+        let startup = try disks.startup(snapshot)
+        kind = .installation
+        installation = nil
+        evidence = nil
+        partial = nil
+        unlisted = found
+        nativeJournal = match.journal
+        members = found.members
+        macOS = candidate.macOS
+        targetMacOSBytes = candidate.target
+        self.startup = startup == .macOS ? nil : startup
+        return
+      }
+      switch layout {
       case .freeSpace(let macOS, let target):
         let limit = try disks.growLimit(macOS, disk: snapshot.disk)
         guard limit.addingReportingOverflow(1_048_576).partialValue >= target else {
@@ -281,18 +309,36 @@
         targetMacOSBytes = target
         startup = nil
       case .installation(let found, let macOS, let target):
-        let evidence: RemovalEvidence
-        do { evidence = try disks.evidence(for: found, disk: snapshot.disk) } catch {
-          let detail = (error as? RemovalFailure)?.message ?? "macOS couldn't read them"
-          throw RemovalFailure(message: RemovalText.unreadable(found, detail: detail))
-        }
-        // The native installer writes neither asahi/installer.log nor an m1n1
-        // step-2 object; its own journal is the proof for what it installed.
+        let evidence: RemovalEvidence?
         var nativeJournal: String?
-        if let reason = evidence.problem(for: found) {
-          guard let journals, let journal = try journals.installer(of: found, in: snapshot) else {
-            throw RemovalFailure(message: RemovalText.unconfirmed(found, reason: reason))
+        let read: RemovalEvidence?
+        var readError: String?
+        do {
+          read = try disks.evidence(for: found, disk: snapshot.disk)
+        } catch {
+          read = nil
+          readError = (error as? RemovalFailure)?.message ?? "macOS couldn't read them"
+        }
+        if let read {
+          // The native installer writes neither asahi/installer.log nor an m1n1
+          // step-2 object; its own journal is the proof for what it installed.
+          if let reason = read.problem(for: found) {
+            guard let journals, let journal = try journals.installer(of: found, in: snapshot)
+            else {
+              throw RemovalFailure(message: RemovalText.unconfirmed(found, reason: reason))
+            }
+            nativeJournal = journal
           }
+          evidence = read
+        } else {
+          // If the running macOS can't mount a newer startup volume read-only,
+          // the installer's own digest-bound journal can still prove it.
+          guard let journals, let journal = try journals.installer(of: found, in: snapshot) else {
+            throw RemovalFailure(
+              message: RemovalText.unreadable(
+                found, detail: readError ?? "macOS couldn't read them"))
+          }
+          evidence = nil
           nativeJournal = journal
         }
         let startup = try disks.startup(snapshot)
@@ -403,7 +449,9 @@
 
     /// Removal checks the startup disk before deleting, and sets macOS as it
     /// when it isn't.
-    var setsMacOSStartupFirst: Bool { installation != nil || partial != nil }
+    var setsMacOSStartupFirst: Bool {
+      installation != nil || partial != nil || unlisted != nil
+    }
 
     var reclaimBytes: UInt64 { targetMacOSBytes - macOS.size }
 
@@ -418,13 +466,13 @@
         return
           "Found “\(partial.name)”, left by an installation that didn’t finish. \(first)Removal permanently deletes it and gives its space back to macOS."
       }
-      if let installation {
+      if let name = installation?.name ?? unlisted?.name {
         if startup != nil {
           return
-            "Found “\(installation.name)”. Removal sets macOS as the startup disk, then permanently deletes “\(installation.name)” and everything in it, and gives its space back to macOS."
+            "Found “\(name)”. Removal sets macOS as the startup disk, then permanently deletes “\(name)” and everything in it, and gives its space back to macOS."
         }
         return
-          "Found “\(installation.name)”. Removal permanently deletes it and everything in it, then gives its space back to macOS."
+          "Found “\(name)”. Removal permanently deletes it and everything in it, then gives its space back to macOS."
       }
       return
         "No installation found, but \(RemovalText.size(reclaimBytes)) after macOS is free. macOS can take it back. Nothing is deleted."
@@ -463,6 +511,20 @@
           notes.append(
             "This installation has no Linux partitions of its own. A Linux system that starts through it (for example from an external disk) won’t start after removal. Its data isn’t touched."
           )
+        }
+      } else if let unlisted {
+        deletions.append(
+          AuroraRemovalItem(
+            title: "Startup container “\(unlisted.name)”",
+            detail: "\(unlisted.stub.identifier) · APFS", bytes: unlisted.stub.size))
+        let espName = unlisted.esp.name.isEmpty ? "" : " “\(unlisted.esp.name)”"
+        deletions.append(
+          AuroraRemovalItem(
+            title: "EFI partition\(espName)", detail: unlisted.esp.identifier,
+            bytes: unlisted.esp.size))
+        for part in unlisted.linux {
+          deletions.append(
+            AuroraRemovalItem(title: "Linux partition", detail: part.identifier, bytes: part.size))
         }
       } else if let partial {
         deletions.append(
@@ -513,13 +575,14 @@
           AuroraRemovalItem(
             title: "Set macOS “\(macOSName)” as the startup disk",
             detail: RemovalText.startupNow($0), bytes: 0)
-        }, startupContainerUUID: installation?.stub.uuid ?? partial?.stub.uuid,
+        },
+        startupContainerUUID: installation?.stub.uuid ?? partial?.stub.uuid ?? unlisted?.stub.uuid,
         erasedPartitionUUIDs: erased?.memberUUIDs, freedBytes: erased?.freedBytes)
     }
 
     var macOSName: String {
       snapshot.containers.first { $0.uuid == snapshot.macOSContainerUUID }?.volumes
-        .first { $0.roles == ["System"] }?.name ?? "macOS"
+        .first { $0.roles == ["System"] && !$0.name.isEmpty }?.name ?? "macOS"
     }
 
     /// Every intermediate state must be exactly the approved layout minus the
@@ -637,14 +700,26 @@
       if let installation = plan.installation {
         // The ticket may be minutes old: the files that proved this is one
         // installation, and the startup choice, must still be exactly as approved.
-        guard let live = installation.live(in: first),
-          try disks.evidence(for: live, disk: first.disk) == plan.evidence
-        else { throw changed }
+        guard let live = installation.live(in: first) else { throw changed }
+        if let expectedEvidence = plan.evidence {
+          guard try disks.evidence(for: live, disk: first.disk) == expectedEvidence else {
+            throw changed
+          }
+        } else {
+          guard plan.nativeJournal != nil else { throw changed }
+        }
         if let journal = plan.nativeJournal {
           guard let journals, try journals.installer(of: live, in: first) == journal else {
             throw changed
           }
         }
+      }
+      if let unlisted = plan.unlisted {
+        guard let journals, let live = unlisted.live(in: first),
+          try journals.unlistedInstaller(
+            stub: live.stub, esp: live.esp, linux: live.linux, in: first)?.journal
+            == unlisted.journal
+        else { throw changed }
       }
       if let partial = plan.partial {
         // The same journal must still prove it created this container and
