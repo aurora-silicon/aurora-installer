@@ -926,13 +926,7 @@ enum FreshWholeDiskInstall {
   /// Disk-image tests build with FRESH_WHOLE_DISK_TEST to replay the
   /// destructive steps on stand-in disks; the normal build keeps the gate.
   static func removalRefusal(for plan: FreshWholeDiskPlan) -> FreshWholeDiskRefusal? {
-    guard plan.macOS != nil else { return nil }
-    #if FRESH_WHOLE_DISK_TEST
-      return nil
-    #else
-      guard !MacOSRemovalFeature.isEnabled else { return nil }
-      return FreshWholeDiskRefusal(message: MacOSRemoval.disabledMessage)
-    #endif
+    FreshWholeDisk.mutationRefusal
   }
 
   /// Everything from the first reading to a laid-out disk. `confirmed` is

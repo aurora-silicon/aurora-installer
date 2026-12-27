@@ -101,6 +101,17 @@ enum FreshWholeDiskStep: Equatable {
 }
 
 enum FreshWholeDisk {
+  // Applies to every standalone stage, including resume on an empty disk.
+  // The only exception is the Linux disk-image test harness.
+  static var mutationRefusal: FreshWholeDiskRefusal? {
+    #if FRESH_WHOLE_DISK_TEST && os(Linux)
+      return nil
+    #else
+      return MacOSRemovalFeature.isEnabled ? nil : FreshWholeDiskRefusal(
+        message: MacOSRemoval.disabledMessage)
+    #endif
+  }
+
   /// Typed in full before macOS goes, as for Remove macOS.
   static let phrase = MacOSRemoval.phrase
 

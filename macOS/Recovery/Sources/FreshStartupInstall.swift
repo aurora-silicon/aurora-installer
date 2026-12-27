@@ -351,6 +351,7 @@ enum FreshStartupInstall {
     owner: uid_t = geteuid(), chunkBytes: Int = RestoreImageDirectory.streamChunk,
     log: (String) -> Void = { _ in }
   ) throws -> FreshStartupOutcome {
+    if let refusal = FreshWholeDisk.mutationRefusal { throw refusal }
     let checked = try preflight(request: request, source: source, archiveKey: archiveKey)
     let (directory, restorePlan, digest, keys) = (
       checked.directory, checked.plan, checked.digest, checked.keys

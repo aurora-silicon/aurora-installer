@@ -223,7 +223,7 @@ import Foundation
       containers: [iscContainer, sfrContainer])
     let direct = try FreshWholeDisk.plan(empty, request: request)
     precondition(direct.macOS == nil)
-    precondition(FreshWholeDiskInstall.removalRefusal(for: direct) == nil)
+    precondition(FreshWholeDiskInstall.removalRefusal(for: direct) != nil)
     print("fresh-whole-disk-gate: all checks passed")
   }
 }

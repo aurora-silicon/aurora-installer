@@ -524,6 +524,7 @@ enum FreshPayloadInstall {
     disk: String, request: FreshPayloadRequest, tools: FreshPayloadTools = FreshPayloadTools(),
     owner: uid_t = geteuid(), log: (String) -> Void = { _ in }
   ) throws -> FreshPayloadOutcome {
+    if let refusal = FreshWholeDisk.mutationRefusal { throw refusal }
     let checked = try preflight(request)
     let (reader, read, directory, plan) = (
       checked.reader, checked.reader.reader, checked.directory, checked.plan

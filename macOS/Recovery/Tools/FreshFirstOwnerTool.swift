@@ -96,6 +96,10 @@ private func restorePasswordTermiosOnSignal(_ sig: Int32) {
 
   static func main() {
     var args = Array(CommandLine.arguments.dropFirst())
+    if !args.isEmpty, let refusal = FreshWholeDisk.mutationRefusal {
+      FileHandle.standardError.write(Data((refusal.message + "\n").utf8))
+      exit(1)
+    }
     func value(_ flag: String) -> String? {
       guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
       let v = args[i + 1]

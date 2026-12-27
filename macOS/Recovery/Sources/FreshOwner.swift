@@ -906,6 +906,7 @@ enum FreshOwnerEnroll {
     tools: FreshOwnerTools = FreshOwnerTools(), owner: uid_t = geteuid(),
     acceptsRecoveryLockout: Bool = false, log: (String) -> Void = { _ in }
   ) throws -> FreshOwnerOutcome {
+    if let refusal = FreshWholeDisk.mutationRefusal { throw refusal }
     // On a J293 with no macOS left, the account this makes was never
     // activated: from then on paired and System Recovery both opened
     // Recovery Assistant's Activate Mac, which failed, with no Terminal.
@@ -1019,6 +1020,7 @@ enum FreshOwnerEnroll {
     tools: FreshOwnerTools = FreshOwnerTools(), owner: uid_t = geteuid(),
     log: @escaping (String) -> Void = { _ in }
   ) throws {
+    if let refusal = FreshWholeDisk.mutationRefusal { throw refusal }
     // Cheap prerequisites first, then the target's own policy, before any
     // volume is mounted or remounted.
     guard tools.inRecovery() else {

@@ -99,7 +99,17 @@ xcrun swiftc "${fresh_payload[@]}" Sources/FreshHardware.swift Sources/FreshPref
 rc=0; "$out/aurora-fresh-install" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 xcrun swiftc "${fresh_payload[@]}" Sources/FreshHardware.swift Tools/FreshPayloadTool.swift -o "$out/aurora-fresh-payload"
 rc=0; "$out/aurora-fresh-payload" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
+# The owner stage runs dscl and bless detached from any terminal and authorizes
+# bputil and kmutil on a pseudo-terminal, through the app's own C module (Native/).
+for native in Authorization account-command; do
+  xcrun clang -target "$(uname -m)-apple-macos13.0" -c -Wall -Wextra -Werror -I Native \
+    "Native/$native.c" -o "$out/fresh-$native.o"
+done
+xcrun swiftc "${fresh_payload[@]}" -I Tools/Native Sources/BootSelection.swift \
+  Sources/FreshHardware.swift Sources/FreshOwner.swift Tools/FreshFirstOwnerTool.swift \
+  "$out/fresh-Authorization.o" "$out/fresh-account-command.o" -o "$out/aurora-fresh-owner"
+rc=0; "$out/aurora-fresh-owner" 2>/dev/null || rc=$?; [[ $rc == 64 ]]
 ./Tools/require-macos13.sh "$out/fresh-startup" "$out/aurora-fresh-startup" \
-  "$out/aurora-fresh-install" "$out/aurora-fresh-payload"
+  "$out/aurora-fresh-install" "$out/aurora-fresh-owner" "$out/aurora-fresh-payload"
 compile_run timing Sources/RecoveryTiming.swift Tests/RecoveryTimingCheck.swift
 compile_run distribution-logo Sources/DistributionLogo.swift Tests/DistributionLogoCheck.swift
