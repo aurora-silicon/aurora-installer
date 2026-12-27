@@ -141,7 +141,7 @@ struct RecoveryHandoffView: View {
   }
 
   var body: some View {
-    if finishingAccount, let session, !useRecovery {
+    if finishingAccount, let session, !useRecovery, !session.recoveryHandoffStarted {
       FinishRecoveryUserView(session: session, volume: pickName) { useRecovery = true }
         .id(session.recoveryAccount?.ticket)
         .frame(maxHeight: .infinity)

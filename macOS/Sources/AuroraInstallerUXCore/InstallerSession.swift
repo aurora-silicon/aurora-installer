@@ -489,7 +489,6 @@
         }
         forgetStats()
         let host = try await environment.inspect()
-        recoveryAccount = nil
         // Completed journal identities are authoritative even when the legacy
         // inventory does not recognize the distribution's stub volume name.
         // Resume before checking whether another fresh installation could fit.
@@ -873,6 +872,7 @@
       guard canShowExistingInstallOptions, case .existingInstallRefused(let host) = phase
       else { return }
       recoveryFinisher = nil
+      recoveryHandoffStarted = false
       recoveryAccount = nil
       if let partitions = partitionsPhase(for: host) { phase = partitions }
     }
@@ -1892,7 +1892,7 @@
     }
 
     public func prepareRecoveryAccount(username: String, password: Data) async throws {
-      guard !isBusy, let ticket = recoveryAccount?.ticket else { return }
+      guard !isBusy, !recoveryHandoffStarted, let ticket = recoveryAccount?.ticket else { return }
       isBusy = true
       defer { isBusy = false }
       recoveryAccount = try await environment.prepareRecoveryAccount(
@@ -1900,7 +1900,8 @@
     }
 
     public func finalizeRecoveryAccount(password: Data) async throws {
-      guard !isBusy, let original = recoveryAccount, let ticket = original.ticket,
+      guard !isBusy, !recoveryHandoffStarted, let original = recoveryAccount,
+        let ticket = original.ticket,
         !ticket.isEmpty, original.message == nil, let account = original.record,
         account.target == original.target,
         ["prepared", "awaiting-ownership", "finalized"].contains(account.phase)
@@ -1926,11 +1927,16 @@
 
     public private(set) var recoveryFinisher: AuroraRecoveryFinisher?
 
+    /// A handoff can return an unfinished user even when no child starts.
+    /// Stay on its instructions until we inspect again or leave this target.
+    public private(set) var recoveryHandoffStarted = false
+
     public func prepareRecoveryHandoffAndShutdown(
       choosingStartupDisk: MachineOwnerAuthorization? = nil
     ) async throws -> Bool {
       guard !isBusy, recoveryFinisher?.status != .running else { return false }
       recoveryFinisher = nil
+      if AuroraRecoveryInstall.isActive { recoveryHandoffStarted = true }
       isBusy = true
       defer { isBusy = false }
       let originalTarget = recoveryAccount?.target
@@ -2207,6 +2213,8 @@
       installedAuroraBytes = nil
       isEditingSize = false
       recoveryFinisher = nil
+      recoveryHandoffStarted = false
+      recoveryAccount = nil
       shutdownMessage = nil
       restartMessage = nil
       allocationNotice = nil
