@@ -379,6 +379,8 @@ struct AuroraAppleInstallerApp: App {
   @State private var showsRemoval = false
   /// The startup container chosen with Erase on the Partitions screen.
   @State private var removalTarget: DiskLayoutDisplay.EraseTarget?
+  /// The removal sheet only gives free space back to macOS.
+  @State private var removalReturnsSpace = false
   @State private var removalNeedsReview = false
   @State private var removalBusy = false
   /// Command-D. Lives for this launch only; see `DeveloperMode`.
@@ -458,6 +460,7 @@ struct AuroraAppleInstallerApp: App {
     }
     return {
       removalTarget = nil
+      removalReturnsSpace = false
       showsRemoval = true
     }
   }
@@ -520,6 +523,10 @@ struct AuroraAppleInstallerApp: App {
             removalTarget = $0
             showsRemoval = true
           },
+          onReturnSpace: {
+            removalReturnsSpace = true
+            showsRemoval = true
+          },
           onChooseSystem: {
             liveSession = nil
             developerChoosesDistribution = false
@@ -546,6 +553,10 @@ struct AuroraAppleInstallerApp: App {
       onSessionAvailable: { liveSession = $0 }, onRemoveLinux: { showsRemoval = true },
       onEraseInstallation: {
         removalTarget = $0
+        showsRemoval = true
+      },
+      onReturnSpace: {
+        removalReturnsSpace = true
         showsRemoval = true
       },
       onChooseSystem: {
@@ -627,6 +638,7 @@ struct AuroraAppleInstallerApp: App {
         isPresented: $showsRemoval,
         onDismiss: {
           removalTarget = nil
+          removalReturnsSpace = false
           generation = UUID()
         }
       ) {
@@ -638,7 +650,7 @@ struct AuroraAppleInstallerApp: App {
             applicationDelegate.updateMainWindowCloseGuards()
           }, onClose: { showsRemoval = false }, onRequiresReview: { removalNeedsReview = true },
           simulationScenario: previewRemovalScenario,
-          eraseTarget: removalTarget)
+          eraseTarget: removalTarget, returnsSpace: removalReturnsSpace)
       }
       .preferredColorScheme(previewColorScheme)
       .playgroundBadge()
@@ -719,6 +731,7 @@ struct AuroraAppleInstallerApp: App {
         Divider()
         Button("Erase Linux…") {
           removalTarget = nil
+          removalReturnsSpace = false
           showsRemoval = true
         }
         .disabled(removalNeedsReview || showsRemoval || liveSession?.canChangeChannel != true)

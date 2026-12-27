@@ -52,6 +52,11 @@
       reply: @escaping @Sendable (Data?, NSError?) -> Void
     )
 
+    /// Plans giving the free space directly after macOS back to it, whatever
+    /// follows. Takes no arguments and changes nothing; its ticket goes
+    /// through `removalAuthorized`.
+    func freeSpaceReview(reply: @escaping @Sendable (Data?, NSError?) -> Void)
+
     /// Erase on the Partitions screen. `partition` is the chosen row's first
     /// partition UUID; its partitions are deleted and their extent is left
     /// unallocated. An empty ticket asks for the plan, as removal does.
@@ -392,9 +397,12 @@
 
     /// - Parameter erasing: Erase on the Partitions screen: the chosen row's
     ///   first partition UUID. Nil for removal, which returns space to macOS.
+    /// - Parameter returningSpace: asks only for the plan that gives the free
+    ///   space directly after macOS back to it.
     public func removal(
       ticket: AuroraRemovalTicket? = nil, confirmation: String = "",
-      authorization: MachineOwnerAuthorization? = nil, erasing: String? = nil
+      authorization: MachineOwnerAuthorization? = nil, erasing: String? = nil,
+      returningSpace: Bool = false
     ) async throws -> AuroraRemovalReply {
       // Failures before the request is handed over mean nothing started, and
       // are told apart from a reply lost after sending.
@@ -434,7 +442,9 @@
             gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
           }
         }
-        if let erasing {
+        if returningSpace, ticket == nil {
+          proxy.freeSpaceReview(reply: respond)
+        } else if let erasing {
           proxy.erase(
             partition: erasing, ticket: ticket?.id.uuidString ?? "", confirmation: confirmation,
             machineOwner: authorization?.username ?? "",

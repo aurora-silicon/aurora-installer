@@ -13,6 +13,9 @@ struct AuroraRemovalSheet: View {
   /// service plans to erase that row and leave its space unallocated, and
   /// only a ticket for exactly its partitions is shown.
   let eraseTarget: DiskLayoutDisplay.EraseTarget?
+  /// Give to macOS on the Partitions screen: only the free space directly
+  /// after macOS, and only a ticket that deletes nothing is shown.
+  let returnsSpace: Bool
 
   @State private var ticket: AuroraRemovalTicket?
   @State private var phrase = ""
@@ -46,11 +49,13 @@ struct AuroraRemovalSheet: View {
   init(
     isSimulation: Bool, onBusyChanged: @escaping (Bool) -> Void,
     onClose: @escaping () -> Void, onRequiresReview: @escaping () -> Void,
-    simulationScenario: String? = nil, eraseTarget: DiskLayoutDisplay.EraseTarget? = nil
+    simulationScenario: String? = nil, eraseTarget: DiskLayoutDisplay.EraseTarget? = nil,
+    returnsSpace: Bool = false
   ) {
     self.isSimulation = isSimulation
     self.simulationScenario = simulationScenario
     self.eraseTarget = eraseTarget
+    self.returnsSpace = returnsSpace
     #if DEBUG || AURORA_PLAYGROUND
       if let simulationScenario, let selected = RemovalPreviewScenario(rawValue: simulationScenario)
       {
@@ -295,7 +300,11 @@ struct AuroraRemovalSheet: View {
   }
 
   private var progressText: String {
-    if submitted { return "Keep your Mac on until removal finishes." }
+    if submitted {
+      return ticket?.kind == .freeSpace
+        ? "Keep your Mac on until macOS has its space back."
+        : "Keep your Mac on until removal finishes."
+    }
     if authorizing { return "Waiting for administrator approval…" }
     return needsHelperStart ? "Setting up the removal service…" : "Reading the disk layout…"
   }
@@ -344,7 +353,9 @@ struct AuroraRemovalSheet: View {
     if showsApproval && !submitted {
       return ticket?.kind == .freeSpace ? "Return the space?" : "Erase for good?"
     }
-    if ticket?.kind == .freeSpace { return completed ? "Space returned" : "Return free space" }
+    if returnsSpace || ticket?.kind == .freeSpace {
+      return completed ? "Space returned" : "Return free space"
+    }
     if let eraseTarget { return completed ? "Erased" : "Erase \(eraseTarget.name)" }
     return completed ? "Linux removed" : "Erase Linux"
   }
@@ -391,13 +402,19 @@ struct AuroraRemovalSheet: View {
     submitted = false
     completed = false
     message =
-      eraseTarget == nil
-      ? "Checking for an existing Aurora installation…" : "Checking the partitions to erase…"
+      returnsSpace
+      ? PlainLanguage.returnSpaceChecking
+      : (eraseTarget == nil
+        ? "Checking for an existing Aurora installation…" : "Checking the partitions to erase…")
     #if DEBUG || AURORA_PLAYGROUND
       if isSimulation {
         try? await Task.sleep(for: .milliseconds(350))
         if let eraseTarget {
           (ticket, message) = RemovalPreviewScenario.eraseTicket(eraseTarget)
+          return
+        }
+        if returnsSpace {
+          (ticket, message) = RemovalPreviewScenario.freeSpace.previewTicket
           return
         }
         if scenario == .none || scenario == .ambiguous || scenario == .helperUnavailable {
@@ -440,11 +457,17 @@ struct AuroraRemovalSheet: View {
     do {
       let submitter = try InstallerHelperSetup.submitter()
       client = submitter
-      let reply = try await submitter.removal(erasing: eraseTarget?.anchorUUID)
+      let reply = try await submitter.removal(
+        erasing: eraseTarget?.anchorUUID, returningSpace: returnsSpace)
       if let eraseTarget, let found = reply.ticket, !found.erases(exactly: eraseTarget.memberUUIDs)
       {
         // The scan would erase other partitions than the row shows, or can't
         // say which: never show a ticket for something the person didn't choose.
+        ticket = nil
+        message = PlainLanguage.removalTargetMismatch
+      } else if returnsSpace, let found = reply.ticket,
+        found.kind != .freeSpace || !found.deletions.isEmpty
+      {
         ticket = nil
         message = PlainLanguage.removalTargetMismatch
       } else {
@@ -527,6 +550,8 @@ struct AuroraRemovalSheet: View {
         ticket.startupDisk == nil
         ? "Erasing the partitions…"
         : "Setting macOS as the startup disk, then erasing the partitions…"
+    } else if ticket.kind == .freeSpace {
+      message = "Giving the free space back to macOS…"
     } else {
       message =
         ticket.startupDisk == nil
@@ -545,6 +570,11 @@ struct AuroraRemovalSheet: View {
           completed = true
           message =
             "“\(eraseTarget?.name ?? "The partitions")” was erased. Its space is now free to install into."
+          return
+        }
+        if ticket.kind == .freeSpace, returnsSpace {
+          completed = true
+          message = PlainLanguage.removalCompletedWithoutReply(freeSpace: true)
           return
         }
         completed = [.success, .asahi, .freeSpace, .startupDisk].contains(scenario)
