@@ -124,7 +124,7 @@ struct InstallerPalette: Sendable, Equatable {
   /// macOS's part of the disk bar, and the space macOS already uses in it.
   let macOSSegment: Pair
   let macOSUsed: Pair
-  /// The callout that says the password is needed once.
+  /// The callout explaining startup and service approval.
   let noticeSurface: Pair
   let noticeBorder: Pair
   let noticeText: Pair

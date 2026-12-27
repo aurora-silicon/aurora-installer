@@ -158,6 +158,9 @@
 
     // MARK: Screen C — Authorize
 
+    public static let reviewApproval =
+      "Use your Mac password to change the startup disk. macOS may ask separately to start the installation service."
+
     public static let authorizeTitle =
       "Approve installation"
     public static let authorizeRetryTitle = "Approve the Recovery step"

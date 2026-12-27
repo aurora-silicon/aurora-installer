@@ -192,7 +192,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
       systemImage: "key.fill",
       title: "Password needed"
     ) {
-      Text("You’ll need your Mac login password once, to approve the startup change.")
+      Text(PlainLanguage.reviewApproval)
     }
   }
 }

@@ -6,6 +6,15 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testReviewExplainsBothApprovalsWithoutPromisingAPromptCount() {
+      let text = PlainLanguage.reviewApproval
+      XCTAssertTrue(text.contains("Mac password"))
+      XCTAssertTrue(text.contains("startup disk"))
+      XCTAssertTrue(text.contains("macOS may ask separately"))
+      XCTAssertTrue(text.contains("start the installation service"))
+      XCTAssertFalse(text.localizedCaseInsensitiveContains("once"))
+    }
+
     func testOwnerPasswordAndServiceApprovalHaveSeparateExplanations() {
       for (kind, purpose) in [
         (InstallOperationKind.install, "disk changes"),
