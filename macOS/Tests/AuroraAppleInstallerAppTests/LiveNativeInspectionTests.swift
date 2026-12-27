@@ -35,6 +35,41 @@ final class LiveNativeInspectionTests: XCTestCase {
     XCTAssertEqual(events.values, ["account-query"])
   }
 
+  func testConcurrentFirstLaunchCreatesOnePrivateWorkspace() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString, isDirectory: true)
+    defer { try? files.removeItem(at: directory) }
+    DispatchQueue.concurrentPerform(iterations: 32) { _ in
+      do {
+        try LiveInstallerEnvironment.createPrivateDirectoryIfMissing(directory)
+      } catch {
+        XCTFail("Concurrent workspace creation failed: \(error)")
+      }
+    }
+    let attributes = try files.attributesOfItem(atPath: directory.path)
+    XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeDirectory)
+    XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
+
+    let cache = directory.appendingPathComponent("stub-prefetch", isDirectory: true)
+    try files.createDirectory(at: cache, withIntermediateDirectories: true)
+    let occupied = cache.appendingPathComponent("occupied")
+    try Data([1]).write(to: occupied)
+    try LiveInstallerEnvironment.createPrivateDirectoryIfMissing(directory)
+    XCTAssertThrowsError(try LiveInstallerEnvironment.createPrivateDirectoryIfMissing(occupied))
+    XCTAssertEqual(try Data(contentsOf: occupied), Data([1]))
+
+    let link = directory.appendingPathComponent("link", isDirectory: true)
+    try files.createSymbolicLink(at: link, withDestinationURL: cache)
+    XCTAssertThrowsError(try LiveInstallerEnvironment.createPrivateDirectoryIfMissing(link))
+
+    let missing = directory.appendingPathComponent("absent/child", isDirectory: true)
+    XCTAssertThrowsError(try LiveInstallerEnvironment.createPrivateDirectoryIfMissing(missing)) {
+      XCTAssertEqual(($0 as? POSIXError)?.code, .ENOENT)
+    }
+    XCTAssertFalse(files.fileExists(atPath: missing.deletingLastPathComponent().path))
+  }
+
   func testWelcomeInspectionUsesNativeServiceBeforeDownloadingAnEngine() async throws {
     let (host, bytes, known) = try fixture()
     let service = FixedNativeInspection(

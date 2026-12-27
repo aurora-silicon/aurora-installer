@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import Darwin
 import Foundation
 
 /// The real installer environment.
@@ -1285,10 +1286,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     else { throw InstallerAppError.workspaceUnavailable }
     let base = support.appendingPathComponent(
       InstallerBuildProfile.current.workspaceName, isDirectory: true)
-    if !FileManager.default.fileExists(atPath: base.path) {
-      try FileManager.default.createDirectory(
-        at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    }
+    try createPrivateDirectoryIfMissing(base)
     return base
   }
 
@@ -2043,15 +2041,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     return (staging, scratch, state, handoff)
   }
 
-  private static func createPrivateDirectoryIfMissing(_ directory: URL) throws {
-    guard !FileManager.default.fileExists(atPath: directory.path) else {
-      return
+  // The pending job, channel check and stub cache can all create the product
+  // directory on first launch. If another caller got there first, check its type.
+  static func createPrivateDirectoryIfMissing(_ directory: URL) throws {
+    let path = directory.path
+    if mkdir(path, 0o700) == 0 { return }
+    let code = errno
+    guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+    var info = stat()
+    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+      throw InstallerAppError.workspaceUnavailable
     }
-    try FileManager.default.createDirectory(
-      at: directory,
-      withIntermediateDirectories: false,
-      attributes: [.posixPermissions: 0o700]
-    )
   }
 }
 
