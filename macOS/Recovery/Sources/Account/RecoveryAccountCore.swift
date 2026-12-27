@@ -56,12 +56,6 @@ public struct RecoveryAccountRecord: Codable, Equatable, Sendable {
   }
 }
 
-public struct AccountSetupFailure: Error, LocalizedError, Sendable {
-  public let message: String
-  public init(_ message: String) { self.message = message }
-  public var errorDescription: String? { message }
-}
-
 public struct AccountCommandResult: Sendable {
   public let status: Int32
   public let output: Data
@@ -134,10 +128,12 @@ public enum AccountNativeCommand {
 }
 
 public enum RecoveryAccountInstaller {
-  /// Recovery apps already on installed systems keep their state here, so
-  /// the directory name is an on-disk contract and stays as is.
-  static let stateDirectory = "private/var/db/omarchy-recovery-account"
-  public static let stateRelativePath = stateDirectory + "/state.json"
+  public static let stateRelativePath = RecoveryAccountState.stateRelativePath
+
+  static func stateURL(in data: URL) throws -> URL {
+    try RecoveryAccountState.stateURL(in: data)
+  }
+
   public static let pointerRelativePath = "Aurora/Recovery/account-target.json"
 
   public static func refreshMountedGroup(_ target: RecoveryAccountTarget) throws {
@@ -189,7 +185,7 @@ public enum RecoveryAccountInstaller {
     let data: URL
     let preboot: URL
     var database: URL { data.appendingPathComponent("private/var/db/dslocal/nodes/Default") }
-    var state: URL { data.appendingPathComponent(stateRelativePath) }
+    let state: URL
     var metadata: URL { preboot.appendingPathComponent(target.groupUUID + "/var/db") }
   }
 
@@ -234,7 +230,9 @@ public enum RecoveryAccountInstaller {
         _ = try AccountNativeCommand.checked("/sbin/mount", ["-u", "-w", mount.path])
       }
     }
-    return Context(target: target, system: mounts[0], data: mounts[1], preboot: mounts[2])
+    return Context(
+      target: target, system: mounts[0], data: mounts[1], preboot: mounts[2],
+      state: try stateURL(in: mounts[1]))
   }
 
   public static func inspect(_ target: RecoveryAccountTarget) throws -> RecoveryAccountRecord? {
@@ -824,8 +822,8 @@ public enum RecoveryAccountInstaller {
             "The matching APFS credential could not be verified. Account metadata was preserved.")
         }
         let source = ctx.database.appendingPathComponent("users/\(record.username).plist")
-        let backup = ctx.data.appendingPathComponent(
-          "\(RecoveryAccountInstaller.stateDirectory)/backups/\(UUID().uuidString)")
+        let backup = ctx.state.deletingLastPathComponent().appendingPathComponent(
+          "backups/\(UUID().uuidString)")
         try directory(backup)
         try FileManager.default.copyItem(
           at: source, to: backup.appendingPathComponent("user.plist"))
@@ -850,8 +848,8 @@ public enum RecoveryAccountInstaller {
         return record
       }
       if record.phase != "finalized" {
-        let backup = ctx.data.appendingPathComponent(
-          "\(RecoveryAccountInstaller.stateDirectory)/backups/\(UUID().uuidString)")
+        let backup = ctx.state.deletingLastPathComponent().appendingPathComponent(
+          "backups/\(UUID().uuidString)")
         try directory(backup)
         for name in [
           "AdminUserRecoveryInfo.plist", "AllUsersInfo.plist", "CryptoUserInfo.plist",
