@@ -168,6 +168,46 @@ final class RecoveryStatusTests: XCTestCase {
     }
   }
 
+  func testMacFinishRequiresTheSameOwnerPasswordAndReadback() throws {
+    var f = Fixture()
+    f.saved.phase = "awaiting-ownership"
+    let approved = f.saved
+    var finished = approved
+    finished.phase = "finalized"
+    var attempts = 0
+    var writes = 0
+    func run(_ observed: RecoveryAccountRecord?, valid: Bool, verified: Bool = true) throws
+      -> RecoveryAccountRecord
+    {
+      try RecoveryAccountInstaller.finishOwnedAccount(
+        approved, observed: observed,
+        authenticate: {
+          attempts += 1
+          return valid
+        },
+        finish: {
+          writes += 1
+          return finished
+        }, verified: { _ in verified })
+    }
+    XCTAssertThrowsError(try run(nil, valid: true))
+    XCTAssertThrowsError(try run(Fixture().saved, valid: true))
+    XCTAssertEqual(attempts, 0)
+    for _ in 0..<3 {
+      XCTAssertThrowsError(try run(approved, valid: false)) {
+        XCTAssertEqual($0.localizedDescription, RecoveryAccountInstaller.passwordRejected)
+      }
+    }
+    XCTAssertEqual(writes, 0)
+    XCTAssertThrowsError(try run(approved, valid: true, verified: false))
+    XCTAssertEqual(try run(approved, valid: true), finished)
+    finished.phase = "prepared"
+    XCTAssertThrowsError(try run(approved, valid: true))
+    finished.phase = "finalized"
+    finished.generatedUID = UUID().uuidString
+    XCTAssertThrowsError(try run(approved, valid: true))
+  }
+
   func testUpdateRequiresFreshMatchingReadback() {
     var f = Fixture()
     let preboot = URL(fileURLWithPath: f.preboot)

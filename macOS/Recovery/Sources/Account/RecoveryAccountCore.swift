@@ -245,14 +245,23 @@ public enum RecoveryAccountInstaller {
     return try inspect(ctx)
   }
 
-  /// A launcher can be active for other reasons. Only present account setup
-  /// when the protected records themselves still require it.
+  /// A launcher can be active for other reasons. Offer macOS finalization
+  /// only after reading the matching owner from this particular Data volume.
   public static func unfinishedAccount(_ target: RecoveryAccountTarget) throws
     -> RecoveryAccountRecord?
   {
     let ctx = try context(target, writable: false)
-    guard let record = try inspect(ctx), needsFinish(record, in: ctx) else { return nil }
-    return record
+    return try resumableOwner(in: ctx)
+  }
+
+  private static func resumableOwner(in ctx: Context) throws -> RecoveryAccountRecord? {
+    guard let saved = try inspect(ctx), let pointer = try pointer(system: ctx.system),
+      matchesPendingOwner(
+        pointer: pointer, saved: saved, needsFinish: { needsFinish(saved, in: ctx) },
+        interrupted: { FileManager.default.fileExists(atPath: ctx.journal.path) },
+        liveUsers: { try users(ctx.target) })
+    else { return nil }
+    return saved
   }
 
   private static func inspect(_ ctx: Context) throws -> RecoveryAccountRecord? {
@@ -321,15 +330,10 @@ public enum RecoveryAccountInstaller {
   /// Startup Disk can grant ownership before paired Recovery publishes the account.
   /// This permits another handoff only. Recovery still verifies the local password.
   public static func canResumeAccount(system: URL, target: RecoveryAccountTarget) -> Bool {
-    guard let pointer = try? pointer(system: system), pointer.target == target,
-      let ctx = try? context(target, writable: false),
-      ctx.system.standardizedFileURL.path == system.standardizedFileURL.path,
-      let saved = try? inspect(ctx)
+    guard let ctx = try? context(target, writable: false),
+      ctx.system.standardizedFileURL.path == system.standardizedFileURL.path
     else { return false }
-    return matchesPendingOwner(
-      pointer: pointer, saved: saved, needsFinish: { needsFinish(saved, in: ctx) },
-      interrupted: { FileManager.default.fileExists(atPath: ctx.journal.path) },
-      liveUsers: { try users(target) })
+    return (try? resumableOwner(in: ctx)) != nil
   }
 
   static func matchesPendingOwner(
@@ -845,21 +849,74 @@ public enum RecoveryAccountInstaller {
     try FileManager.default.removeItem(at: pending)
   }
 
+  public static let passwordRejected =
+    "That recovery password didn’t work. Enter the password you created in Recovery and try again."
+
+  /// Authenticate the exact user approved at inspection before opening the
+  /// writable context, even if a journal would otherwise be restored first.
+  public static func finishOwnedAccount(
+    _ approved: RecoveryAccountRecord, password: Data
+  ) throws -> RecoveryAccountRecord {
+    try validatePassword(password)
+    let ctx = try context(approved.target, writable: false)
+    return try finishOwnedAccount(
+      approved, observed: resumableOwner(in: ctx),
+      authenticate: { try authenticate(ctx, approved.username, password) },
+      finish: { try finalize(approved.target, password: password, approvedOwner: approved) },
+      verified: { record in
+        let after = try context(record.target, writable: false)
+        guard try inspect(after) == record, try pointer(system: after.system) == record,
+          !needsFinish(record, in: after)
+        else { return false }
+        try requireOwnership(record)
+        return true
+      })
+  }
+
+  static func finishOwnedAccount(
+    _ approved: RecoveryAccountRecord, observed: RecoveryAccountRecord?,
+    authenticate: () throws -> Bool, finish: () throws -> RecoveryAccountRecord,
+    verified: (RecoveryAccountRecord) throws -> Bool
+  ) throws -> RecoveryAccountRecord {
+    guard approved == observed else {
+      throw AccountSetupFailure("The recovery user changed. Check this installation again.")
+    }
+    guard try authenticate() else { throw AccountSetupFailure(passwordRejected) }
+    let result = try finish()
+    guard result.phase == "finalized", result.target == approved.target,
+      result.username == approved.username, result.generatedUID == approved.generatedUID,
+      try verified(result)
+    else {
+      throw AccountSetupFailure("Couldn’t confirm the recovery user. Keep macOS and check again.")
+    }
+    return result
+  }
+
   public static func finalize(
-    _ target: RecoveryAccountTarget, password: Data, installationPending: Bool = false
+    _ target: RecoveryAccountTarget, password: Data, installationPending: Bool = false,
+    approvedOwner: RecoveryAccountRecord? = nil
   ) throws
     -> RecoveryAccountRecord
   {
     try validatePassword(password)
     let ctx = try context(target, writable: true)
+    if let approvedOwner, try resumableOwner(in: ctx) != approvedOwner {
+      throw AccountSetupFailure("The recovery user changed. Check this installation again.")
+    }
     try resumeFinalization(ctx, target: target)
     guard var record = try inspect(target) else {
       throw AccountSetupFailure("Create the recovery account before authorizing it.")
     }
+    if let approvedOwner {
+      guard record.username == approvedOwner.username,
+        record.generatedUID == approvedOwner.generatedUID
+      else {
+        throw AccountSetupFailure("The recovery user changed. Check this installation again.")
+      }
+    }
     guard try authenticate(ctx, record.username, password),
       (try user(ctx, record.username))["generateduid"] as? [String] == [record.generatedUID]
     else { throw AccountSetupFailure("Enter the recovery account’s password to resume.") }
-    try prepareLookup(ctx)
     let candidates = try users(target).filter {
       ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == record.generatedUID
     }
@@ -867,14 +924,15 @@ public enum RecoveryAccountInstaller {
       throw AccountSetupFailure("The recovery account’s APFS credential is ambiguous.")
     }
     guard let crypto = candidates.first else {
-      guard record.phase != "finalized" else {
+      guard approvedOwner == nil && record.phase != "finalized" else {
         throw AccountSetupFailure("Couldn’t verify the recovery account’s APFS credential.")
       }
       return record
     }
-    guard record.phase != "finalized" || isVolumeOwner(crypto) else {
+    guard (approvedOwner == nil && record.phase != "finalized") || isVolumeOwner(crypto) else {
       throw AccountSetupFailure("Couldn’t verify the recovery account’s volume ownership.")
     }
+    try prepareLookup(ctx)
     let backup = ctx.state.deletingLastPathComponent().appendingPathComponent(
       "finalize-" + UUID().uuidString)
     let transaction = try RecoveryFileTransaction(

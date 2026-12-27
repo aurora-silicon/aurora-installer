@@ -6,6 +6,23 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class RecoveryAccountTests: XCTestCase {
+    func testFinishRejectsAmbiguousInstallations() throws {
+      let esp = UUID().uuidString
+      let first = CompletedRecoveryInstallation(binding: "first", target: target, espUUID: esp)
+      let same = CompletedRecoveryInstallation(binding: "older", target: target, espUUID: esp)
+      let other = RecoveryAccountTarget(
+        volumeName: target.volumeName, systemUUID: UUID().uuidString, dataUUID: UUID().uuidString,
+        groupUUID: UUID().uuidString, prebootUUID: UUID().uuidString)
+      XCTAssertNil(try RecoveryAccountHandoff.uniqueInstallation([]))
+      XCTAssertEqual(try RecoveryAccountHandoff.uniqueInstallation([first, same]), first)
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.uniqueInstallation([
+          first,
+          CompletedRecoveryInstallation(
+            binding: "second", target: other, espUUID: UUID().uuidString),
+        ]))
+    }
+
     func testStartupDiscoveryIgnoresAnEmptyProtectedPreflightJournal() throws {
       let fm = FileManager.default
       let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
