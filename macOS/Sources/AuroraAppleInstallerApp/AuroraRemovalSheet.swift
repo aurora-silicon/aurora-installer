@@ -439,7 +439,12 @@ struct AuroraRemovalSheet: View {
         message = PlainLanguage.removalServiceBusy
         return
       case .scan:
-        await InstallerHelperSetup.ensureSessionLease()
+        do {
+          try await InstallerHelperSetup.ensureSessionLease()
+        } catch {
+          message = PlainLanguage.removalServiceNotResponding
+          return
+        }
       case .credentialsFirst:
         needsHelperStart = true
         message = PlainLanguage.removalCredentialsFirst

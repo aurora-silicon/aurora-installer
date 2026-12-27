@@ -67,8 +67,10 @@ enum InstallerHelperSetup {
   /// Holds a process-lifetime XPC session lease on the running helper so it
   /// stays alive across operations while the app is open and retires if the
   /// app crashes.
-  static func ensureSessionLease() async {
-    _ = await currentOrCreateLease()?.acquire()
+  static func ensureSessionLease() async throws {
+    guard await currentOrCreateLease()?.acquire() == true else {
+      throw InstallerHelperSetupError.unavailable
+    }
   }
 
   /// Revokes cached macOS session authorization rights and retires the session
@@ -94,9 +96,14 @@ enum InstallerHelperSetup {
   static func ensure(
     _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool = false
   ) async throws {
-    try await mapOutcome(
-      await provisioner.ensureCurrent(
-        authorization, reenablingSwitchedOff: reenablingSwitchedOff))
+    // This credential belongs to the owner-only operation. Never use it to
+    // obtain launchd rights, even when installation is the first action.
+    do {
+      try OpenDirectoryMachineOwnerCredentialValidator().validate(authorization)
+    } catch {
+      throw EngineXPCSubmissionError.machineOwnerCredentialsRejected
+    }
+    try await ensureWithSystemDialog(reenablingSwitchedOff: reenablingSwitchedOff)
   }
 
   /// Makes the helper ready using macOS's standard administrator dialog so the
@@ -109,7 +116,7 @@ enum InstallerHelperSetup {
   private static func mapOutcome(_ outcome: InstallerHelperProvisioningOutcome) async throws {
     switch outcome {
     case .alreadyCurrent, .installedSilently, .installedWithDialog:
-      await ensureSessionLease()
+      try await ensureSessionLease()
       return
     case .credentialsRejected:
       throw EngineXPCSubmissionError.machineOwnerCredentialsRejected

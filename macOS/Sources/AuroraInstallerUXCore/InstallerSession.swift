@@ -507,11 +507,9 @@
         PlainLanguage.savedInstallationHelperStopped(switchedOff: helper.canTurnBackOn))
     }
 
-    /// Loads the saved job. With `continuing`, the person has just typed the
-    /// password: a job that waits only for it is reported by returning true,
-    /// without stopping on the paused screen.
+    /// Return true only when a freshly resumed job needs owner approval.
     @discardableResult
-    private func resumePendingInstallation(continuing: Bool = false) async -> Bool {
+    private func resumePendingInstallation(promptForOwner: Bool = false) async -> Bool {
       operationID = UUID()
       let currentOperation = operationID
       hasExecutionStarted = true
@@ -566,7 +564,7 @@
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
-          if continuing { return true }
+          if promptForOwner { return true }
           await pauseForRecoveryAuthorization()
         case .requiresRecoveryRetry(let failure):
           restoredRecoveryRetry = true
@@ -1105,19 +1103,33 @@
       )
     }
 
-    /// Presents the administrator password sheet to start the session helper
-    /// so a saved installation can be loaded after a reboot.
-    public func presentResumeHelperCredentials() {
-      guard canStartHelperToResume else {
+    /// Administrator approval only opens the saved job. Ask for an owner
+    /// credential separately if the helper reports an unfinished owner step.
+    public func startHelperToResume() async {
+      guard canStartHelperToResume else { return }
+      isBusy = true
+      defer { isBusy = false }
+      do {
+        try await environment.startHelperWithDialog(reenablingSwitchedOff: helperResumeSwitchedOff)
+      } catch {
+        let setup = error as? InstallerHelperSetupError
+        let detail: String
+        switch setup {
+        case .cancelled: detail = PlainLanguage.authorizeHelperCancelled
+        case .busy: detail = PlainLanguage.authorizeHelperBusy
+        case .switchedOff:
+          helperResumeSwitchedOff = true
+          detail = PlainLanguage.authorizeHelperSwitchedOff
+        default: detail = PlainLanguage.authorizeHelperFailed
+        }
+        phase = .failed(
+          FailureDisplay(headline: "The installer helper didn’t start", plainDetail: detail))
         return
       }
-      retrySheet = .presented(
-        CredentialSheetContext(
-          kind: .startHelperToResume,
-          bindingDigest: "",
-          helperSwitchedOff: helperResumeSwitchedOff
-        )
-      )
+      if await resumePendingInstallation(promptForOwner: true) {
+        await pauseForRecoveryAuthorization()
+        presentRecoveryRetryCredentials()
+      }
     }
 
     /// Run by the credential sheet as it appears: asks the helper itself and,
@@ -1411,11 +1423,8 @@
       await run(context, authorization: authorization)
     }
 
-    /// With `continuing`, the saved job goes on with the password that just
-    /// started the helper, so there is no sheet to show as verifying.
     private func run(
-      _ context: CredentialSheetContext, authorization: MachineOwnerAuthorization,
-      continuing: Bool = false
+      _ context: CredentialSheetContext, authorization: MachineOwnerAuthorization
     ) async {
       switch context.kind {
       case .install, .updateBootLoader:
@@ -1443,52 +1452,6 @@
           )
           return
         }
-      case .startHelperToResume:
-        guard helperResumeAvailable, !isBusy else {
-          dismissCredentials()
-          return
-        }
-        retrySheet = .presented(context.verifying())
-        isExecuting = true
-        do {
-          try await environment.ensureHelper(
-            authorization, reenablingSwitchedOff: context.helperSwitchedOff)
-        } catch {
-          isExecuting = false
-          if let submission = error as? EngineXPCSubmissionError,
-            submission == .machineOwnerCredentialsRejected
-          {
-            retrySheet = .presented(context.failed(.credentialsRejected))
-            return
-          }
-          if let setup = error as? InstallerHelperSetupError {
-            let sheetError = Self.credentialSheetError(for: setup)
-            if sheetError == .helperSwitchedOff {
-              helperResumeSwitchedOff = true
-            }
-            retrySheet = .presented(context.failed(sheetError))
-            return
-          }
-          retrySheet = .hidden
-          phase = .failed(PlainLanguage.failure(for: error))
-          return
-        }
-        retrySheet = .hidden
-        helperResumeAvailable = false
-        helperResumeSwitchedOff = false
-        isExecuting = false
-        isBusy = true
-        let needsOnlyPassword = await resumePendingInstallation(continuing: true)
-        isBusy = false
-        guard needsOnlyPassword else { return }
-        guard canRetryRecoveryAuthorization else {
-          await pauseForRecoveryAuthorization()
-          return
-        }
-        await run(
-          CredentialSheetContext(kind: .retryRecoveryAuthorization, bindingDigest: ""),
-          authorization: authorization, continuing: true)
-        return
       }
 
       operationID = UUID()
@@ -1505,7 +1468,7 @@
       // journal chunk) or the run ends without one.
       if context.kind != .retryRecoveryAuthorization, let plan {
         phase = .awaitingInstall(plan, helper: helper, sheet: .presented(context.verifying()))
-      } else if !continuing {
+      } else {
         retrySheet = .presented(context.verifying())
       }
       journal.reset()

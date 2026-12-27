@@ -3,10 +3,7 @@
   import Foundation
   import Security
 
-  /// An authorization holding one or more rights, freed when it goes away. The
-  /// silent route pre-authorizes with the credentials the person just typed and
-  /// never allows interaction; the dialog route lets macOS show its own
-  /// administrator dialog.
+  /// A system authorization. Only macOS can collect launch credentials.
   final class LaunchAuthorization: @unchecked Sendable {
     let reference: AuthorizationRef
     private let lock = NSLock()
@@ -37,27 +34,6 @@
       return LaunchAuthorization(reference)
     }
 
-    static func authorize(
-      right: String,
-      credentials: MachineOwnerAuthorization?,
-      allowingDialog: Bool
-    ) -> Result<LaunchAuthorization, NotAuthorized> {
-      authorize(rights: [right], credentials: credentials, allowingDialog: allowingDialog)
-    }
-
-    static func authorize(
-      rights: [String],
-      credentials: MachineOwnerAuthorization?,
-      allowingDialog: Bool
-    ) -> Result<LaunchAuthorization, NotAuthorized> {
-      guard let authorization = create() else {
-        return .failure(NotAuthorized(value: .failed("AuthorizationCreate failed")))
-      }
-      let status = authorization.copyRights(
-        rights, credentials: credentials, allowingDialog: allowingDialog)
-      return mapStatus(status, authorization: authorization)
-    }
-
     static func mapStatus(
       _ status: OSStatus, authorization: LaunchAuthorization
     ) -> Result<LaunchAuthorization, NotAuthorized> {
@@ -74,13 +50,7 @@
       }
     }
 
-    /// Requests the rights on this authorization. With credentials, they go in
-    /// the authorization environment and are wiped from memory before returning.
-    func copyRights(
-      _ rights: [String],
-      credentials: MachineOwnerAuthorization?,
-      allowingDialog: Bool
-    ) -> OSStatus {
+    func copyRights(_ rights: [String], allowingDialog: Bool) -> OSStatus {
       guard !rights.isEmpty else { return errAuthorizationInvalidSet }
       var flags: AuthorizationFlags = [.extendRights, .preAuthorize]
       if allowingDialog {
@@ -104,12 +74,7 @@
       return items.withUnsafeMutableBufferPointer { itemPointer in
         var rightSet = AuthorizationRights(
           count: UInt32(itemPointer.count), items: itemPointer.baseAddress)
-        guard let credentials else {
-          return AuthorizationCopyRights(reference, &rightSet, nil, flags, nil)
-        }
-        return Self.withEnvironment(credentials) { environment in
-          AuthorizationCopyRights(reference, &rightSet, environment, flags, nil)
-        }
+        return AuthorizationCopyRights(reference, &rightSet, nil, flags, nil)
       }
     }
 
@@ -123,48 +88,6 @@
       return withUnsafeBytes(of: &form) { Data($0) }
     }
 
-    private static func withEnvironment(
-      _ credentials: MachineOwnerAuthorization,
-      _ body: (UnsafePointer<AuthorizationEnvironment>) -> OSStatus
-    ) -> OSStatus {
-      let username = Array(credentials.username.utf8CString)
-      var password = [CChar](repeating: 0, count: credentials.password.count + 1)
-      credentials.password.withUnsafeBytes { bytes in
-        for (index, byte) in bytes.enumerated() {
-          password[index] = CChar(bitPattern: byte)
-        }
-      }
-      defer {
-        for index in password.indices {
-          password[index] = 0
-        }
-      }
-      return username.withUnsafeBufferPointer { usernameBytes in
-        password.withUnsafeMutableBufferPointer { passwordBytes in
-          kAuthorizationEnvironmentUsername.withCString { usernameKey in
-            kAuthorizationEnvironmentPassword.withCString { passwordKey in
-              var items = [
-                AuthorizationItem(
-                  name: usernameKey,
-                  valueLength: usernameBytes.count - 1,
-                  value: UnsafeMutableRawPointer(mutating: usernameBytes.baseAddress),
-                  flags: 0),
-                AuthorizationItem(
-                  name: passwordKey,
-                  valueLength: passwordBytes.count - 1,
-                  value: UnsafeMutableRawPointer(passwordBytes.baseAddress),
-                  flags: 0),
-              ]
-              return items.withUnsafeMutableBufferPointer { itemBytes in
-                var environment = AuthorizationEnvironment(
-                  count: UInt32(itemBytes.count), items: itemBytes.baseAddress)
-                return body(&environment)
-              }
-            }
-          }
-        }
-      }
-    }
   }
 
   /// Holds one opaque macOS `AuthorizationRef` for the open installer session
@@ -195,14 +118,14 @@
       }
       var active = authorization
       var status = active.copyRights(
-        rights, credentials: nil, allowingDialog: allowingDialog)
+        rights, allowingDialog: allowingDialog)
       if status == errAuthorizationInvalidRef {
         replaceIfCurrent(active)
         guard let fresh = currentOrCreate() else {
           return .failure(.init(value: .failed("AuthorizationCreate failed")))
         }
         active = fresh
-        status = active.copyRights(rights, credentials: nil, allowingDialog: allowingDialog)
+        status = active.copyRights(rights, allowingDialog: allowingDialog)
       }
       return LaunchAuthorization.mapStatus(status, authorization: active)
     }
