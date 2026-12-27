@@ -436,6 +436,33 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(try primary(controller).button.title, "Restore")
   }
 
+  func testNoCompletionOrRestoreWithoutStartupApproval() throws {
+    let original = CommandLine.arguments
+    defer { CommandLine.arguments = original }
+    CommandLine.arguments += ["--recovery-preview"]
+    let model = InstallerModel()
+    model.beginLaunch(recovery: true)
+    let (_, controller) = show(model)
+    for record in [nil, RecoveryAccountInstaller.Setup(username: "fixture", unfinished: false)] {
+      XCTAssertThrowsError(
+        try InstallerModel.checkExistingSetup(
+          account: { record },
+          verifyStartup: { throw RecoveryStartupPolicy.Failure.missingApproval })
+      ) { error in
+        guard let issue = error as? RecoveryStartupPolicy.Failure else { return XCTFail() }
+        model.showStartupIssue(issue)
+      }
+      XCTAssertEqual(model.stage, .startupUnverified)
+      XCTAssertFalse(model.restoredStartup)
+      XCTAssertFalse(model.openedExistingSetup)
+      XCTAssertFalse(model.canOpenRecoveryAccountSetup)
+      XCTAssertFalse(labels(in: controller.view).contains("Recovery complete"))
+      XCTAssertNil(button("Restart", in: controller.view))
+      XCTAssertNil(button("Restore", in: controller.view))
+      XCTAssertEqual(try primary(controller).button.title, "Check Again")
+    }
+  }
+
   func testNewPendingAndDamagedStartupStates() throws {
     let model = InstallerModel()
     model.beginLaunch(recovery: false)

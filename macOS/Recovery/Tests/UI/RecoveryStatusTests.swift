@@ -338,6 +338,87 @@ final class RecoveryStatusTests: XCTestCase {
     }
   }
 
+  private func startupReport(
+    group: String, mode: String = "Permissive (smb0 && smb1): 1",
+    hash: String = String(repeating: "ab", count: 48)
+  ) -> String {
+    """
+    Operating on Volume Group UUID \(group.lowercased())
+    OS Type : one true recoveryOS
+    OS Pairing Status : Paired
+    Pairing Integrity : Valid
+    Security Mode (CSEC): 1
+    Volume Group UUID (vuid): \(group)
+    Security Mode: \(mode)
+    CustomKC or fuOS Image4 Hash (coih): \(hash)
+    """
+  }
+
+  func testStartupApprovalRequiresOneLiveObjectInThePairedGroup() throws {
+    let group = UUID().uuidString
+    let report = startupReport(group: group)
+    let policy = try RecoveryStartupPolicy(report: report, group: group)
+    let alternate = startupReport(
+      group: group, mode: "Permissive", hash: String(repeating: "AB", count: 48))
+    XCTAssertEqual(
+      try RecoveryStartupPolicy(
+        report: alternate.replacingOccurrences(of: "\n", with: "\r\n"), group: group),
+      policy)
+    for bad in [
+      "", startupReport(group: UUID().uuidString), startupReport(group: group, mode: "Full"),
+      startupReport(group: group, mode: "Reduced"), startupReport(group: group, mode: "Unknown"),
+      startupReport(group: group, hash: "absent"), startupReport(group: group, hash: ""),
+      startupReport(group: group, hash: String(repeating: "a", count: 95)),
+      startupReport(group: group, hash: String(repeating: "0", count: 96)),
+      startupReport(group: group, hash: String(repeating: "z", count: 96)),
+      report.replacingOccurrences(of: "Valid", with: "Invalid"),
+      report.replacingOccurrences(of: "Paired", with: "Unpaired"),
+      report.replacingOccurrences(of: "one true", with: "ordinary"),
+      report.replacingOccurrences(of: "Security Mode:", with: "Comment:"),
+      report.replacingOccurrences(of: "CustomKC", with: "Comment: CustomKC"),
+      report + "\nPairing Integrity: Invalid", report + "\nSecurity Mode: Full",
+      report + "\nCustomKC or fuOS Image4 Hash (coih): absent",
+    ] {
+      XCTAssertThrowsError(try RecoveryStartupPolicy(report: bad, group: group)) { error in
+        XCTAssertFalse(error.localizedDescription.contains(group))
+      }
+    }
+  }
+
+  func testRestoreRefusesFullSecurityBeforeWritesAndRechecksAfterwards() throws {
+    typealias Policy = RecoveryStartupPolicy
+    let group = UUID().uuidString
+    let approved = startupReport(group: group)
+    let full = startupReport(group: group, mode: "Full (smb0): absent", hash: "absent")
+    XCTAssertThrowsError(
+      try Policy.restore(
+        read: { try Policy(report: full, group: group) },
+        files: { XCTFail("No remount or restore with missing approval") })
+    ) { error in
+      XCTAssertEqual(error as? Policy.Failure, .missingApproval)
+    }
+    let changed = startupReport(group: group, hash: String(repeating: "12", count: 48))
+    for after in [approved, full, changed, ""] {
+      var calls = [String]()
+      let result = Result {
+        try Policy.restore(
+          read: {
+            defer { calls.append("read") }
+            return try Policy(report: calls.isEmpty ? approved : after, group: group)
+          },
+          files: { calls.append("files") })
+      }
+      XCTAssertEqual(calls, ["read", "files", "read"])
+      if after == approved {
+        XCTAssertNoThrow(try result.get())
+      } else {
+        XCTAssertThrowsError(try result.get()) { error in
+          XCTAssertEqual(error as? Policy.Failure, .changedDuringRestore)
+        }
+      }
+    }
+  }
+
   func testKeysAndOwnerAreSeparate() {
     var f = Fixture()
     f.users?[0]["VolumeOwner"] = NSNumber(value: 1)

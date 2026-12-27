@@ -1,6 +1,6 @@
 /// The Recovery flow's steps, in order.
 enum Stage: Int, CaseIterable {
-  case welcome, installing, account, complete, checking
+  case welcome, installing, account, complete, checking, startupUnverified
 }
 
 /// What a step's primary button is waiting for. While it waits, the button is
@@ -59,6 +59,8 @@ struct RecoveryPrimaryAction: Equatable {
       wait = nil
     }
     switch inputs.stage {
+    case .startupUnverified:
+      return RecoveryPrimaryAction(title: "Check Again", isEnabled: wait == nil, wait: wait)
     case .welcome:
       return RecoveryPrimaryAction(
         title: inputs.updatingStage1 ? "Update" : inputs.recoveryInterface ? "Restore" : "Continue",

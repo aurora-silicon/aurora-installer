@@ -92,7 +92,9 @@ On M4 and later chips (padded execute-window Mach-O), append `--compress` to `km
 
 ## Checking Recovery metadata
 
-When reopening the installed Recovery app, a staged startup update takes precedence. Otherwise Aurora checks the account before showing the first action. An unfinished user resumes setup. With a completed user and readable startup files, the app offers Restart or **Restore startup software…**. Opening the restore page does not run a restore. Choose Restore on that page to proceed. Only a successful restore in the current session reports **Recovery complete**.
+When reopening the installed Recovery app, a staged startup update takes precedence. Otherwise Aurora checks the account before showing the first action. An unfinished user resumes setup. With verified startup approval and readable startup files, the app offers Restart or **Restore startup software…**. Opening the restore page does not run a restore. Choose Restore on that page to proceed. Only a successful restore in the current session reports **Recovery complete**.
+
+Restore replaces Stage 2 and device firmware. It cannot authorize Stage 1 or transfer ownership after a macOS reinstall. Before writing, Aurora checks the paired installation’s live startup policy for valid pairing, permissive security and a custom boot object. It checks for the same object again after restoring the files. Missing or unverifiable approval stops completion. Keep the working macOS disk and the Linux partitions intact. **Check Again** repeats the inspection. The manifest hash in the policy and the Stage 1 file checksum in the installation record cover different data. These checks alone cannot prove that Linux will boot.
 
 **Keep macOS.** Removing it can lock you out of Recovery. Both removal paths remain disabled pending [installer issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423). See the [whole-disk design](../docs/whole-disk.md) for background.
 

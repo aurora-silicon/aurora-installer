@@ -72,6 +72,7 @@ final class InstallerModel {
   private(set) var checkingAccount = false
   private(set) var openedExistingSetup = false
   private(set) var restoredStartup = false
+  private(set) var startupIssue: RecoveryStartupPolicy.Failure?
   private var awaitingStartupDiskReturn = false
   private var previewChecks = 0
 
@@ -153,12 +154,20 @@ final class InstallerModel {
     prepareRecoveryTools()
   }
 
+  func showStartupIssue(_ issue: RecoveryStartupPolicy.Failure) {
+    openedExistingSetup = false
+    restoredStartup = false
+    startupIssue = issue
+    stage = .startupUnverified
+  }
+
   func resumeAccountSetup() {
     // A staged Stage 1 keeps its own screen; the account step would replace it.
     guard RecoveryActions.inRecovery, stage1Update == nil,
       !creatingAccount, !restartingWithoutAccount, !checkingAccount
     else { return }
     checkingAccount = true
+    startupIssue = nil
     stage = .checking
     DispatchQueue.global(qos: .userInitiated).async {
       do {
@@ -167,7 +176,8 @@ final class InstallerModel {
           required
           ? try Self.checkExistingSetup(
             account: { try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) },
-            verifyStartup: RecoveryActions.checkInstalledStage2) : nil
+            verifyStartup: RecoveryActions.checkInstalledStartup) : nil
+        if !required { _ = try RecoveryActions.installedPolicy() }
         DispatchQueue.main.async {
           self.checkingAccount = false
           if required { self.showCheckedSetup(record) } else { self.showRepair() }
@@ -175,6 +185,10 @@ final class InstallerModel {
       } catch {
         DispatchQueue.main.async {
           self.checkingAccount = false
+          if let issue = error as? RecoveryStartupPolicy.Failure {
+            self.showStartupIssue(issue)
+            return
+          }
           self.showRepair()
           self.failure = error.localizedDescription
         }
@@ -464,6 +478,10 @@ final class InstallerModel {
         }
       } catch {
         DispatchQueue.main.async {
+          if let issue = error as? RecoveryStartupPolicy.Failure {
+            self.showStartupIssue(issue)
+            return
+          }
           self.failure = error.localizedDescription
           self.stage = .welcome
         }

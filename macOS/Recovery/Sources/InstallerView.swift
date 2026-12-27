@@ -211,6 +211,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var stageTitle: String {
     switch model.stage {
     case .checking: return ""
+    case .startupUnverified: return "Startup approval couldn’t be verified"
     case .welcome where updating: return "Update startup software"
     case .welcome: return model.recoveryInterface ? "Repair startup" : "Approve " + systemName
     case .installing where updating: return "Updating startup software"
@@ -275,6 +276,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
 
     switch model.stage {
+    case .startupUnverified:
+      let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
+      stack.addArrangedSubview(lede(model.startupIssue?.localizedDescription ?? "Check again."))
+      place(stack)
     case .checking:
       let checking = label("Checking…", size: 15)
       checking.isHidden = true
@@ -537,6 +542,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let centred = model.stage == .complete
 
     switch model.stage {
+    case .startupUnverified:
+      let check = RecoveryPrimaryButton(
+        title: "Check Again", target: self, action: #selector(checkStartupPressed))
+      let action = RecoveryBusyAction(button: check, balanced: false)
+      row.addArrangedSubview(action)
+      primaryAction = action
     case .welcome:
       let restoring = model.recoveryInterface && !updating
       if restoring {
@@ -669,6 +680,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
     return true
   }
+
+  @objc private func checkStartupPressed() { model.resumeAccountSetup() }
 
   @objc private func startPressed() {
     LaunchTrace.mark("ui.continue.pressed")

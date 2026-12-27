@@ -1047,9 +1047,20 @@ enum RecoveryActions {
     try installed()["recoveryAccountRequired"] as? Bool == true
   }
 
+  /// Keep the report in memory. Recheck the mounted System on every read.
+  static func installedPolicy() throws -> RecoveryStartupPolicy {
+    guard (try? recoveryOnly()) != nil,
+      let data = try? AccountNativeCommand.checked(
+        "/usr/bin/bputil", ["-d", "-v", groupUUID], timeout: 15),
+      let report = String(data: data, encoding: .utf8)
+    else { throw RecoveryStartupPolicy.Failure.unverified }
+    return try RecoveryStartupPolicy(report: report, group: groupUUID)
+  }
+
   /// The Stage 2 a restart will boot. The distribution may have updated it
   /// since setup; that is logged, not refused (RecoveryStage2Check).
-  static func checkInstalledStage2() throws {
+  static func checkInstalledStartup() throws {
+    _ = try installedPolicy()
     let config = try configuration.get()
     let bundled = try asset("raw/boot.bin", manifest: manifest())
     let target = try esp().appendingPathComponent(config.stage2Path)
@@ -1069,7 +1080,7 @@ enum RecoveryActions {
     try RecoveryDirectRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
-      verifyBundle: { try checkInstalledStage2() },
+      verifyBundle: { try checkInstalledStartup() },
       isTargetDefault: targetIsDefaultBoot,
       restart: {
         InstallerLog.shared.append("Setup complete. Restarting now.")
@@ -1081,7 +1092,7 @@ enum RecoveryActions {
   static func skipRecoveryAccountAndRestart() throws {
     try recoveryOnly()
     let record = try installed()
-    try checkInstalledStage2()
+    try checkInstalledStartup()
     try RecoveryAccountRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
@@ -1218,6 +1229,38 @@ extension RecoveryActions {
       read: RecoveryAccountInstaller.readConfinedRecord)
   }
 
+  private static func restoreStartupFiles() throws {
+    let record = try installed()
+    // Its Stage 2 belongs to the staged Stage 1, which isn't enrolled yet.
+    try check(
+      pendingStage1Update() == nil,
+      "A startup software update is waiting. Open Aurora Installer to finish it first.")
+    guard let name = record["mode"] as? String, let mode = AuraBootMode(recorded: name),
+      let path = record["stage2Path"] as? String,
+      path == (try configuration.get()).stage2Path
+    else {
+      throw RecoveryFailure(message: "The installed boot mode is not recorded.")
+    }
+    let m = try manifest()
+    try check(
+      // An installation an earlier installer enrolled raw records the raw image.
+      hash(try asset(name == "raw" ? AuraBootMode.rawStage1Path : mode.stage1Path, manifest: m))
+        == record["stage1SHA256"] as? String,
+      "The recovery baseline does not match the enrolled stage 1.")
+    let bytes = try asset(mode.stage2Path, manifest: m)
+    var files = try RecoveryBaseline.firmware(
+      manifest: m, root: payloadRoot())
+    files[path] = bytes
+    try run("/sbin/mount", ["-u", "-w", volume.path])
+    let destination = try esp()
+    let backup = state.appendingPathComponent("recover-" + UUID().uuidString + ".before")
+    try RecoveryBaseline.restore(
+      files: files, root: destination, backup: backup, stage2Path: path
+    ) {
+      try atomic($0, to: $1)
+    }
+  }
+
   static func cli(_ arguments: [String]) throws {
     if arguments.first == "recovery-status" {
       guard arguments == ["recovery-status"] else {
@@ -1232,40 +1275,13 @@ extension RecoveryActions {
       return
     }
     try recoveryOnly()
-    // Removal owns its remount, after the feature gate and only for a real run.
-    if arguments.first != "remove-macos" {
+    // Removal and restore each check their own prerequisites before remounting.
+    if arguments.first != "remove-macos" && arguments.first != "recover" {
       try run("/sbin/mount", ["-u", "-w", volume.path])
     }
     switch arguments {
     case ["recover"]:
-      let record = try installed()
-      // Its Stage 2 belongs to the staged Stage 1, which isn't enrolled yet.
-      try check(
-        pendingStage1Update() == nil,
-        "A startup software update is waiting. Open Aurora Installer to finish it first.")
-      guard let name = record["mode"] as? String, let mode = AuraBootMode(recorded: name),
-        let path = record["stage2Path"] as? String,
-        path == (try configuration.get()).stage2Path
-      else {
-        throw RecoveryFailure(message: "The installed boot mode is not recorded.")
-      }
-      let m = try manifest()
-      try check(
-        // An installation an earlier installer enrolled raw records the raw image.
-        hash(try asset(name == "raw" ? AuraBootMode.rawStage1Path : mode.stage1Path, manifest: m))
-          == record["stage1SHA256"] as? String,
-        "The recovery baseline does not match the enrolled stage 1.")
-      let bytes = try asset(mode.stage2Path, manifest: m)
-      var files = try RecoveryBaseline.firmware(
-        manifest: m, root: payloadRoot())
-      files[path] = bytes
-      let destination = try esp()
-      let backup = state.appendingPathComponent("recover-" + UUID().uuidString + ".before")
-      try RecoveryBaseline.restore(
-        files: files, root: destination, backup: backup, stage2Path: path
-      ) {
-        try atomic($0, to: $1)
-      }
+      try RecoveryStartupPolicy.restore(read: installedPolicy, files: restoreStartupFiles)
       print("Stage 2 and device firmware restored.")
     case ["debug", "on"], ["debug", "off"], ["proxy", "on"], ["proxy", "off"]:
       let before = try readBootArguments()
@@ -1385,6 +1401,7 @@ extension RecoveryActions {
         stage1: stage1, mode: mode, chipID: chip, espUUID: config.espUUID,
         stage2Path: config.stage2Path, receipt: record, stage2Bytes: stage2Bytes)
     else {
+      _ = try installedPolicy()
       InstallerLog.shared.append("This startup software is already enrolled. Nothing was changed.")
       return false
     }
@@ -1439,6 +1456,7 @@ extension RecoveryActions {
           owner: owner, password: password)
       },
       record: {
+        _ = try installedPolicy()
         progress(0.85, "Finishing the update")
         // Keep the update discoverable until the stub copies and launcher are durable.
         if !update.finishOnly {
@@ -1487,6 +1505,7 @@ extension RecoveryActions {
     try check(
       pendingStage1Update() == nil,
       "The startup software update didn't finish. Open Aurora Installer again to finish it.")
+    _ = try installedPolicy()
     InstallerLog.shared.append("Startup software updated. Restarting now.")
     timeRestart()
     _ = try run("/sbin/shutdown", ["-r", "now"])
