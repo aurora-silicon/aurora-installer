@@ -733,10 +733,210 @@
       }
     }
 
+    func testPrepareDeferredPayloadImportsStagedPartialsSanitizesXattrsAndReopens() throws {
+      let part0 = Data("part-zero-complete".utf8)
+      let part1 = Data("part-one-complete!".utf8)
+      let part1Prefix = Data(part1.prefix(8))
+      let fullPayload = part0 + part1
+      let fixture = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: part0,
+        stagedPartials: [
+          "aurora.img.zst.part01.resume": PartialSpec(
+            bytes: part1Prefix,
+            validator: "\"etag-part1\"",
+            extraXattrs: ["com.apple.quarantine": Data("untrusted".utf8)]
+          )
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let importer = EngineHandoffPackageImporter()
+      let sourceHandle = try openDirectory(fixture.source)
+      let imported = try importer.prepare(from: sourceHandle, in: fixture.destination)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+      XCTAssertEqual(deferred.expectedDigest, digest(fullPayload))
+
+      let stagingDirectory = imported.packageURL.appendingPathComponent(
+        ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName, isDirectory: true)
+      let stagedPart0 = stagingDirectory.appendingPathComponent("aurora.img.zst.part00")
+      let stagedPartial1 = stagingDirectory.appendingPathComponent("aurora.img.zst.part01.resume")
+      XCTAssertEqual(try Data(contentsOf: stagedPart0), part0)
+      XCTAssertEqual(try mode(stagedPart0), 0o400)
+      XCTAssertEqual(try Data(contentsOf: stagedPartial1), part1Prefix)
+      XCTAssertEqual(try mode(stagedPartial1), 0o600)
+
+      let fd = Darwin.open(stagedPartial1.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      defer { if fd >= 0 { Darwin.close(fd) } }
+      XCTAssertEqual(
+        ProgressReportingArtifactDownloader.readSanitizedPartialValidator(from: fd),
+        "\"etag-part1\""
+      )
+      XCTAssertEqual(fgetxattr(fd, "com.apple.quarantine", nil, 0, 0, 0), -1)
+
+      let reopenedBefore = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertEqual(reopenedBefore.deferredPayload, deferred)
+
+      try writePrivate(fullPayload, to: imported.payloadURL)
+      let reopenedAfter = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertNil(reopenedAfter.deferredPayload)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: stagingDirectory.path))
+    }
+
+    func testPrepareDeferredSingleFilePayloadImportsStagedPartialAndSanitizesMalformedValidator()
+      throws
+    {
+      let payload = Data("single-file-payload-content".utf8)
+      let prefix = Data(payload.prefix(11))
+      let fixture = try makeDeferredSingleFileFixture(
+        payload: payload,
+        partial: PartialSpec(
+          bytes: prefix,
+          validator: "\"bad\r\nX-Injected: 1\"",
+          extraXattrs: ["org.example.extra": Data("drop-me".utf8)]
+        )
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let imported = try EngineHandoffPackageImporter().prepare(
+        from: try openDirectory(fixture.source), in: fixture.destination)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+      XCTAssertTrue(deferred.parts.isEmpty)
+
+      let stagingDirectory = imported.packageURL.appendingPathComponent(
+        ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName, isDirectory: true)
+      let stagedPartial = stagingDirectory.appendingPathComponent("aurora.img.zst.resume")
+      XCTAssertEqual(try Data(contentsOf: stagedPartial), prefix)
+      XCTAssertEqual(try mode(stagedPartial), 0o600)
+
+      let fd = Darwin.open(stagedPartial.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      defer { if fd >= 0 { Darwin.close(fd) } }
+      XCTAssertEqual(
+        ProgressReportingArtifactDownloader.readSanitizedPartialValidator(from: fd), "-")
+      XCTAssertEqual(fgetxattr(fd, "org.example.extra", nil, 0, 0, 0), -1)
+    }
+
+    func testPrepareDeferredPayloadRejectsUnsafeOversizedEmptyAndConflictingPartials() throws {
+      let part0 = Data("part-zero-complete".utf8)
+      let part1 = Data("part-one-complete!".utf8)
+
+      let symlinked = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: nil,
+        stagedPartials: [
+          "aurora.img.zst.part00.resume": PartialSpec(
+            bytes: Data(part0.prefix(6)), symlink: true)
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: symlinked.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(symlinked.source), in: symlinked.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .unsafeFile("payload-partial"))
+      }
+      XCTAssertTrue(try importedEntries(in: symlinked.destination).isEmpty)
+
+      let empty = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: nil,
+        stagedPartials: [
+          "aurora.img.zst.part00.resume": PartialSpec(bytes: Data())
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: empty.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(empty.source), in: empty.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .sizeMismatch("payload-partial"))
+      }
+      XCTAssertTrue(try importedEntries(in: empty.destination).isEmpty)
+
+      let fullSized = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: nil,
+        stagedPartials: [
+          "aurora.img.zst.part00.resume": PartialSpec(bytes: part0)
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: fullSized.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(fullSized.source), in: fullSized.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .sizeMismatch("payload-partial"))
+      }
+      XCTAssertTrue(try importedEntries(in: fullSized.destination).isEmpty)
+
+      let overlapping = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: part0,
+        stagedPartials: [
+          "aurora.img.zst.part00.resume": PartialSpec(bytes: Data(part0.prefix(5)))
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: overlapping.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(overlapping.source), in: overlapping.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .invalidManifest)
+      }
+
+      let traversal = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: nil,
+        declaredPartialNamesOverride: ["../escape.resume"]
+      )
+      defer { try? FileManager.default.removeItem(at: traversal.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(traversal.source), in: traversal.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .invalidManifest)
+      }
+
+      let duplicate = try makeDeferredFixture(
+        part0: part0,
+        part1: part1,
+        stagedPart0Bytes: nil,
+        declaredPartialNamesOverride: [
+          "aurora.img.zst.part00.resume", "aurora.img.zst.part00.resume",
+        ]
+      )
+      defer { try? FileManager.default.removeItem(at: duplicate.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(duplicate.source), in: duplicate.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .invalidManifest)
+      }
+    }
+
+    private struct PartialSpec {
+      let bytes: Data
+      var validator: String? = "-"
+      var symlink: Bool = false
+      var extraXattrs: [String: Data] = [:]
+    }
+
     private func makeDeferredFixture(
       part0: Data,
       part1: Data,
       stagedPart0Bytes: Data?,
+      stagedPartials: [String: PartialSpec] = [:],
+      declaredPartialNamesOverride: [String]? = nil,
       sourceScheme: String = "https",
       reinstall: Bool = false
     ) throws -> ImportFixture {
@@ -759,13 +959,25 @@
       try writePrivate(decoder, to: source.appendingPathComponent(RestoreImageHelper.fileName))
 
       var stagedNames: [String] = []
-      if let stagedPart0Bytes {
-        let partsDir = source.appendingPathComponent("parts", isDirectory: true)
+      let partsDir = source.appendingPathComponent("parts", isDirectory: true)
+      if stagedPart0Bytes != nil || !stagedPartials.isEmpty {
         try FileManager.default.createDirectory(
           at: partsDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      }
+      if let stagedPart0Bytes {
         try writePrivate(
           stagedPart0Bytes, to: partsDir.appendingPathComponent("aurora.img.zst.part00"))
         stagedNames.append("aurora.img.zst.part00")
+      }
+      var partialNames: [String] = []
+      for name in stagedPartials.keys.sorted() {
+        guard let spec = stagedPartials[name] else { continue }
+        let destinationURL = partsDir.appendingPathComponent(name)
+        try writePartialFixture(spec, to: destinationURL, targetDirectory: root)
+        partialNames.append(name)
+      }
+      if let override = declaredPartialNamesOverride {
+        partialNames = override
       }
 
       let bindingDigest = digest(Data("binding".utf8))
@@ -783,9 +995,16 @@
         payloadDigest, humanSteps,
       ])
       let stagedJSON = stagedNames.map { "\"\($0)\"" }.joined(separator: ",")
+      let partialsField: String
+      if !partialNames.isEmpty {
+        let partialsJSON = partialNames.map { "\"\($0)\"" }.joined(separator: ",")
+        partialsField = ",\"staged_partials\":[\(partialsJSON)]"
+      } else {
+        partialsField = ""
+      }
       let baseURL = "\(sourceScheme)://downloads.aurorasilicon.org/releases/aurora.img.zst"
       let payloadSource = """
-        {"source_url":"\(baseURL)","parts":[{"source_url":"\(baseURL).part00","file_name":"aurora.img.zst.part00","digest":"\(digest(part0))","size_bytes":\(part0.count)},{"source_url":"\(baseURL).part01","file_name":"aurora.img.zst.part01","digest":"\(digest(part1))","size_bytes":\(part1.count)}],"staged_parts":[\(stagedJSON)]}
+        {"source_url":"\(baseURL)","parts":[{"source_url":"\(baseURL).part00","file_name":"aurora.img.zst.part00","digest":"\(digest(part0))","size_bytes":\(part0.count)},{"source_url":"\(baseURL).part01","file_name":"aurora.img.zst.part01","digest":"\(digest(part1))","size_bytes":\(part1.count)}],"staged_parts":[\(stagedJSON)]\(partialsField)}
         """
       let manifest = Data(
         """
@@ -818,6 +1037,102 @@
         metadata: metadata,
         payload: payload
       )
+    }
+
+    private func makeDeferredSingleFileFixture(
+      payload: Data,
+      partial: PartialSpec
+    ) throws -> ImportFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-helper-deferred-single-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      let source = root.appendingPathComponent("source", isDirectory: true)
+      let destination = root.appendingPathComponent("destination", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: source, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.createDirectory(
+        at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+      let metadata = Data("metadata".utf8)
+      let decoder = Data("decoder".utf8)
+      let metadataURL = source.appendingPathComponent("installer-data.json")
+      try writePrivate(metadata, to: metadataURL)
+      try writePrivate(decoder, to: source.appendingPathComponent(RestoreImageHelper.fileName))
+
+      let partsDir = source.appendingPathComponent("parts", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: partsDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try writePartialFixture(
+        partial, to: partsDir.appendingPathComponent("aurora.img.zst.resume"), targetDirectory: root
+      )
+
+      let bindingDigest = digest(Data("binding".utf8))
+      let engineDigest = NativeExecutionIdentity.digest
+      let metadataDigest = digest(metadata)
+      let payloadDigest = digest(payload)
+      let layoutDigest = digest(Data("layout".utf8))
+      let planDigest = lengthPrefixedDigest([
+        "apple,j314s", "disk0", layoutDigest, "free", "disk0s3",
+        "2000", "1000", NativeExecutionIdentity.version, engineDigest, metadataDigest,
+        payloadDigest, "enterOneTrueRecovery,authenticateMachineOwner",
+      ])
+      let baseURL = "https://downloads.aurorasilicon.org/releases/aurora.img.zst"
+      let payloadSource = """
+        {"source_url":"\(baseURL)","parts":[],"staged_parts":[],"staged_partials":["aurora.img.zst.resume"]}
+        """
+      let manifest = Data(
+        """
+        {"format":2,"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json","metadata":{"file_name":"installer-data.json","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"aurora.img.zst","digest":"\(payloadDigest)","size_bytes":\(payload.count)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(digest(decoder))","size_bytes":\(decoder.count)},"payload_source":\(payloadSource)}
+        """.utf8
+      )
+      let request = Data(
+        """
+        {"format":1,"operation":"install","plan_digest":"\(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"\(NativeExecutionIdentity.version)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}
+        """.utf8
+      )
+      let identity = Data(
+        """
+        {"format":1,"binding_digest":"\(bindingDigest)","trust_root_fingerprint":"\(digest(Data("root".utf8)))","catalog_sequence":40,"catalog_payload_digest":"\(digest(Data("catalog".utf8)))","plan_digest":"\(planDigest)","engine_digest":"\(engineDigest)","metadata_digest":"\(metadataDigest)","payload_digest":"\(payloadDigest)"}
+        """.utf8
+      )
+      try writePrivate(manifest, to: source.appendingPathComponent("manifest.json"))
+      try writePrivate(request, to: source.appendingPathComponent("request.json"))
+      try writePrivate(identity, to: source.appendingPathComponent("identity.json"))
+      return ImportFixture(
+        root: root,
+        source: source,
+        destination: destination,
+        metadataURL: metadataURL,
+        requestURL: source.appendingPathComponent("request.json"),
+        metadata: metadata,
+        payload: payload
+      )
+    }
+
+    private func writePartialFixture(
+      _ spec: PartialSpec, to url: URL, targetDirectory: URL
+    ) throws {
+      if spec.symlink {
+        let target = targetDirectory.appendingPathComponent(
+          "partial-target-\(UUID().uuidString.lowercased())")
+        try writePrivate(spec.bytes, to: target)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
+        return
+      }
+      try spec.bytes.write(to: url, options: .withoutOverwriting)
+      let fd = Darwin.open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      defer { if fd >= 0 { Darwin.close(fd) } }
+      if let validator = spec.validator {
+        ProgressReportingArtifactDownloader.setPartialValidator(validator, on: fd)
+      }
+      for (name, value) in spec.extraXattrs {
+        _ = value.withUnsafeBytes { buffer in
+          fsetxattr(fd, name, buffer.baseAddress, buffer.count, 0, 0)
+        }
+      }
+      XCTAssertEqual(fchmod(fd, S_IRUSR), 0)
     }
 
     private func makeFixture(

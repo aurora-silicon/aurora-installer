@@ -412,6 +412,14 @@ public struct VerifiedArtifactStager: Sendable {
         partSizeBytes: artifact.expectedSizeBytes,
         completedBytes: 0
       )
+      let initialBytes = ProgressReportingArtifactDownloader.resumablePartialBytes(
+        at: stagingDirectory.appendingPathComponent(
+          Self.resumeDataName(for: artifact.fileName), isDirectory: false),
+        expectedSizeBytes: artifact.expectedSizeBytes
+      )
+      if initialBytes > 0 {
+        onBytes?(initialBytes)
+      }
       let staged = try await stageSingle(
         url: artifact.sourceURL,
         fileName: artifact.fileName,
@@ -474,6 +482,23 @@ public struct VerifiedArtifactStager: Sendable {
       }
     }
     let missing = parts.indices.filter { stagedParts[$0] == nil }
+    var seededPartialBytes: UInt64 = 0
+    for index in missing {
+      let part = parts[index]
+      let partialBytes = ProgressReportingArtifactDownloader.resumablePartialBytes(
+        at: stagingDirectory.appendingPathComponent(
+          Self.resumeDataName(for: part.fileName), isDirectory: false),
+        expectedSizeBytes: part.expectedSizeBytes
+      )
+      if partialBytes > 0 {
+        seededPartialBytes = received.seed(index, partialBytes)
+      }
+    }
+    if seededPartialBytes > 0 {
+      progress?(
+        Self.progressEvent(
+          artifact, phase: .downloading, partIndex: nil, bytesCompleted: seededPartialBytes))
+    }
     log?.downloading(
       from: artifact.sourceURL, parts: parts.count, kept: parts.count - missing.count)
     let pending = stagingDirectory.appendingPathComponent(
@@ -623,7 +648,8 @@ public struct VerifiedArtifactStager: Sendable {
     expectedDigest: String,
     expectedSizeBytes: UInt64,
     in stagingDirectory: URL,
-    onBytes: ArtifactByteProgressHandler?
+    onBytes: ArtifactByteProgressHandler?,
+    allowResumeRetry: Bool = true
   ) async throws -> (
     fileURL: URL, materialization: ArtifactMaterialization, reused: Bool
   ) {
@@ -671,27 +697,48 @@ public struct VerifiedArtifactStager: Sendable {
     ) {
       try promoter.promote(source: downloaded.fileURL, pending: pending)
     }
-    try InstallerPerformance.measure("artifact_verify", bytes: expectedSizeBytes) {
-      if materialization == .atomicRename,
-        let streamedDigest = downloaded.streamedDigest,
-        let streamedSize = downloaded.streamedSizeBytes
-      {
-        try verifyStreamed(
-          fileName: fileName,
-          expectedDigest: expectedDigest,
-          expectedSizeBytes: expectedSizeBytes,
-          streamedDigest: streamedDigest,
-          streamedSizeBytes: streamedSize,
-          at: pending
-        )
-      } else {
-        try verify(
-          fileName: fileName,
-          expectedDigest: expectedDigest,
-          expectedSizeBytes: expectedSizeBytes,
-          at: pending
-        )
+    do {
+      try InstallerPerformance.measure("artifact_verify", bytes: expectedSizeBytes) {
+        if materialization == .atomicRename,
+          let streamedDigest = downloaded.streamedDigest,
+          let streamedSize = downloaded.streamedSizeBytes
+        {
+          try verifyStreamed(
+            fileName: fileName,
+            expectedDigest: expectedDigest,
+            expectedSizeBytes: expectedSizeBytes,
+            streamedDigest: streamedDigest,
+            streamedSizeBytes: streamedSize,
+            at: pending
+          )
+        } else {
+          try verify(
+            fileName: fileName,
+            expectedDigest: expectedDigest,
+            expectedSizeBytes: expectedSizeBytes,
+            at: pending
+          )
+        }
       }
+    } catch let error as ArtifactStageError
+      where allowResumeRetry && downloaded.resumedFromPartial
+      && Self.isResumedIntegrityMismatch(error)
+    {
+      try? fileManager.removeItem(at: pending)
+      try? fileManager.removeItem(at: downloaded.fileURL)
+      try? fileManager.removeItem(
+        at: stagingDirectory.appendingPathComponent(
+          Self.resumeDataName(for: fileName), isDirectory: false))
+      try Task.checkCancellation()
+      return try await stageSingle(
+        url: url,
+        fileName: fileName,
+        expectedDigest: expectedDigest,
+        expectedSizeBytes: expectedSizeBytes,
+        in: stagingDirectory,
+        onBytes: onBytes,
+        allowResumeRetry: false
+      )
     }
 
     do {
@@ -874,11 +921,26 @@ public struct VerifiedArtifactStager: Sendable {
     }
   }
 
+  private static func isResumedIntegrityMismatch(_ error: ArtifactStageError) -> Bool {
+    switch error {
+    case .digestMismatch, .sizeMismatch:
+      true
+    default:
+      false
+    }
+  }
+
   private func removeParts(
     of artifact: PinnedInstallerArtifact,
     in stagingDirectory: URL,
     fileManager: FileManager
   ) {
+    try? fileManager.removeItem(
+      at: stagingDirectory.appendingPathComponent(
+        Self.resumeDataName(for: artifact.fileName),
+        isDirectory: false
+      )
+    )
     for part in artifact.parts {
       try? fileManager.removeItem(
         at: stagingDirectory.appendingPathComponent(
@@ -920,6 +982,13 @@ public struct VerifiedArtifactStager: Sendable {
     init(sizes: [UInt64]) {
       self.sizes = sizes
       received = Array(repeating: 0, count: sizes.count)
+    }
+
+    func seed(_ index: Int, _ bytes: UInt64) -> UInt64 {
+      lock.withLock {
+        received[index] = max(received[index], min(bytes, sizes[index]))
+        return received.reduce(0, +)
+      }
     }
 
     func update(_ index: Int, _ bytes: UInt64, report: (UInt64) -> Void) {
@@ -1178,6 +1247,21 @@ struct DownloadedArtifact: Sendable {
   /// when the downloader verified the stream itself.
   let streamedDigest: String?
   let streamedSizeBytes: UInt64?
+  /// True when the completed file incorporated bytes from a pre-existing
+  /// `.resume` file via HTTP 206 Partial Content.
+  let resumedFromPartial: Bool
+
+  init(
+    fileURL: URL,
+    streamedDigest: String?,
+    streamedSizeBytes: UInt64?,
+    resumedFromPartial: Bool = false
+  ) {
+    self.fileURL = fileURL
+    self.streamedDigest = streamedDigest
+    self.streamedSizeBytes = streamedSizeBytes
+    self.resumedFromPartial = resumedFromPartial
+  }
 }
 
 protocol ArtifactDownloading: Sendable {
@@ -1496,7 +1580,7 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
       info.st_nlink == 1,
       info.st_size > 0,
       UInt64(info.st_size) < expectedSizeBytes,
-      let marker = readPartialValidator(from: fd)
+      let marker = readSanitizedPartialValidator(from: fd)
     else {
       return nil
     }
@@ -1525,11 +1609,43 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
       validator: marker == "-" ? nil : marker)
   }
 
-  private static func setPartialValidator(_ value: String, on fd: Int32) {
+  static func setPartialValidator(_ value: String, on fd: Int32) {
     let bytes = Array(value.utf8)
     _ = bytes.withUnsafeBytes { buffer in
       fsetxattr(fd, partialMarkerAttribute, buffer.baseAddress, buffer.count, 0, 0)
     }
+  }
+
+  static func sanitizePartialValidator(_ raw: String) -> String? {
+    guard !raw.isEmpty, raw.utf8.count <= 512 else { return nil }
+    guard raw.utf8.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else { return nil }
+    return trimmed
+  }
+
+  static func readSanitizedPartialValidator(from fd: Int32) -> String? {
+    guard let raw = readPartialValidator(from: fd) else { return nil }
+    return sanitizePartialValidator(raw)
+  }
+
+  static func resumablePartialBytes(at url: URL, expectedSizeBytes: UInt64) -> UInt64 {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { return 0 }
+    defer { _ = close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0,
+      (info.st_mode & S_IFMT) == S_IFREG,
+      info.st_uid == geteuid(),
+      info.st_mode & 0o077 == 0,
+      info.st_nlink == 1,
+      info.st_size > 0,
+      UInt64(info.st_size) < expectedSizeBytes,
+      readSanitizedPartialValidator(from: fd) != nil
+    else {
+      return 0
+    }
+    return UInt64(info.st_size)
   }
 
   private static func readPartialValidator(from fd: Int32) -> String? {
@@ -1938,14 +2054,16 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
         returning: DownloadedArtifact(
           fileURL: completedURL,
           streamedDigest: digest,
-          streamedSizeBytes: state.received
+          streamedSizeBytes: state.received,
+          resumedFromPartial: state.resumedOffset > 0
         ))
     } else {
       state.continuation.resume(
         returning: DownloadedArtifact(
           fileURL: state.fileURL,
           streamedDigest: digest,
-          streamedSizeBytes: state.received
+          streamedSizeBytes: state.received,
+          resumedFromPartial: state.resumedOffset > 0
         ))
     }
   }
