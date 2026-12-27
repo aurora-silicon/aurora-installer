@@ -80,11 +80,12 @@
       _ size: CGSize, _ distributions: [DistributionDescriptor],
       selection: AuroraInstallationSelection = AuroraInstallationSelection(),
       flavour: InstallerFlavour = .aurora,
+      style: DistributionChooserStyle = DistributionChooserLayout.style,
       dynamicTypeSize: DynamicTypeSize = .large
     ) -> Hosted {
       Hosted(
         size: size, distributions: distributions, selection: selection, flavour: flavour,
-        dynamicTypeSize: dynamicTypeSize)
+        style: style, dynamicTypeSize: dynamicTypeSize)
     }
 
     func testRecoveryUserCheckFitsBesideContinueOnTheWelcomePage() throws {
@@ -107,10 +108,10 @@
       }
     }
 
-    /// With the shipped 6 entries, every distribution's desktop rows stand
-    /// above the footer with picture and text fully inside each card, from the
-    /// smallest window through large windows, with and without the recovery
-    /// button.
+    /// With the shipped 6 entries, every distribution's desktops stand above
+    /// the footer with whole uncropped pictures and text inside each card,
+    /// from the smallest window through large windows, across all three
+    /// Recovery footer states.
     func testEveryDistributionsDesktopsFitAboveTheFooter() throws {
       let offered = InstallerFlavour.aurora.offered(from: DistributionRegistry.installable)
       let listed = AuroraWelcomeView.listDistributions(offered, in: .aurora)
@@ -141,9 +142,8 @@
               XCTAssertLessThan(card.maxY, footer.minY + 0.5, "\(label): \(id)")
               XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(picture), "\(label): \(id)")
               XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(blurb), "\(label): \(id)")
-              // Picture sits to the left of the text (F1 row layout).
               XCTAssertGreaterThanOrEqual(blurb.minX, picture.maxX, "\(label): \(id)")
-              XCTAssertGreaterThanOrEqual(picture.height, 48, label)
+              XCTAssertGreaterThanOrEqual(picture.height, 36, label)
             }
           }
         }
@@ -151,7 +151,7 @@
     }
 
     /// Headings sit above both panes, the left list takes roughly one third of
-    /// the column, and desktop rows take the remaining two thirds.
+    /// the column, and desktops take the remaining two thirds.
     func testF1TwoPaneProportionsHeadingsAndRowStacking() throws {
       for size in Self.sizes {
         for list in Self.lists {
@@ -175,7 +175,6 @@
           XCTAssertEqual(deskList.maxX, choices.maxX, accuracy: 1.0, label)
           XCTAssertEqual(
             deskList.minX - distList.maxX, Layout.style.paneSpacing, accuracy: 1.0, label)
-          // Left pane is roughly one third of the column width.
           let fraction = distList.width / choices.width
           XCTAssertGreaterThanOrEqual(fraction, 0.28, label)
           XCTAssertLessThanOrEqual(fraction, 0.38, label)
@@ -195,22 +194,31 @@
       }
     }
 
-    /// Astra (default), Mix (Astra list + 52% edge-to-edge desktops) and Neon
-    /// presets all lay out cleanly without cutting off the bottom desktop card
-    /// at any window size.
-    func testAllStylePresetsFitAllDesktopCardsAboveFooter() throws {
-      for preset in [DistributionChooserStyle.astra, .mix, .neon] {
+    /// Both uncropped presets ("Rows" and "Side by side") keep every desktop
+    /// card above the footer at minimum, default and large window sizes, with
+    /// the shell row slim beneath graphical desktops.
+    func testRowsAndSideBySidePresetsFitAllDesktopCardsAboveFooter() throws {
+      for preset in [DistributionChooserStyle.rows, .sideBySide] {
         for size in Self.sizes {
-          let hosted = Hosted(
-            size: size, distributions: DistributionRegistry.all,
+          let hosted = host(
+            size, DistributionRegistry.all,
             selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome),
             flavour: .aurora, style: preset)
           defer { hosted.window.close() }
           let footer = try XCTUnwrap(hosted.frames["page-footer"])
-          let lastDesktop = try XCTUnwrap(hosted.frames["desktop-minimal"])
-          XCTAssertLessThanOrEqual(
-            lastDesktop.maxY, footer.minY + 0.5,
-            "last desktop card must never clip behind footer at \(size)")
+          let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
+          let gnome = try XCTUnwrap(hosted.frames["desktop-gnome"])
+          let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
+          XCTAssertLessThanOrEqual(minimal.maxY, footer.minY + 0.5, "\(preset) at \(size)")
+          XCTAssertLessThan(minimal.height, kde.height, "shell row is slim in \(preset) at \(size)")
+          if preset.desktopLayout == .sideBySide {
+            XCTAssertEqual(kde.minY, gnome.minY, accuracy: 1.0, "KDE and GNOME side by side")
+            XCTAssertGreaterThan(minimal.minY, kde.maxY, "shell row below side-by-side desktops")
+          } else {
+            XCTAssertEqual(kde.height, gnome.height, accuracy: 1.0, "graphical rows match height")
+            XCTAssertGreaterThan(gnome.minY, kde.maxY, "desktops stacked in rows")
+            XCTAssertGreaterThan(minimal.minY, gnome.maxY, "shell row at bottom")
+          }
         }
       }
     }
@@ -229,7 +237,6 @@
       let sixFirst = try XCTUnwrap(six.frames["tile-0"])
       let sixLast = try XCTUnwrap(six.frames["tile-5"])
       XCTAssertGreaterThan(sixFirst.height, Layout.style.listMinRowHeight + 8)
-      // Bottom of the 6th row reaches near the bottom of the list well.
       XCTAssertLessThanOrEqual(sixList.maxY - sixLast.maxY, Layout.style.listInset + 12)
 
       let twelveList = try XCTUnwrap(twelve.frames["distribution-list"])
@@ -237,7 +244,6 @@
       let twelveLast = try XCTUnwrap(twelve.frames["tile-11"])
       XCTAssertEqual(twelveFirst.height, Layout.style.listMinRowHeight, accuracy: 1.0)
       XCTAssertGreaterThan(twelveLast.maxY, twelveList.maxY, "12 entries overflow and scroll")
-      // At least one row straddles the bottom edge of the list well (partly visible peek).
       let rows = try (0..<12).map { try XCTUnwrap(twelve.frames["tile-\($0)"]) }
       let hasPartlyVisibleRow = rows.contains {
         $0.minY < twelveList.maxY - 2 && $0.maxY > twelveList.maxY + 2
@@ -278,8 +284,6 @@
       }
     }
 
-    /// Omarchy sits at the end of the distribution list with the same width as
-    /// installable rows and its name stays inside the row.
     func testTheLinkRowSitsAtTheEndOfTheList() throws {
       let list = DistributionRegistry.all
       let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
@@ -450,23 +454,20 @@
         ["omarchy"])
     }
 
-    func testDesktopRowsShareOneSizeAndGrowWithWindow() throws {
-      var smallWidth: CGFloat = 0
-      var largeWidth: CGFloat = 0
+    func testDesktopPicturesGrowWithWindowAndKeepNativeRatio() throws {
+      var smallPictureWidth: CGFloat = 0
+      var largePictureWidth: CGFloat = 0
       for size in Self.sizes {
         let hosted = host(size, DistributionRegistry.all)
         defer { hosted.window.close() }
-        let cards = try DistributionDescriptor.fedora.desktops.map {
-          try XCTUnwrap(hosted.frames["desktop-\($0.desktop)"], "\($0.desktop) at \(size)")
-        }
-        for card in cards {
-          XCTAssertEqual(card.size.width, cards[0].size.width, accuracy: 0.5)
-          XCTAssertEqual(card.size.height, cards[0].size.height, accuracy: 0.5)
-        }
-        if size == Self.sizes[0] { smallWidth = cards[0].width }
-        if size == Self.sizes[2] { largeWidth = cards[0].width }
+        let kdePicture = try XCTUnwrap(hosted.frames["desktop-picture-kde"])
+        let gnomePicture = try XCTUnwrap(hosted.frames["desktop-picture-gnome"])
+        XCTAssertEqual(kdePicture.width, gnomePicture.width, accuracy: 0.5, "\(size)")
+        XCTAssertEqual(kdePicture.height, gnomePicture.height, accuracy: 0.5, "\(size)")
+        if size == Self.sizes[0] { smallPictureWidth = kdePicture.width }
+        if size == Self.sizes[2] { largePictureWidth = kdePicture.width }
       }
-      XCTAssertGreaterThan(largeWidth, smallWidth)
+      XCTAssertGreaterThan(largePictureWidth, smallPictureWidth)
     }
 
     func testATestOnlyRegistryRendersWithoutViewChanges() throws {

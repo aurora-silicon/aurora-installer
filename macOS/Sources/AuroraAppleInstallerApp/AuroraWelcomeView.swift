@@ -3,22 +3,16 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
-/// Swappable visual polish preset for the F1 first page. Keeping every
-/// spacing, sizing and selection choice here lets Astra's and Neon's polish
-/// styles swap in one line without touching view logic.
+/// Swappable visual layout preset for the F1 first page. Keeping every
+/// spacing, sizing and presentation choice here lets "Rows" and "Side by side"
+/// swap in one line without touching view logic. Every preset shows desktop
+/// pictures whole in their own proportions (`fitsParent: true`, never cropped).
 struct DistributionChooserStyle: Sendable, Equatable {
-  enum ListPresentation: Sendable, Equatable {
-    /// One grouped rounded container holding the distribution rows (Astra).
-    case groupedWell
-    /// Individual stacked rounded cards matching the desktop cards (Neon).
-    case individualCards
-  }
-
-  enum DesktopPicturePresentation: Sendable, Equatable {
-    /// Padded inside the desktop card with rounded inner corners (Astra).
-    case inset
-    /// Full-bleed to the card's top, leading and bottom edges (Neon).
-    case edgeToEdge
+  enum DesktopLayout: Sendable, Equatable {
+    /// Graphical desktops as tall horizontal rows, with a slim shell row below.
+    case rows
+    /// Graphical desktops side by side as cards, with a slim shell row below.
+    case sideBySide
   }
 
   // Pane proportions
@@ -29,7 +23,6 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var headingSpacing: CGFloat
 
   // Distribution list (left pane)
-  var listPresentation: ListPresentation
   var listInset: CGFloat
   var listRowSpacing: CGFloat
   var listRowHorizontalPadding: CGFloat
@@ -43,23 +36,23 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var listLogoColumnPadding: CGFloat
   var listScrollFadeHeight: CGFloat
 
-  // Desktop rows (right pane)
-  var desktopPicturePresentation: DesktopPicturePresentation
+  // Desktop pane (right pane) — pictures always uncropped via `fitsParent: true`
+  var desktopLayout: DesktopLayout
   var desktopRowSpacing: CGFloat
   var desktopMinRowHeight: CGFloat
   var desktopMaxRowHeight: CGFloat
+  var slimShellHeightWeight: CGFloat
+  var slimShellMinHeight: CGFloat
+  var slimShellMaxHeight: CGFloat
   var desktopCardPadding: CGFloat
   var desktopCardTrailingPadding: CGFloat
   var desktopContentSpacing: CGFloat
-  var desktopPictureAspectRatio: CGFloat
+  /// Shared 16:10 frame proportion so desktop names line up cleanly while each
+  /// screenshot fits whole inside it without cropping.
+  var desktopFrameAspectRatio: CGFloat
   var desktopPictureMaxWidthFraction: CGFloat
-  var desktopPictureCornerRadius: CGFloat
 
   // Selection cues (never by colour alone)
-  var showsLeadingSelectionBar: Bool
-  var showsSelectedCheckmark: Bool
-  var selectionIndicatorWidth: CGFloat
-  var selectionIndicatorInset: CGFloat
   var selectedBorderWidth: CGFloat
   var unselectedBorderWidth: CGFloat
   var increasedContrastBorderWidth: CGFloat
@@ -70,16 +63,15 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var hoverFillOpacityLight: Double
   var hoverFillOpacityDark: Double
 
-  /// Astra default: grouped list with 65% logos (42 pt floor, up to 96 pt),
-  /// inset 16:9 desktop pictures (~188 x 106 pt at 840 x 680), and
-  /// tint + 2 pt outline + selected-only checkmark.
-  static let astra = DistributionChooserStyle(
-    listWidthFraction: 0.34,
+  /// "Rows" preset: grouped distribution list (~32% width, 42–96 pt rows,
+  /// 65% logos, tint + 2 pt outline + selected-only tick) and stacked desktop
+  /// rows with whole uncropped pictures and a slim shell row.
+  static let rows = DistributionChooserStyle(
+    listWidthFraction: 0.32,
     listMinWidth: 224,
     listMaxWidth: 296,
     paneSpacing: Space.l,
     headingSpacing: Space.s,
-    listPresentation: .groupedWell,
     listInset: Space.xs,
     listRowSpacing: Space.xxs,
     listRowHorizontalPadding: Space.m,
@@ -92,20 +84,18 @@ struct DistributionChooserStyle: Sendable, Equatable {
     listMaxLogoSize: 44,
     listLogoColumnPadding: Space.xs,
     listScrollFadeHeight: 24,
-    desktopPicturePresentation: .inset,
+    desktopLayout: .rows,
     desktopRowSpacing: Space.m,
     desktopMinRowHeight: 72,
-    desktopMaxRowHeight: 156,
-    desktopCardPadding: Space.xs + Space.xxs,
+    desktopMaxRowHeight: 176,
+    slimShellHeightWeight: 0.46,
+    slimShellMinHeight: 52,
+    slimShellMaxHeight: 76,
+    desktopCardPadding: Space.s,
     desktopCardTrailingPadding: Space.l,
     desktopContentSpacing: Space.l,
-    desktopPictureAspectRatio: 16.0 / 9.0,
+    desktopFrameAspectRatio: 1.6,
     desktopPictureMaxWidthFraction: 0.48,
-    desktopPictureCornerRadius: 9,
-    showsLeadingSelectionBar: false,
-    showsSelectedCheckmark: true,
-    selectionIndicatorWidth: 3.5,
-    selectionIndicatorInset: 8,
     selectedBorderWidth: 2,
     unselectedBorderWidth: 1,
     increasedContrastBorderWidth: 1.5,
@@ -116,73 +106,22 @@ struct DistributionChooserStyle: Sendable, Equatable {
     hoverFillOpacityLight: 0.04,
     hoverFillOpacityDark: 0.06)
 
-  /// Mix preset: Astra's grouped distribution list (65% logos, tint + outline +
-  /// selected-only checkmark) paired with Neon's full-bleed edge-to-edge
-  /// desktop pictures at 52% of the card width.
-  static let mix: DistributionChooserStyle = {
-    var value = astra
-    value.listWidthFraction = 0.315
-    value.desktopPicturePresentation = .edgeToEdge
-    value.desktopCardPadding = 0
-    value.desktopPictureMaxWidthFraction = 0.52
-    value.desktopPictureCornerRadius = 0
+  /// "Side by side" preset: same grouped distribution list on the left,
+  /// graphical desktops side by side in equal columns on the right with whole
+  /// uncropped pictures, and the shell desktop as a slim row below.
+  static let sideBySide: DistributionChooserStyle = {
+    var value = rows
+    value.desktopLayout = .sideBySide
     return value
   }()
-
-  /// Neon swappable preset: individual stacked distribution cards, full-bleed
-  /// edge-to-edge desktop pictures (53% width), leading accent capsule +
-  /// selected-only checkmark. Desktop rows still share `paneHeight` cleanly
-  /// so the last card is never cut at the bottom.
-  static let neon = DistributionChooserStyle(
-    listWidthFraction: 0.32,
-    listMinWidth: 228,
-    listMaxWidth: 312,
-    paneSpacing: Space.l,
-    headingSpacing: Space.s,
-    listPresentation: .individualCards,
-    listInset: 0,
-    listRowSpacing: Space.s,
-    listRowHorizontalPadding: Space.m,
-    listRowIconGap: Space.m,
-    listRowCornerRadius: InstallerTheme.cardRadius,
-    listMinRowHeight: 42,
-    listMaxRowHeight: 112,
-    listLogoHeightRatio: 0.56,
-    listMinLogoSize: 24,
-    listMaxLogoSize: 40,
-    listLogoColumnPadding: Space.xs,
-    listScrollFadeHeight: 24,
-    desktopPicturePresentation: .edgeToEdge,
-    desktopRowSpacing: Space.m,
-    desktopMinRowHeight: 72,
-    desktopMaxRowHeight: 156,
-    desktopCardPadding: 0,
-    desktopCardTrailingPadding: Space.l,
-    desktopContentSpacing: Space.l,
-    desktopPictureAspectRatio: 16.0 / 9.0,
-    desktopPictureMaxWidthFraction: 0.53,
-    desktopPictureCornerRadius: 0,
-    showsLeadingSelectionBar: true,
-    showsSelectedCheckmark: true,
-    selectionIndicatorWidth: 3.5,
-    selectionIndicatorInset: 10,
-    selectedBorderWidth: 2,
-    unselectedBorderWidth: 1,
-    increasedContrastBorderWidth: 1.5,
-    selectedListFillOpacityLight: 0.12,
-    selectedListFillOpacityDark: 0.22,
-    selectedCardFillOpacityLight: 0.06,
-    selectedCardFillOpacityDark: 0.14,
-    hoverFillOpacityLight: 0.04,
-    hoverFillOpacityDark: 0.06)
 }
 
 /// Centralized layout geometry for the F1 first page, driven by
-/// `DistributionChooserLayout.style` (Astra by default, Neon swappable in one
-/// line).
+/// `DistributionChooserLayout.style` (`.rows` by default, `.sideBySide`
+/// swappable in one line).
 enum DistributionChooserLayout {
-  /// Active visual polish preset. Swap `.astra` and `.neon` here.
-  static let style: DistributionChooserStyle = .astra
+  /// Active layout preset. Swap `.rows` and `.sideBySide` here.
+  static let style: DistributionChooserStyle = .rows
 
   static let minPaneHeight: CGFloat = 240
   static let minRightWidth: CGFloat = 340
@@ -222,29 +161,50 @@ enum DistributionChooserLayout {
     return min(style.listMaxLogoSize, max(style.listMinLogoSize, scaled))
   }
 
-  static func desktopRowHeight(
-    count: Int, paneHeight: CGFloat, style: DistributionChooserStyle = style
-  ) -> CGFloat {
-    guard count > 0 else { return style.desktopMinRowHeight }
-    let totalSpacing = style.desktopRowSpacing * CGFloat(max(count - 1, 0))
-    let natural = ((paneHeight - totalSpacing) / CGFloat(count)).rounded(.down)
-    return min(style.desktopMaxRowHeight, max(style.desktopMinRowHeight, natural))
+  /// Computes per-row heights for stacked desktop rows. When a shell desktop
+  /// sits alongside graphical desktops, it takes a slim height so graphical
+  /// screenshots stay as large as possible without cropping.
+  static func desktopRowHeights(
+    desktops: [DesktopDescriptor], paneHeight: CGFloat, style: DistributionChooserStyle = style
+  ) -> [CGFloat] {
+    guard !desktops.isEmpty else { return [] }
+    let totalSpacing = style.desktopRowSpacing * CGFloat(max(desktops.count - 1, 0))
+    let available = max(0, paneHeight - totalSpacing)
+    let hasGraphical = desktops.contains { $0.illustration != .shell }
+    let slimIndices = Set(
+      desktops.indices.filter { hasGraphical && desktops[$0].illustration == .shell })
+
+    if slimIndices.isEmpty {
+      let each = min(
+        style.desktopMaxRowHeight,
+        max(style.desktopMinRowHeight, (available / CGFloat(desktops.count)).rounded(.down)))
+      return Array(repeating: each, count: desktops.count)
+    }
+
+    let graphicalCount = desktops.count - slimIndices.count
+    let totalWeight =
+      CGFloat(graphicalCount) + CGFloat(slimIndices.count) * style.slimShellHeightWeight
+    let rawSlim = ((available * style.slimShellHeightWeight) / totalWeight).rounded(.down)
+    let slimHeight = min(style.slimShellMaxHeight, max(style.slimShellMinHeight, rawSlim))
+    let remaining = max(0, available - CGFloat(slimIndices.count) * slimHeight)
+    let rawGraphical = (remaining / CGFloat(max(graphicalCount, 1))).rounded(.down)
+    let graphicalHeight = min(
+      style.desktopMaxRowHeight, max(style.desktopMinRowHeight, rawGraphical))
+    return desktops.indices.map { slimIndices.contains($0) ? slimHeight : graphicalHeight }
   }
 
-  static func desktopPictureSize(
-    rowHeight: CGFloat, cardWidth: CGFloat, style: DistributionChooserStyle = style
+  /// Shared 16:10 frame for an uncropped desktop preview inside a row card.
+  static func desktopPictureFrameSize(
+    rowHeight: CGFloat, cardWidth: CGFloat, isSlim: Bool, style: DistributionChooserStyle = style
   ) -> CGSize {
-    switch style.desktopPicturePresentation {
-    case .inset:
-      let maxHeight = max(48, rowHeight - 2 * style.desktopCardPadding)
-      let maxWidth = max(84, (cardWidth * style.desktopPictureMaxWidthFraction).rounded(.down))
-      let width = min(maxWidth, (maxHeight * style.desktopPictureAspectRatio).rounded(.down))
-      let height = min(maxHeight, (width / style.desktopPictureAspectRatio).rounded(.down))
-      return CGSize(width: width, height: height)
-    case .edgeToEdge:
-      let width = max(120, (cardWidth * style.desktopPictureMaxWidthFraction).rounded(.down))
-      return CGSize(width: width, height: max(48, rowHeight))
-    }
+    let maxHeight = max(36, rowHeight - 2 * style.desktopCardPadding)
+    let maxWidth =
+      isSlim
+      ? min(144, (cardWidth * 0.30).rounded(.down))
+      : max(84, (cardWidth * style.desktopPictureMaxWidthFraction).rounded(.down))
+    let width = min(maxWidth, (maxHeight * style.desktopFrameAspectRatio).rounded(.down))
+    let height = min(maxHeight, (width / style.desktopFrameAspectRatio).rounded(.down))
+    return CGSize(width: width, height: height)
   }
 
   static func listOverflows(
@@ -587,7 +547,7 @@ struct AuroraWelcomeView: View {
           VStack(alignment: .leading, spacing: style.headingSpacing) {
             SectionLabel(text: "Desktop")
               .chooserFrame("heading-desktop", to: onLayoutFrame)
-            desktopList(width: rightWidth, height: paneHeight)
+            desktopPane(width: rightWidth, height: paneHeight)
           }
           .frame(width: rightWidth, alignment: .topLeading)
         }
@@ -609,9 +569,10 @@ struct AuroraWelcomeView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
-  /// Left pane: distribution list (~1/3 width). Rows and logos grow to fill
-  /// the available height when there are few entries, and clamp to a minimum
-  /// height when scrolling (leaving a partly visible row at the bottom).
+  /// Left pane: grouped distribution list (~1/3 width). Rows and logos grow
+  /// to fill the available height when there are few entries, and clamp to a
+  /// minimum height when scrolling (leaving a partly visible row at the
+  /// bottom).
   private func distributionList(width: CGFloat, height: CGFloat) -> some View {
     let distributions = listedDistributions
     let links = flavour.externalTargets
@@ -621,9 +582,7 @@ struct AuroraWelcomeView: View {
     let logoSize = Layout.distributionLogoSize(for: rowHeight, style: style)
     let logoColumnWidth = logoSize + style.listLogoColumnPadding
     let overflows = Layout.listOverflows(count: rowCount, paneHeight: height, style: style)
-    let isGrouped = style.listPresentation == .groupedWell
     let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-    let fadeColor = isGrouped ? flavour.palette.surface.color : flavour.palette.background.color
 
     return ScrollViewReader { scrollProxy in
       ScrollView(.vertical) {
@@ -670,15 +629,11 @@ struct AuroraWelcomeView: View {
       }
     }
     .frame(width: width, height: height, alignment: .topLeading)
-    .background {
-      if isGrouped {
-        shape.fill(flavour.palette.surface.color)
-      }
-    }
+    .background(flavour.palette.surface.color, in: shape)
     .overlay(alignment: .bottom) {
       if overflows {
         LinearGradient(
-          colors: [.clear, fadeColor.opacity(0.92)],
+          colors: [.clear, flavour.palette.surface.color.opacity(0.92)],
           startPoint: .top, endPoint: .bottom
         )
         .frame(height: style.listScrollFadeHeight)
@@ -687,13 +642,11 @@ struct AuroraWelcomeView: View {
       }
     }
     .overlay {
-      if isGrouped {
-        shape.strokeBorder(
-          contrast == .increased
-            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
-          lineWidth: contrast == .increased
-            ? style.increasedContrastBorderWidth : style.unselectedBorderWidth)
-      }
+      shape.strokeBorder(
+        contrast == .increased
+          ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+        lineWidth: contrast == .increased
+          ? style.increasedContrastBorderWidth : style.unselectedBorderWidth)
     }
     .clipShape(shape)
     .accessibilityElement(children: .contain)
@@ -724,7 +677,7 @@ struct AuroraWelcomeView: View {
           .fixedSize(horizontal: false, vertical: true)
           .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
         Spacer(minLength: Space.xs)
-        if isSelected, style.showsSelectedCheckmark {
+        if isSelected {
           Image(systemName: "checkmark.circle.fill")
             .font(.body)
             .foregroundStyle(flavour.palette.accent.color)
@@ -791,68 +744,50 @@ struct AuroraWelcomeView: View {
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
   }
 
-  /// Right pane: stacked desktop picture rows (~2/3 width). Nothing is shown
-  /// twice; each row pairs the desktop picture on the left with its name,
-  /// short line and a clear non-colour selection badge on the right.
-  private func desktopList(width: CGFloat, height: CGFloat) -> some View {
+  /// Right pane: displays the selected distribution's desktops with every
+  /// picture shown whole in its own proportions (`fitsParent: true`, never
+  /// cropped), in either stacked rows (`.rows`) or side-by-side cards with a
+  /// slim shell row below (`.sideBySide`).
+  @ViewBuilder
+  private func desktopPane(width: CGFloat, height: CGFloat) -> some View {
     let desktops = selectedDistribution?.desktops ?? []
-    let rowHeight = Layout.desktopRowHeight(
-      count: desktops.count, paneHeight: height, style: style)
-    let pictureSize = Layout.desktopPictureSize(
-      rowHeight: rowHeight, cardWidth: width, style: style)
+    let graphical = desktops.filter { $0.illustration != .shell }
+    if style.desktopLayout == .sideBySide, graphical.count >= 2 {
+      desktopSideBySide(desktops: desktops, width: width, height: height)
+    } else {
+      desktopRows(desktops: desktops, width: width, height: height)
+    }
+  }
+
+  private func desktopRows(
+    desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
+  ) -> some View {
+    let heights = Layout.desktopRowHeights(desktops: desktops, paneHeight: height, style: style)
+    let hasGraphical = desktops.contains { $0.illustration != .shell }
     let singleDesktop = desktops.count == 1
-    let isEdgeToEdge = style.desktopPicturePresentation == .edgeToEdge
+    let sharedGraphicalHeight =
+      desktops.indices
+      .first { desktops[$0].illustration != .shell }
+      .map { heights[$0] } ?? heights.first ?? style.desktopMinRowHeight
+    let sharedPictureWidth = Layout.desktopPictureFrameSize(
+      rowHeight: sharedGraphicalHeight, cardWidth: width, isSlim: false, style: style
+    ).width
 
     return ScrollView(.vertical) {
       VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
-        ForEach(desktops) { desktop in
-          let isSelected = singleDesktop || selection.desktop == desktop.desktop
-          SelectionCard(
-            selected: isSelected,
-            style: style,
-            label: desktop.title + ", " + desktop.blurb
-          ) {
-            selection.desktop = desktop.desktop
-          } content: {
-            HStack(alignment: .center, spacing: style.desktopContentSpacing) {
-              DesktopPreview(desktop: desktop, fills: true)
-                .frame(width: pictureSize.width, height: pictureSize.height)
-                .clipShape(
-                  RoundedRectangle(
-                    cornerRadius: style.desktopPictureCornerRadius, style: .continuous)
-                )
-                .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
-
-              VStack(alignment: .leading, spacing: Space.xs) {
-                Text(desktop.title)
-                  .font(InstallerTheme.heading)
-                  .foregroundStyle(flavour.palette.text.color)
-                  .lineLimit(2)
-                  .fixedSize(horizontal: false, vertical: true)
-                Text(desktop.blurb)
-                  .font(InstallerTheme.detail)
-                  .foregroundStyle(flavour.palette.secondaryText.color)
-                  .lineLimit(2)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
-              }
-              .padding(.vertical, isEdgeToEdge ? Space.s : 0)
-              .frame(maxWidth: .infinity, alignment: .leading)
-
-              if isSelected, style.showsSelectedCheckmark {
-                Image(systemName: "checkmark.circle.fill")
-                  .font(.title3)
-                  .foregroundStyle(flavour.palette.accent.color)
-                  .accessibilityHidden(true)
-              }
-            }
-            .padding(.leading, style.desktopCardPadding)
-            .padding(.vertical, style.desktopCardPadding)
-            .padding(.trailing, style.desktopCardTrailingPadding)
-            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
-          }
-          .focused($focusedDesktop, equals: desktop.desktop)
-          .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+        ForEach(Array(desktops.enumerated()), id: \.element.id) { index, desktop in
+          let rowHeight = heights[index]
+          let isSlim = hasGraphical && desktop.illustration == .shell
+          let pictureSize: CGSize =
+            isSlim
+            ? Layout.desktopPictureFrameSize(
+              rowHeight: rowHeight, cardWidth: width, isSlim: true, style: style)
+            : CGSize(
+              width: sharedPictureWidth,
+              height: max(48, rowHeight - 2 * style.desktopCardPadding))
+          desktopRowCard(
+            desktop: desktop, isSelected: singleDesktop || selection.desktop == desktop.desktop,
+            rowHeight: rowHeight, pictureSize: pictureSize, isSlim: isSlim)
         }
       }
       .frame(width: width, alignment: .topLeading)
@@ -878,6 +813,167 @@ struct AuroraWelcomeView: View {
     .chooserFrame("desktop-list", to: onLayoutFrame)
   }
 
+  private func desktopSideBySide(
+    desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
+  ) -> some View {
+    let graphical = desktops.filter { $0.illustration != .shell }
+    let shells = desktops.filter { $0.illustration == .shell }
+    let shellCount = shells.count
+    let shellHeight: CGFloat =
+      shellCount > 0
+      ? min(style.slimShellMaxHeight, max(style.slimShellMinHeight, (height * 0.19).rounded(.down)))
+      : 0
+    let verticalGaps = style.desktopRowSpacing * CGFloat(shellCount)
+    let topHeight = max(
+      style.desktopMinRowHeight, height - CGFloat(shellCount) * shellHeight - verticalGaps)
+    let columnSpacing = style.desktopRowSpacing
+    let columnWidth =
+      ((width - columnSpacing * CGFloat(max(graphical.count - 1, 0))) / CGFloat(graphical.count))
+      .rounded(.down)
+    let innerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
+    let maxPictureHeight = max(48, topHeight - 2 * style.desktopCardPadding - 52)
+    let pictureWidth = min(
+      innerWidth, (maxPictureHeight * style.desktopFrameAspectRatio).rounded(.down))
+    let pictureHeight = min(
+      maxPictureHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
+
+    return ScrollView(.vertical) {
+      VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
+        HStack(alignment: .top, spacing: columnSpacing) {
+          ForEach(graphical) { desktop in
+            let isSelected = selection.desktop == desktop.desktop
+            SelectionCard(
+              selected: isSelected,
+              style: style,
+              label: desktop.title + ", " + desktop.blurb
+            ) {
+              selection.desktop = desktop.desktop
+            } content: {
+              VStack(alignment: .leading, spacing: Space.s) {
+                DesktopPreview(desktop: desktop, fitsParent: true)
+                  .frame(maxWidth: .infinity)
+                  .frame(height: pictureHeight)
+                  .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+
+                HStack(alignment: .center, spacing: Space.s) {
+                  VStack(alignment: .leading, spacing: Space.xxs) {
+                    Text(desktop.title)
+                      .font(InstallerTheme.heading)
+                      .foregroundStyle(flavour.palette.text.color)
+                      .lineLimit(1)
+                    Text(desktop.blurb)
+                      .font(InstallerTheme.caption)
+                      .foregroundStyle(flavour.palette.secondaryText.color)
+                      .lineLimit(2)
+                      .fixedSize(horizontal: false, vertical: true)
+                      .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+                  }
+                  Spacer(minLength: Space.xs)
+                  if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                      .font(.body)
+                      .foregroundStyle(flavour.palette.accent.color)
+                      .accessibilityHidden(true)
+                  }
+                }
+                .padding(.horizontal, Space.xxs)
+              }
+              .padding(style.desktopCardPadding)
+              .frame(maxWidth: .infinity, minHeight: topHeight, alignment: .topLeading)
+            }
+            .focused($focusedDesktop, equals: desktop.desktop)
+            .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+          }
+        }
+        .frame(width: width, alignment: .topLeading)
+
+        ForEach(shells) { desktop in
+          let pictureSize = Layout.desktopPictureFrameSize(
+            rowHeight: shellHeight, cardWidth: width, isSlim: true, style: style)
+          desktopRowCard(
+            desktop: desktop, isSelected: selection.desktop == desktop.desktop,
+            rowHeight: shellHeight, pictureSize: pictureSize, isSlim: true)
+        }
+      }
+      .frame(width: width, alignment: .topLeading)
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .scrollIndicators(.automatic)
+    .frame(width: width, height: height, alignment: .topLeading)
+    .onMoveCommand { direction in
+      let focused = focusedDesktop ?? selection.desktop
+      let ordered = graphical + shells
+      guard let current = ordered.firstIndex(where: { $0.desktop == focused }) else { return }
+      let next: Int
+      switch direction {
+      case .left:
+        next = current < graphical.count ? max(0, current - 1) : current
+      case .right:
+        next = current < graphical.count ? min(graphical.count - 1, current + 1) : current
+      case .down:
+        next =
+          current < graphical.count && !shells.isEmpty
+          ? graphical.count : min(ordered.count - 1, current + 1)
+      case .up:
+        next = current >= graphical.count ? 0 : current
+      default:
+        next = current
+      }
+      guard next != current, ordered.indices.contains(next) else { return }
+      selection.desktop = ordered[next].desktop
+      focusedDesktop = ordered[next].desktop
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Desktop")
+    .chooserFrame("desktop-list", to: onLayoutFrame)
+  }
+
+  private func desktopRowCard(
+    desktop: DesktopDescriptor, isSelected: Bool, rowHeight: CGFloat, pictureSize: CGSize,
+    isSlim: Bool
+  ) -> some View {
+    SelectionCard(
+      selected: isSelected,
+      style: style,
+      label: desktop.title + ", " + desktop.blurb
+    ) {
+      selection.desktop = desktop.desktop
+    } content: {
+      HStack(alignment: .center, spacing: style.desktopContentSpacing) {
+        DesktopPreview(desktop: desktop, fitsParent: true)
+          .frame(width: pictureSize.width, height: pictureSize.height)
+          .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+
+        VStack(alignment: .leading, spacing: isSlim ? Space.xxs : Space.xs) {
+          Text(desktop.title)
+            .font(isSlim ? InstallerTheme.label : InstallerTheme.heading)
+            .foregroundStyle(flavour.palette.text.color)
+            .lineLimit(1)
+          Text(desktop.blurb)
+            .font(isSlim ? InstallerTheme.caption : InstallerTheme.detail)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if isSelected {
+          Image(systemName: "checkmark.circle.fill")
+            .font(isSlim ? .body : .title3)
+            .foregroundStyle(flavour.palette.accent.color)
+            .accessibilityHidden(true)
+        }
+      }
+      .padding(.leading, style.desktopCardPadding)
+      .padding(.vertical, style.desktopCardPadding)
+      .padding(.trailing, style.desktopCardTrailingPadding)
+      .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+    }
+    .focused($focusedDesktop, equals: desktop.desktop)
+    .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+  }
+
   /// VoiceOver's label starts with the name the row shows, so voice control
   /// matches what is on screen.
   nonisolated static func tileAccessibilityLabel(for distribution: DistributionDescriptor)
@@ -900,9 +996,8 @@ struct AuroraWelcomeView: View {
   }
 }
 
-/// One row in the left distribution list: renders either inside Astra's
-/// grouped well or as Neon's individual card, with tint, accent outline,
-/// optional leading accent capsule, and a rounded keyboard focus ring.
+/// One row in the left distribution list: tinted surface, crisp accent border,
+/// and a rounded keyboard focus ring.
 private struct DistributionListRow<Content: View>: View {
   let selected: Bool
   let style: DistributionChooserStyle
@@ -928,7 +1023,6 @@ private struct DistributionListRowChrome<Content: View>: View {
   @Environment(\.isFocused) private var focused
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered = false
 
@@ -936,9 +1030,7 @@ private struct DistributionListRowChrome<Content: View>: View {
     RoundedRectangle(cornerRadius: style.listRowCornerRadius, style: .continuous)
   }
 
-  private var isCard: Bool { style.listPresentation == .individualCards }
-
-  private var overlayFill: Color {
+  private var fill: Color {
     if selected {
       return flavour.palette.accent.color.opacity(
         colorScheme == .dark
@@ -953,35 +1045,12 @@ private struct DistributionListRowChrome<Content: View>: View {
 
   var body: some View {
     content()
-      .background {
-        if isCard {
-          shape.fill(flavour.palette.surface.color)
-        }
-        shape.fill(overlayFill)
-      }
-      .overlay(alignment: .leading) {
-        if selected, style.showsLeadingSelectionBar {
-          Capsule(style: .continuous)
-            .fill(flavour.palette.accent.color)
-            .frame(width: style.selectionIndicatorWidth)
-            .padding(.vertical, style.selectionIndicatorInset)
-            .padding(.leading, Space.xs)
-            .accessibilityHidden(true)
-        }
-      }
+      .background(fill, in: shape)
       .overlay {
         if selected {
           shape.strokeBorder(
             flavour.palette.accent.color,
             lineWidth: style.selectedBorderWidth)
-        } else if isCard {
-          shape.strokeBorder(
-            hovered
-              ? Color.primary.opacity(0.25)
-              : (contrast == .increased
-                ? flavour.palette.strongBorder.color : flavour.palette.border.color),
-            lineWidth: contrast == .increased
-              ? style.increasedContrastBorderWidth : style.unselectedBorderWidth)
         }
       }
       .overlay {
@@ -1000,9 +1069,9 @@ private struct DistributionListRowChrome<Content: View>: View {
   }
 }
 
-/// One choice in the desktop rows: a button with the selected trait, tint and
-/// accent border when chosen, full-bleed clipping when edge-to-edge, and a
-/// keyboard focus ring that follows the card's rounded shape.
+/// One choice in the desktop pane: a button with the selected trait, tint and
+/// accent border when chosen, and a keyboard focus ring that follows the
+/// card's rounded shape.
 private struct SelectionCard<Content: View>: View {
   let selected: Bool
   let style: DistributionChooserStyle
