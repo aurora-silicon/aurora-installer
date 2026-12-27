@@ -954,6 +954,10 @@
         return "This installation's boot loader is from an earlier Aurora installer. "
           + "Update its boot loader first, then reset it."
       }
+      if case NativePreservedInstallError.setupUnfinished = error {
+        return "Finish setting up this installation first: shut down, hold the power button until "
+          + "the startup options load, choose this installation, then Finish Installation."
+      }
       if case NativePreservedInstallError.multiDeviceRoot(let root, let count, let peers) = error {
         let listed: String
         if peers.isEmpty {
