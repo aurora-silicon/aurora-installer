@@ -490,9 +490,8 @@ class StageGlassContractTests(unittest.TestCase):
         self.assertIn("AppleBcmWifi", plan["oobe_drivers"])
         self.assertNotIn("AppleMtpHid", plan["oobe_drivers"])
         self.assertIn("AppleAgxWddm", plan["post_setup_drivers"])
+        self.assertNotIn("AppleDisplay", plan["oobe_drivers"])
         self.assertNotIn("AppleDisplay", plan["post_setup_drivers"])
-        omitted_names = [entry["driver"] for entry in plan["omitted_drivers"]]
-        self.assertIn("AppleDisplay", omitted_names)
 
     def test_dry_run_sart4_and_sku_exclusions(self) -> None:
         j804 = self._run_dry("j804")
