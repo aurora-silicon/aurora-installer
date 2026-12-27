@@ -130,7 +130,15 @@
       ]
       for (error, code) in expected {
         let bridged = error as NSError
-        XCTAssertEqual(bridged.domain, "OmarchyAppleInstallerTrustCore.ClosedEngineHelperError")
+        XCTAssertEqual(bridged.domain, "AuroraAppleInstallerTrustCore.ClosedEngineHelperError")
+        if error != .invalidMachineOwnerCredentials {
+          let wire = EngineXPCErrorBridge.serviceError(for: error)
+          XCTAssertEqual(wire.domain, "OmarchyAppleInstallerTrustCore.ClosedEngineHelperError")
+          XCTAssertEqual(wire.code, code)
+          XCTAssertEqual(
+            EngineXPCErrorBridge.submissionError(wire),
+            EngineXPCErrorBridge.submissionError(bridged))
+        }
         XCTAssertEqual(bridged.code, code, "\(error)")
       }
     }

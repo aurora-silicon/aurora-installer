@@ -1080,6 +1080,9 @@
         "preflight", "existing_removal", "apfs_preparation", "stub_and_esp",
         "awaiting_recovery", "boot_policy", "media_handoff", "omarchy_install",
       ]
+      XCTAssertEqual(
+        PlainLanguage.installPhaseTitle(forPhase: "aurora_install"),
+        PlainLanguage.installPhaseTitle(forPhase: "omarchy_install"))
       let titles = phases.map { PlainLanguage.installPhaseTitle(forPhase: $0) }
 
       XCTAssertEqual(Set(titles).count, phases.count)

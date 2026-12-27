@@ -309,8 +309,7 @@
       case "awaiting_recovery": "Preparing final setup…"
       case "boot_policy": "Authorizing startup…"
       case "media_handoff": "Preparing installation media…"
-      // A recorded journal phase name; it predates the Aurora name.
-      case "omarchy_install": "Installing Aurora…"
+      case "aurora_install", "omarchy_install": "Installing Aurora…"
       default: installPreparing
       }
     }

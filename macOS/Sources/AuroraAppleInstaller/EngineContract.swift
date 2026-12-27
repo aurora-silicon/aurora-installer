@@ -495,8 +495,8 @@ struct EngineTranscriptDecoder: Sendable {
     "awaiting_recovery": 4,
     "boot_policy": 5,
     "media_handoff": 6,
-    // Phase names are part of the recorded journal format; this one predates
-    // the Aurora name and stays as is.
+    "aurora_install": 7,
+    // Recorded by earlier engines.
     "omarchy_install": 7,
   ]
 }
