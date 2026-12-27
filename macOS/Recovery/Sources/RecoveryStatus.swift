@@ -99,9 +99,8 @@ struct RecoveryStatus {
       system.appendingPathComponent(RecoveryAccountInstaller.pointerRelativePath))
     result.checkUsers(users, pointer: pointer)
     guard let data = mounted(target.dataUUID) else { return result }
-    if let pointer,
-      let saved = record(data.appendingPathComponent(RecoveryAccountInstaller.stateRelativePath))
-    {
+    guard let state = try? RecoveryAccountInstaller.stateURL(in: data) else { return result }
+    if let pointer, let saved = record(state) {
       result.account =
         pointer.phase == "finalized" && saved.phase == "finalized"
           && pointer.username == saved.username && pointer.generatedUID == saved.generatedUID
@@ -109,7 +108,7 @@ struct RecoveryStatus {
     }
     if let preboot = mounted(target.prebootUUID) {
       let context = RecoveryAccountInstaller.Context(
-        target: target, system: system, data: data, preboot: preboot)
+        target: target, system: system, data: data, preboot: preboot, state: state)
       result.token = RecoveryDiskToken.compare(
         database: context.database, metadata: context.metadata, read: read)
       if mounted(target.prebootUUID) != preboot { result.token = .unavailable }
