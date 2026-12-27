@@ -1,0 +1,13 @@
+# B = published compatibility, C = distribution branding, D = origin or license.
+# Exact tracked path, spelling (or <path>), maximum occurrences. Separate columns with tabs.
+# Existing references are compared with the base tree. Retire exceptions when the associated reader is retired.
+B	macOS/scripts/check_installer_names.py	omarchy	1
+B	macOS/scripts/tests/test_installer_names.py	OmArChY	1
+B	macOS/scripts/tests/test_installer_names.py	Omarchy	4
+B	macOS/scripts/tests/test_installer_names.py	OmarchyApp	1
+B	macOS/scripts/tests/test_installer_names.py	OmarchyWidget	2
+B	macOS/scripts/tests/test_installer_names.py	newOMARCHY	1
+B	macOS/scripts/tests/test_installer_names.py	omarchy	3
+B	macOS/scripts/tests/test_installer_names.py	omarchy_widget	1
+B	macOS/scripts/tests/test_installer_names.py	tOmarchy	1
+B	macOS/scripts/tests/test_installer_names.py	tOmarchyApp	1
