@@ -57,8 +57,10 @@
               else { throw AuroraRecoveryError.firmware }
               return result
             }
+            // Neither the running Recovery nor the selected System version
+            // can stand in for firmware measured on this Mac.
             return try Self(
-              chipID: chipID, bootVersion: boot, macOSVersion: selected.version,
+              chipID: chipID, bootVersion: boot, macOSVersion: nil,
               recoveryVersion: field("RestoreVersion.plist", "RestoreLongVersion"),
               mainFirmwareVersion: field("SystemVersion.plist", "ProductVersion"))
           })

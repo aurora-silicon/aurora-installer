@@ -125,10 +125,6 @@
     public static func choices() throws -> (available: [AuroraRecoveryChoice], skipped: Int) {
       guard isActive, geteuid() == 0 else { throw AuroraRecoveryError.unavailable }
       guard
-        ProcessInfo.processInfo.isOperatingSystemAtLeast(
-          OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0))
-      else { throw AuroraRecoveryError.firmware }
-      guard
         let containers = try query(["apfs", "list", "-plist"])["Containers"] as? [[String: Any]]
       else { throw AuroraRecoveryError.changed }
       let systems = containers.flatMap { $0["Volumes"] as? [[String: Any]] ?? [] }
@@ -213,6 +209,9 @@
         try NativeRecoveryTemplate.verify(Bundle.main.bundleURL, requirement: client)
         environment = env
       } catch { throw AuroraRecoveryError.trust }
+      // The running Recovery image may be older than the system firmware.
+      // Qualify the target stub against the board and SFR before creating
+      // a workspace, even when the current Recovery has all the UI services.
       do {
         let hardware = try NativeInspectionHardware.live(selected: fresh)
         let device = try AppleSiliconHostInspector().inspectIdentity().deviceIdentifier
