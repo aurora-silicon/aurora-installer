@@ -46,14 +46,19 @@
       return result
     }
 
+    static func dataMountPoint(_ volume: [String: Any]) throws -> String {
+      guard let path = volume["MountPoint"] as? String, path.hasPrefix("/Volumes/"),
+        volume["Locked"] as? Bool != true
+      else { throw AuroraRecoveryError.locked }
+      guard volume["WritableVolume"] as? Bool == true || volume["ReadOnlyVolume"] as? Bool == false
+      else { throw AuroraRecoveryError.storage }
+      return path
+    }
+
     // Walk from the verified Data mount by descriptor. Never accept a user-controlled
     // link in place of the desktop helper's journal or a writable parent.
     func workspace(create: Bool) throws -> URL {
-      let volume = try info(data, uuid: source.data.uuid)
-      guard let path = volume["MountPoint"] as? String, path.hasPrefix("/Volumes/"),
-        volume["WritableVolume"] as? Bool == true || volume["ReadOnlyVolume"] as? Bool == false,
-        volume["Locked"] as? Bool != true
-      else { throw AuroraRecoveryError.locked }
+      let path = try Self.dataMountPoint(info(data, uuid: source.data.uuid))
       var url = URL(fileURLWithPath: path, isDirectory: true)
       guard url.resolvingSymlinksInPath().path == path,
         url.deletingLastPathComponent().path == "/Volumes"
@@ -124,18 +129,32 @@
 
     public static func choices() throws -> (available: [AuroraRecoveryChoice], skipped: Int) {
       guard isActive, geteuid() == 0 else { throw AuroraRecoveryError.unavailable }
-      guard
-        let containers = try query(["apfs", "list", "-plist"])["Containers"] as? [[String: Any]]
-      else { throw AuroraRecoveryError.changed }
-      let systems = containers.flatMap { $0["Volumes"] as? [[String: Any]] ?? [] }
-        .filter { $0["Roles"] as? [String] == ["System"] }
+      let inventory = try? query(["apfs", "list", "-plist"])
+      return try choices(in: inventory, inspecting: inspect)
+    }
+
+    static func choices(
+      in inventory: [String: Any]?, inspecting inspect: (String) throws -> AuroraRecoveryChoice
+    ) throws -> (available: [AuroraRecoveryChoice], skipped: Int) {
+      guard let containers = inventory?["Containers"] as? [[String: Any]]
+      else { throw AuroraRecoveryError.diskList }
+      let lists = containers.compactMap { $0["Volumes"] as? [[String: Any]] }
+      let systems = lists.joined().filter { $0["Roles"] as? [String] == ["System"] }
       let candidates = systems.compactMap { $0["DeviceIdentifier"] as? String }
       guard systems.count <= 64, Set(candidates).count == candidates.count else {
-        throw AuroraRecoveryError.changed
+        throw AuroraRecoveryError.diskList
       }
       let results = candidates.compactMap { try? inspect($0) }
-      guard !results.isEmpty, Set(results.map(\.id)).count == results.count else {
-        throw AuroraRecoveryError.locked
+      guard Set(results.map(\.id)).count == results.count else {
+        throw AuroraRecoveryError.diskList
+      }
+      // An unreadable list, installer media or a Mac with only Aurora
+      // startup volumes can all leave the chooser empty. None proves a lock.
+      if results.isEmpty {
+        guard lists.count == containers.count, candidates.count == systems.count,
+          lists.joined().allSatisfy({ $0["Roles"] is [String] })
+        else { throw AuroraRecoveryError.diskList }
+        throw AuroraRecoveryError.noSource
       }
       return (results, systems.count - results.count)
     }

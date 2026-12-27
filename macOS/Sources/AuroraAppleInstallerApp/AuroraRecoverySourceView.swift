@@ -24,7 +24,7 @@ struct AuroraRecoverySourceView: View {
         .pickerStyle(.menu)
         if skipped > 0 {
           Text(
-            "System volumes unavailable or unsuitable: \(skipped). If your macOS disk is missing, unlock it and check again."
+            "System volumes unavailable or unsuitable: \(skipped). If your macOS disk is missing, check it in Disk Utility."
           )
           .foregroundStyle(.secondary)
         }

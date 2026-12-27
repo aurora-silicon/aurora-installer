@@ -69,15 +69,20 @@ struct AuroraRecoverySource: Equatable, Sendable {
 }
 
 public enum AuroraRecoveryError: Error, LocalizedError {
-  case unavailable, firmware, changed, locked, owner, trust, storage, jobHistory
+  case unavailable, firmware, diskList, noSource, changed, locked, owner, trust, storage, jobHistory
   public var errorDescription: String? {
     switch self {
     case .unavailable: "Open the installer from Terminal in macOS Recovery."
     case .firmware:
       "Update macOS in Software Update to get the required firmware, then start Recovery again."
+    case .diskList:
+      "Aurora couldn’t identify the disks. Check them in Disk Utility, then choose Check again."
+    case .noSource:
+      "Aurora couldn’t find an internal macOS installation it can use. Check the disk in Disk Utility and unlock it if needed."
     case .changed:
       "The selected macOS installation changed. Quit and check the disk in Disk Utility."
-    case .locked: "Unlock and mount the macOS Data volume in Disk Utility, then check again."
+    case .locked:
+      "In Disk Utility, unlock the macOS Data volume if needed and mount it. Then choose Check again."
     case .owner: "Enter the short name and password of an owner of the selected macOS volume."
     case .trust:
       "Aurora couldn’t verify the signed installer. Download it again from the Aurora website."
