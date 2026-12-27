@@ -31,11 +31,15 @@
         {
           return "Apple’s system partitions are never erased."
         }
-        if part.type == "Apple_APFS",
-          !snapshot.containers.contains(where: { $0.storeUUID == part.uuid })
-        {
-          return
-            "\(part.identifier) couldn’t be listed as an APFS container, so its contents can’t be reviewed for erasure."
+        if part.type == "Apple_APFS" {
+          guard let container = snapshot.containers.first(where: { $0.storeUUID == part.uuid }),
+            let facts = disk.containers.first(where: { $0.storeUUID == part.uuid }),
+            !container.volumes.isEmpty || isGenuinelyEmpty(part, in: disk),
+            !container.volumes.contains(where: { $0.roles == ["System"] }) || !facts.systems.isEmpty
+          else {
+            return
+              "\(part.identifier) couldn’t be listed as an APFS container, so its contents can’t be reviewed for erasure."
+          }
         }
       }
       // An EFI partition stays while a kept container may start from it.
@@ -61,6 +65,10 @@
       {
         guard let container = snapshot.containers.first(where: { $0.storeUUID == part.uuid })
         else { return unknown(part.identifier) }
+        if container.volumes.isEmpty {
+          if !isGenuinelyEmpty(part, in: disk) { return unknown(part.identifier) }
+          continue
+        }
         guard container.volumes.contains(where: { $0.roles == ["System"] }) else { continue }
         guard let facts = disk.containers.first(where: { $0.storeUUID == part.uuid }),
           !facts.systems.isEmpty
@@ -79,6 +87,19 @@
         }
       }
       return nil
+    }
+
+    /// An APFS container whose volume list came back empty is only trusted to
+    /// be empty when its inspected capacity shows at most metadata overhead in
+    /// use; otherwise an older macOS may have failed to list a newer container's
+    /// volumes.
+    private static func isGenuinelyEmpty(
+      _ part: RemovalPartition, in disk: NativeCollectedDisk
+    ) -> Bool {
+      guard let facts = disk.containers.first(where: { $0.storeUUID == part.uuid }),
+        facts.capacity >= facts.free
+      else { return false }
+      return facts.capacity - facts.free <= 64 << 20
     }
 
     /// Whether `members` are one system with the disk's only EFI partition,

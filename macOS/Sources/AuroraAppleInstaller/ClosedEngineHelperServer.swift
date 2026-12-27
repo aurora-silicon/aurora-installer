@@ -421,7 +421,9 @@
             }
             phase = next
           }
-          let name = approved.plan.installation?.name ?? approved.plan.partial?.name
+          let name =
+            approved.plan.installation?.name ?? approved.plan.partial?.name
+            ?? approved.plan.unlisted?.name
           var message: String
           if let erased = approved.plan.erased {
             message =
@@ -475,11 +477,17 @@
             message =
               "macOS couldn’t confirm it took the free space. The space may still be unallocated. \(detail) Don’t start again; the removal record was kept for recovery."
           } else if phase == "returning-space-to-macos" || phase == "complete" {
+            let removedName =
+              approved.plan.installation?.name ?? approved.plan.partial?.name
+              ?? approved.plan.unlisted?.name ?? "Aurora"
             message =
-              "“\(approved.plan.installation?.name ?? approved.plan.partial?.name ?? "Aurora")” was removed, but the installer couldn’t confirm its space went back to macOS. The space may still be unallocated. \(detail) Don’t start removal again; the removal record was kept for recovery."
+              "“\(removedName)” was removed, but the installer couldn’t confirm its space went back to macOS. The space may still be unallocated. \(detail) Don’t start removal again; the removal record was kept for recovery."
           } else {
+            let removedName =
+              approved.plan.installation?.name ?? approved.plan.partial?.name
+              ?? approved.plan.unlisted?.name ?? "Aurora"
             message =
-              "Removal stopped, and some data in “\(approved.plan.installation?.name ?? approved.plan.partial?.name ?? "Aurora")” may already be deleted. \(detail) Don’t start removal again; the removal record was kept for recovery."
+              "Removal stopped, and some data in “\(removedName)” may already be deleted. \(detail) Don’t start removal again; the removal record was kept for recovery."
           }
           return AuroraRemovalReply(requiresReview: phase != "checking", message: message)
         }

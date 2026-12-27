@@ -173,106 +173,25 @@
       var facts = [NativeContainerFacts]()
       for container in before.containers {
         try Task.checkCancellation()
+        let isRunningMacOS = container.uuid == before.macOSContainerUUID
         guard let part = before.partitions.first(where: { $0.uuid == container.storeUUID }) else {
           throw NativeInspectionError.invalidLayout
         }
         guard part.type == "Apple_APFS" else { continue }
-        let matching = rawContainers.filter {
-          ($0["APFSContainerUUID"] as? String).flatMap(UUID.init(uuidString:))?.uuidString
-            == container.uuid
+        do {
+          facts.append(
+            try collectContainer(
+              container, partition: part, before: before, root: root, rootGroup: rootGroup,
+              rawContainers: rawContainers))
+        } catch where !isRunningMacOS && !(error is CancellationError) {
+          // Only the running macOS container has to be inspectable to go on.
+          // Leaving out a sibling container's facts keeps its partition in the
+          // layout (never free space, never offered for resize/replace) and
+          // lets Erase protect it and any EFI partition.
+          InstallerLog.record(
+            .error, source: "diskutil",
+            "Skipping unreadable APFS container on \(part.identifier): \(error)")
         }
-        guard matching.count == 1, let raw = matching.first,
-          let reference = raw["ContainerReference"] as? String,
-          NativeInspectionCommands.identifier(reference)
-        else { throw NativeInspectionError.invalidLayout }
-        let capacity = try unsigned(raw, "CapacityCeiling")
-        let free = try unsigned(raw, "CapacityFree")
-        guard free <= capacity, capacity <= part.size else {
-          throw NativeInspectionError.invalidLayout
-        }
-        // A container never exceeds its partition: a shrink cuts the partition
-        // last, and a grow enlarges it first. Stopped in between, either one
-        // leaves the container the smaller one.
-        guard capacity == part.size else {
-          throw NativeInspectionError.containerSmallerThanPartition(
-            partition: part.identifier, partitionBytes: part.size, containerBytes: capacity,
-            freeBytes: free)
-        }
-        let systemVolumes = container.volumes.filter { $0.roles == ["System"] }
-        if !systemVolumes.isEmpty {
-          guard container.volumes.filter({ $0.roles == ["Preboot"] }).count == 1,
-            container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1
-          else {
-            throw NativeInspectionError.systemVolumeUnreadable
-          }
-        }
-        var systems = [NativeSystemVolumeFacts]()
-        for system in systemVolumes {
-          guard let group = system.group,
-            systemVolumes.filter({ $0.group == group }).count == 1,
-            container.volumes.filter({ $0.roles == ["Data"] && $0.group == group }).count == 1
-          else { throw NativeInspectionError.systemVolumeUnreadable }
-          let read: (RemovalFileTree) throws -> NativeSystemVolumeFacts = { tree in
-            let stub = !(try tree.exists("Library"))
-            var version: String?
-            for name in ["SystemVersion.plist", "SystemVersion-disabled.plist"] {
-              guard
-                let data = try tree.read(
-                  ["System", "Library", "CoreServices", name], limit: 65_536,
-                  allowPermissionDenied: stub)
-              else {
-                continue
-              }
-              guard
-                let value = try PropertyListSerialization.propertyList(from: data, format: nil)
-                  as? [String: Any], let product = value["ProductVersion"] as? String,
-                !product.isEmpty
-              else {
-                throw NativeInspectionError.systemVolumeUnreadable
-              }
-              version = product
-              break
-            }
-            let probe =
-              stub
-              ? NativeDiskCollector.bootPartitionProbe(tree)
-              : (partitions: nil, permissionDenied: false, missing: false)
-            return NativeSystemVolumeFacts(
-              group: group, label: system.name, stub: stub, version: version,
-              bootPartitions: probe.partitions,
-              bootPartitionsPermissionDenied: probe.permissionDenied ? true : nil,
-              bootObjectMissing: probe.missing ? true : nil)
-          }
-          // The booted System volume is normally a mounted snapshot, whose
-          // BSD identity differs from the underlying System volume's identity.
-          if container.uuid == before.macOSContainerUUID, group == rootGroup {
-            guard let identifier = root["DeviceIdentifier"] as? String,
-              NativeInspectionCommands.identifier(identifier), root["MountPoint"] as? String == "/"
-            else { throw NativeInspectionError.invalidLayout }
-            systems.append(try read(disks.openTree("/", identifier)))
-          } else {
-            systems.append(
-              try disks.withVolume(
-                system.identifier, uuid: system.uuid,
-                belongs: { info in
-                  guard info["APFSContainerReference"] as? String == reference,
-                    let stores = info["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1
-                  else { return false }
-                  return stores[0]["APFSPhysicalStore"] as? String == part.identifier
-                }, read: read))
-          }
-        }
-        var minimum: UInt64 = 0
-        if NativeDiskInventory.resizeEligible(
-          diskSize: before.diskSize, free: free, systems: systems)
-        {
-          let limits = try plist(["apfs", "resizeContainer", part.identifier, "limits", "-plist"])
-          minimum = try unsigned(limits, "MinimumSizePreferred")
-        }
-        facts.append(
-          NativeContainerFacts(
-            storeUUID: part.uuid, capacity: capacity, free: free,
-            preferredMinimum: minimum, systems: systems))
       }
       // Read-only collection can overlap a user changing disks elsewhere.
       // Never combine geometry or BSD identifiers from two different layouts.
@@ -286,6 +205,108 @@
       }
       try Task.checkCancellation()
       return NativeCollectedDisk(snapshot: after, containers: facts)
+    }
+
+    private func collectContainer(
+      _ container: RemovalContainer, partition part: RemovalPartition,
+      before: RemovalSnapshot, root: [String: Any], rootGroup: String?,
+      rawContainers: [[String: Any]]
+    ) throws -> NativeContainerFacts {
+      let matching = rawContainers.filter {
+        ($0["APFSContainerUUID"] as? String).flatMap(UUID.init(uuidString:))?.uuidString
+          == container.uuid
+      }
+      guard matching.count == 1, let raw = matching.first,
+        let reference = raw["ContainerReference"] as? String,
+        NativeInspectionCommands.identifier(reference)
+      else { throw NativeInspectionError.invalidLayout }
+      let capacity = try unsigned(raw, "CapacityCeiling")
+      let free = try unsigned(raw, "CapacityFree")
+      guard free <= capacity, capacity <= part.size else {
+        throw NativeInspectionError.invalidLayout
+      }
+      // A container never exceeds its partition: a shrink cuts the partition
+      // last, and a grow enlarges it first. Stopped in between, either one
+      // leaves the container the smaller one.
+      guard capacity == part.size else {
+        throw NativeInspectionError.containerSmallerThanPartition(
+          partition: part.identifier, partitionBytes: part.size, containerBytes: capacity,
+          freeBytes: free)
+      }
+      let systemVolumes = container.volumes.filter { $0.roles == ["System"] }
+      if !systemVolumes.isEmpty {
+        guard container.volumes.filter({ $0.roles == ["Preboot"] }).count == 1,
+          container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1
+        else {
+          throw NativeInspectionError.systemVolumeUnreadable
+        }
+      }
+      var systems = [NativeSystemVolumeFacts]()
+      for system in systemVolumes {
+        guard let group = system.group,
+          systemVolumes.filter({ $0.group == group }).count == 1,
+          container.volumes.filter({ $0.roles == ["Data"] && $0.group == group }).count == 1
+        else { throw NativeInspectionError.systemVolumeUnreadable }
+        let read: (RemovalFileTree) throws -> NativeSystemVolumeFacts = { tree in
+          let stub = !(try tree.exists("Library"))
+          var version: String?
+          for name in ["SystemVersion.plist", "SystemVersion-disabled.plist"] {
+            guard
+              let data = try tree.read(
+                ["System", "Library", "CoreServices", name], limit: 65_536,
+                allowPermissionDenied: stub)
+            else {
+              continue
+            }
+            guard
+              let value = try PropertyListSerialization.propertyList(from: data, format: nil)
+                as? [String: Any], let product = value["ProductVersion"] as? String,
+              !product.isEmpty
+            else {
+              throw NativeInspectionError.systemVolumeUnreadable
+            }
+            version = product
+            break
+          }
+          let probe =
+            stub
+            ? NativeDiskCollector.bootPartitionProbe(tree)
+            : (partitions: nil, permissionDenied: false, missing: false)
+          return NativeSystemVolumeFacts(
+            group: group, label: system.name, stub: stub, version: version,
+            bootPartitions: probe.partitions,
+            bootPartitionsPermissionDenied: probe.permissionDenied ? true : nil,
+            bootObjectMissing: probe.missing ? true : nil)
+        }
+        // The booted System volume is normally a mounted snapshot, whose
+        // BSD identity differs from the underlying System volume's identity.
+        if container.uuid == before.macOSContainerUUID, group == rootGroup {
+          guard let identifier = root["DeviceIdentifier"] as? String,
+            NativeInspectionCommands.identifier(identifier), root["MountPoint"] as? String == "/"
+          else { throw NativeInspectionError.invalidLayout }
+          systems.append(try read(disks.openTree("/", identifier)))
+        } else {
+          systems.append(
+            try disks.withVolume(
+              system.identifier, uuid: system.uuid,
+              belongs: { info in
+                guard info["APFSContainerReference"] as? String == reference,
+                  let stores = info["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1
+                else { return false }
+                return stores[0]["APFSPhysicalStore"] as? String == part.identifier
+              }, read: read))
+        }
+      }
+      var minimum: UInt64 = 0
+      if NativeDiskInventory.resizeEligible(
+        diskSize: before.diskSize, free: free, systems: systems)
+      {
+        let limits = try plist(["apfs", "resizeContainer", part.identifier, "limits", "-plist"])
+        minimum = try unsigned(limits, "MinimumSizePreferred")
+      }
+      return NativeContainerFacts(
+        storeUUID: part.uuid, capacity: capacity, free: free,
+        preferredMinimum: minimum, systems: systems)
     }
 
     private func plist(_ arguments: [String]) throws -> [String: Any] {

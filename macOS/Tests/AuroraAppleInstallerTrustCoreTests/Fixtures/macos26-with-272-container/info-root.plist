@@ -18,7 +18,7 @@
 	<key>APFSSnapshot</key>
 	<true/>
 	<key>APFSVolumeGroupID</key>
-	<string>26270000-0000-4000-8000-0000000000C8</string>
+	<string>26270000-0000-4000-8000-000000000200</string>
 	<key>Content</key>
 	<string>41504653-0000-11AA-AA11-00306543ECAC</string>
 	<key>DeviceBlockSize</key>
@@ -30,7 +30,7 @@
 	<key>DeviceTreePath</key>
 	<string>IODeviceTree:/arm-io/ans@8F400000/iop-ans-nub/AppleANS3NVMeController</string>
 	<key>DiskUUID</key>
-	<string>26270000-0000-4000-8000-00000000012B</string>
+	<string>26270000-0000-4000-8000-000000000299</string>
 	<key>Internal</key>
 	<true/>
 	<key>MountPoint</key>
