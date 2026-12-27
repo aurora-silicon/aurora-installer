@@ -5,27 +5,73 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativeRecoveryTemplateTests: XCTestCase {
-    private func fixture() throws -> (URL, URL) {
+    private func fixture(name: String = "OmarchyRecovery") throws -> (URL, URL) {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       let app = root.appendingPathComponent("Source.app")
       try FileManager.default.createDirectory(
         at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
       let info: [String: Any] = [
-        "CFBundleExecutable": "OmarchyRecovery",
+        "CFBundleExecutable": name,
         "CFBundleIdentifier": "org.example.native-recovery.fixture",
         "CFBundlePackageType": "APPL",
         "CFBundleDisplayName": InstallerProductIdentity.appName,
-        "OmarchyRecoveryBuildMode": "recovery",
-        "OmarchyRecoveryDataLayout": "external-install-data-v1",
+        name + "BuildMode": "recovery",
+        name + "DataLayout": "external-install-data-v1",
       ]
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: app.appendingPathComponent("Contents/Info.plist"))
-      let executable = app.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+      let executable = app.appendingPathComponent("Contents/MacOS/" + name)
       try Data("synthetic executable".utf8).write(to: executable)
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o700], ofItemAtPath: executable.path)
       return (root, app)
+    }
+
+    func testLegacyLauncherCanRunEitherSignedAppAfterUpdateOrRollback() throws {
+      let (root, _) = try fixture()
+      let fm = FileManager.default
+      defer { try? fm.removeItem(at: root) }
+      let tree = try NativeHandoffFileTree(root, protected: true, owner: geteuid())
+      let path = NativeRecoveryLauncher.relativePath
+      try tree.createDirectory("Finish Installation.app/Contents/Resources")
+      let script = root.appendingPathComponent(path)
+      try NativeRecoveryLauncher.legacy.write(to: script)
+      try NativeRecoveryLauncher.upgradeIfNeeded(in: tree)
+      XCTAssertEqual(try tree.read(path, maximum: 65536), NativeRecoveryLauncher.current)
+      for name in ["OmarchyRecovery", "AuroraRecovery"] {
+        let binary = root.appendingPathComponent("Aurora Installer.app/Contents/MacOS/" + name)
+        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n[ \"$1\" = \"\(name) test\" ]\n".utf8).write(to: binary)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        let process = Process()
+        process.executableURL = script
+        process.arguments = [name + " test"]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        try fm.removeItem(at: binary)
+      }
+    }
+
+    func testRecoveryGenerationsAreUnambiguous() throws {
+      for name in ["AuroraRecovery", "OmarchyRecovery"] {
+        let (root, app) = try fixture(name: name)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prepared = try NativeRecoveryTemplate.prepare(
+          source: app, in: root, owner: geteuid(), requirement: "fixture", verify: { _ in })
+        XCTAssertEqual(prepared.manifest.lastPathComponent, "aurora-recovery-app.json")
+        let other = name == "AuroraRecovery" ? "OmarchyRecovery" : "AuroraRecovery"
+        try FileManager.default.copyItem(
+          at: app.appendingPathComponent("Contents/MacOS/" + name),
+          to: app.appendingPathComponent("Contents/MacOS/" + other))
+        XCTAssertThrowsError(try NativeRecoveryTemplate.archiveData(from: app))
+        XCTAssertNil(
+          PublishedContractNames.recoveryPath(in: [
+            "CFBundleExecutable": name, other + "BuildMode": "recovery",
+            other + "DataLayout": "external-install-data-v1",
+          ]))
+      }
     }
 
     func testAppPublicationPreservesSystemRootAndRejectsChangedSignedBytes() throws {

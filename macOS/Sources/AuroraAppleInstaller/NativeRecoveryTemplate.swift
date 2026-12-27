@@ -177,7 +177,10 @@
             at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
           try data.write(to: path, options: .withoutOverwriting)
-          let mode = name == PublishedContractNames.recoveryExecutablePath ? 0o700 : 0o400
+          let executable =
+            name == PublishedContractNames.recoveryExecutablePath
+            || name == PublishedContractNames.legacyExecutablePath
+          let mode = executable ? 0o700 : 0o400
           try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path.path)
         }
         let recorded = try inventory(result.app, owner: owner)
@@ -456,16 +459,16 @@
         try PropertyListSerialization.propertyList(
           from: Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")), format: nil)
         as? [String: Any]
-      let executable = app.appendingPathComponent(PublishedContractNames.recoveryExecutablePath)
-      var status = stat()
-      guard info?[PublishedContractNames.recoveryBuildModeKey] as? String == "recovery",
-        info?[PublishedContractNames.recoveryDataLayoutKey] as? String
-          == "external-install-data-v1",
-        info?["CFBundleExecutable"] as? String == PublishedContractNames.recoveryExecutableName,
-        info?["CFBundleDisplayName"] as? String == InstallerProductIdentity.appName
+      guard let info, let path = PublishedContractNames.recoveryPath(in: info),
+        info["CFBundleDisplayName"] as? String == InstallerProductIdentity.appName
       else { throw NativeRecoveryTemplateError.invalidIdentity }
+      let executable = app.appendingPathComponent(path)
+      var status = stat()
+      let other =
+        path == PublishedContractNames.recoveryExecutablePath
+        ? PublishedContractNames.legacyExecutablePath : PublishedContractNames.recoveryExecutablePath
       guard lstat(executable.path, &status) == 0, status.st_mode & 0o111 != 0,
-        files[PublishedContractNames.recoveryExecutablePath] != nil
+        files[path] != nil, files[other] == nil
       else { throw NativeRecoveryTemplateError.invalidExecutable }
       return Inventory(files: files)
     }

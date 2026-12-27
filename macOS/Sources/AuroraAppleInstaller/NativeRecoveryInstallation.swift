@@ -181,11 +181,12 @@
         template,
         to: systemRoot.appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName),
         owner: owner, parentIsVolumeRoot: true, verify: { try verifyApp($0, template.requirement) })
-      let launcher = try system.read(
-        "Finish Installation.app/Contents/Resources/step2.sh", maximum: 65536)
+      let launcher = try system.read(NativeRecoveryLauncher.relativePath, maximum: 65536)
+      let legacyApp = template.app.appendingPathComponent(PublishedContractNames.legacyExecutablePath)
       guard
-        String(data: launcher, encoding: .utf8)?.contains(
-          "../../../Aurora Installer.app/" + PublishedContractNames.recoveryExecutablePath) == true,
+        launcher == NativeRecoveryLauncher.current
+          || (launcher == NativeRecoveryLauncher.legacy
+            && FileManager.default.isExecutableFile(atPath: legacyApp.path)),
         let marker = try PropertyListSerialization.propertyList(
           from: system.read(".IAPhysicalMedia", maximum: 65536), format: nil) as? [String: Any],
         marker["AppName"] as? String == InstallerProductIdentity.recoveryAppBundleName

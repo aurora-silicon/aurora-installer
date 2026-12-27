@@ -12,9 +12,31 @@ import plistlib
 
 APP_NAME = "Aurora Installer.app"
 PAYLOAD_DIRECTORY = "aurora/recovery"
-# Released Recovery templates and installers use these names, which predate
-# the Aurora name: the manifest, the executable and two Info.plist markers.
-MANIFEST_NAME = "omarchy-recovery-app.json"
+MANIFEST_NAME = "aurora-recovery-app.json"
+LEGACY_MANIFEST_NAME = "omarchy-recovery-app.json"
+EXECUTABLES = ("AuroraRecovery", "OmarchyRecovery")
+
+
+def manifest_member(package):
+    prefix = "esp/" + PAYLOAD_DIRECTORY + "/"
+    matches = [name for name in package.namelist()
+               if name in (prefix + MANIFEST_NAME, prefix + LEGACY_MANIFEST_NAME)]
+    if len(matches) != 1:
+        raise RecoveryError("expected exactly one native Recovery manifest")
+    return matches[0]
+
+
+def validate_identity(info, files):
+    executable = info.get("CFBundleExecutable")
+    if executable not in EXECUTABLES or info.get(executable + "BuildMode") != "recovery":
+        raise RecoveryError("native Recovery payload must be a real recovery build")
+    if info.get(executable + "DataLayout") != "external-install-data-v1":
+        raise RecoveryError("native Recovery payload uses an unsupported installation data layout")
+    for name in EXECUTABLES:
+        if name != executable and (name + "DataLayout" in info or name + "BuildMode" in info):
+            raise RecoveryError("ambiguous native Recovery identity")
+        if ("Contents/MacOS/" + name in files) != (name == executable):
+            raise RecoveryError("native Recovery executable differs from its declaration")
 
 
 class RecoveryError(ValueError):
@@ -46,7 +68,7 @@ def validate_payload(package):
     """Validate native app bytes in the authenticated OS ZIP before any erase."""
     prefix = "esp/" + PAYLOAD_DIRECTORY + "/"
     try:
-        manifest = json.loads(package.read(prefix + MANIFEST_NAME))
+        manifest = json.loads(package.read(manifest_member(package)))
         if (set(manifest) != {"schema", "buildMode", "files"}
                 or manifest["schema"] != 1 or manifest["buildMode"] != "recovery"
                 or not isinstance(manifest["files"], dict) or not manifest["files"]):
@@ -66,13 +88,7 @@ def validate_payload(package):
             if expected != {"sha256": digest(data), "bytes": len(data)}:
                 raise RecoveryError("native Recovery payload checksum mismatch")
         info = plistlib.loads(package.read(app_prefix + "Contents/Info.plist"))
-        if (info.get("OmarchyRecoveryBuildMode") != "recovery"
-                or info.get("CFBundleExecutable") != "OmarchyRecovery"):
-            raise RecoveryError("native Recovery payload must be a real recovery build")
-        if info.get("OmarchyRecoveryDataLayout") != "external-install-data-v1":
-            raise RecoveryError("native Recovery payload uses an unsupported installation data layout")
-        if "Contents/MacOS/OmarchyRecovery" not in actual:
-            raise RecoveryError("native Recovery executable is missing")
+        validate_identity(info, actual)
     except (OSError, KeyError, TypeError, json.JSONDecodeError, plistlib.InvalidFileException) as error:
         raise RecoveryError("native Recovery payload is incomplete") from error
     return manifest

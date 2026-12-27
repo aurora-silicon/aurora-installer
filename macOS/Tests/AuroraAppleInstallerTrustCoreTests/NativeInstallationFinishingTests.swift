@@ -96,13 +96,13 @@
           attributes: [.posixPermissions: 0o700])
         try PropertyListSerialization.data(
           fromPropertyList: [
-            "CFBundleExecutable": "OmarchyRecovery",
+            "CFBundleExecutable": "AuroraRecovery",
             "CFBundleDisplayName": InstallerProductIdentity.appName,
-            "OmarchyRecoveryBuildMode": "recovery",
-            "OmarchyRecoveryDataLayout": "external-install-data-v1",
+            "AuroraRecoveryBuildMode": "recovery",
+            "AuroraRecoveryDataLayout": "external-install-data-v1",
           ], format: .xml, options: 0
         ).write(to: app.appendingPathComponent("Contents/Info.plist"))
-        let executable = app.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+        let executable = app.appendingPathComponent("Contents/MacOS/AuroraRecovery")
         try Data("synthetic Recovery executable".utf8).write(to: executable)
         try FileManager.default.setAttributes(
           [.posixPermissions: 0o700], ofItemAtPath: executable.path)

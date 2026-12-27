@@ -71,9 +71,9 @@ class DistributionPayloadTests(unittest.TestCase):
         self.write_stage_one_macho()
         self.write_neo_stage_two()
         self.app = self.root / 'Aurora Installer.app'
-        binary = self.app / 'Contents/MacOS/OmarchyRecovery'; binary.parent.mkdir(parents=True); binary.write_bytes(b'recovery-fixture')
-        (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'OmarchyRecovery',
-            'OmarchyRecoveryBuildMode':'recovery','OmarchyRecoveryDataLayout':'external-install-data-v1'}))
+        binary = self.app / 'Contents/MacOS/AuroraRecovery'; binary.parent.mkdir(parents=True); binary.write_bytes(b'recovery-fixture')
+        (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'AuroraRecovery',
+            'AuroraRecoveryBuildMode':'recovery','AuroraRecoveryDataLayout':'external-install-data-v1'}))
 
     def write_stage_one_macho(self):
         raw = (self.bundle / 'esp/aurora/stage1.bin').read_bytes()
@@ -107,6 +107,45 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['partitions'][0]['volume_id'], '0xA1B2C3D4')
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
+
+    def test_released_recovery_zip_and_legacy_template_reuse(self):
+        recovery = payload.aurora_recovery
+        (self.app / 'Contents/MacOS/AuroraRecovery').rename(self.app / 'Contents/MacOS/OmarchyRecovery')
+        info = {'CFBundleExecutable': 'OmarchyRecovery', 'OmarchyRecoveryBuildMode': 'recovery',
+                'OmarchyRecoveryDataLayout': 'external-install-data-v1'}
+        (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        output = self.root / 'old'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        path, = output.glob('*.zip')
+        current = 'esp/aurora/recovery/aurora-recovery-app.json'
+        legacy = 'esp/aurora/recovery/omarchy-recovery-app.json'
+        with zipfile.ZipFile(path) as archive:
+            self.assertIn(current, archive.namelist())
+            members = {name: archive.read(name) for name in archive.namelist()}
+        with zipfile.ZipFile(path, 'w') as archive:
+            for name, data in members.items():
+                archive.writestr(legacy if name == current else name, data)
+        payload.assemble(self.bundle, self.app, output, release_id="fixture", reuse_payload=True)
+        with zipfile.ZipFile(path, 'a') as archive:
+            recovery.validate_payload(archive)
+            archive.writestr(current, members[current])
+            with self.assertRaises(recovery.RecoveryError):
+                recovery.validate_payload(archive)
+
+    def test_recovery_identity_must_match_one_complete_generation(self):
+        recovery = payload.aurora_recovery
+        for name in ('AuroraRecovery', 'OmarchyRecovery'):
+            info = {'CFBundleExecutable': name, name + 'BuildMode': 'recovery',
+                    name + 'DataLayout': 'external-install-data-v1'}
+            files = {'Contents/MacOS/' + name}
+            recovery.validate_identity(info, files)
+            with self.assertRaises(recovery.RecoveryError):
+                recovery.validate_identity(info, set())
+            with self.assertRaises(recovery.RecoveryError):
+                recovery.validate_identity(info, {'Contents/MacOS/' + n for n in recovery.EXECUTABLES})
+            info[name + 'BuildMode'] = 'preview'
+            with self.assertRaises(recovery.RecoveryError):
+                recovery.validate_identity(info, files)
 
     def test_install_ids_are_offered_only_when_the_image_applies_them(self):
         output = self.root / 'output'

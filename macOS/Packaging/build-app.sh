@@ -280,7 +280,7 @@ if [[ -z $recovery_template ]]; then
   recovery_template="$output_directory/recovery-template/Aurora Installer.app"
 fi
 [[ -d $recovery_template && ! -L $recovery_template ]] || fail "native Recovery template is missing"
-[[ $(/usr/bin/plutil -extract OmarchyRecoveryBuildMode raw -o - "$recovery_template/Contents/Info.plist") == recovery ]] \
+[[ $(/usr/bin/plutil -extract AuroraRecoveryBuildMode raw -o - "$recovery_template/Contents/Info.plist") == recovery ]] \
   || fail "Recovery template is not a real Recovery build"
 [[ ! -e "$recovery_template/Contents/Resources/install-config.json" \
   && ! -e "$recovery_template/Contents/Resources/AuraPayloads" ]] \
@@ -389,10 +389,10 @@ install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$reso
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
 /usr/bin/ditto "$recovery_template" "$resources/RecoveryTemplate/Aurora Installer.app"
-strip_installed_swift "$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/OmarchyRecovery"
+strip_installed_swift "$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/AuroraRecovery"
 codesign --force --sign "$signing_identity" "${timestamp_arguments[@]}" \
   --options runtime "$resources/RecoveryTemplate/Aurora Installer.app"
-[[ $("$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/OmarchyRecovery" --build-mode) == recovery ]] \
+[[ $("$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/AuroraRecovery" --build-mode) == recovery ]] \
   || fail "stripped Recovery template no longer reports Recovery mode"
 if [[ $sealed_catalog_available == "true" ]]; then
   install -m 0444 "$sealed_catalog" "$resources/Release/catalog.json"
