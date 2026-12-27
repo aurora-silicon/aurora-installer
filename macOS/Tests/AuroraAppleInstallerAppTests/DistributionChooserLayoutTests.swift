@@ -37,6 +37,7 @@
       init(
         size: CGSize, distributions: [DistributionDescriptor],
         selection: AuroraInstallationSelection, flavour: InstallerFlavour = .aurora,
+        style: DistributionChooserStyle = DistributionChooserLayout.style,
         channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
         checkRecovery: Bool = false, unfinishedOwner: Bool = false,
         dynamicTypeSize: DynamicTypeSize = .large
@@ -51,7 +52,7 @@
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
             channel: channel, availability: availability,
-            distributions: distributions, unfinishedOwner: unfinishedOwner,
+            distributions: distributions, style: style, unfinishedOwner: unfinishedOwner,
             onCheckRecovery: checkRecovery ? {} : nil, onContinue: {},
             onLayoutFrame: { id, frame in box.frames[id] = frame }
           )
@@ -173,7 +174,7 @@
           XCTAssertEqual(distList.minX, choices.minX, accuracy: 1.0, label)
           XCTAssertEqual(deskList.maxX, choices.maxX, accuracy: 1.0, label)
           XCTAssertEqual(
-            deskList.minX - distList.maxX, Layout.paneSpacing, accuracy: 1.0, label)
+            deskList.minX - distList.maxX, Layout.style.paneSpacing, accuracy: 1.0, label)
           // Left pane is roughly one third of the column width.
           let fraction = distList.width / choices.width
           XCTAssertGreaterThanOrEqual(fraction, 0.28, label)
@@ -184,11 +185,31 @@
           }
           for index in rows.indices {
             XCTAssertEqual(rows[index].width, rows[0].width, accuracy: 1.0, label)
-            XCTAssertGreaterThanOrEqual(rows[index].height, Layout.listMinRowHeight - 0.5, label)
+            XCTAssertGreaterThanOrEqual(
+              rows[index].height, Layout.style.listMinRowHeight - 0.5, label)
             if index > 0 {
               XCTAssertGreaterThanOrEqual(rows[index].minY, rows[index - 1].maxY - 0.5, label)
             }
           }
+        }
+      }
+    }
+
+    /// Both Astra (default) and Neon (swappable) presets lay out cleanly
+    /// without cutting off the bottom desktop card at any window size.
+    func testBothAstraAndNeonPresetsFitAllDesktopCardsAboveFooter() throws {
+      for preset in [DistributionChooserStyle.astra, .neon] {
+        for size in Self.sizes {
+          let hosted = Hosted(
+            size: size, distributions: DistributionRegistry.all,
+            selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome),
+            flavour: .aurora, style: preset)
+          defer { hosted.window.close() }
+          let footer = try XCTUnwrap(hosted.frames["page-footer"])
+          let lastDesktop = try XCTUnwrap(hosted.frames["desktop-minimal"])
+          XCTAssertLessThanOrEqual(
+            lastDesktop.maxY, footer.minY + 0.5,
+            "last desktop card must never clip behind footer at \(size)")
         }
       }
     }
@@ -206,14 +227,14 @@
       let sixList = try XCTUnwrap(six.frames["distribution-list"])
       let sixFirst = try XCTUnwrap(six.frames["tile-0"])
       let sixLast = try XCTUnwrap(six.frames["tile-5"])
-      XCTAssertGreaterThan(sixFirst.height, Layout.listMinRowHeight + 8)
+      XCTAssertGreaterThan(sixFirst.height, Layout.style.listMinRowHeight + 8)
       // Bottom of the 6th row reaches near the bottom of the list well.
-      XCTAssertLessThanOrEqual(sixList.maxY - sixLast.maxY, Layout.listInset + 12)
+      XCTAssertLessThanOrEqual(sixList.maxY - sixLast.maxY, Layout.style.listInset + 12)
 
       let twelveList = try XCTUnwrap(twelve.frames["distribution-list"])
       let twelveFirst = try XCTUnwrap(twelve.frames["tile-0"])
       let twelveLast = try XCTUnwrap(twelve.frames["tile-11"])
-      XCTAssertEqual(twelveFirst.height, Layout.listMinRowHeight, accuracy: 1.0)
+      XCTAssertEqual(twelveFirst.height, Layout.style.listMinRowHeight, accuracy: 1.0)
       XCTAssertGreaterThan(twelveLast.maxY, twelveList.maxY, "12 entries overflow and scroll")
       // At least one row straddles the bottom edge of the list well (partly visible peek).
       let rows = try (0..<12).map { try XCTUnwrap(twelve.frames["tile-\($0)"]) }
