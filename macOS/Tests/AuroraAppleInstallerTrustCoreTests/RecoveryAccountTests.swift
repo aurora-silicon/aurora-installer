@@ -669,36 +669,41 @@
       let pointer = RecoveryAccountRecord(
         target: target, username: "owner", generatedUID: id, phase: "prepared")
       var saved = pointer
-      func matches(_ users: [[String: Any]]) -> Bool {
-        RecoveryAccountInstaller.matchesPendingOwner(pointer: pointer, saved: saved) { users }
+      func matches(_ users: [[String: Any]]) throws -> Bool {
+        try RecoveryAccountInstaller.matchesPendingOwner(pointer: pointer, saved: saved) { users }
       }
-      XCTAssertTrue(matches([owner]))
+      XCTAssertTrue(try matches([owner]))
       saved.phase = "awaiting-ownership"
-      XCTAssertTrue(matches([other, owner]))
-      XCTAssertFalse(matches([other]))
-      XCTAssertFalse(matches([owner, owner]))
-      XCTAssertFalse(matches([other, ["APFSCryptoUserUUID": id, "VolumeOwner": false]]))
-      XCTAssertFalse(matches([["APFSCryptoUserUUID": id]]))
+      XCTAssertTrue(try matches([other, owner]))
+      XCTAssertFalse(try matches([other]))
+      XCTAssertFalse(try matches([]))
+      XCTAssertThrowsError(try matches([owner, owner]))
+      XCTAssertThrowsError(try matches([owner, ["APFSCryptoUserUUID": id, "VolumeOwner": false]]))
+      XCTAssertFalse(try matches([other, ["APFSCryptoUserUUID": id, "VolumeOwner": false]]))
+      XCTAssertThrowsError(try matches([["APFSCryptoUserUUID": id]]))
+      for flag: Any in [NSNumber(value: 1), NSNumber(value: 0), "true"] {
+        XCTAssertThrowsError(try matches([["APFSCryptoUserUUID": id, "VolumeOwner": flag]]))
+      }
       XCTAssertThrowsError(
         try RecoveryAccountInstaller.matchesPendingOwner(pointer: pointer, saved: saved) {
           throw AccountSetupFailure("Unavailable")
         })
       for phase in ["creating", "allocating", "finalized"] {
         saved.phase = phase
-        XCTAssertFalse(matches([owner]))
+        XCTAssertFalse(try matches([owner]))
       }
       saved = pointer
       saved.generatedUID = UUID().uuidString
-      XCTAssertFalse(matches([owner]))
+      XCTAssertFalse(try matches([owner]))
       saved = RecoveryAccountRecord(
         target: target, username: "another", generatedUID: id, phase: "prepared")
-      XCTAssertFalse(matches([owner]))
+      XCTAssertFalse(try matches([owner]))
       let different = RecoveryAccountTarget(
         volumeName: target.volumeName, systemUUID: target.systemUUID, dataUUID: UUID().uuidString,
         groupUUID: target.groupUUID, prebootUUID: target.prebootUUID)
       saved = RecoveryAccountRecord(
         target: different, username: "owner", generatedUID: id, phase: "prepared")
-      XCTAssertFalse(matches([owner]))
+      XCTAssertFalse(try matches([owner]))
     }
 
     func testRecoveryAccountInputAndIdentityValidation() throws {

@@ -126,8 +126,8 @@ final class RecoveryStatusTests: XCTestCase {
         saved, in: context, hasJournal: { _ in journal }, read: read)
     }
 
-    func canResume(journal: Bool = false) -> Bool {
-      RecoveryAccountInstaller.matchesPendingOwner(
+    func canResume(journal: Bool = false) throws -> Bool {
+      try RecoveryAccountInstaller.matchesPendingOwner(
         pointer: pointer, saved: saved, needsFinish: { unfinished(journal: journal) },
         interrupted: { journal }, liveUsers: { users ?? [] })
     }
@@ -140,31 +140,31 @@ final class RecoveryStatusTests: XCTestCase {
       f.saved.phase = phase
       f.users?[0]["VolumeOwner"] = false
       XCTAssertTrue(f.unfinished())
-      XCTAssertFalse(f.canResume())
+      XCTAssertFalse(try f.canResume())
       f.users?[0]["VolumeOwner"] = true
-      XCTAssertEqual(f.canResume(), ["prepared", "awaiting-ownership"].contains(phase))
+      XCTAssertEqual(try f.canResume(), ["prepared", "awaiting-ownership"].contains(phase))
     }
     f = Fixture()
     XCTAssertFalse(f.unfinished())
-    XCTAssertFalse(f.canResume())
-    XCTAssertTrue(f.canResume(journal: true))
+    XCTAssertFalse(try f.canResume())
+    XCTAssertTrue(try f.canResume(journal: true))
     f.pointer.phase = "awaiting-ownership"
-    XCTAssertFalse(f.canResume())
-    XCTAssertTrue(f.canResume(journal: true))
+    XCTAssertFalse(try f.canResume())
+    XCTAssertTrue(try f.canResume(journal: true))
     f.pointer.generatedUID = UUID().uuidString
-    XCTAssertFalse(f.canResume(journal: true))
+    XCTAssertFalse(try f.canResume(journal: true))
     for missing in [
       \Fixture.wrongAdmin, \.otherUser, \.missingCrypto, \.different, \.unreadableToken,
     ] {
       f = Fixture()
       f[keyPath: missing] = true
       XCTAssertTrue(f.unfinished())
-      XCTAssertTrue(f.canResume())
+      XCTAssertTrue(try f.canResume())
       f.users?[0]["VolumeOwner"] = NSNumber(value: 1)
-      XCTAssertFalse(f.canResume())
+      XCTAssertThrowsError(try f.canResume())
       f.users?[0]["VolumeOwner"] = true
       f.saved.generatedUID = UUID().uuidString
-      XCTAssertFalse(f.canResume())
+      XCTAssertFalse(try f.canResume())
     }
   }
 
