@@ -13,10 +13,6 @@ struct FreshLaterStages {
 }
 
 enum FreshPreflight {
-  /// FAT32 needs at least 65,525 clusters. On 4 KiB sectors the smallest
-  /// usable cluster size needs 257 MiB; leave a proportional reserve below
-  /// for the reserved sectors and the two FAT tables.
-  static let minimumESPBytes: UInt64 = 257 * 1024 * 1024
   private static let espFilesystemReserveDivisor: UInt64 = 128
 
   private static func refuse(_ message: String) -> FreshWholeDiskRefusal {
@@ -24,7 +20,7 @@ enum FreshPreflight {
   }
 
   private static func requireESPForFAT32(_ bytes: UInt64) throws {
-    guard bytes >= minimumESPBytes else {
+    guard bytes >= FreshWholeDiskRequest.minimumESPBytes else {
       throw refuse(
         "The EFI partition (\(bytes) bytes) is too small for FAT32 (needs at least 257 MiB). Nothing was changed."
       )

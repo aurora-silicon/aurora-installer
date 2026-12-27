@@ -39,6 +39,14 @@ struct FreshWholeDiskRequest: Equatable {
   /// ends on one (not on a MiB), and diskutil places each new partition right
   /// after its predecessor, so every new partition starts on one too.
   static let block: UInt64 = 4096
+  /// FAT32 needs at least 65,525 clusters. On 4 KiB sectors the smallest
+  /// usable cluster size needs 257 MiB; leave a proportional reserve below
+  /// for the reserved sectors and the two FAT tables.
+  static let minimumESPBytes: UInt64 = 257 * 1024 * 1024
+
+  static func fits(image: UInt64, partition: UInt64) -> Bool {
+    image > 0 && image % block == 0 && image <= partition
+  }
 }
 
 enum FreshWholeDiskRole: String, Equatable, CaseIterable {
@@ -147,7 +155,18 @@ enum FreshWholeDisk {
     guard sizes.allSatisfy({ $0 <= extentSize }) else {
       throw refuse("The release’s partitions don’t fit this disk. Nothing was changed.")
     }
-    let fixed = request.stubBytes + request.espBytes + request.bootBytes
+    guard !extentOffset.addingReportingOverflow(extentSize).overflow else {
+      throw refuse("The selected space extends past the disk. Nothing was changed.")
+    }
+    var total: UInt64 = 0
+    for size in sizes {
+      let sum = total.addingReportingOverflow(size)
+      guard !sum.overflow else {
+        throw refuse("The release’s partition sizes are too large. Nothing was changed.")
+      }
+      total = sum.partialValue
+    }
+    let fixed = total - request.rootMinimumBytes
     guard extentSize >= fixed + request.rootMinimumBytes else {
       func gb(_ b: UInt64) -> String { String(format: "%.1f GB", Double(b) / 1e9) }
       throw refuse(

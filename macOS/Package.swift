@@ -29,6 +29,11 @@ let playgroundSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_PLAYGROUND"] == "1"
   ? [.define("AURORA_PLAYGROUND")] : []
 
+// Internal qualification builds only. There is no runtime override.
+let recoveryInstallSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_RECOVERY_INSTALL"] == "1"
+  ? [.define("AURORA_RECOVERY_INSTALL")] : []
+
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
   platforms: [
@@ -119,7 +124,7 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCore",
       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
       path: "Sources/AuroraAppleInstaller",
-      swiftSettings: localPayloadTestSettings + omarchySettings,
+      swiftSettings: localPayloadTestSettings + omarchySettings + recoveryInstallSettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(

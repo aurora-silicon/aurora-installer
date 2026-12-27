@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// The first owner of a fresh whole-disk startup container after macOS is
@@ -62,14 +63,10 @@ enum FreshFirstOwner {
       else {
         throw FreshStartupRefusal(message: unreadableMessage)
       }
-      let owner: Bool
-      if let value = user["VolumeOwner"] as? Bool {
-        owner = value
-      } else if let value = user["VolumeOwner"] as? NSNumber {
-        owner = value.boolValue
-      } else {
-        throw FreshStartupRefusal(message: unreadableMessage)
-      }
+      guard let flag = user["VolumeOwner"] as? NSNumber,
+        CFGetTypeID(flag) == CFBooleanGetTypeID()
+      else { throw FreshStartupRefusal(message: unreadableMessage) }
+      let owner = flag.boolValue
       return FreshFirstOwnerUser(
         uuid: id.uuidString, type: user["APFSCryptoUserType"] as? String ?? "",
         volumeOwner: owner)

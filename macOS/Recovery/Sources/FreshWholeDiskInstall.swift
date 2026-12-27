@@ -613,8 +613,7 @@ enum FreshWholeDiskInstall {
   static func validateImage(
     _ image: FreshWholeDiskImage, partitionSize: UInt64, role: FreshWholeDiskRole
   ) throws {
-    let block = FreshWholeDiskRequest.block
-    guard image.size > 0, image.size % block == 0, image.size <= partitionSize,
+    guard FreshWholeDiskRequest.fits(image: image.size, partition: partitionSize),
       image.sha256.count == 64,
       image.sha256.utf8.allSatisfy({
         ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) || ($0 >= 0x41 && $0 <= 0x46)
