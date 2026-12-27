@@ -47,21 +47,21 @@
             let stores = info["APFSPhysicalStores"] as? [[String: Any]]
             return stores?.count == 1
               && stores?.first?["APFSPhysicalStore"] as? String == store.identifier
-          }
-        ) { tree in
-          func field(_ file: String, _ key: String) throws -> String {
-            guard let bytes = try tree.read(["SFR", "current", file], limit: 65536),
-              let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
-                as? [String: Any],
-              let result = plist[key] as? String, !result.isEmpty
-            else { throw AuroraRecoveryError.firmware }
-            return result
-          }
-          return try Self(
-            chipID: chipID, bootVersion: boot, macOSVersion: selected.version,
-            recoveryVersion: field("RestoreVersion.plist", "RestoreLongVersion"),
-            mainFirmwareVersion: field("SystemVersion.plist", "ProductVersion"))
-        }
+          },
+          read: { tree in
+            func field(_ file: String, _ key: String) throws -> String {
+              guard let bytes = try tree.read(["SFR", "current", file], limit: 65536),
+                let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+                  as? [String: Any],
+                let result = plist[key] as? String, !result.isEmpty
+              else { throw AuroraRecoveryError.firmware }
+              return result
+            }
+            return try Self(
+              chipID: chipID, bootVersion: boot, macOSVersion: selected.version,
+              recoveryVersion: field("RestoreVersion.plist", "RestoreLongVersion"),
+              mainFirmwareVersion: field("SystemVersion.plist", "ProductVersion"))
+          })
       }
       return Self(
         chipID: chipID, bootVersion: boot,

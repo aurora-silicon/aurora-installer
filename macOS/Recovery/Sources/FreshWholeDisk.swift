@@ -107,8 +107,10 @@ enum FreshWholeDisk {
     #if FRESH_WHOLE_DISK_TEST && os(Linux)
       return nil
     #else
-      return MacOSRemovalFeature.isEnabled ? nil : FreshWholeDiskRefusal(
-        message: MacOSRemoval.disabledMessage)
+      return MacOSRemovalFeature.isEnabled
+        ? nil
+        : FreshWholeDiskRefusal(
+          message: MacOSRemoval.disabledMessage)
     #endif
   }
 

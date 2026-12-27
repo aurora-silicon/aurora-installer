@@ -166,19 +166,19 @@
         belongs: {
           $0["APFSContainerReference"] as? String == ref
             && ($0["APFSVolumeGroupID"] as? String)?.uppercased() == source.group
-        }
-      ) { tree in
-        guard try tree.exists("Library"), try !tree.exists("Finish Installation.app"),
-          try !tree.exists(".IAPhysicalMedia"),
-          let bytes = try tree.read(
-            ["System", "Library", "CoreServices", "SystemVersion.plist"], limit: 65536),
-          let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
-            as? [String: Any],
-          let version = plist["ProductVersion"] as? String,
-          version.range(of: #"^[0-9]+(\.[0-9]+){0,2}$"#, options: .regularExpression) != nil
-        else { throw AuroraRecoveryError.changed }
-        return version
-      }
+        },
+        read: { tree in
+          guard try tree.exists("Library"), try !tree.exists("Finish Installation.app"),
+            try !tree.exists(".IAPhysicalMedia"),
+            let bytes = try tree.read(
+              ["System", "Library", "CoreServices", "SystemVersion.plist"], limit: 65536),
+            let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+              as? [String: Any],
+            let version = plist["ProductVersion"] as? String,
+            version.range(of: #"^[0-9]+(\.[0-9]+){0,2}$"#, options: .regularExpression) != nil
+          else { throw AuroraRecoveryError.changed }
+          return version
+        })
       let result = AuroraRecoveryChoice(
         name: "\(source.system.name) · macOS \(version) (\(part.identifier))",
         source: source, system: system, data: data.identifier, preboot: preboot.identifier,
