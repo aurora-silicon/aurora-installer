@@ -304,6 +304,7 @@
     var operations = [String]()
     var evidenceReads = 0
     var limitOverride: UInt64?
+    var duringLimit: ((FakeRemovalDisk) -> Void)?
     /// What the Mac starts up from, as a store UUID; nil when unknown.
     /// Every store the Mac may start up from next; nil when unknown.
     var startupStoreUUIDs: [String]?
@@ -366,6 +367,7 @@
       startupState = try startupAfterSet.removeFirst().get()
     }
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64 {
+      defer { duringLimit?(self) }
       if let limitOverride { return limitOverride }
       let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
       return next - macOS.offset
@@ -383,11 +385,14 @@
       try record("erase:\(partition.uuid)")
       state.partitions.removeAll { $0.uuid == partition.uuid }
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws {
       try record("grow:\(macOS.uuid)")
       if !skipGrowth, let index = state.partitions.firstIndex(where: { $0.uuid == macOS.uuid }) {
         let next = state.partitions.filter { $0.offset > macOS.offset }.map(\.offset).min()!
-        state.partitions[index].size = next - macOS.offset
+        guard bytes > macOS.size, bytes <= next - macOS.offset else {
+          throw RemovalFailure(message: "Invalid target size")
+        }
+        state.partitions[index].size = bytes
       }
     }
     private func record(_ operation: String) throws {

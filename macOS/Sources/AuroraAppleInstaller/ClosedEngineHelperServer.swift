@@ -779,9 +779,24 @@
           return AuroraRemovalReply(requiresReview: phase != "checking", message: message)
         }
       }.value
-      // The installer stays usable after erasing Linux. Keep its administrator
-      // process and completed journal so the same app can install again.
-      return reply
+      guard reply.completed, approved.plan.kind == .eraseToFreeSpace else { return reply }
+      // The old approval has been consumed. A second, read-only scan may
+      // offer growth, but a refusal must never turn a finished erase into
+      // a failed one or make a different gap eligible.
+      do {
+        let growth = try await Task.detached {
+          try AuroraRemovalPlan(returningSpaceOn: disks, after: approved.plan)
+        }.value
+        let ticket = growth.ticket(id: UUID())
+        removalPlan = (ticket, growth, Date().addingTimeInterval(300))
+        return AuroraRemovalReply(completed: true, spaceReview: ticket, message: reply.message)
+      } catch {
+        let reason =
+          (error as? RemovalFailure)?.message
+          ?? "macOS couldn’t verify how far its container can grow."
+        return AuroraRemovalReply(
+          completed: true, message: reply.message + " The space was left free. " + reason)
+      }
     }
 
     private func requireNoInterruptedRemoval() throws {

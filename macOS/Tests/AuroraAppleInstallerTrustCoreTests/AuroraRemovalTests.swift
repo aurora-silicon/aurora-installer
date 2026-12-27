@@ -422,6 +422,17 @@
       XCTAssertEqual(disk.operations, [])
     }
 
+    func testGrowthChecksTheNextPartitionAgainAfterReadingTheLimit() throws {
+      let disk = FakeRemovalDisk(spaceBeforeSeveral(), install: nil)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      disk.duringLimit = { $0.state.partitions.remove(at: 2) }
+      var journal = [String]()
+      XCTAssertThrowsError(
+        try AuroraRemovalExecutor(disks: disk).execute(plan) { journal.append($0) })
+      XCTAssertTrue(journal.isEmpty)
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
     func testServerReturnsSpaceAndKeepsTheOtherSystemsJournals() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
@@ -1768,8 +1779,8 @@
     func erasePartition(_ partition: RemovalPartition, disk: String) throws {
       try self.disk.erasePartition(partition, disk: disk)
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
-      try self.disk.growContainer(macOS, disk: disk)
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws {
+      try self.disk.growContainer(macOS, disk: disk, to: bytes)
     }
   }
 

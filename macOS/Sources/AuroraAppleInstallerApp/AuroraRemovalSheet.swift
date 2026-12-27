@@ -18,6 +18,7 @@ struct AuroraRemovalSheet: View {
   let returnsSpace: Bool
 
   @State private var ticket: AuroraRemovalTicket?
+  @State private var spaceReview: AuroraRemovalTicket?
   @State private var phrase = ""
   @State private var username = NSUserName()
   @State private var password = ""
@@ -169,7 +170,7 @@ struct AuroraRemovalSheet: View {
             summaryRow("macOS", value: "Not resized")
           } else {
             summaryRow("Space given back to macOS", value: PlainLanguage.bytes(ticket.reclaimBytes))
-            summaryRow("macOS after removal", value: PlainLanguage.bytes(ticket.macOSBytesAfter))
+            summaryRow("macOS afterward", value: PlainLanguage.bytes(ticket.macOSBytesAfter))
           }
         }
         if let step = ticket.startupDisk {
@@ -255,6 +256,22 @@ struct AuroraRemovalSheet: View {
         .auroraSecondaryButton(size: .large)
         .keyboardShortcut(.cancelAction)
         .disabled(busy)
+        if completed, ticket?.kind == .eraseToFreeSpace, let review = spaceReview {
+          Button(PlainLanguage.returnSpaceButton) {
+            ticket = review
+            spaceReview = nil
+            completed = false
+            submitted = false
+            showsApproval = false
+            phrase = ""
+            password = ""
+            actionError = nil
+            message = "Return the amount just erased to macOS. Nothing else will be deleted."
+          }
+          .auroraPrimaryButton(size: .large)
+          .disabled(busy)
+          .accessibilityIdentifier("return-erased-space")
+        }
         if needsHelperStart && ticket == nil && !isSimulation {
           if reenablingHelper {
             Button(PlainLanguage.openLoginItems) {
@@ -396,6 +413,7 @@ struct AuroraRemovalSheet: View {
     busy = true
     defer { busy = false }
     ticket = nil
+    spaceReview = nil
     showsApproval = false
     phrase = ""
     password = ""
@@ -602,6 +620,14 @@ struct AuroraRemovalSheet: View {
           erasing: erasing)
       }
       completed = reply.completed
+      if completed, !reply.requiresReview, ticket.kind == .eraseToFreeSpace,
+        let review = reply.spaceReview, review.kind == .freeSpace, review.id != ticket.id,
+        review.deletions.isEmpty, review.startupDisk == nil, review.reclaimBytes > 0,
+        review.macOSBytesAfter > ticket.macOSBytesAfter,
+        review.macOSBytesAfter - ticket.macOSBytesAfter == review.reclaimBytes
+      {
+        spaceReview = review
+      }
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
     } catch EngineXPCSubmissionError.notSubmitted {
