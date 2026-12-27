@@ -409,14 +409,9 @@
     ) throws {
       let limit = try disks.growLimit(macOS, disk: snapshot.disk)
       guard limit > macOS.size, target - min(target, limit) <= 1_048_576 else {
-        if afterErase {
-          throw PostEraseSpaceRefusal(
-            message:
-              "APFS reports that macOS can only grow to \(RemovalText.size(limit)). Returning the erased space would require \(RemovalText.size(target))."
-          )
-        }
-        throw RemovalFailure(
-          message: RemovalText.growthLimited(free: target - macOS.size, limit: limit))
+        let reason = RemovalText.growthLimited(current: macOS.size, target: target, limit: limit)
+        if afterErase { throw PostEraseSpaceRefusal(message: reason) }
+        throw RemovalFailure(message: "\(reason) Nothing was changed.")
       }
     }
 
@@ -918,9 +913,8 @@
       let target = min(limit, plan.targetMacOSBytes)
       guard target > macOS.size, plan.targetMacOSBytes - target <= 1_048_576 else {
         throw RemovalFailure(
-          message:
-            "macOS reports it can only grow to \(RemovalText.size(limit)), not \(RemovalText.size(plan.targetMacOSBytes))."
-        )
+          message: RemovalText.growthLimited(
+            current: macOS.size, target: plan.targetMacOSBytes, limit: limit))
       }
       // The limit query can take time. Recheck the neighbours before the
       // write and never ask diskutil to fill an unbounded, possibly new gap.

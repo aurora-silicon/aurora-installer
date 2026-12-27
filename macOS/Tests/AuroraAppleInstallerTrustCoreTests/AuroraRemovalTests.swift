@@ -253,7 +253,7 @@
       disk.limitOverride = 461_584_287_744
       assertRefusal(
         disk,
-        "32.8 GB directly after macOS is unallocated, but macOS reports it can only grow to 461.6 GB. Nothing was changed."
+        "APFS won’t let macOS grow right now. Nothing was changed."
       )
     }
 
@@ -1128,6 +1128,37 @@
       XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
       XCTAssertEqual(journal, ["returning-space-to-macos", "complete"])
       XCTAssertEqual(disk.state.partitions[1].size, 494_384_793_600)
+    }
+
+    func testGrowthOneByteOutsideToleranceExplainsShortfallBeforeAnyWrite() throws {
+      let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      let limit = plan.targetMacOSBytes - 1_048_577
+      XCTAssertEqual(RemovalText.size(limit), RemovalText.size(plan.targetMacOSBytes))
+      disk.limitOverride = limit
+      let reason =
+        "APFS can’t grow macOS by the full amount. The requested size exceeds its limit by 1.0 MB."
+      XCTAssertThrowsError(try AuroraRemovalPlan(returningSpaceOn: disk)) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, reason + " Nothing was changed.")
+      }
+      var journal = [String]()
+      XCTAssertThrowsError(
+        try AuroraRemovalExecutor(disks: disk).execute(plan) { journal.append($0) }
+      ) { error in
+        XCTAssertEqual((error as? RemovalFailure)?.message, reason)
+      }
+      XCTAssertTrue(journal.isEmpty)
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
+    func testGrowthAtToleranceUsesTheSmallerAPFSLimit() throws {
+      let disk = FakeRemovalDisk(F.freeSpaceOnly(), install: nil)
+      let limit: UInt64 = 494_384_793_600 - 1_048_576
+      disk.limitOverride = limit
+      let plan = try AuroraRemovalPlan(returningSpaceOn: disk)
+      try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in }
+      XCTAssertEqual(disk.operations, ["grow:\(F.mac)"])
+      XCTAssertEqual(disk.state.partitions[1].size, limit)
     }
 
     func testFreeSpaceGrowthLimitAtExecutionLeavesNoJournal() throws {
