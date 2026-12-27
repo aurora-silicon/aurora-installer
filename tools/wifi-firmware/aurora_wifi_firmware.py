@@ -148,6 +148,10 @@ class Transient(Refused):
     not remember these: the next boot tries again."""
 
 
+class SwapUndone(Transient):
+    """The swap failed but the previous ESP files are back in place."""
+
+
 class Unbound(Transient):
     """The ESP's vendor firmware changed, but aurora-secboot's UKIs do not
     name it yet, so signed boots refuse it. Not remembered: it says nothing
@@ -1377,7 +1381,7 @@ def commit(esp, pairs, backup, swap=exchange):
         for _, new, _ in staging:
             with contextlib.suppress(OSError):
                 remove(new)
-        raise Transient(f"the swap failed and was undone, the ESP is unchanged: {e}") from e
+        raise SwapUndone(f"the swap failed and was undone, the ESP is unchanged: {e}") from e
     for _, new, _ in staging:
         try:
             remove(new)
@@ -1662,6 +1666,19 @@ def write_state(state, state_dir=None):
         os.close(fd)
 
 
+def backup_prefix(backup_root):
+    # Both pruning and revert sort the directory names. A wall clock can go
+    # backwards and two updates can share a second. Put a sequence ahead of
+    # the timestamp, sorting after the older date-only names.
+    prefix = BACKUP_PREFIX + "v2-"
+    last = 0
+    for path in backup_root.iterdir():
+        match = re.match(rf"{prefix}([0-9]{{16}})-", path.name)
+        if match and path.is_dir():
+            last = max(last, int(match[1]))
+    return f"{prefix}{last + 1:016d}-" + time.strftime("%Y%m%d-%H%M%S-")
+
+
 def prune_backups(backup_root, keep=KEEP_BACKUPS):
     with contextlib.suppress(OSError):
         olds = sorted(p for p in pathlib.Path(backup_root).iterdir()
@@ -1811,7 +1828,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         out("Check passed: the rebuilt vendorfw keeps every other file by path, hash and mode "
             "and holds exactly the converted set.")
         if dry_run:
-            out(f"Dry run: would back up to {backup_root}/{BACKUP_PREFIX}<time>-<id> and replace "
+            out(f"Dry run: would back up to {backup_root}/{BACKUP_PREFIX}<sequence>-<time>-<id> and replace "
                 + ("" if raw_same else f"{all_fw.relative_to(esp)} and ")
                 + "vendorfw/. Nothing was changed.")
             return "dry-run"
@@ -1819,7 +1836,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         os.makedirs(backup_root, mode=0o700, exist_ok=True)
         # Revert and pruning discover wifi-firmware-* directories. Keep the
         # copy out of that set until every file is ready, even on interruption.
-        prefix = time.strftime("." + BACKUP_PREFIX + "%Y%m%d-%H%M%S-")
+        prefix = "." + backup_prefix(backup_root)
         with tempfile.TemporaryDirectory(prefix=prefix, dir=backup_root) as name:
             staging = pathlib.Path(name)
             if not raw_same:
@@ -1843,7 +1860,22 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
                               "esp_wifi": esp_wifi_digest(tmp),
                               "parts": [part.key for part in parts], "boot_id": boot_id()}}
         intend_rebind(esp, built, state_dir, done=record)
-        commit(esp, pairs, backup, swap)
+        try:
+            commit(esp, pairs, backup, swap)
+        except SwapUndone:
+            # This backup is a copy of the unchanged ESP. Hide it so a
+            # manual revert still restores the last successful change.
+            # If undo itself failed, keep the recovery copy instead.
+            try:
+                st = read_state(state_dir)
+                if "rebind" in st:
+                    st["rebind"]["done"] = {}
+                    write_state(st, state_dir)
+                backup.rename(staging)
+                shutil.rmtree(staging, ignore_errors=True)
+            except OSError as e:
+                log.warning(f"Could not retire the unused backup at {backup}: {e}")
+            raise
         write_state(dict(record, rebind=read_state(state_dir).get("rebind")), state_dir)
         prune_backups(backup_root)
         bind(esp, built, state_dir, out)

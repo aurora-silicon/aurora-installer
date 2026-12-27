@@ -1495,6 +1495,69 @@ class MainTest(Case):
         self.assertEqual(self.run_main("revert"), 0)
         self.assertEqual(awf.tree_hashes(self.esp), before)
 
+    def test_revert_and_prune_follow_update_order_when_the_clock_goes_back(self):
+        # The second change shares a timestamp with the first, with the random
+        # suffixes in reverse order. The third is after a clock correction.
+        ids = iter(("z", "a", "m"))
+        tempdir = tempfile.TemporaryDirectory
+
+        def staging(*args, **kwargs):
+            if kwargs.get("dir") == self.backups:
+                kwargs["prefix"] += next(ids)
+            return tempdir(*args, **kwargs)
+
+        snapshots = []
+        backups = []
+        with mock.patch.object(awf.tempfile, "TemporaryDirectory", side_effect=staging), \
+                mock.patch.object(awf, "time", wraps=awf.time) as clock:
+            for index, tag in enumerate(("first", "second", "third")):
+                stamp = "20261228-120000" if index < 2 else "20261228-110000"
+                clock.strftime.side_effect = lambda fmt: fmt.replace("%Y%m%d-%H%M%S", stamp)
+                snapshots.append(awf.tree_hashes(self.esp))
+                self.mac = self.macos(wifi_tree(tag))
+                self.assertEqual(self.run_main("update"), 0)
+                backups.append(pathlib.Path(awf.read_state()["pending"]["backup"]))
+                with self.subTest(tag=tag):
+                    self.assertEqual(sorted(self.backups.iterdir()), backups[-2:])
+
+        self.assertEqual(self.run_main("revert"), 0)
+        self.assertEqual(awf.tree_hashes(self.esp), snapshots[-1])
+
+    def test_a_failed_update_does_not_mask_the_previous_backup(self):
+        before = awf.tree_hashes(self.esp)
+        self.assertEqual(self.run_main("update"), 0)
+        current = awf.tree_hashes(self.esp)
+        previous = list(self.backups.iterdir())
+        self.mac = self.macos(wifi_tree("next"))
+        with mock.patch.object(awf, "swap_in", side_effect=OSError("ESP full")):
+            self.assertEqual(self.run_main("update"), 1)
+        self.assertEqual(awf.tree_hashes(self.esp), current)
+        self.assertEqual(list(self.backups.iterdir()), previous)
+        self.assertEqual(awf.read_state()["rebind"]["done"], {})
+        self.assertEqual(self.run_main("revert"), 0)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+
+    def test_a_failed_undo_keeps_the_recovery_copy(self):
+        before = awf.tree_hashes(self.esp)
+        real = os.rename
+        calls = []
+
+        def rename(src, dst):
+            if self.esp in pathlib.Path(src).parents:
+                calls.append((src, dst))
+                if len(calls) in (2, 3):
+                    raise OSError("rename failed")
+            real(src, dst)
+
+        with mock.patch.object(os, "rename", side_effect=rename):
+            with self.assertRaisesRegex(awf.Transient, "could not be undone"):
+                self.update(self.esp, self.mac)
+        backup, = self.backups.iterdir()
+        self.assertTrue(backup.name.startswith(awf.BACKUP_PREFIX))
+        self.assertEqual(awf.tree_hashes(backup / "vendorfw"),
+                         {n.removeprefix("vendorfw/"): sha for n, sha in before.items()
+                          if n.startswith("vendorfw/")})
+
     def test_revert_refuses_an_incomplete_older_backup(self):
         self.assertEqual(self.run_main("update"), 0)
         before = awf.tree_hashes(self.esp)
