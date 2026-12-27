@@ -203,6 +203,8 @@ final class InstallerViewStateTests: XCTestCase {
     let model = InstallerModel()
     model.stage1Update = Stage1Reenrollment(
       mode: .macho, stage1SHA256: "", stage2Path: AuraStage1Format.confinedStage2Path)
+    model.beginLaunch(recovery: true)
+    XCTAssertEqual(model.stage, .welcome)
     let (window, controller) = show(model)
     XCTAssertTrue(labels(in: controller.view).contains("Update startup software"))
     let action = try primary(controller)
@@ -355,6 +357,24 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertNil(window.attachedSheet)
   }
 
+  func testStartedUnfinishedAccountCanBeResumedFromComplete() {
+    let model = InstallerModel()
+    model.stage = .complete
+    model.accountOptional = false
+    model.accountNeedsAuthorization = true
+    XCTAssertTrue(model.canOpenRecoveryAccountSetup)
+    model.showRecoveryAccountSetup()
+    XCTAssertEqual(model.stage, .account)
+
+    let finished = InstallerModel()
+    finished.stage = .complete
+    finished.accountOptional = false
+    finished.accountNeedsAuthorization = false
+    XCTAssertFalse(finished.canOpenRecoveryAccountSetup)
+    finished.showRecoveryAccountSetup()
+    XCTAssertEqual(finished.stage, .complete)
+  }
+
   func testEveryPrimaryButtonWaitsInPlace() throws {
     let model = InstallerModel()
     let (window, controller) = show(model)
@@ -386,6 +406,77 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertEqual(frame(action.button), idle)
     model.restartingCompletedSetup = false
     XCTAssertTrue(action.spinner.isHidden)
+  }
+
+  func testRecoveryLaunchChecksBeforeShowingCompletedSetupOrRepair() throws {
+    let original = CommandLine.arguments
+    defer { CommandLine.arguments = original }
+    CommandLine.arguments += ["--recovery-preview"]
+    let model = InstallerModel()
+    model.beginLaunch(recovery: true)
+    let (_, controller) = show(model)
+    XCTAssertEqual(model.stage, .checking)
+    XCTAssertNil(button("Restore", in: controller.view))
+    let checking = try XCTUnwrap(
+      views(NSTextField.self, in: controller.view).first {
+        $0.stringValue == "Checking…"
+      })
+    XCTAssertTrue(checking.isHidden)
+    wait("delayed checking label") { !checking.isHidden }
+    model.showCheckedSetup(.init(username: "fixture", unfinished: false))
+    let text = labels(in: controller.view)
+    XCTAssertTrue(text.contains("Everything is set up."))
+    XCTAssertTrue(text.contains("Nothing was changed."))
+    XCTAssertFalse(text.contains("Recovery complete"))
+    XCTAssertEqual(try primary(controller).button.title, "Restart")
+    let restore = try XCTUnwrap(button("Restore startup software…", in: controller.view))
+    restore.performClick(nil)
+    XCTAssertEqual(model.stage, .welcome)
+    XCTAssertFalse(model.restoredStartup)
+    XCTAssertEqual(try primary(controller).button.title, "Restore")
+  }
+
+  func testNewPendingAndDamagedStartupStates() throws {
+    let model = InstallerModel()
+    model.beginLaunch(recovery: false)
+    XCTAssertEqual(model.stage, .welcome)
+    model.beginLaunch(recovery: true)
+    model.showCheckedSetup(nil)
+    XCTAssertTrue(model.accountOptional)
+    XCTAssertFalse(model.accountAlreadyStarted)
+    model.beginLaunch(recovery: true)
+    let pending = try InstallerModel.checkExistingSetup(
+      account: { .init(username: "fixture", unfinished: true) },
+      verifyStartup: { XCTFail("An unfinished account still needs its password") })
+    model.showCheckedSetup(pending)
+    XCTAssertEqual(model.stage, .account)
+    XCTAssertTrue(model.accountNeedsAuthorization)
+    XCTAssertFalse(model.openedExistingSetup)
+    model.beginLaunch(recovery: true)
+    XCTAssertThrowsError(
+      try InstallerModel.checkExistingSetup(
+        account: { .init(username: "fixture", unfinished: false) },
+        verifyStartup: { throw RecoveryFailure(message: "Missing startup files") }))
+    model.showRepair()
+    XCTAssertEqual(model.stage, .welcome)
+    XCTAssertFalse(model.restoredStartup)
+  }
+
+  func testStartupDiskAndSignInAreSeparateSteps() throws {
+    let model = InstallerModel()
+    let (_, controller) = show(model)
+    model.accountAlreadyStarted = true
+    model.accountNeedsAuthorization = true
+    model.stage = .complete
+    XCTAssertEqual(try primary(controller).button.title, "Open Startup Disk…")
+    XCTAssertTrue(labels(in: controller.view).contains { $0.contains("Check Recovery User") })
+    model.stage = .account
+    XCTAssertEqual(try primary(controller).button.title, "Continue")
+    XCTAssertFalse(try primary(controller).button.isEnabled)
+    model.accountNeedsAuthorization = false
+    model.stage = .complete
+    XCTAssertTrue(labels(in: controller.view).contains("Check recovery sign-in"))
+    XCTAssertEqual(try primary(controller).button.title, "Restart")
   }
 
   func testAccountFormExplainsADisabledCreateAccount() throws {

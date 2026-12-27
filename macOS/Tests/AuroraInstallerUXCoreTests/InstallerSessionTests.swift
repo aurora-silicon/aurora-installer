@@ -428,6 +428,49 @@
       }
     }
 
+    func testFinishOldRecoveryUserInMacOSWithoutShutdownOrReinstall() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M2", supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "89 GB")
+        ])
+      let target = try XCTUnwrap(environment.accountReply?.target)
+      var owner = RecoveryAccountRecord(
+        target: target, username: "fixture", generatedUID: UUID().uuidString,
+        phase: "awaiting-ownership")
+      let pending = RecoveryAccountReply(ticket: "checked", target: target, record: owner)
+      environment.accountReply = pending
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      XCTAssertEqual(session.recoveryAccount, pending)
+      func expectFailure() async {
+        do {
+          try await session.finalizeRecoveryAccount(password: Data([97]))
+          XCTFail("Unverified result accepted")
+        } catch {
+          XCTAssertEqual(session.recoveryAccount, pending)
+          XCTAssertFalse(session.isBusy)
+        }
+      }
+      environment.finishRefused = true
+      await expectFailure()
+      environment.finishRefused = false
+      await expectFailure()
+      owner.phase = "finalized"
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "changed", target: target, record: owner)
+      await expectFailure()
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "checked", target: target, record: owner)
+      try await session.finalizeRecoveryAccount(password: Data([97]))
+      XCTAssertEqual(session.recoveryAccount?.record, owner)
+      XCTAssertEqual(
+        environment.accountCalls, ["inspect"] + Array(repeating: "finalize:checked", count: 4))
+      XCTAssertEqual(environment.requestShutdownCount, 0)
+      XCTAssertEqual(environment.executeCount, 0)
+    }
+
     func testCompletedInstallResumesOnlyAccountSetupWithoutExecutingAgain() async throws {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(
@@ -2668,6 +2711,14 @@
         groupUUID: "33333333-3333-4333-8333-333333333333",
         prebootUUID: "44444444-4444-4444-8444-444444444444"))
     var accountCalls = [String]()
+    var finishRefused = false
+    func finalizeRecoveryAccount(ticket: String, password: Data) async throws
+      -> RecoveryAccountReply
+    {
+      accountCalls.append("finalize:\(ticket)")
+      guard !finishRefused, let accountReply else { throw AccountSetupFailure("Refused") }
+      return accountReply
+    }
     var hasCompletedInstallation = false
     var handoffFails = false
     var handoffOverride: RecoveryAccountReply?

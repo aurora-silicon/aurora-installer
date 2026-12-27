@@ -538,13 +538,20 @@
               espUUID: identity.esp))
         }
       }
+      return try uniqueInstallation(found)
+    }
+
+    static func uniqueInstallation(_ found: [CompletedRecoveryInstallation]) throws
+      -> CompletedRecoveryInstallation?
+    {
       // Historical completed journals may name the same still-live target.
-      let identities = Set(found.map { $0.target.systemUUID + ":" + $0.espUUID })
-      guard identities.count <= 1 else {
+      guard let first = found.first else { return nil }
+      guard found.allSatisfy({ $0.target == first.target && $0.espUUID == first.espUUID }) else {
         throw AccountSetupFailure(
-          "Choose which completed installation should receive a recovery account.")
+          "More than one installation needs attention. Open Recovery for the installation you want to finish."
+        )
       }
-      return found.first
+      return first
     }
 
     /// An installed receipt can precede account finalization in paired Recovery.

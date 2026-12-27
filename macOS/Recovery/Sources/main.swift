@@ -70,6 +70,8 @@ final class InstallerModel {
   var accountOptional = false { didSet { changed() } }
   var previewNotice: (title: String, message: String)? { didSet { changed() } }
   private(set) var checkingAccount = false
+  private(set) var openedExistingSetup = false
+  private(set) var restoredStartup = false
   private var awaitingStartupDiskReturn = false
   private var previewChecks = 0
 
@@ -88,7 +90,8 @@ final class InstallerModel {
       && (try? RecoveryAccountInstaller.validatePassword(Data(accountPassword.utf8))) != nil
   }
 
-  private func showAccountStep(_ record: RecoveryAccountRecord?, required: Bool = true) {
+  private func showAccountStep(_ record: RecoveryAccountInstaller.Setup?, required: Bool = true) {
+    openedExistingSetup = false
     accountUsername = record?.username ?? ""
     accountAlreadyStarted = record != nil
     accountPassword = ""
@@ -96,35 +99,83 @@ final class InstallerModel {
     // Not started yet: finish without it unless the person asks for it. An
     // account that was started resumes directly.
     accountOptional = required && record == nil
-    accountNeedsAuthorization = required && record != nil && record?.phase != "finalized"
+    accountNeedsAuthorization = required && record?.unfinished == true
     stage = accountNeedsAuthorization ? .account : .complete
   }
 
-  /// Opens the optional recovery account setup from the completion screen.
+  /// Account setup can be opened from the completion screen: either nothing
+  /// exists yet, or a started account still needs its finalization pass.
+  var canOpenRecoveryAccountSetup: Bool {
+    (accountOptional || accountNeedsAuthorization) && stage == .complete
+      && !restartingWithoutAccount && !restartingCompletedSetup && !creatingAccount
+      && !checkingAccount
+  }
+
+  /// Opens recovery account setup from the completion screen.
   func showRecoveryAccountSetup() {
-    guard accountOptional, stage == .complete, !restartingWithoutAccount,
-      !restartingCompletedSetup
-    else { return }
+    guard canOpenRecoveryAccountSetup else { return }
     stage = .account
+  }
+
+  /// Decide what to show before presenting even one frame of the repair page.
+  /// A staged Stage 1 keeps precedence over the account and restore flows.
+  func beginLaunch(recovery: Bool) {
+    if recovery && stage1Update == nil { stage = .checking }
+  }
+
+  static func checkExistingSetup(
+    account: () throws -> RecoveryAccountInstaller.Setup?,
+    verifyStartup: () throws -> Void
+  ) throws -> RecoveryAccountInstaller.Setup? {
+    let record = try account()
+    // Keep an interrupted account reachable. A completed setup also needs
+    // readable startup software before it can offer Restart.
+    if record?.unfinished != true { try verifyStartup() }
+    return record
+  }
+
+  func showCheckedSetup(_ record: RecoveryAccountInstaller.Setup?) {
+    if record?.unfinished == true {
+      showAccountStep(record)
+      return
+    }
+    openedExistingSetup = true
+    accountAlreadyStarted = record != nil
+    accountNeedsAuthorization = false
+    accountOptional = record == nil
+    stage = .complete
+  }
+
+  func showRepair() {
+    guard !checkingAccount, !restartingCompletedSetup, !restartingWithoutAccount else { return }
+    openedExistingSetup = false
+    stage = .welcome
+    prepareRecoveryTools()
   }
 
   func resumeAccountSetup() {
     // A staged Stage 1 keeps its own screen; the account step would replace it.
-    guard RecoveryActions.inRecovery, RecoveryActions.recovering, stage1Update == nil,
+    guard RecoveryActions.inRecovery, stage1Update == nil,
       !creatingAccount, !restartingWithoutAccount, !checkingAccount
     else { return }
     checkingAccount = true
+    stage = .checking
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         let required = try RecoveryActions.accountCreationRequired()
-        let record = required ? try RecoveryActions.recoveryAccount() : nil
+        let record =
+          required
+          ? try Self.checkExistingSetup(
+            account: { try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) },
+            verifyStartup: RecoveryActions.checkInstalledStage2) : nil
         DispatchQueue.main.async {
           self.checkingAccount = false
-          if required { self.showAccountStep(record) }
+          if required { self.showCheckedSetup(record) } else { self.showRepair() }
         }
       } catch {
         DispatchQueue.main.async {
           self.checkingAccount = false
+          self.showRepair()
           self.failure = error.localizedDescription
         }
       }
@@ -139,6 +190,7 @@ final class InstallerModel {
 
   func createRecoveryAccount() {
     guard canCreateAccount else { return }
+    openedExistingSetup = false
     let name = accountUsername
     let secret = Data(accountPassword.utf8)
     accountPassword = ""
@@ -160,7 +212,8 @@ final class InstallerModel {
         InstallerLog.shared.append(
           record.phase == "finalized"
             ? "Recovery account ownership and metadata verified."
-            : "Recovery account prepared. Startup Disk authorization is still required.")
+            : "Recovery account prepared. Startup Disk authorization and the post-restart finalization pass are still required."
+        )
         DispatchQueue.main.async {
           self.creatingAccount = false
           self.accountAlreadyStarted = true
@@ -401,10 +454,12 @@ final class InstallerModel {
       do {
         try RecoveryActions.cli(["recover"])
         let required = try RecoveryActions.accountCreationRequired()
-        let account = required ? try RecoveryActions.recoveryAccount() : nil
+        let account =
+          required ? try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) : nil
         DispatchQueue.main.async {
           self.progress = 1
           self.operations = ["Startup software restored and verified"]
+          self.restoredStartup = true
           self.showAccountStep(account, required: required)
         }
       } catch {
@@ -452,7 +507,7 @@ final class InstallerModel {
               self.operations.append(operation)
             }
           }
-          let account = try RecoveryActions.recoveryAccount()
+          let account = try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget())
           RecoveryTiming.shared.begin("wait_for_restart")
           RecoveryActions.saveTiming()
           DispatchQueue.main.async { self.showAccountStep(account) }
@@ -503,7 +558,9 @@ final class InstallerModel {
       }
       if self.stage1Update != nil {
         self.stage1Updated = true
-      } else if !self.recoveryInterface {
+      } else if self.recoveryInterface {
+        self.restoredStartup = true
+      } else {
         self.accountOptional = true
       }
       self.stage = .complete
@@ -588,7 +645,7 @@ final class InstallerModel {
     if RecoveryActions.isPreview {
       previewNotice = (
         "Choose your startup disk",
-        "In Recovery, this opens Startup Disk. Select \(DestinationVolume.name), click Restart, and authorize your recovery account when asked."
+        "Select \(DestinationVolume.name) in Startup Disk, click Restart, then Authorize Users. Return to the installer to finish recovery account setup."
       )
       return
     }
@@ -717,7 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let flow = MacOSRemovalFlow()
     flow.canOpenAccountSetup = { [weak self] in
       guard let model = self?.model else { return false }
-      return model.accountOptional && model.stage == .complete && !model.checkingAccount
+      return model.canOpenRecoveryAccountSetup
     }
     flow.openAccountSetup = { [weak self] in self?.model.showRecoveryAccountSetup() }
     return flow
@@ -751,6 +808,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     window.isMovableByWindowBackground = true
     NSApp.applicationIconImage = RecoveryBrand.logo
     LaunchTrace.mark("window.creatingContent")
+    model.beginLaunch(recovery: model.recoveryInterface && RecoveryActions.inRecovery)
     let controller = InstallerView(model: model)
     window.contentViewController = controller
     self.controller = controller
@@ -771,7 +829,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       model.startLaunchCheck()
     } else if model.recoveryInterface && RecoveryActions.inRecovery {
       // Restoring an already enrolled stage 2 does not change boot policy.
-      model.prepareRecoveryTools()
       model.resumeAccountSetup()
     } else {
       // Start the check at once: Continue waits for it, with a spinner.
@@ -923,7 +980,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         && !model.restartingWithoutAccount && !model.preparingTools && !model.checkingAccount
     }
     guard item.action == #selector(createRecoveryAccount(_:)) else { return true }
-    return model.accountOptional && model.stage == .complete
+    item.title =
+      model.accountNeedsAuthorization ? "Finish Recovery Account…" : "Create Recovery Account…"
+    return model.canOpenRecoveryAccountSetup
   }
 
   @objc private func openTerminal(_ sender: Any?) {
@@ -956,7 +1015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     alert.informativeText =
       RecoveryActions.inRecovery
       ? "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app."
-      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff. Utilities → Terminal opens the real Terminal app."
+      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff and post-restart account finalization. Utilities → Terminal opens the real Terminal app."
     alert.runModal()
   }
 
