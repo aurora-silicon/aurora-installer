@@ -103,6 +103,14 @@
       "The removal service didn’t answer. The disk wasn’t changed. Close this window and try again."
     public static let removalServiceBusy =
       "The removal service is busy. The disk wasn’t changed. Close this window and try again when it finishes. If it stays busy, an installation or removal may be running, maybe for another user. Let it finish, and don’t restart or shut down this Mac."
+    public static func spaceReturnMessage(_ message: String, afterErase: Bool) -> String {
+      afterErase ? "Erase finished. " + message : message
+    }
+
+    public static let resizeNotStarted =
+      "The service didn’t answer. The resize didn’t start. Close this window and review the free space again."
+    public static let resizeUnconfirmed =
+      "The service disconnected. The resize may still be running. Keep your Mac on and check the removal record before trying again."
     public static let removalBlockedModel =
       "Removal isn’t supported on this Mac model. The disk wasn’t changed."
     public static let removalSwitchedOff =

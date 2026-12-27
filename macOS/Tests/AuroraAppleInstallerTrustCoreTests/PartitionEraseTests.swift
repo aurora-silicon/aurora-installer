@@ -1247,7 +1247,10 @@
         _ = try await service.removalAuthorized(
           ticketID: growth.id, confirmation: erase.confirmation, authorizationExternalForm: form)
         XCTFail("An erase phrase authorized growth")
-      } catch is RemovalFailure {}
+      } catch let failure as RemovalFailure {
+        XCTAssertTrue(failure.message.contains("This request made no changes"))
+        XCTAssertFalse(failure.message.contains("Nothing was changed"))
+      }
       XCTAssertEqual(disk.operations.count, 4)
       let returned = try await service.removalAuthorized(
         ticketID: growth.id, confirmation: growth.confirmation, authorizationExternalForm: form)
@@ -1299,6 +1302,35 @@
       XCTAssertFalse(reply.message.contains("Nothing was changed"), reply.message)
       XCTAssertFalse(reply.message.contains("The disk wasn’t changed"), reply.message)
       XCTAssertEqual(fixture.disk.operations.count, 4)
+    }
+
+    func testLimitDropsAfterTheSecondReviewOnlyTheResizeIsRefused() async throws {
+      let fixture = try Fixture.twoInstallations()
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let service = server(root: root, fixture: fixture)
+      let review = try await service.removal(
+        ticketID: nil, confirmation: "", authorization: nil, erasing: Fixture.auroraStub)
+      let erase = try XCTUnwrap(review.ticket)
+      let erased = try await service.removal(
+        ticketID: erase.id, confirmation: erase.confirmation, authorization: authorization(),
+        erasing: Fixture.auroraStub)
+      XCTAssertTrue(erased.completed)
+      let resize = try XCTUnwrap(erased.spaceReview, erased.message)
+      let afterErase = fixture.disk.state
+      fixture.disk.limitOverride = afterErase.partitions[1].size
+      let refused = try await service.removal(
+        ticketID: resize.id, confirmation: resize.confirmation, authorization: authorization())
+      XCTAssertFalse(refused.completed)
+      XCTAssertFalse(refused.requiresReview)
+      XCTAssertTrue(refused.message.contains("The resize didn’t start."))
+      XCTAssertTrue(refused.message.contains("grow"))
+      XCTAssertFalse(refused.message.contains("No disk changes were made"))
+      XCTAssertEqual(fixture.disk.state, afterErase)
+      XCTAssertEqual(fixture.disk.operations.count, 4)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: root.appendingPathComponent("removal-\(resize.id.uuidString).json").path))
     }
 
     func testChangedNeighbourDuringPostEraseReviewDoesNotOfferStaleSpace() async throws {

@@ -159,7 +159,7 @@ struct AuroraRemovalSheet: View {
       Text(heading)
         .font(InstallerTheme.sheetTitle)
         .accessibilityAddTraits(.isHeader)
-      Text(ticket != nil && !submitted && !showsApproval ? reviewSummary : message)
+      Text(displayedMessage)
         .font(InstallerTheme.body).fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("removal-message")
       if let ticket, !submitted, !showsApproval {
@@ -355,6 +355,14 @@ struct AuroraRemovalSheet: View {
       .privacySensitive()
     }
     .font(InstallerTheme.body)
+  }
+
+  private var displayedMessage: String {
+    let detail = ticket != nil && !submitted && !showsApproval ? reviewSummary : message
+    // This sheet switches from an erase to a separate resize only after
+    // confirmed deletion. Keep that outcome visible if the resize fails.
+    guard ticket?.kind == .freeSpace, !completed else { return detail }
+    return PlainLanguage.spaceReturnMessage(detail, afterErase: eraseTarget != nil)
   }
 
   private var reviewSummary: String {
@@ -613,9 +621,7 @@ struct AuroraRemovalSheet: View {
       }
     #endif
     guard let client else {
-      submitted = false
-      message = PlainLanguage.removalNotStarted
-      actionError = message
+      submissionFailed(ticket)
       return
     }
     let erasing = ticket.kind == .eraseToFreeSpace ? eraseTarget?.anchorUUID : nil
@@ -649,9 +655,7 @@ struct AuroraRemovalSheet: View {
       if reply.requiresReview { onRequiresReview() }
     } catch EngineXPCSubmissionError.notSubmitted {
       // Never sent, so nothing started and nothing needs review.
-      submitted = false
-      message = PlainLanguage.removalNotStarted
-      actionError = message
+      submissionFailed(ticket)
     } catch {
       if await client.removalStatus(ticketID: ticket.id) == "complete" {
         completed = true
@@ -675,10 +679,23 @@ struct AuroraRemovalSheet: View {
     }
   }
 
+  private func submissionFailed(_ ticket: AuroraRemovalTicket) {
+    submitted = false
+    if ticket.kind == .freeSpace {
+      message = reviewSummary
+      actionError = PlainLanguage.resizeNotStarted
+    } else {
+      message = PlainLanguage.removalNotStarted
+      actionError = message
+    }
+  }
+
   private func connectionLost() {
     onRequiresReview()
     message =
-      "Lost the connection to the removal service. Removal may still be running. Don’t start removal again, and don’t turn off this Mac. Check the removal record before you continue."
+      ticket?.kind == .freeSpace
+      ? PlainLanguage.resizeUnconfirmed
+      : "Lost the connection to the removal service. Removal may still be running. Don’t start removal again, and don’t turn off this Mac. Check the removal record before you continue."
   }
 }
 

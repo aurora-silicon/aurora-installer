@@ -714,7 +714,7 @@
       else {
         throw RemovalFailure(
           message:
-            "The confirmation is incorrect or has expired. Close this window and review removal again. Nothing was changed."
+            "The confirmation is incorrect or has expired. This request made no changes. Close this window and review the partitions again."
         )
       }
       // One use only, including failures. A fresh review must obtain a new plan.
@@ -807,9 +807,14 @@
           }
           return AuroraRemovalReply(message: message)
         } catch {
-          let detail = (error as? RemovalFailure)?.message ?? "macOS could not complete removal."
+          let detail =
+            (error as? RemovalFailure)?.message
+            ?? (approved.plan.kind == .freeSpace
+              ? "macOS couldn’t complete the resize." : "macOS could not complete removal.")
           let message: String
-          if phase == "checking" {
+          if phase == "checking", approved.plan.kind == .freeSpace {
+            message = "The resize didn’t start. \(detail)"
+          } else if phase == "checking" {
             message =
               (error as? RemovalFailure)?.complete == true
               ? detail : "\(detail) No disk changes were made."

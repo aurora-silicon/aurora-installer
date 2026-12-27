@@ -64,6 +64,18 @@
       XCTAssertTrue(PlainLanguage.removalNotStarted.contains("The disk wasn’t changed."))
     }
 
+    func testAResizeFailureDistinguishesNoSubmissionFromAnUnknownOutcome() {
+      XCTAssertTrue(PlainLanguage.resizeNotStarted.contains("resize didn’t start"))
+      XCTAssertTrue(PlainLanguage.resizeUnconfirmed.contains("may still be running"))
+      for message in [PlainLanguage.resizeNotStarted, PlainLanguage.resizeUnconfirmed] {
+        XCTAssertEqual(
+          PlainLanguage.spaceReturnMessage(message, afterErase: true), "Erase finished. " + message)
+        XCTAssertEqual(PlainLanguage.spaceReturnMessage(message, afterErase: false), message)
+        XCTAssertFalse(message.contains("disk wasn’t changed"))
+        XCTAssertFalse(message.contains("Removal may still be running"))
+      }
+    }
+
     func testACurrentHelperScansRightAway() {
       for canInstall in [true, false] {
         XCTAssertEqual(
