@@ -494,8 +494,13 @@
       "Found “\(installation.name)” (\(members(installation))), but couldn’t check its files: \(detail) The disk wasn’t changed."
     }
 
-    static func growthLimited(free: UInt64, limit: UInt64) -> String {
-      "\(size(free)) directly after macOS is unallocated, but macOS reports it can only grow to \(size(limit)). Nothing was changed."
+    static func growthLimited(current: UInt64, target: UInt64, limit: UInt64) -> String {
+      guard limit > current, limit < target else {
+        return "APFS won’t let macOS grow right now."
+      }
+      // The two total sizes can round to the same number of GB or TB.
+      return
+        "APFS can’t grow macOS by the full amount. The requested size exceeds its limit by \(size(target - limit))."
     }
 
     /// The plan line's detail: what the Mac starts up from before removal.
