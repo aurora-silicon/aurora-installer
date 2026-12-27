@@ -69,7 +69,7 @@ struct AuroraRecoverySource: Equatable, Sendable {
 }
 
 public enum AuroraRecoveryError: Error, LocalizedError {
-  case unavailable, firmware, changed, locked, owner, trust, storage
+  case unavailable, firmware, changed, locked, owner, trust, storage, jobHistory
   public var errorDescription: String? {
     switch self {
     case .unavailable: "Open the installer from Terminal in macOS Recovery."
@@ -81,6 +81,8 @@ public enum AuroraRecoveryError: Error, LocalizedError {
     case .owner: "Enter the short name and password of an owner of the selected macOS volume."
     case .trust:
       "Aurora couldn’t verify the signed installer. Download it again from the Aurora website."
+    case .jobHistory:
+      "Aurora couldn’t read the saved installation on this disk. Quit the installer and contact Aurora support before trying again."
     case .storage:
       "Check that the macOS Data volume is writable and has free space. Keep macOS installed."
     }

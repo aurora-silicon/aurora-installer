@@ -566,6 +566,12 @@
       }
     }
 
+    /// An interrupted job can hold work and still be available for inspection.
+    /// A registry that failed to load cannot serve any requests.
+    var hasReadableJobHistory: Bool {
+      lock.withLock { loaded && loadError == nil }
+    }
+
     static func systemBootSessionUUID() -> String? {
       var size = 0
       guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,

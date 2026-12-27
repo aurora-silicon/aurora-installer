@@ -223,6 +223,9 @@
       try AuroraRecoveryTerminal.detach()
       let session = try AuroraRecoverySession(
         choice: fresh, directory: fresh.workspace(create: true), environment: environment)
+      // Do not attach an unreadable registry to the window. It holds the work
+      // lock indefinitely, so the user could neither continue nor quit.
+      guard session.server.jobs.hasReadableJobHistory else { throw AuroraRecoveryError.jobHistory }
       try lock.withLock {
         guard current == nil else { throw AuroraRecoveryError.unavailable }
         RestoreImageCacheHousekeeping.run(in: session.directory)

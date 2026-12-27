@@ -328,6 +328,24 @@
           InstallerJobAbandonRequest(ticket: request.ticket), initiatingUID: 501))
     }
 
+    func testUnreadableJobHistoryKeepsWorkHeld() throws {
+      let root = try workspace()
+      let fresh = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      XCTAssertTrue(fresh.hasReadableJobHistory)
+
+      let directory = root.appendingPathComponent("installation-jobs")
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      let name = UUID().uuidString.lowercased() + ".json"
+      let incomplete = Data("{".utf8)
+      try files.write(incomplete, name: name, maximumBytes: 512)
+      let work = HelperWorkState()
+      let restarted = InstallerJobRegistry(workingDirectory: root, work: work)
+      XCTAssertFalse(restarted.hasReadableJobHistory)
+      XCTAssertFalse(work.isIdle)
+      XCTAssertFalse(work.beginReplacement(token: "replacement"))
+      XCTAssertEqual(try files.read(name, maximumBytes: 512), incomplete)
+    }
+
     func testSameBootInterruptedJobHoldsWorkUntilUnlockedAbandonReleasesIt() throws {
       let root = try workspace()
       let request = try request()
@@ -366,6 +384,7 @@
       let abandon = InstallerJobAbandonRequest(ticket: request.ticket)
 
       // Same-boot interrupted job conservatively holds work while journal is locked.
+      XCTAssertTrue(restarted.hasReadableJobHistory)
       XCTAssertFalse(work.isIdle)
       XCTAssertFalse(work.beginReplacement(token: "replacement"))
       XCTAssertEqual(try restarted.status(status, initiatingUID: 501).startOverAvailable, false)
