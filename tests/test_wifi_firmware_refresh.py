@@ -1272,6 +1272,35 @@ class MainTest(Case):
         self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.read_state()["result"], "updated")
 
+    def test_stale_allocations_count_for_check_and_boot(self):
+        exact = max(needs(lambda: self.update(self.esp, self.mac, dry_run=True)))
+        vendor = self.esp / "vendorfw.new"
+        vendor.mkdir()
+        (vendor / "manifest.txt").write_bytes(b"x")
+        raw = self.esp / "asahi" / "all_firmware.tar.gz.new"
+        raw.write_bytes(b"x")
+        original = awf.tree_hashes(self.esp)
+        # One 4 KiB FAT cluster per file and one for the directory.
+        cluster = 4096
+        required = (exact + cluster - 1) // cluster
+        refused = awf.refusal(awf.NoSpace(exact), self.mac, self.esp)
+        lstat = pathlib.Path.lstat
+
+        def allocated(path):
+            info = lstat(path)
+            if path in (vendor, vendor / "manifest.txt", raw):
+                return types.SimpleNamespace(st_mode=info.st_mode, st_blocks=cluster // 512)
+            return info
+
+        for short in (True, False):
+            disk = types.SimpleNamespace(f_bavail=required - 3 - short, f_frsize=cluster)
+            with mock.patch.object(awf.os, "statvfs", return_value=disk), \
+                    mock.patch.object(pathlib.Path, "lstat", allocated):
+                self.assertEqual(awf.refusal_stands(refused, KEY, self.esp), short)
+                self.assertEqual(self.run_main("check"), int(short))
+            self.assertEqual(awf.tree_hashes(self.esp), original)
+            self.assertFalse(self.backups.exists())
+
     def test_a_stale_copy_does_not_latch_a_lack_of_space(self):
         ref = make_esp(self.root / "ref", wifi_tree("old"))
         exact = max(needs(lambda: awf.update(

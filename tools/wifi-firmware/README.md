@@ -90,7 +90,7 @@ follows its stub firmware. It starts after `multi-user.target` and checks local 
 4. **Space.** The ESP must hold the new `vendorfw/` (and `all_firmware`)
    beside the current one until the swap. `vendorfw.new` and
    `all_firmware.tar.gz.new` left by a run that did not finish are removed
-   first. A dry run counts that space as available and leaves the files in place.
+   first. A dry run and the boot retry check count the allocated space of these files and directories, including partial FAT clusters. Both leave the files in place until an update starts.
    Both `check` and `update` test the estimated size of the new `vendorfw/` before building it.
    They then require room for the rebuilt `vendorfw/`, the new `all_firmware` if it changed, and a 4 MiB reserve.
 5. **Rebuild.** `vendorfw/` is rebuilt with the new files and every other
