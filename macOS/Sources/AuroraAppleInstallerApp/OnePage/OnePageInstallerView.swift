@@ -113,7 +113,7 @@ struct OnePageInstallerView: View {
       if session.waitingForRecovery {
         InstallerMessage(
           symbol: "arrow.clockwise.circle",
-          headline: "Your installation is waiting for its last step",
+          headline: session.recoveryResumeHeadline,
           lines: [
             session.recoveryResumeMessage
               ?? "Continue to check the installation. macOS may ask to start the installation service."

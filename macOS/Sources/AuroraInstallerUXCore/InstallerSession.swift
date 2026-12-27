@@ -72,6 +72,10 @@
     public private(set) var recoveryAccount: RecoveryAccountReply?
     private var recoveryReminder: RecoveryReminder?
     public var waitingForRecovery: Bool { recoveryReminder != nil }
+    public var recoveryResumeHeadline: String {
+      recoveryReminder?.launcherActive == true
+        ? "Your installation is waiting for its last step" : "Check your last installation"
+    }
     public private(set) var recoveryResumeMessage: String?
     public private(set) var recoveryResumeSwitchedOff = false
 
@@ -519,7 +523,7 @@
         try await environment.startHelperWithDialog(
           reenablingSwitchedOff: recoveryResumeSwitchedOff)
         guard let reply = try await environment.inspectRecoveryAccount(),
-          reply.reminder == reminder
+          reminder.matches(reply)
         else {
           recoveryReminder = nil
           return true

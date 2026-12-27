@@ -1352,6 +1352,7 @@
       let session = InstallerSession(environment: environment)
       await session.inspect(recoveryReminder: reminder)
       XCTAssertTrue(session.waitingForRecovery)
+      XCTAssertEqual(session.recoveryResumeHeadline, "Check your last installation")
       XCTAssertFalse(session.canChangeChannel)
       XCTAssertNil(session.recoveryAccount)
       XCTAssertTrue(environment.calls.isEmpty)

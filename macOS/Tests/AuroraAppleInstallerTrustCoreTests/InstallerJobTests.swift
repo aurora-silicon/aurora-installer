@@ -468,7 +468,7 @@
       let hint = PendingInstallerJob(
         ticket: try request().ticket,
         helperMachServiceName: InstallerProductIdentity.helperMachServiceName,
-        helperCodeSigningRequirement: "identifier \"(InstallerProductIdentity.helperIdentifier)\"")
+        helperCodeSigningRequirement: "identifier \"\(InstallerProductIdentity.helperIdentifier)\"")
       try store.save(hint)
       let reminder = RecoveryReminder(
         jobBinding: String(repeating: "c", count: 64), systemVolume: UUID())
@@ -483,13 +483,40 @@
         ["jobBinding": reminder.jobBinding, "systemVolume": reminder.systemVolume.uuidString])
       XCTAssertThrowsError(
         try reopened.waitingForRecovery { _ in throw InstallerJobError.unavailable })
-      XCTAssertEqual(try reopened.waitingForRecovery { _ in true }, reminder)
+      XCTAssertEqual(try reopened.waitingForRecovery { _ in .unknown }, reminder)
       try reopened.saveRecoveryReminder(nil)
       XCTAssertNil(
         try reopened.waitingForRecovery { _ in
           XCTFail("Finished step still offered")
-          return true
+          return .waiting
         })
+    }
+
+    func testDisabledLauncherLeavesAManualCheckForUnfinishedAccountSetup() throws {
+      let root = try workspace()
+      let store = PendingInstallerJobStore(directory: root)
+      let volume = try workspace()
+      let active = volume.appendingPathComponent(".IAPhysicalMedia")
+      let disabled = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+      let reminder = RecoveryReminder(
+        jobBinding: String(repeating: "a", count: 64), systemVolume: UUID())
+      try store.saveRecoveryReminder(reminder)
+      func check(_ mount: URL?) throws -> RecoveryReminder? {
+        try store.waitingForRecovery { _ in RecoveryReminder.launcherStatus(at: mount) }
+      }
+      XCTAssertEqual(try check(nil)?.launcherActive, false)
+      XCTAssertEqual(try check(volume)?.launcherActive, false)
+      try Data().write(to: active)
+      XCTAssertEqual(try check(volume)?.launcherActive, true)
+      try Data().write(to: disabled)
+      XCTAssertEqual(try check(volume)?.launcherActive, true)
+      try FileManager.default.removeItem(at: active)
+      let disabledReminder = try XCTUnwrap(check(volume))
+      XCTAssertFalse(disabledReminder.launcherActive)
+      XCTAssertTrue(disabledReminder.manualCheckOnly)
+      XCTAssertFalse(try XCTUnwrap(check(nil)).manualCheckOnly)
+      try store.saveRecoveryReminder(nil)
+      XCTAssertNil(try check(nil))
     }
 
     func testRecoveryReminderDropsAnErasedVolumeAndNeverFollowsItsName() throws {
@@ -514,8 +541,9 @@
       XCTAssertNil(
         try store.waitingForRecovery {
           try RecoveryReminder.containsSystemVolume($0.systemVolume, in: other)
+            ? .waiting : .missing
         })
-      XCTAssertNil(try store.waitingForRecovery { _ in true })
+      XCTAssertNil(try store.waitingForRecovery { _ in .unknown })
       XCTAssertThrowsError(
         try store.saveRecoveryReminder(
           RecoveryReminder(jobBinding: "invalid", systemVolume: volume)))
