@@ -1216,7 +1216,7 @@
       XCTAssertFalse(ping)
     }
 
-    func testRemovalReplyTriggersHelperRetirement() async throws {
+    func testRemovalReplyKeepsHelperAliveUntilIdleRetirement() async throws {
       let root = try temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: root) }
       let uninstaller = RecordingSelfUninstaller()
@@ -1243,9 +1243,18 @@
         }
       }
       XCTAssertTrue(try JSONDecoder().decode(AuroraRemovalReply.self, from: response).completed)
-      for _ in 0..<50 where uninstaller.calls == 0 {
-        try await Task.sleep(for: .milliseconds(10))
+      XCTAssertEqual(uninstaller.calls, 0, "completed removal keeps session helper alive")
+      XCTAssertFalse(service.isRetiring)
+      let ping = await withCheckedContinuation { c in endpoint.ping { c.resume(returning: $0) } }
+      XCTAssertTrue(ping)
+      let phase = await withCheckedContinuation { c in
+        endpoint.removalStatus(ticket: ticket.id.uuidString) { c.resume(returning: $0) }
       }
+      XCTAssertEqual(phase, "complete")
+      let retired = await withCheckedContinuation { c in
+        endpoint.retireIfIdle { c.resume(returning: $0) }
+      }
+      XCTAssertTrue(retired)
       XCTAssertEqual(uninstaller.calls, 1)
       let record = root.appendingPathComponent("removal-\(ticket.id.uuidString).json")
       XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))

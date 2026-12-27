@@ -97,7 +97,7 @@
     }
 
     public static let removalCredentialsFirst =
-      "To look for Aurora on this Mac, enter your macOS administrator account. It sets up the removal service and approves the removal you’ll review next."
+      "To inspect and erase partitions, macOS will ask for administrator approval to start the removal service. It stays ready while this app is open."
     public static let removalContinue = "Continue"
     public static let removalNotStarted =
       "The removal service didn’t answer. The disk wasn’t changed. Close this window and try again."
@@ -106,8 +106,12 @@
     public static let removalBlockedModel =
       "Removal isn’t supported on this Mac model. The disk wasn’t changed."
     public static let removalSwitchedOff =
-      "The removal service is off in Login Items. Enter an administrator name and password and choose Turn on and continue. Or turn it on in Login Items and open this window again."
+      "The removal service is off in Login Items. Choose Turn on and continue to approve it with macOS, or turn it on in Login Items and open this window again."
     public static let removalTurnOnAndContinue = "Turn on and continue"
+    public static let removalAuthorizationCancelled =
+      "Administrator approval was cancelled. The disk wasn’t changed."
+    public static let removalAuthorizationRefused =
+      "macOS didn’t grant administrator approval. The disk wasn’t changed."
     /// Builds that cannot install the helper, when the package has not.
     public static let removalServiceMissing =
       "The removal service isn’t installed. Open \(installerPackage) again, then try again. The disk wasn’t changed."
