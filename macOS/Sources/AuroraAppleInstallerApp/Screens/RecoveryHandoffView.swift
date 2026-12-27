@@ -150,6 +150,18 @@ struct RecoveryHandoffView: View {
     }
   }
 
+  private var finisherRunning: Bool { session?.recoveryFinisher?.status == .running }
+
+  private var handoffNote: String {
+    switch session?.recoveryFinisher?.status {
+    case .running: "Continue in the Finish Installation window."
+    case .failed:
+      "Finish Installation stopped unexpectedly. Check the startup disk before trying again."
+    case .closed: "Finish Installation closed."
+    case nil: shutdownNote ?? Copy.notReady
+    }
+  }
+
   private var handoff: some View {
     InstallerPage(
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
@@ -175,17 +187,19 @@ struct RecoveryHandoffView: View {
           .accessibilityHidden(true)
       }
     } note: {
-      Text(shutdownNote ?? Copy.notReady)
+      Text(handoffNote)
         .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
         Button(PlainLanguage.otherSystems, action: onReinstall)
           .auroraSecondaryButton()
-          .disabled(busy)
+          .disabled(busy || finisherRunning)
       }
       NativeSpinner().controlSize(.small)
         .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
-        .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
+        .accessibilityHidden(!busy)
+        .accessibilityLabel(
+          AuroraRecoveryInstall.isActive ? "Checking Recovery" : "Preparing to shut down")
       if !showingShutdownConfirmation {
         // Return brings the dialog back; the dialog guards the shutdown.
         Button(
@@ -193,7 +207,7 @@ struct RecoveryHandoffView: View {
         ) {
           if AuroraRecoveryInstall.isActive { shutDown() } else { presentDialog() }
         }
-        .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
+        .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy || finisherRunning)
         .focused($shutDownButtonFocused)
       }
     }
@@ -427,6 +441,7 @@ struct RecoveryHandoffView: View {
     "Your Mac didn’t shut down.\nSave your work, then choose Apple menu → Shut Down."
 
   private func shutDown(choosingStartupDisk owner: MachineOwnerAuthorization? = nil) {
+    guard !busy, !finisherRunning, session?.isBusy != true else { return }
     guard let session else {
       showingShutdownPreview = true
       return
@@ -448,7 +463,7 @@ struct RecoveryHandoffView: View {
         if !accepted {
           shutdownNote =
             AuroraRecoveryInstall.isActive
-            ? "This Recovery isn’t paired with the new system. Choose Apple menu → Shut Down, then follow the steps above."
+            ? "Aurora couldn’t confirm that this Recovery belongs to the new system. Choose Apple menu → Shut Down, then follow the steps above."
             : Self.declinedShutdownNote
         }
       } catch {

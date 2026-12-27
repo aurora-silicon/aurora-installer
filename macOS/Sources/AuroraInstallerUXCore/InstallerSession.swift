@@ -197,6 +197,7 @@
     public var isSimulation: Bool { environment.isSimulation }
     public var canInspect: Bool {
       !waitingForRecovery && !isBusy && preparationDrain == nil && !isExecuting
+        && recoveryFinisher?.status != .running
         && !hasExecutionStarted
     }
     public var canChangeChannel: Bool {
@@ -860,13 +861,15 @@
     /// An installation that waits for its restart must not be the only thing
     /// the app shows, however many installations are on the disk.
     public var canShowExistingInstallOptions: Bool {
-      guard case .existingInstallRefused(let host) = phase else { return false }
+      guard recoveryFinisher?.status != .running, case .existingInstallRefused(let host) = phase
+      else { return false }
       return !host.existingInstalls.isEmpty
     }
 
     public func showExistingInstallOptions() {
       guard canShowExistingInstallOptions, case .existingInstallRefused(let host) = phase
       else { return }
+      recoveryFinisher = nil
       recoveryAccount = nil
       if let partitions = partitionsPhase(for: host) { phase = partitions }
     }
@@ -1918,10 +1921,13 @@
 
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
+    public private(set) var recoveryFinisher: AuroraRecoveryFinisher?
+
     public func prepareRecoveryHandoffAndShutdown(
       choosingStartupDisk: MachineOwnerAuthorization? = nil
     ) async throws -> Bool {
-      guard !isBusy else { return false }
+      guard !isBusy, recoveryFinisher?.status != .running else { return false }
+      recoveryFinisher = nil
       isBusy = true
       defer { isBusy = false }
       let originalTarget = recoveryAccount?.target
@@ -1942,7 +1948,9 @@
       }
       recoveryAccount = reply
       if AuroraRecoveryInstall.isActive {
-        return try await Task.detached { try AuroraRecoveryInstall.finish(target) }.value
+        recoveryFinisher = try await Task.detached { try AuroraRecoveryInstall.finish(target) }
+          .value
+        return recoveryFinisher != nil
       }
       return environment.requestShutdown()
     }
@@ -2195,6 +2203,7 @@
       draftAllocationBytes = nil
       installedAuroraBytes = nil
       isEditingSize = false
+      recoveryFinisher = nil
       shutdownMessage = nil
       restartMessage = nil
       allocationNotice = nil

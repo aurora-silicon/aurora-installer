@@ -1,5 +1,6 @@
 #if os(macOS)
   import Foundation
+  import Observation
   import RecoveryAccountCore
 
   /// The only service for this process. It has no Mach port or launchd job.
@@ -117,9 +118,32 @@
 #endif
 
 #if os(macOS)
+  /// A successful launch is not proof of enrollment. Keep just the child and
+  /// its exit state until the next handoff, never the startup authorization.
+  @MainActor
+  @Observable
+  public final class AuroraRecoveryFinisher {
+    public enum Status: Sendable { case running, closed, failed }
+    public private(set) var status: Status = .running
+    private let process: Process
+
+    nonisolated init(_ process: Process) throws {
+      self.process = process
+      process.terminationHandler = { [weak self] child in
+        let clean = child.terminationReason == .exit && child.terminationStatus == 0
+        Task { @MainActor [weak self] in self?.status = clean ? .closed : .failed }
+      }
+      do {
+        try process.run()
+      } catch {
+        throw AccountSetupFailure("Couldn’t open Finish Installation. Check the startup disk.")
+      }
+    }
+  }
+
   extension AuroraRecoveryInstall {
     /// Pairing is independent of being root or setting the next startup disk.
-    public static func finish(_ target: RecoveryAccountTarget) throws -> Bool {
+    public static func finish(_ target: RecoveryAccountTarget) throws -> AuroraRecoveryFinisher? {
       let session = try requireSession()
       try RecoveryAccountHandoff.requireStartupSelection(for: target)
       guard
@@ -127,7 +151,7 @@
           "/usr/bin/bputil", ["-d", "-v", target.groupUUID]),
         EnrollmentGate.paired(
           policy: String(decoding: report, as: UTF8.self), group: target.groupUUID)
-      else { return false }
+      else { return nil }
       let info = try AccountNativeCommand.disk(target.systemUUID)
       guard (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID,
@@ -155,8 +179,7 @@
       process.standardInput = FileHandle.nullDevice
       process.standardOutput = FileHandle.nullDevice
       process.standardError = FileHandle.nullDevice
-      try process.run()
-      return true
+      return try AuroraRecoveryFinisher(process)
     }
   }
 #endif
