@@ -649,9 +649,7 @@ struct EraseInstallationSheet: View {
         if let keptText {
           Label(keptText, systemImage: "checkmark.circle")
         }
-        Label(
-          "Next, the removal service checks the disk again, shows exactly what it erases, and asks for your password.",
-          systemImage: "lock")
+        Label(EraseSheetText.review, systemImage: "lock")
       }
       .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
       .fixedSize(horizontal: false, vertical: true)

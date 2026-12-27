@@ -2,20 +2,16 @@
   import Foundation
   import AuroraAppleInstallerTrustCore
 
-  /// How the removal sheet starts. Removal needs the helper even to look for
-  /// an installation, so without one the sheet asks for the administrator
-  /// account first, sets the helper up with it, and only then scans. The
-  /// same password then approves the removal: one prompt for the action.
+  /// The helper scans before each review. When it needs to start, macOS
+  /// handles administrator approval. Each erase still needs confirmation.
   public enum RemovalHelperStart: Equatable, Sendable {
     /// A helper is registered: scan right away, as before.
     case scan
-    /// No helper, or one from another build, and this build can install its
-    /// own: ask for the account first.
+    /// This build must ask macOS to start or replace its helper.
     case credentialsFirst
     /// No helper, and this build cannot install one.
     case unavailable
-    /// The person switched the helper off in Login Items: ask for the
-    /// account first and offer to turn it back on with it.
+    /// Offer to turn the helper back on through macOS or Login Items.
     case switchedOff
     /// This Mac model is refused outright; nothing privileged is set up.
     case blockedModel
@@ -48,9 +44,9 @@
   }
 
   /// What a lost connection after a submitted removal means. It counts as
-  /// done only when the outcome shows on disk: the helper has retired
-  /// completely (it deletes its job file, binary and state only after a
-  /// completed removal) and the macOS container has reached its planned size
+  /// done only when the outcome shows on disk. If the journal cannot
+  /// confirm completion, the fallback needs both a fully retired helper
+  /// and a macOS container that has reached its planned size
   /// after removal, by the helper's own completion tolerance. Anything less
   /// stays unknown, including a helper briefly absent while another build
   /// reinstalls it.
@@ -85,8 +81,7 @@
   }
 
   extension PlainLanguage {
-    /// Shown when the reply was lost but the helper's retirement proves the
-    /// removal completed.
+    /// A journal or the fallback disk check confirmed completion after a lost reply.
     public static func removalCompletedWithoutReply(freeSpace: Bool) -> String {
       let result =
         freeSpace
@@ -97,7 +92,7 @@
     }
 
     public static let removalCredentialsFirst =
-      "To inspect and erase partitions, macOS will ask for administrator approval to start the removal service. It stays ready while this app is open."
+      "macOS may ask for administrator approval to start the removal service. It stays ready while this app is open. You’ll review each erase separately."
     public static let removalContinue = "Continue"
     public static let removalNotStarted =
       "The removal service didn’t answer. The disk wasn’t changed. Close this window and try again."
@@ -129,7 +124,7 @@
       switch error as? InstallerHelperSetupError {
       case .cancelled:
         return
-          "The removal service wasn’t set up. The disk wasn’t changed. Try again and approve the macOS password prompt."
+          "The removal service didn’t start. The disk wasn’t changed. Try again and approve the request from macOS."
       case .switchedOff:
         return
           "The removal service is off. In System Settings → General → Login Items & Extensions, turn it on under Allow in the Background, then try again. The disk wasn’t changed."
