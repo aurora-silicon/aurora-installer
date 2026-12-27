@@ -446,8 +446,10 @@ final class InstallerViewStateTests: XCTestCase {
     for record in [nil, RecoveryAccountInstaller.Setup(username: "fixture", unfinished: false)] {
       XCTAssertThrowsError(
         try InstallerModel.checkExistingSetup(
+          accountRequired: { true },
           account: { record },
-          verifyStartup: { throw RecoveryStartupPolicy.Failure.missingApproval })
+          verifyApproval: { throw RecoveryStartupPolicy.Failure.missingApproval },
+          verifyStage2: { XCTFail("No startup partition access before approval") })
       ) { error in
         guard let issue = error as? RecoveryStartupPolicy.Failure else { return XCTFail() }
         model.showStartupIssue(issue)
@@ -463,6 +465,37 @@ final class InstallerViewStateTests: XCTestCase {
     }
   }
 
+  func testInspectionFailureCannotOpenRepairWithoutApproval() {
+    let unreadable = RecoveryFailure(message: "Inspection failed")
+    for failure in ["receipt", "account", "legacy"] {
+      XCTAssertThrowsError(
+        try InstallerModel.checkExistingSetup(
+          accountRequired: {
+            if failure == "receipt" { throw unreadable }
+            return failure != "legacy"
+          },
+          account: {
+            XCTAssertEqual(failure, "account")
+            throw unreadable
+          },
+          verifyApproval: { throw RecoveryStartupPolicy.Failure.unverified },
+          verifyStage2: { XCTFail("No startup partition access before approval") })
+      ) { error in
+        XCTAssertEqual(error as? RecoveryStartupPolicy.Failure, .unverified)
+      }
+    }
+    var checks = 0
+    XCTAssertThrowsError(
+      try InstallerModel.checkExistingSetup(
+        accountRequired: { true }, account: { throw unreadable },
+        verifyApproval: { checks += 1 },
+        verifyStage2: { XCTFail("Inspection already failed") })
+    ) { error in
+      XCTAssertEqual(error.localizedDescription, unreadable.localizedDescription)
+    }
+    XCTAssertEqual(checks, 1)
+  }
+
   func testNewPendingAndDamagedStartupStates() throws {
     let model = InstallerModel()
     model.beginLaunch(recovery: false)
@@ -472,9 +505,11 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertTrue(model.accountOptional)
     XCTAssertFalse(model.accountAlreadyStarted)
     model.beginLaunch(recovery: true)
-    let pending = try InstallerModel.checkExistingSetup(
+    let (_, pending) = try InstallerModel.checkExistingSetup(
+      accountRequired: { true },
       account: { .init(username: "fixture", unfinished: true) },
-      verifyStartup: { XCTFail("An unfinished account still needs its password") })
+      verifyApproval: { XCTFail("An unfinished account still needs its password") },
+      verifyStage2: { XCTFail("An unfinished account still needs its password") })
     model.showCheckedSetup(pending)
     XCTAssertEqual(model.stage, .account)
     XCTAssertTrue(model.accountNeedsAuthorization)
@@ -482,8 +517,10 @@ final class InstallerViewStateTests: XCTestCase {
     model.beginLaunch(recovery: true)
     XCTAssertThrowsError(
       try InstallerModel.checkExistingSetup(
+        accountRequired: { true },
         account: { .init(username: "fixture", unfinished: false) },
-        verifyStartup: { throw RecoveryFailure(message: "Missing startup files") }))
+        verifyApproval: {},
+        verifyStage2: { throw RecoveryFailure(message: "Missing startup files") }))
     model.showRepair()
     XCTAssertEqual(model.stage, .welcome)
     XCTAssertFalse(model.restoredStartup)

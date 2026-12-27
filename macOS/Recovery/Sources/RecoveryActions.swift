@@ -1057,10 +1057,14 @@ enum RecoveryActions {
     return try RecoveryStartupPolicy(report: report, group: groupUUID)
   }
 
-  /// The Stage 2 a restart will boot. The distribution may have updated it
-  /// since setup; that is logged, not refused (RecoveryStage2Check).
   static func checkInstalledStartup() throws {
     _ = try installedPolicy()
+    try checkInstalledStage2()
+  }
+
+  /// The Stage 2 a restart will boot. The distribution may have updated it
+  /// since setup; that is logged, not refused (RecoveryStage2Check).
+  static func checkInstalledStage2() throws {
     let config = try configuration.get()
     let bundled = try asset("raw/boot.bin", manifest: manifest())
     let target = try esp().appendingPathComponent(config.stage2Path)

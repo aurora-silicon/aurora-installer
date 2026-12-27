@@ -125,14 +125,25 @@ final class InstallerModel {
   }
 
   static func checkExistingSetup(
+    accountRequired: () throws -> Bool,
     account: () throws -> RecoveryAccountInstaller.Setup?,
-    verifyStartup: () throws -> Void
-  ) throws -> RecoveryAccountInstaller.Setup? {
-    let record = try account()
-    // Keep an interrupted account reachable. A completed setup also needs
-    // readable startup software before it can offer Restart.
-    if record?.unfinished != true { try verifyStartup() }
-    return record
+    verifyApproval: () throws -> Void,
+    verifyStage2: () throws -> Void
+  ) throws -> (required: Bool, record: RecoveryAccountInstaller.Setup?) {
+    // An interrupted account can resume without opening Repair. Every other
+    // path, including a failed inspection, needs approval before Repair can
+    // remount the volume to install its command.
+    let inspection = Result { () -> (required: Bool, record: RecoveryAccountInstaller.Setup?) in
+      let required = try accountRequired()
+      return (required, required ? try account() : nil)
+    }
+    if case .success(let setup) = inspection, setup.record?.unfinished == true {
+      return setup
+    }
+    try verifyApproval()
+    let setup = try inspection.get()
+    if setup.required { try verifyStage2() }
+    return setup
   }
 
   func showCheckedSetup(_ record: RecoveryAccountInstaller.Setup?) {
@@ -171,13 +182,11 @@ final class InstallerModel {
     stage = .checking
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        let required = try RecoveryActions.accountCreationRequired()
-        let record =
-          required
-          ? try Self.checkExistingSetup(
-            account: { try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) },
-            verifyStartup: RecoveryActions.checkInstalledStartup) : nil
-        if !required { _ = try RecoveryActions.installedPolicy() }
+        let (required, record) = try Self.checkExistingSetup(
+          accountRequired: RecoveryActions.accountCreationRequired,
+          account: { try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) },
+          verifyApproval: { _ = try RecoveryActions.installedPolicy() },
+          verifyStage2: RecoveryActions.checkInstalledStage2)
         DispatchQueue.main.async {
           self.checkingAccount = false
           if required { self.showCheckedSetup(record) } else { self.showRepair() }
