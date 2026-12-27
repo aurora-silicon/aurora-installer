@@ -58,6 +58,8 @@ struct RecoveryHandoffView: View {
     return PlainLanguage.recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
   }
 
+  private var finishingAccount: Bool { session?.recoveryAccount?.record != nil }
+
   private var handoffWarning: String? {
     if case .awaitingRecovery(let handoff) = session?.phase {
       return handoff.warning
@@ -102,11 +104,13 @@ struct RecoveryHandoffView: View {
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
     static let reinstallNote =
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
-    static func steps(pick name: String) -> [String] {
+    static func steps(pick name: String, finishingAccount: Bool = false) -> [String] {
       [
         "Shut down with the button below.",
         "Hold the power button, don’t just press it, until you see “Loading startup options”.",
-        "Pick \(name), then Finish Installation, and sign in.",
+        finishingAccount
+          ? "Pick \(name), then Finish Installation. Enter your recovery password twice and click Continue."
+          : "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
     /// Holding the power button, the step people miss: drawn stronger.
@@ -172,9 +176,11 @@ struct RecoveryHandoffView: View {
         .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
       if !showingShutdownConfirmation {
         // Return brings the dialog back; the dialog guards the shutdown.
-        Button(PlainLanguage.recoveryShutDown) { presentDialog() }
-          .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
-          .focused($shutDownButtonFocused)
+        Button(finishingAccount ? "Finish the recovery user…" : PlainLanguage.recoveryShutDown) {
+          presentDialog()
+        }
+        .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
+        .focused($shutDownButtonFocused)
       }
     }
     .overlay(alignment: .bottom) {
@@ -250,15 +256,16 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      Text(Copy.title)
-        .font(Font.largeTitle.weight(.bold))
+    let steps = Copy.steps(pick: pickName, finishingAccount: finishingAccount)
+    return VStack(alignment: .leading, spacing: Space.s) {
+      Text(finishingAccount ? "Your recovery user isn’t finished yet" : Copy.title)
+        .font((finishingAccount ? Font.title2 : Font.largeTitle).weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
       if let warning = handoffWarning {
         CautionCallout(text: warning)
       }
-      ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
+      ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
         HStack(alignment: .top, spacing: Space.m) {
           Text("\(index + 1)")
             .font(.system(size: 12, weight: .bold, design: .rounded))

@@ -303,7 +303,7 @@
         recoveryAccountTargets = recoveryAccountTargets.filter { $0.value.1 > Date() }
         recoveryAccountTargets[id] = (completed, Date().addingTimeInterval(1800))
         let record = try await Task.detached {
-          try RecoveryAccountInstaller.inspect(completed.target)
+          try RecoveryAccountInstaller.unfinishedAccount(completed.target)
         }.value
         return RecoveryAccountReply(ticket: id, target: completed.target, record: record)
       }

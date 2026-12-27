@@ -1109,7 +1109,15 @@ enum RecoveryActions {
     // Startup Disk can leave a matching APFS credential before ownership is
     // granted. Reconcile that proven credential before sending the user back.
     // With no credential yet, finalize leaves the prepared account unchanged.
-    return try RecoveryAccountInstaller.finalize(target, password: password)
+    let account = try RecoveryAccountInstaller.finalize(target, password: password)
+    if account.phase != "finalized" {
+      try RecoveryAccountRestart.resume(phase: account.phase, receipt: installed()) { updated in
+        try RecoveryFileTransaction.write(
+          JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys]),
+          to: receipt)
+      }
+    }
+    return account
   }
 }
 

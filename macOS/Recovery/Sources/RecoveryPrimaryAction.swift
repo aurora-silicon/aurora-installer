@@ -38,6 +38,7 @@ struct RecoveryPrimaryAction: Equatable {
     var restartingWithoutAccount = false
     var restartingCompletedSetup = false
     var accountAlreadyStarted = false
+    var accountNeedsAuthorization = false
     var accountFormValid = false
     var offersAccount = false
   }
@@ -70,7 +71,8 @@ struct RecoveryPrimaryAction: Equatable {
         isEnabled: wait == nil && inputs.accountFormValid, wait: wait)
     case .complete:
       return RecoveryPrimaryAction(
-        title: inputs.offersAccount ? "Create Recovery Account" : "Restart",
+        title: inputs.accountNeedsAuthorization
+          ? "Open Startup Disk…" : inputs.offersAccount ? "Create Recovery Account" : "Restart",
         isEnabled: wait == nil, wait: wait)
     }
   }

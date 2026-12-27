@@ -388,6 +388,23 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertTrue(action.spinner.isHidden)
   }
 
+  func testStartupDiskAndSignInAreSeparateSteps() throws {
+    let model = InstallerModel()
+    let (_, controller) = show(model)
+    model.accountAlreadyStarted = true
+    model.accountNeedsAuthorization = true
+    model.stage = .complete
+    XCTAssertEqual(try primary(controller).button.title, "Open Startup Disk…")
+    XCTAssertTrue(labels(in: controller.view).contains { $0.contains("Check Recovery User") })
+    model.stage = .account
+    XCTAssertEqual(try primary(controller).button.title, "Continue")
+    XCTAssertFalse(try primary(controller).button.isEnabled)
+    model.accountNeedsAuthorization = false
+    model.stage = .complete
+    XCTAssertTrue(labels(in: controller.view).contains("Check recovery sign-in"))
+    XCTAssertEqual(try primary(controller).button.title, "Restart")
+  }
+
   func testAccountFormExplainsADisabledCreateAccount() throws {
     let model = InstallerModel()
     let (_, controller) = show(model)

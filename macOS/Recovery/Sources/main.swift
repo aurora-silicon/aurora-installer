@@ -88,7 +88,7 @@ final class InstallerModel {
       && (try? RecoveryAccountInstaller.validatePassword(Data(accountPassword.utf8))) != nil
   }
 
-  private func showAccountStep(_ record: RecoveryAccountRecord?, required: Bool = true) {
+  private func showAccountStep(_ record: RecoveryAccountInstaller.Setup?, required: Bool = true) {
     accountUsername = record?.username ?? ""
     accountAlreadyStarted = record != nil
     accountPassword = ""
@@ -96,7 +96,7 @@ final class InstallerModel {
     // Not started yet: finish without it unless the person asks for it. An
     // account that was started resumes directly.
     accountOptional = required && record == nil
-    accountNeedsAuthorization = required && record != nil && record?.phase != "finalized"
+    accountNeedsAuthorization = required && record?.unfinished == true
     stage = accountNeedsAuthorization ? .account : .complete
   }
 
@@ -117,7 +117,8 @@ final class InstallerModel {
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         let required = try RecoveryActions.accountCreationRequired()
-        let record = required ? try RecoveryActions.recoveryAccount() : nil
+        let record =
+          required ? try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) : nil
         DispatchQueue.main.async {
           self.checkingAccount = false
           if required { self.showAccountStep(record) }
@@ -401,7 +402,8 @@ final class InstallerModel {
       do {
         try RecoveryActions.cli(["recover"])
         let required = try RecoveryActions.accountCreationRequired()
-        let account = required ? try RecoveryActions.recoveryAccount() : nil
+        let account =
+          required ? try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget()) : nil
         DispatchQueue.main.async {
           self.progress = 1
           self.operations = ["Startup software restored and verified"]
@@ -452,7 +454,7 @@ final class InstallerModel {
               self.operations.append(operation)
             }
           }
-          let account = try RecoveryActions.recoveryAccount()
+          let account = try RecoveryAccountInstaller.setup(RecoveryActions.accountTarget())
           RecoveryTiming.shared.begin("wait_for_restart")
           RecoveryActions.saveTiming()
           DispatchQueue.main.async { self.showAccountStep(account) }
@@ -588,7 +590,7 @@ final class InstallerModel {
     if RecoveryActions.isPreview {
       previewNotice = (
         "Choose your startup disk",
-        "In Recovery, this opens Startup Disk. Select \(DestinationVolume.name), click Restart, and authorize your recovery account when asked."
+        "Select \(DestinationVolume.name) in Startup Disk, click Restart, then Authorize Users. Return to the installer to finish recovery account setup."
       )
       return
     }

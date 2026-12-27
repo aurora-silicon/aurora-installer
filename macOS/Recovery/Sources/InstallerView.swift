@@ -216,7 +216,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     case .installing:
       return model.recoveryInterface ? "Restoring startup software" : "Finishing up"
     case .account:
-      return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
+      return model.accountAlreadyStarted ? "Finish the recovery user" : "Create a recovery account"
     case .complete: return doneTitle
     }
   }
@@ -233,6 +233,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       restartingWithoutAccount: model.restartingWithoutAccount,
       restartingCompletedSetup: model.restartingCompletedSetup,
       accountAlreadyStarted: model.accountAlreadyStarted,
+      accountNeedsAuthorization: model.accountNeedsAuthorization,
       accountFormValid: model.canCreateAccount, offersAccount: offersAccount)
   }
 
@@ -390,7 +391,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
     let message =
       model.accountAlreadyStarted
-      ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
+      ? "Enter your recovery password twice and click Continue to finish setup. Your Linux login is separate."
       : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
     let intro = lede(message)
     stack.addArrangedSubview(intro)
@@ -436,6 +437,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   private var doneTitle: String {
     if model.accountNeedsAuthorization { return "Authorize recovery account" }
+    if model.accountAlreadyStarted { return "Check recovery sign-in" }
     if updating { return "Update complete" }
     return model.recoveryInterface ? "Recovery complete" : "You’re all set."
   }
@@ -476,8 +478,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let message: String
     if model.accountNeedsAuthorization {
       message =
-        systemName + " is ready for authorization. Select “" + DestinationVolume.name
-        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created."
+        "Select “" + DestinationVolume.name
+        + "”, click Restart, then Authorize Users. Use both your macOS and recovery accounts. "
+        + "Return here and enter your recovery password again. If the Mac restarts, open Options once more to finish in Aurora Installer. If you can’t get back, use Check Recovery User in the macOS installer. Keep macOS."
+    } else if model.accountAlreadyStarted {
+      message =
+        "Your recovery account is saved. Keep macOS. Shut down, hold the power button until startup options appear, then choose Options. Check that your recovery user appears and that its password opens Utilities."
     } else if updating || model.recoveryInterface {
       message =
         "The startup software for “" + DestinationVolume.name
