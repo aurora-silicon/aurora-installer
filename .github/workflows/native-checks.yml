@@ -197,10 +197,15 @@ jobs:
           expected_logos = sorted(p.name for p in (source / 'DistributionLogos').glob('*.png'))
           bundled_logos = sorted(p.name for p in (bundled / 'DistributionLogos').glob('*.png'))
           assert bundled_logos == expected_logos and bundled_logos, (bundled_logos, expected_logos)
-          expected_i18n = sorted(p.name for p in (source / 'AuroraI18n').glob('*.json'))
-          bundled_i18n = sorted(p.name for p in (bundled / 'AuroraI18n').glob('*.json'))
+          # The base branch runs this check against the PR merge tree.
+          # Require one catalog directory and the same 40 files in the app.
+          choices = ('AuroraI18n', 'OmarchyI18n')
+          catalog, = [name for name in choices if (source / name).is_dir()]
+          assert [name for name in choices if (bundled / name).is_dir()] == [catalog]
+          expected_i18n = sorted(p.name for p in (source / catalog).glob('*.json'))
+          bundled_i18n = sorted(p.name for p in (bundled / catalog).glob('*.json'))
           assert bundled_i18n == expected_i18n and len(bundled_i18n) == 40, (len(bundled_i18n), len(expected_i18n))
-          en = json.loads((bundled / 'AuroraI18n/en.json').read_text())
+          en = json.loads((bundled / catalog / 'en.json').read_text())
           assert 'greeter.tagline' in en and 'progress.tipLine' in en
           expected_flavour = sorted(p.name for p in (source / 'Flavours/Omarchy').iterdir())
           bundled_flavour = sorted(p.name for p in (bundled / 'Flavours/Omarchy').iterdir())
