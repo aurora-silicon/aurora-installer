@@ -821,15 +821,17 @@
         platform.storageKitDaemonPIDs = { pids.current }
         platform.resizeWatchdog = APFSResizeWatchdogConfig(
           pollInterval: 0.01, gracePeriod: 0.05, now: { clock.current })
-        platform.inspectContainerSize =
-          inspectReturnsSize
-          ? { source in
+        if inspectReturnsSize {
+          platform.inspectContainerSize = { source in
             APFSContainerSizeCheck(
               partitionIdentifier: source.identifier,
               partitionBytes: source.size,
               containerBytes: source.size,
               freeBytes: 100_000_000_000)
-          } : { _ in nil }
+          }
+        } else {
+          platform.inspectContainerSize = { _ in nil }
+        }
         platform.monitoredResizeCommand = { _, onLine, _, _, shouldAbort in
           XCTAssertFalse(shouldAbort())
           onLine("Shrinking APFS Container")
