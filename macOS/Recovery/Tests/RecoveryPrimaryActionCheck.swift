@@ -17,6 +17,7 @@
     welcome.recoveryInterface = true
     precondition(resolve(welcome) == .init(title: "Restore", isEnabled: false, wait: .verifying))
     precondition(RecoveryPrimaryAction.resolve(Inputs(stage: .installing)) == nil)
+    precondition(RecoveryPrimaryAction.resolve(Inputs(stage: .checking)) == nil)
     // Continue and Restore also wait while the Recovery tools are prepared.
     welcome = Inputs(stage: .welcome, preparingTools: true)
     precondition(resolve(welcome) == .init(title: "Continue", isEnabled: false, wait: .preparing))

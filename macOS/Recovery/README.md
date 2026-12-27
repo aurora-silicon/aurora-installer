@@ -92,6 +92,8 @@ On M4 and later chips (padded execute-window Mach-O), append `--compress` to `km
 
 ## Checking Recovery metadata
 
+When reopening the installed Recovery app, a staged startup update takes precedence. Otherwise Aurora checks the account before showing the first action. An unfinished user resumes setup. With a completed user and readable startup files, the app offers Restart or **Restore startup software…**. Opening the restore page does not run a restore. Choose Restore on that page to proceed. Only a successful restore in the current session reports **Recovery complete**.
+
 **Keep macOS.** Removing it can lock you out of Recovery. Both removal paths remain disabled pending [installer issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423). See the [whole-disk design](../docs/whole-disk.md) for background.
 
 Use only an existing launcher on the intended startup volume with a Recovery build known to include this command. In that installation’s paired 1TR Terminal, substitute the actual mounted volume name in the following command. If the launcher is missing, the volume is unmounted or the build is uncertain, stop. Do not launch the installer just to add `aura` to your PATH. Installing its launcher can remount the System volume writable.
