@@ -3,6 +3,79 @@
   import AuroraInstallerUXCore
   import SwiftUI
 
+  /// Debug-only invented distributions (no foreign logos) for previewing 4, 6,
+  /// 9 and 12 entries in the F1 chooser without leaking into release builds.
+  enum ChooserPreviewFixtures {
+    static let kestrel = DistributionDescriptor(
+      distribution: AuroraDistribution(id: "kestrel-preview"),
+      title: "Aurora Kestrel",
+      shortTitle: "Kestrel",
+      desktops: [
+        DesktopDescriptor(
+          AuroraDesktop(id: "kestrel-desktop"),
+          title: "Kestrel",
+          blurb: "Single-desktop system",
+          illustration: .panel)
+      ],
+      noticeMarkdown: "Aurora Kestrel is a preview entry for layout review.",
+      availability: .developerOnly)
+
+    static let extraEntries: [DistributionDescriptor] = [
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "solstice-preview"),
+        title: "Aurora Solstice",
+        shortTitle: "Solstice",
+        desktops: [.kde, .gnome, .minimal],
+        noticeMarkdown: "Aurora Solstice is a preview entry for layout review.",
+        availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "northstar-preview"),
+        title: "Aurora Northstar",
+        shortTitle: "Northstar",
+        desktops: [.gnome, .minimal],
+        noticeMarkdown: "Aurora Northstar is a preview entry for layout review.",
+        availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "cascade-preview"),
+        title: "Aurora Cascade",
+        shortTitle: "Cascade",
+        desktops: [.kde, .minimal],
+        noticeMarkdown: "Aurora Cascade is a preview entry for layout review.",
+        availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "boreal-preview"),
+        title: "Aurora Boreal",
+        shortTitle: "Boreal",
+        desktops: [.kde, .gnome, .minimal],
+        noticeMarkdown: "Aurora Boreal is a preview entry for layout review.",
+        availability: .developerOnly),
+      kestrel,
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "tundra-preview"),
+        title: "Aurora Tundra",
+        shortTitle: "Tundra",
+        desktops: [.gnome],
+        noticeMarkdown: "Aurora Tundra is a preview entry for layout review.",
+        availability: .developerOnly),
+    ]
+
+    /// Four total entries (3 installable + Omarchy link).
+    static var fourEntries: [DistributionDescriptor] {
+      Array(InstallerFlavour.aurora.offered(from: DistributionRegistry.installable).prefix(3))
+    }
+
+    /// Nine total entries (5 installable + 3 invented + Omarchy link).
+    static var nineEntries: [DistributionDescriptor] {
+      InstallerFlavour.aurora.offered(from: DistributionRegistry.installable)
+        + Array(extraEntries.prefix(3))
+    }
+
+    /// Twelve total entries (5 installable + 6 invented + Omarchy link).
+    static var twelveEntries: [DistributionDescriptor] {
+      InstallerFlavour.aurora.offered(from: DistributionRegistry.installable) + extraEntries
+    }
+  }
+
   /// Component render fixtures only. This view creates no installer environment,
   /// credentials, helper connection, downloads or disk operations.
   struct InstallerVisualPreview: View {
@@ -37,6 +110,10 @@
           AuroraWelcomeView(
             selection: .constant(AuroraInstallationSelection()), device: .simulation, onContinue: {}
           )
+        } else if screen == "chooser-12" {
+          AuroraWelcomeView(
+            selection: .constant(AuroraInstallationSelection()), device: .simulation,
+            distributions: ChooserPreviewFixtures.twelveEntries, onContinue: {})
         } else if screen == "recovery" {
           RecoveryHandoffView(volumeName: "Aurora Fedora Remix", device: .simulation)
         } else if screen.hasPrefix("allocation") || screen == "prefetch" {

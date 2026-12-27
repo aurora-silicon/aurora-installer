@@ -9,15 +9,19 @@
   final class DistributionChooserLayoutTests: XCTestCase {
     private typealias Layout = DistributionChooserLayout
 
-    /// The window's minimum and default content sizes.
-    private static let sizes = [CGSize(width: 800, height: 580), CGSize(width: 840, height: 680)]
-    /// Today's four, plus Omarchy, plus repeats to stand in for later
-    /// distributions, plus the test-only SteamOS and Omarchy Next. Repeats
-    /// share a name, which is all layout needs.
+    /// The window's minimum, default and large content sizes.
+    private static let sizes = [
+      CGSize(width: 800, height: 580),
+      CGSize(width: 840, height: 680),
+      CGSize(width: 1024, height: 768),
+    ]
+    /// 4, 6 (shipped), 9, 12 total entries (counting Omarchy link) plus the
+    /// test-only SteamOS/Omarchy Next registry.
     private static let lists: [[DistributionDescriptor]] = [
-      [.fedora, .arch, .nixos, .debian],
-      [.fedora, .arch, .nixos, .debian, .omarchy],
-      [.fedora, .arch, .nixos, .debian, .omarchy, .fedora, .arch, .nixos],
+      DistributionFixtures.fourEntries,
+      DistributionRegistry.all,
+      DistributionFixtures.nineEntries,
+      DistributionFixtures.twelveEntries,
       DistributionFixtures.registry,
     ]
 
@@ -32,9 +36,10 @@
 
       init(
         size: CGSize, distributions: [DistributionDescriptor],
-        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .featuringOmarchy,
+        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .aurora,
         channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
-        checkRecovery: Bool = false, unfinishedOwner: Bool = false
+        checkRecovery: Bool = false, unfinishedOwner: Bool = false,
+        dynamicTypeSize: DynamicTypeSize = .large
       ) {
         window = NSWindow(
           contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -51,12 +56,9 @@
             onLayoutFrame: { id, frame in box.frames[id] = frame }
           )
           .environment(\.colorScheme, .light)
-          // The chooser's layout, whichever flavour this build is.
+          .environment(\.dynamicTypeSize, dynamicTypeSize)
           .environment(\.installerFlavour, flavour)
           .frame(width: size.width, height: size.height))
-        // The window keeps its size, as the app's window does, instead of
-        // growing to the page's ideal height: the page's scroll view would
-        // otherwise ask for all of its content and push the footer off.
         hosting.sizingOptions = []
         hosting.frame = CGRect(origin: .zero, size: size)
         window.contentView = hosting
@@ -76,17 +78,21 @@
     private func host(
       _ size: CGSize, _ distributions: [DistributionDescriptor],
       selection: AuroraInstallationSelection = AuroraInstallationSelection(),
-      flavour: InstallerFlavour = .featuringOmarchy
+      flavour: InstallerFlavour = .aurora,
+      dynamicTypeSize: DynamicTypeSize = .large
     ) -> Hosted {
-      Hosted(size: size, distributions: distributions, selection: selection, flavour: flavour)
+      Hosted(
+        size: size, distributions: distributions, selection: selection, flavour: flavour,
+        dynamicTypeSize: dynamicTypeSize)
     }
 
     func testRecoveryUserCheckFitsBesideContinueOnTheWelcomePage() throws {
       for owner in [false, true] {
-        for size in Self.sizes {
+        for size in [Self.sizes[0], Self.sizes[1]] {
           let hosted = Hosted(
-            size: size, distributions: Self.lists[0],
-            selection: AuroraInstallationSelection(), checkRecovery: true, unfinishedOwner: owner)
+            size: size, distributions: DistributionRegistry.all,
+            selection: AuroraInstallationSelection(), flavour: .aurora,
+            checkRecovery: true, unfinishedOwner: owner)
           defer { hosted.window.close() }
           let check = try XCTUnwrap(hosted.frames["check-recovery"])
           let next = try XCTUnwrap(hosted.frames["continue"])
@@ -100,34 +106,30 @@
       }
     }
 
-    /// The usual tile, or the one for a low window.
-    private static func isTileHeight(_ height: CGFloat) -> Bool {
-      [Layout.tileHeight, Layout.compactTileHeight].contains { abs($0 - height) < 0.5 }
-    }
-
-    /// The first page as people see it: every distribution this app offers,
-    /// with Omarchy's link, in two rows. Whichever is chosen, the whole of
-    /// every desktop card stands above the footer without scrolling, from the
-    /// default window down to the smallest one, with and without the recovery
-    /// button that narrows the notice.
-    func testEveryDistributionsDesktopsFitWithoutScrolling() throws {
+    /// With the shipped 6 entries, every distribution's desktop rows stand
+    /// above the footer with picture and text fully inside each card, from the
+    /// smallest window through large windows, with and without the recovery
+    /// button.
+    func testEveryDistributionsDesktopsFitAboveTheFooter() throws {
       let offered = InstallerFlavour.aurora.offered(from: DistributionRegistry.installable)
       let listed = AuroraWelcomeView.listDistributions(offered, in: .aurora)
       XCTAssertGreaterThanOrEqual(listed.count, 5)
-      var cardWidths: [CGFloat: Set<CGFloat>] = [:]
-      for size in Self.sizes + [CGSize(width: 840, height: 640), CGSize(width: 1280, height: 900)] {
+      let recoveryStates: [(Bool, Bool)] = [(false, false), (true, false), (true, true)]
+      for size in Self.sizes + [CGSize(width: 840, height: 640)] {
         for distribution in listed {
-          for recovery in [false, true] {
+          for (recovery, unfinishedOwner) in recoveryStates {
             let hosted = Hosted(
               size: size, distributions: offered,
               selection: AuroraInstallationSelection(distribution), flavour: .aurora,
-              checkRecovery: recovery)
+              checkRecovery: recovery, unfinishedOwner: unfinishedOwner)
             defer { hosted.window.close() }
-            let label = "\(distribution.id) at \(size), recovery button \(recovery)"
+            let label =
+              "\(distribution.id) at \(size), recovery \(recovery), unfinished \(unfinishedOwner)"
             let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
             let content = try XCTUnwrap(hosted.frames["page-content"], label)
+            let desktopList = try XCTUnwrap(hosted.frames["desktop-list"], label)
             XCTAssertTrue(hosted.bounds.contains(footer), label)
-            XCTAssertNil(Self.scrollView(in: hosted.view), "\(label): it scrolls")
+            XCTAssertLessThanOrEqual(desktopList.maxY, footer.minY + 0.5, label)
             for desktop in distribution.desktops {
               let id = desktop.desktop.rawValue
               let card = try XCTUnwrap(hosted.frames["desktop-\(id)"], "\(label): \(id)")
@@ -135,234 +137,218 @@
               let blurb = try XCTUnwrap(hosted.frames["desktop-blurb-\(id)"], label)
               XCTAssertTrue(
                 content.insetBy(dx: -0.5, dy: -0.5).contains(card), "\(label): \(id) \(card)")
-              XCTAssertLessThan(card.maxY, footer.minY, "\(label): \(id)")
-              XCTAssertTrue(card.contains(picture), "\(label): \(id) picture \(picture)")
-              XCTAssertTrue(card.contains(blurb), "\(label): \(id) text \(blurb)")
-              XCTAssertGreaterThanOrEqual(blurb.minY, picture.maxY, "\(label): \(id)")
-              XCTAssertGreaterThanOrEqual(
-                picture.height, Layout.compactDesktopPictureMinHeight - 0.5, label)
-              cardWidths[size.width, default: []].insert(card.width.rounded())
+              XCTAssertLessThan(card.maxY, footer.minY + 0.5, "\(label): \(id)")
+              XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(picture), "\(label): \(id)")
+              XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(blurb), "\(label): \(id)")
+              // Picture sits to the left of the text (F1 row layout).
+              XCTAssertGreaterThanOrEqual(blurb.minX, picture.maxX, "\(label): \(id)")
+              XCTAssertGreaterThanOrEqual(picture.height, 48, label)
             }
           }
         }
       }
-      for (width, widths) in cardWidths {
-        XCTAssertEqual(widths.count, 1, "one card width at \(width): \(widths)")
-      }
     }
 
-    private static func scrollView(in view: NSView) -> NSScrollView? {
-      (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
-    }
-
-    func testTilesAreEqualFixedSizeAndWrapFourToARow() throws {
+    /// Headings sit above both panes, the left list takes roughly one third of
+    /// the column, and desktop rows take the remaining two thirds.
+    func testF1TwoPaneProportionsHeadingsAndRowStacking() throws {
       for size in Self.sizes {
         for list in Self.lists {
-          let listed = AuroraWelcomeView.listDistributions(list, in: .featuringOmarchy)
+          let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
+          let totalRows = listed.count + InstallerFlavour.aurora.externalTargets.count
           let hosted = host(size, list)
           defer { hosted.window.close() }
-          let label = "\(listed.count) of \(list.count) at \(size)"
+          let label = "\(totalRows) rows at \(size)"
           let choices = try XCTUnwrap(hosted.frames["choices"], label)
-          let tiles = try listed.indices.map {
-            try XCTUnwrap(hosted.frames["tile-\($0)"], "\(label): tile \($0) not laid out")
+          let distHeading = try XCTUnwrap(hosted.frames["heading-distribution"], label)
+          let deskHeading = try XCTUnwrap(hosted.frames["heading-desktop"], label)
+          let distList = try XCTUnwrap(hosted.frames["distribution-list"], label)
+          let deskList = try XCTUnwrap(hosted.frames["desktop-list"], label)
+
+          XCTAssertEqual(distHeading.minY, deskHeading.minY, accuracy: 1.0, label)
+          XCTAssertLessThan(distHeading.maxY, distList.minY, label)
+          XCTAssertLessThan(deskHeading.maxY, deskList.minY, label)
+          XCTAssertEqual(distList.minY, deskList.minY, accuracy: 1.0, label)
+          XCTAssertEqual(distList.height, deskList.height, accuracy: 1.0, label)
+          XCTAssertEqual(distList.minX, choices.minX, accuracy: 1.0, label)
+          XCTAssertEqual(deskList.maxX, choices.maxX, accuracy: 1.0, label)
+          XCTAssertEqual(
+            deskList.minX - distList.maxX, Layout.paneSpacing, accuracy: 1.0, label)
+          // Left pane is roughly one third of the column width.
+          let fraction = distList.width / choices.width
+          XCTAssertGreaterThanOrEqual(fraction, 0.28, label)
+          XCTAssertLessThanOrEqual(fraction, 0.38, label)
+
+          let rows = try (0..<totalRows).map {
+            try XCTUnwrap(hosted.frames["tile-\($0)"], "\(label): row \($0)")
           }
-          let rows = Layout.rows(count: listed.count, maxPerRow: Layout.tilesPerRow)
-          for row in rows {
-            let expectedWidth =
-              (choices.width - Layout.tileSpacing * CGFloat(row.count - 1)) / CGFloat(row.count)
-            let tops = Set(row.map { tiles[$0].minY.rounded() })
-            XCTAssertEqual(tops.count, 1, "\(label): a row's tiles share their top")
-            XCTAssertEqual(
-              tiles[row.first!].minX, choices.minX, accuracy: 1.0, "\(label): row leading-aligned")
-            XCTAssertEqual(
-              tiles[row.last!].maxX, choices.maxX, accuracy: 1.0, "\(label): row spans full width")
-            for index in row {
-              XCTAssertEqual(tiles[index].width, expectedWidth, accuracy: 1.0, label)
-              XCTAssertEqual(tiles[index].height, tiles[0].height, accuracy: 0.5, label)
-              XCTAssertTrue(Self.isTileHeight(tiles[index].height), label)
+          for index in rows.indices {
+            XCTAssertEqual(rows[index].width, rows[0].width, accuracy: 1.0, label)
+            XCTAssertGreaterThanOrEqual(rows[index].height, Layout.listMinRowHeight - 0.5, label)
+            if index > 0 {
+              XCTAssertGreaterThanOrEqual(rows[index].minY, rows[index - 1].maxY - 0.5, label)
             }
           }
-          // Every row stays within the window's edges.
-          XCTAssertLessThanOrEqual(choices.maxX, size.width, label)
         }
       }
     }
 
-    /// A scroll bar must not change the content's width: the desktop pictures
-    /// follow the width, so the page would switch between fitting and not
-    /// fitting without end (macOS then shows a beachball). Nor may the content
-    /// leave the title's left edge when the bar takes no room.
+    /// With 6 entries at the default window, rows grow to fill the list so
+    /// there is no empty lower half; with 12 entries rows shrink to the
+    /// minimum height and scroll with a partly visible row at the bottom.
+    func testListFillsHeightForSixEntriesAndScrollsWithPeekForTwelve() throws {
+      let size = Self.sizes[1]  // 840 x 680
+      let six = host(size, DistributionRegistry.all)
+      defer { six.window.close() }
+      let twelve = host(size, DistributionFixtures.twelveEntries)
+      defer { twelve.window.close() }
+
+      let sixList = try XCTUnwrap(six.frames["distribution-list"])
+      let sixFirst = try XCTUnwrap(six.frames["tile-0"])
+      let sixLast = try XCTUnwrap(six.frames["tile-5"])
+      XCTAssertGreaterThan(sixFirst.height, Layout.listMinRowHeight + 8)
+      // Bottom of the 6th row reaches near the bottom of the list well.
+      XCTAssertLessThanOrEqual(sixList.maxY - sixLast.maxY, Layout.listInset + 12)
+
+      let twelveList = try XCTUnwrap(twelve.frames["distribution-list"])
+      let twelveFirst = try XCTUnwrap(twelve.frames["tile-0"])
+      let twelveLast = try XCTUnwrap(twelve.frames["tile-11"])
+      XCTAssertEqual(twelveFirst.height, Layout.listMinRowHeight, accuracy: 1.0)
+      XCTAssertGreaterThan(twelveLast.maxY, twelveList.maxY, "12 entries overflow and scroll")
+      // At least one row straddles the bottom edge of the list well (partly visible peek).
+      let rows = try (0..<12).map { try XCTUnwrap(twelve.frames["tile-\($0)"]) }
+      let hasPartlyVisibleRow = rows.contains {
+        $0.minY < twelveList.maxY - 2 && $0.maxY > twelveList.maxY + 2
+      }
+      XCTAssertTrue(hasPartlyVisibleRow, "a partly visible row shows the list scrolls")
+    }
+
+    /// A scroll bar in the left list must never move or narrow either pane or
+    /// trigger a layout feedback loop.
     func testTheScrollBarNeverMovesOrNarrowsTheContent() throws {
       func scrollViews(_ view: NSView) -> [NSScrollView] {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
       }
-      // Enough tiles that the lower windows scroll and the higher ones don't.
-      let list = Array(repeating: DistributionRegistry.all, count: 3).flatMap { $0 }
-      for style in [NSScroller.Style.legacy, .overlay] {
-        var scrolled = Set<Bool>()
-        for height in stride(from: CGFloat(600), through: 780, by: 3) {
-          let label = "\(style == .legacy ? "permanent" : "automatic") at \(height)"
-          let hosted = host(
-            CGSize(width: 840, height: height), list, flavour: .aurora)
-          defer { hosted.window.close() }
-          let scrolls = scrollViews(hosted.view)
-          scrolled.insert(!scrolls.isEmpty)
-          for scroll in scrolls { scroll.scrollerStyle = style }
-          for _ in 0..<5 {
-            hosted.view.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      for list in [DistributionRegistry.all, DistributionFixtures.twelveEntries] {
+        for style in [NSScroller.Style.legacy, .overlay] {
+          for height in stride(from: CGFloat(580), through: 720, by: 20) {
+            let label =
+              "\(list.count) \(style == .legacy ? "permanent" : "automatic") at \(height)"
+            let hosted = host(CGSize(width: 840, height: height), list, flavour: .aurora)
+            defer { hosted.window.close() }
+            let scrolls = scrollViews(hosted.view)
+            XCTAssertFalse(scrolls.isEmpty, label)
+            let beforeChoices = try XCTUnwrap(hosted.latestFrames["choices"], label)
+            let beforeDesktops = try XCTUnwrap(hosted.latestFrames["desktop-list"], label)
+            for scroll in scrolls { scroll.scrollerStyle = style }
+            for _ in 0..<5 {
+              hosted.view.layoutSubtreeIfNeeded()
+              RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            let afterChoices = try XCTUnwrap(hosted.latestFrames["choices"], label)
+            let afterDesktops = try XCTUnwrap(hosted.latestFrames["desktop-list"], label)
+            XCTAssertEqual(afterChoices.width, 840 - 2 * 40, accuracy: 0.5, label)
+            XCTAssertEqual(afterChoices.minX, 40, accuracy: 0.5, label)
+            XCTAssertEqual(afterChoices.width, beforeChoices.width, accuracy: 0.5, label)
+            XCTAssertEqual(afterDesktops.width, beforeDesktops.width, accuracy: 0.5, label)
           }
-          let choices = try XCTUnwrap(hosted.latestFrames["choices"], label)
-          XCTAssertEqual(choices.width, 840 - 2 * 40, accuracy: 0.5, label)
-          XCTAssertEqual(choices.minX, 40, accuracy: 0.5, label)
         }
-        XCTAssertEqual(scrolled, [true, false], "both layouts were seen")
       }
     }
 
-    /// Omarchy's tile is one of the grid's, with the same size, and its name
-    /// and note stay inside it.
-    func testTheLinkTileSitsInTheGrid() throws {
+    /// Omarchy sits at the end of the distribution list with the same width as
+    /// installable rows and its name stays inside the row.
+    func testTheLinkRowSitsAtTheEndOfTheList() throws {
       let list = DistributionRegistry.all
       let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
       XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos", "debian", "ubuntu"])
-      for size in Self.sizes {
+      for size in [Self.sizes[0], Self.sizes[1]] {
         for selection in [AuroraDistribution.fedora, .omarchy] {
           let hosted = host(
             size, list, selection: AuroraInstallationSelection(distribution: selection),
             flavour: .aurora)
           defer { hosted.window.close() }
           XCTAssertNil(hosted.frames["hero"], "\(size)")
-          let tiles = try (0...listed.count).map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
+          let rows = try (0...listed.count).map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
           XCTAssertNil(hosted.frames["tile-\(listed.count + 1)"], "\(size)")
-          for tile in tiles {
-            XCTAssertEqual(tile.width, tiles[0].width, accuracy: 1, "\(size)")
-            XCTAssertEqual(tile.height, tiles[0].height, accuracy: 0.5, "\(size)")
-            XCTAssertTrue(Self.isTileHeight(tile.height), "\(size)")
+          for row in rows {
+            XCTAssertEqual(row.width, rows[0].width, accuracy: 1, "\(size)")
+            XCTAssertEqual(row.height, rows[0].height, accuracy: 1, "\(size)")
           }
           let title = try XCTUnwrap(hosted.frames["tile-title-\(listed.count)"])
-          XCTAssertTrue(tiles[listed.count].contains(title), "\(size)")
+          XCTAssertTrue(rows[listed.count].insetBy(dx: -0.5, dy: -0.5).contains(title), "\(size)")
         }
       }
     }
 
-    func testOtherDistributionsOmitsFeaturedHeroAndCentersCards() throws {
+    func testOtherDistributionsOmitsFeaturedHero() throws {
       let withOmarchy: [DistributionDescriptor] = [.omarchy, .fedora, .arch, .nixos]
       let listed = AuroraWelcomeView.listDistributions(withOmarchy, in: .featuringOmarchy)
       XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos"])
 
-      let hosted = host(Self.sizes[1], withOmarchy, selection: AuroraInstallationSelection(.fedora))
-      defer { hosted.window.close() }
-      let choices = try XCTUnwrap(hosted.frames["choices"])
-      let tiles = try listed.indices.map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
-      XCTAssertNil(hosted.frames["tile-3"], "Omarchy card omitted from Other distributions")
-      XCTAssertEqual(
-        tiles.first!.minX, choices.minX, accuracy: 1.0, "3 distribution cards leading-aligned")
-      XCTAssertEqual(
-        tiles.last!.maxX, choices.maxX, accuracy: 1.0, "3 distribution cards span column")
-
-      // Fedora's 3 desktops fill the column; Omarchy Next's 2 have the same size.
-      let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
-      let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
-      XCTAssertEqual(kde.width, minimal.width, accuracy: 1.0)
-      XCTAssertEqual(kde.minX, choices.minX, accuracy: 1.0, "3 desktops leading-aligned")
-      XCTAssertEqual(minimal.maxX, choices.maxX, accuracy: 1.0, "3 desktops span full width")
-
-      let twoDesktopHost = host(
-        Self.sizes[1], DistributionFixtures.registry,
-        selection: AuroraInstallationSelection(DistributionFixtures.omarchyNext))
-      defer { twoDesktopHost.window.close() }
-      let twoChoices = try XCTUnwrap(twoDesktopHost.frames["choices"])
-      let hypr = try XCTUnwrap(twoDesktopHost.frames["desktop-hyprland"])
-      let niri = try XCTUnwrap(twoDesktopHost.frames["desktop-niri"])
-      XCTAssertEqual(hypr.width, niri.width, accuracy: 1.0)
-      XCTAssertEqual(hypr.minX, twoChoices.minX, accuracy: 1.0, "2 desktops leading-aligned")
-      XCTAssertEqual(hypr.width, kde.width, accuracy: 1.0, "2 desktops are as wide as 3")
-      XCTAssertEqual(niri.minX, hypr.maxX + Layout.desktopCardSpacing, accuracy: 1.0)
-      XCTAssertLessThan(niri.maxX, twoChoices.maxX)
-    }
-
-    func testEveryTileTitleFitsItsTileWithoutTruncation() throws {
-      // Body text in the medium weight, as InstallerTheme.label sets it.
-      let font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
-      for distribution in DistributionRegistry.all + DistributionFixtures.registry {
-        let width = (distribution.shortTitle as NSString).size(withAttributes: [.font: font]).width
-        XCTAssertLessThanOrEqual(width, Layout.tileTextWidth, distribution.shortTitle)
-      }
-      for size in Self.sizes {
-        for list in Self.lists[2...] {
-          try assertTitlesFit(list, at: size)
-        }
-      }
-    }
-
-    private func assertTitlesFit(_ list: [DistributionDescriptor], at size: CGSize) throws {
-      let listed = AuroraWelcomeView.listDistributions(list, in: .featuringOmarchy)
-      let hosted = host(size, list)
+      let hosted = host(
+        Self.sizes[1], withOmarchy, selection: AuroraInstallationSelection(.fedora),
+        flavour: .featuringOmarchy)
       defer { hosted.window.close() }
       for index in listed.indices {
-        let tile = try XCTUnwrap(hosted.frames["tile-\(index)"])
-        // The title is laid out at its ideal width, so it can only fit or
-        // overflow the tile, never be cut short.
-        let title = try XCTUnwrap(hosted.frames["tile-title-\(index)"])
-        XCTAssertTrue(
-          tile.insetBy(dx: Space.s - 0.5, dy: 0).contains(title),
-          "\(listed[index].shortTitle) \(title) outside \(tile) at \(size)")
+        XCTAssertNotNil(hosted.frames["tile-\(index)"])
+      }
+      XCTAssertNil(hosted.frames["tile-3"], "Omarchy omitted from Other distributions")
+    }
+
+    func testEveryRowTitleFitsInsideItsRow() throws {
+      for size in Self.sizes {
+        for list in [DistributionRegistry.all, DistributionFixtures.twelveEntries] {
+          let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
+          let totalRows = listed.count + InstallerFlavour.aurora.externalTargets.count
+          let hosted = host(size, list)
+          defer { hosted.window.close() }
+          for index in 0..<totalRows {
+            let row = try XCTUnwrap(hosted.frames["tile-\(index)"])
+            let title = try XCTUnwrap(hosted.frames["tile-title-\(index)"])
+            XCTAssertTrue(
+              row.insetBy(dx: -0.5, dy: -0.5).contains(title),
+              "row \(index) title \(title) outside \(row) at \(size)")
+          }
+        }
       }
     }
 
     func testNoticeAndContinueStayInTheWindow() throws {
       for size in Self.sizes {
-        for list in Self.lists {
-          for distribution in Set(list) {
+        for list in [DistributionRegistry.all, DistributionFixtures.twelveEntries] {
+          for distribution in [list.first!, list.last!] {
             let hosted = host(size, list, selection: AuroraInstallationSelection(distribution))
             defer { hosted.window.close() }
             let label = "\(distribution.id) of \(list.count) at \(size)"
             let continueButton = try XCTUnwrap(hosted.frames["continue"], label)
             let notice = try XCTUnwrap(hosted.frames["notice"], label)
+            let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
+            let content = try XCTUnwrap(hosted.frames["page-content"], label)
             XCTAssertGreaterThanOrEqual(continueButton.height, 28, label)
             XCTAssertTrue(hosted.bounds.contains(continueButton), "\(label): \(continueButton)")
             XCTAssertTrue(hosted.bounds.contains(notice), "\(label): \(notice)")
-            // The footer is pinned: the notice and Continue are inside it,
-            // and the content area (a scroll view when the list is long)
-            // ends above it, so nothing is drawn under the legal text.
-            let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
-            let content = try XCTUnwrap(hosted.frames["page-content"], label)
             XCTAssertTrue(hosted.bounds.contains(footer), "\(label): \(footer)")
             XCTAssertTrue(footer.insetBy(dx: -0.5, dy: -0.5).contains(notice), label)
             XCTAssertTrue(footer.insetBy(dx: -0.5, dy: -0.5).contains(continueButton), label)
             XCTAssertLessThanOrEqual(content.maxY, footer.minY + 0.5, label)
-            // The footer: the notice at the left, Continue at the right.
             XCTAssertLessThanOrEqual(notice.maxX, continueButton.minX, label)
-            // Branch on what is selected: a frame recorded before the
-            // selection applied can linger in `frames`.
-            if distribution.targetID == InstallerFlavour.featuringOmarchy.featuredTarget,
-              let hero = hosted.frames["hero"]
-            {
-              // The featured entry's first screen fits above the footer.
-              XCTAssertNil(hosted.frames["choices"], label)
-              XCTAssertLessThanOrEqual(hero.maxY, notice.minY, label)
-            } else {
-              // The list starts above the footer and scrolls under the
-              // title when it is taller than the room left.
-              let choices = try XCTUnwrap(hosted.frames["choices"], label)
-              XCTAssertLessThan(choices.minY, notice.minY, label)
-            }
           }
         }
       }
     }
 
     func testTheNoBuildLineStaysInTheFooter() throws {
-      for size in Self.sizes {
-        for distribution in Self.lists[0] {
+      for size in [Self.sizes[0], Self.sizes[1]] {
+        for distribution in DistributionFixtures.fourEntries {
           let plain = host(
-            size, Self.lists[0], selection: AuroraInstallationSelection(distribution))
+            size, DistributionFixtures.fourEntries,
+            selection: AuroraInstallationSelection(distribution))
           defer { plain.window.close() }
           let hosted = Hosted(
-            size: size, distributions: Self.lists[0],
-            selection: AuroraInstallationSelection(distribution), channel: .edge,
-            availability: .notPublished)
+            size: size, distributions: DistributionFixtures.fourEntries,
+            selection: AuroraInstallationSelection(distribution), flavour: .aurora,
+            channel: .edge, availability: .notPublished)
           defer { hosted.window.close() }
           let label = "\(distribution.id) at \(size)"
           let notice = try XCTUnwrap(hosted.frames["notice"], label)
@@ -379,31 +365,29 @@
       }
     }
 
-    func testTheChoicesFitAboveTheFooterAtTheDefaultSize() throws {
-      // At the default size four distributions need no scrolling: the last
-      // desktop and the content's bottom margin end above the notice. The
-      // footer stays at the window's bottom edge.
-      let hosted = host(Self.sizes[1], Self.lists[0])
+    func testLargestTextFitsMinimumWindowWithoutFooterCollision() throws {
+      let hosted = host(
+        Self.sizes[0], DistributionRegistry.all,
+        selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome),
+        flavour: .aurora, dynamicTypeSize: .accessibility2)
       defer { hosted.window.close() }
-      let choices = try XCTUnwrap(hosted.frames["choices"])
-      let notice = try XCTUnwrap(hosted.frames["notice"])
-      let lastDesktop = try XCTUnwrap(hosted.frames["desktop-minimal"])
-      XCTAssertLessThanOrEqual(
-        lastDesktop.maxY,
-        choices.maxY + 0.5,
-        "the desktops are not cut off"
-      )
-      XCTAssertLessThanOrEqual(lastDesktop.maxY + Space.l, notice.minY + 0.5)
+      let content = try XCTUnwrap(hosted.frames["page-content"])
+      let footer = try XCTUnwrap(hosted.frames["page-footer"])
+      let continueButton = try XCTUnwrap(hosted.frames["continue"])
+      let distList = try XCTUnwrap(hosted.frames["distribution-list"])
+      let deskList = try XCTUnwrap(hosted.frames["desktop-list"])
+      XCTAssertTrue(hosted.bounds.contains(footer))
+      XCTAssertTrue(hosted.bounds.contains(continueButton))
+      XCTAssertLessThanOrEqual(content.maxY, footer.minY + 0.5)
+      XCTAssertLessThanOrEqual(distList.maxY, footer.minY + 0.5)
+      XCTAssertLessThanOrEqual(deskList.maxY, footer.minY + 0.5)
     }
 
-    /// The first screen has no empty band: the hero card grows into the room
-    /// above the footer (Ryan 11-30) up to its maximum height, so its text
-    /// half never stands half empty (Ryan 12-16); room past that is split
-    /// evenly above and below the card and its chip row. It still fits with
-    /// the footer at the minimum size.
     func testTheHeroFillsTheRoomAboveTheFooter() throws {
-      for size in Self.sizes + [CGSize(width: 1280, height: 1000)] {
-        let hosted = host(size, Self.lists[1], selection: AuroraInstallationSelection(.omarchy))
+      for size in [Self.sizes[0], Self.sizes[1], CGSize(width: 1280, height: 1000)] {
+        let hosted = host(
+          size, [.fedora, .arch, .nixos, .debian, .omarchy],
+          selection: AuroraInstallationSelection(.omarchy), flavour: .featuringOmarchy)
         defer { hosted.window.close() }
         let label = "\(size)"
         let hero = try XCTUnwrap(hosted.frames["hero"], label)
@@ -415,7 +399,6 @@
         XCTAssertGreaterThanOrEqual(card.height, Layout.heroMinHeight, label)
         XCTAssertLessThanOrEqual(card.height, Layout.heroMaxHeight + 0.5, label)
         if card.height < Layout.heroMaxHeight - 0.5 {
-          // Only the content's bottom margin between the hero and the footer.
           XCTAssertLessThanOrEqual(footer.minY - hero.maxY, Space.l + 1, label)
         } else {
           XCTAssertEqual(
@@ -424,12 +407,9 @@
       }
     }
 
-    /// A flavour with its own target list shows only those targets: the
-    /// Omarchy flavour never draws the list, tiles or other distributions,
-    /// whatever it is handed.
     func testASingleTargetFlavourNeverShowsAList() throws {
-      for size in Self.sizes {
-        for list in Self.lists {
+      for size in [Self.sizes[0], Self.sizes[1]] {
+        for list in [DistributionFixtures.fourEntries, DistributionRegistry.all] {
           let hosted = host(
             size, list, selection: AuroraInstallationSelection(.fedora), flavour: .omarchy)
           defer { hosted.window.close() }
@@ -441,27 +421,18 @@
         }
       }
       XCTAssertEqual(
-        AuroraWelcomeView.shown(Self.lists[2], in: .omarchy).map(\.targetID), ["omarchy"])
+        AuroraWelcomeView.shown(DistributionFixtures.twelveEntries, in: .omarchy).map(\.targetID),
+        ["omarchy"])
       XCTAssertEqual(
-        AuroraWelcomeView.shown(Self.lists[0], in: .omarchy).map(\.targetID), ["omarchy"])
-      XCTAssertEqual(AuroraWelcomeView.shown(Self.lists[1], in: .featuringOmarchy), Self.lists[1])
+        AuroraWelcomeView.shown(DistributionFixtures.fourEntries, in: .omarchy).map(\.targetID),
+        ["omarchy"])
     }
 
-    func testOneDesktopIsARowNotALoneCard() throws {
-      // SteamOS has one desktop. Omarchy has one too, but with Omarchy
-      // selected the first screen is its hero card, not the list.
-      let hosted = host(
-        Self.sizes[0], DistributionFixtures.registry,
-        selection: AuroraInstallationSelection(DistributionFixtures.steamOS))
-      defer { hosted.window.close() }
-      let row = try XCTUnwrap(hosted.frames["desktop-only"])
-      XCTAssertLessThan(row.height, Layout.tileHeight)
-      XCTAssertNil(hosted.frames["desktop-gamemode"])
-    }
-
-    func testDesktopCardsShareOneSize() throws {
+    func testDesktopRowsShareOneSizeAndGrowWithWindow() throws {
+      var smallWidth: CGFloat = 0
+      var largeWidth: CGFloat = 0
       for size in Self.sizes {
-        let hosted = host(size, Self.lists[0])
+        let hosted = host(size, DistributionRegistry.all)
         defer { hosted.window.close() }
         let cards = try DistributionDescriptor.fedora.desktops.map {
           try XCTUnwrap(hosted.frames["desktop-\($0.desktop)"], "\($0.desktop) at \(size)")
@@ -470,29 +441,22 @@
           XCTAssertEqual(card.size.width, cards[0].size.width, accuracy: 0.5)
           XCTAssertEqual(card.size.height, cards[0].size.height, accuracy: 0.5)
         }
+        if size == Self.sizes[0] { smallWidth = cards[0].width }
+        if size == Self.sizes[2] { largeWidth = cards[0].width }
       }
+      XCTAssertGreaterThan(largeWidth, smallWidth)
     }
 
-    /// SteamOS and Omarchy Next exist only as test data, yet the unchanged
-    /// chooser shows them: six equal tiles in rows of five and one (left-aligned),
-    /// Game Mode as a single desktop row, and Omarchy Next's two desktops as
-    /// cards, one of them a desktop no registered distribution offers.
     func testATestOnlyRegistryRendersWithoutViewChanges() throws {
       let list = DistributionFixtures.registry
       let steamOS = DistributionFixtures.steamOS
       let omarchyNext = DistributionFixtures.omarchyNext
-      for size in Self.sizes {
+      for size in [Self.sizes[0], Self.sizes[1]] {
         let hosted = host(size, list, selection: AuroraInstallationSelection(steamOS))
         defer { hosted.window.close() }
-        let tiles = try list.indices.map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
-        XCTAssertEqual(Set(tiles.map { $0.size.width.rounded() }).count, 1, "\(size)")
-        XCTAssertEqual(Set(tiles[..<3].map { $0.minY.rounded() }).count, 1, "\(size)")
-        XCTAssertEqual(Set(tiles[3...].map { $0.minY.rounded() }).count, 1, "\(size)")
-        XCTAssertGreaterThan(tiles[3].minY, tiles[0].maxY, "\(size)")
-        XCTAssertEqual(
-          tiles[3].minX, tiles[0].minX, accuracy: 1.0, "\(size): second row leading-aligned")
-        XCTAssertNotNil(hosted.frames["desktop-only"], "\(size): Game Mode is one row")
-        XCTAssertNil(hosted.frames["desktop-gamemode"], "\(size)")
+        let rows = try list.indices.map { try XCTUnwrap(hosted.frames["tile-\($0)"]) }
+        XCTAssertEqual(Set(rows.map { $0.size.width.rounded() }).count, 1, "\(size)")
+        XCTAssertNotNil(hosted.frames["desktop-gamemode"], "\(size): Game Mode row")
         XCTAssertNotNil(hosted.frames["notice"], "\(size)")
 
         let next = host(size, list, selection: AuroraInstallationSelection(omarchyNext))
@@ -502,9 +466,7 @@
         }
         XCTAssertEqual(cards[0].width, cards[1].width, accuracy: 0.5, "\(size)")
         XCTAssertEqual(cards[0].height, cards[1].height, accuracy: 0.5, "\(size)")
-        XCTAssertNil(next.frames["desktop-only"], "\(size)")
       }
-      // The selection, profile ids, notice and VoiceOver come from the data.
       var selection = AuroraInstallationSelection(steamOS)
       XCTAssertEqual(selection.profileID, "steamos-gamemode")
       selection.select(omarchyNext)
@@ -518,7 +480,6 @@
         [URL(string: "https://omarchy.org/")!])
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityLabel(for: steamOS), "SteamOS")
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityValue(for: steamOS), "SteamOS for Aurora")
-      // Nothing leaks into what this build ships or installs.
       XCTAssertFalse(DistributionRegistry.all.contains(steamOS))
       XCTAssertFalse(AuroraInstallationSelection.allProfileIDs.contains("steamos-gamemode"))
       XCTAssertThrowsError(

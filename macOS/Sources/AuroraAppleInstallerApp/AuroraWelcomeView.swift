@@ -3,55 +3,116 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
-/// The chooser's layout geometry. Tiles and desktop cards stretch dynamically
-/// across the full page column width (at least 720 points at the 800-point
-/// minimum window, 760 points at the 840-point default, up to
-/// `InstallerPage.maxColumnWidth`) so rows never leave a dead gap on the right.
+/// Centralized spacing, sizing and selection tokens for the F1 first page
+/// (distribution list on the left, desktop picture rows on the right).
+/// Keep all layout and visual polish knobs here so adjustments stay in one
+/// place.
 enum DistributionChooserLayout {
-  static let columnWidth: CGFloat = 720
-  static let tilesPerRow = 5
-  static let tileSpacing: CGFloat = 10
-  static let tileWidth =
-    (columnWidth - tileSpacing * CGFloat(tilesPerRow - 1)) / CGFloat(tilesPerRow)
-  /// Two rows of tiles and the desktops fit the default window unscrolled.
-  static let tileHeight: CGFloat = 72
-  static let monogramSize: CGFloat = 28
-  /// The tile name's minimum room at the narrowest supported window.
-  static let tileTextWidth = tileWidth - 2 * Space.s
-  static let desktopColumns = 3
-  /// A tile's height, and its logo beside the name instead of above it, when
-  /// the window is too low for the usual tiles and the desktops.
-  static let compactTileHeight: CGFloat = 44
-  static let compactMonogramSize: CGFloat = 20
-  /// A desktop picture takes the height left over, between these; its name
-  /// and description always stay below it. At the most it shows the whole
-  /// picture.
-  static let desktopPictureMinHeight: CGFloat = 72
-  static let compactDesktopPictureMinHeight: CGFloat = 36
-  static let desktopPictureMaxHeight: CGFloat = 150
-  static let desktopCardSpacing = Space.l
+  // MARK: Pane proportions
+
+  /// Left distribution list takes roughly one third of the column width.
+  static let listWidthFraction: CGFloat = 0.34
+  static let listMinWidth: CGFloat = 224
+  static let listMaxWidth: CGFloat = 296
+  static let paneSpacing: CGFloat = Space.l
+  static let headingSpacing: CGFloat = Space.s
+  static let minPaneHeight: CGFloat = 240
+  static let minRightWidth: CGFloat = 340
+  static let backLinkReserve: CGFloat = 32
   static let coordinateSpace = "distribution-chooser"
-  /// The hero card's height range: it grows into the room the window
-  /// gives the first screen, up to this, and the card with its chip row is
-  /// centred in any room left, so its text half never shows an empty band.
+
+  // MARK: Distribution list scaling (left pane)
+
+  static let listInset: CGFloat = Space.xs + Space.xxs
+  static let listRowSpacing: CGFloat = Space.xxs
+  static let listRowHorizontalPadding: CGFloat = Space.m
+  static let listRowIconGap: CGFloat = Space.s + Space.xxs
+  static let listRowCornerRadius: CGFloat = InstallerTheme.controlRadius
+  /// Rows grow to fill the list when there are few entries and shrink down to
+  /// `listMinRowHeight` before the list scrolls (leaving a partly visible row
+  /// at the bottom when overflowing).
+  static let listMinRowHeight: CGFloat = 40
+  static let listMaxRowHeight: CGFloat = 72
+  static let listMinLogoSize: CGFloat = 22
+  static let listMaxLogoSize: CGFloat = 34
+  static let listLogoHeightRatio: CGFloat = 0.48
+  static let listScrollFadeHeight: CGFloat = 24
+
+  // MARK: Desktop rows scaling (right pane)
+
+  static let desktopRowSpacing: CGFloat = Space.m
+  static let desktopMinRowHeight: CGFloat = 72
+  static let desktopMaxRowHeight: CGFloat = 152
+  static let desktopCardPadding: CGFloat = Space.s
+  static let desktopCardTrailingPadding: CGFloat = Space.l
+  static let desktopContentSpacing: CGFloat = Space.l
+  static let desktopPictureAspectRatio: CGFloat = 1.6
+  static let desktopPictureMaxWidthFraction: CGFloat = 0.48
+  static let desktopPictureCornerRadius: CGFloat = 9
+
+  // MARK: Selection style (never by colour alone)
+
+  static let selectedBorderWidth: CGFloat = 2
+  static let unselectedBorderWidth: CGFloat = 1
+  static let increasedContrastBorderWidth: CGFloat = 1.5
+  static let selectedListFillOpacityLight: Double = 0.12
+  static let selectedListFillOpacityDark: Double = 0.22
+  static let selectedCardFillOpacityLight: Double = 0.05
+  static let selectedCardFillOpacityDark: Double = 0.11
+  static let hoverFillOpacityLight: Double = 0.04
+  static let hoverFillOpacityDark: Double = 0.06
+  static let selectionIndicatorWidth: CGFloat = 3
+  static let selectionIndicatorInset: CGFloat = 8
+
+  // MARK: Hero card (only for flavours configuring a featured target)
+
   static let heroMinHeight: CGFloat = 180
   static let heroMaxHeight: CGFloat = 260
 
-  /// Splits `count` items into balanced rows of at most `maxPerRow` so every
-  /// row fills the full column width evenly without orphan trailing items.
-  static func rows(count: Int, maxPerRow: Int) -> [[Int]] {
-    guard count > 0 else { return [] }
-    let rowCount = (count + maxPerRow - 1) / maxPerRow
-    let base = count / rowCount
-    let remainder = count % rowCount
-    var result: [[Int]] = []
-    var start = 0
-    for row in 0..<rowCount {
-      let length = base + (row < remainder ? 1 : 0)
-      result.append(Array(start..<(start + length)))
-      start += length
-    }
-    return result
+  // MARK: Geometry helpers
+
+  static func listWidth(for totalWidth: CGFloat) -> CGFloat {
+    let proportional = (totalWidth * listWidthFraction).rounded(.down)
+    return min(listMaxWidth, max(listMinWidth, proportional))
+  }
+
+  /// Computes a distribution row height that fills `paneHeight` cleanly for
+  /// small counts (e.g. 4 or 6) and clamps to `listMinRowHeight` for longer
+  /// lists so they scroll with a partly visible row at the bottom.
+  static func distributionRowHeight(count: Int, paneHeight: CGFloat) -> CGFloat {
+    guard count > 0 else { return listMinRowHeight }
+    let innerHeight = max(0, paneHeight - 2 * listInset)
+    let totalSpacing = listRowSpacing * CGFloat(max(count - 1, 0))
+    let natural = ((innerHeight - totalSpacing) / CGFloat(count)).rounded(.down)
+    return min(listMaxRowHeight, max(listMinRowHeight, natural))
+  }
+
+  static func distributionLogoSize(for rowHeight: CGFloat) -> CGFloat {
+    let scaled = (rowHeight * listLogoHeightRatio).rounded()
+    return min(listMaxLogoSize, max(listMinLogoSize, scaled))
+  }
+
+  static func desktopRowHeight(count: Int, paneHeight: CGFloat) -> CGFloat {
+    guard count > 0 else { return desktopMinRowHeight }
+    let totalSpacing = desktopRowSpacing * CGFloat(max(count - 1, 0))
+    let natural = ((paneHeight - totalSpacing) / CGFloat(count)).rounded(.down)
+    return min(desktopMaxRowHeight, max(desktopMinRowHeight, natural))
+  }
+
+  static func desktopPictureSize(rowHeight: CGFloat, cardWidth: CGFloat) -> CGSize {
+    let maxHeight = max(48, rowHeight - 2 * desktopCardPadding)
+    let maxWidth = max(84, (cardWidth * desktopPictureMaxWidthFraction).rounded(.down))
+    let width = min(maxWidth, (maxHeight * desktopPictureAspectRatio).rounded(.down))
+    let height = min(maxHeight, (width / desktopPictureAspectRatio).rounded(.down))
+    return CGSize(width: width, height: height)
+  }
+
+  static func listOverflows(count: Int, paneHeight: CGFloat) -> Bool {
+    guard count > 0 else { return false }
+    let rowHeight = distributionRowHeight(count: count, paneHeight: paneHeight)
+    let contentHeight =
+      CGFloat(count) * rowHeight + CGFloat(max(count - 1, 0)) * listRowSpacing + 2 * listInset
+    return contentHeight > paneHeight + 1
   }
 }
 
@@ -68,7 +129,7 @@ struct AuroraWelcomeView: View {
   private var unfinishedOwner: Bool
   /// Reports laid-out frames by identifier, for layout tests.
   private var onLayoutFrame: ((String, CGRect) -> Void)?
-  @FocusState private var focusedTile: Int?
+  @FocusState private var focusedRow: Int?
   @FocusState private var focusedDesktop: AuroraDesktop?
 
   init(
@@ -100,6 +161,8 @@ struct AuroraWelcomeView: View {
 
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.openURL) private var openURL
 
   /// What this flavour may show: a flavour with its own target list (the
@@ -119,9 +182,9 @@ struct AuroraWelcomeView: View {
     return flavour.withoutExternalTargets(distributions)
   }
 
-  /// Distributions shown on the "Other distributions" screen: omits the
-  /// featured hero entry (already presented on the first screen and reachable
-  /// via "Back to <featured>"), unless no other choices exist.
+  /// Distributions shown on the chooser list: omits the featured hero entry
+  /// when a flavour presents one ahead of the list, unless no other choices
+  /// exist.
   nonisolated static func listDistributions(
     _ distributions: [DistributionDescriptor], in flavour: InstallerFlavour
   ) -> [DistributionDescriptor] {
@@ -200,7 +263,7 @@ struct AuroraWelcomeView: View {
   private var chooser: some View {
     InstallerPage(
       header: InstallerPageHeader(device: device, channel: channel), step: .choose,
-      title: "What would you like to install?", scrolls: true, grows: true
+      title: "What would you like to install?", scrolls: showsHero, grows: showsHero
     ) {
       Group {
         if showsHero, let featured {
@@ -208,30 +271,16 @@ struct AuroraWelcomeView: View {
             .chooserFrame("hero", to: onLayoutFrame)
             .transition(.opacity)
         } else {
-          VStack(alignment: .leading, spacing: Space.m) {
-            InstallerCompactReader { choices(compact: $0) }
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .chooserFrame("choices", to: onLayoutFrame)
-            if let featured {
-              Button {
-                select(featured)
-                showsAll = false
-              } label: {
-                Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
-              }
-              .buttonStyle(SubtleBackLinkStyle())
-              .keyboardShortcut(.cancelAction)
-              .padding(.top, Space.xs)
-            }
-          }
-          .transition(.opacity)
+          splitChooser
+            .transition(.opacity)
         }
       }
       .animation(
         reduceMotion ? nil : .easeInOut(duration: InstallerMotion.standard),
         value: showsAll
       )
-      .frame(maxHeight: .infinity, alignment: showsHero ? .center : .top)
+      .frame(
+        maxWidth: .infinity, maxHeight: .infinity, alignment: showsHero ? .center : .topLeading)
     } note: {
       VStack(alignment: .leading, spacing: Space.xs) {
         if unfinishedOwner {
@@ -285,9 +334,10 @@ struct AuroraWelcomeView: View {
     selection.select(distribution)
   }
 
-  /// A click on a tile. Selecting Arch Linux ARM shows nothing; three more
-  /// clicks on it while it is selected show the hidden "I use Arch, btw."
-  private func tapTile(_ distribution: DistributionDescriptor) {
+  /// A click on a distribution row. Selecting Arch Linux ARM shows nothing;
+  /// three more clicks on it while it is selected show the hidden
+  /// "I use Arch, btw."
+  private func tapRow(_ distribution: DistributionDescriptor) {
     let wasSelected = selection.distribution == distribution.distribution
     select(distribution)
     guard wasSelected, distribution.targetID == InstallerEasterEgg.archTargetID else {
@@ -308,10 +358,6 @@ struct AuroraWelcomeView: View {
         .chooserFrame("hero-card", to: onLayoutFrame)
       let others = shown.filter { $0.targetID != featured.targetID }
       if !others.isEmpty {
-        // One row on one centre line: label, chips and button share the
-        // button's height.
-        // Every other distribution keeps its chip as long as it can: the
-        // label goes first, then the last chips.
         HStack(alignment: .center, spacing: Space.s) {
           ViewThatFits(in: .horizontal) {
             alsoAvailable(others, labelled: true)
@@ -370,144 +416,293 @@ struct AuroraWelcomeView: View {
     }
   }
 
-  private func choices(compact: Bool) -> some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      SectionLabel(text: "Distribution")
-      distributionGrid(compact: compact)
-      if selectedDistribution?.supportsDesktop == true {
-        SectionLabel(text: "Desktop").padding(.top, compact ? Space.xs : Space.m)
-        desktopChoice(compact: compact)
+  // MARK: F1 two-pane chooser
+
+  private var splitChooser: some View {
+    GeometryReader { geometry in
+      let totalWidth = geometry.size.width
+      let totalHeight = geometry.size.height
+      let backReserve: CGFloat = featured != nil ? Layout.backLinkReserve : 0
+      let listWidth = Layout.listWidth(for: totalWidth)
+      let rightWidth = max(Layout.minRightWidth, totalWidth - listWidth - Layout.paneSpacing)
+      // Reserve space for the section headings above both panes.
+      let headingHeight: CGFloat = 15 + Layout.headingSpacing
+      let paneHeight = max(Layout.minPaneHeight, totalHeight - headingHeight - backReserve)
+
+      VStack(alignment: .leading, spacing: Space.s) {
+        HStack(alignment: .top, spacing: Layout.paneSpacing) {
+          VStack(alignment: .leading, spacing: Layout.headingSpacing) {
+            SectionLabel(text: "Distribution")
+              .chooserFrame("heading-distribution", to: onLayoutFrame)
+            distributionList(width: listWidth, height: paneHeight)
+          }
+          .frame(width: listWidth, alignment: .topLeading)
+
+          VStack(alignment: .leading, spacing: Layout.headingSpacing) {
+            SectionLabel(text: "Desktop")
+              .chooserFrame("heading-desktop", to: onLayoutFrame)
+            desktopList(width: rightWidth, height: paneHeight)
+          }
+          .frame(width: rightWidth, alignment: .topLeading)
+        }
+        .frame(width: totalWidth, alignment: .topLeading)
+        .chooserFrame("choices", to: onLayoutFrame)
+
+        if let featured {
+          Button {
+            select(featured)
+            showsAll = false
+          } label: {
+            Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
+          }
+          .buttonStyle(SubtleBackLinkStyle())
+          .keyboardShortcut(.cancelAction)
+        }
       }
     }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
-  /// Balanced rows of up to five distributions, each dynamically stretching
-  /// evenly across the full column width so there is never trailing empty gap.
-  private func distributionGrid(compact: Bool) -> some View {
+  /// Left pane: distribution list (~1/3 width). Rows and logos grow to fill
+  /// the available height when there are few entries, and clamp to a minimum
+  /// height when scrolling (leaving a partly visible row at the bottom).
+  private func distributionList(width: CGFloat, height: CGFloat) -> some View {
     let distributions = listedDistributions
     let links = flavour.externalTargets
-    let tileCount = distributions.count + links.count
-    let rows = Layout.rows(count: tileCount, maxPerRow: Layout.tilesPerRow)
-    let columnsPerRow = rows.first?.count ?? 1
-    return VStack(alignment: .leading, spacing: Layout.tileSpacing) {
-      ForEach(rows, id: \.first) { row in
-        HStack(spacing: Layout.tileSpacing) {
-          ForEach(row, id: \.self) { index in
-            if index < distributions.count {
-              distributionTile(distributions[index], index: index, compact: compact)
-            } else {
-              externalTile(links[index - distributions.count], index: index, compact: compact)
-            }
+    let rowCount = distributions.count + links.count
+    let rowHeight = Layout.distributionRowHeight(count: rowCount, paneHeight: height)
+    let logoSize = Layout.distributionLogoSize(for: rowHeight)
+    let overflows = Layout.listOverflows(count: rowCount, paneHeight: height)
+    let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+
+    return ScrollViewReader { scrollProxy in
+      ScrollView(.vertical) {
+        VStack(alignment: .leading, spacing: Layout.listRowSpacing) {
+          ForEach(Array(distributions.enumerated()), id: \.offset) { index, distribution in
+            distributionRow(
+              distribution, index: index, rowHeight: rowHeight, logoSize: logoSize
+            )
+            .id(index)
+          }
+          ForEach(Array(links.enumerated()), id: \.offset) { offset, link in
+            let index = distributions.count + offset
+            externalRow(link, index: index, rowHeight: rowHeight, logoSize: logoSize)
+              .id(index)
           }
         }
+        .padding(Layout.listInset)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
-    }
-    // Arrow keys move the choice like a radio group, a row at a time for
-    // up and down.
-    .onMoveCommand { direction in
-      let step =
-        switch direction {
-        case .left: -1
-        case .right: 1
-        case .up: -columnsPerRow
-        case .down: columnsPerRow
-        @unknown default: 0
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollIndicators(.automatic)
+      .onMoveCommand { direction in
+        let step =
+          switch direction {
+          case .up: -1
+          case .down: 1
+          default: 0
+          }
+        let current =
+          focusedRow
+          ?? distributions.firstIndex(where: { $0.distribution == selection.distribution }) ?? 0
+        let next = current + step
+        guard step != 0, (0..<rowCount).contains(next) else { return }
+        // Reaching an external link focuses it; opening it takes a click or Space.
+        if next < distributions.count { select(distributions[next]) }
+        focusedRow = next
+        withAnimation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast)) {
+          scrollProxy.scrollTo(next)
         }
-      let current =
-        focusedTile
-        ?? distributions.firstIndex(where: { $0.distribution == selection.distribution }) ?? 0
-      let next = current + step
-      guard step != 0, (0..<tileCount).contains(next) else { return }
-      // Reaching a link only focuses it; opening it takes a click or Space.
-      if next < distributions.count { select(distributions[next]) }
-      focusedTile = next
+      }
     }
+    .frame(width: width, height: height, alignment: .topLeading)
+    .background(flavour.palette.surface.color, in: shape)
+    .overlay(alignment: .bottom) {
+      if overflows {
+        LinearGradient(
+          colors: [.clear, flavour.palette.surface.color.opacity(0.92)],
+          startPoint: .top, endPoint: .bottom
+        )
+        .frame(height: Layout.listScrollFadeHeight)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
+    }
+    .overlay {
+      shape.strokeBorder(
+        contrast == .increased ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+        lineWidth: contrast == .increased
+          ? Layout.increasedContrastBorderWidth : Layout.unselectedBorderWidth)
+    }
+    .clipShape(shape)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Distribution")
+    .chooserFrame("distribution-list", to: onLayoutFrame)
   }
 
-  private func distributionTile(
-    _ distribution: DistributionDescriptor, index: Int, compact: Bool
+  private func distributionRow(
+    _ distribution: DistributionDescriptor, index: Int, rowHeight: CGFloat, logoSize: CGFloat
   ) -> some View {
-    SelectionCard(
-      selected: selection.distribution == distribution.distribution,
+    let isSelected = selection.distribution == distribution.distribution
+    return DistributionListRow(
+      selected: isSelected,
       label: Self.tileAccessibilityLabel(for: distribution)
     ) {
-      tapTile(distribution)
+      tapRow(distribution)
     } content: {
-      tileLayout(compact: compact, spacing: Space.xs) {
-        // The logo where its terms allow one, else the monogram.
-        TargetLogo(
-          target: distribution, size: compact ? Layout.compactMonogramSize : Layout.monogramSize
-        )
-        .padding(.bottom, compact ? 0 : Space.xxs)
-        // Never truncated or shrunk: the tile is sized for the longest name,
-        // and the layout tests measure every name against it.
-        Text(distribution.shortTitle).font(InstallerTheme.label)
-          .lineLimit(1).fixedSize()
+      HStack(spacing: Layout.listRowIconGap) {
+        TargetLogo(target: distribution, size: logoSize)
+        Text(distribution.shortTitle)
+          .font(isSelected ? Font.body.weight(.semibold) : InstallerTheme.label)
+          .foregroundStyle(flavour.palette.text.color)
+          .lineLimit(2)
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
           .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
+        Spacer(minLength: 0)
       }
-      .padding(.horizontal, Space.s)
-      .frame(maxWidth: .infinity)
-      .frame(height: compact ? Layout.compactTileHeight : Layout.tileHeight)
+      .padding(.horizontal, Layout.listRowHorizontalPadding)
+      .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
     }
     .accessibilityValue(Self.tileAccessibilityValue(for: distribution))
-    .focused($focusedTile, equals: index)
+    .focused($focusedRow, equals: index)
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
   }
 
-  /// A system with its own installer: the tile opens its page and leaves the
-  /// choice, the disk and the downloads alone.
-  private func externalTile(_ link: ExternalTarget, index: Int, compact: Bool) -> some View {
+  /// A system with its own installer: sits at the end of the distribution list
+  /// with a trailing arrow and no redundant "Opens <site>" text (chip-specific
+  /// warnings stay visible so Neo/M4/M5 owners don't lose them).
+  private func externalRow(
+    _ link: ExternalTarget, index: Int, rowHeight: CGFloat, logoSize: CGFloat
+  ) -> some View {
     let note = link.tileNote(chip: device.chip)
     let explanation = link.explanation(chip: device.chip)
-    return SelectionCard(selected: false, label: link.target.shortTitle) {
+    return DistributionListRow(
+      selected: false,
+      label: link.target.shortTitle
+    ) {
       openURL(link.page)
     } content: {
-      tileLayout(compact: compact, spacing: note == nil ? Space.xs : Space.xxs) {
-        TargetLogo(
-          target: link.target, size: compact ? Layout.compactMonogramSize : Layout.monogramSize
-        )
-        .padding(.bottom, compact ? 0 : Space.xxs)
-        VStack(alignment: compact ? .leading : .center, spacing: compact ? 0 : Space.xxs) {
+      HStack(spacing: Layout.listRowIconGap) {
+        TargetLogo(target: link.target, size: logoSize)
+        VStack(alignment: .leading, spacing: Space.xxs) {
           HStack(spacing: Space.xs) {
-            Text(link.target.shortTitle).font(InstallerTheme.label)
-            Image(systemName: "arrow.up.forward").font(InstallerTheme.caption)
-              .foregroundStyle(.secondary)
+            Text(link.target.shortTitle)
+              .font(InstallerTheme.label)
+              .foregroundStyle(flavour.palette.text.color)
+              .lineLimit(1)
+            Image(systemName: "arrow.up.forward")
+              .font(InstallerTheme.caption.weight(.medium))
+              .foregroundStyle(flavour.palette.secondaryText.color)
+              .accessibilityHidden(true)
           }
-          .lineLimit(1).fixedSize()
           .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
           if let note {
-            Text(note).font(InstallerTheme.caption).foregroundStyle(.secondary)
-              .lineLimit(1).minimumScaleFactor(0.8)
+            Text(note)
+              .font(InstallerTheme.caption)
+              .foregroundStyle(flavour.palette.secondaryText.color)
+              .lineLimit(1)
+              .minimumScaleFactor(0.85)
           }
         }
+        Spacer(minLength: 0)
       }
-      .padding(.horizontal, Space.s)
-      .frame(maxWidth: .infinity)
-      .frame(height: compact ? Layout.compactTileHeight : Layout.tileHeight)
+      .padding(.horizontal, Layout.listRowHorizontalPadding)
+      .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
     }
     .help(explanation)
     .accessibilityValue(note == nil ? "" : explanation)
     .accessibilityHint("Opens \(link.site) in your browser")
     .accessibilityAddTraits(.isLink)
-    .focused($focusedTile, equals: index)
+    .focused($focusedRow, equals: index)
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
   }
 
-  /// A tile's logo above its text, or beside it when height is short.
-  private func tileLayout<Content: View>(
-    compact: Bool, spacing: CGFloat, @ViewBuilder content: () -> Content
-  ) -> some View {
-    let layout =
-      compact
-      ? AnyLayout(HStackLayout(alignment: .center, spacing: Space.s))
-      : AnyLayout(VStackLayout(alignment: .center, spacing: spacing))
-    return layout { content() }
+  /// Right pane: stacked desktop picture rows (~2/3 width). Nothing is shown
+  /// twice; each row pairs the desktop picture on the left with its name,
+  /// short line and a clear non-colour selection badge on the right.
+  private func desktopList(width: CGFloat, height: CGFloat) -> some View {
+    let desktops = selectedDistribution?.desktops ?? []
+    let rowHeight = Layout.desktopRowHeight(count: desktops.count, paneHeight: height)
+    let pictureSize = Layout.desktopPictureSize(rowHeight: rowHeight, cardWidth: width)
+    let singleDesktop = desktops.count == 1
+
+    return ScrollView(.vertical) {
+      VStack(alignment: .leading, spacing: Layout.desktopRowSpacing) {
+        ForEach(desktops) { desktop in
+          let isSelected = singleDesktop || selection.desktop == desktop.desktop
+          SelectionCard(
+            selected: isSelected,
+            label: desktop.title + ", " + desktop.blurb
+          ) {
+            selection.desktop = desktop.desktop
+          } content: {
+            HStack(alignment: .center, spacing: Layout.desktopContentSpacing) {
+              DesktopPreview(desktop: desktop, fills: true)
+                .frame(width: pictureSize.width, height: pictureSize.height)
+                .clipShape(
+                  RoundedRectangle(
+                    cornerRadius: Layout.desktopPictureCornerRadius, style: .continuous)
+                )
+                .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+
+              VStack(alignment: .leading, spacing: Space.xs) {
+                Text(desktop.title)
+                  .font(InstallerTheme.heading)
+                  .foregroundStyle(flavour.palette.text.color)
+                  .lineLimit(2)
+                  .fixedSize(horizontal: false, vertical: true)
+                Text(desktop.blurb)
+                  .font(InstallerTheme.detail)
+                  .foregroundStyle(flavour.palette.secondaryText.color)
+                  .lineLimit(2)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+
+              Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                .font(.title3)
+                .foregroundStyle(
+                  isSelected
+                    ? flavour.palette.accent.color
+                    : flavour.palette.border.color
+                )
+                .accessibilityHidden(true)
+            }
+            .padding(.leading, Layout.desktopCardPadding)
+            .padding(.vertical, Layout.desktopCardPadding)
+            .padding(.trailing, Layout.desktopCardTrailingPadding)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+          }
+          .focused($focusedDesktop, equals: desktop.desktop)
+          .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+        }
+      }
+      .frame(width: width, alignment: .topLeading)
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .scrollIndicators(.automatic)
+    .frame(width: width, height: height, alignment: .topLeading)
+    .onMoveCommand { direction in
+      let focused = focusedDesktop ?? selection.desktop
+      guard let current = desktops.firstIndex(where: { $0.desktop == focused }) else { return }
+      let next =
+        switch direction {
+        case .up: current - 1
+        case .down: current + 1
+        default: current
+        }
+      guard next != current, desktops.indices.contains(next) else { return }
+      selection.desktop = desktops[next].desktop
+      focusedDesktop = desktops[next].desktop
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Desktop")
+    .chooserFrame("desktop-list", to: onLayoutFrame)
   }
 
-  /// VoiceOver's label starts with the name the tile shows, so voice control
+  /// VoiceOver's label starts with the name the row shows, so voice control
   /// matches what is on screen.
   nonisolated static func tileAccessibilityLabel(for distribution: DistributionDescriptor)
     -> String
@@ -515,91 +710,11 @@ struct AuroraWelcomeView: View {
     distribution.shortTitle
   }
 
-  /// The installation's full name, read after the tile's name.
+  /// The installation's full name, read after the row's name.
   nonisolated static func tileAccessibilityValue(for distribution: DistributionDescriptor)
     -> String
   {
     distribution.title
-  }
-
-  @ViewBuilder private func desktopChoice(compact: Bool) -> some View {
-    let desktops = selectedDistribution?.desktops ?? []
-    if desktops.count == 1, let desktop = desktops.first {
-      // Nothing to choose: one row names the desktop instead of a lone card.
-      HStack(spacing: Space.s) {
-        Image(systemName: "macwindow").foregroundStyle(.secondary)
-          .accessibilityHidden(true)
-        Text(desktop.title).font(InstallerTheme.label)
-        Text(desktop.blurb).font(InstallerTheme.caption)
-          .foregroundStyle(.secondary)
-      }
-      .lineLimit(1)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .accessibilityElement(children: .combine)
-      .chooserFrame("desktop-only", to: onLayoutFrame)
-    } else {
-      // Every desktop card has the width of a third of the column, so a
-      // distribution with two desktops shows the same cards as one with three.
-      let rows = Layout.rows(count: desktops.count, maxPerRow: Layout.desktopColumns)
-      VStack(alignment: .leading, spacing: Space.m) {
-        ForEach(rows, id: \.first) { row in
-          HStack(alignment: .top, spacing: Layout.desktopCardSpacing) {
-            ForEach(row, id: \.self) { index in
-              let desktop = desktops[index]
-              SelectionCard(
-                selected: selection.desktop == desktop.desktop,
-                label: desktop.title + ", " + desktop.blurb
-              ) {
-                selection.desktop = desktop.desktop
-              } content: {
-                VStack(alignment: .leading, spacing: Space.xs) {
-                  let minimum =
-                    compact
-                    ? Layout.compactDesktopPictureMinHeight : Layout.desktopPictureMinHeight
-                  DesktopPreview(desktop: desktop, fills: true)
-                    .frame(
-                      minHeight: minimum, idealHeight: minimum,
-                      maxHeight: Layout.desktopPictureMaxHeight
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                    .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
-                  Group {
-                    Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
-                    Text(desktop.blurb).font(InstallerTheme.caption)
-                      .foregroundStyle(.secondary).lineLimit(1)
-                      .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
-                  }
-                  .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(Space.s)
-                .frame(maxWidth: .infinity, alignment: .leading)
-              }
-              .focused($focusedDesktop, equals: desktop.desktop)
-              .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
-            }
-            ForEach(row.count..<max(row.count, Layout.desktopColumns), id: \.self) { _ in
-              Color.clear.frame(maxWidth: .infinity).frame(height: 0)
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      }
-      .onMoveCommand { direction in
-        let focused = focusedDesktop ?? selection.desktop
-        guard let current = desktops.firstIndex(where: { $0.desktop == focused }) else { return }
-        let next =
-          switch direction {
-          case .left: current - 1
-          case .right: current + 1
-          default: current
-          }
-        guard next != current, desktops.indices.contains(next) else { return }
-        selection.desktop = desktops[next].desktop
-        focusedDesktop = desktops[next].desktop
-      }
-      .accessibilityElement(children: .contain)
-      .accessibilityLabel("Desktop")
-    }
   }
 
   /// The distribution's trademark notice, with its markdown links live.
@@ -609,9 +724,92 @@ struct AuroraWelcomeView: View {
   }
 }
 
+/// One row in the left distribution list: tinted surface, crisp accent border,
+/// leading indicator bar (so selection is never by colour alone) and a rounded
+/// keyboard focus ring.
+private struct DistributionListRow<Content: View>: View {
+  let selected: Bool
+  let label: String
+  let action: () -> Void
+  @ViewBuilder var content: () -> Content
+
+  var body: some View {
+    Button(action: action) {
+      DistributionListRowChrome(selected: selected, content: content)
+    }
+    .buttonStyle(.plain)
+    .focusEffectDisabled()
+    .accessibilityLabel(label)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+}
+
+private struct DistributionListRowChrome<Content: View>: View {
+  let selected: Bool
+  @ViewBuilder var content: () -> Content
+  @Environment(\.isFocused) private var focused
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hovered = false
+
+  private typealias Layout = DistributionChooserLayout
+  private let shape = RoundedRectangle(
+    cornerRadius: DistributionChooserLayout.listRowCornerRadius, style: .continuous)
+
+  private var fill: Color {
+    if selected {
+      return flavour.palette.accent.color.opacity(
+        colorScheme == .dark
+          ? Layout.selectedListFillOpacityDark : Layout.selectedListFillOpacityLight)
+    }
+    if hovered {
+      return Color.primary.opacity(
+        colorScheme == .dark ? Layout.hoverFillOpacityDark : Layout.hoverFillOpacityLight)
+    }
+    return .clear
+  }
+
+  var body: some View {
+    content()
+      .background(fill, in: shape)
+      .overlay(alignment: .leading) {
+        if selected {
+          Capsule(style: .continuous)
+            .fill(flavour.palette.accent.color)
+            .frame(width: Layout.selectionIndicatorWidth)
+            .padding(.vertical, Layout.selectionIndicatorInset)
+            .padding(.leading, Space.xs)
+            .accessibilityHidden(true)
+        }
+      }
+      .overlay {
+        if selected {
+          shape.strokeBorder(
+            flavour.palette.accent.color,
+            lineWidth: Layout.selectedBorderWidth)
+        }
+      }
+      .overlay {
+        if focused {
+          RoundedRectangle(
+            cornerRadius: Layout.listRowCornerRadius + 2, style: .continuous
+          )
+          .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 2.5)
+          .padding(-2)
+          .accessibilityHidden(true)
+        }
+      }
+      .contentShape(shape)
+      .onHover { hovered = $0 }
+      .animation(reduceMotion ? nil : .easeOut(duration: InstallerMotion.fast), value: hovered)
+  }
+}
+
 /// One choice in a group of mutually exclusive cards: a button with the
-/// selected trait, the accent border and checkmark when chosen, and a keyboard
-/// focus ring that follows the card's rounded shape.
+/// selected trait, accent tint and border when chosen, and a keyboard focus
+/// ring that follows the card's rounded shape.
 private struct SelectionCard<Content: View>: View {
   let selected: Bool
   let label: String
@@ -635,14 +833,25 @@ private struct SelectionCardChrome<Content: View>: View {
   @ViewBuilder var content: () -> Content
   @Environment(\.isFocused) private var focused
   @Environment(\.installerFlavour) private var flavour
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered = false
-  private let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
+
+  private typealias Layout = DistributionChooserLayout
+  private let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
 
   var body: some View {
     content()
-      .background(flavour.palette.surface.color, in: shape)
+      .background {
+        shape.fill(flavour.palette.surface.color)
+        if selected {
+          shape.fill(
+            flavour.palette.accent.color.opacity(
+              colorScheme == .dark
+                ? Layout.selectedCardFillOpacityDark : Layout.selectedCardFillOpacityLight))
+        }
+      }
       .overlay {
         shape.strokeBorder(
           selected
@@ -651,11 +860,14 @@ private struct SelectionCardChrome<Content: View>: View {
               ? Color.primary.opacity(0.25)
               : (contrast == .increased
                 ? flavour.palette.strongBorder.color : flavour.palette.border.color)),
-          lineWidth: selected ? 2 : (contrast == .increased ? 1.5 : 1))
+          lineWidth: selected
+            ? Layout.selectedBorderWidth
+            : (contrast == .increased
+              ? Layout.increasedContrastBorderWidth : Layout.unselectedBorderWidth))
       }
       .overlay {
         if focused {
-          RoundedRectangle(cornerRadius: InstallerTheme.cardRadius + 3)
+          RoundedRectangle(cornerRadius: InstallerTheme.cardRadius + 3, style: .continuous)
             .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 3)
             .padding(-3)
             .accessibilityHidden(true)
@@ -699,7 +911,7 @@ struct AuroraMark: View {
   var body: some View { BrandImage("AuroraLogo").accessibilityLabel("Aurora") }
 }
 
-/// Quiet muted-gray return link placed beneath the chooser's desktop cards.
+/// Quiet muted-gray return link placed beneath the chooser.
 private struct SubtleBackLinkStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     SubtleBackLinkBody(configuration: configuration)

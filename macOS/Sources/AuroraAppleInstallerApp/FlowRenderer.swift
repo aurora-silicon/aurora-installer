@@ -11,6 +11,7 @@
   enum FlowRenderer {
     static let windowSize = NSSize(width: 840, height: 680)
     static let minimumWindowSize = NSSize(width: 800, height: 580)
+    static let largeWindowSize = NSSize(width: 1024, height: 768)
 
     static func run(directory: URL) async {
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -27,11 +28,63 @@
       }
       let selection = AuroraInstallationSelection()
 
-      // System chooser, then Partitions on this Mac.
+      // F1 system chooser: 4, 6, 9, and 12 entries (light/dark, default,
+      // minimum and large sizes) plus 2-desktop and 1-desktop examples.
+      let standardDevice = MacHeaderDisplay(
+        name: "MacBook Air", chip: "Apple M2", symbol: "laptopcomputer",
+        powerButtonGuide: .notebook, deviceIdentifier: "apple,j413")
+      let chooserCounts: [(String, [DistributionDescriptor])] = [
+        ("4", ChooserPreviewFixtures.fourEntries),
+        ("6", DistributionRegistry.installable),
+        ("9", ChooserPreviewFixtures.nineEntries),
+        ("12", ChooserPreviewFixtures.twelveEntries),
+      ]
+      for (label, list) in chooserCounts {
+        for dark in [false, true] {
+          let mode = dark ? "dark" : "light"
+          save(
+            await render(
+              AuroraWelcomeView(
+                selection: .constant(selection), device: standardDevice,
+                channel: InstallerSimulationEnvironment.launchChannel,
+                distributions: list, onContinue: {}),
+              size: windowSize, dark: dark),
+            "system-chooser-\(label)-\(mode)")
+        }
+      }
+      for (sizeLabel, size) in [("min", minimumWindowSize), ("large", largeWindowSize)] {
+        for (label, list) in [
+          ("6", DistributionRegistry.installable), ("12", ChooserPreviewFixtures.twelveEntries),
+        ] {
+          for dark in [false, true] {
+            let mode = dark ? "dark" : "light"
+            save(
+              await render(
+                AuroraWelcomeView(
+                  selection: .constant(selection), device: standardDevice,
+                  channel: InstallerSimulationEnvironment.launchChannel,
+                  distributions: list, onContinue: {}),
+                size: size, dark: dark),
+              "system-chooser-\(label)-\(sizeLabel)-\(mode)")
+          }
+        }
+      }
       save(
         await render(
-          AuroraWelcomeView(selection: .constant(selection), device: .simulation, onContinue: {})),
-        "system-chooser")
+          AuroraWelcomeView(
+            selection: .constant(AuroraInstallationSelection(.ubuntu)), device: standardDevice,
+            channel: InstallerSimulationEnvironment.launchChannel,
+            distributions: DistributionRegistry.installable, onContinue: {}),
+          size: windowSize, dark: true),
+        "system-chooser-6-2desktops-dark")
+      save(
+        await render(
+          AuroraWelcomeView(
+            selection: .constant(AuroraInstallationSelection(ChooserPreviewFixtures.kestrel)),
+            device: standardDevice, channel: InstallerSimulationEnvironment.launchChannel,
+            distributions: ChooserPreviewFixtures.twelveEntries, onContinue: {}),
+          size: windowSize, dark: true),
+        "system-chooser-12-1desktop-dark")
       let main = await inspected(.partitions, selection: selection)
       guard let session = main.session, case .partitions(_, let layout) = session.phase else {
         fputs("render-flow: the partitions scenario did not reach its screen\n", stderr)

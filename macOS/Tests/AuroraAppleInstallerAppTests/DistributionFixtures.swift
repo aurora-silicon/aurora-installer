@@ -36,5 +36,48 @@
     /// Today's four, then the two fixtures: a test-only registry.
     static let registry: [DistributionDescriptor] =
       [.fedora, .arch, .nixos, .debian, steamOS, omarchyNext]
+
+    static let inventedExtras: [DistributionDescriptor] = [
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "solstice-test"), title: "Aurora Solstice",
+        shortTitle: "Solstice", desktops: [.kde, .gnome, .minimal],
+        noticeMarkdown: "Aurora Solstice is a test fixture.", availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "northstar-test"), title: "Aurora Northstar",
+        shortTitle: "Northstar", desktops: [.gnome, .minimal],
+        noticeMarkdown: "Aurora Northstar is a test fixture.", availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "cascade-test"), title: "Aurora Cascade",
+        shortTitle: "Cascade", desktops: [.kde, .minimal],
+        noticeMarkdown: "Aurora Cascade is a test fixture.", availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "boreal-test"), title: "Aurora Boreal",
+        shortTitle: "Boreal", desktops: [.kde, .gnome, .minimal],
+        noticeMarkdown: "Aurora Boreal is a test fixture.", availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "kestrel-test"), title: "Aurora Kestrel",
+        shortTitle: "Kestrel",
+        desktops: [
+          DesktopDescriptor(
+            AuroraDesktop(id: "kestrel-desktop"), title: "Kestrel",
+            blurb: "Single-desktop system", illustration: .panel)
+        ],
+        noticeMarkdown: "Aurora Kestrel is a test fixture.", availability: .developerOnly),
+      DistributionDescriptor(
+        distribution: AuroraDistribution(id: "tundra-test"), title: "Aurora Tundra",
+        shortTitle: "Tundra", desktops: [.gnome],
+        noticeMarkdown: "Aurora Tundra is a test fixture.", availability: .developerOnly),
+    ]
+
+    /// Four total rows (3 installable + Omarchy link).
+    static let fourEntries: [DistributionDescriptor] = [.fedora, .arch, .nixos]
+
+    /// Nine total rows (5 installable + 3 invented + Omarchy link).
+    static let nineEntries: [DistributionDescriptor] =
+      [.fedora, .arch, .nixos, .debian, .ubuntu] + Array(inventedExtras.prefix(3))
+
+    /// Twelve total rows (5 installable + 6 invented + Omarchy link).
+    static let twelveEntries: [DistributionDescriptor] =
+      [.fedora, .arch, .nixos, .debian, .ubuntu] + inventedExtras
   }
 #endif
