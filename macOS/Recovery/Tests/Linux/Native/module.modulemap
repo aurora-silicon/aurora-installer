@@ -1,0 +1,6 @@
+// The detached command runner the fresh owner stage uses, as its module is
+// named in the app. Authorization.c is macOS only and stays out.
+module RecoveryAuthorization {
+  header "../../../Native/account-command.h"
+  export *
+}
