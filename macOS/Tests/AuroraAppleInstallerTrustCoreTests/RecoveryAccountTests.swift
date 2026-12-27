@@ -23,6 +23,28 @@
         ]))
     }
 
+    func testOnlyACompleteInventoryCanRuleOutTheInstallationGroup() throws {
+      let system: [String: Any] = ["Roles": ["System"], "APFSVolumeUUID": target.systemUUID]
+      let data: [String: Any] = ["Roles": ["Data"], "APFSVolumeUUID": target.dataUUID]
+      let other = UUID().uuidString
+      func found(_ volumes: [[String: Any]], group: String?) throws -> Bool {
+        try RecoveryAccountHandoff.installationVolumes(
+          group: target.groupUUID, containers: [["Volumes": volumes]],
+          disk: { uuid in
+            var info = ["VolumeUUID": uuid]
+            info["APFSVolumeGroupID"] = group
+            return info
+          }) != nil
+      }
+      XCTAssertTrue(try found([system, data], group: target.groupUUID))
+      XCTAssertFalse(try found([system, data], group: other))
+      XCTAssertThrowsError(try found([system], group: target.groupUUID))
+      XCTAssertThrowsError(try found([data], group: target.groupUUID))
+      XCTAssertThrowsError(try found([system, data], group: nil))
+      XCTAssertThrowsError(try found([["Roles": ["Data"]]], group: other))
+      XCTAssertThrowsError(try found([[:]], group: other))
+    }
+
     func testStartupDiscoveryIgnoresAnEmptyProtectedPreflightJournal() throws {
       let fm = FileManager.default
       let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -142,6 +164,10 @@
       var listed = 0
       var authorized = false
       var ownerReadFailed = false
+      var volumeReadFailed = false
+      var groupRemoved = false
+      var volumeReads = 0
+      var currentListing = listing
       let state = root.appendingPathComponent("Aurora/Recovery/State")
       let receipt = state.appendingPathComponent("installation.json")
       func discover(_ binding: String? = nil) throws -> CompletedRecoveryInstallation? {
@@ -154,13 +180,15 @@
           },
           partitions: {
             listed += 1
-            return listing
+            return currentListing
           },
           liveTarget: { group, esp in
+            volumeReads += 1
+            if volumeReadFailed { throw AccountSetupFailure("Volume unavailable") }
             guard group == self.target.groupUUID.uppercased(), esp == ids[1].uppercased() else {
               throw AccountSetupFailure("Absent.")
             }
-            return self.target
+            return groupRemoved ? nil : self.target
           },
           finished: { _ in
             try RecoveryAccountHandoff.recoveryFinished(
@@ -176,6 +204,32 @@
       XCTAssertEqual(
         try discover(),
         CompletedRecoveryInstallation(binding: freshHex, target: target, espUUID: ids[1]))
+      volumeReadFailed = true
+      volumeReads = 0
+      XCTAssertThrowsError(try discover())
+      XCTAssertThrowsError(try discover(freshHex))
+      XCTAssertEqual(volumeReads, 2)
+
+      // Old layouts must leave the installer available, even if their volumes are gone.
+      let disks = try XCTUnwrap(listing["AllDisksAndPartitions"] as? [[String: Any]])
+      let parts = try XCTUnwrap(disks.first?["Partitions"] as? [[String: Any]])
+      var resized = parts
+      resized[3]["Size"] = UInt64(2000)
+      volumeReads = 0
+      for changed in [Array(parts.dropLast()), resized, parts + [parts[0]]] {
+        currentListing = ["AllDisksAndPartitions": [["Partitions": changed]]]
+        XCTAssertNil(try discover())
+        XCTAssertNil(try discover(freshHex))
+      }
+      XCTAssertEqual(volumeReads, 0)
+      currentListing = listing
+      volumeReadFailed = false
+      groupRemoved = true
+      XCTAssertNil(try discover(), "matching partitions can outlive the volume group")
+      XCTAssertNil(try discover(freshHex))
+      XCTAssertEqual(volumeReads, 2)
+      groupRemoved = false
+      XCTAssertEqual(try discover()?.binding, freshHex)
       listed = 0
       XCTAssertNil(try discover(resetHex))
       XCTAssertEqual(listed, 0, "a completed reset needs no account target of its own")

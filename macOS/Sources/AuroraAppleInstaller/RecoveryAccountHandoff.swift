@@ -394,7 +394,7 @@
       in workingDirectory: URL, binding: String? = nil, owner: uid_t = 0,
       read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead,
       partitions: () throws -> [String: Any] = RecoveryAccountHandoff.partitionList,
-      liveTarget: (String, String) throws -> RecoveryAccountTarget =
+      liveTarget: (String, String) throws -> RecoveryAccountTarget? =
         RecoveryAccountHandoff.liveTarget(group:esp:),
       finished: (RecoveryAccountTarget) throws -> Bool = RecoveryAccountHandoff.recoveryFinished(_:)
     ) throws -> CompletedRecoveryInstallation? {
@@ -440,18 +440,18 @@
             URL(fileURLWithPath: file.path + ".\(identifier).evidence"), 65536)
         }
         let identity = try completedEvidence(transcript: bytes, evidence: evidence)
-        if let current = try? liveTarget(identity.group, identity.esp) {
-          do {
-            try requireLivePartitions(evidence: evidence, listing: listing)
-          } catch { continue }
-          // Leave completed and deferred installs to the existing-install options.
-          // An inconclusive owner check must not select a different installation.
-          if binding == nil, try finished(current) { continue }
-          found.append(
-            CompletedRecoveryInstallation(
-              binding: file.deletingPathExtension().lastPathComponent, target: current,
-              espUUID: identity.esp))
-        }
+        // An old journal can outlive a removed or resized installation.
+        do {
+          try requireLivePartitions(evidence: evidence, listing: listing)
+        } catch { continue }
+        // Once all four partitions match, a failed volume or owner lookup
+        // must not hide the unfinished installation or select another one.
+        guard let current = try liveTarget(identity.group, identity.esp) else { continue }
+        if binding == nil, try finished(current) { continue }
+        found.append(
+          CompletedRecoveryInstallation(
+            binding: file.deletingPathExtension().lastPathComponent, target: current,
+            espUUID: identity.esp))
       }
       return try uniqueInstallation(found)
     }
@@ -569,23 +569,37 @@
       }
     }
 
-    static func liveTarget(group: String, esp: String) throws -> RecoveryAccountTarget {
-      let bytes = try AccountNativeCommand.checked(
-        "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
-      guard
-        let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
-          as? [String: Any], let containers = tree["Containers"] as? [[String: Any]]
-      else { throw AccountSetupFailure("Couldn’t inspect the installation volumes.") }
+    /// A volume group can be deleted without changing any partition. Only a
+    /// complete inventory with neither member establishes that it is gone.
+    static func installationVolumes(
+      group: String, containers: [[String: Any]], disk: (String) throws -> [String: Any]
+    ) throws -> (system: [String: Any], data: [String: Any])? {
       var system: [String: Any]?
       var data: [String: Any]?
+      var complete = !containers.isEmpty
       for container in containers {
-        for volume in container["Volumes"] as? [[String: Any]] ?? [] {
-          let roles = volume["Roles"] as? [String] ?? []
-          guard roles.contains("System") || roles.contains("Data"),
-            let uuid = volume["APFSVolumeUUID"] as? String
-          else { continue }
-          let info = try AccountNativeCommand.disk(uuid)
-          guard (info["APFSVolumeGroupID"] as? String)?.uppercased() == group else { continue }
+        guard let volumes = container["Volumes"] as? [[String: Any]] else {
+          complete = false
+          continue
+        }
+        for volume in volumes {
+          guard let roles = volume["Roles"] as? [String] else {
+            complete = false
+            continue
+          }
+          guard roles.contains("System") || roles.contains("Data") else { continue }
+          guard let uuid = volume["APFSVolumeUUID"] as? String, UUID(uuidString: uuid) != nil else {
+            complete = false
+            continue
+          }
+          let info = try disk(uuid)
+          guard let id = info["APFSVolumeGroupID"] as? String, UUID(uuidString: id) != nil,
+            (info["VolumeUUID"] as? String)?.uppercased() == uuid.uppercased()
+          else {
+            complete = false
+            continue
+          }
+          guard id.uppercased() == group else { continue }
           if roles.contains("System") {
             guard system == nil else {
               throw AccountSetupFailure("The System volume is ambiguous.")
@@ -598,9 +612,29 @@
           }
         }
       }
-      guard var system, let data, let systemUUID = system["VolumeUUID"] as? String,
+      if complete, system == nil, data == nil { return nil }
+      guard let system, let data else {
+        throw AccountSetupFailure("Couldn’t confirm both installation volumes.")
+      }
+      return (system, data)
+    }
+
+    static func liveTarget(group: String, esp: String) throws -> RecoveryAccountTarget? {
+      let bytes = try AccountNativeCommand.checked(
+        "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+      guard
+        let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+          as? [String: Any], let containers = tree["Containers"] as? [[String: Any]]
+      else { throw AccountSetupFailure("Couldn’t inspect the installation volumes.") }
+      guard
+        let pair = try installationVolumes(
+          group: group, containers: containers, disk: AccountNativeCommand.disk)
+      else { return nil }
+      var system = pair.system
+      let data = pair.data
+      guard let systemUUID = system["VolumeUUID"] as? String,
         let dataUUID = data["VolumeUUID"] as? String
-      else { throw AccountSetupFailure("The completed installation is no longer present.") }
+      else { throw AccountSetupFailure("Couldn’t read the installation volume identifiers.") }
       if (system["MountPoint"] as? String)?.isEmpty != false {
         _ = try AccountNativeCommand.checked(
           "/usr/sbin/diskutil", ["mount", "readOnly", systemUUID])
