@@ -4,7 +4,7 @@
   public enum AuroraRemovalKind: String, Codable, Equatable, Sendable {
     /// A startup container, its EFI partition and its Linux partitions.
     case installation
-    /// No installation left; only unallocated space directly after macOS.
+    /// Only unallocated space directly after macOS. Other systems stay put.
     case freeSpace
     /// One row of the Partitions screen: its partitions are deleted and
     /// their extent stays unallocated. macOS isn't resized.
@@ -98,22 +98,50 @@
       }
       return erased.count == partitions.count && normalized(erased) == normalized(partitions)
     }
+
+    /// Only the deleted partitions count. freedBytes also includes any gaps
+    /// already on disk, which this action must leave available.
+    public func returnsOnlySpaceErased(by erase: AuroraRemovalTicket) -> Bool {
+      guard erase.kind == .eraseToFreeSpace, kind == .freeSpace, id != erase.id,
+        deletions.isEmpty, startupDisk == nil, erasedPartitionUUIDs == nil,
+        startupContainerUUID == nil, reclaimBytes > 0,
+        macOSBytesAfter > erase.macOSBytesAfter,
+        macOSBytesAfter - erase.macOSBytesAfter == reclaimBytes,
+        erase.deletions.count == erase.erasedPartitionUUIDs?.count
+      else { return false }
+      var remaining = reclaimBytes
+      for item in erase.deletions {
+        guard item.bytes > 0, item.bytes <= remaining else { return false }
+        remaining -= item.bytes
+      }
+      return remaining == 0
+    }
   }
 
   public struct AuroraRemovalReply: Codable, Sendable {
     public let ticket: AuroraRemovalTicket?
+    /// Optional second review after a successful erase. The erase itself
+    /// never authorizes a resize.
+    public let spaceReview: AuroraRemovalTicket?
     public let completed: Bool
     public let requiresReview: Bool
     public let message: String
     public init(
       ticket: AuroraRemovalTicket? = nil, completed: Bool = false, requiresReview: Bool = false,
-      message: String
+      spaceReview: AuroraRemovalTicket? = nil, message: String
     ) {
+      self.spaceReview = spaceReview
       self.ticket = ticket
       self.completed = completed
       self.requiresReview = requiresReview
       self.message = message
     }
+  }
+
+  /// Only these reasons are safe to append to a completed erase. A failure
+  /// from a standalone scan may incorrectly say nothing changed.
+  struct PostEraseSpaceRefusal: Error {
+    let message: String
   }
 
   struct RemovalFailure: LocalizedError, Sendable {
@@ -324,10 +352,43 @@
     /// Give to macOS on the Partitions screen: only the free space directly
     /// after macOS, also when other systems follow it. It has no members, so
     /// it can never delete anything.
-    init(returningSpaceOn disks: any RemovalDiskOperating) throws {
+    init(returningSpaceOn disks: any RemovalDiskOperating, after erase: AuroraRemovalPlan? = nil)
+      throws
+    {
       let snapshot = try disks.snapshot()
-      let (macOS, target) = try RemovalLayout.spaceAfterMacOS(snapshot)
-      try Self.checkGrowth(macOS, to: target, in: snapshot, disks: disks)
+      let bytes = erase?.members.reduce(UInt64(0)) { $0 + $1.size } ?? 0
+      if let erase {
+        try erase.validate(snapshot, removed: Set(erase.members.map(\.uuid)))
+        guard erase.erased?.freedOffset == erase.macOS.end else {
+          throw PostEraseSpaceRefusal(
+            message:
+              "The erased space isn’t directly after the running macOS. Growing into it would require moving another partition."
+          )
+        }
+        guard bytes >= RemovalLayout.minimumFreeSpace else {
+          throw PostEraseSpaceRefusal(
+            message: "The erased space is too small to return on its own.")
+        }
+      }
+      let (macOS, maximum) = try RemovalLayout.spaceAfterMacOS(snapshot)
+      let target: UInt64
+      if let erase {
+        // A different free gap can already exist next to macOS. Every
+        // deleted partition must fit inside this exact gap. Return only
+        // their combined size, preserving any pre-existing free capacity.
+        guard erase.kind == .eraseToFreeSpace, bytes <= maximum - macOS.size,
+          erase.members.allSatisfy({ $0.offset >= macOS.end && $0.end <= macOS.offset + maximum })
+        else {
+          throw PostEraseSpaceRefusal(
+            message:
+              "Another partition separates this space from macOS. It can’t grow across that partition."
+          )
+        }
+        target = macOS.size + bytes
+      } else {
+        target = maximum
+      }
+      try Self.checkGrowth(macOS, to: target, in: snapshot, disks: disks, afterErase: erase != nil)
       self.snapshot = snapshot
       kind = .freeSpace
       installation = nil
@@ -338,14 +399,22 @@
       self.macOS = macOS
       targetMacOSBytes = target
       startup = nil
+      // Don't issue a new ticket if a neighbour changed during the APFS query.
+      try validate(disks.snapshot(), removed: [])
     }
 
     private static func checkGrowth(
       _ macOS: RemovalPartition, to target: UInt64, in snapshot: RemovalSnapshot,
-      disks: any RemovalDiskOperating
+      disks: any RemovalDiskOperating, afterErase: Bool = false
     ) throws {
       let limit = try disks.growLimit(macOS, disk: snapshot.disk)
-      guard limit.addingReportingOverflow(1_048_576).partialValue >= target else {
+      guard limit > macOS.size, target - min(target, limit) <= 1_048_576 else {
+        if afterErase {
+          throw PostEraseSpaceRefusal(
+            message:
+              "APFS reports that macOS can only grow to \(RemovalText.size(limit)). Returning the erased space would require \(RemovalText.size(target))."
+          )
+        }
         throw RemovalFailure(
           message: RemovalText.growthLimited(free: target - macOS.size, limit: limit))
       }
@@ -360,10 +429,9 @@
       }.sorted { $0.offset < $1.offset }
     }
 
-    /// Free space only: the extent macOS takes, when other partitions follow
-    /// it. Their installation journals still prove what they are.
+    /// Never discard journals for systems before or after the returned gap.
     var returnedExtent: Range<UInt64>? {
-      followingPartitions.isEmpty ? nil : macOS.end..<(macOS.offset + targetMacOSBytes)
+      kind == .freeSpace ? macOS.end..<(macOS.offset + targetMacOSBytes) : nil
     }
 
     /// Erase to free space: deletes a row of the Partitions screen and
@@ -519,12 +587,18 @@
           "The installation stopped after it made this startup container. Nothing else is deleted."
         )
       } else {
-        notes.append(
-          "macOS takes all the unallocated space directly after it, whatever put it there.")
-        if let next = followingPartitions.first {
+        let boundary = macOS.offset + targetMacOSBytes
+        let nextPartition = parts.first { $0.offset >= boundary }
+        if let nextPartition, nextPartition.offset > boundary {
+          notes.append(
+            "Only the amount just erased goes back to macOS. The existing \(RemovalText.size(nextPartition.offset - boundary)) stays free. No other partition moves."
+          )
+        } else if let next = followingPartitions.first {
           notes.append(
             "macOS grows only up to \(next.identifier). Every partition from there on stays as it is."
           )
+        } else {
+          notes.append("macOS takes the unallocated space directly after it.")
         }
       }
       var kept = [
@@ -637,7 +711,7 @@
     func growLimit(_ macOS: RemovalPartition, disk: String) throws -> UInt64
     func deleteContainer(_ stub: RemovalPartition, disk: String) throws
     func erasePartition(_ partition: RemovalPartition, disk: String) throws
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws
     /// Every store the Mac may start up from next: the startup disk and any
     /// one-time choice. Nil when one can't be read.
     func startupStores(_ snapshot: RemovalSnapshot) throws -> [String]?
@@ -841,14 +915,20 @@
       try plan.validate(current, removed: removed)
       let macOS = try plan.live(plan.macOS, in: current)
       let limit = try disks.growLimit(macOS, disk: current.disk)
-      guard limit.addingReportingOverflow(1_048_576).partialValue >= plan.targetMacOSBytes else {
+      let target = min(limit, plan.targetMacOSBytes)
+      guard target > macOS.size, plan.targetMacOSBytes - target <= 1_048_576 else {
         throw RemovalFailure(
           message:
             "macOS reports it can only grow to \(RemovalText.size(limit)), not \(RemovalText.size(plan.targetMacOSBytes))."
         )
       }
+      // The limit query can take time. Recheck the neighbours before the
+      // write and never ask diskutil to fill an unbounded, possibly new gap.
+      let live = try disks.snapshot()
+      try plan.validate(live, removed: removed)
+      let store = try plan.live(macOS, in: live)
       if plan.members.isEmpty { try record("returning-space-to-macos") }
-      try disks.growContainer(macOS, disk: current.disk)
+      try disks.growContainer(store, disk: live.disk, to: target)
       try plan.validate(disks.snapshot(), removed: removed, expanded: true)
       try record("complete")
     }
