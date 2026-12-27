@@ -7,6 +7,16 @@ import XCTest
 @testable import AuroraAppleInstallerTrustCore
 
 final class LiveNativeInspectionTests: XCTestCase {
+  func testOnlyDesktopInstallsCanHandOffANetworkPayload() throws {
+    let payload = try PinnedInstallerArtifact(
+      role: "payload", sourceURL: XCTUnwrap(URL(string: "https://example.com/recovery-test.bin")),
+      fileName: "recovery-test.bin", expectedDigest: "sha256:" + String(repeating: "1", count: 64),
+      expectedSizeBytes: 1)
+    XCTAssertFalse(LiveInstallerEnvironment.canDeferPayload(payload, inRecovery: true))
+    XCTAssertTrue(LiveInstallerEnvironment.canDeferPayload(payload, inRecovery: false))
+    XCTAssertFalse(LiveInstallerEnvironment.canDeferPayload(nil, inRecovery: false))
+  }
+
   func testStartupDefersRecoveryQueryUntilTheInstalledServiceIsAuthenticated() async throws {
     for status in [InstallerHelperStatus.missing, .outdated, .disabled, .busy] {
       let events = LiveInspectionEvents()
