@@ -105,33 +105,43 @@
           })
       }
       guard let root = try initial.value(0) as? [String: Any],
-        root["Internal"] as? Bool == true,
-        let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
+        root["Internal"] as? Bool == true
+      else { throw unreadable("D01", "macOS doesn’t report its startup volume as internal") }
+      guard let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
         let store = stores.first?["APFSPhysicalStore"] as? String,
         let rootReference = root["APFSContainerReference"] as? String
-      else { throw invalid() }
+      else {
+        throw unreadable("D02", "the startup volume doesn’t name exactly one APFS store")
+      }
       // Apple NVMe disks can report VirtualOrPhysical=Unknown in `info`.
       // Require membership in diskutil's independent internal/physical listing;
       // never infer that Unknown alone means a physical disk.
       guard let list = try initial.value(1) as? [String: Any],
         let whole = list["AllDisksAndPartitions"] as? [[String: Any]]
-      else { throw invalid() }
+      else { throw unreadable("D03", "the list of internal disks is missing") }
       let matchingEntries = whole.filter { candidate in
         (candidate["Partitions"] as? [[String: Any]] ?? []).contains {
           $0["DeviceIdentifier"] as? String == store
         }
       }
-      guard matchingEntries.count == 1, let entry = matchingEntries.first else { throw invalid() }
+      guard matchingEntries.count == 1, let entry = matchingEntries.first else {
+        throw unreadable(
+          "D04", "\(store) is on \(matchingEntries.count) listed internal disks, not on one")
+      }
       let disk = try string(entry, "DeviceIdentifier")
       guard whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
         entry["Content"] as? String == "GUID_partition_scheme",
-        let records = entry["Partitions"] as? [[String: Any]], records.count <= maximumPartitions
-      else { throw invalid() }
+        let records = entry["Partitions"] as? [[String: Any]]
+      else { throw unreadable("D05", "\(disk) isn’t listed once with a GUID partition map") }
+      guard records.count <= maximumPartitions else {
+        throw unreadable(
+          "D06", "\(disk) has \(records.count) partitions, more than \(maximumPartitions)")
+      }
       let identifiers = try records.map { try string($0, "DeviceIdentifier") }
       let storeMatches = identifiers.indices.filter { identifiers[$0] == store }
       guard Set(identifiers).count == identifiers.count,
         storeMatches.count == 1, let storeIndex = storeMatches.first
-      else { throw invalid() }
+      else { throw unreadable("D07", "\(disk) lists a partition twice") }
       // Wave 2: whole-disk info and each partition's info (including the root
       // APFS physical store, queried once instead of twice) are independent.
       let diskIndex = identifiers.count
@@ -155,41 +165,51 @@
         diskInfo["WholeDisk"] as? Bool == true,
         ["Physical", "Unknown"].contains(diskInfo["VirtualOrPhysical"] as? String ?? ""),
         diskInfo["Content"] as? String == "GUID_partition_scheme"
-      else { throw invalid() }
+      else { throw unreadable("D08", "the details of \(disk) don’t match the disk list") }
       guard let physical = try reads.value(storeIndex) as? [String: Any],
         try string(physical, "ParentWholeDisk") == disk
-      else { throw invalid() }
+      else { throw unreadable("D09", "\(store) isn’t reported as part of \(disk)") }
       let parts = try records.indices.map { index -> RemovalPartition in
-        guard let info = try reads.value(index) as? [String: Any] else { throw invalid() }
+        let part = identifiers[index]
+        guard let info = try reads.value(index) as? [String: Any] else {
+          throw unreadable("D10", "\(part) has no details")
+        }
         // A BSD name may have been reassigned between list and info.
         let listed = records[index]
-        guard try string(info, "ParentWholeDisk") == disk,
-          try string(info, "DeviceIdentifier") == identifiers[index],
-          try uuid(info, "DiskUUID") == uuid(listed, "DiskUUID"),
-          try string(info, "Content") == string(listed, "Content"),
-          try number(info, "Size") == number(listed, "Size")
-        else { throw invalid() }
-        let offset = try number(info, "PartitionMapPartitionOffset")
-        let size = try number(info, "Size")
-        guard size > 0, !offset.addingReportingOverflow(size).overflow else { throw invalid() }
+        guard try string(info, "ParentWholeDisk", of: part) == disk,
+          try string(info, "DeviceIdentifier", of: part) == identifiers[index],
+          try uuid(info, "DiskUUID", of: part) == uuid(listed, "DiskUUID", of: part),
+          try string(info, "Content", of: part) == string(listed, "Content", of: part),
+          try number(info, "Size", of: part) == number(listed, "Size", of: part)
+        else { throw unreadable("D11", "the details of \(part) don’t match the disk list") }
+        let offset = try number(info, "PartitionMapPartitionOffset", of: part)
+        let size = try number(info, "Size", of: part)
+        guard size > 0, !offset.addingReportingOverflow(size).overflow else {
+          throw unreadable("D12", "\(part) has an impossible size or position")
+        }
         return RemovalPartition(
-          identifier: try string(info, "DeviceIdentifier"), uuid: try uuid(info, "DiskUUID"),
-          type: try string(info, "Content"), offset: offset, size: size,
+          identifier: try string(info, "DeviceIdentifier", of: part),
+          uuid: try uuid(info, "DiskUUID", of: part),
+          type: try string(info, "Content", of: part), offset: offset, size: size,
           name: info["VolumeName"] as? String ?? "")
       }.sorted { $0.offset < $1.offset }
       guard Set(parts.map(\.uuid)).count == parts.count,
         try parts.last?.end ?? 0 <= number(diskInfo, "Size"),
         zip(parts, parts.dropFirst()).allSatisfy({ $0.end <= $1.offset })
-      else { throw invalid() }
+      else {
+        throw unreadable(
+          "D13", "partitions of \(disk) overlap, share an ID or end behind the disk")
+      }
       guard let groups = try initial.value(2) as? [String: String],
         let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
-      else { throw invalid() }
+      else { throw unreadable("D14", "the list of APFS containers is missing") }
       var containers = [RemovalContainer]()
       var rootUUID: String?
       for raw in rawContainers {
+        let container = raw["ContainerReference"] as? String ?? "an APFS container"
         guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
-          throw invalid()
+          throw unreadable("D15", "\(container) has no list of stores")
         }
         let matching = physicalStores.compactMap { item in
           parts.first { $0.identifier == item["DeviceIdentifier"] as? String }
@@ -197,20 +217,28 @@
         if matching.isEmpty { continue }
         guard matching.count == 1, physicalStores.count == 1,
           let volumes = raw["Volumes"] as? [[String: Any]]
-        else { throw invalid() }
+        else {
+          throw unreadable("D16", "\(container) has several stores or no list of volumes")
+        }
         let parsed = try volumes.map { item -> RemovalVolume in
-          guard let roles = item["Roles"] as? [String] else { throw invalid() }
-          let volumeUUID = try uuid(item, "APFSVolumeUUID")
+          guard let roles = item["Roles"] as? [String] else {
+            throw unreadable("D17", "a volume of \(container) has no roles")
+          }
+          let volumeUUID = try uuid(item, "APFSVolumeUUID", of: "a volume of \(container)")
           return RemovalVolume(
-            uuid: volumeUUID, name: try string(item, "Name"), roles: roles.sorted(),
-            group: groups[volumeUUID], identifier: try string(item, "DeviceIdentifier"))
+            uuid: volumeUUID,
+            name: try string(item, "Name", of: "a volume of \(container)"),
+            roles: roles.sorted(), group: groups[volumeUUID],
+            identifier: try string(item, "DeviceIdentifier", of: "a volume of \(container)"))
         }.sorted { $0.uuid < $1.uuid }
-        let containerUUID = try uuid(raw, "APFSContainerUUID")
+        let containerUUID = try uuid(raw, "APFSContainerUUID", of: container)
         if raw["ContainerReference"] as? String == rootReference { rootUUID = containerUUID }
         containers.append(
           RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
       }
-      guard let rootUUID else { throw invalid() }
+      guard let rootUUID else {
+        throw unreadable("D18", "the running macOS isn’t in an APFS container of \(disk)")
+      }
       return RemovalSnapshot(
         disk: disk, devicePath: try string(diskInfo, "DeviceTreePath"),
         diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
@@ -221,16 +249,20 @@
     /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
     private func volumeGroups() throws -> [String: String] {
       let listing = try plist(["apfs", "listVolumeGroups", "-plist"])
-      guard let containers = listing["Containers"] as? [[String: Any]] else { throw invalid() }
+      guard let containers = listing["Containers"] as? [[String: Any]] else {
+        throw unreadable("D19", "the list of APFS volume groups is missing")
+      }
       var result = [String: String]()
       for container in containers {
         for group in container["VolumeGroups"] as? [[String: Any]] ?? [] {
-          let groupUUID = try uuid(group, "APFSVolumeGroupUUID")
-          guard let volumes = group["Volumes"] as? [[String: Any]] else { throw invalid() }
+          let groupUUID = try uuid(group, "APFSVolumeGroupUUID", of: "a volume group")
+          guard let volumes = group["Volumes"] as? [[String: Any]] else {
+            throw unreadable("D20", "an APFS volume group has no list of volumes")
+          }
           for volume in volumes {
-            let volumeUUID = try uuid(volume, "DiskUUID")
+            let volumeUUID = try uuid(volume, "DiskUUID", of: "a volume in a group")
             guard result.updateValue(groupUUID, forKey: volumeUUID) == nil else {
-              throw invalid()
+              throw unreadable("D21", "an APFS volume is in two volume groups")
             }
           }
         }
@@ -558,7 +590,9 @@
       guard
         let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)
           as? [String: Any]
-      else { throw invalid() }
+      else {
+        throw unreadable("D22", "diskutil \(arguments.first ?? "") gave an unexpected answer")
+      }
       return value
     }
     private func run(_ arguments: [String]) throws -> Data { try commands(arguments) }
@@ -665,21 +699,37 @@
       }
       return URL(fileURLWithPath: path, isDirectory: true)
     }
-    private func string(_ value: [String: Any], _ key: String) throws -> String {
-      guard let result = value[key] as? String, !result.isEmpty else { throw invalid() }
+    private func string(
+      _ value: [String: Any], _ key: String, of subject: String = "the answer"
+    ) throws -> String {
+      guard let result = value[key] as? String, !result.isEmpty else {
+        throw unreadable("D23", "\(subject) has no \(key)")
+      }
       return result
     }
-    private func uuid(_ value: [String: Any], _ key: String) throws -> String {
-      guard let result = UUID(uuidString: try string(value, key)) else { throw invalid() }
+    private func uuid(
+      _ value: [String: Any], _ key: String, of subject: String = "the answer"
+    ) throws -> String {
+      guard let result = UUID(uuidString: try string(value, key, of: subject)) else {
+        throw unreadable("D24", "\(key) of \(subject) isn’t a UUID")
+      }
       return result.uuidString
     }
-    private func number(_ value: [String: Any], _ key: String) throws -> UInt64 {
-      guard let result = value[key] as? NSNumber, result.int64Value >= 0 else { throw invalid() }
+    private func number(
+      _ value: [String: Any], _ key: String, of subject: String = "the answer"
+    ) throws -> UInt64 {
+      guard let result = value[key] as? NSNumber, result.int64Value >= 0 else {
+        throw unreadable("D25", "\(subject) has no valid \(key)")
+      }
       return result.uint64Value
     }
-    private func invalid() -> RemovalFailure {
+
+    /// A refusal while reading the disk. The code stands for one check, so a
+    /// report or a photo of the page is enough to know which one refused. The
+    /// reason names partitions and fields, never a volume's name.
+    private func unreadable(_ code: String, _ reason: String) -> RemovalFailure {
       RemovalFailure(
-        message: "Couldn’t verify the macOS disk layout.")
+        message: "Couldn’t verify the macOS disk layout (\(code): \(reason)).")
     }
   }
 

@@ -477,6 +477,37 @@
       XCTAssertThrowsError(try fake.makeOperator().snapshot())
     }
 
+    /// Each refusal says which check it was and on which partition, never a
+    /// volume's name: a photo of the page has to be enough to find the cause.
+    func testUnreadableLayoutNamesTheCheckAndThePartition() {
+      func refusal(_ change: (FakeDiskutil) -> Void) -> String {
+        let fake = FakeDiskutil(F.converged())
+        change(fake)
+        do {
+          _ = try fake.makeOperator().snapshot()
+          return "accepted"
+        } catch { return (error as? RemovalFailure)?.message ?? "\(error)" }
+      }
+      func says(_ text: String) -> String {
+        "Couldn’t verify the macOS disk layout (\(text))."
+      }
+      XCTAssertEqual(
+        refusal { $0.override["info -plist /"] = ["Internal": false] },
+        says("D01: macOS doesn’t report its startup volume as internal"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0"] = ["VirtualOrPhysical": "Virtual"] },
+        says("D08: the details of disk0 don’t match the disk list"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0s2"] = ["Size": 4096] },
+        says("D11: the details of disk0s2 don’t match the disk list"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
+        says("D23: disk0s2 has no DiskUUID"))
+      XCTAssertEqual(
+        refusal { $0.duplicateGroupMembership = true },
+        says("D21: an APFS volume is in two volume groups"))
+    }
+
     // MARK: Safe file access
 
     func testFileTreeRefusesLinksAndOversizeAndReportsOnlyENOENTAsAbsent() throws {
