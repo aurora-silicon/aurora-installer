@@ -19,7 +19,7 @@ import SwiftUI
 /// logo's centre, so colour waves run in from the edges; once settled, each
 /// character finishes its cycle and fades in 8 steps to the final colour.
 ///
-/// By default the logo first appears with `OmarchyLaserEtch`, the effect the
+/// By default the logo first appears with `AuroraLaserEtch`, the effect the
 /// x86 installer's dashboard reveals the same logo with (`reveal: false`
 /// skips it).
 ///
@@ -27,7 +27,7 @@ import SwiftUI
 /// the theme's own terminal colours (`Style.osakaJadeTerminal`). The block
 /// characters (▄ ▀ █) are drawn as cell rectangles, so the art is crisp at
 /// any size and needs no font. Reduce Motion draws the final frame.
-struct OmarchyLogoAnimation: View {
+struct AuroraLogoAnimation: View {
   /// The gradient the logo shimmers through and the colour it settles on,
   /// as 0xRRGGBB (the effect's integer colour steps need the raw values).
   struct Style: Sendable, Equatable {
@@ -51,7 +51,7 @@ struct OmarchyLogoAnimation: View {
   /// Draw the dark terminal well behind the logo.
   var showsWell = true
   /// Reveal the logo first with the x86 installer's laser etch
-  /// (`OmarchyLaserEtch`, about 2 s), then shimmer.
+  /// (`AuroraLaserEtch`, about 2 s), then shimmer.
   var reveal = true
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -163,7 +163,7 @@ struct OmarchyLogoAnimation: View {
     let still = reduceMotion || isDone
     Group {
       if reveal && !revealed && !reduceMotion {
-        OmarchyLaserEtch(settle: style.settle) {
+        AuroraLaserEtch(settle: style.settle) {
           start = Date()
           revealed = true
         }
@@ -181,15 +181,15 @@ struct OmarchyLogoAnimation: View {
     .aspectRatio(
       CGFloat(Self.columns) * Self.cellAspect / CGFloat(Self.rows), contentMode: .fit
     )
-    .shadow(color: OmarchyPalette.rgb(style.settle).opacity(0.35), radius: 8)
+    .shadow(color: AuroraPalette.rgb(style.settle).opacity(0.35), radius: 8)
     .padding(showsWell ? 18 : 0)
     .background {
       if showsWell {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .fill(OmarchyPalette.terminal)
+          .fill(AuroraPalette.terminal)
           .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .strokeBorder(OmarchyPalette.rgb(0x1F2D25)))
+              .strokeBorder(AuroraPalette.rgb(0x1F2D25)))
       }
     }
     .onAppear {
@@ -271,16 +271,16 @@ struct OmarchyLogoAnimation: View {
         .addRect(rect.insetBy(dx: -0.2, dy: -0.2))
     }
     for (hex, path) in paths {
-      context.fill(path, with: .color(OmarchyPalette.rgb(hex)))
+      context.fill(path, with: .color(AuroraPalette.rgb(hex)))
     }
   }
 }
 
 #Preview("Logo animation, shimmering") {
-  OmarchyLogoAnimation()
+  AuroraLogoAnimation()
     .frame(width: 600)
     .padding(30)
-    .background(OmarchyPalette.ink)
+    .background(AuroraPalette.ink)
 }
 
 #Preview("Logo animation, settles after 3 s") {
@@ -288,12 +288,12 @@ struct OmarchyLogoAnimation: View {
     @State private var settled = false
     var body: some View {
       VStack(spacing: 16) {
-        OmarchyLogoAnimation(settled: settled)
+        AuroraLogoAnimation(settled: settled)
         Button(settled ? "Shimmer" : "Settle") { settled.toggle() }
       }
       .frame(width: 600)
       .padding(30)
-      .background(OmarchyPalette.ink)
+      .background(AuroraPalette.ink)
       .task {
         try? await Task.sleep(for: .seconds(3))
         settled = true
@@ -304,8 +304,8 @@ struct OmarchyLogoAnimation: View {
 }
 
 #Preview("Logo animation, Osaka Jade terminal colours") {
-  OmarchyLogoAnimation(style: .osakaJadeTerminal)
+  AuroraLogoAnimation(style: .osakaJadeTerminal)
     .frame(width: 600)
     .padding(30)
-    .background(OmarchyPalette.ink)
+    .background(AuroraPalette.ink)
 }

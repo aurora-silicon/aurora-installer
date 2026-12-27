@@ -20,7 +20,7 @@ import SwiftUI
 /// The maze order and the sparks come from a seeded generator, so every
 /// run looks alike (ttfx's own runs differ by seed). Reduce Motion draws
 /// the final frame and reports `onFinished` at once.
-struct OmarchyLaserEtch: View {
+struct AuroraLaserEtch: View {
   /// The colour every character settles on (Omarchy: ANSI 2, its green).
   var settle: UInt32 = 0x8BCF5A
   /// Called once when the last spark has gone.
@@ -44,8 +44,8 @@ struct OmarchyLaserEtch: View {
       }
     }
     .aspectRatio(
-      CGFloat(OmarchyLogoAnimation.columns) * OmarchyLogoAnimation.cellAspect
-        / CGFloat(OmarchyLogoAnimation.rows),
+      CGFloat(AuroraLogoAnimation.columns) * AuroraLogoAnimation.cellAspect
+        / CGFloat(AuroraLogoAnimation.rows),
       contentMode: .fit
     )
     .task {
@@ -97,8 +97,8 @@ struct OmarchyLaserEtch: View {
   }
 
   static func plan(settle: UInt32) -> Plan {
-    let lines = OmarchyLogoAnimation.logo.map { Array($0) }
-    let columns = OmarchyLogoAnimation.columns
+    let lines = AuroraLogoAnimation.logo.map { Array($0) }
+    let columns = AuroraLogoAnimation.columns
     let rows = lines.count
     func character(_ line: Int, _ column: Int) -> Character {
       column < lines[line].count ? lines[line][column] : " "
@@ -152,7 +152,7 @@ struct OmarchyLaserEtch: View {
           steps: max(1, Int((length / 0.3).rounded(.toNearestOrEven))),
           symbol: symbols[rng.below(symbols.count)]))
     }
-    let spectrum = OmarchyLogoAnimation.spectrum
+    let spectrum = AuroraLogoAnimation.spectrum
     let cool = spectrum([0xFFE680, 0xFF7B00, settle], 8, false)
     let sparkColors: [UInt32] =
       spectrum([0xFFFFFF, 0xFFE680], 3, false)
@@ -189,11 +189,11 @@ struct OmarchyLaserEtch: View {
   }
 }
 
-extension OmarchyLaserEtch.Plan {
+extension AuroraLaserEtch.Plan {
   func draw(in context: inout GraphicsContext, size: CGSize, frame: Int) {
-    let columns = CGFloat(OmarchyLogoAnimation.columns)
-    let rows = CGFloat(OmarchyLogoAnimation.rows)
-    let aspect = OmarchyLogoAnimation.cellAspect
+    let columns = CGFloat(AuroraLogoAnimation.columns)
+    let rows = CGFloat(AuroraLogoAnimation.rows)
+    let aspect = AuroraLogoAnimation.cellAspect
     let cellHeight = min(size.height / rows, size.width / (columns * aspect))
     let cellWidth = cellHeight * aspect
     let origin = CGPoint(
@@ -206,7 +206,7 @@ extension OmarchyLaserEtch.Plan {
     let font = Font.system(size: cellHeight * 0.9, weight: .bold, design: .monospaced)
     func glyph(_ text: String, _ hex: UInt32, in cell: CGRect) {
       context.draw(
-        Text(text).font(font).foregroundStyle(OmarchyPalette.rgb(hex)),
+        Text(text).font(font).foregroundStyle(AuroraPalette.rgb(hex)),
         at: CGPoint(x: cell.midX, y: cell.midY))
     }
 
@@ -229,7 +229,7 @@ extension OmarchyLaserEtch.Plan {
       blocks[hex, default: Path()].addRect(shape.insetBy(dx: -0.2, dy: -0.2))
     }
     for (hex, path) in blocks {
-      context.fill(path, with: .color(OmarchyPalette.rgb(hex)))
+      context.fill(path, with: .color(AuroraPalette.rgb(hex)))
     }
 
     // The laser: "*" on the current character, "/" up and to the right to
@@ -255,7 +255,7 @@ extension OmarchyLaserEtch.Plan {
       guard colour < sparkColors.count else { continue }
       let linear = min(Double(age) / Double(spark.steps), 1)
       let eased = sin(linear * .pi / 2)
-      let point = OmarchyLaserEtch.bezier(spark.start, spark.control, spark.end, eased)
+      let point = AuroraLaserEtch.bezier(spark.start, spark.control, spark.end, eased)
       glyph(spark.symbol, sparkColors[colour], in: rect(point.x, point.y))
     }
   }
@@ -287,12 +287,12 @@ private struct SplitMix64 {
     @State private var run = 0
     var body: some View {
       VStack(spacing: 16) {
-        OmarchyLaserEtch().id(run)
+        AuroraLaserEtch().id(run)
         Button("Replay") { run += 1 }
       }
       .frame(width: 600)
       .padding(30)
-      .background(OmarchyPalette.terminal)
+      .background(AuroraPalette.terminal)
     }
   }
   return Demo()

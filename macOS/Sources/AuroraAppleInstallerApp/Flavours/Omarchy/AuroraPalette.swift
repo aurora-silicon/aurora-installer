@@ -4,7 +4,7 @@ import SwiftUI
 /// #0F1814. `InstallerPalette.omarchy` carries the colours every shared
 /// component reads; this holds what only Omarchy's pieces draw (the
 /// wordmark ramp, the logo animation's stops, the credit's heart).
-enum OmarchyPalette {
+enum AuroraPalette {
   /// The jade green: accents, the settled logo, the pulse glow.
   static let jade = rgb(0x8BCF5A)
   /// Hover and highlight green.
@@ -60,14 +60,14 @@ enum OmarchyPalette {
   }
 }
 
-struct OmarchyPalettePreviews: PreviewProvider {
+struct AuroraPalettePreviews: PreviewProvider {
   private static let swatches: [(String, Color)] = [
-    ("jade", OmarchyPalette.jade), ("jadeBright", OmarchyPalette.jadeBright),
-    ("jadeDeep", OmarchyPalette.jadeDeep), ("jadeInk", OmarchyPalette.jadeInk),
-    ("ink", OmarchyPalette.ink), ("panel", OmarchyPalette.panel),
-    ("terminal", OmarchyPalette.terminal), ("line", OmarchyPalette.line),
-    ("text", OmarchyPalette.text), ("secondaryText", OmarchyPalette.secondaryText),
-    ("heart", OmarchyPalette.heart), ("ansiCyan", OmarchyPalette.ansiCyan),
+    ("jade", AuroraPalette.jade), ("jadeBright", AuroraPalette.jadeBright),
+    ("jadeDeep", AuroraPalette.jadeDeep), ("jadeInk", AuroraPalette.jadeInk),
+    ("ink", AuroraPalette.ink), ("panel", AuroraPalette.panel),
+    ("terminal", AuroraPalette.terminal), ("line", AuroraPalette.line),
+    ("text", AuroraPalette.text), ("secondaryText", AuroraPalette.secondaryText),
+    ("heart", AuroraPalette.heart), ("ansiCyan", AuroraPalette.ansiCyan),
   ]
 
   static var previews: some View {
@@ -75,19 +75,19 @@ struct OmarchyPalettePreviews: PreviewProvider {
       ForEach(swatches, id: \.0) { name, color in
         HStack(spacing: 10) {
           RoundedRectangle(cornerRadius: 4).fill(color).frame(width: 44, height: 20)
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(OmarchyPalette.line))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(AuroraPalette.line))
           Text(name).font(.system(size: 12, design: .monospaced))
-            .foregroundStyle(OmarchyPalette.text)
+            .foregroundStyle(AuroraPalette.text)
         }
       }
       HStack(spacing: 0) {
-        ForEach(Array(OmarchyPalette.wordmarkRowsDark.enumerated()), id: \.offset) { _, color in
+        ForEach(Array(AuroraPalette.wordmarkRowsDark.enumerated()), id: \.offset) { _, color in
           color.frame(width: 14, height: 14)
         }
       }
     }
     .padding(20)
-    .background(OmarchyPalette.ink)
+    .background(AuroraPalette.ink)
     .previewDisplayName("Omarchy palette")
   }
 }

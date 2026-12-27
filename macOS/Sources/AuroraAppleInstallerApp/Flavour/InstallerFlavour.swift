@@ -439,7 +439,7 @@ extension InstallerFlavour {
     allowsDeveloperMode: true,
     hiddenOptions: [HiddenOption(kind: .encryption, key: "e")],
     updateFeed: nil,
-    artwork: OmarchyArtwork())
+    artwork: AuroraArtwork())
 }
 
 private struct InstallerFlavourKey: EnvironmentKey {

@@ -7,7 +7,7 @@ import SwiftUI
 /// Jade terminal card. The page template draws the masthead, the step bar,
 /// the credit footer ("Made with ♥ by Omarchy Team M & The Community" +
 /// "Powered by Aurora") and the primary Install Omarchy button (Return).
-struct OmarchyWelcome: View {
+struct AuroraWelcome: View {
   let target: any InstallTarget
   var strings: AuroraStrings = .current
   @Environment(\.installerFlavour) private var flavour
@@ -29,7 +29,7 @@ struct OmarchyWelcome: View {
 
   private var copy: some View {
     VStack(alignment: .leading, spacing: Space.m) {
-      OmarchyWordmark()
+      AuroraWordmark()
         .frame(maxWidth: Self.wordmarkWidth, alignment: .leading)
         .accessibilityLabel(target.displayName)
       Text(strings.greeterTagline)
@@ -123,7 +123,7 @@ private struct BlinkingCursor: View {
 }
 
 #Preview("Omarchy welcome") {
-  OmarchyWelcome(target: DistributionDescriptor.omarchy)
+  AuroraWelcome(target: DistributionDescriptor.omarchy)
     .padding(40)
     .frame(width: 840, height: 480)
     .environment(\.installerFlavour, .omarchy)

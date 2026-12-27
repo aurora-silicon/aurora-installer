@@ -3,26 +3,26 @@
   @testable import AuroraAppleInstallerApp
 
   @MainActor
-  final class OmarchyProgressIconTests: XCTestCase {
+  final class AuroraProgressIconTests: XCTestCase {
     func testUnitTraceMatchesUpstream15x15MaskExactly() {
-      let trace = OmarchyProgressIconTrace.unit
+      let trace = AuroraProgressIconTrace.unit
       XCTAssertEqual(trace.resolution, 15)
-      XCTAssertEqual(OmarchyProgressIconTrace.mask.count, 15)
-      XCTAssertTrue(OmarchyProgressIconTrace.mask.allSatisfy { $0.count == 15 })
+      XCTAssertEqual(AuroraProgressIconTrace.mask.count, 15)
+      XCTAssertTrue(AuroraProgressIconTrace.mask.allSatisfy { $0.count == 15 })
       // Every filled cell in ICON_MASK is visited exactly once by the 16 trace segments.
       XCTAssertEqual(trace.orderedPixels.count, trace.filledPixels.count)
       let orderedSet = Set(trace.orderedPixels.map { "\($0.x),\($0.y)" })
       let filledSet = Set(trace.filledPixels.map { "\($0.x),\($0.y)" })
       XCTAssertEqual(orderedSet, filledSet)
       // Bottom-middle start (7,14) and bottom-right gap end (9,14).
-      XCTAssertEqual(trace.orderedPixels.first, OmarchyProgressIconTrace.Cell(x: 7, y: 14))
-      XCTAssertEqual(trace.orderedPixels.last, OmarchyProgressIconTrace.Cell(x: 9, y: 14))
+      XCTAssertEqual(trace.orderedPixels.first, AuroraProgressIconTrace.Cell(x: 7, y: 14))
+      XCTAssertEqual(trace.orderedPixels.last, AuroraProgressIconTrace.Cell(x: 9, y: 14))
       // Bottom-centre gap (8,14) is intentionally empty.
       XCTAssertFalse(orderedSet.contains("8,14"))
     }
 
     func testEasingIsMonotonicAndFinishesWithinFiveFrames() {
-      var easing = OmarchyProgressEasing()
+      var easing = AuroraProgressEasing()
       easing.setTarget(400)
       easing.setTarget(200)  // Never goes backwards.
       XCTAssertEqual(easing.targetPerMille, 400)

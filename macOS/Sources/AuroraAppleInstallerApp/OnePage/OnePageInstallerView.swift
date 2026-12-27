@@ -1532,7 +1532,7 @@ struct InstallPanel: View {
 
   var body: some View {
     if flavour.id == .omarchy {
-      OmarchyInstallingView(progress: progress, targetName: targetName)
+      AuroraInstallingView(progress: progress, targetName: targetName)
     } else {
       auroraBody
     }
