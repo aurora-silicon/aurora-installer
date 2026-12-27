@@ -4,6 +4,22 @@
 
   @MainActor
   final class RecoveryHandoffViewTests: XCTestCase {
+    func testPendingRecordCannotReplaceTheHandoffInARecreatedView() {
+      XCTAssertTrue(
+        RecoveryHandoffView.showsAccountForm(
+          hasRecord: true, useRecovery: false, handoffStarted: false))
+      XCTAssertFalse(
+        RecoveryHandoffView.showsAccountForm(
+          hasRecord: true, useRecovery: true, handoffStarted: false))
+      // A new view has lost its local choice. The session still remembers the attempt.
+      XCTAssertFalse(
+        RecoveryHandoffView.showsAccountForm(
+          hasRecord: true, useRecovery: false, handoffStarted: true))
+      XCTAssertFalse(
+        RecoveryHandoffView.showsAccountForm(
+          hasRecord: false, useRecovery: false, handoffStarted: false))
+    }
+
     func testDeclinedShutdownIsAnInstructionWithOneLinePerIdea() {
       let lines = RecoveryHandoffView.declinedShutdownNote.split(separator: "\n")
       XCTAssertEqual(lines.count, 2)
