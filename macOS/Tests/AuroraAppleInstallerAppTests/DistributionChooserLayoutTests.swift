@@ -100,6 +100,61 @@
       }
     }
 
+    /// The usual tile, or the one for a low window.
+    private static func isTileHeight(_ height: CGFloat) -> Bool {
+      [Layout.tileHeight, Layout.compactTileHeight].contains { abs($0 - height) < 0.5 }
+    }
+
+    /// The first page as people see it: every distribution this app offers,
+    /// with Omarchy's link, in two rows. Whichever is chosen, the whole of
+    /// every desktop card stands above the footer without scrolling, from the
+    /// default window down to the smallest one, with and without the recovery
+    /// button that narrows the notice.
+    func testEveryDistributionsDesktopsFitWithoutScrolling() throws {
+      let offered = InstallerFlavour.aurora.offered(from: DistributionRegistry.installable)
+      let listed = AuroraWelcomeView.listDistributions(offered, in: .aurora)
+      XCTAssertGreaterThanOrEqual(listed.count, 5)
+      var cardWidths: [CGFloat: Set<CGFloat>] = [:]
+      for size in Self.sizes + [CGSize(width: 840, height: 640), CGSize(width: 1280, height: 900)] {
+        for distribution in listed {
+          for recovery in [false, true] {
+            let hosted = Hosted(
+              size: size, distributions: offered,
+              selection: AuroraInstallationSelection(distribution), flavour: .aurora,
+              checkRecovery: recovery)
+            defer { hosted.window.close() }
+            let label = "\(distribution.id) at \(size), recovery button \(recovery)"
+            let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
+            let content = try XCTUnwrap(hosted.frames["page-content"], label)
+            XCTAssertTrue(hosted.bounds.contains(footer), label)
+            XCTAssertNil(Self.scrollView(in: hosted.view), "\(label): it scrolls")
+            for desktop in distribution.desktops {
+              let id = desktop.desktop.rawValue
+              let card = try XCTUnwrap(hosted.frames["desktop-\(id)"], "\(label): \(id)")
+              let picture = try XCTUnwrap(hosted.frames["desktop-picture-\(id)"], label)
+              let blurb = try XCTUnwrap(hosted.frames["desktop-blurb-\(id)"], label)
+              XCTAssertTrue(
+                content.insetBy(dx: -0.5, dy: -0.5).contains(card), "\(label): \(id) \(card)")
+              XCTAssertLessThan(card.maxY, footer.minY, "\(label): \(id)")
+              XCTAssertTrue(card.contains(picture), "\(label): \(id) picture \(picture)")
+              XCTAssertTrue(card.contains(blurb), "\(label): \(id) text \(blurb)")
+              XCTAssertGreaterThanOrEqual(blurb.minY, picture.maxY, "\(label): \(id)")
+              XCTAssertGreaterThanOrEqual(
+                picture.height, Layout.compactDesktopPictureMinHeight - 0.5, label)
+              cardWidths[size.width, default: []].insert(card.width.rounded())
+            }
+          }
+        }
+      }
+      for (width, widths) in cardWidths {
+        XCTAssertEqual(widths.count, 1, "one card width at \(width): \(widths)")
+      }
+    }
+
+    private static func scrollView(in view: NSView) -> NSScrollView? {
+      (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
+    }
+
     func testTilesAreEqualFixedSizeAndWrapFourToARow() throws {
       for size in Self.sizes {
         for list in Self.lists {
@@ -123,7 +178,8 @@
               tiles[row.last!].maxX, choices.maxX, accuracy: 1.0, "\(label): row spans full width")
             for index in row {
               XCTAssertEqual(tiles[index].width, expectedWidth, accuracy: 1.0, label)
-              XCTAssertEqual(tiles[index].height, Layout.tileHeight, accuracy: 0.5, label)
+              XCTAssertEqual(tiles[index].height, tiles[0].height, accuracy: 0.5, label)
+              XCTAssertTrue(Self.isTileHeight(tiles[index].height), label)
             }
           }
           // Every row stays within the window's edges.
@@ -140,14 +196,17 @@
       func scrollViews(_ view: NSView) -> [NSScrollView] {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
       }
+      // Enough tiles that the lower windows scroll and the higher ones don't.
+      let list = Array(repeating: DistributionRegistry.all, count: 3).flatMap { $0 }
       for style in [NSScroller.Style.legacy, .overlay] {
-        for height in stride(from: CGFloat(600), through: 720, by: 3) {
+        var scrolled = Set<Bool>()
+        for height in stride(from: CGFloat(600), through: 780, by: 3) {
           let label = "\(style == .legacy ? "permanent" : "automatic") at \(height)"
           let hosted = host(
-            CGSize(width: 840, height: height), DistributionRegistry.all, flavour: .aurora)
+            CGSize(width: 840, height: height), list, flavour: .aurora)
           defer { hosted.window.close() }
           let scrolls = scrollViews(hosted.view)
-          XCTAssertFalse(scrolls.isEmpty, label)
+          scrolled.insert(!scrolls.isEmpty)
           for scroll in scrolls { scroll.scrollerStyle = style }
           for _ in 0..<5 {
             hosted.view.layoutSubtreeIfNeeded()
@@ -157,6 +216,7 @@
           XCTAssertEqual(choices.width, 840 - 2 * 40, accuracy: 0.5, label)
           XCTAssertEqual(choices.minX, 40, accuracy: 0.5, label)
         }
+        XCTAssertEqual(scrolled, [true, false], "both layouts were seen")
       }
     }
 
@@ -177,7 +237,8 @@
           XCTAssertNil(hosted.frames["tile-\(listed.count + 1)"], "\(size)")
           for tile in tiles {
             XCTAssertEqual(tile.width, tiles[0].width, accuracy: 1, "\(size)")
-            XCTAssertEqual(tile.height, Layout.tileHeight, accuracy: 0.5, "\(size)")
+            XCTAssertEqual(tile.height, tiles[0].height, accuracy: 0.5, "\(size)")
+            XCTAssertTrue(Self.isTileHeight(tile.height), "\(size)")
           }
           let title = try XCTUnwrap(hosted.frames["tile-title-\(listed.count)"])
           XCTAssertTrue(tiles[listed.count].contains(title), "\(size)")
@@ -200,7 +261,7 @@
       XCTAssertEqual(
         tiles.last!.maxX, choices.maxX, accuracy: 1.0, "3 distribution cards span column")
 
-      // Fedora's 3 desktops and Omarchy Next's 2 desktops each fill the full column evenly.
+      // Fedora's 3 desktops fill the column; Omarchy Next's 2 have the same size.
       let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
       let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
       XCTAssertEqual(kde.width, minimal.width, accuracy: 1.0)
@@ -216,7 +277,9 @@
       let niri = try XCTUnwrap(twoDesktopHost.frames["desktop-niri"])
       XCTAssertEqual(hypr.width, niri.width, accuracy: 1.0)
       XCTAssertEqual(hypr.minX, twoChoices.minX, accuracy: 1.0, "2 desktops leading-aligned")
-      XCTAssertEqual(niri.maxX, twoChoices.maxX, accuracy: 1.0, "2 desktops span full width")
+      XCTAssertEqual(hypr.width, kde.width, accuracy: 1.0, "2 desktops are as wide as 3")
+      XCTAssertEqual(niri.minX, hypr.maxX + Layout.desktopCardSpacing, accuracy: 1.0)
+      XCTAssertLessThan(niri.maxX, twoChoices.maxX)
     }
 
     func testEveryTileTitleFitsItsTileWithoutTruncation() throws {

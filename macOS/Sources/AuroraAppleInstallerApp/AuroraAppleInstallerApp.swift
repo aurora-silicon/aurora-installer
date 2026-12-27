@@ -508,7 +508,10 @@ struct AuroraAppleInstallerApp: App {
         distributions: InstallerFlavour.current.offered(
           from: Self.installable(DeveloperMode.distributions(isOn: developerMode))),
         unfinishedOwner: unfinishedOwner != nil,
-        onCheckRecovery: canCheckRecovery ? { checkRecovery() } : nil,
+        // A button only while something is unfinished or unclear; otherwise
+        // the check stays in the Installation menu.
+        onCheckRecovery: canCheckRecovery
+          && (unfinishedOwner != nil || manualRecoveryCheck != nil) ? { checkRecovery() } : nil,
         onContinue: {
           choosingSystem = false
           generation = UUID()

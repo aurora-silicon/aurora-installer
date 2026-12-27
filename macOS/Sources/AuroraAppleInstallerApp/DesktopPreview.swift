@@ -10,10 +10,24 @@ struct DesktopPreview: View {
   /// Fixed aspect ratio for uniform desktop-chooser tiles. Pass `nil` to
   /// preserve the screenshot's native aspect ratio without cropping.
   var aspectRatio: CGFloat? = 1.6
+  /// Take whatever size the parent gives and crop the picture to it.
+  var fills = false
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    if let aspectRatio {
+    if fills {
+      Color(white: 0.08)
+        .overlay(alignment: .top) {
+          if desktop.screenshot == nil {
+            content.aspectRatio(1.6, contentMode: .fill)
+          } else {
+            content
+          }
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    } else if let aspectRatio {
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .aspectRatio(aspectRatio, contentMode: .fit)

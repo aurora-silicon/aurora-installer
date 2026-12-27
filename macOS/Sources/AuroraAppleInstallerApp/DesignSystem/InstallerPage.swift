@@ -40,7 +40,8 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   /// With `scrolls`: when the content fits, lay it out in the whole room
   /// between the title and the footer, so flexible parts (the chooser's hero
   /// card) grow into it instead of leaving an empty band; when it doesn't
-  /// fit, scroll as usual.
+  /// fit, scroll as usual. Before scrolling it tries the content once more
+  /// with less height (see `InstallerCompactReader`).
   var grows = false
   @ViewBuilder var content: () -> Content
   @ViewBuilder var note: () -> Note
@@ -95,7 +96,18 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
           .frame(
             maxWidth: .infinity, maxHeight: .infinity,
             alignment: centersContent ? .center : .topLeading)
+        content()
+          .environment(\.installerCompactHeight, true)
+          .padding(.vertical, Space.s)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
         scrolling
+          .environment(\.installerCompactHeight, true)
+          .overlay(alignment: .bottom) {
+            Rectangle().fill(flavour.palette.border.color).frame(height: 1)
+              .accessibilityHidden(true)
+          }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     } else if scrolls {
@@ -162,6 +174,20 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
       }
     }
   }
+}
+
+extension EnvironmentValues {
+  /// The page has too little height for its content's usual layout.
+  @Entry var installerCompactHeight = false
+}
+
+/// Builds a growing page's content for the height the page has: `true` asks
+/// for the layout that needs less of it.
+struct InstallerCompactReader<Content: View>: View {
+  @Environment(\.installerCompactHeight) private var compact
+  @ViewBuilder let content: (Bool) -> Content
+
+  var body: some View { content(compact) }
 }
 
 /// The coordinate space `InstallerPage` reports its frames in. It spans the

@@ -19,6 +19,16 @@ enum DistributionChooserLayout {
   /// The tile name's minimum room at the narrowest supported window.
   static let tileTextWidth = tileWidth - 2 * Space.s
   static let desktopColumns = 3
+  /// A tile's height, and its logo beside the name instead of above it, when
+  /// the window is too low for the usual tiles and the desktops.
+  static let compactTileHeight: CGFloat = 44
+  static let compactMonogramSize: CGFloat = 20
+  /// A desktop picture takes the height left over, between these; its name
+  /// and description always stay below it. At the most it shows the whole
+  /// picture.
+  static let desktopPictureMinHeight: CGFloat = 72
+  static let compactDesktopPictureMinHeight: CGFloat = 36
+  static let desktopPictureMaxHeight: CGFloat = 150
   static let desktopCardSpacing = Space.l
   static let coordinateSpace = "distribution-chooser"
   /// The hero card's height range: it grows into the room the window
@@ -190,7 +200,7 @@ struct AuroraWelcomeView: View {
   private var chooser: some View {
     InstallerPage(
       header: InstallerPageHeader(device: device, channel: channel), step: .choose,
-      title: "What would you like to install?", scrolls: true, grows: showsHero
+      title: "What would you like to install?", scrolls: true, grows: true
     ) {
       Group {
         if showsHero, let featured {
@@ -199,8 +209,7 @@ struct AuroraWelcomeView: View {
             .transition(.opacity)
         } else {
           VStack(alignment: .leading, spacing: Space.m) {
-            choices
-              .fixedSize(horizontal: false, vertical: true)
+            InstallerCompactReader { choices(compact: $0) }
               .frame(maxWidth: .infinity, alignment: .leading)
               .chooserFrame("choices", to: onLayoutFrame)
             if let featured {
@@ -361,20 +370,20 @@ struct AuroraWelcomeView: View {
     }
   }
 
-  private var choices: some View {
+  private func choices(compact: Bool) -> some View {
     VStack(alignment: .leading, spacing: Space.s) {
       SectionLabel(text: "Distribution")
-      distributionGrid
+      distributionGrid(compact: compact)
       if selectedDistribution?.supportsDesktop == true {
-        SectionLabel(text: "Desktop").padding(.top, Space.m)
-        desktopChoice
+        SectionLabel(text: "Desktop").padding(.top, compact ? Space.xs : Space.m)
+        desktopChoice(compact: compact)
       }
     }
   }
 
   /// Balanced rows of up to five distributions, each dynamically stretching
   /// evenly across the full column width so there is never trailing empty gap.
-  private var distributionGrid: some View {
+  private func distributionGrid(compact: Bool) -> some View {
     let distributions = listedDistributions
     let links = flavour.externalTargets
     let tileCount = distributions.count + links.count
@@ -385,9 +394,9 @@ struct AuroraWelcomeView: View {
         HStack(spacing: Layout.tileSpacing) {
           ForEach(row, id: \.self) { index in
             if index < distributions.count {
-              distributionTile(distributions[index], index: index)
+              distributionTile(distributions[index], index: index, compact: compact)
             } else {
-              externalTile(links[index - distributions.count], index: index)
+              externalTile(links[index - distributions.count], index: index, compact: compact)
             }
           }
         }
@@ -419,7 +428,7 @@ struct AuroraWelcomeView: View {
   }
 
   private func distributionTile(
-    _ distribution: DistributionDescriptor, index: Int
+    _ distribution: DistributionDescriptor, index: Int, compact: Bool
   ) -> some View {
     SelectionCard(
       selected: selection.distribution == distribution.distribution,
@@ -427,10 +436,12 @@ struct AuroraWelcomeView: View {
     ) {
       tapTile(distribution)
     } content: {
-      VStack(spacing: Space.xs) {
+      tileLayout(compact: compact, spacing: Space.xs) {
         // The logo where its terms allow one, else the monogram.
-        TargetLogo(target: distribution, size: Layout.monogramSize)
-          .padding(.bottom, Space.xxs)
+        TargetLogo(
+          target: distribution, size: compact ? Layout.compactMonogramSize : Layout.monogramSize
+        )
+        .padding(.bottom, compact ? 0 : Space.xxs)
         // Never truncated or shrunk: the tile is sized for the longest name,
         // and the layout tests measure every name against it.
         Text(distribution.shortTitle).font(InstallerTheme.label)
@@ -439,7 +450,7 @@ struct AuroraWelcomeView: View {
       }
       .padding(.horizontal, Space.s)
       .frame(maxWidth: .infinity)
-      .frame(height: Layout.tileHeight)
+      .frame(height: compact ? Layout.compactTileHeight : Layout.tileHeight)
     }
     .accessibilityValue(Self.tileAccessibilityValue(for: distribution))
     .focused($focusedTile, equals: index)
@@ -448,35 +459,52 @@ struct AuroraWelcomeView: View {
 
   /// A system with its own installer: the tile opens its page and leaves the
   /// choice, the disk and the downloads alone.
-  private func externalTile(_ link: ExternalTarget, index: Int) -> some View {
-    let note = link.note(chip: device.chip)
+  private func externalTile(_ link: ExternalTarget, index: Int, compact: Bool) -> some View {
+    let note = link.tileNote(chip: device.chip)
     let explanation = link.explanation(chip: device.chip)
     return SelectionCard(selected: false, label: link.target.shortTitle) {
       openURL(link.page)
     } content: {
-      VStack(spacing: Space.xxs) {
-        TargetLogo(target: link.target, size: Layout.monogramSize)
-          .padding(.bottom, Space.xxs)
-        HStack(spacing: Space.xs) {
-          Text(link.target.shortTitle).font(InstallerTheme.label)
-          Image(systemName: "arrow.up.forward").font(InstallerTheme.caption)
-            .foregroundStyle(.secondary)
+      tileLayout(compact: compact, spacing: note == nil ? Space.xs : Space.xxs) {
+        TargetLogo(
+          target: link.target, size: compact ? Layout.compactMonogramSize : Layout.monogramSize
+        )
+        .padding(.bottom, compact ? 0 : Space.xxs)
+        VStack(alignment: compact ? .leading : .center, spacing: compact ? 0 : Space.xxs) {
+          HStack(spacing: Space.xs) {
+            Text(link.target.shortTitle).font(InstallerTheme.label)
+            Image(systemName: "arrow.up.forward").font(InstallerTheme.caption)
+              .foregroundStyle(.secondary)
+          }
+          .lineLimit(1).fixedSize()
+          .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
+          if let note {
+            Text(note).font(InstallerTheme.caption).foregroundStyle(.secondary)
+              .lineLimit(1).minimumScaleFactor(0.8)
+          }
         }
-        .lineLimit(1).fixedSize()
-        .chooserFrame("tile-title-\(index)", to: onLayoutFrame)
-        Text(note).font(InstallerTheme.caption).foregroundStyle(.secondary)
-          .lineLimit(1).minimumScaleFactor(0.8)
       }
       .padding(.horizontal, Space.s)
       .frame(maxWidth: .infinity)
-      .frame(height: Layout.tileHeight)
+      .frame(height: compact ? Layout.compactTileHeight : Layout.tileHeight)
     }
     .help(explanation)
-    .accessibilityValue(explanation)
+    .accessibilityValue(note == nil ? "" : explanation)
     .accessibilityHint("Opens \(link.site) in your browser")
     .accessibilityAddTraits(.isLink)
     .focused($focusedTile, equals: index)
     .chooserFrame("tile-\(index)", to: onLayoutFrame)
+  }
+
+  /// A tile's logo above its text, or beside it when height is short.
+  private func tileLayout<Content: View>(
+    compact: Bool, spacing: CGFloat, @ViewBuilder content: () -> Content
+  ) -> some View {
+    let layout =
+      compact
+      ? AnyLayout(HStackLayout(alignment: .center, spacing: Space.s))
+      : AnyLayout(VStackLayout(alignment: .center, spacing: spacing))
+    return layout { content() }
   }
 
   /// VoiceOver's label starts with the name the tile shows, so voice control
@@ -494,7 +522,7 @@ struct AuroraWelcomeView: View {
     distribution.title
   }
 
-  @ViewBuilder private var desktopChoice: some View {
+  @ViewBuilder private func desktopChoice(compact: Bool) -> some View {
     let desktops = selectedDistribution?.desktops ?? []
     if desktops.count == 1, let desktop = desktops.first {
       // Nothing to choose: one row names the desktop instead of a lone card.
@@ -510,8 +538,8 @@ struct AuroraWelcomeView: View {
       .accessibilityElement(children: .combine)
       .chooserFrame("desktop-only", to: onLayoutFrame)
     } else {
-      // Desktop cards stretch evenly across the full column width regardless
-      // of whether a distribution offers 2, 3, or more desktops.
+      // Every desktop card has the width of a third of the column, so a
+      // distribution with two desktops shows the same cards as one with three.
       let rows = Layout.rows(count: desktops.count, maxPerRow: Layout.desktopColumns)
       VStack(alignment: .leading, spacing: Space.m) {
         ForEach(rows, id: \.first) { row in
@@ -525,16 +553,32 @@ struct AuroraWelcomeView: View {
                 selection.desktop = desktop.desktop
               } content: {
                 VStack(alignment: .leading, spacing: Space.xs) {
-                  DesktopPreview(desktop: desktop).clipShape(RoundedRectangle(cornerRadius: 9))
-                  Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
-                  Text(desktop.blurb).font(InstallerTheme.caption)
-                    .foregroundStyle(.secondary).lineLimit(1)
+                  let minimum =
+                    compact
+                    ? Layout.compactDesktopPictureMinHeight : Layout.desktopPictureMinHeight
+                  DesktopPreview(desktop: desktop, fills: true)
+                    .frame(
+                      minHeight: minimum, idealHeight: minimum,
+                      maxHeight: Layout.desktopPictureMaxHeight
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+                  Group {
+                    Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
+                    Text(desktop.blurb).font(InstallerTheme.caption)
+                      .foregroundStyle(.secondary).lineLimit(1)
+                      .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+                  }
+                  .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(Space.s)
                 .frame(maxWidth: .infinity, alignment: .leading)
               }
               .focused($focusedDesktop, equals: desktop.desktop)
               .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+            }
+            ForEach(row.count..<max(row.count, Layout.desktopColumns), id: \.self) { _ in
+              Color.clear.frame(maxWidth: .infinity).frame(height: 0)
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)

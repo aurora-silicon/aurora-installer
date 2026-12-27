@@ -149,6 +149,13 @@ struct ExternalTarget: Sendable, Identifiable {
     return Self.names(comingChips, chip) ? "Being added to edge" : "May not list this Mac yet"
   }
 
+  /// The tile's second line: only what this Mac's owner has to know before
+  /// opening the page. That it opens a page is the arrow's job.
+  func tileNote(chip: String?) -> String? {
+    let note = self.note(chip: chip)
+    return note == "Opens \(site)" ? nil : note
+  }
+
   /// The note as a full sentence, for the tooltip and VoiceOver.
   func explanation(chip: String?) -> String {
     if let chip, Self.names(waitingChips, chip) {
