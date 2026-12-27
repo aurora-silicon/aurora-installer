@@ -109,7 +109,7 @@
     /// with Omarchy's link, in two rows. Whichever is chosen, the whole of
     /// every desktop card stands above the footer without scrolling, from the
     /// default window down to the smallest one, with and without the recovery
-    /// button that narrows the notice.
+    /// button that narrows the notice and the line above it.
     func testEveryDistributionsDesktopsFitWithoutScrolling() throws {
       let offered = InstallerFlavour.aurora.offered(from: DistributionRegistry.installable)
       let listed = AuroraWelcomeView.listDistributions(offered, in: .aurora)
@@ -117,13 +117,14 @@
       var cardWidths: [CGFloat: Set<CGFloat>] = [:]
       for size in Self.sizes + [CGSize(width: 840, height: 640), CGSize(width: 1280, height: 900)] {
         for distribution in listed {
-          for recovery in [false, true] {
+          for (recovery, unfinished) in [(false, false), (true, false), (true, true)] {
             let hosted = Hosted(
               size: size, distributions: offered,
               selection: AuroraInstallationSelection(distribution), flavour: .aurora,
-              checkRecovery: recovery)
+              checkRecovery: recovery, unfinishedOwner: unfinished)
             defer { hosted.window.close() }
-            let label = "\(distribution.id) at \(size), recovery button \(recovery)"
+            let label =
+              "\(distribution.id) at \(size), recovery button \(recovery), unfinished \(unfinished)"
             let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
             let content = try XCTUnwrap(hosted.frames["page-content"], label)
             XCTAssertTrue(hosted.bounds.contains(footer), label)

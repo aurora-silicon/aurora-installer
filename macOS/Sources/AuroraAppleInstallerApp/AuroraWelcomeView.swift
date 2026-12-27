@@ -24,9 +24,8 @@ enum DistributionChooserLayout {
   static let compactTileHeight: CGFloat = 44
   static let compactMonogramSize: CGFloat = 20
   /// A desktop picture takes the height left over, between these; its name
-  /// and description always stay below it. At the most it shows the whole
-  /// picture.
-  static let desktopPictureMinHeight: CGFloat = 72
+  /// and description always stay below it. The picture is always whole.
+  static let desktopPictureMinHeight: CGFloat = 100
   static let compactDesktopPictureMinHeight: CGFloat = 36
   static let desktopPictureMaxHeight: CGFloat = 150
   static let desktopCardSpacing = Space.l
@@ -556,12 +555,11 @@ struct AuroraWelcomeView: View {
                   let minimum =
                     compact
                     ? Layout.compactDesktopPictureMinHeight : Layout.desktopPictureMinHeight
-                  DesktopPreview(desktop: desktop, fills: true)
+                  DesktopPreview(desktop: desktop, fitsParent: true)
                     .frame(
                       minHeight: minimum, idealHeight: minimum,
                       maxHeight: Layout.desktopPictureMaxHeight
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
                     .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
                   Group {
                     Text(desktop.title).font(InstallerTheme.label).lineLimit(1)
