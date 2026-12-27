@@ -2,16 +2,54 @@ import AppKit
 import AuroraInstallerUXCore
 import SwiftUI
 
+/// Show only information the page has not already given. Compare whole
+/// sentences so that an error code or a different disk name survives.
+enum InstallerErrorDetails {
+  static func additionalText(_ technical: String?, visible: [String]) -> String? {
+    guard let technical else { return nil }
+    func normalized(_ line: String) -> String {
+      line.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+    let text = normalized(technical)
+    guard !text.isEmpty else { return nil }
+    let shown = visible.map(normalized).filter { !$0.isEmpty }
+    if shown.contains(text) || shown.joined(separator: " ") == text { return nil }
+    let sentences = Set(shown.flatMap(PlainLanguage.messageLines))
+    let details = PlainLanguage.messageLines(text)
+    return !details.isEmpty && details.allSatisfy(sentences.contains) ? nil : technical
+  }
+}
+
+/// Details is the first secondary action. Keep the caller's default,
+/// destructive and cancel roles on the buttons that actually do the work.
+struct InstallerActionRow<Actions: View>: View {
+  var technical: String? = nil
+  var visible: [String] = []
+  var trailing = false
+  @ViewBuilder var actions: () -> Actions
+
+  var body: some View {
+    HStack(spacing: Space.m) {
+      if trailing { Spacer() }
+      if let extra = InstallerErrorDetails.additionalText(technical, visible: visible) {
+        InstallerDetailsButton(title: "Details", text: extra, size: .large)
+      }
+      actions()
+    }
+  }
+}
+
 /// Details stay in a compact prompt instead of expanding the installer page.
-/// A small bordered button, with an ellipsis because it opens a sheet.
+/// Compact in progress panels, full size alongside other actions.
 struct InstallerDetailsButton: View {
   let title: String
   let text: String
+  var size: ControlSize = .small
   @State private var presented = false
 
   var body: some View {
     Button(InstallerDetailsSheet.buttonTitle(title)) { presented = true }
-      .auroraSecondaryButton(size: .small)
+      .auroraSecondaryButton(size: size)
       .sheet(isPresented: $presented) {
         InstallerDetailsSheet(title: title, text: text) { presented = false }
       }

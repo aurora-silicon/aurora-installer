@@ -20,6 +20,7 @@ struct InstallerMessage<Accessory: View, Actions: View>: View {
   var lines: [String] = []
   /// What to do about it, one sentence per line, after `lines`.
   var remedy: [String] = []
+  var technical: String? = nil
   @ViewBuilder var accessory: () -> Accessory
   @ViewBuilder var actions: () -> Actions
   @Environment(\.installerFlavour) private var flavour
@@ -48,14 +49,16 @@ struct InstallerMessage<Accessory: View, Actions: View>: View {
         }
         accessory()
       }
+      .frame(maxWidth: Self.textWidth)
       // A page that draws its buttons elsewhere passes none.
       if Actions.self != EmptyView.self {
-        HStack(spacing: Space.l) { actions() }
+        InstallerActionRow(technical: technical, visible: [headline] + lines + remedy) {
+          actions()
+        }
       }
     }
     .multilineTextAlignment(.center)
     .fixedSize(horizontal: false, vertical: true)
-    .frame(maxWidth: Self.textWidth)
     .frame(maxWidth: .infinity)
     .onAppear { headlineFocused = true }
   }

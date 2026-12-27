@@ -1036,11 +1036,9 @@ struct OnePageInstallerView: View {
       tint: isError ? InstallerTheme.danger : InstallerTheme.caution,
       headline: headline,
       lines: PlainLanguage.messageLines(detail),
-      remedy: remedy.map(PlainLanguage.messageLines) ?? []
+      remedy: remedy.map(PlainLanguage.messageLines) ?? [],
+      technical: technical
     ) {
-      if let technical {
-        InstallerDetailsButton(title: "Details", text: technical)
-      }
       if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
           text: session.canRemoveUnfinishedInstallation
@@ -1227,8 +1225,10 @@ struct PrefetchStrip: View {
               .auroraHelpText()
               .textSelection(.enabled)
             if let onRetry {
-              Button(PlainLanguage.prefetchRetry, action: onRetry)
-                .auroraSecondaryButton(size: .regular)
+              InstallerActionRow {
+                Button(PlainLanguage.prefetchRetry, action: onRetry)
+                  .auroraSecondaryButton()
+              }
             }
           } else if case .awaitingMeteredConfirmation = state {
             if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {

@@ -241,8 +241,7 @@ struct AuroraRemovalSheet: View {
         .foregroundStyle(flavour.palette.secondaryText.color)
         .accessibilityElement(children: .combine)
       }
-      HStack(spacing: Space.m) {
-        Spacer()
+      InstallerActionRow(trailing: true) {
         Button(submitted || ticket == nil ? "Close" : "Cancel") {
           password = ""
           onClose()
