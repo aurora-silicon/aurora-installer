@@ -522,69 +522,11 @@ class StageGlassContractTests(unittest.TestCase):
             for src in (ws.root_cert, ws.inter_cert, ws.pub_cert, ws.hal_cert):
                 (certs_dir / src.name).write_bytes(src.read_bytes())
 
-            # Create synthetic drivers root matching a minimal synthetic Glass profile.
-            glass = root / "glass"
-            (glass / "tools" / "profiles").mkdir(parents=True)
-            (glass / "tools" / "stage-aurora-vendorfw.ps1").write_text("Write-Output 'staged'\n", encoding="utf-8")
-            (glass / "tools" / "profiles" / "families.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "base": ["aic-hal", "nvme", "agx-wddm", "pmp"],
-                        "form_factors": {"laptop": ["smc-battery"], "imac": [], "desktop": []},
-                        "traits": {
-                            "wireless-centauri": ["centauri-wireless", "centauri-hfp-audio"],
-                            "input-mtp": ["mtp-hid"],
-                            "display-split-legacy": ["display"],
-                        },
-                        "soc_families": {
-                            "t8142": {
-                                "soc": "T8142",
-                                "marketing_chip": "M5",
-                                "generation": "M5",
-                                "storage_service": "AppleNvmeSart3",
-                                "storage_id": "NTAS2003",
-                                "traits": ["wireless-centauri", "display-split-legacy"],
-                                "laptop_traits": ["input-mtp"],
-                                "imac_traits": [],
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (glass / "tools" / "profiles" / "skus.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "skus": [
-                            {
-                                "sku": "j813",
-                                "name": "MacBook Air (13-inch, M5, 2026)",
-                                "family": "t8142",
-                                "form_factor": "laptop",
-                                "status": "verified",
-                                "mu_target": "j813",
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
+            # Use the same Glass resolver as production. Only the binary packages are fixtures.
+            glass = GLASS_ROOT
+            plan = self._run_dry("j813")
             drivers_root = root / "built-drivers"
-            for name in (
-                "AppleNvme",
-                "AicHal",
-                "ApplePmp",
-                "AppleSmcBattery",
-                "AppleMtpHid",
-                "AppleCentauriBus",
-                "AppleCentauriWifi",
-                "AppleCentauriBluetooth",
-                "AppleCentauriHfpAudio",
-                "AppleAgxWddm",
-            ):
+            for name in ("AppleNvme", "AicHal", *plan["oobe_drivers"], *plan["post_setup_drivers"]):
                 d = drivers_root / name
                 d.mkdir(parents=True)
                 if name == "AppleNvme":
@@ -632,6 +574,12 @@ class StageGlassContractTests(unittest.TestCase):
             self.assertIn("windows/setup/drivers/AppleMtpHid/AppleMtpHid.inf", names)
             self.assertIn("windows/setup/drivers-after-setup/AppleAgxWddm/AppleAgxWddm.inf", names)
             self.assertIn("windows/setup/firmware.ps1", names)
+            for phase, folder in (("oobe", "drivers"), ("post_setup", "drivers-after-setup")):
+                prefix = f"windows/setup/{folder}/"
+                installed = {name.split("/")[3] for name in names if name.startswith(prefix)}
+                self.assertEqual(installed, set(plan[f"{phase}_drivers"]))
+            self.assertIn("windows/setup/drivers/AppleCentauriHfpAudio/AppleCentauriHfpAudio.inf", names)
+            self.assertIn("windows/setup/drivers/AppleSepAttest/AppleSepAttest.inf", names)
             self.assertIn(rf"\ROOT\Certificates\{sha1_upper(ws.root_cert.read_bytes())}]", reg_text)
             self.assertIn(rf"\CA\Certificates\{sha1_upper(ws.inter_cert.read_bytes())}]", reg_text)
             self.assertIn(rf"\TrustedPublisher\Certificates\{sha1_upper(ws.hal_cert.read_bytes())}]", reg_text)

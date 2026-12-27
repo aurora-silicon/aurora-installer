@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,350 +29,89 @@ CERT_FILENAMES = {
     ],
 }
 
-# Canonical Glass driver folder names expanded from tools/profiles driver IDs.
-PROFILE_DRIVER_MAP: dict[str, list[str]] = {
-    "aic-hal": ["AicHal"],
-    "nvme": ["AppleNvme"],
-    "agx-wddm": ["AppleAgxWddm"],
-    "display": ["AppleDisplay"],
-    "display-ext": ["AppleDisplayExt"],
-    "display-ext-idd": ["AppleDisplayExtIdd"],
-    "dp-audio": ["AppleDpAudio"],
-    "mca-audio": ["AppleMcaAudio"],
-    "aop-audio": ["AppleAopAudio"],
-    "isp": ["AppleIsp"],
-    "aop-sensors": ["AppleAopSensors"],
-    "mesa-bio": ["AppleMesaBio"],
-    "sdhost": ["AppleSdHost"],
-    "ane": ["AppleAne"],
-    "avd": ["AppleAvd"],
-    "ave": ["AppleAve"],
-    "mtp-hid": ["AppleMtpHid"],
-    "spi3-diag": ["AppleSpi3Diag"],
-    "smc-buttons": ["AppleSmcButtons"],
-    "kbd-backlight": ["AppleKbdBacklight"],
-    "dart": ["AppleDart"],
-    "bcm-wifi": ["AppleBcmWifi"],
-    "bcm-bluetooth": ["AppleBcmBluetooth"],
-    "centauri-wireless": [
-        "AppleCentauriBus",
-        "AppleCentauriWifi",
-        "AppleCentauriBluetooth",
-    ],
-    "centauri-bus": ["AppleCentauriBus"],
-    "centauri-wifi": ["AppleCentauriWifi"],
-    "centauri-bluetooth": ["AppleCentauriBluetooth"],
-    "centauri-hfp-audio": ["AppleCentauriHfpAudio"],
-    "smc-gpio": ["AppleSmcGpio"],
-    "smc-sensors": ["AppleSmcSensors"],
-    "smc-battery": ["AppleSmcBattery"],
-    "pmp": ["ApplePmp"],
-    "cpufreq-pep": ["AppleCpuFreqPep"],
-    "tso": ["AppleTso"],
-    "typec": ["AppleTypeC"],
-    "usb4": ["AppleUsb4"],
-    "usb4-net": ["AppleUsb4Net"],
-    "uasp": ["AuroraUasp"],
-    "serial": ["AppleSerial"],
-    "sep-attest": ["AppleSepAttest"],
-}
-
 # Alternative built folder names accepted under --drivers-root.
+CENTAURI_BUNDLE_DIRS = ("centauri-wireless", "AppleCentauriCommon")
 DRIVER_DIR_ALIASES: dict[str, list[str]] = {
     "AppleNvme": ["AppleNvme", "nvme"],
     "AicHal": ["AicHal", "aic-hal"],
     "AuroraUasp": ["AuroraUasp", "uasp", "AppleUasp"],
-    "AppleCentauriBus": ["AppleCentauriBus", "centauri-bus", "centauri-wireless", "AppleCentauriCommon"],
-    "AppleCentauriWifi": ["AppleCentauriWifi", "centauri-wifi", "centauri-wireless", "AppleCentauriCommon"],
+    "AppleCentauriBus": ["AppleCentauriBus", "centauri-bus", *CENTAURI_BUNDLE_DIRS],
+    "AppleCentauriWifi": ["AppleCentauriWifi", "centauri-wifi", *CENTAURI_BUNDLE_DIRS],
     "AppleCentauriBluetooth": [
         "AppleCentauriBluetooth",
         "centauri-bluetooth",
-        "centauri-wireless",
-        "AppleCentauriCommon",
+        *CENTAURI_BUNDLE_DIRS,
     ],
-}
-
-STORAGE_DRIVER_IDS = {"nvme"}
-HALEXT_DRIVER_IDS = {"aic-hal"}
-OOBE_DRIVER_IDS = {
-    # Input
-    "mtp-hid",
-    "spi3-diag",
-    "smc-buttons",
-    "kbd-backlight",
-    # Wireless
-    "dart",
-    "bcm-wifi",
-    "bcm-bluetooth",
-    "centauri-wireless",
-    "centauri-bus",
-    "centauri-wifi",
-    "centauri-bluetooth",
-    "centauri-hfp-audio",
-    # Power / System
-    "smc-gpio",
-    "smc-sensors",
-    "smc-battery",
-    "pmp",
-    "cpufreq-pep",
-    "tso",
-    "typec",
-    "usb4",
-    "usb4-net",
-    "uasp",
-    "serial",
-    "sep-attest",
-}
-POST_SETUP_DRIVER_IDS = {
-    "agx-wddm",
-    "display",
-    "display-ext",
-    "display-ext-idd",
-    "dp-audio",
-    "mca-audio",
-    "aop-audio",
-    "isp",
-    "aop-sensors",
-    "mesa-bio",
-    "sdhost",
-    "ane",
-    "avd",
-    "ave",
-}
-
-# Default storage service & ACPI ID by SoC family when families.json omits explicit metadata.
-FAMILY_STORAGE_BINDINGS: dict[str, tuple[str, str]] = {
-    # M1 base die uses SART v2 (NTAS2002); M1 Pro/Max/Ultra (t6000+) introduced SART v3 (NTAS2003).
-    "t8103": ("AppleNvmeSart2", "NTAS2002"),
-    "t6000": ("AppleNvmeSart3", "NTAS2003"),
-    "t6001": ("AppleNvmeSart3", "NTAS2003"),
-    "t6002": ("AppleNvmeSart3", "NTAS2003"),
-    # M2 - M4, A18 Pro, M5 base die (T8142) -> SART v3 (NTAS2003).
-    "t8112": ("AppleNvmeSart3", "NTAS2003"),
-    "t6020": ("AppleNvmeSart3", "NTAS2003"),
-    "t6021": ("AppleNvmeSart3", "NTAS2003"),
-    "t6022": ("AppleNvmeSart3", "NTAS2003"),
-    "t8122": ("AppleNvmeSart3", "NTAS2003"),
-    "t6030": ("AppleNvmeSart3", "NTAS2003"),
-    "t6031": ("AppleNvmeSart3", "NTAS2003"),
-    "t6034": ("AppleNvmeSart3", "NTAS2003"),
-    "t6032": ("AppleNvmeSart3", "NTAS2003"),
-    "t8132": ("AppleNvmeSart3", "NTAS2003"),
-    "t6040": ("AppleNvmeSart3", "NTAS2003"),
-    "t6041": ("AppleNvmeSart3", "NTAS2003"),
-    "t8140": ("AppleNvmeSart3", "NTAS2003"),
-    "t8142": ("AppleNvmeSart3", "NTAS2003"),
-    # M5 Pro/Max/Ultra (T6050/T6051) and M6 (T8152) -> SART v4 (NTAS2004).
-    "t6050": ("AppleNvmeSart4", "NTAS2004"),
-    "t6051": ("AppleNvmeSart4", "NTAS2004"),
-    "t8152": ("AppleNvmeSart4", "NTAS2004"),
 }
 
 SKIP_COPY_SUFFIXES = {".obj", ".pdb", ".map", ".lib", ".exp", ".ilk"}
 SKIP_COPY_DIRS = {"wdk-clang-include", "logs", "__pycache__"}
 
 
-def _dedup_ordered(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+def load_sku_profile(glass_root: Path, sku_query: str) -> dict[str, Any]:
+    """Use the trusted Glass checkout's resolver, including aliases and SKU overrides."""
+    cli = glass_root / "tools" / "driver"
+    if not cli.is_file():
+        raise SystemExit(f"missing Glass profile resolver: {cli}")
+    result = subprocess.run(
+        [sys.executable, str(cli), "profile", "show", "--json", "--", sku_query],
+        cwd=glass_root, stdout=subprocess.PIPE, text=True, check=False,
+    )
+    if result.returncode:
+        raise SystemExit(f"Glass could not resolve SKU {sku_query!r}")
+    try:
+        profile = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid Glass profile JSON: {exc}") from None
+    if not isinstance(profile, dict) or profile.get("installer_plan_version") != 1:
+        raise SystemExit("Glass must provide installer plan version 1. Update the Glass checkout.")
+    return profile
 
 
-def load_sku_profile(
-    glass_root: Path, sku_query: str
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Resolve SKU -> family -> ordered profile driver IDs from Glass tools/profiles."""
-    profiles_dir = glass_root / "tools" / "profiles"
-    families_path = profiles_dir / "families.json"
-    skus_path = profiles_dir / "skus.json"
-    if not families_path.is_file() or not skus_path.is_file():
-        raise SystemExit(f"missing Glass profile definitions under {profiles_dir}")
+def partition_drivers(profile: dict[str, Any]) -> dict[str, Any]:
+    """Expand the ordered Glass plan without inferring stages or package names."""
+    def identifier(value: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", value):
+            raise SystemExit(f"invalid Glass plan identifier: {value!r}")
+        return value
 
-    families_doc = json.loads(families_path.read_text(encoding="utf-8"))
-    skus_doc = json.loads(skus_path.read_text(encoding="utf-8"))
+    def checked_list(value: Any) -> list[str]:
+        if not isinstance(value, list):
+            raise SystemExit("expected a list in Glass installer plan")
+        return [identifier(name) for name in value]
 
-    if families_doc.get("schema_version") != 1 or skus_doc.get("schema_version") != 1:
-        raise SystemExit("unsupported Glass profile schema_version (expected 1)")
-
-    lookup: dict[str, dict[str, Any]] = {}
-    for entry in skus_doc["skus"]:
-        sku_id = entry["sku"].strip().lower()
-        lookup[sku_id] = entry
-        for alias in entry.get("aliases", []):
-            lookup[str(alias).strip().lower()] = entry
-
-    key = sku_query.strip().lower()
-    if key not in lookup:
-        suggestions = difflib.get_close_matches(key, sorted(lookup.keys()), n=5, cutoff=0.5)
-        hint = f" (did you mean: {', '.join(suggestions)}?)" if suggestions else ""
-        raise SystemExit(f"unknown Glass SKU or alias: {sku_query!r}{hint}")
-
-    raw_sku = lookup[key]
-    family_id = raw_sku["family"]
-    soc_families = families_doc["soc_families"]
-    if family_id not in soc_families:
-        raise SystemExit(f"{raw_sku['sku']}: unknown family {family_id!r}")
-    family = soc_families[family_id]
-
-    form_factor = raw_sku["form_factor"]
-    traits_map = families_doc["traits"]
-    active_traits: list[str] = list(family.get("traits", []))
-    if form_factor == "laptop":
-        active_traits.extend(family.get("laptop_traits", []))
-    elif form_factor == "imac":
-        active_traits.extend(family.get("imac_traits", []))
-    elif form_factor == "desktop":
-        desktop_excl = set(family.get("desktop_exclude_traits", []))
-        active_traits = [tr for tr in active_traits if tr not in desktop_excl]
-        active_traits.extend(family.get("desktop_traits", []))
-
-    sku_excl_traits = set(raw_sku.get("exclude_traits", []))
-    active_traits = [tr for tr in active_traits if tr not in sku_excl_traits]
-    active_traits.extend(raw_sku.get("traits", []))
-    active_traits = _dedup_ordered(active_traits)
-
-    profile_drivers: list[str] = list(families_doc["base"])
-    profile_drivers.extend(families_doc["form_factors"][form_factor])
-    for tr in active_traits:
-        if tr not in traits_map:
-            raise SystemExit(f"{raw_sku['sku']}: unknown trait {tr!r}")
-        profile_drivers.extend(traits_map[tr])
-    profile_drivers.extend(raw_sku.get("include_drivers", []))
-    profile_drivers = _dedup_ordered(profile_drivers)
-
-    excl_drivers = set(raw_sku.get("exclude_drivers", []))
-    if excl_drivers:
-        profile_drivers = [drv for drv in profile_drivers if drv not in excl_drivers]
-
-    resolved = {
-        "sku": raw_sku["sku"],
-        "name": raw_sku["name"],
-        "family": family_id,
-        "soc": raw_sku.get("soc", family["soc"]),
-        "marketing_chip": raw_sku.get("marketing_chip", family["marketing_chip"]),
-        "generation": family["generation"],
-        "form_factor": form_factor,
-        "status": raw_sku["status"],
-        "mu_target": raw_sku.get("mu_target"),
-        "traits": active_traits,
-        "profile_drivers": profile_drivers,
-    }
-    return resolved, raw_sku, family, families_doc
-
-
-def resolve_storage_binding(
-    resolved: dict[str, Any],
-    family: dict[str, Any],
-    raw_override: dict[str, Any] | None = None,
-) -> tuple[str, str]:
-    """Determine (storage_service, storage_id) from installer metadata or SoC family."""
-    sources = [src for src in (raw_override, family) if isinstance(src, dict)]
-    for src in sources:
-        installer = src.get("installer") if isinstance(src.get("installer"), dict) else {}
-        storage_meta = src.get("storage") if isinstance(src.get("storage"), dict) else {}
-        if not storage_meta and isinstance(installer.get("storage"), dict):
-            storage_meta = installer["storage"]
-        svc = (
-            src.get("storage_service")
-            or installer.get("storage_service")
-            or storage_meta.get("service")
-        )
-        acpi_id = (
-            src.get("storage_id")
-            or src.get("storage_acpi_id")
-            or installer.get("storage_id")
-            or installer.get("storage_acpi_id")
-            or storage_meta.get("acpi_id")
-            or storage_meta.get("id")
-        )
-        if svc and acpi_id:
-            return str(svc), str(acpi_id)
-
-    family_id = resolved["family"]
-    if family_id in FAMILY_STORAGE_BINDINGS:
-        return FAMILY_STORAGE_BINDINGS[family_id]
-
-    generation = str(resolved.get("generation", "")).upper()
-    if generation == "M1":
-        return ("AppleNvmeSart2", "NTAS2002")
-    if generation in ("M6",):
-        return ("AppleNvmeSart4", "NTAS2004")
-    return ("AppleNvmeSart3", "NTAS2003")
-
-
-def expand_driver_names(driver_id: str) -> list[str]:
-    if driver_id in PROFILE_DRIVER_MAP:
-        return list(PROFILE_DRIVER_MAP[driver_id])
-    # Deterministic fallback: convert kebab-case id into PascalCase name.
-    return ["".join(part.capitalize() for part in driver_id.split("-"))]
-
-
-def partition_drivers(
-    profile_drivers: list[str],
-    families_doc: dict[str, Any],
-) -> dict[str, Any]:
-    """Partition resolved Glass profile drivers into storage, halext, oobe, post-setup."""
-    installer_meta = families_doc.get("installer") if isinstance(families_doc.get("installer"), dict) else {}
-    stage_overrides: dict[str, str] = {}
-    if isinstance(installer_meta.get("driver_stages"), dict):
-        stage_overrides = {
-            str(k).strip().lower(): str(v).strip().lower()
-            for k, v in installer_meta["driver_stages"].items()
-        }
-
-    has_unified_dcp = "agx-wddm" in profile_drivers
-    storage: list[str] = []
-    halext: list[str] = []
-    oobe: list[str] = []
-    post_setup: list[str] = []
-    omitted: list[dict[str, str]] = []
-    driver_to_profile_id: dict[str, str] = {}
-
-    for drv_id in profile_drivers:
-        expanded = expand_driver_names(drv_id)
-        for name in expanded:
-            driver_to_profile_id.setdefault(name, drv_id)
-
-        if drv_id == "display" and has_unified_dcp:
-            for name in expanded:
-                omitted.append(
-                    {
-                        "driver": name,
-                        "profile_id": drv_id,
-                        "reason": "AppleAgxWddm owns unified DCP",
-                    }
-                )
-            continue
-
-        override = stage_overrides.get(drv_id)
-        if override == "storage" or (override is None and drv_id in STORAGE_DRIVER_IDS):
-            storage.extend(expanded)
-        elif override == "halext" or (override is None and drv_id in HALEXT_DRIVER_IDS):
-            halext.extend(expanded)
-        elif override == "oobe" or (override is None and drv_id in OOBE_DRIVER_IDS):
-            oobe.extend(expanded)
-        elif override in ("post_setup", "post-setup", "after_setup") or (
-            override is None and drv_id in POST_SETUP_DRIVER_IDS
-        ):
-            post_setup.extend(expanded)
-        else:
-            print(
-                f"warning: unclassified Glass driver '{drv_id}'; routing to post_setup_drivers",
-                file=sys.stderr,
-            )
-            post_setup.extend(expanded)
-
+    for key in ("sku", "nvme_storage_service", "nvme_storage_id"):
+        identifier(profile.get(key))
+    packages = profile.get("installer_packages")
+    drivers = checked_list(profile.get("drivers"))
+    if not isinstance(packages, dict) or set(packages) != set(drivers):
+        raise SystemExit("Glass package list does not match the resolved driver set")
+    routed = []
+    sources = {}
+    stages = {}
+    for stage in ("storage", "halext", "oobe", "post_setup"):
+        names = []
+        for driver in checked_list(profile.get(f"installer_{stage}_drivers")):
+            if driver not in packages or not packages[driver]:
+                raise SystemExit(f"missing Glass packages for {driver}")
+            routed.append(driver)
+            for name in checked_list(packages[driver]):
+                names.append(name)
+                sources[name] = driver
+        stages[stage] = names
+    if sorted(routed) != sorted(drivers) or len(set(drivers)) != len(drivers):
+        raise SystemExit("Glass must assign every driver to exactly one stage")
+    expanded = [name.casefold() for names in stages.values() for name in names]
+    if len(set(expanded)) != len(expanded):
+        raise SystemExit("duplicate package in Glass installer plan")
+    if len(stages["storage"]) != 1 or len(stages["halext"]) != 1:
+        raise SystemExit("expected one storage driver and one HAL extension")
     return {
-        "storage": _dedup_ordered(storage),
-        "halext": _dedup_ordered(halext),
-        "oobe_drivers": _dedup_ordered(oobe),
-        "post_setup_drivers": _dedup_ordered(post_setup),
-        "omitted_drivers": omitted,
-        "driver_to_profile_id": driver_to_profile_id,
+        "storage": stages["storage"],
+        "halext": stages["halext"],
+        "oobe_drivers": stages["oobe"],
+        "post_setup_drivers": stages["post_setup"],
+        "driver_to_profile_id": sources,
     }
 
 
@@ -426,8 +165,17 @@ def resolve_driver_source(
         candidates.append(profile_id)
     for candidate in candidates:
         path = drivers_root / candidate
-        if path.is_dir():
-            return path
+        if not path.is_dir():
+            continue
+        if candidate in CENTAURI_BUNDLE_DIRS:
+            # Profile builds nest one directory per package. A shared flat
+            # directory is usable only when it contains this member's INF.
+            nested = path / driver_name
+            if (nested / f"{driver_name}.inf").is_file():
+                return nested
+            if not (path / f"{driver_name}.inf").is_file():
+                continue
+        return path
     return None
 
 
@@ -524,7 +272,7 @@ def main() -> int:
         "--glass-root",
         type=Path,
         default=DEFAULT_GLASS_ROOT if (DEFAULT_GLASS_ROOT / "tools" / "profiles" / "skus.json").is_file() else None,
-        help="path to the AuroraSilicon (Glass) repository",
+        help="trusted Glass source checkout whose tools/driver resolves the staging plan",
     )
     parser.add_argument("--drivers-root", type=Path, help="directory of signed driver folders")
     parser.add_argument("--certs-dir", type=Path, help="directory containing OEM_*_2017.cer DER certificates")
@@ -548,14 +296,12 @@ def main() -> int:
         raise SystemExit("--glass-root is required (default sibling AuroraSilicon repo not found)")
     glass_root = args.glass_root.expanduser().resolve()
 
-    resolved, raw_sku, family, families_doc = load_sku_profile(glass_root, args.sku)
-    sku = resolved["sku"]
-    storage_service, storage_id = resolve_storage_binding(resolved, family, raw_override=raw_sku)
-    parts = partition_drivers(resolved["profile_drivers"], families_doc)
+    resolved = load_sku_profile(glass_root, args.sku)
+    parts = partition_drivers(resolved)
     driver_to_id = parts["driver_to_profile_id"]
-
-    if not parts["storage"]:
-        raise SystemExit(f"{sku}: SKU profile contains no storage driver")
+    sku = resolved["sku"]
+    storage_service = resolved["nvme_storage_service"]
+    storage_id = resolved["nvme_storage_id"]
     storage_driver_name = parts["storage"][0]
     halext_driver_name = parts["halext"][0] if parts["halext"] else None
 
@@ -645,7 +391,7 @@ def main() -> int:
             "oobe_driver_sources": oobe_sources,
             "post_setup_drivers": parts["post_setup_drivers"],
             "post_setup_driver_sources": post_sources,
-            "omitted_drivers": parts["omitted_drivers"],
+            "omitted_drivers": [],  # Retained for dry-run consumers. Glass resolves exclusions.
             "certificates": certs,
             "editions": editions,
             "assemble_command": assemble_cmd,
@@ -701,7 +447,7 @@ def main() -> int:
             if resolved_src in copied_oobe_sources:
                 continue
             copied_oobe_sources.add(resolved_src)
-            dest_name = src.name if src.name != name and driver_to_id.get(name) == "centauri-wireless" else name
+            dest_name = src.name if src.name in CENTAURI_BUNDLE_DIRS else name
             copy_driver_package(src, staged_oobe / dest_name)
 
         staged_post: Path | None = None

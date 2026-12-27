@@ -35,7 +35,14 @@ Key options:
 - `--hal-driver`: optional HAL extension package folder (such as `AicHal` containing `HalExtAppleInterruptController.dll`, its `.inf`, and `.cat`), staged into `windows/winpe/halext/` in the payload and injected into `boot.wim` at `X:\aurora\halext\`.
 - Repeatable DER certificate flags merged into `certificate.reg`: `--root-certificate` (Root CA store), `--intermediate-certificate` (Intermediate CA store), and `--certificate` (TrustedPublisher / leaf signing certificates, repeatable for separate storage and HAL test-signing certs).
 
-`tools/windows-payload/stage-glass.py` stages a board's Glass/AuroraSilicon build outputs (Stage 2, `Mu.fd`, storage driver, optional `AicHal` HAL extension, setup drivers, certificate chain, and `firmware.ps1`) and invokes `assemble.py` to produce the board payload ZIP and `installer_data.json`.
+`tools/windows-payload/stage-glass.py` stages a board's Glass/AuroraSilicon build outputs (Stage 2, `Mu.fd`, storage driver, `AicHal` HAL extension, setup drivers, certificate chain, and `firmware.ps1`) and invokes `assemble.py` to produce the board payload ZIP and `installer_data.json`.
+
+Update Glass first. Staging executes `tools/driver profile show --json` from
+the trusted checkout selected by `--glass-root`, including during a dry run.
+Glass installer plan version 1 supplies the board aliases, storage binding,
+ordered packages and stages. Staging stops if the resolver is missing or
+incompatible. From the installer repository, inspect a board with
+`python3 tools/windows-payload/stage-glass.py --glass-root ../AuroraSilicon --sku j516c --dry-run`.
 
 Drivers are test-signed, so both setup and the installed Windows start with test signing on.
 
