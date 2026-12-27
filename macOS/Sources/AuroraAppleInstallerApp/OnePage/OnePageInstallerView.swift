@@ -121,7 +121,7 @@ struct OnePageInstallerView: View {
         ) {
           EmptyView()
         } actions: {
-          if session.recoveryResumeMessage != nil, let onChooseSystem {
+          if let onChooseSystem {
             Button(returnToStartLabel, action: onChooseSystem)
               .auroraSecondaryButton()
               .disabled(session.isBusy)
