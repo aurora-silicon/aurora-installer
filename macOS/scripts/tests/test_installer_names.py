@@ -25,10 +25,10 @@ class InstallerNamesTests(unittest.TestCase):
 
     def test_review_is_scoped_by_path_spelling_and_count(self):
         for group in "BCD":
-            allowed = guard.exceptions([group + "\tTest.swift\tOmarchy\t1"])
+            allowed = guard.exceptions(["\t".join([group, "Test.swift", "Omarchy", "1"])])
             self.assertFalse(list(guard.violations("Test.swift", None, b"Omarchy", allowed)))
             self.assertTrue(list(guard.violations("Other.swift", None, b"Omarchy", allowed)))
             self.assertTrue(list(guard.violations("Test.swift", None, b"Omarchy Omarchy", allowed)))
             self.assertTrue(list(guard.violations("Test.swift", None, b"OmarchyApp", allowed)))
         with self.assertRaises(ValueError):
-            guard.exceptions(["A\tTest.swift\tOmarchyApp\t1"])
+            guard.exceptions(["\t".join(["A", "Test.swift", "OmarchyApp", "1"])])

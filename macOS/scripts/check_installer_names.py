@@ -14,7 +14,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = Path("macOS/scripts/installer-name-exceptions.tsv")
-NAME = re.compile(r"[\w-]*omarchy[\w-]*", re.IGNORECASE)
+TOKEN = re.compile(r"[\w-]+")
+NAME = re.compile("omarchy", re.IGNORECASE)
 
 
 def names(path, data):
@@ -23,7 +24,8 @@ def names(path, data):
         if NAME.search(path):
             found["<path>"] += 1
         if b"\0" not in data:
-            found.update(NAME.findall(data.decode("utf-8", errors="replace")))
+            text = data.decode("utf-8", errors="replace")
+            found.update(word for word in TOKEN.findall(text) if NAME.search(word))
     return found
 
 
@@ -34,7 +36,7 @@ def exceptions(lines):
             continue
         group, path, name, count = line.rstrip().split("\t")
         if (group not in {"B", "C", "D"} or not path or not count.isdecimal()
-                or int(count) < 1 or (name != "<path>" and not NAME.fullmatch(name))
+                or int(count) < 1 or (name != "<path>" and not (TOKEN.fullmatch(name) and NAME.search(name)))
                 or (path, name) in allowed):
             raise ValueError(f"invalid name exception for {path}")
         allowed[path, name] = int(count)

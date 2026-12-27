@@ -3,14 +3,12 @@
 # Existing references are compared with the base tree. Retire exceptions when the associated reader is retired.
 B	macOS/scripts/check_installer_names.py	omarchy	1
 B	macOS/scripts/tests/test_installer_names.py	OmArChY	1
-B	macOS/scripts/tests/test_installer_names.py	Omarchy	4
-B	macOS/scripts/tests/test_installer_names.py	OmarchyApp	1
+B	macOS/scripts/tests/test_installer_names.py	Omarchy	5
+B	macOS/scripts/tests/test_installer_names.py	OmarchyApp	2
 B	macOS/scripts/tests/test_installer_names.py	OmarchyWidget	2
 B	macOS/scripts/tests/test_installer_names.py	newOMARCHY	1
 B	macOS/scripts/tests/test_installer_names.py	omarchy	3
 B	macOS/scripts/tests/test_installer_names.py	omarchy_widget	1
-B	macOS/scripts/tests/test_installer_names.py	tOmarchy	1
-B	macOS/scripts/tests/test_installer_names.py	tOmarchyApp	1
 B	macOS/Recovery/README.md	OmarchyRecovery	1
 B	macOS/Tests/AuroraAppleInstallerTrustCoreTests/EngineHandoffPackageImporterTests.swift	omarchy-restore-image	2
 B	macOS/Tests/AuroraAppleInstallerTrustCoreTests/NativePayloadPreflightTests.swift	omarchy-native-v1	1
@@ -132,3 +130,4 @@ D	macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/AuroraWordmark.swift	om
 D	macOS/Tests/AuroraAppleInstallerAppTests/AuroraProgressIconTests.swift	omarchy	1
 D	macOS/Tests/AuroraAppleInstallerAppTests/AuroraProgressIconTests.swift	omarchy-iso	1
 D	macOS/Tests/AuroraAppleInstallerAppTests/AuroraProgressIconTests.swift	testMITNoticesForOmarchyAndOmarchyIsoAreInLegal	1
+B	macOS/scripts/tests/test_restore_image_provenance.py	OMARCHY_BUILD_JOBS	1
