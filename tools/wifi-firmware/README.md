@@ -47,6 +47,8 @@ sudo aurora-wifi-firmware update    # put the restore image's firmware on the ES
 sudo aurora-wifi-firmware revert    # put the files from before the last change back
 ```
 
+The dry run and the retry check at boot count the space that removing leftover staging files and directories would free. They count whole FAT clusters, even for a one-byte file. Both leave the staging files in place until an update starts.
+
 After a `revert` the boot service leaves that build alone; `update`, or a
 new stub firmware version, brings the firmware back.
 
@@ -90,7 +92,7 @@ follows its stub firmware. It starts after `multi-user.target` and checks local 
 4. **Space.** The ESP must hold the new `vendorfw/` (and `all_firmware`)
    beside the current one until the swap. `vendorfw.new` and
    `all_firmware.tar.gz.new` left by a run that did not finish are removed
-   first. A dry run and the boot retry check count the allocated space of these files and directories, including partial FAT clusters. Both leave the files in place until an update starts.
+   first. A dry run counts that space as available and leaves the files in place.
    Both `check` and `update` test the estimated size of the new `vendorfw/` before building it.
    They then require room for the rebuilt `vendorfw/`, the new `all_firmware` if it changed, and a 4 MiB reserve.
 5. **Rebuild.** `vendorfw/` is rebuilt with the new files and every other
