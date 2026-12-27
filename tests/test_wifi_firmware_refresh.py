@@ -1122,6 +1122,61 @@ class MainTest(Case):
             awf.verify = self.saved["verify"]
         self.assertEqual(awf.read_state()["result"], "verified")
 
+    def test_verification_does_not_cache_a_replacement_package(self):
+        self.assertEqual(self.run_main("boot"), 0)
+        state = awf.read_state()
+        staged = awf.esp_wifi_digest(self.esp)
+        pending = state["pending"]
+        self.assertEqual(pending["esp_wifi"], staged)
+        # The boot unpacked the staged files. Another tool then put the
+        # previous package back on the ESP before the drivers were checked.
+        shutil.copytree(pathlib.Path(pending["backup"]) / "vendorfw",
+                        self.esp / "vendorfw", dirs_exist_ok=True)
+        self.assertNotEqual(awf.esp_wifi_digest(self.esp), staged)
+        pending["boot_id"] = "earlier"
+        self.assertEqual(awf.verify(state, self.esp, log_text=VerifyRevertTest.UP_LINE,
+                                    wait=0, unpacked_sha=pending["expect"].get), "ok")
+        self.assertEqual(awf.read_state()["esp_wifi"], staged)
+        # Offline, keep the replacement. Try again when the source returns.
+        before = awf.tree_hashes(self.esp)
+        with mock.patch.object(awf, "restore_image", side_effect=awf.NotNow("offline")):
+            self.assertEqual(self.run_main("boot"), 2)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+        self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.esp_wifi_digest(self.esp), staged)
+        self.assertIn("pending", awf.read_state())
+
+    def test_identical_caches_only_the_compared_manifest(self):
+        saved = shutil.copytree(self.esp / "vendorfw", self.root / "previous")
+        self.checked()
+        compared = awf.esp_wifi_digest(self.esp)
+        plan = awf.plan
+
+        def replace_after_read(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            shutil.copytree(saved, self.esp / "vendorfw", dirs_exist_ok=True)
+            return result
+
+        with mock.patch.object(awf, "plan", side_effect=replace_after_read):
+            self.assertEqual(self.run_main("update"), 0)
+        self.assertNotEqual(awf.esp_wifi_digest(self.esp), compared)
+        self.assertEqual(awf.read_state()["esp_wifi"], compared)
+        self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.esp_wifi_digest(self.esp), compared)
+        self.assertIn("pending", awf.read_state())
+
+    def test_pending_without_a_radio_digest_checks_the_source_once(self):
+        self.assertEqual(self.run_main("boot"), 0)
+        state = awf.read_state()
+        state["pending"].pop("esp_wifi", None)
+        state["pending"]["boot_id"] = "earlier"
+        self.assertEqual(awf.verify(state, self.esp, log_text=VerifyRevertTest.UP_LINE,
+                                    wait=0, unpacked_sha=state["pending"]["expect"].get), "ok")
+        with mock.patch.object(awf, "restore_image", wraps=awf.restore_image) as source:
+            self.assertEqual(self.run_main("boot"), 0)
+            self.assertEqual(self.run_main("boot"), 0)
+        source.assert_called_once_with()
+
     def test_a_newer_tool_checks_a_checked_build_once(self):
         self.checked()
         reads = []

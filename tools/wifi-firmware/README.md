@@ -136,6 +136,10 @@ own options; a warning is logged when those let every user read its files
 At boot, a macOS build that was checked against the ESP's radio set is not
 read again while the build, that set and the tool stay the same; a newer
 tool (one that follows more radios or converts differently) checks it once.
+The boot check records the radio set staged by the update or compared
+with the source. If another tool replaces it during the comparison or
+after boot unpacked the files, the new set still needs a check.
+A pending update without a recorded radio set is checked once.
 A refusal is remembered with the macOS build, the ESP's radio
 set and the tool (a digest of its code and the converters) it was made
 for. Later boots skip the work until one of them changes. For a space

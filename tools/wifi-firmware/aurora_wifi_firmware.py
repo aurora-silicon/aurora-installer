@@ -385,12 +385,16 @@ def radio_in(manifest):
             or mt7932.owned(k) or centauri.owned(k)}
 
 
+def radio_digest(manifest):
+    """One hash over the manifest's radio firmware entries (names and hashes)."""
+    current = radio_in(manifest)
+    return sha256("".join(f"{k} {v}\n" for k, v in sorted(current.items())).encode())
+
+
 def esp_wifi_digest(esp):
-    """One hash over the ESP package's radio firmware entries (names and hashes)."""
     with contextlib.suppress(OSError, Refused):
-        current = radio_in(parse_manifest((pathlib.Path(esp) / "vendorfw" / "manifest.txt")
-                                          .read_text("ascii")))
-        return sha256("".join(f"{k} {v}\n" for k, v in sorted(current.items())).encode())
+        path = pathlib.Path(esp) / "vendorfw" / "manifest.txt"
+        return radio_digest(parse_manifest(path.read_text("ascii")))
     return None
 
 
@@ -1623,7 +1627,7 @@ def has_dir(vol, path):
 
 
 def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
-           state_dir=None, out=print, swap=exchange, probe=None, log_text=None):
+           state_dir=None, out=print, swap=exchange, probe=None, log_text=None, state=None):
     """Returns "identical", "dry-run" or "updated", or raises Refused/NotNow."""
     backup_root = pathlib.Path(backup_root or BACKUP_ROOT)
     p = plan(esp, macos, board, out)
@@ -1672,6 +1676,15 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         owns = lambda name: any(part.owns(name) for part in parts)  # noqa: E731
         if same and raw_same:
             out(f"The ESP already holds macOS {macos.build}'s radio firmware. Nothing to do.")
+            if state is not None and not dry_run:
+                # Cache the manifest we compared, even if another tool
+                # replaced the package while we were reading the source.
+                verified = state.get("result") == "verified" and state.get("build") == macos.build
+                write_state(dict(state, build=macos.build, version=macos.version, board=macos.board,
+                                 device=macos.device, volume=macos.volume.name,
+                                 result="verified" if verified else "identical",
+                                 esp_wifi=radio_digest(p["manifest"]), tool=tool_digest(),
+                                 refused_build=None, refused_version=None, refused=None), state_dir)
             return "identical"
 
         # A copy an earlier run left behind holds space this change needs;
@@ -1749,6 +1762,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
                   "volume": macos.volume.name, "result": "updated", "tool": tool_digest(),
                   "parts": [part.key for part in parts],
                   "pending": {"backup": str(backup), "expect": expect, "probes": required,
+                              "esp_wifi": esp_wifi_digest(tmp),
                               "parts": [part.key for part in parts], "boot_id": boot_id()}}
         intend_rebind(esp, built, state_dir, done=record)
         commit(esp, pairs, backup, swap)
@@ -1889,7 +1903,9 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         state["result"] = "verified"
         if fw:
             state["firmware"] = fw[3]
-        state["esp_wifi"] = esp_wifi_digest(esp)
+        # We verified the unpacked files. The package on the ESP could
+        # have changed since boot. With no staged digest, check it once.
+        state["esp_wifi"] = pend.get("esp_wifi")
         write_state(state, state_dir)
         return "ok"
     unlinked = pend.get("unlinked", 0) + 1
@@ -2165,18 +2181,11 @@ def main(argv=None):
                 wait_for_network()
             found = restore_image()
             try:
-                r = update(esp, found[0], board, dry_run=a.cmd == "check")
+                update(esp, found[0], board, dry_run=a.cmd == "check", state=state)
             except Refused as e:
                 if remembered(e) and a.cmd in ("boot", "update"):
                     write_state(dict(state, refused=refusal(e, found[0], esp)))
                 raise
-            if r == "identical" and a.cmd != "check":
-                write_state(dict(state, build=found[0].build, version=found[0].version, board=found[0].board,
-                                 device=found[0].device, volume=found[0].volume.name,
-                                 result="verified" if state.get("result") == "verified"
-                                 and state.get("build") == found[0].build else "identical",
-                                 esp_wifi=esp_wifi_digest(esp), tool=tool_digest(),
-                                 refused_build=None, refused_version=None, refused=None))
             return 0
     except Unbound as e:
         print(f"Secure boot: {e}", file=sys.stderr)
