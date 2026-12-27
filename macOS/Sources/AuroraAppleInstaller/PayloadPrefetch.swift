@@ -337,8 +337,8 @@
         }
         do {
           let available = try freeSpace.availableBytes()
-          // An interrupted transfer starts again from zero; only files the
-          // stager kept (verified parts) already occupy their share.
+          // Only files the stager kept (verified parts and partial resume data)
+          // already occupy their share.
           let credited = retainedBytes.map { min(completed, $0()) } ?? completed
           let requiredNow = requiredBytes > credited ? requiredBytes - credited : 0
           if available < requiredNow {
@@ -413,6 +413,10 @@
             total = knownTotal
           }
           if PayloadPrefetchFailure.isTransient(error) {
+            if let retained = retainedBytes?() {
+              let capped = total > 0 ? min(retained, total) : retained
+              completed = max(completed, capped)
+            }
             if completed > furthestFailure {
               transientFailures = 0
               furthestFailure = completed
