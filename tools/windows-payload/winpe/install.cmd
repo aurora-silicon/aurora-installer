@@ -56,17 +56,49 @@ if errorlevel 1 (type X:\windows\Logs\DISM\dism.log >> %LOG% & call :stop "Windo
 call :step "Adding the storage driver"
 Dism /English /Image:W:\ /Add-Driver /Driver:X:\aurora\storage /Recurse /ForceUnsigned >> %LOG% 2>&1
 if errorlevel 1 (call :stop "The storage driver could not be added." & exit /b 1)
-copy /y X:\aurora\storage\%AURORA_STORAGE_FILE% W:\Windows\System32\drivers\ >> %LOG% 2>&1
+if exist "X:\aurora\storage\%AURORA_STORAGE_FILE%" (
+  copy /y "X:\aurora\storage\%AURORA_STORAGE_FILE%" W:\Windows\System32\drivers\ >> %LOG% 2>&1
+) else (
+  for /r X:\aurora\storage %%f in (%AURORA_STORAGE_FILE%) do copy /y "%%f" W:\Windows\System32\drivers\%AURORA_STORAGE_FILE% >> %LOG% 2>&1
+)
 if errorlevel 1 (call :stop "The storage driver could not be added." & exit /b 1)
+if not exist "W:\Windows\System32\drivers\%AURORA_STORAGE_FILE%" (call :stop "The storage driver could not be added." & exit /b 1)
+
+if exist X:\aurora\halext (
+  call :step "Adding the HAL extension"
+  Dism /English /Image:W:\ /Add-Driver /Driver:X:\aurora\halext /Recurse /ForceUnsigned >> %LOG% 2>&1
+  if errorlevel 1 (call :stop "The HAL extension could not be added." & exit /b 1)
+  if exist X:\aurora\halext\HalExtAppleInterruptController.dll (
+    copy /y X:\aurora\halext\HalExtAppleInterruptController.dll W:\Windows\System32\ >> %LOG% 2>&1
+  ) else (
+    for /r X:\aurora\halext %%f in (HalExtAppleInterruptController.dll) do copy /y "%%f" W:\Windows\System32\HalExtAppleInterruptController.dll >> %LOG% 2>&1
+  )
+  if errorlevel 1 (call :stop "The HAL extension could not be copied." & exit /b 1)
+  if not exist W:\Windows\System32\HalExtAppleInterruptController.dll (call :stop "The HAL extension could not be copied." & exit /b 1)
+)
+
 reg load HKLM\NEWSYS W:\Windows\System32\config\SYSTEM >> %LOG% 2>&1
 if errorlevel 1 (call :stop "The new Windows could not be set up." & exit /b 1)
+set CS_VAL=
+for /f "tokens=3" %%S in ('reg query HKLM\NEWSYS\Select /v Default 2^>nul') do (
+  set /a CS_VAL=%%S
+)
+if not defined CS_VAL (
+  reg unload HKLM\NEWSYS >> %LOG% 2>&1
+  call :stop "The new Windows control set could not be found."
+  exit /b 1
+)
+set CS_PAD=00!CS_VAL!
+set CS=ControlSet!CS_PAD:~-3!
+>> %LOG% echo Offline control set: %CS%
 rem Windows starts from this disk before Plug and Play can look for a driver,
 rem so the driver is bound to the disk controller here.
-set SERVICE=HKLM\NEWSYS\ControlSet001\Services\%AURORA_STORAGE_SERVICE%
-set DEVICE=HKLM\NEWSYS\ControlSet001\Enum\ACPI\%AURORA_STORAGE_ID%\0
-set CRITICAL=HKLM\NEWSYS\ControlSet001\Control\CriticalDeviceDatabase\acpi#%AURORA_STORAGE_ID%
+set SERVICE=HKLM\NEWSYS\%CS%\Services\%AURORA_STORAGE_SERVICE%
+set DEVICE=HKLM\NEWSYS\%CS%\Enum\ACPI\%AURORA_STORAGE_ID%\0
+set CRITICAL=HKLM\NEWSYS\%CS%\Control\CriticalDeviceDatabase\acpi#%AURORA_STORAGE_ID%
 set CLASS={4d36e97b-e325-11ce-bfc1-08002be10318}
 set BOUND=1
+set HAL_BOUND=1
 reg query %SERVICE% /v Start | find "0x0" >nul || set BOUND=
 call :set %SERVICE% ImagePath REG_EXPAND_SZ "\SystemRoot\System32\drivers\%AURORA_STORAGE_FILE%"
 call :set %DEVICE% Service REG_SZ %AURORA_STORAGE_SERVICE%
@@ -77,9 +109,13 @@ call :set %DEVICE% ConfigFlags REG_DWORD 0
 call :set %CRITICAL% Service REG_SZ %AURORA_STORAGE_SERVICE%
 call :set %CRITICAL% ClassGUID REG_SZ %CLASS%
 rem Windows sees the whole disk: it gives macOS's partitions no letters.
-call :set HKLM\NEWSYS\ControlSet001\Services\mountmgr NoAutoMount REG_DWORD 1
+call :set HKLM\NEWSYS\%CS%\Services\mountmgr NoAutoMount REG_DWORD 1
+if exist X:\aurora\halext (
+  call :sethal "HKLM\NEWSYS\%CS%\Control\OSExtensionDatabase\VEN_APPL&DEV_0008" HALExtension REG_SZ HalExtAppleInterruptController.dll
+)
 reg unload HKLM\NEWSYS >> %LOG% 2>&1 || set BOUND=
 if not defined BOUND (call :stop "The storage driver could not be set to start with Windows." & exit /b 1)
+if not defined HAL_BOUND (call :stop "The HAL extension could not be configured." & exit /b 1)
 
 call :step "Copying the Aurora drivers"
 robocopy S:\aurora\windows W:\AuroraSetup /e /r:1 /w:1 /np /nfl /ndl >> %LOG% 2>&1
@@ -121,6 +157,10 @@ exit /b 0
 
 :set
 reg add %1 /v %2 /t %3 /d %4 /f >> %LOG% 2>&1 || set BOUND=
+exit /b 0
+
+:sethal
+reg add %1 /v %2 /t %3 /d %4 /f >> %LOG% 2>&1 || set HAL_BOUND=
 exit /b 0
 
 :step
