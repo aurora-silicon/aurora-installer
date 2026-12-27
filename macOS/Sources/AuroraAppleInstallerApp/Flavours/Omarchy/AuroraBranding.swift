@@ -4,7 +4,7 @@ import SwiftUI
 /// The Omarchy flavour's small brand pieces: the product mark, the credit
 /// footer with its "Powered by Aurora" mark, About's "Built on Aurora" card
 /// and the Command-E encryption toast.
-enum OmarchyResources {
+enum AuroraResources {
   /// Where the flavour's own files sit in the app's resources.
   static let subdirectory = "Flavours/Omarchy"
 
@@ -22,7 +22,7 @@ enum OmarchyResources {
 // MARK: - Product mark
 
 /// The masthead's mark: the Omarchy icon and "omarchy/mac" in the mono face.
-struct OmarchyProductMark: View {
+struct AuroraProductMark: View {
   @ScaledMetric private var iconSize: CGFloat
   @ScaledMetric private var fontSize: CGFloat
   @Environment(\.colorScheme) private var colorScheme
@@ -34,12 +34,12 @@ struct OmarchyProductMark: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      if let icon = OmarchyResources.icon {
+      if let icon = AuroraResources.icon {
         Image(nsImage: icon).resizable().interpolation(.high)
           .frame(width: iconSize, height: iconSize)
           .accessibilityHidden(true)
       }
-      let accent = colorScheme == .dark ? OmarchyPalette.jade : OmarchyPalette.jadeInk
+      let accent = colorScheme == .dark ? AuroraPalette.jade : AuroraPalette.jadeInk
       Text("omarchy\(Text("/mac").foregroundStyle(accent))")
         .font(.system(size: fontSize, weight: .bold, design: .monospaced))
     }
@@ -52,13 +52,13 @@ struct OmarchyProductMark: View {
 
 /// "Made with ♥ by Omarchy Team M & The Community", Omarchy Mac's own
 /// credit, over a small "Powered by Aurora" mark. On every screen's footer.
-struct OmarchyCredit: View {
+struct AuroraCredit: View {
   /// Opens About (the mark links there in the mockups); nil: not a button.
   var onAurora: (() -> Void)? = nil
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      let heart = Text(Image(systemName: "heart.fill")).foregroundStyle(OmarchyPalette.heart)
+      let heart = Text(Image(systemName: "heart.fill")).foregroundStyle(AuroraPalette.heart)
       Text("Made with \(heart) by Omarchy Team M & The Community")
         .font(InstallerTheme.detail)
         .foregroundStyle(.secondary)
@@ -85,7 +85,7 @@ struct PoweredByAurora: View {
 
   private var label: some View {
     HStack(spacing: 6) {
-      if let logo = OmarchyResources.auroraLogo {
+      if let logo = AuroraResources.auroraLogo {
         Image(nsImage: logo).resizable().interpolation(.high)
           .frame(width: 14, height: 14)
           .opacity(0.85)
@@ -109,7 +109,7 @@ struct BuiltOnAuroraCard: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      if let logo = OmarchyResources.auroraLogo {
+      if let logo = AuroraResources.auroraLogo {
         Image(nsImage: logo).resizable().interpolation(.high)
           .frame(width: 30, height: 30)
           .accessibilityHidden(true)
@@ -234,7 +234,7 @@ private struct EncryptionShortcut: ViewModifier {
 
 // MARK: - Previews
 
-struct OmarchyBrandingPreviews: PreviewProvider {
+struct AuroraBrandingPreviews: PreviewProvider {
   private struct EncryptionToastDemo: View {
     @State private var encrypted = true
 
@@ -242,35 +242,35 @@ struct OmarchyBrandingPreviews: PreviewProvider {
       VStack(spacing: 16) {
         EncryptionToast(isOn: true)
         EncryptionToast(isOn: false)
-        Text("Press Command-E").foregroundStyle(OmarchyPalette.secondaryText)
+        Text("Press Command-E").foregroundStyle(AuroraPalette.secondaryText)
       }
       .frame(width: 480, height: 320)
-      .background(OmarchyPalette.ink)
+      .background(AuroraPalette.ink)
       .omarchyEncryptionShortcut(isOn: $encrypted)
     }
   }
 
   static var previews: some View {
     Group {
-      OmarchyCredit(onAurora: {})
+      AuroraCredit(onAurora: {})
         .padding(30)
         .frame(width: 480, alignment: .leading)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .environment(\.colorScheme, .dark)
         .previewDisplayName("Credit footer")
 
-      OmarchyProductMark()
-        .foregroundStyle(OmarchyPalette.text)
+      AuroraProductMark()
+        .foregroundStyle(AuroraPalette.text)
         .padding(30)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .environment(\.colorScheme, .dark)
         .previewDisplayName("Product mark")
 
       BuiltOnAuroraCard()
-        .foregroundStyle(OmarchyPalette.text)
+        .foregroundStyle(AuroraPalette.text)
         .padding(24)
         .frame(width: 480)
-        .background(OmarchyPalette.panel)
+        .background(AuroraPalette.panel)
         .environment(\.colorScheme, .dark)
         .previewDisplayName("Built on Aurora")
 

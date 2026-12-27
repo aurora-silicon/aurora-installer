@@ -9,7 +9,7 @@ import SwiftUI
 /// another (380 ms each, 60 ms apart), then the whole mark glints, a short
 /// brightening every 4.8 s from 1.4 s on. With Reduce Motion, or
 /// `animated: false`, it draws the final frame and never moves.
-struct OmarchyWordmark: View {
+struct AuroraWordmark: View {
   /// Whether to run the cascade and the glint.
   var animated = true
   /// Change to play the cascade again.
@@ -91,7 +91,7 @@ struct OmarchyWordmark: View {
 
   private func draw(in context: inout GraphicsContext, size: CGSize, elapsed: TimeInterval) {
     let colors =
-      colorScheme == .dark ? OmarchyPalette.wordmarkRowsDark : OmarchyPalette.wordmarkRowsLight
+      colorScheme == .dark ? AuroraPalette.wordmarkRowsDark : AuroraPalette.wordmarkRowsLight
     let cell = min(size.width / CGFloat(Self.columns), size.height / CGFloat(Self.rows))
     let originX = (size.width - cell * CGFloat(Self.columns)) / 2
     let originY = (size.height - cell * CGFloat(Self.rows)) / 2
@@ -164,17 +164,17 @@ extension EnvironmentValues {
   }
 }
 
-struct OmarchyWordmarkPreviews: PreviewProvider {
+struct AuroraWordmarkPreviews: PreviewProvider {
   static var previews: some View {
     Group {
-      OmarchyWordmark()
+      AuroraWordmark()
         .frame(width: 405, height: 95)
         .padding(40)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .environment(\.colorScheme, .dark)
         .previewDisplayName("Wordmark, dark")
 
-      OmarchyWordmark(animated: false)
+      AuroraWordmark(animated: false)
         .frame(width: 405, height: 95)
         .padding(40)
         .background(Color.white)

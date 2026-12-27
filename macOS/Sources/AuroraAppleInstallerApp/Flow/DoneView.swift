@@ -2,7 +2,7 @@ import AuroraAppleInstallerTrustCore
 import SwiftUI
 
 /// All done (unified Finish screen for both flavours): Omarchy reveals its
-/// wordmark via `OmarchyLaserEtch` (matching upstream `omarchy-install-dashboard`);
+/// wordmark via `AuroraLaserEtch` (matching upstream `omarchy-install-dashboard`);
 /// Aurora shows the Aurora + target marks over a glow. Both share the same
 /// compact layout, two startup facts, and keyboard-first Reboot/Restart action,
 /// fitting cleanly at 800×580, 840×680, and larger without clipping.

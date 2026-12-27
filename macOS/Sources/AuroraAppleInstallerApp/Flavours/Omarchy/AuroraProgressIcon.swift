@@ -18,7 +18,7 @@ import SwiftUI
 /// traced pixels repaint in mint-jade (matching the real Omarchy installer
 /// recording). With Reduce Motion or settled artwork (screenshot harness),
 /// the mark renders statically at the current progress with no timer.
-struct OmarchyProgressIconTrace: Sendable, Equatable {
+struct AuroraProgressIconTrace: Sendable, Equatable {
   /// Upstream 15×15 `ICON_MASK`, one row per line.
   static let mask: [String] = [
     "111111111111111",
@@ -83,7 +83,7 @@ struct OmarchyProgressIconTrace: Sendable, Equatable {
     return clamped * totalSteps / 1000
   }
 
-  static func build(subdivisions: Int = 4) -> OmarchyProgressIconTrace {
+  static func build(subdivisions: Int = 4) -> AuroraProgressIconTrace {
     let scale = max(1, subdivisions)
     let size = gridSize * scale
     var seen = Array(repeating: false, count: size * size)
@@ -136,7 +136,7 @@ struct OmarchyProgressIconTrace: Sendable, Equatable {
       }
     }
 
-    return OmarchyProgressIconTrace(
+    return AuroraProgressIconTrace(
       subdivisions: scale, resolution: size, orderedPixels: order, filledPixels: filled)
   }
 
@@ -148,7 +148,7 @@ struct OmarchyProgressIconTrace: Sendable, Equatable {
 
 /// Monotonic per-mille progress easing matching `progress_icon_frame()` and
 /// `progress_icon_finish()` from upstream `progress-icon.sh`.
-struct OmarchyProgressEasing: Sendable, Equatable {
+struct AuroraProgressEasing: Sendable, Equatable {
   private(set) var targetPerMille: Int = 0
   private(set) var displayPerMille: Int = 0
   /// Fixed step locked when finishing (`target == 1000`), matching upstream
@@ -193,21 +193,21 @@ struct OmarchyProgressEasing: Sendable, Equatable {
 
 /// The vector Omarchy progress icon Canvas (15×15 maze traced from indigo to
 /// jade), sized squarely and crisp at every Retina scale.
-struct OmarchyProgressMark: View {
+struct AuroraProgressMark: View {
   /// Per-mille `0...1000` progress to draw.
   let perMille: Int
-  var trace: OmarchyProgressIconTrace = .standard
+  var trace: AuroraProgressIconTrace = .standard
 
   @Environment(\.colorScheme) private var colorScheme
 
   /// Untraced stroke: vibrant theme indigo (matches Ryan's reference video).
   private var untracedColor: Color {
-    colorScheme == .dark ? OmarchyPalette.rgb(0x2E3ACF) : OmarchyPalette.rgb(0x3B47C4)
+    colorScheme == .dark ? AuroraPalette.rgb(0x2E3ACF) : AuroraPalette.rgb(0x3B47C4)
   }
 
   /// Traced stroke: bright mint-jade in dark mode, Osaka Jade ink in light mode.
   private var tracedColor: Color {
-    colorScheme == .dark ? OmarchyPalette.rgb(0xB8ECC8) : OmarchyPalette.jadeInk
+    colorScheme == .dark ? AuroraPalette.rgb(0xB8ECC8) : AuroraPalette.jadeInk
   }
 
   var body: some View {
@@ -265,7 +265,7 @@ struct OmarchyProgressMark: View {
 /// centered percentage in jade, dim current status line, and dim rotating
 /// `Tip: ...` line from upstream `progress.tip.*`. Fits cleanly inside
 /// 800×580, 840×680, and larger windows without clipping.
-struct OmarchyInstallingView: View {
+struct AuroraInstallingView: View {
   let progress: InstallProgressDisplay
   let targetName: String
   var strings: AuroraStrings = .current
@@ -273,7 +273,7 @@ struct OmarchyInstallingView: View {
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.installerArtworkSettled) private var settled
-  @State private var easing = OmarchyProgressEasing()
+  @State private var easing = AuroraProgressEasing()
 
   /// Computes a smooth per-mille (`0...1000`) value from the engine's step
   /// fractions so the trace advances continuously as each step runs.
@@ -308,7 +308,7 @@ struct OmarchyInstallingView: View {
 
   var body: some View {
     VStack(spacing: Space.l) {
-      OmarchyProgressMark(perMille: shownPerMille)
+      AuroraProgressMark(perMille: shownPerMille)
         .frame(width: 176, height: 176)
 
       VStack(spacing: Space.s) {
@@ -386,12 +386,12 @@ struct OmarchyInstallingView: View {
 
 #Preview("Omarchy progress mark") {
   HStack(spacing: 24) {
-    OmarchyProgressMark(perMille: 0).frame(width: 120, height: 120)
-    OmarchyProgressMark(perMille: 260).frame(width: 120, height: 120)
-    OmarchyProgressMark(perMille: 730).frame(width: 120, height: 120)
-    OmarchyProgressMark(perMille: 1000).frame(width: 120, height: 120)
+    AuroraProgressMark(perMille: 0).frame(width: 120, height: 120)
+    AuroraProgressMark(perMille: 260).frame(width: 120, height: 120)
+    AuroraProgressMark(perMille: 730).frame(width: 120, height: 120)
+    AuroraProgressMark(perMille: 1000).frame(width: 120, height: 120)
   }
   .padding(30)
-  .background(OmarchyPalette.ink)
+  .background(AuroraPalette.ink)
   .environment(\.colorScheme, .dark)
 }

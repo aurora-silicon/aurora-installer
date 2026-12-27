@@ -145,24 +145,24 @@ struct PowerButtonArtPreviews: PreviewProvider {
     Group {
       PowerButtonArt(family: .notebook)
         .frame(width: 470, height: 290)
-        .background(OmarchyPalette.panel)
+        .background(AuroraPalette.panel)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .padding(30)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .previewDisplayName("MacBook")
 
       PowerButtonArt(family: .desktopRear)
         .frame(width: 470, height: 290)
-        .background(OmarchyPalette.panel)
+        .background(AuroraPalette.panel)
         .padding(30)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .previewDisplayName("Mac mini / Studio")
 
       PowerButtonArt(family: .desktopUnderside)
         .frame(width: 470, height: 290)
-        .foregroundStyle(OmarchyPalette.text)
+        .foregroundStyle(AuroraPalette.text)
         .padding(30)
-        .background(OmarchyPalette.ink)
+        .background(AuroraPalette.ink)
         .previewDisplayName("No art")
     }
   }

@@ -383,7 +383,7 @@ done
 if [[ -d "$package_directory/Resources/AuroraI18n" ]]; then
   /usr/bin/ditto "$package_directory/Resources/AuroraI18n" "$resources/AuroraI18n"
 fi
-# OmarchyResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
+# AuroraResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
 /usr/bin/ditto "$omarchy_flavour_resources" "$resources/Flavours/Omarchy"
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
