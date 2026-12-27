@@ -257,7 +257,7 @@ public enum RecoveryAccountInstaller {
 
   private static func resumableOwner(in ctx: Context) throws -> RecoveryAccountRecord? {
     guard let saved = try inspect(ctx), let pointer = try pointer(system: ctx.system),
-      matchesPendingOwner(
+      try matchesPendingOwner(
         pointer: pointer, saved: saved, needsFinish: { needsFinish(saved, in: ctx) },
         interrupted: { FileManager.default.fileExists(atPath: ctx.journal.path) },
         liveUsers: { try users(ctx.target) })
@@ -265,8 +265,23 @@ public enum RecoveryAccountInstaller {
     return saved
   }
 
+  // Only a missing record means there is no account to inspect.
+  private static func accountRecordExists(at path: URL) throws -> Bool {
+    var info = stat()
+    if lstat(path.path, &info) == 0 {
+      guard info.st_mode & S_IFMT == S_IFREG else {
+        throw AccountSetupFailure("A protected account record is unsuitable.")
+      }
+      return true
+    }
+    guard errno == ENOENT else {
+      throw AccountSetupFailure("A protected account record could not be read.")
+    }
+    return false
+  }
+
   private static func inspect(_ ctx: Context) throws -> RecoveryAccountRecord? {
-    guard FileManager.default.fileExists(atPath: ctx.state.path) else { return nil }
+    guard try accountRecordExists(at: ctx.state) else { return nil }
     let result = try JSONDecoder().decode(
       RecoveryAccountRecord.self, from: protectedRead(ctx.state, limit: 65536))
     try result.validate()
@@ -278,7 +293,7 @@ public enum RecoveryAccountInstaller {
 
   public static func pointer(system: URL) throws -> RecoveryAccountRecord? {
     let path = system.appendingPathComponent(pointerRelativePath)
-    guard FileManager.default.fileExists(atPath: path.path) else { return nil }
+    guard try accountRecordExists(at: path) else { return nil }
     let record = try JSONDecoder().decode(
       RecoveryAccountRecord.self, from: protectedRead(path, limit: 65536))
     try record.validate()
@@ -330,11 +345,16 @@ public enum RecoveryAccountInstaller {
 
   /// Startup Disk can grant ownership before paired Recovery publishes the account.
   /// This permits another handoff only. Recovery still verifies the local password.
-  public static func canResumeAccount(system: URL, target: RecoveryAccountTarget) -> Bool {
-    guard let ctx = try? context(target, writable: false),
-      ctx.system.standardizedFileURL.path == system.standardizedFileURL.path
-    else { return false }
-    return (try? resumableOwner(in: ctx)) != nil
+  public static func canResumeAccount(system: URL, target: RecoveryAccountTarget) throws -> Bool {
+    // An installation without an account has no owner step to inspect.
+    // Once one exists, a failed read must not clear the saved reminder.
+    let pointer = system.appendingPathComponent(pointerRelativePath)
+    guard try accountRecordExists(at: pointer) else { return false }
+    let ctx = try context(target, writable: false)
+    guard ctx.system.standardizedFileURL.path == system.standardizedFileURL.path else {
+      throw AccountSetupFailure("The mounted recovery volume changed.")
+    }
+    return try resumableOwner(in: ctx) != nil
   }
 
   static func matchesPendingOwner(
@@ -342,7 +362,7 @@ public enum RecoveryAccountInstaller {
     needsFinish: () -> Bool = { false },
     interrupted: () -> Bool = { false },
     liveUsers: () throws -> [[String: Any]]
-  ) -> Bool {
+  ) rethrows -> Bool {
     let pending = ["prepared", "awaiting-ownership"]
     let pendingOwner = pending.contains(pointer.phase) && pending.contains(saved.phase)
     // save() writes Data first. Only an interrupted transaction can explain
@@ -354,9 +374,9 @@ public enum RecoveryAccountInstaller {
       pointer.target == saved.target, pointer.username == saved.username,
       pointer.generatedUID == saved.generatedUID,
       saved.generatedUID != "00000000-0000-0000-0000-000000000000",
-      pendingOwner || needsFinish(), let users = try? liveUsers()
+      pendingOwner || needsFinish()
     else { return false }
-    let matches = users.filter {
+    let matches = try liveUsers().filter {
       ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == saved.generatedUID
     }
     return matches.count == 1 && isVolumeOwner(matches[0])
