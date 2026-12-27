@@ -9,7 +9,7 @@ import SwiftUI
 /// "Powered by Aurora") and the primary Install Omarchy button (Return).
 struct OmarchyWelcome: View {
   let target: any InstallTarget
-  var strings: OmarchyStrings = .current
+  var strings: AuroraStrings = .current
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorSchemeContrast) private var contrast

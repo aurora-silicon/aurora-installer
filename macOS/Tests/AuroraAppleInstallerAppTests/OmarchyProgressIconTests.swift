@@ -47,8 +47,8 @@
       XCTAssertLessThanOrEqual(frames, 5)
     }
 
-    func testUpstreamOmarchyStringsAndLocalesResolveCleanly() {
-      let en = OmarchyStrings(languageCode: "en")
+    func testUpstreamAuroraStringsAndLocalesResolveCleanly() {
+      let en = AuroraStrings(languageCode: "en")
       XCTAssertEqual(en.greeterTagline, "Beautiful, Fun & Agentic Linux by DHH")
       XCTAssertEqual(en.greeterHint, "Press Return to Start Install")
       XCTAssertEqual(en.summaryPrompt, "Does this look right?")
@@ -57,15 +57,15 @@
       XCTAssertEqual(en.finishReboot, "Reboot Now")
       XCTAssertTrue(en.tipLine(at: 0).hasPrefix("Tip: "))
       // x86-only Windows VM tip is excluded on Apple silicon.
-      XCTAssertFalse(OmarchyStrings.tipKeys.contains("progress.tip.windows"))
-      XCTAssertEqual(OmarchyStrings.tipKeys.count, 21)
+      XCTAssertFalse(AuroraStrings.tipKeys.contains("progress.tip.windows"))
+      XCTAssertEqual(AuroraStrings.tipKeys.count, 21)
 
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["de-DE"]), "de")
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["pt-BR"]), "pt-BR")
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["zh-Hans-CN"]), "zh-CN")
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["zh-Hant-TW"]), "zh-TW")
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["nb-NO"]), "no")
-      XCTAssertEqual(OmarchyStrings.preferredCatalogCode(for: ["en-AU"]), "en")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["de-DE"]), "de")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["pt-BR"]), "pt-BR")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["zh-Hans-CN"]), "zh-CN")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["zh-Hant-TW"]), "zh-TW")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["nb-NO"]), "no")
+      XCTAssertEqual(AuroraStrings.preferredCatalogCode(for: ["en-AU"]), "en")
     }
 
     func testMITNoticesForOmarchyAndOmarchyIsoAreInLegal() {
