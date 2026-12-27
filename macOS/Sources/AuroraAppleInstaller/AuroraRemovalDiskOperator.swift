@@ -221,7 +221,7 @@
         throw unreadable(
           "D13", "partitions of \(disk) overlap, share an ID or end behind the disk")
       }
-      guard let groups = try initial.value(2) as? [String: String],
+      guard let groups = try initial.value(2) as? VolumeGroups,
         let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
       else { throw unreadable("D14", "the list of APFS containers is missing") }
@@ -236,26 +236,19 @@
           parts.first { $0.identifier == item["DeviceIdentifier"] as? String }
         }
         if matching.isEmpty { continue }
-        guard matching.count == 1, physicalStores.count == 1,
-          let volumes = raw["Volumes"] as? [[String: Any]]
-        else {
-          throw unreadable("D16", "\(container) has several stores or no list of volumes")
+        do {
+          let parsed = try parse(raw, reference: container, matching: matching, groups: groups)
+          if raw["ContainerReference"] as? String == rootReference { rootUUID = parsed.uuid }
+          containers.append(parsed)
+        } catch let failure as RemovalFailure
+          where raw["ContainerReference"] as? String != rootReference
+        {
+          // Only the running macOS has to be readable to go on. Without its
+          // container, a partition is still listed and still in the way, and
+          // Erase refuses it because its contents can't be reviewed.
+          InstallerLog.record(
+            .info, source: "diskutil", "\(container) is left out. \(failure.message)")
         }
-        let parsed = try volumes.map { item -> RemovalVolume in
-          guard let roles = item["Roles"] as? [String] else {
-            throw unreadable("D17", "a volume of \(container) has no roles")
-          }
-          let volumeUUID = try uuid(item, "APFSVolumeUUID", of: "a volume of \(container)")
-          return RemovalVolume(
-            uuid: volumeUUID,
-            name: try string(item, "Name", of: "a volume of \(container)"),
-            roles: roles.sorted(), group: groups[volumeUUID],
-            identifier: try string(item, "DeviceIdentifier", of: "a volume of \(container)"))
-        }.sorted { $0.uuid < $1.uuid }
-        let containerUUID = try uuid(raw, "APFSContainerUUID", of: container)
-        if raw["ContainerReference"] as? String == rootReference { rootUUID = containerUUID }
-        containers.append(
-          RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed))
       }
       guard let rootUUID else {
         throw unreadable("D18", "the running macOS isn’t in an APFS container of \(disk)")
@@ -267,25 +260,63 @@
         containers: containers.sorted { $0.uuid < $1.uuid })
     }
 
-    /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
-    private func volumeGroups() throws -> [String: String] {
+    private func parse(
+      _ raw: [String: Any], reference: String, matching: [RemovalPartition], groups: VolumeGroups
+    ) throws -> RemovalContainer {
+      guard matching.count == 1, let volumes = raw["Volumes"] as? [[String: Any]],
+        (raw["PhysicalStores"] as? [[String: Any]])?.count == 1
+      else {
+        throw unreadable("D16", "\(reference) has several stores or no list of volumes")
+      }
+      let containerUUID = try uuid(raw, "APFSContainerUUID", of: reference)
+      if let failure = groups.failures[containerUUID] { throw failure }
+      let parsed = try volumes.map { item -> RemovalVolume in
+        let volume = "a volume of \(reference)"
+        guard let roles = item["Roles"] as? [String] else {
+          throw unreadable("D17", "\(volume) has no roles")
+        }
+        let volumeUUID = try uuid(item, "APFSVolumeUUID", of: volume)
+        return RemovalVolume(
+          uuid: volumeUUID, name: try string(item, "Name", of: volume), roles: roles.sorted(),
+          group: groups.groupOfVolume[volumeUUID],
+          identifier: try string(item, "DeviceIdentifier", of: volume))
+      }.sorted { $0.uuid < $1.uuid }
+      return RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed)
+    }
+
+    /// Volume UUID → volume-group UUID, and why a container's groups can't be
+    /// used, by container UUID.
+    private struct VolumeGroups {
+      var groupOfVolume = [String: String]()
+      var failures = [String: RemovalFailure]()
+    }
+
+    /// A volume listed in two groups is invalid.
+    private func volumeGroups() throws -> VolumeGroups {
       let listing = try plist(["apfs", "listVolumeGroups", "-plist"])
       guard let containers = listing["Containers"] as? [[String: Any]] else {
         throw unreadable("D19", "the list of APFS volume groups is missing")
       }
-      var result = [String: String]()
+      var result = VolumeGroups()
       for container in containers {
-        for group in container["VolumeGroups"] as? [[String: Any]] ?? [] {
-          let groupUUID = try uuid(group, "APFSVolumeGroupUUID", of: "a volume group")
-          guard let volumes = group["Volumes"] as? [[String: Any]] else {
-            throw unreadable("D20", "an APFS volume group has no list of volumes")
-          }
-          for volume in volumes {
-            let volumeUUID = try uuid(volume, "DiskUUID", of: "a volume in a group")
-            guard result.updateValue(groupUUID, forKey: volumeUUID) == nil else {
-              throw unreadable("D21", "an APFS volume is in two volume groups")
+        do {
+          for group in container["VolumeGroups"] as? [[String: Any]] ?? [] {
+            let groupUUID = try uuid(group, "APFSVolumeGroupUUID", of: "a volume group")
+            guard let volumes = group["Volumes"] as? [[String: Any]] else {
+              throw unreadable("D20", "an APFS volume group has no list of volumes")
+            }
+            for volume in volumes {
+              let volumeUUID = try uuid(volume, "DiskUUID", of: "a volume in a group")
+              guard result.groupOfVolume[volumeUUID] == nil else {
+                throw unreadable("D21", "an APFS volume is in two volume groups")
+              }
+              result.groupOfVolume[volumeUUID] = groupUUID
             }
           }
+        } catch let failure as RemovalFailure {
+          // Without a container to pin it on, it could be the running macOS.
+          result.failures[try uuid(container, "APFSContainerUUID", of: "a volume group list")] =
+            failure
         }
       }
       return result

@@ -471,9 +471,38 @@
       }
     }
 
-    func testVolumeInTwoGroupsIsRejected() {
-      let fake = FakeDiskutil(F.alarm())
-      fake.duplicateGroupMembership = true
+    /// A container next to the running macOS that can't be read is left out.
+    /// Its partition stays in the layout, so its space is never taken for
+    /// free, and Erase refuses it.
+    func testUnreadableContainerNextToMacOSIsLeftOutButItsPartitionStays() throws {
+      let model = F.alarm()
+      let stub = try XCTUnwrap(
+        model.containers.first {
+          $0.uuid != model.macOSContainerUUID && $0.volumes.contains { $0.roles == ["System"] }
+        })
+      let changes: [(FakeDiskutil) -> Void] = [
+        { $0.duplicateGroupMembership = true },
+        { $0.volumesWithoutRoles = [stub.uuid] },
+      ]
+      for change in changes {
+        let fake = FakeDiskutil(model)
+        change(fake)
+        let snapshot = try fake.makeOperator().snapshot()
+        XCTAssertEqual(snapshot.partitions, model.partitions.sorted { $0.offset < $1.offset })
+        XCTAssertFalse(snapshot.containers.contains { $0.uuid == stub.uuid })
+        XCTAssertTrue(snapshot.containers.contains { $0.uuid == model.macOSContainerUUID })
+        XCTAssertThrowsError(try RemovalLayout.recognize(snapshot))
+        let part = try XCTUnwrap(snapshot.partitions.first { $0.uuid == stub.storeUUID })
+        XCTAssertNotNil(
+          NativePartitionErase.refusal(
+            members: [part], disk: NativeCollectedDisk(snapshot: snapshot, containers: [])))
+      }
+    }
+
+    func testUnreadableRunningMacOSStillRefuses() {
+      let model = F.alarm()
+      let fake = FakeDiskutil(model)
+      fake.volumesWithoutRoles = [model.macOSContainerUUID]
       XCTAssertThrowsError(try fake.makeOperator().snapshot())
     }
 
@@ -505,9 +534,6 @@
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
         says("D23: disk0s2 has no DiskUUID"))
-      XCTAssertEqual(
-        refusal { $0.duplicateGroupMembership = true },
-        says("D21: an APFS volume is in two volume groups"))
     }
 
     // MARK: Safe file access
@@ -606,6 +632,8 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
+    /// Containers whose volumes `diskutil` lists without their roles.
+    var volumesWithoutRoles = Set<String>()
     var nvram: String
     var bless: String? = "/dev/disk3s1\n"
     var rootGroup: String? = RemovalFixtures.macGroup
@@ -742,11 +770,13 @@
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
               "PhysicalStores": [["DeviceIdentifier": store.identifier]],
-              "Volumes": container.volumes.map {
-                [
-                  "APFSVolumeUUID": $0.uuid, "Name": $0.name, "Roles": $0.roles,
-                  "DeviceIdentifier": $0.identifier,
+              "Volumes": container.volumes.map { volume -> [String: Any] in
+                var listed: [String: Any] = [
+                  "APFSVolumeUUID": volume.uuid, "Name": volume.name, "Roles": volume.roles,
+                  "DeviceIdentifier": volume.identifier,
                 ]
+                if volumesWithoutRoles.contains(container.uuid) { listed["Roles"] = nil }
+                return listed
               },
             ]
           }
