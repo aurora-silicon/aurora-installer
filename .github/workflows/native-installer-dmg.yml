@@ -38,6 +38,11 @@ on:
         type: boolean
         default: false
         required: true
+      recovery-install:
+        description: Team test build that can install from Recovery beside macOS; CI artifact only, publish-release must be false
+        type: boolean
+        default: false
+        required: true
       runner:
         description: GitHub's Mac to build on. macos-15 has the same Xcode 26.2; use it when no macos-26 is free
         type: choice
@@ -72,6 +77,8 @@ jobs:
       # flavour, which bundles omarchy-hyprland.
       AURORA_FLAVOUR: ${{ inputs.flavour }}
       AURORA_PLAYGROUND: ${{ inputs.playground && '1' || '0' }}
+      # Compiles in the Recovery install switch; see Package.swift.
+      AURORA_RECOVERY_INSTALL: ${{ inputs.recovery-install && '1' || '0' }}
       AURORA_LOCAL_PAYLOAD_TEST_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
       AURORA_SIGNING_KEYCHAIN_TIMEOUT: '5400'
     defaults:
@@ -92,6 +99,7 @@ jobs:
           PUBLISH_RELEASE: ${{ inputs.publish-release }}
           FLAVOUR: ${{ inputs.flavour }}
           PLAYGROUND: ${{ inputs.playground }}
+          RECOVERY_INSTALL: ${{ inputs.recovery-install }}
           NOTES_PATH: ${{ inputs.notes_path }}
         run: |
           set -euo pipefail
@@ -101,6 +109,10 @@ jobs:
           fi
           if [[ (${PLAYGROUND:-false} == true || ${FLAVOUR:-aurora} != aurora) && $PUBLISH_RELEASE == true ]]; then
             echo 'Play builds and non-Aurora flavours are CI artifacts only and cannot be published.' >&2
+            exit 1
+          fi
+          if [[ ${RECOVERY_INSTALL:-false} == true && $PUBLISH_RELEASE == true ]]; then
+            echo 'Recovery install builds are CI artifacts only and cannot be published.' >&2
             exit 1
           fi
           [[ $PROFILES_REVISION =~ ^[0-9a-f]{40}$ ]]
@@ -349,6 +361,7 @@ jobs:
           suffix=
           if [[ $AURORA_FLAVOUR == omarchy ]]; then suffix+=-omarchy; fi
           if [[ $AURORA_PLAYGROUND == 1 ]]; then suffix+=-playground; fi
+          if [[ $AURORA_RECOVERY_INSTALL == 1 ]]; then suffix+=-recovery; fi
           if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then suffix+=-local-test; fi
           artifact=notarized-installer-dmg
           if [[ -n $suffix ]]; then artifact="test${suffix}-installer-dmg"; fi
@@ -462,7 +475,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   release:
-    if: inputs.publish-release && !inputs.test-local-payloads && !inputs.playground && inputs.flavour == 'aurora'
+    if: inputs.publish-release && !inputs.test-local-payloads && !inputs.playground && !inputs.recovery-install && inputs.flavour == 'aurora'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
