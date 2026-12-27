@@ -265,7 +265,7 @@ if [[ $descriptor_fingerprint != "$actual_fingerprint" ]]; then
   fail "release.json trust root fingerprint does not match the public key"
 fi
 
-restore_image_source="$package_directory/RestoreImage/bin/omarchy-restore-image"
+restore_image_source="$package_directory/RestoreImage/bin/aurora-restore-image"
 python3 "$package_directory/RestoreImage/verify-build.py" >/dev/null \
   || fail "the restore-image decoder differs from its recorded build"
 

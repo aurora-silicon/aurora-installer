@@ -12,6 +12,10 @@ final class WorkspaceTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let output = root.appendingPathComponent("output.dmg")
     let active = try RestoreWorkspace(beside: output)
+    XCTAssertTrue(active.url.lastPathComponent.hasPrefix(".aurora-restore-"))
+    XCTAssertEqual(
+      try Data(contentsOf: active.url.appendingPathComponent(".workspace")),
+      Data("aurora-restore-workspace-v1\n".utf8))
     try writePrivate(Data("active key".utf8), to: active.url.appendingPathComponent("archive.key"))
     let stale = root.appendingPathComponent(".omarchy-restore-Ab1234")
     try FileManager.default.createDirectory(
@@ -38,12 +42,12 @@ final class WorkspaceTests: XCTestCase {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
     let output = root.appendingPathComponent("output.dmg")
-    let stale = root.appendingPathComponent(".omarchy-restore-Ch1234")
+    let stale = root.appendingPathComponent(".aurora-restore-Ch1234")
     try FileManager.default.createDirectory(
       at: stale, withIntermediateDirectories: false,
       attributes: [.posixPermissions: 0o700])
     try writePrivate(
-      Data("omarchy-restore-workspace-v1\n".utf8), to: stale.appendingPathComponent(".workspace"))
+      Data("aurora-restore-workspace-v1\n".utf8), to: stale.appendingPathComponent(".workspace"))
     let fd = open(
       stale.appendingPathComponent(".lease").path,
       O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)

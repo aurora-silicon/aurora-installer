@@ -45,7 +45,7 @@ class RestoreProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'RestoreImage'
             (root / 'Sources').mkdir(parents=True)
-            binary = root / 'bin/omarchy-restore-image'
+            binary = root / 'bin/aurora-restore-image'
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'synthetic executable')
             paths = [root / 'Package.swift', root / 'build.sh', root / 'Sources/main.swift']
@@ -74,7 +74,7 @@ class RestoreProvenanceTests(unittest.TestCase):
                 MODULE.verify(root)
             binary.write_bytes(b'synthetic executable')
             # An unsigned app's copy must be the same bytes; a link is not a copy.
-            copy = root.parent / 'Helpers/omarchy-restore-image'
+            copy = root.parent / 'Helpers/aurora-restore-image'
             copy.parent.mkdir()
             copy.write_bytes(b'synthetic executable')
             MODULE.verify_binary(root, copy)
