@@ -485,17 +485,20 @@
   /// Monitors `storagekitd` liveness while `diskutil apfs resizeContainer`
   /// runs, with no fixed wall-clock timeout.
   ///
-  /// As long as at least one `storagekitd` PID present at launch remains alive,
-  /// `poll()` always returns `false`. Only after all initial PIDs have exited
-  /// and `diskutil` has emitted no stdout/stderr lines for at least
-  /// `gracePeriod` seconds does `poll()` return `true`.
+  /// The baseline `storagekitd` PID set is captured on the first poll after
+  /// `diskutil` emits its first stdout/stderr line, so an idle daemon exiting
+  /// before `diskutil` connects can never cause a false abort and a daemon
+  /// started on demand is still monitored. As long as at least one baseline
+  /// PID remains alive, `poll()` always returns `false`. Only after all
+  /// baseline PIDs have exited and `diskutil` has emitted no stdout/stderr
+  /// lines for at least `gracePeriod` seconds does `poll()` return `true`.
   final class APFSResizeWatchdog: @unchecked Sendable {
     private let lock = NSLock()
     private let probePIDs: @Sendable () -> [Int32]?
     private let gracePeriod: TimeInterval
     private let now: @Sendable () -> TimeInterval
-    private var initialized = false
-    private var initialPIDs: Set<Int32>?
+    private var sawOutput = false
+    private var baselinePIDs: Set<Int32>?
     private var lastOutputAt: TimeInterval?
     private var daemonMissingSince: TimeInterval?
 
@@ -511,6 +514,7 @@
     func recordOutput() {
       let timestamp = now()
       lock.withLock {
+        sawOutput = true
         if let existing = lastOutputAt {
           lastOutputAt = max(existing, timestamp)
         } else {
@@ -520,17 +524,18 @@
     }
 
     func poll() -> Bool {
+      let ready = lock.withLock { sawOutput }
+      guard ready else {
+        return false
+      }
       let sampled = probePIDs()
       let currentTime = now()
       return lock.withLock {
-        if !initialized {
-          initialized = true
+        guard let baseline = baselinePIDs else {
           if let sampled, !sampled.isEmpty {
-            initialPIDs = Set(sampled)
+            baselinePIDs = Set(sampled)
+            daemonMissingSince = nil
           }
-          return false
-        }
-        guard let baseline = initialPIDs, !baseline.isEmpty else {
           return false
         }
         guard let current = sampled else {
@@ -572,13 +577,15 @@
     var streamingCommand:
       (@Sendable ([String], @escaping @Sendable (String) -> Void) throws -> Void)? = nil
     var monitoredResizeCommand:
-      (@Sendable (
-        [String],
-        @escaping @Sendable (String) -> Void,
-        @escaping @Sendable (String) -> Void,
-        TimeInterval,
-        @escaping @Sendable () -> Bool
-      ) throws -> Void)? = nil
+      (
+        @Sendable (
+          [String],
+          @escaping @Sendable (String) -> Void,
+          @escaping @Sendable (String) -> Void,
+          TimeInterval,
+          @escaping @Sendable () -> Bool
+        ) throws -> Void
+      )? = nil
     var storageKitDaemonPIDs: @Sendable () -> [Int32]? = { nil }
     var resizeWatchdog: APFSResizeWatchdogConfig = .live
     var inspectContainerSize: (@Sendable (RemovalPartition) -> APFSContainerSizeCheck?)? = nil

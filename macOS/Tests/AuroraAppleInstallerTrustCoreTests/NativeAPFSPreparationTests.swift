@@ -637,6 +637,8 @@
         platform.monitoredResizeCommand = { arguments, onLine, _, _, shouldAbort in
           XCTAssertFalse(shouldAbort())
           onLine("Shrinking APFS Container")
+          // First poll after output captures the active storagekitd PID.
+          XCTAssertFalse(shouldAbort())
           // storagekitd exits (or respawns as a different PID), then diskutil
           // finishes cleanly within the 30-second grace window.
           pids.set(afterExitPIDs)
@@ -677,6 +679,9 @@
           freeBytes: 50_000_000_000)
       }
       platform.monitoredResizeCommand = { _, onLine, onErrorLine, _, shouldAbort in
+        XCTAssertFalse(shouldAbort())
+        onLine("Started APFS operation")
+        // First poll after output captures [500].
         XCTAssertFalse(shouldAbort())
         // storagekitd exits at t=10.
         pids.set([600])
@@ -737,6 +742,7 @@
       platform.monitoredResizeCommand = { _, onLine, _, _, shouldAbort in
         XCTAssertFalse(shouldAbort())
         onLine("Shrinking APFS Container")
+        XCTAssertFalse(shouldAbort())
         pids.set([888])
         clock.advance(by: 0.01)
         XCTAssertFalse(shouldAbort())
@@ -824,7 +830,9 @@
               containerBytes: source.size,
               freeBytes: 100_000_000_000)
           } : { _ in nil }
-        platform.monitoredResizeCommand = { _, _, _, _, shouldAbort in
+        platform.monitoredResizeCommand = { _, onLine, _, _, shouldAbort in
+          XCTAssertFalse(shouldAbort())
+          onLine("Shrinking APFS Container")
           XCTAssertFalse(shouldAbort())
           pids.set([])
           clock.advance(by: 0.01)
@@ -869,8 +877,9 @@
         platform.storageKitDaemonPIDs = { initial }
         platform.resizeWatchdog = APFSResizeWatchdogConfig(
           pollInterval: 0.01, gracePeriod: 0.05, now: { clock.current })
-        platform.monitoredResizeCommand = { arguments, _, _, _, shouldAbort in
+        platform.monitoredResizeCommand = { arguments, onLine, _, _, shouldAbort in
           XCTAssertFalse(shouldAbort())
+          onLine("Shrinking APFS Container")
           for _ in 0..<20 {
             clock.advance(by: 600)
             XCTAssertFalse(shouldAbort())
@@ -895,12 +904,71 @@
         probePIDs: { pids.current },
         config: APFSResizeWatchdogConfig(
           pollInterval: 10, gracePeriod: 30, now: { clock.current }))
+      watchdog.recordOutput()
       XCTAssertFalse(watchdog.poll())
       pids.set(nil)
       clock.advance(by: 10)
       XCTAssertFalse(watchdog.poll())
       clock.advance(by: 600)
       XCTAssertFalse(watchdog.poll())
+    }
+
+    func testResizeWatchdogCapturesBaselineOnlyAfterFirstOutput() throws {
+      // Pre-output poll sees an idle storagekitd (412); once output arrives,
+      // the active daemon is 901. Ten silent minutes with 901 alive must never
+      // abort the resize.
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let clock = ManualWatchdogClock(0)
+      let pids = LockedPIDState([412])
+      let base = fixture.platform
+      var platform = base
+      platform.storageKitDaemonPIDs = { pids.current }
+      platform.resizeWatchdog = APFSResizeWatchdogConfig(
+        pollInterval: 0.01, gracePeriod: 30, now: { clock.current })
+      platform.monitoredResizeCommand = { arguments, onLine, _, _, shouldAbort in
+        XCTAssertFalse(shouldAbort())
+        onLine("Started APFS operation")
+        pids.set([901])
+        clock.advance(by: 10)
+        XCTAssertFalse(shouldAbort())
+        for _ in 0..<60 {
+          clock.advance(by: 10)
+          XCTAssertFalse(shouldAbort(), "Active post-output storagekitd must not be aborted")
+        }
+        onLine("Finished APFS operation")
+        try base.command(arguments)
+      }
+      let execution = NativeAPFSExecution(
+        package: fixture.package, owner: geteuid(), approved: fixture.approved,
+        metadata: fixture.metadata, firmware: fixture.firmware, platform: platform)
+      try execution.prepareTarget(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.sourceBootstrap)
+      let validated = try AppleInstallerTrustCore().validateEngineTranscript(
+        Data(contentsOf: fixture.journal))
+      XCTAssertEqual(validated.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+
+      // Daemon absent at initial launch, spawned by the time output arrives:
+      // watchdog arms after output and still catches a later exit + silence.
+      let lateClock = ManualWatchdogClock(0)
+      let latePIDs = LockedPIDState([])
+      let lateWatchdog = APFSResizeWatchdog(
+        probePIDs: { latePIDs.current },
+        config: APFSResizeWatchdogConfig(
+          pollInterval: 10, gracePeriod: 30, now: { lateClock.current }))
+      XCTAssertFalse(lateWatchdog.poll())
+      lateClock.advance(by: 60)
+      XCTAssertFalse(lateWatchdog.poll())
+      lateWatchdog.recordOutput()
+      latePIDs.set([901])
+      lateClock.advance(by: 10)
+      XCTAssertFalse(lateWatchdog.poll())
+      latePIDs.set([])
+      lateClock.advance(by: 10)
+      XCTAssertFalse(lateWatchdog.poll())
+      lateClock.advance(by: 30)
+      XCTAssertTrue(lateWatchdog.poll())
     }
 
     func testAPFSResizeHelperStalledSummaryParserRejectsMalformedOrUntrustedInputs() {
