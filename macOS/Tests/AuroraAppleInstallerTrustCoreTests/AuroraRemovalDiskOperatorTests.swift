@@ -540,7 +540,9 @@
             "DiskUUID": "0B000000-0000-4000-8000-000000000001"
           ]
         },
-        says("D11: DiskUUID of disk0s2 is 0B000000…, not 0A000000…"))
+        says(
+          "D11: DiskUUID of disk0s2 is 0B000000…, not "
+            + "\(F.converged().partitions.first { $0.identifier == "disk0s2" }!.uuid.prefix(8))…"))
     }
 
     // MARK: Safe file access
