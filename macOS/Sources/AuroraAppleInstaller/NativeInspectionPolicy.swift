@@ -98,9 +98,10 @@
         guard !container.contains(.currentTarget) || !container.contains(.legacyTarget) else {
           throw NativeInspectionError.invalidMetadata
         }
-        let key: Template.CodingKeys = container.contains(.currentTarget)
-          ? .currentTarget : .legacyTarget
-        if (try? container.decode(String.self, forKey: key)) == PublishedContractNames.fullOSTarget {
+        let key: Template.CodingKeys =
+          container.contains(.currentTarget) ? .currentTarget : .legacyTarget
+        let selected = try? container.decode(String.self, forKey: key)
+        if selected == PublishedContractNames.fullOSTarget {
           value = try Template(from: decoder)
         } else {
           value = nil
