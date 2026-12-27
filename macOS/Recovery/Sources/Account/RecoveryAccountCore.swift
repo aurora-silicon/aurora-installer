@@ -362,7 +362,7 @@ public enum RecoveryAccountInstaller {
     needsFinish: () -> Bool = { false },
     interrupted: () -> Bool = { false },
     liveUsers: () throws -> [[String: Any]]
-  ) rethrows -> Bool {
+  ) throws -> Bool {
     let pending = ["prepared", "awaiting-ownership"]
     let pendingOwner = pending.contains(pointer.phase) && pending.contains(saved.phase)
     // save() writes Data first. Only an interrupted transaction can explain
@@ -379,13 +379,22 @@ public enum RecoveryAccountInstaller {
     let matches = try liveUsers().filter {
       ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == saved.generatedUID
     }
-    return matches.count == 1 && isVolumeOwner(matches[0])
+    guard let match = matches.first else { return false }
+    // An inconclusive owner check must not discard a saved Recovery reminder.
+    guard matches.count == 1, let owner = volumeOwnerFlag(match) else {
+      throw AccountSetupFailure("Couldn’t verify the recovery account’s volume ownership.")
+    }
+    return owner
   }
 
   static func isVolumeOwner(_ user: [String: Any]) -> Bool {
+    volumeOwnerFlag(user) == true
+  }
+
+  private static func volumeOwnerFlag(_ user: [String: Any]) -> Bool? {
     guard let flag = user["VolumeOwner"] as? NSNumber,
       CFGetTypeID(flag) == CFBooleanGetTypeID()
-    else { return false }
+    else { return nil }
     return flag.boolValue
   }
 
