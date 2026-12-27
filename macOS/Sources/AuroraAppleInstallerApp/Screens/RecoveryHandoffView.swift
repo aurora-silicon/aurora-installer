@@ -106,10 +106,16 @@ struct RecoveryHandoffView: View {
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
     static let reinstallNote =
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
-    static func steps(pick name: String, finishingAccount: Bool = false) -> [String] {
+    static func steps(
+      pick name: String, finishingAccount: Bool = false, inRecovery: Bool = false
+    ) -> [String] {
       [
-        "Shut down with the button below.",
-        "Hold the power button, don’t just press it, until you see “Loading startup options”.",
+        inRecovery
+          ? "Continue to check whether this Recovery belongs to the new installation."
+          : "Shut down with the button below.",
+        inRecovery
+          ? "If it doesn’t, shut down and hold the power button until startup options appear."
+          : "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         finishingAccount
           ? "Pick \(name), then Finish Installation. Enter your recovery password twice and click Continue."
           : "Pick \(name), then Finish Installation, and sign in.",
@@ -309,13 +315,9 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    let steps =
-      AuroraRecoveryInstall.isActive
-      ? [
-        "Continue to check whether this Recovery belongs to the new installation.",
-        "If it doesn’t, shut down and hold the power button until startup options appear.",
-        "Pick \(pickName), then Finish Installation, and sign in.",
-      ] : Copy.steps(pick: pickName, finishingAccount: finishingAccount)
+    let steps = Copy.steps(
+      pick: pickName, finishingAccount: finishingAccount, inRecovery: AuroraRecoveryInstall.isActive
+    )
     return VStack(alignment: .leading, spacing: Space.s) {
       Text(
         AuroraRecoveryInstall.isActive

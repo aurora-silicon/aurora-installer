@@ -52,6 +52,20 @@
       XCTAssertFalse(normal.last?.contains("recovery password") == true)
     }
 
+    func testRecoveryPairingStepsKeepThePendingUserInstructions() {
+      let normal = RecoveryHandoffView.Copy.steps(pick: "Test", inRecovery: true)
+      let account = RecoveryHandoffView.Copy.steps(
+        pick: "Test", finishingAccount: true, inRecovery: true)
+      XCTAssertEqual(account.count, 3)
+      XCTAssertEqual(account.prefix(2), normal.prefix(2))
+      XCTAssertTrue(account.first?.contains("this Recovery") == true)
+      XCTAssertTrue(account.dropFirst().first?.contains("power button") == true)
+      XCTAssertEqual(
+        account.last, RecoveryHandoffView.Copy.steps(pick: "Test", finishingAccount: true).last)
+      XCTAssertTrue(account.last?.contains("recovery password twice") == true)
+      XCTAssertTrue(normal.last?.contains("sign in") == true)
+    }
+
     func testResolvedPickNameKeepsActualAuroraTargetVolume() {
       XCTAssertEqual(
         RecoveryHandoffView.resolvedPickName(
