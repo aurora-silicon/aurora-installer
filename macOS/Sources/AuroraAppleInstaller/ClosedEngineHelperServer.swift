@@ -717,7 +717,7 @@
           var message: String
           if let erased = approved.plan.erased {
             message =
-              "“\(erased.name)” was erased. Its space is now \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
+              "“\(erased.name)” was erased. macOS wasn’t resized."
           } else {
             message =
               name.map {
@@ -792,10 +792,9 @@
         return AuroraRemovalReply(completed: true, spaceReview: ticket, message: reply.message)
       } catch {
         let reason =
-          (error as? RemovalFailure)?.message
-          ?? "macOS couldn’t verify how far its container can grow."
-        return AuroraRemovalReply(
-          completed: true, message: reply.message + " The space was left free. " + reason)
+          (error as? PostEraseSpaceRefusal)?.message
+          ?? "The installer couldn’t verify the new disk layout or the APFS size limit. Check the partitions again before using the space."
+        return AuroraRemovalReply(completed: true, message: reply.message + " " + reason)
       }
     }
 
