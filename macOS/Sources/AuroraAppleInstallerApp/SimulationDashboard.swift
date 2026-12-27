@@ -75,6 +75,7 @@
     var onSessionAvailable: ((InstallerSession) -> Void)? = nil
     var onRemoveLinux: () -> Void = {}
     var onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void = { _ in }
+    var onReturnSpace: () -> Void = {}
     var onChooseSystem: (() -> Void)? = nil
 
     var body: some View {
@@ -92,6 +93,7 @@
             },
             onRemoveLinux: onRemoveLinux,
             onEraseInstallation: onEraseInstallation,
+            onReturnSpace: onReturnSpace,
             onChooseSystem: onChooseSystem
           )
           .id(controls.generation)

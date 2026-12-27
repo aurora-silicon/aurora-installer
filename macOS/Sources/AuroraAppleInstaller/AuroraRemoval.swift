@@ -266,11 +266,7 @@
       self.snapshot = snapshot
       switch try RemovalLayout.recognize(snapshot) {
       case .freeSpace(let macOS, let target):
-        let limit = try disks.growLimit(macOS, disk: snapshot.disk)
-        guard limit.addingReportingOverflow(1_048_576).partialValue >= target else {
-          throw RemovalFailure(
-            message: RemovalText.growthLimited(free: target - macOS.size, limit: limit))
-        }
+        try Self.checkGrowth(macOS, to: target, in: snapshot, disks: disks)
         kind = .freeSpace
         installation = nil
         evidence = nil
@@ -323,6 +319,51 @@
         targetMacOSBytes = target
         self.startup = startup == .macOS ? nil : startup
       }
+    }
+
+    /// Give to macOS on the Partitions screen: only the free space directly
+    /// after macOS, also when other systems follow it. It has no members, so
+    /// it can never delete anything.
+    init(returningSpaceOn disks: any RemovalDiskOperating) throws {
+      let snapshot = try disks.snapshot()
+      let (macOS, target) = try RemovalLayout.spaceAfterMacOS(snapshot)
+      try Self.checkGrowth(macOS, to: target, in: snapshot, disks: disks)
+      self.snapshot = snapshot
+      kind = .freeSpace
+      installation = nil
+      evidence = nil
+      partial = nil
+      nativeJournal = nil
+      members = []
+      self.macOS = macOS
+      targetMacOSBytes = target
+      startup = nil
+    }
+
+    private static func checkGrowth(
+      _ macOS: RemovalPartition, to target: UInt64, in snapshot: RemovalSnapshot,
+      disks: any RemovalDiskOperating
+    ) throws {
+      let limit = try disks.growLimit(macOS, disk: snapshot.disk)
+      guard limit.addingReportingOverflow(1_048_576).partialValue >= target else {
+        throw RemovalFailure(
+          message: RemovalText.growthLimited(free: target - macOS.size, limit: limit))
+      }
+    }
+
+    /// Free space only: the partitions between it and Apple Recovery, which
+    /// stay as they are.
+    var followingPartitions: [RemovalPartition] {
+      guard kind == .freeSpace else { return [] }
+      return snapshot.partitions.filter {
+        $0.offset >= macOS.offset + targetMacOSBytes && $0.type != "Apple_APFS_Recovery"
+      }.sorted { $0.offset < $1.offset }
+    }
+
+    /// Free space only: the extent macOS takes, when other partitions follow
+    /// it. Their installation journals still prove what they are.
+    var returnedExtent: Range<UInt64>? {
+      followingPartitions.isEmpty ? nil : macOS.end..<(macOS.offset + targetMacOSBytes)
     }
 
     /// Erase to free space: deletes a row of the Partitions screen and
@@ -426,6 +467,10 @@
         return
           "Found “\(installation.name)”. Removal permanently deletes it and everything in it, then gives its space back to macOS."
       }
+      if !followingPartitions.isEmpty {
+        return
+          "\(RemovalText.size(reclaimBytes)) directly after macOS is free. macOS can take it back. Nothing is deleted."
+      }
       return
         "No installation found, but \(RemovalText.size(reclaimBytes)) after macOS is free. macOS can take it back. Nothing is deleted."
     }
@@ -476,6 +521,11 @@
       } else {
         notes.append(
           "macOS takes all the unallocated space directly after it, whatever put it there.")
+        if let next = followingPartitions.first {
+          notes.append(
+            "macOS grows only up to \(next.identifier). Every partition from there on stays as it is."
+          )
+        }
       }
       var kept = [
         AuroraRemovalItem(
@@ -490,8 +540,17 @@
           title: "Apple Recovery", detail: parts[parts.count - 1].identifier,
           bytes: parts[parts.count - 1].size),
       ]
+      let following = followingPartitions
+      if !following.isEmpty {
+        kept.append(
+          AuroraRemovalItem(
+            title: following.count == 1
+              ? "1 other partition" : "\(following.count) other partitions",
+            detail: following.map(\.identifier).joined(separator: ", "),
+            bytes: following.reduce(0) { $0 + $1.size }))
+      }
       for part in parts
-      where part.type == "Apple_APFS" && part.uuid != macOS.uuid
+      where kind != .freeSpace && part.type == "Apple_APFS" && part.uuid != macOS.uuid
         && !members.contains(where: { $0.uuid == part.uuid })
       {
         let name =
