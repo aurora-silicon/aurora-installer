@@ -13,10 +13,11 @@
     public let jobBinding: String?
 
     public var reminder: RecoveryReminder? {
-      guard let jobBinding, let target, ticket != nil,
-        let volume = UUID(uuidString: target.systemUUID)
+      guard let jobBinding, let target, let ticket, !ticket.isEmpty, message == nil,
+        (try? target.validate()) != nil, let volume = UUID(uuidString: target.systemUUID)
       else { return nil }
-      return RecoveryReminder(jobBinding: jobBinding, systemVolume: volume)
+      let reminder = RecoveryReminder(jobBinding: jobBinding, systemVolume: volume)
+      return reminder.valid ? reminder : nil
     }
 
     public init(
@@ -45,9 +46,13 @@
     // Keep a manual check available until the helper verifies completion.
     public var manualCheckOnly: Bool { observedStatus == .disabled }
 
+    public func identifiesSameInstallation(as other: RecoveryReminder) -> Bool {
+      other.jobBinding == jobBinding && other.systemVolume == systemVolume
+    }
+
     public func matches(_ reply: RecoveryAccountReply) -> Bool {
       guard let fresh = reply.reminder else { return false }
-      return fresh.jobBinding == jobBinding && fresh.systemVolume == systemVolume
+      return identifiesSameInstallation(as: fresh)
     }
 
     var valid: Bool {
