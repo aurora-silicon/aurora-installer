@@ -2756,6 +2756,7 @@
       return accountReply
     }
     var hasCompletedInstallation = false
+    var handoffGate: OperationGate?
     var handoffFails = false
     var handoffOverride: RecoveryAccountReply?
     var startupDiskOwners = [MachineOwnerAuthorization]()
@@ -2764,6 +2765,7 @@
     {
       accountCalls.append("handoff:\(ticket)")
       if let choosingStartupDisk { startupDiskOwners.append(choosingStartupDisk) }
+      await handoffGate?.wait()
       if handoffFails { throw AccountSetupFailure("fixture failure") }
       return handoffOverride ?? accountReply!
     }

@@ -263,6 +263,36 @@
       XCTAssertFalse(session.canShowExistingInstallOptions)
     }
 
+    func testOtherSystemsCannotDiscardTheTargetDuringHandoff() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let environment = environment(layout)
+      environment.host = HostDisplay(
+        chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace, supported: true,
+        existingInstalls: [
+          ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "80 GB")
+        ],
+        diskLayout: layout)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      let target = try XCTUnwrap(session.recoveryAccount?.target)
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      let otherSystems = session.showExistingInstallOptions
+      let gate = OperationGate()
+      environment.handoffGate = gate
+      let handoff = Task { try await session.prepareRecoveryHandoffAndShutdown() }
+      await gate.waitUntilEntered()
+      XCTAssertFalse(session.canShowExistingInstallOptions)
+      otherSystems()
+      XCTAssertEqual(session.recoveryAccount?.target, target)
+      XCTAssertNil(partitions(session))
+      await gate.release()
+      _ = try await handoff.value
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      otherSystems()
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertEqual(partitions(session), layout)
+    }
+
     func testAnUnsupportedOrBlockedMacNeverShowsPartitions() async {
       let environment = environment(LayoutFixture.mixed().display())
       environment.installationBlocked = true

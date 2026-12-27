@@ -843,6 +843,7 @@
       return host.existingInstalls.count == 1 && !host.existingInstalls[0].partial
         && host.supported
         && !isBusy && !isExecuting && !hasExecutionStarted
+        && recoveryFinisher?.status != .running
         && !environment.installationBlocked && environment.engineSupported
     }
 
@@ -861,7 +862,9 @@
     /// An installation that waits for its restart must not be the only thing
     /// the app shows, however many installations are on the disk.
     public var canShowExistingInstallOptions: Bool {
-      guard recoveryFinisher?.status != .running, case .existingInstallRefused(let host) = phase
+      // A retained action can outlive the view that disabled it during preparation.
+      guard !isBusy, recoveryFinisher?.status != .running,
+        case .existingInstallRefused(let host) = phase
       else { return false }
       return !host.existingInstalls.isEmpty
     }
