@@ -183,7 +183,7 @@
             try collectContainer(
               container, partition: part, before: before, root: root, rootGroup: rootGroup,
               rawContainers: rawContainers))
-        } catch where !isRunningMacOS && !(error is CancellationError) {
+        } catch  where !isRunningMacOS && !(error is CancellationError) {
           // Only the running macOS container has to be inspectable to go on.
           // Leaving out a sibling container's facts keeps its partition in the
           // layout (never free space, never offered for resize/replace) and
