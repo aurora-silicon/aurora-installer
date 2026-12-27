@@ -1679,8 +1679,19 @@ class Cli(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(ar.main(["dfu-help"]), 0)
-        self.assertIn("ERASES THE WHOLE DISK", out.getvalue())
-        self.assertIn("REVIVE keeps your data", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("ERASES THE WHOLE DISK", text)
+        self.assertIn("REVIVE keeps your data", text)
+        self.assertNotIn("not yet tried from Linux", text)
+        self.assertIn("proven 2026-12 on an M1 Pro", text)
+        self.assertIn("proven 2026-11", text)
+        cmds = [line.strip() for line in text.splitlines()
+                if line.strip().startswith("idevicerestore ")]
+        self.assertEqual(cmds, [
+            "idevicerestore --variant 'Customer Upgrade Install (IPSW)' "
+            "--restore-mode UniversalMac_<version>_<build>_Restore.ipsw",
+            "idevicerestore --erase --restore-mode UniversalMac_<version>_<build>_Restore.ipsw",
+        ])
         self.assertEqual(ar.size_arg("80G"), 80 * GIB)
         self.assertEqual(ar.size_arg("1T"), 1 << 40)
 

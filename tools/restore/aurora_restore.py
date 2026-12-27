@@ -1644,8 +1644,10 @@ def cmd_dfu(a):
     lists it per model), connect the DFU port with a USB-C data cable, put the Mac into DFU with
     the key combination in Apple's guide, then:
 
-        idevicerestore --restore-mode UniversalMac_<version>_<build>_Restore.ipsw          (revive; not yet tried from Linux)
-        idevicerestore --erase --restore-mode UniversalMac_<version>_<build>_Restore.ipsw  (restore; proven 2026-11)
+      Revive (proven 2026-12 on an M1 Pro):
+        idevicerestore --variant 'Customer Upgrade Install (IPSW)' --restore-mode UniversalMac_<version>_<build>_Restore.ipsw
+      Restore (proven 2026-11):
+        idevicerestore --erase --restore-mode UniversalMac_<version>_<build>_Restore.ipsw
 """)
     return 0
 
