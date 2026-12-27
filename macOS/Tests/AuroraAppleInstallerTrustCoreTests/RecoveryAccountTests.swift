@@ -11,6 +11,7 @@
       let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(
         UUID().uuidString)
       defer { try? fm.removeItem(at: root) }
+      try fm.createDirectory(at: root, withIntermediateDirectories: false)
       let current = root.appendingPathComponent("private/var/db/aurora-recovery-account")
       let legacy = root.appendingPathComponent("private/var/db/omarchy-recovery-account")
       func selected() throws -> String {

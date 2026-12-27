@@ -141,8 +141,14 @@ public enum RecoveryAccountInstaller {
   /// An existing transaction, its backups and its pointer must stay together,
   /// including between creation of the directory and the first state write.
   static func stateURL(in data: URL) throws -> URL {
-    func exists(_ directory: URL) throws -> Bool {
-      let fd = open(directory.path, O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | O_RDONLY)
+    let root = open(data.path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)
+    guard root >= 0 else {
+      throw AccountSetupFailure("The recovery account volume is unavailable.")
+    }
+    defer { close(root) }
+    func exists(_ relative: String) throws -> Bool {
+      let flags = O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | O_RDONLY
+      let fd = openat(root, relative, flags)
       if fd >= 0 {
         close(fd)
         return true
@@ -152,14 +158,13 @@ public enum RecoveryAccountInstaller {
       }
       return false
     }
-    let current = data.appendingPathComponent(stateDirectory)
-    let legacy = data.appendingPathComponent(legacyDirectory)
-    let prior = try exists(legacy)
-    let present = try exists(current)
+    let prior = try exists(legacyDirectory)
+    let present = try exists(stateDirectory)
     if prior, present {
       throw AccountSetupFailure("Two recovery account directories were found.")
     }
-    return (prior ? legacy : current).appendingPathComponent("state.json")
+    let directory = data.appendingPathComponent(prior ? legacyDirectory : stateDirectory)
+    return directory.appendingPathComponent("state.json")
   }
 
   public static let pointerRelativePath = "Aurora/Recovery/account-target.json"

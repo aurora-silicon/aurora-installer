@@ -66,6 +66,7 @@ struct RecoveryStatus {
   static func inspect(
     target: RecoveryAccountTarget, system: URL, container: String,
     disk: (String) throws -> [String: Any], users: [[String: Any]]?,
+    stateURL: (URL) throws -> URL = RecoveryAccountInstaller.stateURL,
     read: (URL, Int) throws -> Data
   ) -> Self {
     var result = Self()
@@ -99,7 +100,7 @@ struct RecoveryStatus {
       system.appendingPathComponent(RecoveryAccountInstaller.pointerRelativePath))
     result.checkUsers(users, pointer: pointer)
     guard let data = mounted(target.dataUUID) else { return result }
-    guard let state = try? RecoveryAccountInstaller.stateURL(in: data) else { return result }
+    guard let state = try? stateURL(data) else { return result }
     if let pointer, let saved = record(state) {
       result.account =
         pointer.phase == "finalized" && saved.phase == "finalized"
