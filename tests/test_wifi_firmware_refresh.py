@@ -307,6 +307,49 @@ class UpdateTest(Case):
         # Running again changes nothing.
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
 
+    def test_package_spelling_on_fat_survives_a_case_sensitive_backup(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        vendor = esp / "vendorfw"
+        files = ("firmware.tar", "firmware.cpio", "manifest.txt")
+        old = {name: (vendor / name).read_bytes() for name in files}
+        # Simulate FAT: both names open the same file but only the
+        # uppercase spelling appears in directory listings.
+        for name in files:
+            upper = vendor / name.upper()
+            if not upper.exists():
+                os.link(vendor / name, upper)
+        walk = os.walk
+
+        def fat_walk(path):
+            for parent, dirs, names in walk(path):
+                if pathlib.Path(parent) == vendor:
+                    names = [n for n in names if n.lower() not in files]
+                    names.extend(n.upper() for n in files)
+                yield parent, dirs, names
+
+        with mock.patch.object(os, "walk", fat_walk):
+            self.assertEqual(self.update(esp, self.macos(wifi_tree("new"))), "updated")
+        backup = next(self.backups.iterdir())
+        for name, content in old.items():
+            self.assertEqual((backup / "vendorfw" / name).read_bytes(), content)
+        awf.revert(esp, backup, out=self.out.append)
+        for name, content in old.items():
+            self.assertEqual((vendor / name).read_bytes(), content)
+
+    def test_package_lookalikes_remain_extras(self):
+        esp = make_esp(self.root, wifi_tree("old"))
+        vendor = esp / "vendorfw"
+        extra = vendor / "u-boot" / "FIRMWARE.CPIO"
+        extra.write_bytes(b"keep")
+        self.assertIn("u-boot/FIRMWARE.CPIO", awf.package_extras(vendor))
+        extra.unlink()
+        upper = vendor / "MANIFEST.TXT"
+        if not upper.exists():
+            upper.write_bytes(b"keep")
+            self.assertIn(upper.name, awf.package_extras(vendor))
+            with self.assertRaisesRegex(awf.Refused, "MANIFEST.TXT"):
+                self.update(esp, self.macos(wifi_tree("new")))
+
     def test_ignores_macos_appledouble_metadata_in_vendorfw(self):
         esp = make_esp(self.root, wifi_tree("old"))
         vfw = esp / "vendorfw"

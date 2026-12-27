@@ -1152,6 +1152,21 @@ def rebuild_vendorfw(old_dir, new_dir, files, owns=None):
     pkg.close()
 
 
+PACKAGE_FILES = ("firmware.tar", "firmware.cpio", "manifest.txt")
+
+
+def package_aliases(vendorfw, names):
+    """FAT can list a package file under a different spelling than we opened."""
+    aliases = {}
+    for name in names:
+        lower = name.lower()
+        if lower in PACKAGE_FILES and lower not in names:
+            canonical = pathlib.Path(vendorfw) / lower
+            if canonical.is_file() and canonical.samefile(canonical.with_name(name)):
+                aliases[name] = lower
+    return aliases
+
+
 def package_extras(vendorfw):
     """Files in vendorfw/ besides the package itself (u-boot/...): {rel: sha}.
 
@@ -1160,12 +1175,13 @@ def package_extras(vendorfw):
     """
     out = {}
     for parent, _, names in os.walk(vendorfw):
+        aliases = package_aliases(vendorfw, names) if pathlib.Path(parent) == pathlib.Path(vendorfw) else {}
         for n in names:
             if n.startswith("._") or n == ".DS_Store":
                 continue
             full = os.path.join(parent, n)
             rel = os.path.relpath(full, vendorfw)
-            if rel not in ("firmware.tar", "firmware.cpio", "manifest.txt"):
+            if rel not in PACKAGE_FILES and rel not in aliases:
                 out[rel] = file_sha256(full)
     return out
 
@@ -1289,19 +1305,28 @@ def tree_hashes(path):
             for p, _, ns in os.walk(path) for n in ns}
 
 
-def copy_verified(src, dst):
+def copy_verified(src, dst, *, package=False):
     src, dst = pathlib.Path(src), pathlib.Path(dst)
+    aliases = {}
     if src.is_dir():
         # File data only: the ESP (vfat) refuses most metadata changes.
         for parent, _, names in os.walk(src):
             target = dst / os.path.relpath(parent, src)
             target.mkdir(parents=True, exist_ok=False)
+            if package and target == dst:
+                # A case-sensitive backup must support the same lookups at revert.
+                aliases = package_aliases(src, names)
             for name in names:
-                shutil.copyfile(os.path.join(parent, name), target / name)
+                dest = aliases.get(name, name) if target == dst else name
+                shutil.copyfile(os.path.join(parent, name), target / dest)
     else:
         shutil.copyfile(src, dst)
     fsync_tree(dst)
-    if tree_hashes(src) != tree_hashes(dst):
+    expected = tree_hashes(src)
+    for name, lower in aliases.items():
+        if name in expected and lower not in expected:
+            expected[lower] = expected.pop(name)
+    if expected != tree_hashes(dst):
         raise Transient(f"the copy at {dst} does not match {src}")
 
 
@@ -1785,7 +1810,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         if not raw_same:
             copy_verified(all_fw, backup / "all_firmware.tar.gz")
             (backup / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
-        copy_verified(vendorfw, backup / "vendorfw")
+        copy_verified(vendorfw, backup / "vendorfw", package=True)
         if pin is not None:
             # Checked against it above; a revert re-pins only a backup that matches.
             (backup / SECBOOT_PIN).write_text(pin + "\n")
