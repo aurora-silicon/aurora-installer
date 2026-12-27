@@ -616,9 +616,12 @@
       try requireIdentity(partition, disk: disk)
       try mutate(["eraseVolume", "free", "none", partition.identifier])
     }
-    func growContainer(_ macOS: RemovalPartition, disk: String) throws {
+    func growContainer(_ macOS: RemovalPartition, disk: String, to bytes: UInt64) throws {
+      guard bytes > macOS.size else {
+        throw RemovalFailure(message: "The approved size would not grow macOS.")
+      }
       try requireIdentity(macOS, disk: disk)
-      try mutate(["apfs", "resizeContainer", macOS.identifier, "0"])
+      try mutate(["apfs", "resizeContainer", macOS.identifier, "\(bytes)B"])
     }
 
     /// Commands take the BSD identifier from the snapshot just validated, after
