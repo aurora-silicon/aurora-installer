@@ -99,19 +99,23 @@
       let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
       try writeRelease(profile: "fedora-gnome", key: key, in: resources)
       let omarchy = AuroraInstallationSelection(.omarchy)
+      let locator = InstallerReleaseConfigurationLocator(trustRootFingerprint: fingerprint(key))
       if DistributionDescriptor.omarchy.availability == .hidden {
         XCTAssertEqual(
-          try LiveInstallerEnvironment.helperConfiguration(for: omarchy, resources: resources)
-            .helperMachServiceName, InstallerProductIdentity.helperIdentifier)
+          try LiveInstallerEnvironment.helperConfiguration(
+            for: omarchy, resources: resources, locator: locator
+          ).helperMachServiceName, InstallerProductIdentity.helperIdentifier)
       } else {
         XCTAssertThrowsError(
-          try LiveInstallerEnvironment.helperConfiguration(for: omarchy, resources: resources))
+          try LiveInstallerEnvironment.helperConfiguration(
+            for: omarchy, resources: resources, locator: locator))
       }
       XCTAssertThrowsError(
-        try LiveInstallerEnvironment.releaseConfiguration(for: omarchy, resources: resources))
+        try LiveInstallerEnvironment.releaseConfiguration(
+          for: omarchy, resources: resources, locator: locator))
       XCTAssertThrowsError(
         try LiveInstallerEnvironment.helperConfiguration(
-          for: AuroraInstallationSelection(.arch), resources: resources))
+          for: AuroraInstallationSelection(.arch), resources: resources, locator: locator))
     }
 
     func testTheOmarchyFlavourStillOffersOmarchyFromItsOwnConfig() {

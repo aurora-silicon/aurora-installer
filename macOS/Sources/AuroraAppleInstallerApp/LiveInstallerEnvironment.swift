@@ -153,15 +153,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// up, finished or set aside. Never a source for a catalog or a download.
   static func helperConfiguration(
     for selection: AuroraInstallationSelection,
-    resources: URL? = Bundle.main.resourceURL
+    resources: URL? = Bundle.main.resourceURL,
+    locator: InstallerReleaseConfigurationLocator = InstallerReleaseConfigurationLocator()
   ) throws -> InstallerReleaseConfiguration {
     do {
-      return try releaseConfiguration(for: selection, resources: resources)
+      return try releaseConfiguration(for: selection, resources: resources, locator: locator)
     } catch AuroraProfileError.unavailable(let summary) {
       guard selection.distribution.descriptor?.availability == .hidden else {
         throw AuroraProfileError.unavailable(summary)
       }
-      return try releaseConfiguration(for: AuroraInstallationSelection(), resources: resources)
+      return try releaseConfiguration(
+        for: AuroraInstallationSelection(), resources: resources, locator: locator)
     }
   }
 
