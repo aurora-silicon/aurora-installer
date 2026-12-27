@@ -583,11 +583,14 @@
       guard !isRetiring else { throw ClosedEngineHelperError.retiring }
       try work.beginJob()
       defer { work.endJob() }
-      let observe: (@Sendable (String) -> Void)? = progress.map { sink in
-        { step in sink.stepDidBegin(step) }
-      }
-      let observeDetail: (@Sendable (String?) -> Void)? = progress.map { sink in
-        { detail in sink.statusDetailDidUpdate(detail) }
+      let observe: (@Sendable (String) -> Void)?
+      let observeDetail: (@Sendable (String?) -> Void)?
+      if let progress {
+        observe = { step in progress.stepDidBegin(step) }
+        observeDetail = { detail in progress.statusDetailDidUpdate(detail) }
+      } else {
+        observe = nil
+        observeDetail = nil
       }
       return try await InstallerTimingRecorder.attempt(
         operation.rawValue, observe: observe, observeDetail: observeDetail
