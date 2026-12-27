@@ -995,7 +995,14 @@
           userInfo: [:]
         )
       }
-      return error as NSError
+      let bridged = error as NSError
+      if bridged.domain == ClosedEngineHelperError.errorDomain {
+        // Also readable by an older app talking to the current helper.
+        return NSError(
+          domain: ClosedEngineHelperError.legacyDomain, code: bridged.code,
+          userInfo: bridged.userInfo)
+      }
+      return bridged
     }
 
     static func submissionError(
@@ -1026,10 +1033,10 @@
           )
         )
       }
-      return .helperRejected(
-        domain: error.domain,
-        code: error.code
-      )
+      let domain =
+        error.domain == ClosedEngineHelperError.legacyDomain
+        ? ClosedEngineHelperError.errorDomain : error.domain
+      return .helperRejected(domain: domain, code: error.code)
     }
   }
 

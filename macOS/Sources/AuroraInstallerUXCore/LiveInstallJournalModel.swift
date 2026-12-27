@@ -24,7 +24,8 @@
       "awaiting_recovery": 3,
       "boot_policy": 4,
       "media_handoff": 5,
-      // A recorded journal phase name; it predates the Aurora name.
+      "aurora_install": 6,
+      // Recorded by earlier engines.
       "omarchy_install": 6,
     ]
 
