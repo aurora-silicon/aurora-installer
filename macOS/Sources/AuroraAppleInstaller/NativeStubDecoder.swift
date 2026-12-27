@@ -61,11 +61,13 @@
 
     /// The decoder's own native children hold workspace leases. Refuse stale
     /// output cleanup while any of those children still uses that workspace.
-    /// The prefix is the pinned decoder's own workspace name.
+    /// Check leases from either generation, even after replacing the decoder.
     static func requireInactiveWorkspaces(_ directory: URL, owner: uid_t) throws {
       for url in try FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: nil)
-      where url.lastPathComponent.hasPrefix(".omarchy-restore-") {
+      where url.lastPathComponent.hasPrefix(".aurora-restore-")
+        || url.lastPathComponent.hasPrefix(".omarchy-restore-")
+      {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
           info.st_uid == owner, info.st_mode & 0o077 == 0
