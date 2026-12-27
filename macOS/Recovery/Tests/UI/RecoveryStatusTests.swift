@@ -75,7 +75,9 @@ final class RecoveryStatusTests: XCTestCase {
           format: original ? .binary : .xml, options: 0)
       }
       return RecoveryStatus.inspect(
-        target: target, system: system, container: "synthetic", disk: disk, users: users, read: read
+        target: target, system: system, container: "synthetic", disk: disk, users: users,
+        stateURL: { $0.appendingPathComponent(RecoveryAccountInstaller.stateRelativePath) },
+        read: read
       )
     }
   }

@@ -6,6 +6,34 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class RecoveryAccountTests: XCTestCase {
+    func testAccountDirectorySelectionPreservesPendingLegacyTransactions() throws {
+      let fm = FileManager.default
+      let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(
+        UUID().uuidString)
+      defer { try? fm.removeItem(at: root) }
+      try fm.createDirectory(at: root, withIntermediateDirectories: false)
+      let current = root.appendingPathComponent("private/var/db/aurora-recovery-account")
+      let legacy = root.appendingPathComponent("private/var/db/omarchy-recovery-account")
+      func selected() throws -> String {
+        try RecoveryAccountInstaller.stateURL(in: root).path
+      }
+      XCTAssertEqual(try selected(), current.appendingPathComponent("state.json").path)
+      try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+      XCTAssertEqual(try selected(), legacy.appendingPathComponent("state.json").path)
+      try fm.createDirectory(at: current, withIntermediateDirectories: true)
+      XCTAssertThrowsError(try selected())
+      try fm.removeItem(at: legacy)
+      XCTAssertEqual(try selected(), current.appendingPathComponent("state.json").path)
+      try fm.createSymbolicLink(at: legacy, withDestinationURL: current)
+      XCTAssertThrowsError(try selected())
+      try fm.removeItem(at: legacy)
+      let database = current.deletingLastPathComponent()
+      let moved = root.appendingPathComponent("moved")
+      try fm.moveItem(at: database, to: moved)
+      try fm.createSymbolicLink(at: database, withDestinationURL: moved)
+      XCTAssertThrowsError(try selected())
+    }
+
     func testStartupDiscoveryIgnoresAnEmptyProtectedPreflightJournal() throws {
       let fm = FileManager.default
       let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
