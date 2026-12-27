@@ -142,7 +142,10 @@ after boot unpacked the files, the new set still needs a check.
 A pending update without a recorded radio set is checked once.
 A refusal is remembered with the macOS build, the ESP's radio
 set and the tool (a digest of its code and the converters) it was made
-for. Later boots skip the work until one of them changes. For a space
+for. Later boots skip the work until one of them changes. If a required
+vendorfw file was missing, putting it back triggers another check.
+If the raw archive could not be read, boot compares its contents and
+retries when they change or cannot be checked. For a space
 refusal, the tool also retries when the ESP has enough room, when the
 vendorfw manifest or package size changes, or when the raw archive
 changes and the update could now fit. A cached space refusal skips

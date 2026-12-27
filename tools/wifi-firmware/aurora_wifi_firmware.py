@@ -111,14 +111,27 @@ class Refused(Exception):
     """A check failed; nothing was changed."""
 
 
+class MissingVendorFile(Refused):
+    def __init__(self, path):
+        super().__init__(f"{path} is missing; this does not look like an Aurora system ESP")
+        self.name = path.name
+
+
+class UnreadableArchive(Refused):
+    def __init__(self, path, error, digest):
+        super().__init__(f"{path} does not read ({error}); the ESP's files stay")
+        self.digest = digest
+
+
 class NoSpace(Refused):
     """The ESP lacks the free space a change needs; nothing was changed."""
 
-    def __init__(self, need, vendor_need=0):
+    def __init__(self, need, vendor_need=0, inputs=None):
         mib = (need + (1 << 20) - 1) >> 20
         super().__init__(f"the ESP needs {need:,} bytes of free space ({mib} MiB rounded up)")
         self.need = need
         self.vendor_need = vendor_need
+        self.inputs = inputs
 
 
 class Transient(Refused):
@@ -1092,9 +1105,12 @@ def free_space(esp):
     return st.f_bavail * st.f_frsize + sum(allocated_size(p) for p in leftovers(esp))
 
 
-def require_space(esp, need, *, vendor_need=0):
+def require_space(esp, need, *, vendor_need=0, dry_run=False):
     if free_space(esp) < need:
-        raise NoSpace(need, vendor_need)
+        # Capture the inputs at the decision. A later repair must not be
+        # credited with the same refusal when the state is written.
+        inputs = None if dry_run else space_inputs(esp, vendor_need < need)
+        raise NoSpace(need, vendor_need, inputs)
 
 
 def raw_wifi(all_fw):
@@ -1606,7 +1622,7 @@ def plan(esp, macos=None, board=None, out=print):
     vendorfw, all_fw = esp / "vendorfw", esp_all_firmware(esp)
     for p in (vendorfw / "manifest.txt", vendorfw / "firmware.tar", vendorfw / "firmware.cpio"):
         if not p.is_file():
-            raise Refused(f"{p} is missing; this does not look like an Aurora system ESP")
+            raise MissingVendorFile(p)
     manifest = parse_manifest((vendorfw / "manifest.txt").read_text("ascii"))
     parts = radio_parts(manifest, board)
     if not parts:
@@ -1707,7 +1723,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         floor = max(0, tree_size(vendorfw) + 2 * growth)
         # If only the raw archive differs, replacing it elsewhere could
         # leave nothing to update, even below the vendorfw estimate.
-        require_space(esp, floor, vendor_need=0 if same else floor)
+        require_space(esp, floor, vendor_need=0 if same else floor, dry_run=dry_run)
 
         staged = tmp / "vendorfw"
         staged.mkdir()
@@ -1720,7 +1736,8 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
                 rebuild_all_firmware(all_fw, new_fw, trees)
             except (EOFError, gzip.BadGzipFile, tarfile.TarError, zlib.error) as e:
                 # Its other members (fud_firmware, ...) cannot be carried over.
-                raise Refused(f"{all_fw} does not read ({e}); the ESP's files stay") from e
+                digest = None if dry_run else raw_digest(all_fw)
+                raise UnreadableArchive(all_fw, e, digest) from e
             for prefix, tree in trees.items():
                 if raw_tree(new_fw, prefix) != tree_digest(tree):
                     raise Refused("the rebuilt all_firmware does not hold exactly the macOS tree")
@@ -1732,7 +1749,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             required = sorted({x for part in parts for x in part.always}
                               | {x for x in optional if probe(x, text)})
         vendor_need = tree_size(staged) + (4 << 20)
-        require_space(esp, vendor_need + (0 if raw_same else new_fw.stat().st_size),
+        require_space(esp, vendor_need + (0 if raw_same else new_fw.stat().st_size), dry_run=dry_run,
                       vendor_need=0 if same else vendor_need)
         out("Check passed: the rebuilt vendorfw keeps every other file by path, hash and mode "
             "and holds exactly the converted set.")
@@ -2025,6 +2042,13 @@ def remembered(error):
     return isinstance(error, Refused) and not isinstance(error, Transient)
 
 
+def raw_digest(path):
+    with contextlib.suppress(OSError):
+        if path.is_file():
+            return file_sha256(path)
+    return None
+
+
 def space_inputs(esp, include_raw):
     """What can change the staging requirement without changing the radios."""
     vendor = pathlib.Path(esp) / "vendorfw"
@@ -2049,9 +2073,13 @@ def refusal(error, macos, esp):
     record = {"build": macos.build, "device": macos.device, "board": macos.board,
               "version": macos.version, "esp_wifi": esp_wifi_digest(esp),
               "tool": tool_digest(), "reason": str(error), "need": getattr(error, "need", None)}
-    if isinstance(error, NoSpace):
+    if isinstance(error, MissingVendorFile):
+        record["missing"] = error.name
+    elif isinstance(error, UnreadableArchive):
+        record["unreadable_raw"] = error.digest
+    elif isinstance(error, NoSpace):
         record["vendor_need"] = error.vendor_need
-        record["space_inputs"] = space_inputs(esp, error.vendor_need < error.need)
+        record["space_inputs"] = error.inputs
     return record
 
 
@@ -2069,12 +2097,19 @@ def same_source(record, key):
 def refusal_stands(refused, key, esp):
     """True while nothing a remembered refusal depended on has changed: the
     same board and stub firmware version (so the same restore image), the
-    same ESP radio set, the same tool and, for a lack of space, unchanged
-    staging inputs and still too little space after removing leftovers."""
+    same ESP radio set and tool, any missing file still absent or damaged
+    archive unchanged, and for a lack of space, unchanged staging inputs
+    and still too little space after removing leftovers."""
     if not same_source(refused, key) \
             or not refused.get("esp_wifi") or refused["esp_wifi"] != esp_wifi_digest(esp) \
             or refused.get("tool") != tool_digest():
         return False
+    if "missing" in refused:
+        name = refused["missing"]
+        return name in ("firmware.tar", "firmware.cpio") and not (pathlib.Path(esp) / "vendorfw" / name).is_file()
+    if "unreadable_raw" in refused:
+        digest = refused["unreadable_raw"]
+        return bool(digest) and digest == raw_digest(esp_all_firmware(esp))
     need = refused.get("need")
     if need is None:
         return True

@@ -1282,6 +1282,41 @@ class MainTest(Case):
         self.assertFalse(self.backups.exists())
         self.assertFalse(self.state.exists())
 
+    def check_repaired_input(self, path, damaged=None):
+        data = path.read_bytes()
+        before = path.stat()
+        if damaged is None:
+            path.unlink()
+        else:
+            path.write_bytes(damaged.ljust(len(data), b"\0"))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.run_main("boot"), 1)
+        with mock.patch.object(awf, "restore_image", side_effect=AssertionError("source read")):
+            self.assertEqual(self.run_main("boot"), 1)
+        # A repair on FAT can leave both size and modification time unchanged.
+        path.write_bytes(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.read_state()["result"], "updated")
+
+    def test_boot_retries_after_missing_vendor_tar_returns(self):
+        self.check_repaired_input(self.esp / "vendorfw/firmware.tar")
+
+    def test_boot_retries_after_missing_vendor_cpio_returns(self):
+        self.check_repaired_input(self.esp / "vendorfw/firmware.cpio")
+
+    def test_boot_retries_after_raw_archive_is_repaired(self):
+        self.check_repaired_input(awf.esp_all_firmware(self.esp), b"incomplete")
+
+    def test_unreadable_archive_without_a_digest_is_rechecked(self):
+        raw = awf.esp_all_firmware(self.esp)
+        raw.write_bytes(b"incomplete")
+        with mock.patch.object(awf, "raw_digest", return_value=None):
+            self.assertEqual(self.run_main("boot"), 1)
+            with mock.patch.object(awf, "restore_image", wraps=awf.restore_image) as source:
+                self.assertEqual(self.run_main("boot"), 1)
+                source.assert_called_once_with()
+
     def test_a_refusal_is_remembered_until_its_inputs_change(self):
         full = types.SimpleNamespace(f_bavail=0, f_frsize=4096)
         with mock.patch.object(awf.os, "statvfs", return_value=full):
@@ -1327,6 +1362,12 @@ class MainTest(Case):
         self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.read_state()["result"], "updated")
 
+    def space_refusal(self, need):
+        with mock.patch.object(awf, "free_space", return_value=0):
+            with self.assertRaises(awf.NoSpace) as error:
+                awf.require_space(self.esp, need)
+        return awf.refusal(error.exception, self.mac, self.esp)
+
     def test_stale_allocations_count_for_check_and_boot(self):
         exact = max(needs(lambda: self.update(self.esp, self.mac, dry_run=True)))
         vendor = self.esp / "vendorfw.new"
@@ -1338,7 +1379,7 @@ class MainTest(Case):
         # One 4 KiB FAT cluster per file and one for the directory.
         cluster = 4096
         required = (exact + cluster - 1) // cluster
-        refused = awf.refusal(awf.NoSpace(exact), self.mac, self.esp)
+        refused = self.space_refusal(exact)
         lstat = pathlib.Path.lstat
 
         def allocated(path):
@@ -1392,6 +1433,26 @@ class MainTest(Case):
             self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.read_state()["result"], "updated")
         self.assertEqual(raw.read_bytes(), replacement.ljust(size, b"\0"))
+
+    def test_space_refusal_keeps_the_archive_from_the_space_check(self):
+        raw = awf.esp_all_firmware(self.esp)
+        replacement = awf.esp_all_firmware(make_esp(self.root / "ref", wifi_tree("new"))).read_bytes()
+        need = max(needs(lambda: self.update(self.esp, self.mac, dry_run=True)))
+        size = max(len(replacement), raw.stat().st_size)
+        raw.write_bytes(raw.read_bytes().ljust(size, b"\0"))
+        stamp = raw.stat().st_mtime_ns
+        refusal = awf.refusal
+
+        def replace_before_record(*args):
+            raw.write_bytes(replacement.ljust(size, b"\0"))
+            os.utime(raw, ns=(stamp, stamp))
+            return refusal(*args)
+
+        with Disk(self.esp, awf.tree_size(self.esp) + need - 1).patch():
+            with mock.patch.object(awf, "refusal", side_effect=replace_before_record):
+                self.assertEqual(self.run_main("boot"), 1)
+            self.assertEqual(self.run_main("boot"), 0)
+        self.assertEqual(awf.read_state()["result"], "updated")
 
     def test_space_refusal_tracks_other_files_in_vendorfw(self):
         original = self.esp
@@ -1461,7 +1522,7 @@ class MainTest(Case):
         self.assertFalse(awf.refusal_stands(refused, (None, None), self.esp))
         self.assertFalse(awf.refusal_stands(dict(refused, esp_wifi="other"), KEY, self.esp))
         self.assertFalse(awf.refusal_stands(dict(refused, esp_wifi=None), KEY, self.esp))
-        space = awf.refusal(awf.NoSpace(1 << 20), self.mac, self.esp)
+        space = self.space_refusal(1 << 20)
         self.assertFalse(awf.refusal_stands(space, KEY, self.esp), "1 MiB is free here")
         self.assertTrue(awf.refusal_stands(dict(space, need=1 << 62), KEY, self.esp))
         self.assertFalse(awf.refusal_stands(None, KEY, self.esp))
