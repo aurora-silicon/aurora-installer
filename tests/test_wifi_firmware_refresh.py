@@ -1414,6 +1414,59 @@ class MainTest(Case):
         self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.read_state()["result"], "updated")
 
+    def fail_vendor_backup(self):
+        real = awf.copy_verified
+
+        def partial(src, dst, **kwargs):
+            if src == self.esp / "vendorfw":
+                dst.mkdir()
+                (dst / "manifest.txt").touch()
+                raise OSError("backup volume full")
+            real(src, dst, **kwargs)
+
+        before = awf.tree_hashes(self.esp)
+        with mock.patch.object(awf, "copy_verified", side_effect=partial):
+            with self.assertRaisesRegex(OSError, "backup volume full"):
+                self.run_main("update")
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+
+    def test_revert_cannot_select_a_partial_backup(self):
+        before = awf.tree_hashes(self.esp)
+        self.fail_vendor_backup()
+        self.assertEqual(self.run_main("revert"), 1)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+    def test_revert_still_finds_the_previous_complete_backup(self):
+        before = awf.tree_hashes(self.esp)
+        self.assertEqual(self.run_main("update"), 0)
+        # Make the first backup unambiguously older, even within a second.
+        backup = pathlib.Path(awf.read_state()["pending"]["backup"])
+        backup.rename(self.backups / (awf.BACKUP_PREFIX + "20000101-000000-old"))
+        self.mac = self.macos(wifi_tree("newer"))
+        self.fail_vendor_backup()
+        self.assertEqual(self.run_main("revert"), 0)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+
+    def test_revert_refuses_an_incomplete_older_backup(self):
+        self.assertEqual(self.run_main("update"), 0)
+        before = awf.tree_hashes(self.esp)
+        vendor = pathlib.Path(awf.read_state()["pending"]["backup"]) / "vendorfw"
+        for name in (*awf.PACKAGE_FILES, *awf.package_extras(vendor)):
+            path = vendor / name
+            data = path.read_bytes()
+            for size in (None, 0, min(4096, len(data) // 2)):
+                with self.subTest(name=name, size=size):
+                    if size is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data[:size])
+                    try:
+                        self.assertEqual(self.run_main("revert"), 1)
+                        self.assertEqual(awf.tree_hashes(self.esp), before)
+                    finally:
+                        path.write_bytes(data)
+
     def test_a_copy_that_reads_back_wrong_is_not_remembered(self):
         real = awf.copy_verified
         calls = []

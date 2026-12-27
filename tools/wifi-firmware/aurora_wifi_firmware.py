@@ -1476,16 +1476,21 @@ def check_vendorfw(vendorfw, pin):
     if "sha256:" + sha256(data) != pin:
         raise Refused(f"{vendorfw / 'firmware.cpio'} is not the archive aurora-secboot's pin names: "
                       "signed boots refuse it, and nothing is built on it")
+    check_package_copies(vendorfw, data, "pinned firmware.cpio")
+    return sha256(data)
+
+
+def check_package_copies(vendorfw, data, archive="backup firmware.cpio"):
+    """Compare all three copies of the package, independently of any pin."""
     files = cpio_files(data)
     _, manifest = files.pop("vendorfw/.vendorfw.manifest", (None, None))
     try:
         if manifest is None or (vendorfw / "manifest.txt").read_bytes() != manifest:
-            raise Refused(f"{vendorfw / 'manifest.txt'} is not the manifest in the pinned firmware.cpio")
+            raise Refused(f"{vendorfw / 'manifest.txt'} is not the manifest in the {archive}")
         if {f"vendorfw/{k}": v for k, v in tar_files(vendorfw / "firmware.tar").items()} != files:
-            raise Refused(f"{vendorfw / 'firmware.tar'} does not hold what the pinned firmware.cpio holds")
+            raise Refused(f"{vendorfw / 'firmware.tar'} does not hold what the {archive} holds")
     except (OSError, KeyError, tarfile.TarError) as e:
-        raise Refused(f"{vendorfw} does not read as the pinned package: {e}") from e
-    return sha256(data)
+        raise Refused(f"{vendorfw} does not read as a complete package: {e}") from e
 
 
 def rebind_secure_boot(esp, digest, out=print, run=subprocess.run):
@@ -1805,15 +1810,19 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             return "dry-run"
 
         os.makedirs(backup_root, mode=0o700, exist_ok=True)
-        backup = pathlib.Path(tempfile.mkdtemp(
-            prefix=time.strftime(BACKUP_PREFIX + "%Y%m%d-%H%M%S-"), dir=backup_root))
-        if not raw_same:
-            copy_verified(all_fw, backup / "all_firmware.tar.gz")
-            (backup / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
-        copy_verified(vendorfw, backup / "vendorfw", package=True)
-        if pin is not None:
-            # Checked against it above; a revert re-pins only a backup that matches.
-            (backup / SECBOOT_PIN).write_text(pin + "\n")
+        # Revert and pruning discover wifi-firmware-* directories. Keep the
+        # copy out of that set until every file is ready, even on interruption.
+        prefix = time.strftime("." + BACKUP_PREFIX + "%Y%m%d-%H%M%S-")
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=backup_root) as name:
+            staging = pathlib.Path(name)
+            if not raw_same:
+                copy_verified(all_fw, staging / "all_firmware.tar.gz")
+                (staging / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
+            copy_verified(vendorfw, staging / "vendorfw", package=True)
+            if pin is not None:
+                # Checked against it above; a revert re-pins only a backup that matches.
+                (staging / SECBOOT_PIN).write_text(pin + "\n")
+            backup = staging.rename(staging.with_name(staging.name[1:]))
         out(f"Backed up the ESP files to {backup}")
         pairs = ([] if raw_same else [(new_fw, all_fw)]) + [(staged, vendorfw)]
         expect = {}
@@ -2016,14 +2025,26 @@ def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=
         if dst is None:
             dst = esp_all_firmware(esp)
         pairs.append((backup / "all_firmware.tar.gz", dst))
-    if not (backup / "vendorfw" / "manifest.txt").is_file():
-        raise Refused(f"{backup} holds no vendorfw")
+    # Older versions exposed the backup before finishing the copy. An
+    # interrupted copy can have a manifest but lack the archives or the
+    # other files an update must preserve, such as those under u-boot/.
+    vendor = backup / "vendorfw"
+    for name in PACKAGE_FILES:
+        path = vendor / name
+        if not path.is_file() or not path.stat().st_size:
+            raise Refused(f"incomplete backup: {path} is missing or empty")
+    saved = package_extras(vendor)
+    for name, digest in package_extras(esp / "vendorfw").items():
+        if saved.get(name) != digest:
+            raise Refused(f"restoring {backup} would lose or change vendorfw/{name}")
     # The secure boot pin the backup was checked against when it was made:
     # restore only what still matches it. A backup without one is restored
     # but not pinned (rebind_secure_boot).
     restored = None
     if (backup / SECBOOT_PIN).is_file():
         restored = check_vendorfw(backup / "vendorfw", (backup / SECBOOT_PIN).read_text().strip())
+    else:
+        check_package_copies(vendor, (vendor / "firmware.cpio").read_bytes())
     pairs.append((backup / "vendorfw", esp / "vendorfw"))
     if intend:
         intend(restored)
