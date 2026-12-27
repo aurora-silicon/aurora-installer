@@ -464,9 +464,8 @@
       else { throw NativeRecoveryTemplateError.invalidIdentity }
       let executable = app.appendingPathComponent(path)
       var status = stat()
-      let other =
-        path == PublishedContractNames.recoveryExecutablePath
-        ? PublishedContractNames.legacyExecutablePath : PublishedContractNames.recoveryExecutablePath
+      let current = PublishedContractNames.recoveryExecutablePath
+      let other = path == current ? PublishedContractNames.legacyExecutablePath : current
       guard lstat(executable.path, &status) == 0, status.st_mode & 0o111 != 0,
         files[path] != nil, files[other] == nil
       else { throw NativeRecoveryTemplateError.invalidExecutable }

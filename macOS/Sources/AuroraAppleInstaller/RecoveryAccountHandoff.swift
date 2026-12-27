@@ -193,8 +193,9 @@
         "/usr/bin/codesign",
         ["--verify", "--deep", "--strict", "-R=" + requirement, candidate.path])
       try RecoveryFileTransaction.flushTree(candidate)
+      let device = info["DeviceIdentifier"] as? String
       let tree = try NativeHandoffFileTree(
-        system, protected: true, volumeRoot: true, volumeDevice: info["DeviceIdentifier"] as? String)
+        system, protected: true, volumeRoot: true, volumeDevice: device)
       try NativeRecoveryLauncher.upgradeIfNeeded(in: tree)
       let backup = system.appendingPathComponent(
         "Aurora/Recovery/AppBackups/\(UUID().uuidString).app", isDirectory: true)
@@ -292,10 +293,10 @@
     static func recoveryAppMatchesTemplate(_ app: URL, template: URL) throws -> Bool {
       // Bind executable code, signed settings and sealed resources. Executable equality
       // alone misses a changed installation data layout or a resource-only update.
-      let current = template.appendingPathComponent(PublishedContractNames.recoveryExecutablePath)
+      let current = PublishedContractNames.recoveryExecutablePath
       let path =
-        FileManager.default.fileExists(atPath: current.path)
-        ? PublishedContractNames.recoveryExecutablePath : PublishedContractNames.legacyExecutablePath
+        FileManager.default.fileExists(atPath: template.appendingPathComponent(current).path)
+        ? current : PublishedContractNames.legacyExecutablePath
       for name in [
         "Contents/Info.plist", path,
         "Contents/_CodeSignature/CodeResources",

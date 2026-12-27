@@ -182,7 +182,8 @@
         to: systemRoot.appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName),
         owner: owner, parentIsVolumeRoot: true, verify: { try verifyApp($0, template.requirement) })
       let launcher = try system.read(NativeRecoveryLauncher.relativePath, maximum: 65536)
-      let legacyApp = template.app.appendingPathComponent(PublishedContractNames.legacyExecutablePath)
+      let legacyPath = PublishedContractNames.legacyExecutablePath
+      let legacyApp = template.app.appendingPathComponent(legacyPath)
       guard
         launcher == NativeRecoveryLauncher.current
           || (launcher == NativeRecoveryLauncher.legacy
