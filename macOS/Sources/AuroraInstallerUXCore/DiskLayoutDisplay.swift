@@ -566,6 +566,9 @@
 #if os(macOS)
   /// The Erase sheet's lines, before the removal service's own review.
   public enum EraseSheetText {
+    public static let review =
+      "The installer checks the disk again. You’ll see exactly which partitions will be erased before you confirm."
+
     public static func removes(_ row: DiskLayoutDisplay.Row) -> String {
       let size = PlainLanguage.bytes(row.bytes)
       if row.kind == .aurora {
