@@ -534,6 +534,13 @@
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
         says("D23: disk0s2 has no DiskUUID"))
+      XCTAssertEqual(
+        refusal {
+          $0.override["info -plist disk0s2"] = [
+            "DiskUUID": "0B000000-0000-4000-8000-000000000001"
+          ]
+        },
+        says("D11: DiskUUID of disk0s2 is 0B000000…, not 0A000000…"))
     }
 
     // MARK: Safe file access
