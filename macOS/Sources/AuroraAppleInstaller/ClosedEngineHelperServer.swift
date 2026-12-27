@@ -61,14 +61,13 @@
     case beingReplaced
   }
 
-  /// The bridged domain crosses XPC, and an app recognises a busy, retiring
-  /// or replaced helper by it, including an app and helper from different
-  /// builds. Swift would derive it from the module name, which has changed
-  /// since earlier builds, so it keeps the domain those builds use.
   extension ClosedEngineHelperError: CustomNSError {
     public static var errorDomain: String {
-      "OmarchyAppleInstallerTrustCore.ClosedEngineHelperError"
+      "AuroraAppleInstallerTrustCore.ClosedEngineHelperError"
     }
+
+    // Older clients have no domain negotiation and match this exact value.
+    static let legacyDomain = "OmarchyAppleInstallerTrustCore.ClosedEngineHelperError"
   }
 
   /// Whether the helper is idle, working on a job, or held for replacement by

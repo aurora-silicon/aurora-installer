@@ -34,6 +34,19 @@
       XCTAssertEqual(model.feed.last?.kind, .completion)
     }
 
+    func testCurrentAndEarlierInstallPhasesSurviveJournalReplay() throws {
+      let original = String(decoding: try JournalFixture.data(), as: UTF8.self)
+      for phase in ["aurora_install", "omarchy_install"] {
+        let replay = original.replacingOccurrences(
+          of: #""phase":"awaiting_recovery""#, with: #""phase":"\#(phase)""#)
+        var model = LiveInstallJournalModel()
+        model.consume(Data(replay.utf8))
+        XCTAssertFalse(model.degraded)
+        XCTAssertEqual(model.currentPhase, phase)
+        XCTAssertEqual(model.phaseTitle, "Installing Aurora…")
+      }
+    }
+
     func testOneFixedListRunsFromTheFirstCheckToTheLastStage() throws {
       var model = LiveInstallJournalModel()
       let steps = PlainLanguage.installSteps
