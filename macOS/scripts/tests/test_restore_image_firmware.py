@@ -53,6 +53,21 @@ def admitted(policy, record):
 
 
 class RestoreImageFirmwareTests(unittest.TestCase):
+    # Images whose manifest digest was read once only; the policy names no
+    # digest for them until a second reading confirms it.
+    READ_ONCE = {'25G72', '21E258', '22G74', '23J220'}
+
+    def test_the_policy_holds_every_confirmed_image_to_its_manifest(self):
+        for entry, image in zip(self.policy['firmware'], self.record['images'], strict=True):
+            with self.subTest(build=image['build']):
+                self.assertEqual(entry['sourceURL'], image['url'])
+                digest = entry.get('pin', {}).get('manifestSHA256') or entry.get('manifestSHA256')
+                self.assertFalse('pin' in entry and 'manifestSHA256' in entry)
+                if image['build'] in self.READ_ONCE:
+                    self.assertIsNone(digest)
+                else:
+                    self.assertEqual(digest, 'sha256:' + image['manifest_sha256'])
+
     def setUp(self):
         self.policy = sealed_policy()
         self.record = json.loads(RECORD.read_text())

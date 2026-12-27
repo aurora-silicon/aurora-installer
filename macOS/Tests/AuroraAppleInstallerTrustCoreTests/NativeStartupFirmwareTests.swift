@@ -1038,6 +1038,28 @@
         version: "13.5", sourceURL: selection.sourceURL, stubBytes: 2_499_805_184)
       XCTAssertNoThrow(try open.requirePinnedSource(bytes: 1))
       XCTAssertNoThrow(try open.requirePinnedManifest(Data(), buildNumber: "22G74"))
+      // A recorded manifest digest alone holds the manifest, not the size.
+      let recorded = NativeFirmwareSelection(
+        version: "27.2", sourceURL: selection.sourceURL, stubBytes: 5_999_951_872,
+        manifestSHA256: SHA256Digest(hashing: Self.manifest).rawValue)
+      XCTAssertNoThrow(try recorded.requirePinnedSource(bytes: 1))
+      XCTAssertNoThrow(try recorded.requirePinnedManifest(Self.manifest, buildNumber: "26B123"))
+      XCTAssertThrowsError(
+        try recorded.requirePinnedManifest(Data("other".utf8), buildNumber: "26B123")
+      ) {
+        XCTAssertEqual($0 as? NativeFirmwareSelectionError, .pinnedSourceMismatch(build: "26B123"))
+      }
+    }
+
+    /// The M6 MacBook Pro's only image has no pin; its selection still carries
+    /// the digest the policy records.
+    func testAnUnpinnedEntryCarriesItsRecordedManifestDigest() throws {
+      let entries = try NativeInspectionPolicy.sealed().firmware.filter { $0.manifestSHA256 != nil }
+      XCTAssertEqual(entries.map(\.version), ["26.6.2", "27.2", "27.2", "12.3"])
+      for entry in entries {
+        XCTAssertNil(entry.pin)
+        XCTAssertNotNil(SHA256Digest(rawValue: try XCTUnwrap(entry.manifestSHA256)))
+      }
     }
 
     func testAPinMismatchIsReportedAsAFirmwareFailureThatChangedNothing() {

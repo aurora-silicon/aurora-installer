@@ -11,10 +11,11 @@
     func testStrictDescriptorLoadsAppOwnedTrustAndHelperIdentity() throws {
       let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
       let fingerprint = digest(key)
-      let configuration = try InstallerReleaseConfigurationLoader().load(
-        descriptor: descriptor(fingerprint: fingerprint),
-        trustRootPublicKey: key
-      )
+      let configuration = try InstallerReleaseConfigurationLoader(trustRootFingerprint: fingerprint)
+        .load(
+          descriptor: descriptor(fingerprint: fingerprint),
+          trustRootPublicKey: key
+        )
 
       XCTAssertEqual(
         configuration.catalogURL(for: .stable).absoluteString,
@@ -34,10 +35,11 @@
 
     func testTheRetiredRCAuroraLaneIsNoChannel() throws {
       let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-      let configuration = try InstallerReleaseConfigurationLoader().load(
-        descriptor: descriptor(fingerprint: digest(key)),
-        trustRootPublicKey: key
-      )
+      let configuration = try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key))
+        .load(
+          descriptor: descriptor(fingerprint: digest(key)),
+          trustRootPublicKey: key
+        )
 
       // Aurora's channels in menu order. The retired rc-aurora lane is no
       // channel, and dev is a developer choice made after installation.
@@ -69,8 +71,9 @@
       ]
       value["channels"] = channels
       value["default_channel"] = "edge"
-      let configuration = try InstallerReleaseConfigurationLoader().load(
-        descriptor: JSONSerialization.data(withJSONObject: value), trustRootPublicKey: key)
+      let configuration = try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key))
+        .load(
+          descriptor: JSONSerialization.data(withJSONObject: value), trustRootPublicKey: key)
       XCTAssertEqual(configuration.defaultChannel, .testing)
       XCTAssertTrue(configuration.legacyDevelopmentChannel)
       XCTAssertTrue(configuration.catalogURL(for: .testing).path.contains("/channels/edge/"))
@@ -146,7 +149,7 @@
       )
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: twoChannel,
           trustRootPublicKey: key
         )
@@ -167,7 +170,7 @@
       )
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: legacy,
           trustRootPublicKey: key
         )
@@ -230,7 +233,7 @@
       let altered = try JSONSerialization.data(withJSONObject: value)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: altered,
           trustRootPublicKey: key
         )
@@ -257,7 +260,7 @@
       let altered = try JSONSerialization.data(withJSONObject: value)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: altered,
           trustRootPublicKey: key
         )
@@ -280,7 +283,7 @@
       let altered = try JSONSerialization.data(withJSONObject: value)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: altered,
           trustRootPublicKey: key
         )
@@ -299,10 +302,40 @@
         .publicKey.rawRepresentation
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(expected)).load(
           descriptor: descriptor(fingerprint: digest(expected)),
           trustRootPublicKey: substituted
         )
+      ) {
+        XCTAssertEqual(
+          $0 as? InstallerReleaseConfigurationError,
+          .invalidTrustRoot
+        )
+      }
+    }
+
+    /// A descriptor and key that agree with each other, but not with the root
+    /// this build was made for.
+    func testATrustRootOtherThanTheBuildsOwnFailsClosed() throws {
+      let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+
+      XCTAssertThrowsError(
+        try InstallerReleaseConfigurationLoader().load(
+          descriptor: descriptor(fingerprint: digest(key)),
+          trustRootPublicKey: key
+        )
+      ) {
+        XCTAssertEqual(
+          $0 as? InstallerReleaseConfigurationError,
+          .invalidTrustRoot
+        )
+      }
+
+      let root = try makeDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      try writeReleaseIdentity(key, to: root)
+      XCTAssertThrowsError(
+        try InstallerReleaseConfigurationLocator().load(from: root)
       ) {
         XCTAssertEqual(
           $0 as? InstallerReleaseConfigurationError,
@@ -322,7 +355,7 @@
       let altered = try JSONSerialization.data(withJSONObject: value)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: altered,
           trustRootPublicKey: key
         )
@@ -461,7 +494,7 @@
         options: .withoutOverwriting
       )
 
-      let result = try InstallerReleaseConfigurationLocator().load(from: root)
+      let result = try locator(root).load(from: root)
 
       XCTAssertEqual(result.trustRoot.fingerprint, digest(key))
       XCTAssertNil(result.sealedCatalogDocuments)
@@ -488,8 +521,7 @@
         options: .withoutOverwriting
       )
 
-      let configuration = try InstallerReleaseConfigurationLocator()
-        .load(from: root)
+      let configuration = try locator(root).load(from: root)
       let result = try await InstallerReleaseCatalogFetcher(
         downloader: FixtureReleaseDownloader(values: [:])
       ).fetch(configuration: configuration, channel: .stable)
@@ -511,7 +543,7 @@
       )
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLocator().load(from: root)
+        try locator(root).load(from: root)
       ) {
         XCTAssertEqual(
           $0 as? InstallerReleaseConfigurationError,
@@ -543,7 +575,7 @@
       )
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLocator().load(from: root)
+        try locator(root).load(from: root)
       ) {
         XCTAssertEqual(
           $0 as? InstallerReleaseConfigurationError,
@@ -558,7 +590,7 @@
       try writeReleaseIdentity(
         Curve25519.Signing.PrivateKey().publicKey.rawRepresentation, to: root)
 
-      let result = try InstallerReleaseConfigurationLocator().load(from: root)
+      let result = try locator(root).load(from: root)
 
       XCTAssertTrue(result.minimumCatalogSequence.isEmpty)
     }
@@ -573,7 +605,7 @@
         "{\n  \"schema_version\": 1,\n  \"minimum_sequence\": {\n    \"testing\": 1790000000\n  }\n}\n",
         to: root)
 
-      let result = try InstallerReleaseConfigurationLocator().load(from: root)
+      let result = try locator(root).load(from: root)
 
       XCTAssertEqual(result.minimumCatalogSequence, [.testing: 1_790_000_000])
     }
@@ -587,7 +619,7 @@
         #"{"schema_version":1,"minimum_sequence":{"stable":4,"edge":1790000001}}"#,
         to: root)
 
-      let result = try InstallerReleaseConfigurationLocator().load(from: root)
+      let result = try locator(root).load(from: root)
 
       XCTAssertEqual(result.minimumCatalogSequence, [.stable: 4, .edge: 1_790_000_001])
     }
@@ -621,7 +653,7 @@
         try writeCatalogFloor(content, to: root)
 
         XCTAssertThrowsError(
-          try InstallerReleaseConfigurationLocator().load(from: root), content
+          try locator(root).load(from: root), content
         ) {
           XCTAssertEqual(
             $0 as? InstallerReleaseConfigurationError, .invalidDescriptor, content)
@@ -638,7 +670,7 @@
         #"{"schema_version":2,"minimum_sequence":{"testing":7}}"#, to: root)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLocator().load(from: root)
+        try locator(root).load(from: root)
       ) {
         XCTAssertEqual(
           $0 as? InstallerReleaseConfigurationError, .unsupportedSchema(2))
@@ -686,7 +718,7 @@
 
       for root in [linked, empty, oversized, directory] {
         XCTAssertThrowsError(
-          try InstallerReleaseConfigurationLocator().load(from: root)
+          try locator(root).load(from: root)
         ) {
           XCTAssertEqual(
             $0 as? InstallerReleaseConfigurationError,
@@ -694,6 +726,14 @@
           )
         }
       }
+    }
+
+    /// A locator for the root a test wrote into `directory`.
+    private func locator(_ directory: URL) -> InstallerReleaseConfigurationLocator {
+      let key = try? Data(
+        contentsOf: directory.appendingPathComponent(
+          InstallerReleaseConfigurationLocator.trustRootFileName))
+      return InstallerReleaseConfigurationLocator(trustRootFingerprint: digest(key ?? Data()))
     }
 
     private func writeCatalogFloor(_ content: String, to root: URL) throws {
@@ -707,7 +747,7 @@
 
     private func configuration() throws -> InstallerReleaseConfiguration {
       let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-      return try InstallerReleaseConfigurationLoader().load(
+      return try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
         descriptor: descriptor(fingerprint: digest(key)),
         trustRootPublicKey: key
       )
@@ -728,7 +768,7 @@
       let altered = try JSONSerialization.data(withJSONObject: value)
 
       XCTAssertThrowsError(
-        try InstallerReleaseConfigurationLoader().load(
+        try InstallerReleaseConfigurationLoader(trustRootFingerprint: digest(key)).load(
           descriptor: altered,
           trustRootPublicKey: key
         ),

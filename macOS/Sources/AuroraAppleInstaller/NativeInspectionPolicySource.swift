@@ -9,6 +9,9 @@
   // in scripts/firmware-qualification.json. Experimental admission requires
   // a kernel device tree, a matching restore identity and an owner caution.
   // It does not claim a hardware qualification result.
+  // An entry without a pin may record its image's `manifestSHA256` alone: the
+  // BuildManifest digest in scripts/restore-image-firmware.json, for an image
+  // confirmed by a second reading.
   enum NativeInspectionPolicySource {
     static let json = #"""
       {
@@ -430,6 +433,7 @@
           },
           {
             "expert": false,
+            "manifestSHA256": "sha256:e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
             "minimumBoot": "mBoot-18000.161.10",
             "minimumMacOS": "26.0",
             "minimumRecovery": "25.7.83.0.0,0",
@@ -454,6 +458,7 @@
           },
           {
             "expert": false,
+            "manifestSHA256": "sha256:dae2da742c988127b02cd5273c0ac070d89779bb738fb7331dfef5a9874fc6e3",
             "minimumBoot": "mBoot-20457.1.29",
             "minimumMacOS": "27.0",
             "minimumRecovery": "26.2.124.7.0,0",
@@ -466,6 +471,7 @@
           },
           {
             "expert": false,
+            "manifestSHA256": "sha256:9316576826c0fc69beb12b45fffa5657f003b63b4a9d44248634fc042cecd5a2",
             "minimumBoot": "iBoot-13822.120.5",
             "minimumMacOS": "27.0",
             "minimumRecovery": "26.2.125.8.0,0",
@@ -489,6 +495,7 @@
           },
           {
             "expert": false,
+            "manifestSHA256": "sha256:ee274f065d7904b5ec6c2430cb184d031e920789c4c693eb0a6dc955bc96a4db",
             "minimumBoot": "iBoot-7459.101.2",
             "minimumMacOS": "12.1",
             "minimumRecovery": "21.5.230.0.0,0",
