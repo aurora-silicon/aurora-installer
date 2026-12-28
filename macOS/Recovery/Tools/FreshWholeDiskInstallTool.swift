@@ -63,7 +63,8 @@ import Foundation
       executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
     } else {
       let base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-      executable = URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: base)
+      executable =
+        URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: base)
         .standardizedFileURL.path
     }
     var executablePaths = [executable]
@@ -126,6 +127,8 @@ import Foundation
     let request = FreshWholeDiskRequest(
       stubBytes: n(r["stubBytes"]), espBytes: n(r["espBytes"]), bootBytes: n(r["bootBytes"]),
       rootMinimumBytes: n(r["rootMinimumBytes"]), label: label)
+    let boot = image(r["boot"])
+    let root = image(r["root"])
     func say(_ s: String) { print(s) }
     do {
       // This Mac, from its own firmware. A disk-image test names it instead.
@@ -166,7 +169,7 @@ import Foundation
             if let testHardware { paths.append(testHardware) }
           #endif
           try FreshPreflight.check(
-            request: request, boot: image(r["boot"]), root: image(r["root"]),
+            request: request, boot: boot, root: root,
             stages: FreshLaterStages(
               startup: startup.request, image: startup.image,
               archiveKey: FreshStartupInstall.keyProvider(
@@ -186,11 +189,22 @@ import Foundation
         let plan = try FreshWholeDisk.plan(
           FreshWholeDiskInstall.read(disk, tools: tools), request: request)
         say(FreshWholeDisk.describe(plan))
-        say("Dry run: nothing was changed.")
+        if plan.macOS != nil {
+          try FreshWholeDiskInstall.validateImages(plan: plan, boot: boot, root: root, written: [])
+          try FreshPreflight.verifyImages(boot: boot, root: root, tools: tools)
+          say(
+            "Dry run verified the boot and root images. Later stages were not checked. Nothing was changed."
+          )
+        } else {
+          // Never mount a startup volume or adopt a journal to preview a resume.
+          say(
+            "Dry run shows the layout only. No images or journal were checked. Nothing was changed."
+          )
+        }
         exit(0)
       }
       try FreshWholeDiskInstall.install(
-        disk: disk, request: request, boot: image(r["boot"]), root: image(r["root"]),
+        disk: disk, request: request, boot: boot, root: root,
         espLabel: espLabel, espVolumeID: r["espVolumeID"] as? String,
         journalURL: URL(fileURLWithPath: journal),
         confirmed: { plan in

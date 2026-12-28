@@ -608,6 +608,28 @@ enum FreshWholeDiskInstall {
     guard fsync(fd) == 0 else { throw failure("The write didn’t reach the disk (errno \(errno)).") }
   }
 
+  /// Check both rows before streaming either source. A resumed installation
+  /// can use its journal for an image that is already on disk.
+  static func validateImages(
+    plan: FreshWholeDiskPlan, boot: FreshWholeDiskImage, root: FreshWholeDiskImage,
+    written: [String]
+  ) throws {
+    for role in [FreshWholeDiskRole.boot, .root] where !written.contains(role.rawValue) {
+      let image = role == .boot ? boot : root
+      let index = plan.rows.firstIndex { $0.role == role }!
+      // Root takes the space that is left, so it may come out smaller than
+      // planned by the alignment slack of the rows before it.
+      let slack = role == .root ? FreshWholeDisk.alignmentSlack * UInt64(index + 1) : 0
+      let planned = plan.rows[index].size
+      do {
+        try validateImage(
+          image, partitionSize: planned > slack ? planned - slack : 0, role: role)
+      } catch let failure as FreshWholeDiskInstallFailure where plan.macOS != nil {
+        throw FreshWholeDiskRefusal(message: failure.message + " Nothing was changed.")
+      }
+    }
+  }
+
   /// Validates an image's release metadata and local source before any
   /// destructive disk change runs.
   static func validateImage(
@@ -994,20 +1016,7 @@ enum FreshWholeDiskInstall {
     // The startup container is this installation's own now: keep the
     // journal on it before anything else changes.
     if places.durable != nil, journal != durable { try save(journal, to: places) }
-    for role in [FreshWholeDiskRole.boot, .root] where !journal.written.contains(role.rawValue) {
-      let image = role == .boot ? boot : root
-      let index = plan.rows.firstIndex { $0.role == role }!
-      // Root takes the space that is left, so it may come out smaller than
-      // planned by the alignment slack of the rows before it.
-      let slack = role == .root ? FreshWholeDisk.alignmentSlack * UInt64(index + 1) : 0
-      let planned = plan.rows[index].size
-      do {
-        try validateImage(
-          image, partitionSize: planned > slack ? planned - slack : 0, role: role)
-      } catch let failure as FreshWholeDiskInstallFailure where plan.macOS != nil {
-        throw FreshWholeDiskRefusal(message: failure.message + " Nothing was changed.")
-      }
-    }
+    try validateImages(plan: plan, boot: boot, root: root, written: journal.written)
     if plan.macOS != nil {
       try refuseFromMacOSRecovery(plan, tools: tools)
       try refuseWithFindMy(tools: tools)

@@ -192,6 +192,17 @@ enum FreshPreflight {
     }
   }
 
+  static func verifyImages(
+    boot: FreshWholeDiskImage, root: FreshWholeDiskImage, tools: FreshWholeDiskTools
+  ) throws {
+    do {
+      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
+      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
+    } catch let failure as FreshWholeDiskInstallFailure {
+      throw refuse(failure.message)
+    }
+  }
+
   /// Reads only. Refuses unless the later stages' requests are for this disk
   /// plan and this Mac, the restore image is the pinned one and its release
   /// key authenticates it, the payload and metadata match their pins and
@@ -251,12 +262,7 @@ enum FreshPreflight {
         "The payload request is for system firmware \(stages.payload.firmware), but this Mac runs \(systemFirmware). Nothing was changed."
       )
     }
-    do {
-      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
-      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
-    } catch let failure as FreshWholeDiskInstallFailure {
-      throw refuse(failure.message)
-    }
+    try verifyImages(boot: boot, root: root, tools: tools)
     let startup: FreshStartupInstall.Preflight
     let payload: FreshPayloadInstall.Preflight
     do {

@@ -3,7 +3,7 @@
 -D FRESH_WHOLE_DISK_TEST) against disk images, with fresh_fake_diskutil.py
 playing diskutil, newfs_msdos, nvram and bputil on the J473's factory table.
 
-Checks: the dry run changes nothing; without the typed phrase nothing
+Checks: the dry run verifies both images and changes nothing; without the typed phrase nothing
 changes; a full run lays out iSC/stub/EFI/Boot/Root/System Recovery with the
 EFI formatted FAT32 and both images written and verified; the installation
 stopped right after every command it runs resumes to the same layout with
@@ -182,9 +182,16 @@ def check_image_pins(binary, d, disk, lines):
     working = Path(d, "journal.json")
     saved = Path(durable(d)[0])
     original = saved.read_bytes()
+    restart(d)
+    # A resume preview must not mount the startup volume to read its journal.
+    before = state(d)
+    request.write_text(json.dumps(dict(req, boot=dict(req["boot"], source="unavailable"))))
+    p = install(binary, d, disk, dry=True, phrase="")
+    if (p.returncode or "layout only" not in p.stdout or state(d) != before
+            or working.exists() or saved.read_bytes() != original):
+        fail(f"resume preview: {p.returncode} {p.stdout} {p.stderr}")
     # The two fixtures have different data and valid pins for the same size.
     # Swap one at a time without changing the requested partition layout.
-    restart(d)
     refuse_pin(binary, d, disk, dict(req, root=req["boot"]), "root", "different root image")
     lines.append("after restart: changed root.img of the same size refused before writes")
     wrong_size = dict(req["root"], size=req["root"]["size"] - SS)
@@ -214,6 +221,37 @@ def check_image_pins(binary, d, disk, lines):
     lines.append("same size and digest at another source resumed without writing")
 
 
+def check_dry_run(binary, d, disk):
+    request = Path(d, "request.json")
+    original = request.read_bytes()
+    req = json.loads(original)
+    before = os.stat(disk.path).st_mtime_ns
+
+    def check(label, value, refusal=None):
+        request.write_text(json.dumps(value))
+        p = install(binary, d, disk, dry=True, phrase="")
+        if (os.stat(disk.path).st_mtime_ns != before or state(d).get("log")
+                or durable(d) or Path(d, "journal.json").exists() or "Type “" in p.stdout):
+            fail(f"dry run changed the disk, started a journal or asked for confirmation: {label}")
+        if refusal is None:
+            if p.returncode or "Dry run" not in p.stdout or "verified" not in p.stdout:
+                fail(f"dry run: {p.returncode} {p.stdout} {p.stderr}")
+        elif p.returncode != 2 or refusal not in p.stderr or "Nothing was changed" not in p.stderr:
+            fail(f"dry run {label}: {p.returncode} {p.stdout} {p.stderr}")
+
+    try:
+        check("missing root", {k: v for k, v in req.items() if k != "root"}, "root image")
+        check("oversized boot", dict(req, boot=dict(req["boot"], size=req["bootBytes"] + SS)),
+              "boot image")
+        check("wrong boot bytes", dict(req, boot=dict(req["boot"], sha256="0" * 64)), "SHA-256")
+        check("wrong root bytes", dict(req, root=dict(req["root"], sha256="0" * 64)), "SHA-256")
+        offline = dict(req["root"], source="https://example.invalid/root.img")
+        check("unreachable root", dict(req, root=offline), "download")
+        check("valid images", req)
+    finally:
+        request.write_bytes(original)
+
+
 def main():
     binary, gpt_path, workdir = sys.argv[1:4]
     lba = fit.table_bytes(gpt_path)
@@ -221,10 +259,10 @@ def main():
 
     d, disk = setup(workdir, "full", lba)
     before = disk.pread(0, 8 * SS)
-    p = install(binary, d, disk, dry=True)
-    if p.returncode or "Dry run" not in p.stdout or disk.pread(0, 8 * SS) != before:
-        fail(f"dry run: {p.returncode} {p.stdout} {p.stderr}")
-    lines.append("dry run: plan printed, table unchanged")
+    check_dry_run(binary, d, disk)
+    if disk.pread(0, 8 * SS) != before:
+        fail("dry run changed the table")
+    lines.append("dry run: both images verified, invalid inputs refused, no journal or write")
     p = install(binary, d, disk, phrase="no")
     if p.returncode == 0 or disk.pread(0, 8 * SS) != before or state(d).get("log"):
         fail(f"wrong phrase went ahead: {p.stdout} {p.stderr}")
