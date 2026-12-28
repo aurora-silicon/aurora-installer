@@ -140,15 +140,18 @@ struct RecoveryHandoffView: View {
     }
   }
 
-  static func showsAccountForm(hasRecord: Bool, useRecovery: Bool, handoffStarted: Bool) -> Bool {
-    hasRecord && !useRecovery && !handoffStarted
+  static func showsAccountForm(
+    hasRecord: Bool, useRecovery: Bool, handoffStarted: Bool, otherWindowBusy: Bool
+  ) -> Bool {
+    hasRecord && !useRecovery && !handoffStarted && !otherWindowBusy
   }
 
   var body: some View {
     if let session,
       Self.showsAccountForm(
         hasRecord: finishingAccount, useRecovery: useRecovery,
-        handoffStarted: session.recoveryHandoffStarted)
+        handoffStarted: session.recoveryHandoffStarted,
+        otherWindowBusy: session.recoveryHandoffInOtherWindow)
     {
       FinishRecoveryUserView(session: session, volume: pickName) { useRecovery = true }
         .id(session.recoveryAccount?.ticket)

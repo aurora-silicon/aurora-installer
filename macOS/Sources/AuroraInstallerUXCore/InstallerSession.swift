@@ -1941,8 +1941,14 @@
       else { throw AccountSetupFailure("Check the recovery user again.") }
       try account.validate()
       try RecoveryAccountInstaller.validatePassword(password)
+      // A form already open in another window may have queued its submission.
+      let inRecovery = AuroraRecoveryInstall.isActive
+      if inRecovery { try Self.recoveryActivity.begin() }
       isBusy = true
-      defer { isBusy = false }
+      defer {
+        if inRecovery { Self.recoveryActivity.endPreparation(with: nil) }
+        isBusy = false
+      }
       let reply = try await environment.finalizeRecoveryAccount(
         ticket: ticket, password: password)
       guard recoveryAccount == original, reply.message == nil, reply.ticket == ticket,

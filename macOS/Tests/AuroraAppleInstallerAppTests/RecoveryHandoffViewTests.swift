@@ -7,17 +7,20 @@
     func testPendingRecordCannotReplaceTheHandoffInARecreatedView() {
       XCTAssertTrue(
         RecoveryHandoffView.showsAccountForm(
-          hasRecord: true, useRecovery: false, handoffStarted: false))
+          hasRecord: true, useRecovery: false, handoffStarted: false, otherWindowBusy: false))
       XCTAssertFalse(
         RecoveryHandoffView.showsAccountForm(
-          hasRecord: true, useRecovery: true, handoffStarted: false))
+          hasRecord: true, useRecovery: true, handoffStarted: false, otherWindowBusy: false))
+      XCTAssertFalse(
+        RecoveryHandoffView.showsAccountForm(
+          hasRecord: true, useRecovery: false, handoffStarted: false, otherWindowBusy: true))
       // A new view has lost its local choice. The session still remembers the attempt.
       XCTAssertFalse(
         RecoveryHandoffView.showsAccountForm(
-          hasRecord: true, useRecovery: false, handoffStarted: true))
+          hasRecord: true, useRecovery: false, handoffStarted: true, otherWindowBusy: false))
       XCTAssertFalse(
         RecoveryHandoffView.showsAccountForm(
-          hasRecord: false, useRecovery: false, handoffStarted: false))
+          hasRecord: false, useRecovery: false, handoffStarted: false, otherWindowBusy: false))
     }
 
     func testDeclinedShutdownIsAnInstructionWithOneLinePerIdea() {
