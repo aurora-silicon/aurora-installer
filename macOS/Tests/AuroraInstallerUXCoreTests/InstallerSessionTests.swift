@@ -244,8 +244,13 @@
       XCTAssertEqual(refusing.startOverCount, 1)
       XCTAssertTrue(other.hasExecutionStarted)
       XCTAssertFalse(other.canStartOver)
-      XCTAssertNotNil(other.startOverMessage)
-      guard case .failed = other.phase else { return XCTFail("Expected the failure to remain") }
+      guard case .failed(let failure) = other.phase else {
+        return XCTFail("Expected the failure to remain")
+      }
+      XCTAssertTrue(failure.plainDetail.contains("couldn’t confirm whether disk changes started"))
+      let message = try XCTUnwrap(other.startOverMessage)
+      XCTAssertTrue(message.contains("Couldn’t start over"))
+      XCTAssertFalse(message.contains("The disk wasn’t changed."))
     }
 
     func testPriorBootInterruptedJobOffersStartOverAndRecoversCleanly() async throws {
