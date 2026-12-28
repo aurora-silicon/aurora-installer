@@ -263,8 +263,7 @@
       XCTAssertFalse(session.canShowExistingInstallOptions)
     }
 
-    func testOtherSystemsCannotDiscardTheTargetDuringHandoff() async throws {
-      let layout = LayoutFixture.mixed().display()
+    private func handoffEnvironment(_ layout: DiskLayoutDisplay) -> MockInstallerEnvironment {
       let environment = environment(layout)
       environment.host = HostDisplay(
         chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace, supported: true,
@@ -272,6 +271,12 @@
           ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "80 GB")
         ],
         diskLayout: layout)
+      return environment
+    }
+
+    func testOtherSystemsCannotDiscardTheTargetDuringHandoff() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let environment = handoffEnvironment(layout)
       let session = InstallerSession(environment: environment)
       await session.inspect()
       let target = try XCTUnwrap(session.recoveryAccount?.target)
@@ -288,6 +293,34 @@
       await gate.release()
       _ = try await handoff.value
       XCTAssertTrue(session.canShowExistingInstallOptions)
+      otherSystems()
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertEqual(partitions(session), layout)
+    }
+
+    func testOtherSystemsWaitsForAHandoffInAnotherWindow() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let environment = handoffEnvironment(layout)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      let target = try XCTUnwrap(session.recoveryAccount?.target)
+      let otherSystems = session.showExistingInstallOptions
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      XCTAssertTrue(session.canPreparePreservedReinstall)
+
+      do {
+        let activity = InstallerSession.recoveryActivity
+        try activity.begin()
+        defer { activity.endPreparation(with: nil) }
+        XCTAssertFalse(session.canShowExistingInstallOptions)
+        XCTAssertFalse(session.canPreparePreservedReinstall)
+        otherSystems()
+        XCTAssertEqual(session.recoveryAccount?.target, target)
+        XCTAssertNil(partitions(session))
+      }
+
+      XCTAssertTrue(session.canShowExistingInstallOptions)
+      XCTAssertTrue(session.canPreparePreservedReinstall)
       otherSystems()
       XCTAssertNil(session.recoveryAccount)
       XCTAssertEqual(partitions(session), layout)

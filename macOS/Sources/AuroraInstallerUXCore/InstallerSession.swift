@@ -875,7 +875,7 @@
       return host.existingInstalls.count == 1 && !host.existingInstalls[0].partial
         && host.supported
         && !isBusy && !isExecuting && !hasExecutionStarted
-        && recoveryFinisher?.status != .running
+        && recoveryFinisher?.status != .running && !recoveryHandoffInOtherWindow
         && !environment.installationBlocked && environment.engineSupported
     }
 
@@ -895,7 +895,7 @@
     /// the app shows, however many installations are on the disk.
     public var canShowExistingInstallOptions: Bool {
       // A retained action can outlive the view that disabled it during preparation.
-      guard !isBusy, recoveryFinisher?.status != .running,
+      guard !isBusy, recoveryFinisher?.status != .running, !recoveryHandoffInOtherWindow,
         case .existingInstallRefused(let host) = phase
       else { return false }
       return !host.existingInstalls.isEmpty
@@ -1965,7 +1965,7 @@
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
     public private(set) var recoveryFinisher: AuroraRecoveryFinisher?
-    private static let recoveryActivity = RecoveryHandoffActivity()
+    static let recoveryActivity = RecoveryHandoffActivity()
 
     public var recoveryHandoffInOtherWindow: Bool {
       !isBusy && recoveryFinisher?.status != .running && Self.recoveryActivity.isBusy
