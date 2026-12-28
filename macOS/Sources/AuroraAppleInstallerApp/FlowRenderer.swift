@@ -197,6 +197,36 @@
       }
 
       await renderInstallerLog(selection: selection, save: save)
+      await renderRecoveryDiskActions(selection: selection, save: save)
+    }
+
+    /// Show the Recovery restrictions on the same pages a desktop build draws.
+    private static func renderRecoveryDiskActions(
+      selection: AuroraInstallationSelection, save: (NSBitmapImageRep?, String) -> Void
+    ) async {
+      for (scenario, name) in [
+        (InstallerSimulationScenario.partitionsFreeAfterMacOS, "recovery-free-space"),
+        (.partitionsNoRoom, "recovery-no-room"),
+      ] {
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(scenario: scenario, delay: .zero),
+          allowsDiskManagement: false)
+        await session.inspect()
+        save(await page(session, selection), name)
+      }
+      for retry in [false, true] {
+        let options = InstallerPendingOptions(
+          retry: retry, startOver: true, unfinishedSpace: 0..<1)
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(
+            scenario: .helperFailure, delay: .zero, interruptedInstallation: options),
+          allowsDiskManagement: false)
+        await session.inspect()
+        let name = retry ? "recovery-start-over-retry" : "recovery-start-over"
+        save(await page(session, selection), name)
+        let view = OnePageInstallerView(renderingSession: session, selection: selection)
+        save(await render(view, size: minimumWindowSize, dark: true), name + "-small-dark")
+      }
     }
 
     /// The question at the end over the page it covers, and its report.

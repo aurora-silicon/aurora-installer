@@ -106,6 +106,7 @@
   public final class InstallerSimulationEnvironment: InstallerEnvironment, @unchecked Sendable {
     public let scenario: InstallerSimulationScenario
     private let delay: Duration
+    private let interruptedInstallation: InstallerPendingOptions?
     private let lock = NSLock()
     private var approved = false
     private var attempts = 0
@@ -127,13 +128,29 @@
       scenario: InstallerSimulationScenario, channel: ReleaseChannel = .testing,
       edge: EdgeCatalogCheck = InstallerSimulationEnvironment.defaultEdge,
       installedChannel: ReleaseChannel? = nil,
-      delay: Duration = .milliseconds(600)
+      delay: Duration = .milliseconds(600),
+      interruptedInstallation: InstallerPendingOptions? = nil
     ) {
       self.scenario = scenario
       self.channel = channel
       self.edge = edge
       self.installedChannel = installedChannel
       self.delay = delay
+      self.interruptedInstallation = interruptedInstallation
+    }
+
+    /// A saved job for the offscreen preview. No job store or service is used.
+    public func hasPendingInstallation() throws -> Bool { interruptedInstallation != nil }
+
+    public func resumeInstallation(journal _: @escaping @Sendable (Data) -> Void) async throws
+      -> InstallerRestorationResult
+    {
+      guard interruptedInstallation != nil else { throw InstallerJobError.unavailable }
+      throw InstallerJobError.interrupted
+    }
+
+    public func pendingInstallationOptions() async -> InstallerPendingOptions {
+      interruptedInstallation ?? InstallerPendingOptions()
     }
 
     public var isSimulation: Bool { true }

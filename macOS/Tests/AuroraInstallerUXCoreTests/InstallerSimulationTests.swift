@@ -6,6 +6,25 @@
 
   @MainActor
   final class InstallerSimulationTests: XCTestCase {
+    func testRecoveryPreviewOffersStartOverWithTheWarning() async throws {
+      for retry in [false, true] {
+        let options = InstallerPendingOptions(
+          retry: retry, startOver: true, unfinishedSpace: 0..<1)
+        let environment = InstallerSimulationEnvironment(
+          scenario: .helperFailure, delay: .zero, interruptedInstallation: options)
+        let session = InstallerSession(environment: environment, allowsDiskManagement: false)
+        await session.inspect()
+        guard case .failed(let failure) = session.phase else {
+          return XCTFail("Expected a failure")
+        }
+        XCTAssertEqual(failure.retryRecoveryAvailable, retry)
+        XCTAssertTrue(session.canStartOver)
+        XCTAssertNotNil(session.recoveryStartOverWarning)
+        XCTAssertFalse(session.canRemoveUnfinishedInstallation)
+        XCTAssertFalse(environment.hasApprovedPlan)
+      }
+    }
+
     func testReserveColorPreviewCrossesBoundaryAndClearsAgain() async {
       let session = InstallerSession(
         environment: InstallerSimulationEnvironment(scenario: .reserveColorPreview, delay: .zero))
