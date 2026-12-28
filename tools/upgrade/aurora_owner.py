@@ -24,7 +24,7 @@ transmits macOS passwords or authentication secrets.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -820,32 +820,51 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
         except (ImportError, AttributeError, OSError) as exc:
             raise OwnerError("Cannot flush the EFI partition on this system. No job was written.") from exc
 
+    previous = None
     dest = directory / "stage1-job.json"
     tmp = f".{dest.name}.tmp.{secrets.token_hex(8)}"
-    replaced = False
+    rename_attempted = False
     try:
         # Keep writing through the descriptor we locked. Reopening the path
         # after the prior-job check could publish on a replacement volume.
         if not os.path.samestat(os.fstat(dfd), directory.stat()):
             raise OSError("the destination directory changed")
+        if sys.platform == "linux":
+            # FAT frees the old job's clusters once nothing holds the file. Hold
+            # it until the new entry is on disk: the two writes have no order.
+            try:
+                previous = os.open(dest.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            # A failed rename can still have made the new job visible.
+            rename_attempted = True
             os.replace(tmp, dest.name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            replaced = True
-        finally:
-            if not replaced:
+        except BaseException:
+            # The temporary name may already be gone. Keep the original error.
+            with suppress(OSError):
                 os.unlink(tmp, dir_fd=dfd)
+            raise
 
         # Flush the whole filesystem first. On Linux FAT, a reset after
         # directory fsync alone can leave a readable job on a free cluster.
-        if sys.platform == "linux" and syncfs(dfd) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
-        os.fsync(dfd)
+        # Only the directory fsync also flushes the disk's own cache there.
+        def flush():
+            if sys.platform == "linux" and syncfs(dfd) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+            os.fsync(dfd)
+
+        flush()
+        if previous is not None:
+            held, previous = previous, None
+            os.close(held)
+            flush()
         if not os.path.samestat(os.fstat(dfd), directory.stat()):
             raise OSError("the destination directory changed")
         with dest.open("rb") as fh:
@@ -856,12 +875,15 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
         if not os.path.samestat(os.fstat(dfd), directory.stat()):
             raise OSError("the destination directory changed during readback")
     except OSError as exc:
-        if replaced:
+        if rename_attempted:
             raise OwnerError(
                 f"Cannot verify the saved job at {dest}. It may have changed. "
                 f"Stay in Linux and check the EFI partition before retrying. {exc}"
             ) from exc
         raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
+    finally:
+        if previous is not None:
+            os.close(previous)
     return dest
 
 

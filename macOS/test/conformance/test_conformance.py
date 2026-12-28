@@ -241,6 +241,14 @@ class Stage2Tests(unittest.TestCase):
         older = older[:36] + bytes(4) + older[40:]
         self.assertEqual(conformance.stage2_contents(aura + older), conformance.stage2_contents(aura + tree))
 
+    def test_stage2_preserves_the_full_uboot_build_label(self):
+        for label in ('2026.07-aurora-src.20261223153824-ge42101402032',
+                      '2026.07-aurora-src.20261223153824-g123456789abc+RC_1'):
+            with self.subTest(label=label):
+                image = bytes(0x38) + b'ARM\x64U-Boot ' + label.encode() + b'\0'
+                contents = conformance.stage2_contents(b'STACKBOT' + gzip.compress(image))
+                self.assertEqual(contents['u_boot'], label)
+
     def test_reads_device_trees_uboot_and_version(self):
         uboot = bytearray(0x100)
         uboot[0x38:0x3c] = b'ARM\x64'
@@ -834,6 +842,27 @@ class PinLabelTests(unittest.TestCase):
         limit = constraints['stage1_iboot']['j316sap']
         self.assertLess(max(limit['booted_bytes']), min(limit['rejected_bytes']))
 
+
+
+class SimulateCatalogsTests(unittest.TestCase):
+    def test_boards_are_qualified_as_the_assembler_writes_them(self):
+        spec = importlib.util.spec_from_file_location('simulate_catalogs', HERE / 'simulate-catalogs.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        supported, _ = mod.supported_models.load()
+        catalog = json.dumps({'sequence': 1, 'models': [
+            {'deviceIdentifier': supported[0], 'status': 'enabled', 'metadataArtifact': {'sourceURL': 'https://m'}}]})
+        metadata = json.dumps({'os_list': [{'aurora_stage1': {'qualified_machines': {}}}]}).encode()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch('sys.argv', ['simulate-catalogs.py', '--cache', tmp, '--output', tmp]), \
+                mock.patch.object(mod.conformance, 'load_catalog', lambda *a: (json.loads(catalog), True)), \
+                mock.patch.object(mod.conformance, 'fetch', return_value=metadata), \
+                mock.patch.object(mod.subprocess, 'run', return_value=mock.Mock(stdout=bytes(44))), \
+                mock.patch('builtins.print'):
+            mod.main()
+            written = json.loads((Path(tmp) / 'fedora-kde/metadata.json').read_text())
+        self.assertEqual(written['os_list'][0]['aurora_stage1']['qualified_machines'],
+                         mod.distribution_payload.qualified_machines(supported))
 
 
 class ImportChosenNamesTests(unittest.TestCase):

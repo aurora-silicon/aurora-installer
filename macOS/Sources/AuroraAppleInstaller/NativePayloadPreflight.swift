@@ -47,6 +47,7 @@
       _ = try await NativeBootChain.admit(
         metadata: metadata, archive: archive, deviceIdentifier: package.deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],
+        overrideVersion: package.freshStubVersion,
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
     }
 
@@ -208,12 +209,13 @@
       var icon = PublishedContractNames.legacyVolumeIcon
       var filesystem: String?
       if let layout = template["layout_kind"], !(layout is NSNull) {
-        // Each layout binds the profiles of the distributions that declare it.
+        // Each layout binds the profiles of the distributions that declare it,
+        // hidden ones included: one may still have to be finished. Whether a
+        // new installation may start is `InstallerJobRegistry.begin`'s check.
         guard let layout = layout as? String,
           let contract = DistributionRegistry.payloadLayout(layout),
           let profile = template["installation_profile"] as? String,
-          contract.profileIDs.contains(profile),
-          AuroraInstallationSelection.allProfileIDs.contains(profile)
+          contract.profileIDs.contains(profile)
         else { throw NativePayloadPreflightError.invalidMetadata }
         icon = "aurora-volume.icns"
         filesystem = contract.filesystem

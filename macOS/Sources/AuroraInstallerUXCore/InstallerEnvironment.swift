@@ -629,7 +629,12 @@
   public struct InstallerPendingOptions: Equatable, Sendable {
     public let retry: Bool
     public let startOver: Bool
-    public init(retry: Bool = false, startOver: Bool = false) {
+    /// Where an unfinished fresh installation may have left partitions.
+    public let unfinishedSpace: Range<UInt64>?
+    public init(
+      retry: Bool = false, startOver: Bool = false, unfinishedSpace: Range<UInt64>? = nil
+    ) {
+      self.unfinishedSpace = unfinishedSpace
       self.retry = retry
       self.startOver = startOver
     }
@@ -662,7 +667,9 @@
   public protocol InstallerEnvironment: Sendable {
     var isSimulation: Bool { get }
     func inspectRecoveryAccount() async throws -> RecoveryAccountReply?
-    func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply
+    /// With an account, the new system is chosen as the startup disk first.
+    func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+      async throws -> RecoveryAccountReply
     func prepareRecoveryAccount(ticket: String, username: String, password: Data) async throws
       -> RecoveryAccountReply
     func finalizeRecoveryAccount(ticket: String, password: Data) async throws
@@ -918,7 +925,9 @@
       throw InstallerJobError.unavailable
     }
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
-    public func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
+    public func prepareRecoveryHandoff(
+      ticket: String, choosingStartupDisk: MachineOwnerAuthorization?
+    ) async throws -> RecoveryAccountReply {
       throw AccountSetupFailure("Recovery handoff is unavailable in this environment.")
     }
     public func prepareRecoveryAccount(ticket: String, username: String, password: Data)

@@ -391,6 +391,14 @@
         let accepted = try await session.prepareRecoveryHandoffAndShutdown()
         XCTAssertTrue(accepted)
         XCTAssertEqual(environment.requestShutdownCount, before + 1)
+        XCTAssertTrue(environment.startupDiskOwners.isEmpty)
+        // With an account the same step chooses the startup disk first.
+        let owner = try MachineOwnerAuthorization(username: "owner", password: Data("pw".utf8))
+        let repaired = try await session.prepareRecoveryHandoffAndShutdown(
+          choosingStartupDisk: owner)
+        XCTAssertTrue(repaired)
+        XCTAssertEqual(environment.startupDiskOwners, [owner])
+        environment.startupDiskOwners = []
       }
     }
     func testRecoveryHandoffFailureDoesNotShutDown() async throws {
@@ -664,6 +672,36 @@
       XCTAssertFalse(failure.isBlockedModel)
       XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
       XCTAssertEqual(failure.plainDetail, PlainLanguage.engineUnavailable)
+    }
+
+    func testExternalStorageBlockShowsReasonWithoutClaimingUnsupportedModel() async {
+      let reason = "Start this installer from macOS on your Mac’s internal storage."
+      let environment = MockInstallerEnvironment()
+      environment.installationBlocked = true
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M4 · 464 GB free",
+        supported: false,
+        blockingReason: reason
+      )
+      let session = InstallerSession(environment: environment)
+
+      await session.inspect()
+
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected unsupported, got \(session.phase)")
+      }
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertNil(session.modelSupported)
+      XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+      XCTAssertEqual(failure.plainDetail, reason)
+      XCTAssertNil(failure.remedy)
+      XCTAssertTrue(session.installationBlocked)
+      XCTAssertFalse(session.canStartInstallation)
+
+      await session.continueToPlan()
+      guard case .unsupported = session.phase else {
+        return XCTFail("Externally booted host must stay locked")
+      }
     }
 
     func testSpaceShortfallStopsBeforeAnythingIsDownloaded() async {
@@ -2453,8 +2491,12 @@
     var hasCompletedInstallation = false
     var handoffFails = false
     var handoffOverride: RecoveryAccountReply?
-    func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
+    var startupDiskOwners = [MachineOwnerAuthorization]()
+    func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+      async throws -> RecoveryAccountReply
+    {
       accountCalls.append("handoff:\(ticket)")
+      if let choosingStartupDisk { startupDiskOwners.append(choosingStartupDisk) }
       if handoffFails { throw AccountSetupFailure("fixture failure") }
       return handoffOverride ?? accountReply!
     }
@@ -2547,8 +2589,10 @@
     private(set) var startOverCount = 0
 
     var retryAfterFailure = false
+    var unfinishedSpace: Range<UInt64>?
     func pendingInstallationOptions() async -> InstallerPendingOptions {
-      InstallerPendingOptions(retry: retryAfterFailure, startOver: startOverAvailable)
+      InstallerPendingOptions(
+        retry: retryAfterFailure, startOver: startOverAvailable, unfinishedSpace: unfinishedSpace)
     }
     func startOverPendingInstallation() async throws {
       startOverCount += 1
