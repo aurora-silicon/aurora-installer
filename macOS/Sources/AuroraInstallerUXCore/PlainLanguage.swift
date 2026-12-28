@@ -33,6 +33,14 @@
       "To make room, erase a partition or shrink macOS."
     public static let partitionsFreeSpaceSubtitle =
       "There’s free space to install into. You don’t need to erase anything or shrink macOS."
+    public static let recoveryPartitionsSubtitle =
+      "Recovery can install alongside macOS. To manage existing installations, restart in macOS."
+    public static let recoveryNoRoom =
+      "Restart in macOS and free up space on the selected disk. Then return to Recovery and try again."
+    public static let recoveryExistingInstall =
+      "Restart in macOS and open the installer there to manage this installation."
+    private static let recoveryUnfinishedInstall =
+      "Restart in macOS and open the installer to review the unfinished installation. Keep any earlier installation."
     public static let partitionsFreeSpace = "Free space"
     public static let partitionsFreeSpaceTooSmall = "too small to install into"
     public static let returnSpaceButton = "Give to macOS…"
@@ -1021,7 +1029,9 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose Check again to start over."
-            : "Erase the unfinished Linux installation, then choose Check again. \(engineDiagnosticsLocation)"
+            : AuroraRecoveryInstall.isActive
+              ? recoveryUnfinishedInstall
+              : "Erase the unfinished Linux installation, then choose Check again. \(engineDiagnosticsLocation)"
         )
       case .macOSSpaceRequired:
         return FailureDisplay(
@@ -1048,7 +1058,9 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
-            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
+            : AuroraRecoveryInstall.isActive
+              ? recoveryUnfinishedInstall
+              : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1345,7 +1357,9 @@
               "Aurora needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
             technicalDetail: technical,
             remedy:
-              "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
+              AuroraRecoveryInstall.isActive
+              ? recoveryNoRoom
+              : "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
           )
         case .noEligibleCandidate:
           return FailureDisplay(

@@ -27,6 +27,7 @@ struct PartitionsPanel: View {
   @Environment(\.installerFlavour) private var flavour
   @FocusState private var focusedOption: String?
   let layout: DiskLayoutDisplay
+  let allowsDiskManagement: Bool
   @Binding var selectedOption: String?
   var enabled = true
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -37,7 +38,7 @@ struct PartitionsPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
-      Text(layout.subtitle)
+      Text(allowsDiskManagement ? layout.subtitle : PlainLanguage.recoveryPartitionsSubtitle)
         .font(InstallerTheme.body)
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
@@ -50,19 +51,21 @@ struct PartitionsPanel: View {
           switch entry {
           case .row(let row):
             PartitionRowView(
-              row: row, enabled: enabled, onErase: onErase, onReset: onReset,
+              row: row, allowsDiskManagement: allowsDiskManagement, enabled: enabled,
+              onErase: onErase, onReset: onReset,
               onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
             )
             .zIndex(row.id == menuPreviewRow ? 1 : 0)
           case .free(let id, let bytes, let installable):
             FreeSpaceRowView(
               bytes: bytes, installable: installable, enabled: enabled,
-              onReturn: id == layout.returnableSpaceID ? onReturnSpace : nil)
+              onReturn: allowsDiskManagement && id == layout.returnableSpaceID ? onReturnSpace : nil
+            )
           }
         }
       }
       .partitionCard()
-      if let note = eraseNote {
+      if allowsDiskManagement, let note = eraseNote {
         Label(note, systemImage: "info.circle")
           .font(InstallerTheme.detail)
           .foregroundStyle(flavour.palette.secondaryText.color)
@@ -72,7 +75,7 @@ struct PartitionsPanel: View {
         PartitionSectionTitle(text: PlainLanguage.partitionsAddHeading)
           .padding(.top, Space.l)
         if let reason = layout.noRoomReason {
-          NoRoomCard(reason: reason)
+          NoRoomCard(reason: allowsDiskManagement ? reason : PlainLanguage.recoveryNoRoom)
         } else {
           VStack(alignment: .leading, spacing: Space.s) {
             ForEach(layout.options) { option in
@@ -160,6 +163,7 @@ struct FreeSpaceRowView: View {
 struct PartitionRowView: View {
   @Environment(\.partitionMenuPreviewRow) private var menuPreviewRow
   let row: DiskLayoutDisplay.Row
+  let allowsDiskManagement: Bool
   var enabled = true
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -177,14 +181,14 @@ struct PartitionRowView: View {
           .monospacedDigit()
       }
       Spacer(minLength: 8)
-      actions
+      if allowsDiskManagement { actions }
     }
     .padding(.horizontal, Space.m)
     .frame(minHeight: 44)
     .accessibilityElement(children: .contain)
     .overlay(alignment: .topTrailing) {
       #if DEBUG
-        if menuPreviewRow == row.id {
+        if allowsDiskManagement, menuPreviewRow == row.id {
           PartitionRowMenuPreview(row: row).offset(x: -4, y: 40)
         }
       #endif

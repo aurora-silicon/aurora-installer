@@ -159,6 +159,68 @@
       XCTAssertNotNil(session.recoveryAccount?.target)
     }
 
+    func testRecoveryKeepsFreshInstallOptionsWithoutDesktopActions() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let environment = environment(layout)
+      let session = InstallerSession(environment: environment, allowsDiskManagement: false)
+      await session.inspect()
+      XCTAssertEqual(partitions(session), layout)
+      XCTAssertTrue(session.canChoosePartitionAction)
+      XCTAssertFalse(session.openStartupDisk())
+      let row = try XCTUnwrap(layout.rows.first { $0.reset?.isAvailable == true })
+      XCTAssertFalse(session.canReset(row.id))
+      XCTAssertFalse(session.canUpdateBootLoader(row.id))
+      await session.reset(row.id)
+      await session.updateBootLoader(row.id)
+      XCTAssertEqual(environment.preservedPrepareCount, 0)
+      XCTAssertEqual(partitions(session), layout)
+      let free = try XCTUnwrap(layout.preselectedOption)
+      await session.install(into: free.target)
+      XCTAssertEqual(environment.targets, [free.target])
+    }
+
+    func testUnavailableRemovalDoesNotSetAsideTheInterruptedJob() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let left = try XCTUnwrap(layout.rows.first { $0.name == "Aurora Alarm" }?.eraseTarget)
+      let environment = environment(layout)
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.startOverAvailable = true
+      environment.unfinishedSpace = left.offsetBytes..<(left.offsetBytes + left.bytes)
+      let session = InstallerSession(environment: environment, allowsDiskManagement: false)
+      await session.inspect()
+      XCTAssertTrue(session.canStartOver)
+      XCTAssertFalse(session.canRemoveUnfinishedInstallation)
+      let target = await session.removeUnfinishedInstallation()
+      XCTAssertNil(target)
+      XCTAssertEqual(environment.startOverCount, 0)
+      XCTAssertTrue(session.canStartOver)
+    }
+
+    func testRecoveryLeavesTheHandoffOnlyForAnAvailableInstallOption() async {
+      let disk = LayoutFixture.mixed()
+      let full = disk.display(freeSpace: [], shrinkable: [:])
+      for layout in [nil, full, disk.display()] {
+        let environment = environment(layout)
+        environment.host = HostDisplay(
+          chipAndSpace: MockInstallerEnvironment.supportedHost.chipAndSpace, supported: true,
+          existingInstalls: [
+            ExistingInstallDisplay(sourceIdentifier: "disk0s3", sizeDescription: "80 GB")
+          ], diskLayout: layout)
+        let session = InstallerSession(environment: environment, allowsDiskManagement: false)
+        await session.inspect()
+        XCTAssertNotNil(session.recoveryAccount?.target)
+        XCTAssertFalse(session.canPreparePreservedReinstall)
+        await session.reinstallPreservingStage1()
+        XCTAssertEqual(environment.preservedPrepareCount, 0)
+        let canInstall = layout?.options.isEmpty == false
+        XCTAssertEqual(session.canShowExistingInstallOptions, canInstall)
+        session.showExistingInstallOptions()
+        XCTAssertEqual(session.recoveryAccount?.target == nil, canInstall)
+        XCTAssertEqual(partitions(session), canInstall ? layout : nil)
+      }
+    }
+
     func testOnlyTheScreensOwnOptionsAndResettableRowsAreAccepted() async {
       let environment = environment(LayoutFixture.mixed().display())
       let session = InstallerSession(environment: environment)

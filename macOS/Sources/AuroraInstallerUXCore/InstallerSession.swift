@@ -166,6 +166,9 @@
     public private(set) var encryptLinuxDisk = true
     public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
+    /// Only the desktop installer can change or remove existing installations.
+    /// A fresh installation alongside macOS remains available in Recovery.
+    public let allowsDiskManagement: Bool
     private let simulatesSharing: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
@@ -286,8 +289,9 @@
     /// a real installation does. It never sends anything.
     public init(
       environment: any InstallerEnvironment, allowsEncryption: Bool = true,
-      simulatesSharing: Bool = false
+      simulatesSharing: Bool = false, allowsDiskManagement: Bool = true
     ) {
+      self.allowsDiskManagement = allowsDiskManagement && !AuroraRecoveryInstall.isActive
       self.allowsEncryption = allowsEncryption
       self.simulatesSharing = simulatesSharing
       encryptLinuxDisk = allowsEncryption
@@ -394,7 +398,7 @@
     /// can find again. Offered beside Try again too: Start over alone would
     /// leave them on the disk without a word.
     public var canRemoveUnfinishedInstallation: Bool {
-      canStartOver && unfinishedSpace != nil
+      allowsDiskManagement && canStartOver && unfinishedSpace != nil
     }
 
     /// Starts over, reads the disk again and returns what the unfinished
@@ -771,7 +775,9 @@
     }
 
     public func canReset(_ rowID: String) -> Bool {
-      guard canChoosePartitionAction, case .partitions(_, let layout) = phase else { return false }
+      guard allowsDiskManagement, canChoosePartitionAction,
+        case .partitions(_, let layout) = phase
+      else { return false }
       return layout.row(rowID)?.reset?.isAvailable == true
     }
 
@@ -838,7 +844,9 @@
     }
 
     public var canPreparePreservedReinstall: Bool {
-      guard case .existingInstallRefused(let host) = phase else { return false }
+      guard allowsDiskManagement, case .existingInstallRefused(let host) = phase else {
+        return false
+      }
       return host.existingInstalls.count == 1 && !host.existingInstalls[0].partial
         && host.supported
         && !isBusy && !isExecuting && !hasExecutionStarted
@@ -857,11 +865,18 @@
       await preparePlan(host: host)
     }
 
-    /// An installation that waits for its restart must not be the only thing
-    /// the app shows, however many installations are on the disk.
+    /// Offer a way out of the restart screen when the installer can
+    /// manage an existing system or offer another installation.
     public var canShowExistingInstallOptions: Bool {
       guard case .existingInstallRefused(let host) = phase else { return false }
       return !host.existingInstalls.isEmpty
+        && (allowsDiskManagement || hasFreshInstallOption(on: host))
+    }
+
+    // Keep the handoff visible when leaving it would only show a list of disks.
+    private func hasFreshInstallOption(on host: HostDisplay) -> Bool {
+      guard case .partitions(_, let layout)? = partitionsPhase(for: host) else { return false }
+      return environment.engineSupported && !layout.options.isEmpty
     }
 
     public func showExistingInstallOptions() {
@@ -1914,7 +1929,9 @@
       recoveryAccount = reply
     }
 
-    public func openStartupDisk() -> Bool { environment.openStartupDisk() }
+    public func openStartupDisk() -> Bool {
+      allowsDiskManagement && environment.openStartupDisk()
+    }
 
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 

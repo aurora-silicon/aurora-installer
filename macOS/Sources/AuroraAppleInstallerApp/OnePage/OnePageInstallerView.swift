@@ -564,7 +564,7 @@ struct OnePageInstallerView: View {
 
     case .partitions(_, let layout):
       PartitionsPanel(
-        layout: layout,
+        layout: layout, allowsDiskManagement: session.allowsDiskManagement,
         selectedOption: Binding(
           get: { partitionOption(in: layout)?.id }, set: { selectedPartitionOption = $0 }),
         enabled: session.canChoosePartitionAction,
@@ -734,17 +734,21 @@ struct OnePageInstallerView: View {
         .keyboardShortcut(.defaultAction)
 
     case .existingInstallRefused(let host):
-      // The erase sits first, away from the default button, and never takes Return.
-      Button("Erase Linux…", role: .destructive, action: onRemoveLinux)
-        .auroraDangerButton()
-        .disabled(session.isBusy)
+      if session.allowsDiskManagement {
+        // The erase sits first, away from the default button, and never takes Return.
+        Button("Erase Linux…", role: .destructive, action: onRemoveLinux)
+          .auroraDangerButton()
+          .disabled(session.isBusy)
+      }
       if let onChooseSystem {
         Button(returnToStartLabel, action: onChooseSystem)
           .auroraSecondaryButton()
           .keyboardShortcut(.cancelAction)
           .disabled(session.isBusy)
       }
-      if host.existingInstalls.count == 1, !host.existingInstalls[0].partial {
+      if session.allowsDiskManagement, host.existingInstalls.count == 1,
+        !host.existingInstalls[0].partial
+      {
         // Reset opens a plan to review; nothing changes until it is approved.
         Button("Reset Linux…") {
           Task { await session.reinstallPreservingStage1() }
@@ -1072,10 +1076,11 @@ struct OnePageInstallerView: View {
 
   private func existingInstallRefusedPanel() -> some View {
     guard case .existingInstallRefused(let host) = session.phase else {
-      return ExistingInstallationContent(partial: false)
+      return ExistingInstallationContent(allowsDiskManagement: session.allowsDiskManagement)
     }
     return ExistingInstallationContent(
-      partial: !host.existingInstalls.isEmpty && host.existingInstalls.allSatisfy(\.partial))
+      partial: !host.existingInstalls.isEmpty && host.existingInstalls.allSatisfy(\.partial),
+      allowsDiskManagement: session.allowsDiskManagement)
   }
 
   /// Starts over and opens the Erase review for what this attempt left.
@@ -1288,16 +1293,20 @@ struct PrefetchStrip: View {
 
 struct ExistingInstallationContent: View {
   var partial = false
+  var allowsDiskManagement = true
+
+  private var detail: String {
+    guard allowsDiskManagement else { return PlainLanguage.recoveryExistingInstall }
+    return partial
+      ? PlainLanguage.partialInstallDetail
+      : "Reset Linux in place and keep Stage 1. Or erase Linux and give its space back to macOS."
+  }
 
   var body: some View {
     InstallerMessage(
       headline: partial
         ? PlainLanguage.partialInstallHeadline : PlainLanguage.existingInstallHeadline,
-      lines: PlainLanguage.messageLines(
-        partial
-          ? PlainLanguage.partialInstallDetail
-          : "Reset Linux in place and keep Stage 1. Or erase Linux and give its space back to macOS."
-      )
+      lines: PlainLanguage.messageLines(detail)
     ) {
       EmptyView()
     } actions: {
