@@ -631,8 +631,8 @@ struct EraseInstallationSheet: View {
       }
       VStack(alignment: .leading, spacing: Space.xs) {
         Label(EraseSheetText.removes(row), systemImage: "trash")
-        if let freed = layout.freeBytesAfterErasing(row.id) {
-          Label(EraseSheetText.leaves(freed), systemImage: "square.dashed")
+        if let space = EraseSheetText.leaves(afterErasing: row.id, in: layout) {
+          Label(space, systemImage: "square.dashed")
         }
         if let keptText {
           Label(keptText, systemImage: "checkmark.circle")
