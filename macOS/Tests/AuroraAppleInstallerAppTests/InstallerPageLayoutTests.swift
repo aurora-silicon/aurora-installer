@@ -51,6 +51,29 @@
       return view
     }
 
+    /// The installation page's content has an explicit identity. Listed twice
+    /// in one `ViewThatFits` it stopped the app on macOS 26.
+    func testAGrowingPageAcceptsContentWithAnIdentity() {
+      for compacts in [false, true] {
+        for contentHeight: CGFloat in [100, 2000] {
+          let page = InstallerPage(
+            header: InstallerPageHeader(
+              device: .simulation, channel: nil, existingInstallation: false),
+            step: .install, title: "Installing", scrolls: true, grows: true, compacts: compacts
+          ) {
+            VStack { Color.red.frame(height: contentHeight) }.id("page")
+          } note: {
+            EmptyView()
+          } actions: {
+            EmptyView()
+          }
+          let view = laidOut(page, width: 800, height: 580)
+          view.displayIfNeeded()
+          XCTAssertEqual(containsPageScroll(view), contentHeight == 2000)
+        }
+      }
+    }
+
     private func size<V: View>(_ root: V) -> CGSize {
       NSHostingView(rootView: root).fittingSize
     }

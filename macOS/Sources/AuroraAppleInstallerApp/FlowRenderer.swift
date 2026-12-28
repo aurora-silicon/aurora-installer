@@ -11,7 +11,7 @@
   enum FlowRenderer {
     static let windowSize = NSSize(width: 840, height: 680)
     static let minimumWindowSize = NSSize(width: 800, height: 580)
-    static let largeWindowSize = NSSize(width: 1024, height: 768)
+    static let largeWindowSize = NSSize(width: 1080, height: 760)
 
     static func run(directory: URL) async {
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

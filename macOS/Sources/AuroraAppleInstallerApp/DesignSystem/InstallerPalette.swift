@@ -48,12 +48,14 @@ struct InstallerPalette: Sendable, Equatable {
     }
   }
 
-  /// One colour token: either a dynamic macOS semantic system colour or a
-  /// light/dark 0xRRGGBB pair for minimal brand accents.
+  /// One colour token: either a dynamic macOS semantic system colour, an
+  /// accessible foreground computed from a semantic colour, or a light/dark
+  /// 0xRRGGBB pair for minimal brand accents.
   struct Pair: Sendable, Equatable {
     enum Backing: Sendable, Equatable {
       case hex(light: UInt32, dark: UInt32)
       case system(SystemColor)
+      case accessibleForeground(on: SystemColor, darkHex: UInt32, lightHex: UInt32)
     }
 
     let backing: Backing
@@ -72,6 +74,15 @@ struct InstallerPalette: Sendable, Equatable {
       Pair(backing: .system(token))
     }
 
+    /// Picks dark or light text against the live resolved system colour so
+    /// primary buttons (including Continue on Aurora pink) meet WCAG AA.
+    static func accessibleForeground(
+      on background: SystemColor, darkHex: UInt32 = 0x190B16, lightHex: UInt32 = 0xFFFFFF
+    ) -> Pair {
+      Pair(
+        backing: .accessibleForeground(on: background, darkHex: darkHex, lightHex: lightHex))
+    }
+
     private init(backing: Backing) {
       self.backing = backing
     }
@@ -79,7 +90,7 @@ struct InstallerPalette: Sendable, Equatable {
     var color: Color {
       switch backing {
       case .system(let token): token.color
-      case .hex: Color(nsColor: nsColor)
+      case .hex, .accessibleForeground: Color(nsColor: nsColor)
       }
     }
 
@@ -92,8 +103,47 @@ struct InstallerPalette: Sendable, Equatable {
           let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
           return NSColor(hex: isDark ? dark : light)
         }
+      case .accessibleForeground(let background, let darkHex, let lightHex):
+        return NSColor(name: nil) { appearance in
+          var resolved = background.nsColor
+          appearance.performAsCurrentDrawingAppearance {
+            resolved = background.nsColor.usingColorSpace(.sRGB) ?? background.nsColor
+          }
+          return InstallerPalette.accessibleForegroundColor(
+            on: resolved, darkHex: darkHex, lightHex: lightHex)
+        }
       }
     }
+  }
+
+  /// Picks whichever of `darkHex` or `lightHex` has higher WCAG 2.1 contrast
+  /// against `background` (returns `#190B16` on bright accents such as pink).
+  static func accessibleForegroundColor(
+    on background: NSColor, darkHex: UInt32 = 0x190B16, lightHex: UInt32 = 0xFFFFFF
+  ) -> NSColor {
+    let dark = NSColor(hex: darkHex)
+    let light = NSColor(hex: lightHex)
+    let darkRatio = contrastRatio(dark, background)
+    let lightRatio = contrastRatio(light, background)
+    return darkRatio >= lightRatio ? dark : light
+  }
+
+  /// WCAG 2.1 contrast ratio between two sRGB colours.
+  static func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+    let la = relativeLuminance(a)
+    let lb = relativeLuminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+  }
+
+  private static func relativeLuminance(_ color: NSColor) -> Double {
+    let srgb = color.usingColorSpace(.sRGB) ?? color
+    func linearize(_ channel: CGFloat) -> Double {
+      let c = Double(max(0, min(1, channel)))
+      return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * linearize(srgb.redComponent)
+      + 0.7152 * linearize(srgb.greenComponent)
+      + 0.0722 * linearize(srgb.blueComponent)
   }
 
   /// The window.
@@ -180,9 +230,9 @@ extension InstallerPalette {
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
     primary: .system(.accent),
-    onPrimary: Pair(0xFFFFFF),
+    onPrimary: .accessibleForeground(on: .accent),
     accent: .system(.accent),
-    onAccent: Pair(0xFFFFFF),
+    onAccent: .accessibleForeground(on: .accent),
     link: .system(.link),
     gradient: [.system(.accent), .system(.accent)],
     macOSSegment: Pair(0xDDE1EA, 0x262B36),
@@ -209,9 +259,9 @@ extension InstallerPalette {
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
     primary: .system(.accent),
-    onPrimary: Pair(0xFFFFFF),
+    onPrimary: .accessibleForeground(on: .accent),
     accent: .system(.accent),
-    onAccent: Pair(0xFFFFFF),
+    onAccent: .accessibleForeground(on: .accent),
     link: .system(.link),
     gradient: [Pair(0x3E7F1C, 0x6FB23F), Pair(0x6FB23F, 0xC2EE9E), Pair(0x3E7F1C, 0x6FB23F)],
     macOSSegment: Pair(0xDCE5DA, 0x1E2A23),

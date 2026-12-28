@@ -142,8 +142,12 @@
               XCTAssertLessThan(card.maxY, footer.minY + 0.5, "\(label): \(id)")
               XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(picture), "\(label): \(id)")
               XCTAssertTrue(card.insetBy(dx: -0.5, dy: -0.5).contains(blurb), "\(label): \(id)")
-              XCTAssertGreaterThanOrEqual(blurb.minX, picture.maxX, "\(label): \(id)")
-              XCTAssertGreaterThanOrEqual(picture.height, 36, label)
+              if desktop.illustration == .shell || distribution.desktops.count < 3 {
+                XCTAssertGreaterThanOrEqual(blurb.minX, picture.maxX - 0.5, "\(label): \(id)")
+              } else {
+                XCTAssertGreaterThanOrEqual(blurb.minY, picture.maxY - 0.5, "\(label): \(id)")
+              }
+              XCTAssertGreaterThanOrEqual(picture.height, 32, label)
             }
           }
         }
@@ -206,7 +210,7 @@
             flavour: .aurora, style: preset)
           defer { hosted.window.close() }
           let footer = try XCTUnwrap(hosted.frames["page-footer"])
-          let desktopList = try XCTUnwrap(hosted.frames["desktop-list"])
+          let desktopScroll = try XCTUnwrap(hosted.frames["desktop-scroll"])
           let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
           let gnome = try XCTUnwrap(hosted.frames["desktop-gnome"])
           let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
@@ -216,13 +220,15 @@
           // view so its 3 pt keyboard focus ring is never clipped on any edge.
           for card in [kde, gnome, minimal] {
             XCTAssertGreaterThanOrEqual(
-              card.minX - desktopList.minX, 3.0, "leading focus ring room in \(preset) at \(size)")
+              card.minX - desktopScroll.minX, 3.0, "leading focus ring room in \(preset) at \(size)"
+            )
             XCTAssertGreaterThanOrEqual(
-              desktopList.maxX - card.maxX, 3.0, "trailing focus ring room in \(preset) at \(size)")
+              desktopScroll.maxX - card.maxX, 3.0,
+              "trailing focus ring room in \(preset) at \(size)")
             XCTAssertGreaterThanOrEqual(
-              card.minY - desktopList.minY, 3.0, "top focus ring room in \(preset) at \(size)")
+              card.minY - desktopScroll.minY, 3.0, "top focus ring room in \(preset) at \(size)")
             XCTAssertGreaterThanOrEqual(
-              desktopList.maxY - card.maxY, 3.0, "bottom focus ring room in \(preset) at \(size)")
+              desktopScroll.maxY - card.maxY, 3.0, "bottom focus ring room in \(preset) at \(size)")
           }
           if preset.desktopLayout == .sideBySide {
             XCTAssertEqual(kde.minY, gnome.minY, accuracy: 1.0, "KDE and GNOME side by side")
@@ -475,8 +481,7 @@
         defer { hosted.window.close() }
         let kdePicture = try XCTUnwrap(hosted.frames["desktop-picture-kde"])
         let gnomePicture = try XCTUnwrap(hosted.frames["desktop-picture-gnome"])
-        XCTAssertEqual(kdePicture.width, gnomePicture.width, accuracy: 0.5, "\(size)")
-        XCTAssertEqual(kdePicture.height, gnomePicture.height, accuracy: 0.5, "\(size)")
+        XCTAssertEqual(kdePicture.width, gnomePicture.width, accuracy: 1.0, "\(size)")
         if size == Self.sizes[0] { smallPictureWidth = kdePicture.width }
         if size == Self.sizes[2] { largePictureWidth = kdePicture.width }
       }

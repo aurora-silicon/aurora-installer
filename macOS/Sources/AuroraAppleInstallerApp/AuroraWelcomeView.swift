@@ -3,16 +3,17 @@ import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
 import SwiftUI
 
-/// Swappable visual layout preset for the F1 first page. Keeping every
-/// spacing, sizing and presentation choice here lets "Rows" and "Side by side"
-/// swap in one line without touching view logic. Every preset shows desktop
-/// pictures whole in their own proportions (`fitsParent: true`, never cropped).
+/// Centralized spacing, sizing and presentation tokens for the F1 first page.
+/// Desktop pictures always render whole in their native aspect ratio (never
+/// cropped) with equal top, left and right padding inside their cards.
 struct DistributionChooserStyle: Sendable, Equatable {
   enum DesktopLayout: Sendable, Equatable {
-    /// Graphical desktops as tall horizontal rows, with a slim shell row below.
-    case rows
-    /// Graphical desktops side by side as cards, with a slim shell row below.
+    /// Graphical desktops side by side as cards, with a slim shell row below
+    /// (decided layout for 4.3).
     case sideBySide
+    /// Graphical desktops stacked as horizontal rows, with a slim shell row
+    /// below.
+    case rows
   }
 
   // Pane proportions
@@ -36,7 +37,7 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var listLogoColumnPadding: CGFloat
   var listScrollFadeHeight: CGFloat
 
-  // Desktop pane (right pane) — pictures always uncropped via `fitsParent: true`
+  // Desktop pane (right pane) — pictures always uncropped in native proportions
   var desktopLayout: DesktopLayout
   var desktopRowSpacing: CGFloat
   var desktopMinRowHeight: CGFloat
@@ -44,13 +45,16 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var slimShellHeightWeight: CGFloat
   var slimShellMinHeight: CGFloat
   var slimShellMaxHeight: CGFloat
+  /// One shared padding constant for top, left and right around desktop
+  /// pictures so margins are always equal.
   var desktopCardPadding: CGFloat
   var desktopCardTrailingPadding: CGFloat
   var desktopContentSpacing: CGFloat
-  /// Shared 16:10 frame proportion so desktop names line up cleanly while each
-  /// screenshot fits whole inside it without cropping.
+  /// Shared 16:10 frame proportion so desktop titles align horizontally while
+  /// each screenshot renders whole inside it without cropping.
   var desktopFrameAspectRatio: CGFloat
   var desktopPictureMaxWidthFraction: CGFloat
+  var desktopPictureCornerRadius: CGFloat
 
   // Selection cues (never by colour alone)
   var selectedBorderWidth: CGFloat
@@ -63,13 +67,14 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var hoverFillOpacityLight: Double
   var hoverFillOpacityDark: Double
 
-  /// "Rows" preset: grouped distribution list (~32% width, 42–96 pt rows,
-  /// 65% logos, tint + 2 pt outline + selected-only tick) and stacked desktop
-  /// rows with whole uncropped pictures and a slim shell row.
-  static let rows = DistributionChooserStyle(
+  /// Decided 4.3 "Side by side" preset: grouped distribution list (~31% width,
+  /// 42–96 pt rows, 65% logos, tint + 2 pt outline + selected-only tick),
+  /// graphical desktops side by side with equal top/left/right margins around
+  /// whole uncropped 16:10 pictures, and the shell desktop as a slim row below.
+  static let sideBySide = DistributionChooserStyle(
     listWidthFraction: 0.32,
     listMinWidth: 224,
-    listMaxWidth: 296,
+    listMaxWidth: 288,
     paneSpacing: Space.l,
     headingSpacing: Space.s,
     listInset: Space.xs,
@@ -84,18 +89,19 @@ struct DistributionChooserStyle: Sendable, Equatable {
     listMaxLogoSize: 44,
     listLogoColumnPadding: Space.xs,
     listScrollFadeHeight: 24,
-    desktopLayout: .rows,
+    desktopLayout: .sideBySide,
     desktopRowSpacing: Space.m,
     desktopMinRowHeight: 72,
     desktopMaxRowHeight: 176,
     slimShellHeightWeight: 0.46,
     slimShellMinHeight: 52,
-    slimShellMaxHeight: 76,
+    slimShellMaxHeight: 80,
     desktopCardPadding: Space.s,
     desktopCardTrailingPadding: Space.l,
     desktopContentSpacing: Space.l,
     desktopFrameAspectRatio: 1.6,
     desktopPictureMaxWidthFraction: 0.48,
+    desktopPictureCornerRadius: 9,
     selectedBorderWidth: 2,
     unselectedBorderWidth: 1,
     increasedContrastBorderWidth: 1.5,
@@ -106,27 +112,25 @@ struct DistributionChooserStyle: Sendable, Equatable {
     hoverFillOpacityLight: 0.04,
     hoverFillOpacityDark: 0.06)
 
-  /// "Side by side" preset: same grouped distribution list on the left,
-  /// graphical desktops side by side in equal columns on the right with whole
-  /// uncropped pictures, and the shell desktop as a slim row below.
-  static let sideBySide: DistributionChooserStyle = {
-    var value = rows
-    value.desktopLayout = .sideBySide
+  /// Alternate stacked-rows preset, kept swappable in one line.
+  static let rows: DistributionChooserStyle = {
+    var value = sideBySide
+    value.desktopLayout = .rows
     return value
   }()
 }
 
 /// Centralized layout geometry for the F1 first page, driven by
-/// `DistributionChooserLayout.style` (`.rows` by default, `.sideBySide`
-/// swappable in one line).
+/// `DistributionChooserLayout.style` (`.sideBySide` for 4.3).
 enum DistributionChooserLayout {
-  /// Active layout preset. Swap `.rows` and `.sideBySide` here.
-  static let style: DistributionChooserStyle = .rows
+  /// Active layout preset (decided: Side by side).
+  static let style: DistributionChooserStyle = .sideBySide
 
   static let minPaneHeight: CGFloat = 120
   static let minRightWidth: CGFloat = 340
-  /// Room inside the desktop scroll view so `SelectionCardChrome`'s 3 pt
-  /// keyboard focus ring is never clipped on any edge.
+  /// Room around desktop cards inside their scroll view (compensated by an
+  /// equal negative outer margin so columns stay flush while the 3 pt focus
+  /// ring is never clipped on any edge).
   static let desktopFocusRingPadding: CGFloat = 4
   static let coordinateSpace = "distribution-chooser"
 
@@ -195,11 +199,12 @@ enum DistributionChooserLayout {
     return desktops.indices.map { slimIndices.contains($0) ? slimHeight : graphicalHeight }
   }
 
-  /// Shared 16:10 frame for an uncropped desktop preview inside a row card.
+  /// Shared 16:10 frame for an uncropped desktop preview inside a horizontal
+  /// row card (top, left and bottom margins stay equal to `desktopCardPadding`).
   static func desktopPictureFrameSize(
     rowHeight: CGFloat, cardWidth: CGFloat, isSlim: Bool, style: DistributionChooserStyle = style
   ) -> CGSize {
-    let maxHeight = max(36, rowHeight - 2 * style.desktopCardPadding)
+    let maxHeight = max(32, rowHeight - 2 * style.desktopCardPadding)
     let maxWidth =
       isSlim
       ? min(144, (cardWidth * 0.30).rounded(.down))
@@ -763,9 +768,8 @@ struct AuroraWelcomeView: View {
   }
 
   /// Right pane: displays the selected distribution's desktops with every
-  /// picture shown whole in its own proportions (`fitsParent: true`, never
-  /// cropped), in either stacked rows (`.rows`) or side-by-side cards with a
-  /// slim shell row below (`.sideBySide`).
+  /// picture shown whole in its native proportions and equal top/left/right
+  /// margins (`style.desktopCardPadding`).
   @ViewBuilder
   private func desktopPane(width: CGFloat, height: CGFloat) -> some View {
     let desktops = selectedDistribution?.desktops ?? []
@@ -777,94 +781,33 @@ struct AuroraWelcomeView: View {
     }
   }
 
-  private func desktopRows(
-    desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
-  ) -> some View {
-    let inset = Layout.desktopFocusRingPadding
-    let innerWidth = max(200, width - 2 * inset)
-    let innerHeight = max(0, height - 2 * inset)
-    let heights = Layout.desktopRowHeights(
-      desktops: desktops, paneHeight: innerHeight, style: style)
-    let hasGraphical = desktops.contains { $0.illustration != .shell }
-    let singleDesktop = desktops.count == 1
-    let sharedGraphicalHeight =
-      desktops.indices
-      .first { desktops[$0].illustration != .shell }
-      .map { heights[$0] } ?? heights.first ?? style.desktopMinRowHeight
-    let sharedPictureWidth = Layout.desktopPictureFrameSize(
-      rowHeight: sharedGraphicalHeight, cardWidth: innerWidth, isSlim: false, style: style
-    ).width
-
-    return ScrollView(.vertical) {
-      VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
-        ForEach(Array(desktops.enumerated()), id: \.element.id) { index, desktop in
-          let rowHeight = heights[index]
-          let isSlim = hasGraphical && desktop.illustration == .shell
-          let pictureSize: CGSize =
-            isSlim
-            ? Layout.desktopPictureFrameSize(
-              rowHeight: rowHeight, cardWidth: innerWidth, isSlim: true, style: style)
-            : CGSize(
-              width: sharedPictureWidth,
-              height: max(48, rowHeight - 2 * style.desktopCardPadding))
-          desktopRowCard(
-            desktop: desktop, isSelected: singleDesktop || selection.desktop == desktop.desktop,
-            rowHeight: rowHeight, pictureSize: pictureSize, isSlim: isSlim)
-        }
-      }
-      .padding(inset)
-      .frame(width: width, alignment: .topLeading)
-    }
-    .scrollBounceBehavior(.basedOnSize)
-    .scrollIndicators(.automatic)
-    .frame(width: width, height: height, alignment: .topLeading)
-    .onMoveCommand { direction in
-      let focused = focusedDesktop ?? selection.desktop
-      guard let current = desktops.firstIndex(where: { $0.desktop == focused }) else { return }
-      let next =
-        switch direction {
-        case .up: current - 1
-        case .down: current + 1
-        default: current
-        }
-      guard next != current, desktops.indices.contains(next) else { return }
-      selection.desktop = desktops[next].desktop
-      focusedDesktop = desktops[next].desktop
-    }
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("Desktop")
-    .chooserFrame("desktop-list", to: onLayoutFrame)
-  }
-
   private func desktopSideBySide(
     desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
   ) -> some View {
     let inset = Layout.desktopFocusRingPadding
-    let innerWidth = max(200, width - 2 * inset)
-    let innerHeight = max(0, height - 2 * inset)
     let graphical = desktops.filter { $0.illustration != .shell }
     let shells = desktops.filter { $0.illustration == .shell }
     let shellCount = shells.count
+    let columnSpacing = style.desktopRowSpacing
+    let columnWidth =
+      ((width - columnSpacing * CGFloat(max(graphical.count - 1, 0))) / CGFloat(graphical.count))
+      .rounded(.down)
+    let cardInnerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
+    let naturalPictureHeight = (cardInnerWidth / style.desktopFrameAspectRatio).rounded(.down)
+    let verticalGaps = style.desktopRowSpacing * CGFloat(shellCount)
+    // Reserve a crisp slim row height for each shell option; graphical cards
+    // fill the rest so both columns end flush at the bottom.
     let shellHeight: CGFloat =
       shellCount > 0
       ? min(
         style.slimShellMaxHeight,
-        max(style.slimShellMinHeight, (innerHeight * 0.19).rounded(.down)))
+        max(style.slimShellMinHeight, (height * 0.20).rounded(.down)))
       : 0
-    let verticalGaps = style.desktopRowSpacing * CGFloat(shellCount)
     let topHeight = max(
-      style.desktopMinRowHeight, innerHeight - CGFloat(shellCount) * shellHeight - verticalGaps)
-    let columnSpacing = style.desktopRowSpacing
-    let columnWidth =
-      ((innerWidth - columnSpacing * CGFloat(max(graphical.count - 1, 0)))
-      / CGFloat(graphical.count))
-      .rounded(.down)
-    let cardInnerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
-    let maxPictureHeight = max(48, topHeight - 2 * style.desktopCardPadding - 52)
-    let pictureWidth = min(
-      cardInnerWidth, (maxPictureHeight * style.desktopFrameAspectRatio).rounded(.down))
-    let pictureHeight = min(
-      maxPictureHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
+      style.desktopMinRowHeight, height - CGFloat(shellCount) * shellHeight - verticalGaps)
+    // Keep the picture whole with identical top, left and right margins.
+    let maxPictureHeight = max(48, topHeight - 2 * style.desktopCardPadding - 48)
+    let pictureSlotHeight = min(naturalPictureHeight, maxPictureHeight)
 
     return ScrollView(.vertical) {
       VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
@@ -878,11 +821,22 @@ struct AuroraWelcomeView: View {
             ) {
               selection.desktop = desktop.desktop
             } content: {
-              VStack(alignment: .leading, spacing: Space.s) {
-                DesktopPreview(desktop: desktop, fitsParent: true)
+              VStack(alignment: .leading, spacing: Space.xs + Space.xxs) {
+                // Top-aligned inside the 16:10 slot so every desktop picture
+                // keeps exact `desktopCardPadding` on top, left and right while
+                // keeping its own native aspect ratio (never cropped).
+                Color.clear
                   .frame(maxWidth: .infinity)
-                  .frame(height: pictureHeight)
-                  .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+                  .frame(height: pictureSlotHeight)
+                  .overlay(alignment: .top) {
+                    DesktopPreview(desktop: desktop, aspectRatio: nil)
+                      .clipShape(
+                        RoundedRectangle(
+                          cornerRadius: style.desktopPictureCornerRadius, style: .continuous)
+                      )
+                      .chooserFrame(
+                        "desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+                  }
 
                 HStack(alignment: .center, spacing: Space.s) {
                   VStack(alignment: .leading, spacing: Space.xxs) {
@@ -914,21 +868,24 @@ struct AuroraWelcomeView: View {
             .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
           }
         }
-        .frame(width: innerWidth, alignment: .topLeading)
+        .frame(width: width, alignment: .topLeading)
 
         ForEach(shells) { desktop in
           let pictureSize = Layout.desktopPictureFrameSize(
-            rowHeight: shellHeight, cardWidth: innerWidth, isSlim: true, style: style)
+            rowHeight: shellHeight, cardWidth: width, isSlim: true, style: style)
           desktopRowCard(
             desktop: desktop, isSelected: selection.desktop == desktop.desktop,
             rowHeight: shellHeight, pictureSize: pictureSize, isSlim: true)
         }
       }
       .padding(inset)
-      .frame(width: width, alignment: .topLeading)
+      .frame(width: width + 2 * inset, alignment: .topLeading)
     }
     .scrollBounceBehavior(.basedOnSize)
     .scrollIndicators(.automatic)
+    .frame(width: width + 2 * inset, height: height + 2 * inset, alignment: .topLeading)
+    .chooserFrame("desktop-scroll", to: onLayoutFrame)
+    .padding(-inset)
     .frame(width: width, height: height, alignment: .topLeading)
     .onMoveCommand { direction in
       let focused = focusedDesktop ?? selection.desktop
@@ -958,6 +915,65 @@ struct AuroraWelcomeView: View {
     .chooserFrame("desktop-list", to: onLayoutFrame)
   }
 
+  private func desktopRows(
+    desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
+  ) -> some View {
+    let inset = Layout.desktopFocusRingPadding
+    let heights = Layout.desktopRowHeights(desktops: desktops, paneHeight: height, style: style)
+    let hasGraphical = desktops.contains { $0.illustration != .shell }
+    let singleDesktop = desktops.count == 1
+    let sharedGraphicalHeight =
+      desktops.indices
+      .first { desktops[$0].illustration != .shell }
+      .map { heights[$0] } ?? heights.first ?? style.desktopMinRowHeight
+    let sharedPictureWidth = Layout.desktopPictureFrameSize(
+      rowHeight: sharedGraphicalHeight, cardWidth: width, isSlim: false, style: style
+    ).width
+
+    return ScrollView(.vertical) {
+      VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
+        ForEach(Array(desktops.enumerated()), id: \.element.id) { index, desktop in
+          let rowHeight = heights[index]
+          let isSlim = hasGraphical && desktop.illustration == .shell
+          let pictureSize: CGSize =
+            isSlim
+            ? Layout.desktopPictureFrameSize(
+              rowHeight: rowHeight, cardWidth: width, isSlim: true, style: style)
+            : CGSize(
+              width: sharedPictureWidth,
+              height: max(48, rowHeight - 2 * style.desktopCardPadding))
+          desktopRowCard(
+            desktop: desktop, isSelected: singleDesktop || selection.desktop == desktop.desktop,
+            rowHeight: rowHeight, pictureSize: pictureSize, isSlim: isSlim)
+        }
+      }
+      .padding(inset)
+      .frame(width: width + 2 * inset, alignment: .topLeading)
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .scrollIndicators(.automatic)
+    .frame(width: width + 2 * inset, height: height + 2 * inset, alignment: .topLeading)
+    .chooserFrame("desktop-scroll", to: onLayoutFrame)
+    .padding(-inset)
+    .frame(width: width, height: height, alignment: .topLeading)
+    .onMoveCommand { direction in
+      let focused = focusedDesktop ?? selection.desktop
+      guard let current = desktops.firstIndex(where: { $0.desktop == focused }) else { return }
+      let next =
+        switch direction {
+        case .up: current - 1
+        case .down: current + 1
+        default: current
+        }
+      guard next != current, desktops.indices.contains(next) else { return }
+      selection.desktop = desktops[next].desktop
+      focusedDesktop = desktops[next].desktop
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Desktop")
+    .chooserFrame("desktop-list", to: onLayoutFrame)
+  }
+
   private func desktopRowCard(
     desktop: DesktopDescriptor, isSelected: Bool, rowHeight: CGFloat, pictureSize: CGSize,
     isSlim: Bool
@@ -970,9 +986,16 @@ struct AuroraWelcomeView: View {
       selection.desktop = desktop.desktop
     } content: {
       HStack(alignment: .center, spacing: style.desktopContentSpacing) {
-        DesktopPreview(desktop: desktop, fitsParent: true)
+        Color.clear
           .frame(width: pictureSize.width, height: pictureSize.height)
-          .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+          .overlay(alignment: .topLeading) {
+            DesktopPreview(desktop: desktop, aspectRatio: nil)
+              .clipShape(
+                RoundedRectangle(
+                  cornerRadius: style.desktopPictureCornerRadius, style: .continuous)
+              )
+              .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+          }
 
         VStack(alignment: .leading, spacing: isSlim ? Space.xxs : Space.xs) {
           Text(desktop.title)
