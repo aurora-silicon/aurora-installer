@@ -22,7 +22,7 @@ A distribution is data: one `DistributionDescriptor` in its own file and one lin
 - `noticeMarkdown`: the legal line under the choices (rules below).
 - `legacyTitles`: names earlier installers gave these installations, so Erase Linux and reinstall still find them.
 - `payloadLayouts`: the signed `layout_kind` values its payload metadata may name, with the root filesystem (`btrfs`, `ext4`). Payload preflight admits a layout only for the profiles of the distributions that declare it. A new layout kind also needs the payload builder to emit it.
-- `capabilities`: `desktopChoice` (default) shows the Desktop section; `requiresPortableGRUB` makes preflight require a GRUB that finds Boot by filesystem UUID. If the backend needs a new per-distribution behaviour, add a capability here and test it; never compare ids.
+- `capabilities`: `desktopChoice` (default) shows the Desktop section; `requiresPortableGRUB` makes preflight require a GRUB that finds Boot by filesystem UUID; `macNames` puts the Mac's name and time zone in `install.conf` (`hostname=`, `timezone=`) for a first boot that reads them. If the backend needs a new per-distribution behaviour, add a capability here and test it; never compare ids.
 - `availability`: `.everyone`, `.developerOnly` (Developer mode only) or `.hidden` (not offered or installable in this build; its names still recognize old installations).
 
 ## Assets

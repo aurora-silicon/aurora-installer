@@ -28,6 +28,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     /// The Encryption option is offered: first boot can encrypt the Linux
     /// system.
     public static let encryption = Self(rawValue: 1 << 2)
+    /// First boot takes the computer's name and time zone from install.conf,
+    /// so the installer hands macOS's over. Only for a first boot that reads
+    /// them: nothing else needs the Mac's name on the ESP.
+    public static let macNames = Self(rawValue: 1 << 3)
   }
 
   /// A signed payload layout this distribution's metadata may name, and
