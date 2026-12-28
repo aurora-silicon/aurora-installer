@@ -841,9 +841,12 @@
     public static func engineFailure(
       _ notice: EngineFailureNotice,
       technicalDetail: String,
-      inRecovery: Bool = AuroraRecoveryInstall.isActive
+      inRecovery: Bool = AuroraRecoveryInstall.isActive,
+      retryRecoveryAvailable: Bool = false
     ) -> FailureDisplay {
       let unchanged = notice.diskUnchanged
+      // In Recovery, a job may have changed the disk without being resumable.
+      let suggestRetry = inRecovery ? retryRecoveryAvailable : !unchanged
       let diskState =
         unchanged
         ? "The disk wasn’t changed."
@@ -980,9 +983,12 @@
           plainDetail:
             "The connection to Apple’s servers dropped during the download. \(diskState)",
           technicalDetail: technicalDetail,
-          remedy: unchanged
-            ? "Check your internet connection, then choose Check again."
-            : "Check your internet connection, then choose \(retry). The installer picks up where it stopped and reuses what it downloaded."
+          remedy: suggestRetry
+            ? "Check your internet connection, then choose \(retry). The installer picks up where it stopped and reuses what it downloaded."
+            : unchanged
+              ? "Check your internet connection, then choose Check again."
+              : "Check your internet connection. Save the details before leaving Recovery.",
+          retryRecoveryAvailable: retryRecoveryAvailable
         )
       case .recoveryPreparation:
         if !unchanged, NativeInstallerExecutor.isStartupSelectionSummary(notice.summary) {
@@ -1044,9 +1050,12 @@
             ? cause
             : "macOS doesn’t have enough free space for the installation. \(diskState)",
           technicalDetail: technicalDetail,
-          remedy: unchanged
-            ? "\(freeMacOSSpace) Then choose Check again. \(purgeableSpaceNote)"
-            : "\(freeMacOSSpace) Then choose \(retry) to pick up where it stopped. \(purgeableSpaceNote)"
+          remedy: suggestRetry
+            ? "\(freeMacOSSpace) Then choose \(retry) to pick up where it stopped. \(purgeableSpaceNote)"
+            : unchanged
+              ? "\(freeMacOSSpace) Then choose Check again. \(purgeableSpaceNote)"
+              : "Save the details before leaving Recovery. \(freeMacOSSpace) \(purgeableSpaceNote)",
+          retryRecoveryAvailable: retryRecoveryAvailable
         )
       case .earlierInstallationPresent:
         // Two copies of one release share partition IDs, and the new
@@ -1215,7 +1224,9 @@
             || (notice.reason == .recoveryPreparation
               && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
         {
-          let display = engineFailure(notice, technicalDetail: technical, inRecovery: inRecovery)
+          let display = engineFailure(
+            notice, technicalDetail: technical, inRecovery: inRecovery, retryRecoveryAvailable: true
+          )
           return FailureDisplay(
             headline: display.headline, plainDetail: display.plainDetail,
             technicalDetail: display.technicalDetail, remedy: display.remedy,

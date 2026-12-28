@@ -890,6 +890,45 @@
       }
     }
 
+    func testRecoveryDoesNotOfferTryAgainUntilTheSavedJobCanResume() throws {
+      for reason in [EngineFailureReason.networkUnavailable, .macOSSpaceRequired] {
+        let error = EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(reason: reason, exitStatus: 1, diskUnchanged: false, summary: ""))
+        let pending = PlainLanguage.failure(for: error, inRecovery: true)
+        let advice = try XCTUnwrap(pending.remedy)
+        XCTAssertFalse(pending.retryRecoveryAvailable)
+        XCTAssertFalse(advice.contains(PlainLanguage.retry), advice)
+        XCTAssertFalse(advice.contains(PlainLanguage.checkAgain), advice)
+        XCTAssertTrue(advice.contains("before leaving Recovery"), advice)
+        XCTAssertTrue(advice.contains(reason == .networkUnavailable ? "internet" : "In macOS"))
+
+        let ready = PlainLanguage.failure(
+          for: error, retryRecoveryAvailable: true, inRecovery: true)
+        XCTAssertTrue(ready.retryRecoveryAvailable)
+        XCTAssertTrue(try XCTUnwrap(ready.remedy).contains(PlainLanguage.retry))
+        XCTAssertEqual(ready.headline, pending.headline)
+        XCTAssertEqual(ready.plainDetail, pending.plainDetail)
+        XCTAssertEqual(ready.technicalDetail, pending.technicalDetail)
+        let desktop = PlainLanguage.failure(for: error, inRecovery: false)
+        XCTAssertEqual(desktop.remedy, ready.remedy)
+      }
+    }
+
+    func testRecoveryUsesTheAvailableActionWhenTheDiskWasUnchanged() throws {
+      for reason in [EngineFailureReason.networkUnavailable, .macOSSpaceRequired] {
+        let error = EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(reason: reason, exitStatus: 1, diskUnchanged: true, summary: ""))
+        for retry in [false, true] {
+          let card = PlainLanguage.failure(
+            for: error, retryRecoveryAvailable: retry, inRecovery: true)
+          let advice = try XCTUnwrap(card.remedy)
+          XCTAssertEqual(card.retryRecoveryAvailable, retry)
+          XCTAssertEqual(advice.contains(PlainLanguage.retry), retry, advice)
+          XCTAssertEqual(advice.contains(PlainLanguage.checkAgain), !retry, advice)
+        }
+      }
+    }
+
     func testARetryableSpaceFailureKeepsItsNumbersInsteadOfAGenericPause() {
       let summary =
         "macOS needs 23.1 GB free to prepare the installation and has 19.0 GB. "
