@@ -116,15 +116,18 @@ struct InstallerPalette: Sendable, Equatable {
     }
   }
 
-  /// Picks whichever of `darkHex` or `lightHex` has higher WCAG 2.1 contrast
-  /// against `background` (returns `#190B16` on bright accents such as pink).
+  /// Picks crisp white text on dark and standard macOS accents (including
+  /// macOS blue `#007AFF` / `#0A84FF`, purple and red) and switches to dark
+  /// text (`#190B16`) on bright accents where white drops below 3.5:1 (such as
+  /// Aurora pink `#FF4FA3` -> 6.2:1 WCAG AA, yellow or green).
   static func accessibleForegroundColor(
     on background: NSColor, darkHex: UInt32 = 0x190B16, lightHex: UInt32 = 0xFFFFFF
   ) -> NSColor {
     let dark = NSColor(hex: darkHex)
     let light = NSColor(hex: lightHex)
-    let darkRatio = contrastRatio(dark, background)
     let lightRatio = contrastRatio(light, background)
+    if lightRatio >= 3.5 { return light }
+    let darkRatio = contrastRatio(dark, background)
     return darkRatio >= lightRatio ? dark : light
   }
 

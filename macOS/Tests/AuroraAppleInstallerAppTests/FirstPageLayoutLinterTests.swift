@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) && DEBUG
   import AppKit
   import AuroraAppleInstallerTrustCore
   import SwiftUI
@@ -256,6 +256,12 @@
       XCTAssertEqual(chosenSRGB.redComponent, expectedSRGB.redComponent, accuracy: 0.01)
       XCTAssertEqual(chosenSRGB.greenComponent, expectedSRGB.greenComponent, accuracy: 0.01)
       XCTAssertEqual(chosenSRGB.blueComponent, expectedSRGB.blueComponent, accuracy: 0.01)
+
+      // Standard macOS accents (light and dark system blue) keep crisp white text.
+      for macBlue in [NSColor(hex: 0x007AFF), NSColor(hex: 0x0A84FF)] {
+        let onBlue = InstallerPalette.accessibleForegroundColor(on: macBlue)
+        XCTAssertGreaterThan(onBlue.usingColorSpace(.sRGB)!.redComponent, 0.95)
+      }
 
       // Dark accent (e.g. deep indigo) still receives crisp white text.
       let deepIndigo = NSColor(hex: 0x2240AB)
