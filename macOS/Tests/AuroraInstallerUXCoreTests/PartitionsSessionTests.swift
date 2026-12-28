@@ -105,6 +105,7 @@
       // Without a known space only Start over is offered.
       let (untouched, other) = await interrupted(nil)
       XCTAssertTrue(other.canStartOver)
+      XCTAssertNil(other.recoveryStartOverWarning)
       XCTAssertFalse(other.canRemoveUnfinishedInstallation)
       let none = await other.removeUnfinishedInstallation()
       XCTAssertNil(none)
@@ -190,11 +191,30 @@
       let session = InstallerSession(environment: environment, allowsDiskManagement: false)
       await session.inspect()
       XCTAssertTrue(session.canStartOver)
+      XCTAssertEqual(session.recoveryStartOverWarning, PlainLanguage.recoveryStartOverWarning)
       XCTAssertFalse(session.canRemoveUnfinishedInstallation)
       let target = await session.removeUnfinishedInstallation()
       XCTAssertNil(target)
       XCTAssertEqual(environment.startOverCount, 0)
       XCTAssertTrue(session.canStartOver)
+    }
+
+    func testRecoveryExplainsStartOverBesideTryAgain() async throws {
+      let environment = environment(LayoutFixture.mixed().display())
+      environment.pendingInstallation = true
+      environment.resumeError = InstallerJobError.interrupted
+      environment.retryAfterFailure = true
+      environment.startOverAvailable = true
+      let session = InstallerSession(environment: environment, allowsDiskManagement: false)
+      XCTAssertNil(session.recoveryStartOverWarning)
+      await session.inspect()
+      guard case .failed(let failure) = session.phase else { return XCTFail("Expected a failure") }
+      XCTAssertTrue(failure.retryRecoveryAvailable)
+      XCTAssertTrue(session.canStartOver)
+      let warning = try XCTUnwrap(session.recoveryStartOverWarning)
+      XCTAssertTrue(warning.contains("partitions"))
+      XCTAssertTrue(warning.contains("restart in macOS"))
+      XCTAssertEqual(environment.startOverCount, 0)
     }
 
     func testRecoveryLeavesTheHandoffOnlyForAnAvailableInstallOption() async {

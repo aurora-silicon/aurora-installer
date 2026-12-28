@@ -297,14 +297,16 @@ struct OnePageInstallerView: View {
   }
 
   private var installerPage: some View {
-    InstallerPage(
+    // Keep the inline buttons reachable below the warning in short windows.
+    let hasStartOverWarning = session.recoveryStartOverWarning != nil
+    return InstallerPage(
       header: InstallerPageHeader(
         device: device, channel: session.existingInstallationChannel ?? channel,
         existingInstallation: session.existingInstallationChannel != nil),
       step: flowStep, title: pageTitle,
       centersContent: pageContentAlignment == .center,
-      scrolls: isPartitions || isReview || isInstalling,
-      grows: isInstalling
+      scrolls: isPartitions || isReview || isInstalling || hasStartOverWarning,
+      grows: isInstalling || hasStartOverWarning
     ) {
       VStack(alignment: .leading, spacing: Space.l) { stage }
         .id(pageKey)
@@ -1049,7 +1051,11 @@ struct OnePageInstallerView: View {
       remedy: remedy.map(PlainLanguage.messageLines) ?? [],
       technical: technical
     ) {
-      if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
+      let showsCompletedSteps =
+        session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable
+      if let warning = session.recoveryStartOverWarning {
+        CautionCallout(text: warning).multilineTextAlignment(.leading)
+      } else if showsCompletedSteps {
         CautionCallout(
           text: session.canRemoveUnfinishedInstallation
             ? PlainLanguage.unfinishedCanBeRemoved
@@ -1058,6 +1064,8 @@ struct OnePageInstallerView: View {
               : "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
         )
         .multilineTextAlignment(.leading)
+      }
+      if showsCompletedSteps {
         InstallerDetailsButton(
           title: "Completed steps",
           text: ([headline, detail, technical ?? ""]

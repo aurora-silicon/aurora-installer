@@ -394,6 +394,12 @@
         && credentialSheet.context == nil
     }
 
+    /// Explain what stays on disk before opening the confirmation, even
+    /// when Try again is the primary action.
+    public var recoveryStartOverWarning: String? {
+      canStartOver && !allowsDiskManagement ? PlainLanguage.recoveryStartOverWarning : nil
+    }
+
     /// The unfinished installation may have left partitions that the installer
     /// can find again. Offered beside Try again too: Start over alone would
     /// leave them on the disk without a word.
