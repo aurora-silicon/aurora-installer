@@ -239,10 +239,50 @@ import Foundation
     precondition(file("aurora/secboot/owner") == Data("KEY_OWNER=owner\n".utf8))
     try StartupKeyFiles.remove(esp: esp)
     try StartupKeyFiles.remove(esp: esp)
+    // The startup security policy: absent unless configured, both words always written.
+    precondition(StartupSecurityPolicy.configured(measuredBoot: nil, enforce: nil) == nil)
+    let measured = StartupSecurityPolicy.configured(measuredBoot: true, enforce: nil)!
+    precondition(measured == StartupSecurityPolicy(measuredBoot: true, enforce: false))
+    let enforcing = StartupSecurityPolicy.configured(measuredBoot: nil, enforce: true)
+    precondition(enforcing == StartupSecurityPolicy(measuredBoot: false, enforce: true))
+    precondition(measured.receiptFields == ["measuredBoot": "on", "secureBootEnforce": "off"])
+    try StartupKeyFiles.write(measured, esp: esp, save: save)
+    let record = Data("MEASURED_BOOT=on\nENFORCE=off\n".utf8)
+    precondition(file(StartupKeyFiles.policyRecord) == record)
+    try StartupKeyFiles.verify(measured, esp: esp)
+    fails("a policy record where none is configured") {
+      try StartupKeyFiles.verifyNoPolicy(esp: esp)
+    }
+    fails("a policy record for another policy") {
+      try StartupKeyFiles.verify(
+        StartupSecurityPolicy(measuredBoot: false, enforce: false), esp: esp)
+    }
+    try StartupKeyFiles.removePolicy(esp: esp)
+    try StartupKeyFiles.removePolicy(esp: esp)
+    precondition(file(StartupKeyFiles.policyRecord) == nil)
+    fails("a missing policy record") { try StartupKeyFiles.verify(measured, esp: esp) }
+    try StartupKeyFiles.verifyNoPolicy(esp: esp)
+    try StartupKeyFiles.write(measured, esp: esp, save: save)
+    try StartupKeyFiles.remove(esp: esp)
     for path in [
       StartupKeyFiles.privateKey, StartupKeyFiles.publicKey, StartupKeyFiles.ownerRecord,
+      StartupKeyFiles.policyRecord,
     ] {
       precondition(file(path) == nil)
+    }
+    for path in [
+      StartupKeyFiles.privateKey, StartupKeyFiles.publicKey, StartupKeyFiles.ownerRecord,
+      StartupKeyFiles.policyRecord,
+    ] {
+      let directory = esp.appendingPathComponent(path)
+      let sentinel = directory.appendingPathComponent("unrelated")
+      try save(record, sentinel)
+      if path == StartupKeyFiles.policyRecord {
+        fails("a directory at the policy path") { try StartupKeyFiles.removePolicy(esp: esp) }
+      }
+      fails("a directory at " + path) { try StartupKeyFiles.remove(esp: esp) }
+      precondition(file(path + "/unrelated") == record)
+      try FileManager.default.removeItem(at: directory)
     }
     // An owner-key setup copies the standard object's configuration into the
     // secure-flavour object, whose block aura leaves unfilled (version 1, CRC 0).

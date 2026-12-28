@@ -135,10 +135,8 @@ fi
 grep -Fq "daemon plist is missing: /Library/LaunchDaemons/invalid.aurora.identity-probe.helper.plist" \
   "$test_tmp/postinstall.log" ||
   fail "postinstall takes the helper label from the identity shipped beside it" "$(cat "$test_tmp/postinstall.log")"
-grep -Fq '"$PKG_DIR/../identity.conf" "$scripts/identity.conf"' "$ROOT/Packaging/pkg/build-pkg.sh" ||
-  fail "build-pkg.sh ships identity.conf beside postinstall"
-grep -Fq -- '--scripts "$scripts"' "$ROOT/Packaging/pkg/build-pkg.sh" ||
-  fail "build-pkg.sh packages the staged scripts"
+grep -Fq '"$directory/identity.conf" "$work/scripts/identity.conf"' "$ROOT/Packaging/build-developer-pkg.sh" ||
+  fail "build-developer-pkg.sh ships identity.conf beside postinstall"
 
 mkdir -p "$test_tmp/tree/Packaging" "$test_tmp/tree/scripts"
 cp "$ROOT/scripts/make-release-descriptor" "$test_tmp/tree/scripts/"

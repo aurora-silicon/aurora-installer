@@ -44,7 +44,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 | Aurora Installer | The app, in both stages ("About Aurora Installer" in both) | Aurora Recovery, the installation service |
 | Aurora Silicon | The organisation: About, Legal, copyright only | |
 | Linux | Installs this app did not make ("Other Linux") | |
-| Fedora Remix, Arch Linux ARM, NixOS, Debian | Distro tiles and their VoiceOver labels, exactly (Ryan 11-30). Full names ("Aurora Fedora Remix") on the plan, Legal, logs and as the tile's VoiceOver value | "Aurora Alarm", "Aurora, based on Debian…" on tiles |
+| Fedora Remix, Arch Linux ARM, NixOS, Debian Testing | Distro tiles, "Also available" chips and their VoiceOver labels, exactly (Ryan 11-30; Debian Testing 12-16). Full names ("Aurora Fedora Remix") on the plan, Legal, logs and as the tile's VoiceOver value | "Aurora Alarm", "Aurora, based on Debian…" on tiles |
 | KDE Plasma, GNOME, Minimal | Desktop cards ("Minimal" / "Command line only") | "Minimal (shell)" |
 | the installer’s helper | The privileged helper, everywhere | installer helper, installation service, removal service |
 | startup software | Aura Stage 1 + Aura Stage 2 as the person sees them ("Update Startup Software…", "Installing startup software") | boot loader (user text), boot object, stage 1/2 |
@@ -61,7 +61,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 
 ## Menus (both stages)
 
-- Stage 1: Aurora Installer (About Aurora Installer, Quit) · Installation (Developer Mode ⌘D, Channel ▸, macOS Stub ▸ in Developer mode, Reset Aurora…, Update Startup Software…, Erase…) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
+- Stage 1: Aurora Installer (About Aurora Installer, Quit) · Installation (Developer Mode ⌘D, Channel ▸, Reset Aurora…, Update Startup Software…, Erase…) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
 - Stage 2: Aurora Installer (About Aurora Installer, Quit) · Edit · Utilities (Terminal, Create Recovery Account…, Remove macOS…) · Developer (developer stubs only: Aura Proxy at Startup, Aura Debug at Startup, checked items) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
 
 ## Rewrites (from the HIG audit copy table, plus Stage 2)
@@ -70,7 +70,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 |---|---|
 | Support for this Mac is experimental and may be untested. Please report bugs or successes on GitHub Issues. | Experimental on this Mac. Report Issues |
 | macOS stub 27.2 is not one this Mac's policy knows. Choose one of: macOS 13.5 (22G74). | This Mac can’t use the macOS 27.2 stub. It can use macOS 13.5. |
-| Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version. | Choose Recommended in Installation > macOS Stub. |
+| Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version. | Choose Qualified Default in Developer setup, or start the installer without --stub-version. |
 | Release channel (menu) | Channel |
 | The installation service is busy. The disk wasn't changed. Try again when it finishes. If it stays busy… | The installer’s helper is busy with another task. The disk wasn’t changed. |
 | Kept: Stage 1, the startup name and icon, and partition sizes. Replaced: the EFI boot files… | Erases all accounts and files in this installation. Its startup disk entry and size stay. |

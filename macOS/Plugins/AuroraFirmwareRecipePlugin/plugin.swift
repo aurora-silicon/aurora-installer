@@ -41,6 +41,9 @@ struct AuroraFirmwareRecipePlugin: BuildToolPlugin {
         "radio-firmware", "radio-firmware", "EmbeddedRadioFirmwareRecipes", "Wi-Fi firmware"),
       try list(
         "isp-ane", "isp-ane", "EmbeddedISPANERecipes", "camera ANE"),
+      try list(
+        "display-calibration", "display-calibration", "EmbeddedDisplayCalibrationRecipes",
+        "display calibration"),
     ]
   }
 }

@@ -420,6 +420,91 @@
       XCTAssertEqual(edge.checkedDevices, [])
     }
 
+    func testANewInstallDefaultsToBetaWhereBetaAdmitsThisMac() async throws {
+      // Beta wins over a family-qualified Edge and over Nightly; Edge is then
+      // not even read for the default.
+      let configuration = try Self.bundledConfiguration()
+      for edgeAnswer in [Self.proven, EdgeCatalogCheck(availability: .notPublished)] {
+        let preference = ReleaseChannelPreference(
+          store: ReleaseChannelPreference.Store(), deviceIdentifier: "apple,j616s")
+        let edge = EdgeAnswers([edgeAnswer])
+        let channel = await preference.resolve(
+          configuration: configuration, profileID: "fedora-kde", checkEdge: edge.check,
+          checkBeta: { _ in .available })
+        XCTAssertEqual(channel, .rc)
+        XCTAssertEqual(
+          preference.resolve(configuration: configuration, profileID: "fedora-kde"), .rc)
+        XCTAssertEqual(edge.checkedDevices, [])
+      }
+      XCTAssertEqual(
+        ReleaseChannelPreference.launchDefault(
+          descriptorDefault: .testing, edge: Self.proven, beta: .available), .rc)
+    }
+
+    func testWithoutBetaForThisMacTheEdgeAndNightlyRulesApply() async throws {
+      let configuration = try Self.bundledConfiguration()
+      let absent: [ReleaseChannelAvailability] = [
+        .noRelease, .notPublished, .modelUnavailable(supportedDeviceIdentifiers: ["apple,j700"]),
+        .checkFailed(.network), .checkFailed(.verification),
+      ]
+      for beta in absent {
+        for (edgeAnswer, expected) in [
+          (Self.proven, ReleaseChannel.edge),
+          (EdgeCatalogCheck(availability: .noRelease), .testing),
+        ] {
+          let preference = ReleaseChannelPreference(
+            store: ReleaseChannelPreference.Store(), deviceIdentifier: "apple,j313")
+          let channel = await preference.resolve(
+            configuration: configuration, profileID: "fedora-kde",
+            checkEdge: EdgeAnswers([edgeAnswer]).check, checkBeta: { _ in beta })
+          XCTAssertEqual(channel, expected, "\(beta)")
+        }
+      }
+    }
+
+    func testAnExplicitPickAndAnExistingInstallationOutrankBeta() async throws {
+      let configuration = try Self.bundledConfiguration()
+      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j616s")
+      preference.select(.testing)
+      let picked = await preference.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([Self.proven]).check, checkBeta: { _ in .available })
+      XCTAssertEqual(picked, .testing)
+
+      let fresh = ReleaseChannelPreference(
+        store: ReleaseChannelPreference.Store(), deviceIdentifier: "apple,j616s")
+      _ = await fresh.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([]).check, checkBeta: { _ in .available })
+      XCTAssertEqual(
+        fresh.resolve(
+          configuration: configuration, existingInstallationChannel: .testing), .testing)
+      XCTAssertEqual(
+        fresh.resolve(
+          configuration: configuration, existingInstallationChannel: .edge), .edge)
+    }
+
+    @MainActor
+    func testCheckingAgainMovesADefaultFromAFailedBetaCheckToBeta() async throws {
+      let configuration = try Self.bundledConfiguration()
+      let preference = ReleaseChannelPreference(store: store, deviceIdentifier: "apple,j616s")
+      let first = await preference.resolve(
+        configuration: configuration, profileID: "fedora-kde",
+        checkEdge: EdgeAnswers([EdgeCatalogCheck(availability: .noRelease)]).check,
+        checkBeta: { _ in .checkFailed(.network) })
+      XCTAssertEqual(first, .testing)
+      let again = await preference.checkAgain(
+        profileID: "fedora-kde", read: { EdgeCatalogCheck(availability: .noRelease) },
+        beta: { .available }, isCurrent: { true })
+      XCTAssertEqual(again, .rc)
+      // A verified Beta decision holds for the rest of this launch.
+      let later = await preference.checkAgain(
+        profileID: "fedora-kde", read: { Self.proven }, beta: { .noRelease }, isCurrent: { true })
+      XCTAssertNil(later)
+      XCTAssertEqual(
+        preference.resolve(configuration: configuration, profileID: "fedora-kde"), .rc)
+    }
+
     /// Edge's catalog admits this Mac and lists it as family-qualified.
     private static let proven = EdgeCatalogCheck(availability: .available, qualifiesThisMac: true)
 

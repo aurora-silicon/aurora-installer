@@ -18,8 +18,8 @@ The generated `Aurora Installer.app` contains:
 - the SwiftUI application in `Contents/MacOS`;
 - the separately signed auxiliary decoder in `Contents/Helpers`, under its own fixed identifier;
 - the root helper in `Contents/Library/LaunchServices`, named by its label, with its Info.plist (carrying the build number it reports and the app it accepts) and, for builds with a real signing identity, its launchd job linked into `__TEXT` sections;
-- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity;
-- the launch-daemon property list the fallback installer package derives its system daemon from, in `Contents/Library/LaunchDaemons`, pointing at the same helper; every package installs a copy of that helper in `/Library/PrivilegedHelperTools` and points its system daemon there, never into `/Applications`;
+- the helper's declaration (`SMPrivilegedExecutables`, naming the requirement its copy must meet) in the app's Info.plist, for builds with a real signing identity; signed builds never bundle `Contents/Library/LaunchDaemons`, so macOS shows no "Background Items Added" notification;
+- for ad-hoc local developer builds only, a launch-daemon property list in `Contents/Library/LaunchDaemons` that `build-developer-pkg.sh` derives its unsigned test daemon from (always installing its helper copy in `/Library/PrivilegedHelperTools`, never pointing into `/Applications`);
 - the immutable release descriptor and Ed25519 trust root in
   `Contents/Resources/Release`;
 - the native Recovery template in `Contents/Resources/RecoveryTemplate`.
@@ -35,6 +35,20 @@ also authenticates each XPC client before accepting a request. A release
 descriptor whose helper identity does not match the compiled product is rejected.
 
 ## Build
+
+The checked-in `Release/` directory alone produces a bundle for structural checks. Its missing distribution profiles leave every release channel disabled. An ad-hoc app also needs the developer package to install its privileged helper before it can install a system or update the bootloader.
+
+For a local developer installation, run these commands from `macOS/` with a verified [distribution checkout](../Release/README.md) and a fresh output directory.
+
+```sh
+python3 scripts/prepare-distribution-release.py \
+  --profiles /path/to/aurora-distributions/site/installer/Profiles \
+  --output ./release-inputs --sealed
+AURORA_DEVELOPER_BUILD=1 Packaging/build-app.sh ./release-inputs ./test_build
+Packaging/build-developer-pkg.sh "./test_build/Aurora Installer.app" ./test_build/Aurora-Installer-Dev.pkg
+```
+
+Install the resulting local package and open Aurora Installer from Applications. For normal use, download the signed app from [the installer releases](https://github.com/aurora-silicon/aurora-installer/releases).
 
 Provide a directory containing the production-owned `release.json` and the exact
 32-byte `trust-root.ed25519.pub` named by that descriptor:

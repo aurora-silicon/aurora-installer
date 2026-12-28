@@ -27,6 +27,8 @@ zip_path=$2
   || fail "application must be named $INSTALLER_APP_NAME.app"
 [[ $zip_path == /*.zip && ! -e $zip_path && ! -L $zip_path ]] \
   || fail "output must be a new absolute .zip path"
+[[ ! -e "$app_path/Contents/Library/LaunchDaemons" && ! -L "$app_path/Contents/Library/LaunchDaemons" ]] \
+  || fail "download app must not bundle Contents/Library/LaunchDaemons"
 
 if [[ ${AURORA_DOWNLOAD_ZIP_UNSTAPLED:-0} != "1" ]]; then
   xcrun stapler validate "$app_path" >/dev/null \

@@ -70,6 +70,19 @@ class EspMountOptionsTest(unittest.TestCase):
         self.assertEqual((str(path), mounted), (self.mountpoint, self.mountpoint))
         self.assertLessEqual(PRIVATE, mount_options(self.mount_call(calls)))
 
+    def test_find_esp_prefers_the_aurora_property(self):
+        # asahi,efi-system-partition is the LEGACY-ASAHI(2027-02-28) fallback.
+        dt, run, calls = unmounted_esp(self.tmp)
+        uuid = "11111111-2222-4333-8444-555555555555"
+        (self.tmp / "dev" / "nvme0n1p5").write_bytes(b"")
+        os.symlink("../../nvme0n1p5", self.tmp / "dev/disk/by-partuuid" / uuid)
+        for value, node in ((uuid, "nvme0n1p5"), ("not-a-uuid", "nvme0n1p4")):
+            with self.subTest(value=value), mock.patch.object(awf, "MOUNTPOINT", self.mountpoint):
+                calls.clear()
+                (dt / "chosen/aurora,efi-system-partition").write_bytes(value.encode() + b"\0")
+                awf.find_esp(run=run, dt=dt, root=str(self.tmp))
+                self.assertEqual(os.path.basename(self.mount_call(calls)[-2]), node)
+
     def test_find_esp_fallback_accepts_aurora_and_legacy_m1n1_dirs(self):
         for rel in ("boot/efi/aurora", "boot/aurora", "boot/efi/m1n1"):
             with self.subTest(rel=rel):
@@ -88,6 +101,49 @@ class EspMountOptionsTest(unittest.TestCase):
         with self.assertRaisesRegex(awf.Refused, "no aurora or m1n1 directory"):
             awf.find_esp(run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError(a)),
                          dt=empty_root / "no-dt", root=str(empty_root))
+
+
+class TransientEspMountTest(unittest.TestCase):
+    """update-aura's /run/.system-efi is mounted for one operation; reusing it
+    keeps it busy and its owner's umount fails (aurora-stage2-commit exit 32
+    on a first boot). The tool mounts its own instead."""
+
+    def test_transient_update_aura_mount_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dt, _, _ = unmounted_esp(tmp)
+            mountpoint = str(tmp / "mnt")
+            calls = []
+
+            def run(args, capture_output=True):
+                calls.append(args)
+                if args[0] == "findmnt":
+                    return subprocess.CompletedProcess(
+                        args, 0, b"/run/.system-efi rw,relatime,fmask=0022,dmask=0022\n", b"")
+                if args[0] == "mount":
+                    return subprocess.CompletedProcess(args, 0, b"", b"")
+                raise AssertionError(args)
+
+            with mock.patch.object(awf, "MOUNTPOINT", mountpoint):
+                path, mounted = awf.find_esp(run=run, dt=dt, root=str(tmp))
+            self.assertEqual((str(path), mounted), (mountpoint, mountpoint))
+            mounts = [c for c in calls if c[0] == "mount"]
+            self.assertEqual(len(mounts), 1, calls)
+            self.assertLessEqual(PRIVATE, mount_options(mounts[0]))
+
+    def test_a_persistent_mount_next_to_the_transient_one_is_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dt, _, _ = unmounted_esp(tmp)
+
+            def run(args, capture_output=True):
+                if args[0] == "findmnt":
+                    return subprocess.CompletedProcess(
+                        args, 0, b"/run/.system-efi rw,fmask=0177\n/boot/efi rw,fmask=0177\n", b"")
+                raise AssertionError(args)
+
+            path, mounted = awf.find_esp(run=run, dt=dt, root=str(tmp))
+            self.assertEqual((str(path), mounted), ("/boot/efi", None))
 
 
 def mounted_esp(tmp, options):
