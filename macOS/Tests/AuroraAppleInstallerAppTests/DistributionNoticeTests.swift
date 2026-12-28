@@ -53,8 +53,10 @@
         XCTAssertNotNil(manifest[screenshot]?["attribution"], screenshot)
       }
       let credits = TrademarkNotice.credits.string
-      XCTAssertTrue(credits.contains("KDE Plasma screenshot by the KDE Community, CC BY 4.0"))
-      XCTAssertTrue(credits.contains("GNOME screenshot by the GNOME Project, CC BY-SA 4.0"))
+      XCTAssertTrue(
+        credits.contains(
+          "KDE Plasma and GNOME desktop screenshots captured by Aurora Silicon on Fedora"))
+      XCTAssertTrue(credits.contains("default wallpaper by the Fedora Design Team, CC BY-SA 4.0"))
       let brand = try FileManager.default.contentsOfDirectory(
         atPath: resources.appendingPathComponent("BrandSources").path)
       XCTAssertEqual(brand, ["manifest.json"])

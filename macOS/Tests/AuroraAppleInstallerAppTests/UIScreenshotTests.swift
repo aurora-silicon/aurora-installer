@@ -71,6 +71,25 @@
           })
       }
 
+      if !Self.isSingleTargetFlavour {
+        for (label, list) in [
+          ("4", ChooserPreviewFixtures.fourEntries),
+          ("9", ChooserPreviewFixtures.nineEntries),
+          ("12", ChooserPreviewFixtures.twelveEntries),
+        ] {
+          screens.append(
+            Screen(name: "chooser-\(label)-entries") { _ in
+              AnyView(
+                Self.window(developerMode: false) {
+                  AuroraWelcomeView(
+                    selection: .constant(AuroraInstallationSelection()), device: .simulation,
+                    channel: InstallerSimulationEnvironment.launchChannel,
+                    distributions: list, onContinue: {})
+                })
+            })
+        }
+      }
+
       // A flavour that offers one target (Omarchy) never shows a list of
       // distributions, in Developer mode too: its per-distribution chooser
       // shots and the preview chooser fixture are listed as skipped.
