@@ -123,9 +123,11 @@ enum DistributionChooserLayout {
   /// Active layout preset. Swap `.rows` and `.sideBySide` here.
   static let style: DistributionChooserStyle = .rows
 
-  static let minPaneHeight: CGFloat = 240
+  static let minPaneHeight: CGFloat = 120
   static let minRightWidth: CGFloat = 340
-  static let backLinkReserve: CGFloat = 32
+  /// Room inside the desktop scroll view so `SelectionCardChrome`'s 3 pt
+  /// keyboard focus ring is never clipped on any edge.
+  static let desktopFocusRingPadding: CGFloat = 4
   static let coordinateSpace = "distribution-chooser"
 
   /// The hero card's height range (only for flavours configuring a featured
@@ -306,6 +308,9 @@ struct AuroraWelcomeView: View {
 
   /// The full list instead of the hero card.
   @State private var showsAll = false
+  /// True when the distribution list is scrolled to its bottom row (hides the
+  /// bottom scroll-cue fade so it never covers the last item).
+  @State private var distributionListAtBottom = false
   /// The Arch Linux ARM egg's toast and its click count.
   @State private var egg: String?
   @State private var archTaps = RepeatTapCounter(
@@ -525,45 +530,45 @@ struct AuroraWelcomeView: View {
   // MARK: F1 two-pane chooser
 
   private var splitChooser: some View {
-    GeometryReader { geometry in
-      let totalWidth = geometry.size.width
-      let totalHeight = geometry.size.height
-      let backReserve: CGFloat = featured != nil ? Layout.backLinkReserve : 0
-      let listWidth = Layout.listWidth(for: totalWidth, style: style)
-      let rightWidth = max(Layout.minRightWidth, totalWidth - listWidth - style.paneSpacing)
-      // Reserve space for the section headings above both panes.
-      let headingHeight: CGFloat = 15 + style.headingSpacing
-      let paneHeight = max(Layout.minPaneHeight, totalHeight - headingHeight - backReserve)
+    VStack(alignment: .leading, spacing: Space.s) {
+      GeometryReader { geometry in
+        let totalWidth = geometry.size.width
+        let listWidth = Layout.listWidth(for: totalWidth, style: style)
+        let rightWidth = max(Layout.minRightWidth, totalWidth - listWidth - style.paneSpacing)
 
-      VStack(alignment: .leading, spacing: Space.s) {
-        HStack(alignment: .top, spacing: style.paneSpacing) {
-          VStack(alignment: .leading, spacing: style.headingSpacing) {
+        VStack(alignment: .leading, spacing: style.headingSpacing) {
+          HStack(alignment: .firstTextBaseline, spacing: style.paneSpacing) {
             SectionLabel(text: "Distribution")
+              .frame(width: listWidth, alignment: .leading)
               .chooserFrame("heading-distribution", to: onLayoutFrame)
-            distributionList(width: listWidth, height: paneHeight)
-          }
-          .frame(width: listWidth, alignment: .topLeading)
-
-          VStack(alignment: .leading, spacing: style.headingSpacing) {
             SectionLabel(text: "Desktop")
+              .frame(width: rightWidth, alignment: .leading)
               .chooserFrame("heading-desktop", to: onLayoutFrame)
-            desktopPane(width: rightWidth, height: paneHeight)
           }
-          .frame(width: rightWidth, alignment: .topLeading)
+
+          GeometryReader { panes in
+            let paneHeight = max(Layout.minPaneHeight, panes.size.height)
+            HStack(alignment: .top, spacing: style.paneSpacing) {
+              distributionList(width: listWidth, height: paneHeight)
+              desktopPane(width: rightWidth, height: paneHeight)
+            }
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(width: totalWidth, alignment: .topLeading)
         .chooserFrame("choices", to: onLayoutFrame)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-        if let featured {
-          Button {
-            select(featured)
-            showsAll = false
-          } label: {
-            Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
-          }
-          .buttonStyle(SubtleBackLinkStyle())
-          .keyboardShortcut(.cancelAction)
+      if let featured {
+        Button {
+          select(featured)
+          showsAll = false
+        } label: {
+          Label("Back to \(featured.shortTitle)", systemImage: "arrow.left")
         }
+        .buttonStyle(SubtleBackLinkStyle())
+        .keyboardShortcut(.cancelAction)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -608,6 +613,19 @@ struct AuroraWelcomeView: View {
       }
       .scrollBounceBehavior(.basedOnSize)
       .scrollIndicators(.automatic)
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        let maxOffset = max(0, geometry.contentSize.height - geometry.visibleRect.height)
+        return maxOffset <= 1 || geometry.contentOffset.y >= maxOffset - 4
+      } action: { _, atBottom in
+        distributionListAtBottom = atBottom
+      }
+      .onAppear {
+        if let selectedIndex = distributions.firstIndex(where: {
+          $0.distribution == selection.distribution
+        }) {
+          scrollProxy.scrollTo(selectedIndex, anchor: .center)
+        }
+      }
       .onMoveCommand { direction in
         let step =
           switch direction {
@@ -631,7 +649,7 @@ struct AuroraWelcomeView: View {
     .frame(width: width, height: height, alignment: .topLeading)
     .background(flavour.palette.surface.color, in: shape)
     .overlay(alignment: .bottom) {
-      if overflows {
+      if overflows, !distributionListAtBottom {
         LinearGradient(
           colors: [.clear, flavour.palette.surface.color.opacity(0.92)],
           startPoint: .top, endPoint: .bottom
@@ -762,7 +780,11 @@ struct AuroraWelcomeView: View {
   private func desktopRows(
     desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
   ) -> some View {
-    let heights = Layout.desktopRowHeights(desktops: desktops, paneHeight: height, style: style)
+    let inset = Layout.desktopFocusRingPadding
+    let innerWidth = max(200, width - 2 * inset)
+    let innerHeight = max(0, height - 2 * inset)
+    let heights = Layout.desktopRowHeights(
+      desktops: desktops, paneHeight: innerHeight, style: style)
     let hasGraphical = desktops.contains { $0.illustration != .shell }
     let singleDesktop = desktops.count == 1
     let sharedGraphicalHeight =
@@ -770,7 +792,7 @@ struct AuroraWelcomeView: View {
       .first { desktops[$0].illustration != .shell }
       .map { heights[$0] } ?? heights.first ?? style.desktopMinRowHeight
     let sharedPictureWidth = Layout.desktopPictureFrameSize(
-      rowHeight: sharedGraphicalHeight, cardWidth: width, isSlim: false, style: style
+      rowHeight: sharedGraphicalHeight, cardWidth: innerWidth, isSlim: false, style: style
     ).width
 
     return ScrollView(.vertical) {
@@ -781,7 +803,7 @@ struct AuroraWelcomeView: View {
           let pictureSize: CGSize =
             isSlim
             ? Layout.desktopPictureFrameSize(
-              rowHeight: rowHeight, cardWidth: width, isSlim: true, style: style)
+              rowHeight: rowHeight, cardWidth: innerWidth, isSlim: true, style: style)
             : CGSize(
               width: sharedPictureWidth,
               height: max(48, rowHeight - 2 * style.desktopCardPadding))
@@ -790,6 +812,7 @@ struct AuroraWelcomeView: View {
             rowHeight: rowHeight, pictureSize: pictureSize, isSlim: isSlim)
         }
       }
+      .padding(inset)
       .frame(width: width, alignment: .topLeading)
     }
     .scrollBounceBehavior(.basedOnSize)
@@ -816,24 +839,30 @@ struct AuroraWelcomeView: View {
   private func desktopSideBySide(
     desktops: [DesktopDescriptor], width: CGFloat, height: CGFloat
   ) -> some View {
+    let inset = Layout.desktopFocusRingPadding
+    let innerWidth = max(200, width - 2 * inset)
+    let innerHeight = max(0, height - 2 * inset)
     let graphical = desktops.filter { $0.illustration != .shell }
     let shells = desktops.filter { $0.illustration == .shell }
     let shellCount = shells.count
     let shellHeight: CGFloat =
       shellCount > 0
-      ? min(style.slimShellMaxHeight, max(style.slimShellMinHeight, (height * 0.19).rounded(.down)))
+      ? min(
+        style.slimShellMaxHeight,
+        max(style.slimShellMinHeight, (innerHeight * 0.19).rounded(.down)))
       : 0
     let verticalGaps = style.desktopRowSpacing * CGFloat(shellCount)
     let topHeight = max(
-      style.desktopMinRowHeight, height - CGFloat(shellCount) * shellHeight - verticalGaps)
+      style.desktopMinRowHeight, innerHeight - CGFloat(shellCount) * shellHeight - verticalGaps)
     let columnSpacing = style.desktopRowSpacing
     let columnWidth =
-      ((width - columnSpacing * CGFloat(max(graphical.count - 1, 0))) / CGFloat(graphical.count))
+      ((innerWidth - columnSpacing * CGFloat(max(graphical.count - 1, 0)))
+      / CGFloat(graphical.count))
       .rounded(.down)
-    let innerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
+    let cardInnerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
     let maxPictureHeight = max(48, topHeight - 2 * style.desktopCardPadding - 52)
     let pictureWidth = min(
-      innerWidth, (maxPictureHeight * style.desktopFrameAspectRatio).rounded(.down))
+      cardInnerWidth, (maxPictureHeight * style.desktopFrameAspectRatio).rounded(.down))
     let pictureHeight = min(
       maxPictureHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
 
@@ -885,16 +914,17 @@ struct AuroraWelcomeView: View {
             .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
           }
         }
-        .frame(width: width, alignment: .topLeading)
+        .frame(width: innerWidth, alignment: .topLeading)
 
         ForEach(shells) { desktop in
           let pictureSize = Layout.desktopPictureFrameSize(
-            rowHeight: shellHeight, cardWidth: width, isSlim: true, style: style)
+            rowHeight: shellHeight, cardWidth: innerWidth, isSlim: true, style: style)
           desktopRowCard(
             desktop: desktop, isSelected: selection.desktop == desktop.desktop,
             rowHeight: shellHeight, pictureSize: pictureSize, isSlim: true)
         }
       }
+      .padding(inset)
       .frame(width: width, alignment: .topLeading)
     }
     .scrollBounceBehavior(.basedOnSize)

@@ -206,11 +206,24 @@
             flavour: .aurora, style: preset)
           defer { hosted.window.close() }
           let footer = try XCTUnwrap(hosted.frames["page-footer"])
+          let desktopList = try XCTUnwrap(hosted.frames["desktop-list"])
           let kde = try XCTUnwrap(hosted.frames["desktop-kde"])
           let gnome = try XCTUnwrap(hosted.frames["desktop-gnome"])
           let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
           XCTAssertLessThanOrEqual(minimal.maxY, footer.minY + 0.5, "\(preset) at \(size)")
           XCTAssertLessThan(minimal.height, kde.height, "shell row is slim in \(preset) at \(size)")
+          // Every desktop card sits inset by at least 3 pt inside the scroll
+          // view so its 3 pt keyboard focus ring is never clipped on any edge.
+          for card in [kde, gnome, minimal] {
+            XCTAssertGreaterThanOrEqual(
+              card.minX - desktopList.minX, 3.0, "leading focus ring room in \(preset) at \(size)")
+            XCTAssertGreaterThanOrEqual(
+              desktopList.maxX - card.maxX, 3.0, "trailing focus ring room in \(preset) at \(size)")
+            XCTAssertGreaterThanOrEqual(
+              card.minY - desktopList.minY, 3.0, "top focus ring room in \(preset) at \(size)")
+            XCTAssertGreaterThanOrEqual(
+              desktopList.maxY - card.maxY, 3.0, "bottom focus ring room in \(preset) at \(size)")
+          }
           if preset.desktopLayout == .sideBySide {
             XCTAssertEqual(kde.minY, gnome.minY, accuracy: 1.0, "KDE and GNOME side by side")
             XCTAssertGreaterThan(minimal.minY, kde.maxY, "shell row below side-by-side desktops")
