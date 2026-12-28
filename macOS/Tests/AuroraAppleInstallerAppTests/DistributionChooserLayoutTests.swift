@@ -261,7 +261,8 @@
       let twelveList = try XCTUnwrap(twelve.frames["distribution-list"])
       let twelveFirst = try XCTUnwrap(twelve.frames["tile-0"])
       let twelveLast = try XCTUnwrap(twelve.frames["tile-11"])
-      XCTAssertEqual(twelveFirst.height, Layout.style.listMinRowHeight, accuracy: 1.0)
+      XCTAssertGreaterThanOrEqual(twelveFirst.height, Layout.style.listMinRowHeight - 0.5)
+      XCTAssertLessThanOrEqual(twelveFirst.height, Layout.style.listMinRowHeight + 7.0)
       XCTAssertGreaterThan(twelveLast.maxY, twelveList.maxY, "12 entries overflow and scroll")
       let rows = try (0..<12).map { try XCTUnwrap(twelve.frames["tile-\($0)"]) }
       let hasPartlyVisibleRow = rows.contains {

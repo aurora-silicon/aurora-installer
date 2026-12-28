@@ -148,8 +148,9 @@ enum DistributionChooserLayout {
   }
 
   /// Divides the available list height evenly across `count` entries so 4–6
-  /// entries fill the list with big logos, then clamps to `listMinRowHeight`
-  /// so longer lists scroll with a partly visible row at the bottom.
+  /// entries fill the list with big logos, then clamps near `listMinRowHeight`
+  /// when scrolling and picks a row height in `[min, min + 6]` whose bottom
+  /// row peeks partly into view so scrollability is visible at every size.
   static func distributionRowHeight(
     count: Int, paneHeight: CGFloat, style: DistributionChooserStyle = style
   ) -> CGFloat {
@@ -157,7 +158,25 @@ enum DistributionChooserLayout {
     let innerHeight = max(0, paneHeight - 2 * style.listInset)
     let totalSpacing = style.listRowSpacing * CGFloat(max(count - 1, 0))
     let natural = ((innerHeight - totalSpacing) / CGFloat(count)).rounded(.down)
-    return min(style.listMaxRowHeight, max(style.listMinRowHeight, natural))
+    if natural >= style.listMinRowHeight {
+      return min(style.listMaxRowHeight, natural)
+    }
+    var bestHeight = style.listMinRowHeight
+    var bestDistance = CGFloat.greatestFiniteMagnitude
+    for delta in stride(from: CGFloat(0), through: 6, by: 1) {
+      let candidate = style.listMinRowHeight + delta
+      let strideHeight = candidate + style.listRowSpacing
+      guard strideHeight > 0 else { continue }
+      let visibleRows = (innerHeight + style.listRowSpacing) / strideHeight
+      let fraction = visibleRows - floor(visibleRows)
+      // Keep the bottom peeking row clearly cut (target ~0.45 of a row).
+      let distance = abs(fraction - 0.45)
+      if distance < bestDistance {
+        bestDistance = distance
+        bestHeight = candidate
+      }
+    }
+    return bestHeight
   }
 
   static func distributionLogoSize(
