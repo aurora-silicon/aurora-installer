@@ -58,6 +58,10 @@ Before any change, Recovery checks the object's layout, rejecting any non-empty 
 
 Setup's Startup Security Keys… choice decides which Ed25519 keys Stage 1 accepts for Stage 2: Aurora-managed (the default), My own key, or Both. A Stage 1 can hold keys only when aura built it with signature checks, which adds the `AURORA-S1-KEY01` key block. The common object (`macho/aura-boot.macho`) has none, so for My own key and Both Recovery enrolls the secure-flavour object `macho/aura-secure-boot.macho` instead. It copies the common object's configuration (startup partition, Stage 2 path) into it, fills the keys and enrolls it as it would the common one. The native installer puts that object in the payload from the distribution's `esp/aurora/stage1-secure.macho`; a distribution that doesn't ship one offers only Aurora-managed, and the other two choices are shown disabled. Setup writes the owner key to `aurora/secboot/` on the startup partition and Linux's `aurora-secboot-adopt.service` moves it into the encrypted root at first boot. The keys are checked and recorded, not enforced. Update Boot Loader enrolls the same object kind with the recorded keys.
 
+## Startup security policy
+
+Setup writes `aurora/secboot/policy` on the startup partition when `install-config.json` sets `measuredBoot` or `secureBootEnforce` (both optional booleans): one line `MEASURED_BOOT=on|off` and one line `ENFORCE=on|off`. The setup receipt records the same choice as `measuredBoot` and `secureBootEnforce` (`on` or `off`). Linux's first boot reads the file in every distribution. A missing file means measured boot and enforcing are both off, so a setup that sets neither key removes any earlier file and behaves as before. Measured boot and attestation never stop a Mac from starting. Enforcing is an explicit opt-in that this build refuses before any startup change, because the Stage 1 key block is still written check-only.
+
 ## Updating Stage 1
 
 An existing installation can get a newer Stage 1 without being erased: M1 to M3 the unpadded Mach-O object (also for installations an earlier installer enrolled raw), M4 and later the padded one, including installations an earlier installer enrolled unpadded and loading `m1n1/boot.bin`. Stage 2 on the ESP is left to the distributions, and Linux and its partitions are not touched.
@@ -86,9 +90,23 @@ bless --setBoot --mount "<previous default's mount point>"
 
 On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, the running 1TR belongs to another volume: with the stub still selected, shut down completely and hold the power button until Startup Options appears, then choose Options. That 1TR is the default's, which is now the stub. Select the previous default again once enrollment ends.
 
-## Removing macOS
+## Checking Recovery metadata
 
-`aura remove-macos [--dry-run]`, or Utilities → Remove macOS… in the app, deletes the Mac's macOS container so Aurora can use the whole disk ([design](../docs/whole-disk.md)). Both run the same checks and deletion; the app's confirmation has Cancel as its default button. Without a finalized recovery account the removal stops first and, when no account was started, the app offers Create Recovery Account…. It runs only in this installation's paired Recovery and only when the recovery account is finalized, is an APFS volume owner of the startup container now, and its password verifies at the prompt: with macOS gone, that account is the only owner who can change this installation's startup security. It also requires this installation as the default startup disk and Find My off. `MacOSRemoval` plans from one reading of the disk (Apple's iSC first and System Recovery last, this installation found by its System volume and group, exactly one container with a full macOS), the dry run prints that plan, and the deletion asks for the phrase `remove macos and all its data`, reads the disk again, runs `diskutil apfs deleteContainer`, verifies that every other partition is unchanged and leaves `aurora/whole-disk/removed.json` on the ESP for Linux (`aurora-whole-disk claim`). `Tests/MacOSRemovalCheck.swift` covers the planner and its refusals; no deletion has run on a Mac yet.
+**Keep macOS.** Removing it can lock you out of Recovery. Both removal paths remain disabled pending [installer issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423). See the [whole-disk design](../docs/whole-disk.md) for background.
+
+Use only an existing launcher on the intended startup volume with a Recovery build known to include this command. In that installation’s paired 1TR Terminal, substitute the actual mounted volume name in the following command. If the launcher is missing, the volume is unmounted or the build is uncertain, stop. Do not launch the installer just to add `aura` to your PATH. Installing its launcher can remount the System volume writable.
+
+```sh
+'/Volumes/<Aurora startup volume>/aura' recovery-status
+```
+
+The command reports whether the finalized System and Data account records agree, whether that System account is listed as a local APFS owner, whether the Data and Preboot disk tokens match, and which FileVault recovery record types appear on the installation’s Data volume. Each observation is independent. The command never requests credentials, prints identifiers or token values, enrolls a key, mounts or unlocks a volume, or changes the disk or boot policy.
+
+An unavailable observation means the relevant input could not be checked. For example, an unmounted Preboot volume prevents a token comparison. Leave the volumes and settings alone. Record separately whether Apple requested an account password or opened Utilities automatically. Even a complete set of observations cannot prove that a key works or that Recovery would remain usable after removal.
+
+## Restore image key and member ranges
+
+A restore image keeps its Recovery and OS images as Apple Encrypted Archives. Each archive's metadata names its private key at Apple's FCS key service (`com.apple.wkms.fcs-key-url`) and carries the archive key wrapped for it with HPKE (`com.apple.wkms.fcs-response`). `RestoreImageKey` opens it with what Recovery already links (RFC 9180 base mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM); P-256 ECDH is `RestoreImageKeyAgreement.swift`, HMAC-SHA256 and AES-256 come from CommonCrypto, and the release key must carry its public key. `aurora-restore-key` (`Tools/RestoreImageKeyTool.swift`) prints an archive's key URL, writes the 32-byte key that `aea decrypt -key` takes to a new 0600 file only after the root header authenticates, and finds a stored member's offset, size and CRC-32 with range reads from a local file or `https://updates.cdn-apple.com/` (strong ETag, exact 206, no redirects). `RestoreImageDirectory` lists every member and `RestoreImageStubPlan` selects the same stub files and paths as the main installer for this Mac's build, refusing update archives. `RestoreImageStubFiles` streams those files into the startup container's System, Preboot and Recovery volumes in private files, checks member length/CRC and written size/SHA-256, decodes Apple Encrypted Archive Recovery images (compressed as decmpfs type 12 on macOS), and adopts identical files on a rerun. `Tests/Linux/run.sh` runs these checks on Linux; `test-all.sh` runs them on macOS with the CryptoKit comparison and libcompression.
 
 ## Code window
 
@@ -108,6 +126,10 @@ The kernel reserves the window, so its 128 MiB isn't available to the rest of Li
 xcrun swiftc Sources/Account/AuraStage1.swift Tools/ExecuteWindowTool.swift -o aura-execute-window
 ./aura-execute-window macho/aura-boot.macho
 ```
+
+## Timing log
+
+Recovery records where its step spends time, in the macOS installer's `performance: phase=<name> wall_ns=<ns> completed=<bool>` form: how long recoveryOS ran before the app started (`event=launch since_boot_s=`), the launch checks, the wait for Install, each setup phase (`environment_check`, `owner_check`, `verify_files`, `expand_stage1`, `kmutil_inspect`, `stage_stage1`, `authorize_policy`, `install_bundle`, `verify_bundle`, `enroll_kmutil`, `finalize`), the wait for Restart and the restart request. The lines go into the Installer Log at debug level, into `Aurora/Recovery/State/timing.log` on the stub, and into `aurora/logs/recovery-timing.log` on the startup partition, which Linux can read without APFS. They hold phase names, durations and UTC times only, never command output, names or identifiers. The file keeps earlier sessions up to 64 KiB. Saving is best effort and never stops setup.
 
 ## Validation and limits
 

@@ -37,6 +37,8 @@
         URLError(.notConnectedToInternet),
         InstallerReleaseConfigurationError.catalogUnreachable(
           URLError.notConnectedToInternet.rawValue),
+        InstallerReleaseConfigurationError.catalogCertificateDateInvalid(
+          URLError.serverCertificateHasBadDate.rawValue),
         InstallerReleaseConfigurationError.unexpectedHTTPStatus(404),
         InstallerReleaseConfigurationError.unexpectedHTTPStatus(503),
       ]

@@ -75,6 +75,7 @@
     var onSessionAvailable: ((InstallerSession) -> Void)? = nil
     var onRemoveLinux: () -> Void = {}
     var onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void = { _ in }
+    var onChooseSystem: (() -> Void)? = nil
 
     var body: some View {
       Group {
@@ -90,7 +91,8 @@
               onSessionAvailable?($0)
             },
             onRemoveLinux: onRemoveLinux,
-            onEraseInstallation: onEraseInstallation
+            onEraseInstallation: onEraseInstallation,
+            onChooseSystem: onChooseSystem
           )
           .id(controls.generation)
           .task { await continueAtLaunch() }

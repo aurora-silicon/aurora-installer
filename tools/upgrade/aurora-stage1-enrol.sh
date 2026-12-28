@@ -244,6 +244,11 @@ if [ -n "$ESP_JOB" ]; then
   if [ "$COMPRESS" -eq 0 ] && [ "$job_comp" = "true" ]; then
     COMPRESS=1
   fi
+  # A job that asks for compression names a Mach-O object. --raw would enroll
+  # it with raw entry arguments and drop the compression, so refuse the mix.
+  if [ "$RAW_MODE" -eq 1 ] && [ "$job_comp" = "true" ]; then
+    die "ESP job $ESP_JOB enrolls a compressed Mach-O object; --raw conflicts with it"
+  fi
 fi
 
 validate_username "$OWNER" || die "missing or invalid owner username (provide --esp-job or --owner)"

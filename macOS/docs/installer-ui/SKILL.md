@@ -34,7 +34,7 @@ Each line below is a default until Ryan decides. Build to it; do not reopen it i
 - Accent: brand blue in both stages, built with `NSColor(name:dynamicProvider:)` from the shared tokens; no asset catalog; the user's accent setting does not override it. Default until Ryan decides.
 - Proxy stub: Aura's existing 15 s host window, then Aura Stage 2; no recovery account; offer only what the backend supports. Default until Ryan decides.
 - Eggs: "I use Arch, btw." after three more clicks on the selected Arch Linux ARM tile; canary after five clicks on the mark in About; no visible canary glyph, no help tag, no logging. Default until Ryan decides.
-- Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian, as Ryan ordered. Default until Ryan decides.
+- Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian Testing, as Ryan ordered (Debian Testing on 2026-12-16). Every tile name is one line, with no subtitle line under it, and chips and buttons use the same name.
 
 ## Layout
 
@@ -44,7 +44,7 @@ Each line below is a default until Ryan decides. Build to it; do not reopen it i
 - Masthead row: mark, "Aurora Installer", channel label, Developer badge, Mac name (Stage 1) or install-config `volumeName` (Stage 2). Then the step indicator. Nothing overlays the masthead. At narrow widths only the trailing Mac or volume name truncates (middle); brand, channel and badge never do.
 - Content sizes to fit. Short pages (messages, waiting, done) centre as one block with their buttons right under the text. Long pages top-align and scroll inside the column; the footer never scrolls and no blank band sits above it.
 - Footer: primary action at the trailing edge, Back or Cancel to its left. Nothing destructive in the footer: destructive actions live in menus or in the row of the thing they act on, and always confirm in a sheet.
-- Distro tiles: 148 wide, at least 96 high, four per row, wrap to more rows. Every tile in a row takes the tallest tile's height. Names wrap to two lines; they never truncate. Desktop cards: 202 wide, three per row.
+- Distro tiles: 148 wide, at least 96 high, four per row, wrap to more rows. Every tile in a row takes the tallest tile's height. Names are one line; they never truncate or wrap (layout test). Desktop cards: 202 wide, three per row.
 - Spacing only from the scale: 2, 4, 8, 12, 16, 24, 32. No literals in views.
 
 ## Type
@@ -113,7 +113,7 @@ Reduce Motion (read live in both stages, and applied to animations already runni
 
 ## Distribution modules (details: distro-module.md)
 
-One `DistributionDescriptor` file per distribution plus one line in the registry array. Fields: id, installTitle, tileTitle, tileSubtitle, mark (monogram unless a logo licence is recorded), desktops, default desktop, capabilities, legal (short + full), legacy titles, availability (shipped / developer). Array order is tile order.
+One `DistributionDescriptor` file per distribution plus one line in the registry array. Fields: id, installTitle, tileTitle, mark (monogram unless a logo licence is recorded), desktops, default desktop, capabilities, legal (short + full), legacy titles, availability (shipped / developer). Array order is tile order.
 
 Views and backend iterate the registry and switch on capabilities, never on ids. SteamOS and Omarchy are `.developer` entries until their images ship. Adding a distro touches no file under `AuroraAppleInstallerApp/` or `Recovery/`.
 
