@@ -10,10 +10,18 @@ struct DesktopPreview: View {
   /// Fixed aspect ratio for uniform desktop-chooser tiles. Pass `nil` to
   /// preserve the screenshot's native aspect ratio without cropping.
   var aspectRatio: CGFloat? = 1.6
+  /// Take whatever size the parent gives and show the whole picture in it, in
+  /// its own proportions and never cropped.
+  var fitsParent = false
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    if let aspectRatio {
+    if fitsParent {
+      Color.clear
+        .overlay { content.clipShape(RoundedRectangle(cornerRadius: 9)) }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    } else if let aspectRatio {
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .aspectRatio(aspectRatio, contentMode: .fit)
@@ -44,7 +52,7 @@ struct DesktopPreview: View {
     if let url = InstallerResources.png(resolved),
       let image = NSImage(contentsOf: url)
     {
-      if aspectRatio != nil {
+      if aspectRatio != nil, !fitsParent {
         GeometryReader { geometry in
           Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
             .frame(width: geometry.size.width, height: geometry.size.height)

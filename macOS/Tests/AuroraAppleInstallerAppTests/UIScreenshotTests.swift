@@ -567,7 +567,10 @@
 
     /// Light and dark, at the window's default and minimum size.
     static let variants: [Variant] = [false, true].flatMap { dark in
-      [CGSize(width: 840, height: 680), CGSize(width: 800, height: 580)].map {
+      [
+        CGSize(width: 840, height: 680), CGSize(width: 840, height: 640),
+        CGSize(width: 800, height: 580),
+      ].map {
         Variant(dark: dark, size: $0)
       }
     }

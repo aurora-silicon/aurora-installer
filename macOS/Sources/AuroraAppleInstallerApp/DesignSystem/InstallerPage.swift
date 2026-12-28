@@ -42,6 +42,9 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   /// card) grow into it instead of leaving an empty band; when it doesn't
   /// fit, scroll as usual.
   var grows = false
+  /// With `grows`: before scrolling, try the content once more with less
+  /// height (see `InstallerCompactReader`).
+  var compacts = false
   @ViewBuilder var content: () -> Content
   @ViewBuilder var note: () -> Note
   @ViewBuilder var actions: () -> Actions
@@ -86,7 +89,31 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   }
 
   @ViewBuilder private var contentArea: some View {
-    if scrolls, grows {
+    if scrolls, grows, compacts {
+      // `ViewThatFits` stops the app when two of its views carry the same
+      // explicit identity. The stacks keep an `id` in the content from
+      // reaching it.
+      ViewThatFits(in: .vertical) {
+        VStack(spacing: 0) { content() }
+          .padding(.vertical, Space.l)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
+        VStack(spacing: 0) { content() }
+          .environment(\.installerCompactHeight, true)
+          .padding(.vertical, Space.s)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
+        scrolling
+          .environment(\.installerCompactHeight, true)
+          .overlay(alignment: .bottom) {
+            Rectangle().fill(flavour.palette.border.color).frame(height: 1)
+              .accessibilityHidden(true)
+          }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    } else if scrolls, grows {
       // The first layout that fits wins: the content at its own height,
       // stretched to the room; else the same content in a scroll view.
       ViewThatFits(in: .vertical) {
@@ -162,6 +189,20 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
       }
     }
   }
+}
+
+extension EnvironmentValues {
+  /// The page has too little height for its content's usual layout.
+  @Entry var installerCompactHeight = false
+}
+
+/// Builds a growing page's content for the height the page has: `true` asks
+/// for the layout that needs less of it.
+struct InstallerCompactReader<Content: View>: View {
+  @Environment(\.installerCompactHeight) private var compact
+  @ViewBuilder let content: (Bool) -> Content
+
+  var body: some View { content(compact) }
 }
 
 /// The coordinate space `InstallerPage` reports its frames in. It spans the

@@ -66,6 +66,7 @@
       ]
       for chip in listed {
         XCTAssertEqual(link.note(chip: chip), "Opens omarchy.org", chip ?? "unknown")
+        XCTAssertNil(link.tileNote(chip: chip), "no second line: \(chip ?? "unknown")")
       }
       for chip in ["Apple M4", "Apple M4 Pro", "Apple M4 Max"] {
         XCTAssertEqual(link.note(chip: chip), "Choose the edge version", chip)
@@ -81,6 +82,7 @@
       }
       XCTAssertEqual(link.explanation(chip: "Apple M2"), "Opens omarchy.org")
       XCTAssertEqual(link.note(chip: "Apple A18 Pro"), "Please wait on this Mac")
+      XCTAssertEqual(link.tileNote(chip: "Apple A18 Pro"), "Please wait on this Mac")
       XCTAssertEqual(
         link.explanation(chip: "Apple A18 Pro"),
         "Omarchy from omarchy.org can stop at the logo on this Mac. Please wait until it has the fix."
