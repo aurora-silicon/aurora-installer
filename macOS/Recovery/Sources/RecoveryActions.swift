@@ -176,8 +176,12 @@ enum RecoveryActions {
     RecoveryDigest.sha256(bytes)
   }
   /// `timeout` stops a command that hangs; a stopped command counts as failed.
+  /// When `forceKillOnTimeout` is true, a timed-out child that ignores SIGTERM
+  /// is ended with SIGKILL after a short grace period. Pass false for
+  /// destructive operations that must not be killed mid-flight.
   @discardableResult static func run(
-    _ path: String, _ args: [String], timeout: TimeInterval? = nil
+    _ path: String, _ args: [String], timeout: TimeInterval? = nil,
+    forceKillOnTimeout: Bool = true
   ) throws -> Data {
     // These reports can identify the owner or device before we know which
     // fields to redact. Keep them in memory only.
@@ -202,6 +206,16 @@ enum RecoveryActions {
         if process.isRunning {
           stopped.fire()
           process.terminate()
+          if forceKillOnTimeout {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+              usleep(20_000)
+            }
+            if process.isRunning {
+              let pid = process.processIdentifier
+              if pid > 0 { kill(pid, SIGKILL) }
+            }
+          }
         }
       }
       DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)

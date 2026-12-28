@@ -224,6 +224,53 @@ import Foundation
     let direct = try FreshWholeDisk.plan(empty, request: request)
     precondition(direct.macOS == nil)
     precondition(FreshWholeDiskInstall.removalRefusal(for: direct) != nil)
+
+    // Timed-out commands must stop promptly even when SIGTERM is ignored
+    // (as inherited from install.sh or AuroraRecoveryTerminal).
+    let ok = try FreshWholeDiskInstall.run("/bin/sh", ["-c", "printf ok"], timeout: 5)
+    precondition(String(decoding: ok, as: UTF8.self) == "ok")
+
+    let termStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try FreshWholeDiskInstall.run("/bin/sh", ["-c", "exec sleep 60"], timeout: 0.2)
+      fatalError("timed-out command must fail")
+    } catch is FreshWholeDiskInstallFailure {}
+    precondition(
+      ProcessInfo.processInfo.systemUptime - termStart < 8.0,
+      "timed-out command must stop promptly")
+
+    let killStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try FreshWholeDiskInstall.run(
+        "/bin/sh", ["-c", "trap '' TERM; exec sleep 60"], timeout: 0.2)
+      fatalError("timed-out command ignoring SIGTERM must fail")
+    } catch is FreshWholeDiskInstallFailure {}
+    let killElapsed = ProcessInfo.processInfo.systemUptime - killStart
+    precondition(killElapsed < 8.0, "SIGKILL fallback must stop a SIGTERM-ignoring child")
+
+    // Destructive container deletion in MacOSRemovalActions must not escalate
+    // a timeout to SIGKILL mid-flight while its catch block inspects the disk.
+    let recoveryRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let removalActions = try String(
+      contentsOf: recoveryRoot.appendingPathComponent("Sources/MacOSRemovalActions.swift"),
+      encoding: .utf8)
+    let deleteCall = removalActions.range(of: "\"deleteContainer\"")
+    precondition(deleteCall != nil, "MacOSRemovalActions.swift must keep the deleteContainer call")
+    let deleteTail = removalActions[deleteCall!.lowerBound...]
+    let deleteEnd = deleteTail.firstIndex(of: ")") ?? deleteTail.endIndex
+    precondition(
+      deleteTail[..<deleteEnd].contains("forceKillOnTimeout: false"),
+      "diskutil apfs deleteContainer must opt out of SIGKILL on timeout")
+    let recoveryActions = try String(
+      contentsOf: recoveryRoot.appendingPathComponent("Sources/RecoveryActions.swift"),
+      encoding: .utf8)
+    precondition(
+      recoveryActions.contains("forceKillOnTimeout: Bool = true")
+        && recoveryActions.contains("if forceKillOnTimeout"),
+      "RecoveryActions.run must default forceKillOnTimeout to true and gate SIGKILL on it")
+
     print("fresh-whole-disk-gate: all checks passed")
   }
 }

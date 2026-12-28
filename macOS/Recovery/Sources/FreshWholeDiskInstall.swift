@@ -255,11 +255,13 @@ enum FreshWholeDiskInstall {
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
     try process.run()
-    if let timeout {
+    let timer = timeout.map { seconds in
       // A command that outlives its limit is ended, and fails by its status.
-      DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-        if process.isRunning { process.terminate() }
+      let item = DispatchWorkItem {
+        stopProcess(process)
       }
+      DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+      return item
     }
     let outData = PipeData()
     let errData = PipeData()
@@ -275,10 +277,11 @@ enum FreshWholeDiskInstall {
       draining.leave()
     }
     process.waitUntilExit()
+    timer?.cancel()
     draining.wait()
     let data = outData.load()
     let message = errData.load()
-    guard process.terminationStatus == 0 else {
+    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
       let text = String(decoding: message.isEmpty ? data : message, as: UTF8.self)
       throw failure(
         "\((path as NSString).lastPathComponent) \(arguments.joined(separator: " ")) failed (\(process.terminationStatus)): \(text.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -699,11 +702,8 @@ enum FreshWholeDiskInstall {
     return (file, nil)
   }
 
-  private static func closeImageInput(_ input: FileHandle, process: Process?) {
-    // Close the read end first so an overlong stream stops with EPIPE/SIGPIPE
-    // even when the launcher or Recovery ignores SIGTERM.
-    input.closeFile()
-    guard let process, process.isRunning else { return }
+  private static func stopProcess(_ process: Process) {
+    guard process.isRunning else { return }
     process.terminate()
     let deadline = ProcessInfo.processInfo.systemUptime + 2
     while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
@@ -713,6 +713,14 @@ enum FreshWholeDiskInstall {
       let pid = process.processIdentifier
       if pid > 0 { kill(pid, SIGKILL) }
     }
+  }
+
+  private static func closeImageInput(_ input: FileHandle, process: Process?) {
+    // Close the read end first so an overlong stream stops with EPIPE/SIGPIPE
+    // even when the launcher or Recovery ignores SIGTERM.
+    input.closeFile()
+    guard let process, process.isRunning else { return }
+    stopProcess(process)
     process.waitUntilExit()
   }
 

@@ -313,9 +313,11 @@ extension RecoveryActions {
     try saveJournal(journal)
     InstallerLog.shared.append("Removing macOS: deleting container \(plan.macOS.uuid).")
     do {
+      // Do not SIGKILL a slow container deletion mid-flight; the catch block
+      // below inspects the disk right after run() returns.
       try run(
         "/usr/sbin/diskutil", ["apfs", "deleteContainer", plan.partition.uuid],
-        timeout: 600)
+        timeout: 600, forceKillOnTimeout: false)
     } catch {
       let now = try readWholeDisk()
       if (try? MacOSRemoval.requireUnchanged(plan, now: now, installation: installation)) != nil {
