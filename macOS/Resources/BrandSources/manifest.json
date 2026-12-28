@@ -13,8 +13,8 @@
     "attribution": "Aurora Silicon capture; Fedora KDE Plasma 6 default desktop",
     "license": "https://creativecommons.org/licenses/by/4.0/",
     "license_basis": "Aurora Silicon screenshot of Fedora KDE Plasma 6 default desktop (CC BY 4.0 / CC BY-SA 4.0)",
-    "transformation": "Downscaled to 1280x800 (16:10 Retina), full screenshot retained; magick SOURCE -resize 1280x800! -strip OUTPUT",
-    "sha256": "be41f17a173f10b15b0ba791e18e9bef5f5306b60d4e337a9467e6168f88ae45"
+    "transformation": "Downscaled to 640x400 (16:10 Retina), full screenshot retained; magick SOURCE -resize 640x400! -strip -define png:compression-level=9 OUTPUT",
+    "sha256": "c16ff63d1711c93be2d562a5afa798985510c80ea43faa383d9d4f14ee873142"
   },
   "GNOME-Desktop.png": {
     "source": "Aurora Silicon capture of Fedora GNOME default desktop on Apple Silicon (2880x1800)",
@@ -22,8 +22,8 @@
     "attribution": "Aurora Silicon capture; Fedora GNOME default desktop",
     "license": "https://creativecommons.org/licenses/by-sa/4.0/",
     "adaptation_license": "The downscaled copy is shared under CC BY-SA 4.0 as well",
-    "transformation": "Downscaled to 1280x800 (16:10 Retina), full screenshot retained; magick SOURCE -resize 1280x800! -strip OUTPUT",
-    "sha256": "5fd906a9af34f3601d0763f45a231cd6ad353fbb9718b3a15e1a6a81377e5330"
+    "transformation": "Downscaled to 640x400 (16:10 Retina), full screenshot retained; magick SOURCE -resize 640x400! -strip -define png:compression-level=9 OUTPUT",
+    "sha256": "adf1414e5955b24fc383b5c157f2737409128dd8bce55a882c7fe051c1ad7510"
   },
   "Omarchy-Desktop.png": {
     "source": "https://raw.githubusercontent.com/omacom/omarchy/quattro/themes/white/preview.png",
