@@ -25,13 +25,21 @@
       process.standardInput = pipe
       process.standardOutput = FileHandle.nullDevice
       try activity.begin()
-      activity.endPreparation(with: try AuroraRecoveryFinisher(process))
+      weak var handle: AuroraRecoveryFinisher?
+      do {
+        let finisher = try AuroraRecoveryFinisher(process)
+        handle = finisher
+        activity.endPreparation(with: finisher)
+      }
+      XCTAssertNotNil(handle)
       XCTAssertThrowsError(try activity.begin())
       XCTAssertTrue(activity.isBusy)
       try pipe.fileHandleForWriting.close()
-      for _ in 0..<500 where activity.isBusy {
+      for _ in 0..<500 {
+        if handle == nil { break }
         try await Task.sleep(for: .milliseconds(10))
       }
+      XCTAssertNil(handle)
       XCTAssertFalse(activity.isBusy)
       try activity.begin()
       activity.endPreparation(with: nil)

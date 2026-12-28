@@ -50,8 +50,17 @@
     }
 
     func endPreparation(with finisher: AuroraRecoveryFinisher?) {
-      child = finisher
-      preparing = false
+      defer { preparing = false }
+      guard let finisher else { return }
+      let running = withObservationTracking {
+        finisher.status == .running
+      } onChange: { [weak self, weak finisher] in
+        Task { @MainActor in
+          // An earlier exit must not release a newer handoff.
+          if self?.child === finisher { self?.child = nil }
+        }
+      }
+      if running { child = finisher }
     }
   }
 
