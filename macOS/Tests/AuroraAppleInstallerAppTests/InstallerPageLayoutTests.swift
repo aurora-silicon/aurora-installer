@@ -172,6 +172,65 @@
       }
     }
 
+    func testRecoveryMessageScrollsToItsButtonsOnlyWhenTall() throws {
+      func scrollView(_ root: NSView) -> NSScrollView? {
+        if let scroll = root as? NSScrollView { return scroll }
+        for child in root.subviews {
+          if let scroll = scrollView(child) { return scroll }
+        }
+        return nil
+      }
+      for recovery in [false, true] {
+        for tall in [false, true] {
+          let page = InstallerPage(
+            header: InstallerPageHeader(device: .simulation), centersContent: true
+          ) {
+            InstallerMessage(
+              symbol: "xmark.octagon.fill", headline: "The download stopped",
+              lines: ["Check your internet connection."],
+              remedy: ["Save the details before leaving Recovery."]
+            ) {
+              if tall {
+                CautionCallout(text: PlainLanguage.unfinishedCanStartOver)
+                CautionCallout(text: PlainLanguage.startOverFailed)
+                // Force overflow independently of the system text size.
+                Color.clear.frame(height: 480)
+              }
+            } actions: {
+              Button("Details", action: {}).auroraSecondaryButton()
+            }
+            .scrollingInRecovery(recovery)
+          } actions: {
+            EmptyView()
+          }
+          let host = laidOut(page, width: 800, height: 580)
+          let found = scrollView(host)
+          guard recovery else {
+            XCTAssertNil(found)
+            continue
+          }
+          let scroll = try XCTUnwrap(found)
+          scroll.scrollerStyle = .legacy
+          host.layoutSubtreeIfNeeded()
+          let document = try XCTUnwrap(scroll.documentView)
+          let visible = scroll.documentVisibleRect
+          let pageWidth = InstallerPage<EmptyView, EmptyView, EmptyView>.maxColumnWidth
+          let margin = InstallerPage<EmptyView, EmptyView, EmptyView>.margin
+          XCTAssertGreaterThanOrEqual(visible.width, min(pageWidth, 800 - 2 * margin) - 1)
+          XCTAssertGreaterThan(visible.height, 0)
+          if tall {
+            XCTAssertGreaterThan(document.bounds.height, visible.height)
+            let end = document.isFlipped ? document.bounds.maxY - 1 : document.bounds.minY
+            let last = CGRect(x: document.bounds.midX, y: end, width: 1, height: 1)
+            document.scrollToVisible(last)
+            XCTAssertTrue(scroll.documentVisibleRect.intersects(last))
+          } else {
+            XCTAssertEqual(document.bounds.height, visible.height, accuracy: 1)
+          }
+        }
+      }
+    }
+
     func testRepeatedDetailsLeaveNoButtonOrEmptySpace() {
       let reason = "Start this installer from macOS on your Mac’s internal storage."
       let button = Button(PlainLanguage.checkAgain, action: {}).auroraSecondaryButton()

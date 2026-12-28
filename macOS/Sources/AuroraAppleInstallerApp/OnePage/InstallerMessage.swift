@@ -63,6 +63,25 @@ struct InstallerMessage<Accessory: View, Actions: View>: View {
     .onAppear { headlineFocused = true }
   }
 
+  /// Keep the warnings and buttons together. A short message stays centred.
+  @ViewBuilder func scrollingInRecovery(_ enabled: Bool) -> some View {
+    if enabled {
+      GeometryReader { area in
+        // Use the page margin for a permanent scroll bar too.
+        let bar = InstallerPage<EmptyView, EmptyView, EmptyView>.scrollBarWidth
+        ScrollView(.vertical) {
+          self.frame(minHeight: area.size.height)
+            .frame(width: area.size.width)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: area.size.width + bar, height: area.size.height)
+      }
+    } else {
+      self
+    }
+  }
+
   private func lineGroup(_ group: [String], style: Color) -> some View {
     VStack(spacing: Space.xs) {
       ForEach(Array(group.enumerated()), id: \.offset) { _, line in

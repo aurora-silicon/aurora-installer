@@ -1068,6 +1068,7 @@ struct OnePageInstallerView: View {
     } actions: {
       actions
     }
+    .scrollingInRecovery(AuroraRecoveryInstall.isActive)
   }
 
   private func existingInstallRefusedPanel() -> some View {

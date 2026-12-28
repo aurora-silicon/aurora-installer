@@ -27,10 +27,15 @@ struct InstallerLogView: View {
   let store: InstallerLogStore
   /// Remembered between launches unless a render fixes it.
   private let remembersFilter: Bool
+  private let inRecovery: Bool
   @State private var filter: InstallerLogFilter
   @State private var search: String
 
-  init(store: InstallerLogStore, filter: InstallerLogFilter? = nil, search: String = "") {
+  init(
+    store: InstallerLogStore, filter: InstallerLogFilter? = nil, search: String = "",
+    inRecovery: Bool = AuroraRecoveryInstall.isActive
+  ) {
+    self.inRecovery = inRecovery
     self.store = store
     remembersFilter = filter == nil
     _filter = State(
@@ -95,7 +100,7 @@ struct InstallerLogView: View {
         .accessibilityAddTraits(.updatesFrequently)
       }
       Spacer(minLength: 8)
-      if AuroraRecoveryInstall.isActive {
+      if inRecovery {
         Text("Save the log before leaving Recovery.")
       } else if let url = store.file?.url {
         Button {

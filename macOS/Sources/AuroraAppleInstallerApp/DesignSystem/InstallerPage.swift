@@ -133,7 +133,7 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   }
 
   /// The widest scroll bar macOS draws beside content.
-  private static var scrollBarWidth: CGFloat {
+  static var scrollBarWidth: CGFloat {
     NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
   }
 

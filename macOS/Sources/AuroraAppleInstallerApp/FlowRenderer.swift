@@ -271,6 +271,49 @@
       save(await log(failed, .all), "log-all-after-failure")
       save(await log(failed, .all, search: "bless", dark: true), "log-search-dark")
       save(await log(failed, .all, search: "diskutil"), "log-search-diskutil")
+      save(
+        await render(
+          InstallerLogView(store: failed, filter: .all, inRecovery: true),
+          size: NSSize(width: 620, height: 320)),
+        "recovery-log-small")
+      await renderRecoveryMessages(save: save)
+    }
+
+    /// Use the real error copy and controls with an inert Start over action.
+    private static func renderRecoveryMessages(save: (NSBitmapImageRep?, String) -> Void) async {
+      let cases: [(EngineFailureReason, String)] = [
+        (.networkUnavailable, "download"), (.macOSSpaceRequired, "space"),
+        (.apfsResizeFailed, "first-aid"),
+      ]
+      for (reason, name) in cases {
+        let notice = EngineFailureNotice(
+          reason: reason, exitStatus: 1, diskUnchanged: false, summary: "")
+        let failure = PlainLanguage.engineFailure(
+          notice, technicalDetail: "The installer stopped.", inRecovery: true)
+        let page = InstallerPage(
+          header: InstallerPageHeader(device: .simulation), centersContent: true
+        ) {
+          InstallerMessage(
+            symbol: "xmark.octagon.fill", tint: InstallerTheme.danger, headline: failure.headline,
+            lines: PlainLanguage.messageLines(failure.plainDetail),
+            remedy: PlainLanguage.messageLines(failure.remedy ?? ""),
+            technical: failure.technicalDetail
+          ) {
+            CautionCallout(text: PlainLanguage.unfinishedCanStartOver)
+              .multilineTextAlignment(.leading)
+            InstallerDetailsButton(title: "Completed steps", text: failure.plainDetail)
+            if reason == .apfsResizeFailed {
+              CautionCallout(text: PlainLanguage.startOverFailed).multilineTextAlignment(.leading)
+            }
+          } actions: {
+            Button(PlainLanguage.startOver, action: {}).auroraSecondaryButton()
+          }
+          .scrollingInRecovery(true)
+        } actions: {
+          EmptyView()
+        }
+        save(await render(page, size: minimumWindowSize), "recovery-message-" + name)
+      }
     }
 
     private static func wait(
