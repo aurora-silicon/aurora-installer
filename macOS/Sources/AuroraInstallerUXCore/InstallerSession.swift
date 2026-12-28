@@ -31,6 +31,30 @@
     case failed(FailureDisplay)
   }
 
+  /// Each window has its own installer session, but only one can prepare or
+  /// run Finish Installation. Track the child if the initiating window closes.
+  @MainActor
+  @Observable
+  final class RecoveryHandoffActivity {
+    private var preparing = false
+    private var child: AuroraRecoveryFinisher?
+
+    var isBusy: Bool { preparing || child?.status == .running }
+
+    func begin() throws {
+      guard !isBusy else {
+        throw AccountSetupFailure("Finish Installation is already in progress in another window.")
+      }
+      child = nil
+      preparing = true
+    }
+
+    func endPreparation(with finisher: AuroraRecoveryFinisher?) {
+      child = finisher
+      preparing = false
+    }
+  }
+
   /// The whole installer flow as one guarded state machine.
   ///
   /// It replaces the eleven independent `@State` booleans of the previous view
@@ -1926,6 +1950,11 @@
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
     public private(set) var recoveryFinisher: AuroraRecoveryFinisher?
+    private static let recoveryActivity = RecoveryHandoffActivity()
+
+    public var recoveryHandoffInOtherWindow: Bool {
+      !isBusy && recoveryFinisher?.status != .running && Self.recoveryActivity.isBusy
+    }
 
     /// A handoff can return an unfinished user even when no child starts.
     /// Stay on its instructions until we inspect again or leave this target.
@@ -1935,10 +1964,17 @@
       choosingStartupDisk: MachineOwnerAuthorization? = nil
     ) async throws -> Bool {
       guard !isBusy, recoveryFinisher?.status != .running else { return false }
+      let inRecovery = AuroraRecoveryInstall.isActive
+      if inRecovery {
+        try Self.recoveryActivity.begin()
+        recoveryHandoffStarted = true
+      }
       recoveryFinisher = nil
-      if AuroraRecoveryInstall.isActive { recoveryHandoffStarted = true }
       isBusy = true
-      defer { isBusy = false }
+      defer {
+        if inRecovery { Self.recoveryActivity.endPreparation(with: recoveryFinisher) }
+        isBusy = false
+      }
       let originalTarget = recoveryAccount?.target
       guard let refreshed = try await environment.inspectRecoveryAccount(),
         let target = refreshed.target, let ticket = refreshed.ticket
@@ -1956,7 +1992,7 @@
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }
       recoveryAccount = reply
-      if AuroraRecoveryInstall.isActive {
+      if inRecovery {
         recoveryFinisher = try await Task.detached { try AuroraRecoveryInstall.finish(target) }
           .value
         return recoveryFinisher != nil

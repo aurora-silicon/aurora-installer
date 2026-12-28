@@ -161,7 +161,10 @@ struct RecoveryHandoffView: View {
   private var finisherRunning: Bool { session?.recoveryFinisher?.status == .running }
 
   private var handoffNote: String {
-    switch session?.recoveryFinisher?.status {
+    if session?.recoveryHandoffInOtherWindow == true {
+      return "Finish Installation is already in progress in another window."
+    }
+    return switch session?.recoveryFinisher?.status {
     case .running: "Continue in the Finish Installation window."
     case .failed:
       "Finish Installation stopped unexpectedly. Check the startup disk before trying again."
@@ -215,7 +218,8 @@ struct RecoveryHandoffView: View {
         ) {
           if AuroraRecoveryInstall.isActive { shutDown() } else { presentDialog() }
         }
-        .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy || finisherRunning)
+        .auroraPrimaryButton().keyboardShortcut(.defaultAction)
+        .disabled(busy || finisherRunning || session?.recoveryHandoffInOtherWindow == true)
         .focused($shutDownButtonFocused)
       }
     }
@@ -449,7 +453,9 @@ struct RecoveryHandoffView: View {
     "Your Mac didn’t shut down.\nSave your work, then choose Apple menu → Shut Down."
 
   private func shutDown(choosingStartupDisk owner: MachineOwnerAuthorization? = nil) {
-    guard !busy, !finisherRunning, session?.isBusy != true else { return }
+    guard !busy, !finisherRunning, session?.isBusy != true,
+      session?.recoveryHandoffInOtherWindow != true
+    else { return }
     guard let session else {
       showingShutdownPreview = true
       return
