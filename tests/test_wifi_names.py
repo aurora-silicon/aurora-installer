@@ -58,6 +58,25 @@ class Names(unittest.TestCase):
         self.check({"C-4387__s-C2/P-fiji_M-XXXX.txt": b"no separator\n",
                     "C-4387__s-C2/P-bali_M-XXXX.txt": b"key=\xff\xfe\n"}, "NVRAM")
 
+    def test_macos_appledouble_and_ds_store_are_ignored_silently(self):
+        sidecars = {
+            ".DS_Store": b"finder",
+            "._C-4387__s-C2": b"\x00\x05\x16\x07sidecar",
+            "._ignored/maui.trx": b"\x00\x05\x16\x07sidecar",
+            "C-4387__s-C2/.DS_Store": b"finder",
+            "C-4387__s-C2/._maui.trx": b"\x00\x05\x16\x07sidecar",
+            "C-4387__s-C2/._P-maui-X3_M-XXXX_V-u__m-3.1.txt": b"\x00\x05\x16\x07sidecar",
+            "C-4387__s-C2/._okinawa.clmb": b"\x00\x05\x16\x07sidecar",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in {**GOOD, **sidecars}.items():
+                path = pathlib.Path(tmp) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            with self.assertNoLogs("asahi_firmware.wifi", "WARNING"):
+                files = dict(WiFiFWCollection(tmp).files())
+        self.assertEqual(sorted(files), GOOD_NAMES)
+
 
 class NotRegularFiles(unittest.TestCase):
     """Only regular files (or links to them) are read: an alias that leads

@@ -14,8 +14,7 @@ One `DistributionDescriptor` value per distribution, in its own file `Distributi
 |---|---|---|
 | `id` | String | Stable forever (`fedora`, `arch`, `nixos`, `debian`, `omarchy`, `steamos`). Used in profile ids (`<id>-<desktop>`), catalogs and known-install matching. |
 | `installTitle` | String | Full installation name: "Aurora Fedora Remix". Plan page, Legal, logs, VoiceOver value, volume name. |
-| `tileTitle` | String | Exact project-approved short name: "Fedora Remix", "Arch Linux ARM", "NixOS", "Debian". Fits two lines at 124 pt in `heading` (layout test). Also the tile's VoiceOver label. |
-| `tileSubtitle` | String? | One fact, ≤ 18 characters ("Testing"). Optional. |
+| `tileTitle` | String | Exact project-approved short name: "Fedora Remix", "Arch Linux ARM", "NixOS", "Debian Testing". One line that fits the tile in `label` (layout test); no subtitle line. Also the tile's VoiceOver label. |
 | `mark` | `.monogram(String)` or `.asset(name, licence)` | Default monogram. A logo only with a licence record in `Resources/BrandSources/manifest.json` (owner permission or licence URL); `Packaging/DistributionIcons/provenance.json` today says no project marks are used. |
 | `desktops` | [DesktopDescriptor] | Ordered. Each: `id`, `title`, `blurb` (≤ 24 chars), `preview` asset + credit line, `catalogProfile`. One desktop = shown as a single row, not a lone card. |
 | `defaultDesktop` | desktop id | |

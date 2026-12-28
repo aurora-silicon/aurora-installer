@@ -120,13 +120,22 @@
     let message: String
     /// The message already says what changed, so nothing is appended to it.
     var complete = false
+    /// Opening a file failed with EACCES in an unprivileged scan.
+    var permissionDenied = false
     var errorDescription: String? { message }
   }
 
   /// bless didn't make the change. `reason` is its last output line, with
-  /// the password removed.
+  /// the password removed; `output` is the bounded redacted output so callers
+  /// can distinguish credential refusals from BootPolicy/LocalPolicy failures.
   struct RemovalStartupRefusal: Error, Sendable {
     let reason: String
+    let output: String
+
+    init(reason: String, output: String? = nil) {
+      self.reason = reason
+      self.output = output ?? reason
+    }
   }
 
   struct RemovalPartition: Codable, Equatable, Sendable {
@@ -207,7 +216,7 @@
 
   /// The row Erase to free space deletes, as the plan was reviewed.
   struct RemovalErasedRegion: Codable, Equatable, Sendable {
-    /// The row's first partition, which names it.
+    /// The partition that names the row: its startup container, or its first.
     let anchor: String
     let name: String
     let memberUUIDs: [String]
@@ -373,7 +382,7 @@
       return startup
     }
 
-    /// The row with this first partition, when Erase may delete it.
+    /// The row this partition names, when Erase may delete it.
     static func erasableRegion(_ anchor: String, in disk: NativeCollectedDisk) throws
       -> NativeDiskLayout.Region
     {

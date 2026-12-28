@@ -52,7 +52,13 @@ class Catalog(unittest.TestCase):
         got = set(ipsw.catalog())
         self.assertTrue(want.issubset(got))
         # Releases carried for readbacks beyond the admitted stub list.
-        self.assertEqual({(v, b) for v, b, _ in got - want}, {("27.0", "26A428"), ("27.2.1", "26B131")})
+        self.assertEqual({(v, b) for v, b, _ in got - want}, {("27.0", "26A428")})
+        # New stubs are macOS 27.2 only; 27.2.1 (26B131) must stay out of the catalog.
+        self.assertFalse(any(v == "27.2.1" or b == "26B131" for v, b, _ in got))
+        self.assertEqual(
+            [b for b, _ in ipsw.images_for_version("27.2")],
+            ["26B7124", "26B8125", "26B123"],
+        )
 
     def test_versions(self):
         e = [("27.2", "26B7124", "https://a"), ("27.2", "26B123", "https://b"), ("13.5", "22G74", "https://c"),

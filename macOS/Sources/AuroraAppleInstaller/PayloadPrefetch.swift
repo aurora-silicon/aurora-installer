@@ -14,9 +14,24 @@
       self.isConstrained = isConstrained
     }
 
-    /// Wi-Fi/Ethernet only: cellular and Low Data Mode pause the prefetch.
+    /// Automatic background prefetch (such as Apple's recovery stub at launch)
+    /// stays off on cellular/hotspot and Low Data Mode paths.
     public var allowsPrefetch: Bool {
       isSatisfied && !isExpensive && !isConstrained
+    }
+
+    /// True when macOS flags the path as expensive (Personal Hotspot over Wi-Fi
+    /// or USB, cellular) or constrained (Low Data Mode).
+    public var isMetered: Bool {
+      isExpensive || isConstrained
+    }
+
+    /// Once the user chooses a system to install, download over any active
+    /// internet connection (including Personal Hotspot, which macOS marks
+    /// expensive even with Low Data Mode off) and warn about data usage instead
+    /// of blocking.
+    public var allowsPayloadDownload: Bool {
+      isSatisfied
     }
   }
 
@@ -42,7 +57,9 @@
 
   public enum PayloadPrefetchError: Error, Equatable, Sendable {
     case meteredNetwork
+    case networkUnavailable
     case insufficientSpace(requiredBytes: UInt64, availableBytes: UInt64)
+    case capacityUnavailable(path: String)
     case cancelled
     case failed(String)
   }
@@ -78,15 +95,24 @@
       return false
     }
 
-    public static func reason(for error: any Error) -> String {
+    public static func reason(
+      for error: any Error,
+      now: Date = Date(),
+      timeZone: TimeZone = .current
+    ) -> String {
       switch error {
       case PayloadPrefetchError.failed(let message):
         return message
       case PayloadPrefetchError.insufficientSpace(let required, let available):
         return "Not enough free space: the download needs \(bytes(required)) and "
           + "\(bytes(available)) is free."
+      case PayloadPrefetchError.capacityUnavailable:
+        return "The installer couldn't read the free space on the disk that holds its "
+          + "staging folder."
       case PayloadPrefetchError.meteredNetwork:
         return "The download needs Wi-Fi or Ethernet without Low Data Mode."
+      case PayloadPrefetchError.networkUnavailable:
+        return "The download needs an internet connection."
       case PayloadPrefetchError.cancelled:
         return "The download was stopped."
       case ArtifactStageError.digestMismatch(let expected, let actual):
@@ -102,13 +128,20 @@
       case ArtifactStageError.bundledArtifactMissing(let name):
         return "The offline installer is missing \(name). Download a complete copy."
       case let urlError as URLError:
+        if SystemClockCheck.isCertificateDateError(urlError) {
+          let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
+          return "The download couldn’t verify the server’s security certificate for this "
+            + "Mac’s current date and time (\(formattedDate)). Check System Settings → General "
+            + "→ Date & Time, then try again. If this date and time is correct, do not change "
+            + "it — your network connection may not be secure."
+        }
         return "The download was interrupted: \(urlError.localizedDescription)"
       default:
         return "The download failed: \(String(describing: error))"
       }
     }
 
-    private static func bytes(_ value: UInt64) -> String {
+    fileprivate static func bytes(_ value: UInt64) -> String {
       ByteCountFormatter.string(
         fromByteCount: Int64(clamping: value), countStyle: .file)
     }
@@ -116,8 +149,9 @@
 
   public enum PayloadPrefetchState: Equatable, Sendable {
     case idle
-    case waitingForUnmeteredNetwork
-    case downloading(completed: UInt64, total: UInt64)
+    case waitingForNetwork
+    case awaitingMeteredConfirmation(total: UInt64)
+    case downloading(completed: UInt64, total: UInt64, metered: Bool)
     case paused(completed: UInt64, total: UInt64)
     case verifying
     case verified
@@ -126,7 +160,9 @@
   }
 
   /// Downloads and verifies the selected channel while the disk-size screen is
-  /// up. Metered or constrained paths pause; quitting cancels.
+  /// up. Offline paths pause until a connection returns; metered or hotspot
+  /// paths wait for explicit confirmation before starting a new transfer so
+  /// cellular data is not used automatically.
   public actor PayloadPrefetchController {
     private let network: any InstallerNetworkPathObserving
     private let requiresNetwork: Bool
@@ -136,6 +172,8 @@
     private var state: PayloadPrefetchState = .idle
     private var runTask: Task<Void, Error>?
     private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var meteredApproved: Bool
+    private var meteredWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private let retryDelays: [Duration]
     private let sleep: @Sendable (Duration) async throws -> Void
     private let retainedBytes: (@Sendable () -> UInt64)?
@@ -157,6 +195,7 @@
       },
       retainedBytes: (@Sendable () -> UInt64)? = nil,
       requiresNetwork: Bool = true,
+      meteredApproved: Bool = false,
       onState: @escaping @Sendable (PayloadPrefetchState) -> Void = { _ in }
     ) {
       self.network = network
@@ -166,6 +205,7 @@
       self.retryDelays = retryDelays
       self.sleep = sleep
       self.retainedBytes = retainedBytes
+      self.meteredApproved = meteredApproved
       self.onState = onState
     }
 
@@ -175,9 +215,10 @@
 
     public func start(
       requiredBytes: UInt64,
+      downloadBytes: UInt64? = nil,
       downloader: any PayloadPrefetchDownloading
     ) {
-      start(requiredBytes: requiredBytes) {
+      start(requiredBytes: requiredBytes, downloadBytes: downloadBytes) {
         try await downloader.download { completed, total in
           Task { [weak self] in
             await self?.reportDownload(completed: completed, total: total)
@@ -189,19 +230,27 @@
 
     public func start(
       requiredBytes: UInt64,
+      downloadBytes: UInt64? = nil,
       admitted: @Sendable () -> Bool = { true },
       work: @escaping @Sendable () async throws -> Void
     ) {
       guard admitted() else { return }
       runTask?.cancel()
-      runTask = Task { try await self.drive(requiredBytes: requiredBytes, work: work) }
+      let expectedDownloadBytes = downloadBytes ?? requiredBytes
+      runTask = Task {
+        try await self.drive(
+          requiredBytes: requiredBytes,
+          downloadBytes: expectedDownloadBytes,
+          work: work
+        )
+      }
     }
 
     public func reportDownload(completed: UInt64, total: UInt64) {
-      guard case .downloading = state else {
+      guard case .downloading(_, _, let metered) = state else {
         return
       }
-      setState(.downloading(completed: completed, total: total))
+      setState(.downloading(completed: completed, total: total, metered: metered))
     }
 
     /// Only a running download moves to verifying; a late hop after the
@@ -213,9 +262,23 @@
       setState(.verifying)
     }
 
+    public func approveMeteredDownload() {
+      meteredApproved = true
+      let pending = Array(meteredWaiters.values)
+      meteredWaiters.removeAll()
+      for waiter in pending {
+        waiter.resume()
+      }
+    }
+
     public func cancel() {
       setState(.cancelled)
       runTask?.cancel()
+      let pendingMetered = Array(meteredWaiters.values)
+      meteredWaiters.removeAll()
+      for waiter in pendingMetered {
+        waiter.resume()
+      }
       failWaiters(PayloadPrefetchError.cancelled)
     }
 
@@ -243,10 +306,11 @@
 
     private func drive(
       requiredBytes: UInt64,
+      downloadBytes: UInt64,
       work: @escaping @Sendable () async throws -> Void
     ) async throws {
       var completed: UInt64 = 0
-      var total: UInt64 = requiredBytes
+      var total: UInt64 = downloadBytes
       var transientFailures = 0
       var furthestFailure: UInt64 = 0
       while !Task.isCancelled {
@@ -256,20 +320,19 @@
         if case .paused(let current, let knownTotal) = state {
           completed = current
           total = knownTotal
-        } else if case .downloading(let current, let knownTotal) = state {
+        } else if case .downloading(let current, let knownTotal, _) = state {
           completed = current
           total = knownTotal
         }
         let path = network.current()
-        if requiresNetwork && !path.allowsPrefetch {
-          InstallerLog.progress(
-            "Download waiting for Wi-Fi or Ethernet without Low Data Mode", source: "download")
+        if requiresNetwork && !path.allowsPayloadDownload {
+          InstallerLog.progress("Download waiting for an internet connection", source: "download")
           if completed > 0 {
             setState(.paused(completed: completed, total: total))
           } else {
-            setState(.waitingForUnmeteredNetwork)
+            setState(.waitingForNetwork)
           }
-          await waitForUnmeteredPath()
+          await waitForNetwork()
           continue
         }
         do {
@@ -294,7 +357,24 @@
           return
         }
 
-        setState(requiresNetwork ? .downloading(completed: completed, total: total) : .verifying)
+        let metered = requiresNetwork && path.isMetered
+        if metered && !meteredApproved && completed == 0 {
+          let sizeNote = total > 0 ? " (\(PayloadPrefetchFailure.bytes(total)))" : ""
+          InstallerLog.progress(
+            "Waiting for confirmation to download over a hotspot or metered connection\(sizeNote)",
+            source: "download")
+          setState(.awaitingMeteredConfirmation(total: total))
+          await waitForMeteredApprovalOrNetworkChange()
+          continue
+        }
+        if metered {
+          let sizeNote = total > 0 ? " (\(PayloadPrefetchFailure.bytes(total)))" : ""
+          InstallerLog.progress(
+            "Downloading over a hotspot or metered connection\(sizeNote)", source: "download")
+        }
+        setState(
+          requiresNetwork
+            ? .downloading(completed: completed, total: total, metered: metered) : .verifying)
         do {
           keepAwake.acquire()
           defer { keepAwake.release() }
@@ -307,19 +387,19 @@
           if case .cancelled = state {
             return
           }
-          if case .downloading(let current, let knownTotal) = state {
+          if case .downloading(let current, let knownTotal, _) = state {
             completed = current
             total = knownTotal
           }
           setState(.paused(completed: completed, total: total))
-          await waitForUnmeteredPath()
-        } catch PayloadPrefetchError.meteredNetwork {
-          if case .downloading(let current, let knownTotal) = state {
+          await waitForNetwork()
+        } catch PayloadPrefetchError.networkUnavailable {
+          if case .downloading(let current, let knownTotal, _) = state {
             completed = current
             total = knownTotal
           }
           setState(.paused(completed: completed, total: total))
-          await waitForUnmeteredPath()
+          await waitForNetwork()
         } catch PayloadPrefetchError.cancelled {
           setState(.cancelled)
           failWaiters(PayloadPrefetchError.cancelled)
@@ -328,7 +408,7 @@
           if case .cancelled = state {
             return
           }
-          if case .downloading(let current, let knownTotal) = state {
+          if case .downloading(let current, let knownTotal, _) = state {
             completed = current
             total = knownTotal
           }
@@ -378,9 +458,10 @@
             if Task.isCancelled {
               return
             }
-            if !path.allowsPrefetch {
-              throw PayloadPrefetchError.meteredNetwork
+            if !path.allowsPayloadDownload {
+              throw PayloadPrefetchError.networkUnavailable
             }
+            await self.updateMetered(path.isMetered)
           }
         }
         do {
@@ -393,15 +474,75 @@
       }
     }
 
-    private func waitForUnmeteredPath() async {
-      if network.current().allowsPrefetch {
+    private func updateMetered(_ metered: Bool) {
+      guard case .downloading(let completed, let total, let currentMetered) = state,
+        currentMetered != metered
+      else {
+        return
+      }
+      if metered {
+        InstallerLog.progress(
+          "Download continuing over a hotspot or metered connection", source: "download")
+      }
+      setState(.downloading(completed: completed, total: total, metered: metered))
+    }
+
+    private func waitForMeteredApprovalOrNetworkChange() async {
+      let current = network.current()
+      if meteredApproved || !current.allowsPayloadDownload || !current.isMetered {
+        return
+      }
+      let stream = network.updates()
+      await withTaskGroup(of: Void.self) { group in
+        group.addTask {
+          await self.waitForMeteredApproval()
+        }
+        group.addTask {
+          for await path in stream {
+            if Task.isCancelled {
+              return
+            }
+            if !path.allowsPayloadDownload || !path.isMetered {
+              return
+            }
+          }
+        }
+        await group.next()
+        group.cancelAll()
+      }
+    }
+
+    private func waitForMeteredApproval() async {
+      if meteredApproved || Task.isCancelled {
+        return
+      }
+      let id = UUID()
+      await withTaskCancellationHandler {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+          if meteredApproved || Task.isCancelled {
+            continuation.resume()
+            return
+          }
+          meteredWaiters[id] = continuation
+        }
+      } onCancel: {
+        Task { await self.cancelMeteredWaiter(id) }
+      }
+    }
+
+    private func cancelMeteredWaiter(_ id: UUID) {
+      meteredWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func waitForNetwork() async {
+      if network.current().allowsPayloadDownload {
         return
       }
       for await path in network.updates() {
         if Task.isCancelled {
           return
         }
-        if path.allowsPrefetch {
+        if path.allowsPayloadDownload {
           return
         }
       }
@@ -498,11 +639,51 @@
     }
 
     public func availableBytes() throws -> UInt64 {
-      let values = try directory.resourceValues(forKeys: [
-        .volumeAvailableCapacityForImportantUsageKey
-      ])
-      let available = values.volumeAvailableCapacityForImportantUsage ?? 0
-      return available > 0 ? UInt64(available) : 0
+      try Self.availableBytes(
+        at: directory,
+        importantCapacity: Self.importantUsageCapacity,
+        filesystemCapacity: NativeStubRestoreCache.freeBytes)
+    }
+
+    /// Free bytes for the staging folder. A positive important-use reading
+    /// is used as is. When that reading is missing, zero or negative, or
+    /// the query throws, the free blocks of the same filesystem decide
+    /// instead: macOS can return no important-use capacity until a restart
+    /// on a volume that has plenty of room. A measured zero from the
+    /// filesystem stays zero; a filesystem that cannot be read is an
+    /// explicit error, never zero bytes.
+    static func availableBytes(
+      at directory: URL,
+      importantCapacity: (URL) throws -> Int64?,
+      filesystemCapacity: (URL) -> UInt64?
+    ) throws -> UInt64 {
+      let important: Int64?
+      let importantReading: String
+      do {
+        important = try importantCapacity(directory)
+        importantReading = important.map { "\($0) bytes" } ?? "none"
+      } catch {
+        important = nil
+        importantReading = "unavailable (\(error))"
+      }
+      if let important, important > 0 { return UInt64(important) }
+      guard let free = filesystemCapacity(directory) else {
+        InstallerLog.error(
+          "Staging free space at \(directory.path): important-use capacity "
+            + "\(importantReading), filesystem free space unavailable",
+          source: "download")
+        throw PayloadPrefetchError.capacityUnavailable(path: directory.path)
+      }
+      InstallerLog.progress(
+        "Staging free space at \(directory.path): important-use capacity "
+          + "\(importantReading), using filesystem free space \(free) bytes",
+        source: "download")
+      return free
+    }
+
+    static func importantUsageCapacity(_ directory: URL) throws -> Int64? {
+      try directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        .volumeAvailableCapacityForImportantUsage
     }
   }
 
@@ -631,6 +812,7 @@
     private var startupTask: Task<Void, Never>?
     private var retirementTask: Task<Void, Never>?
     private var runningDigest: String?
+    private var meteredApproved = false
     private var latest: PayloadPrefetchState = .idle
     private var observers: [UUID: @Sendable (PayloadPrefetchState) -> Void] = [:]
     private var waiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
@@ -683,6 +865,18 @@
       _ = reserveBegin(payload)
     }
 
+    /// Confirms that the current generation may download over a hotspot or
+    /// metered connection without waiting for unmetered Wi-Fi or Ethernet.
+    public func approveMeteredDownload() {
+      let activeController: PayloadPrefetchController? = lock.withLock {
+        meteredApproved = true
+        return controller
+      }
+      if let activeController {
+        Task { await activeController.approveMeteredDownload() }
+      }
+    }
+
     private func reserveBegin(_ payload: StagedInstallerArtifact) -> Task<Void, Never>? {
       lock.lock()
       if runningDigest == payload.artifact.expectedDigest {
@@ -701,6 +895,7 @@
       controller = nil
       ownedWorkDirectories.removeAll()
       runningDigest = payload.artifact.expectedDigest
+      meteredApproved = false
       generation = UUID()
       let generation = self.generation
       latest = .idle
@@ -818,26 +1013,33 @@
         return
       }
 
+      let initialMeteredApproved = self.lock.withLock { self.meteredApproved }
       let controller = PayloadPrefetchController(
         network: self.makeNetwork(),
         freeSpace: self.makeFreeSpace(work),
         keepAwake: self.makeKeepAwake(),
         retainedBytes: { Self.regularFileBytes(in: work) },
         requiresNetwork: self.requiresNetwork(artifact),
+        meteredApproved: initialMeteredApproved,
         onState: { [weak self] state in
           self?.publish(state, generation: generation)
         }
       )
-      let current = self.lock.withLock { () -> Bool in
-        guard self.generation == generation else { return false }
+      let (current, approvedAfter) = self.lock.withLock { () -> (Bool, Bool) in
+        guard self.generation == generation else { return (false, false) }
         self.controller = controller
-        return true
+        return (true, self.meteredApproved)
       }
       guard current else { return }
+      if approvedAfter && !initialMeteredApproved {
+        await controller.approveMeteredDownload()
+      }
 
       let required = self.requiredFreeBytes(artifact.expectedSizeBytes)
       await controller.start(
-        requiredBytes: required, admitted: { self.isCurrent(generation) },
+        requiredBytes: required,
+        downloadBytes: artifact.expectedSizeBytes,
+        admitted: { self.isCurrent(generation) },
         work: {
           do {
             try self.requireCurrent(generation)
@@ -974,6 +1176,30 @@
       Self.waitSynchronously(reserveCancellation())
     }
 
+    /// Pauses the app-side prefetch and waits for active writers to retire so
+    /// the privileged helper can safely clone verified parts from the work
+    /// directory and finish the download in parallel with disk preparation.
+    /// Returns `nil` when the canonical payload file is already complete.
+    public func pauseForHelperHandoff(for payload: StagedInstallerArtifact) async -> URL? {
+      let alreadyVerified = lock.withLock {
+        runningDigest == payload.artifact.expectedDigest && latest == .verified
+      }
+      if alreadyVerified, FileManager.default.fileExists(atPath: payload.fileURL.path) {
+        return nil
+      }
+      let retirement = reserveCancellation()
+      await retirement.value
+      if FileManager.default.fileExists(atPath: payload.fileURL.path),
+        matchesPinned(payload.artifact, payload.fileURL)
+      {
+        return nil
+      }
+      return payload.fileURL.deletingLastPathComponent().appendingPathComponent(
+        Self.workDirectoryName(for: payload.artifact.expectedDigest),
+        isDirectory: true
+      )
+    }
+
     /// Logical cancellation returns immediately; owned retirement runs off-main.
     public func cancel() {
       _ = reserveCancellation()
@@ -983,6 +1209,7 @@
       lock.lock()
       latest = .idle
       runningDigest = nil
+      meteredApproved = false
       cancelEpoch &+= 1
       let predecessor = controller
       let priorStartup = startupTask

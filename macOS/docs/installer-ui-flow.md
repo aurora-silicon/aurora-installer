@@ -148,7 +148,7 @@ Defaults in use (each until Ryan decides):
 6. Proxy stub: Aura's existing 15 s host window, then Aura Stage 2; no recovery account; offer only what the backend supports. Default until Ryan decides.
 7. Arch egg: "I use Arch, btw." after three more clicks on the selected Arch Linux ARM tile. Default until Ryan decides.
 8. Canary egg: five clicks on the mark in About; no visible canary glyph, no help tag, no logging. Default until Ryan decides.
-9. Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian, as Ryan ordered. Default until Ryan decides.
+9. Tile names: Fedora Remix, Arch Linux ARM, NixOS, Debian Testing, as Ryan ordered (one line each). Default until Ryan decides.
 
 Still open:
 1. Fedora notice: one line on the chooser plus the full text in Legal, or must the full sentence stay on the chooser?

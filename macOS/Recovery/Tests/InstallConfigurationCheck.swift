@@ -12,6 +12,13 @@ import Foundation
     ]
     let config = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: value))
     precondition(config.volumeName == "Aurora Test" && config.bootMode == "raw")
+    precondition(config.installationBootMode == .dualBoot)
+    for mode: BootMode in [.dualBoot, .singleBoot] {
+      var choice = value
+      choice["installBootMode"] = mode.rawValue
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: choice))
+      precondition(decoded.installationBootMode == mode && decoded.bootMode == config.bootMode)
+    }
     // Both Mach-O modes are accepted with their own Stage 2.
     for (mode, path) in [("macho-standard", "m1n1/boot.bin"), ("macho", "m1n1/boot-ctxr.bin")] {
       var current = value
@@ -32,7 +39,9 @@ import Foundation
       ("unknown", "unused"), ("allowCustomBootArguments", 1),
       ("allowCustomBootArguments", "true"), ("secureBootKeys", "mine"),
       ("secureBootKeys", true), ("secureBootKeys", "Aurora"), ("secureBootLabKey", "true"),
-      ("secureBootLabKey", 1),
+      ("secureBootLabKey", 1), ("measuredBoot", "on"), ("measuredBoot", 1),
+      ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
+      ("installBootMode", ""), ("installBootMode", "single_boot"), ("installBootMode", NSNull()),
     ] as [(String, Any)] {
       var changed = value
       changed[key] = bad
@@ -55,6 +64,15 @@ import Foundation
       chosen["secureBootKeys"] = owner.rawValue
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: chosen))
       precondition(decoded.secureBootKeys == owner)
+    }
+    // Measured boot and enforcing are optional booleans; absent is no policy.
+    precondition(config.measuredBoot == nil && config.secureBootEnforce == nil)
+    for on in [false, true] {
+      var scoped = value
+      scoped["measuredBoot"] = on
+      scoped["secureBootEnforce"] = !on
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
+      precondition(decoded.measuredBoot == on && decoded.secureBootEnforce == !on)
     }
     for allowed in [false, true] {
       var scoped = value
@@ -139,8 +157,18 @@ import Foundation
       _ = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: macho))
       preconditionFailure("accepted an unknown Stage 2 path")
     } catch {}
+    // A chooser title reads as its startup name; other names read as given.
+    precondition(
+      InstallConfiguration.systemDisplayName("Aurora, based on Debian testing")
+        == "Aurora Debian Testing")
+    precondition(
+      InstallConfiguration.systemDisplayName("Aurora, based on Ubuntu 26.04")
+        == "Aurora Ubuntu 26.04")
+    for name in ["Aurora Debian Testing", "Aurora Fedora Remix", "My Linux", "Aurora"] {
+      precondition(InstallConfiguration.systemDisplayName(name) == name)
+    }
     print(
-      "PASS strict per-install configuration, raw and Mach-O modes, Stage 2 path per mode, IDs, paths and missing fields"
+      "PASS strict per-install configuration, raw and Mach-O modes, Stage 2 path per mode, IDs, paths and missing fields, startup display names"
     )
   }
 }

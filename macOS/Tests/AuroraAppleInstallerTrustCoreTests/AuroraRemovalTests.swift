@@ -1551,6 +1551,18 @@
           MachineOwnerAuthorization(username: "nobody", password: Data("unused".utf8))))
     }
 
+    func testPrivateMountPointReturnsCreatedTemporaryDirectory() throws {
+      let directory = try MacRemovalDiskOperator.privateMountPoint()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let resolved = directory.resolvingSymlinksInPath().path
+      let tempRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+      XCTAssertTrue(resolved.hasPrefix(tempRoot + "/aurora-removal-"), resolved)
+      var isDirectory: ObjCBool = false
+      XCTAssertTrue(
+        FileManager.default.fileExists(atPath: resolved, isDirectory: &isDirectory)
+          && isDirectory.boolValue)
+    }
+
     // MARK: Helpers
 
     private func assertRefusal(
