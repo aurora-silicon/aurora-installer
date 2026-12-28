@@ -2519,6 +2519,40 @@
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
     }
 
+    func testDelayedNetworkProgressUsesTheCurrentDownloadState() async {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.initialPrefetchState = .verifying
+      let gate = OperationGate()
+      environment.prefetchGate = gate
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await gate.waitUntilEntered()
+      await waitUntil { session.prefetchState == .verifying }
+
+      // Change the live state before the main actor handles the earlier callback.
+      let prompt = PayloadPrefetchState.awaitingMeteredConfirmation(total: 4096)
+      environment.emitPrefetchState(.waitingForNetwork)
+      environment.payloadPrefetchState = prompt
+      await waitUntil { session.prefetchState != .verifying }
+      XCTAssertEqual(session.prefetchState, prompt)
+      XCTAssertTrue(session.canApproveMeteredPrefetch)
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      environment.emitPrefetchState(prompt)
+      environment.payloadPrefetchState = .waitingForNetwork
+      await waitUntil { session.prefetchState != prompt }
+      XCTAssertEqual(session.prefetchState, .waitingForNetwork)
+      XCTAssertFalse(session.canApproveMeteredPrefetch)
+      XCTAssertEqual(environment.prefetchApproveMeteredCount, 0)
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      await gate.release()
+      await waitUntil { session.prefetchState == .verified }
+    }
+
     func testMeteredDownloadWithoutHelperHandoffStaysOnPlanUntilVerified() async throws {
       let environment = MockInstallerEnvironment()
       environment.payloadPrefetchRequired = true
@@ -2923,7 +2957,12 @@
     private(set) var cancelsBeforePrepare = 0
     var prefetchFailure = false
     var initialPrefetchState: PayloadPrefetchState = .idle
-    var payloadPrefetchState: PayloadPrefetchState = .idle
+    private let prefetchStateLock = NSLock()
+    private var latestPrefetchState: PayloadPrefetchState = .idle
+    var payloadPrefetchState: PayloadPrefetchState {
+      get { prefetchStateLock.withLock { latestPrefetchState } }
+      set { prefetchStateLock.withLock { latestPrefetchState = newValue } }
+    }
 
     func preparePlan(
       auroraBytes: UInt64?,
@@ -3051,7 +3090,7 @@
     ) async throws {
       prefetchStartCount += 1
       prefetchProgress = progress
-      progress(initialPrefetchState)
+      emitPrefetchState(initialPrefetchState)
       let fails = prefetchFailure
       await prefetchGate?.wait()
       if fails { throw PayloadPrefetchError.failed("retry") }

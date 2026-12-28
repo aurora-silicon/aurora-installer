@@ -2112,12 +2112,14 @@
           if self.prefetchID == currentPrefetch { self.isObservingPrefetch = false }
         }
         do {
-          try await environment.prefetchPayload { [weak self] state in
+          try await environment.prefetchPayload { [weak self] _ in
             Task { @MainActor in
               // A progress hop queued behind completion must not undo it.
               guard let self, self.prefetchID == currentPrefetch, self.isObservingPrefetch
               else { return }
-              self.prefetchState = state
+              // The first snapshot can arrive after a network change. Read the
+              // current state here so it cannot hide or revive Download now.
+              self.prefetchState = self.environment.payloadPrefetchState
             }
           }
           guard self.prefetchID == currentPrefetch else { return }
