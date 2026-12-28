@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
 // The normal build must refuse to delete macOS while the Remove macOS gate is
 // off (#423), before it creates a journal or runs any partition command.
 // Disk-image tests opt in with FRESH_WHOLE_DISK_TEST instead.
@@ -44,6 +50,37 @@ import Foundation
     volumes: [vol("BEDC4AAE-2A98-4FD1-A663-55A8C9DD4321", "Recovery", "Recovery")])
 
   static func main() throws {
+    if CommandLine.arguments.dropFirst().first == "--grandchild-hold" {
+      let noisy = CommandLine.arguments.dropFirst(2).first == "noisy"
+      // Keep only stdin/stdout/stderr open so the pipe-drain check isolates
+      // stdout/stderr inheritance on both macOS (kqueue) and Linux (where
+      // Foundation.Process uses an internal socketpair).
+      for fd in Int32(3)..<Int32(256) {
+        _ = close(fd)
+      }
+      if noisy {
+        let outByte: [UInt8] = [UInt8(ascii: "x")]
+        let errByte: [UInt8] = [UInt8(ascii: "y")]
+        while true {
+          _ = outByte.withUnsafeBytes { write(STDOUT_FILENO, $0.baseAddress!, 1) }
+          _ = errByte.withUnsafeBytes { write(STDERR_FILENO, $0.baseAddress!, 1) }
+          usleep(20_000)
+        }
+      } else {
+        sleep(60)
+      }
+      return
+    }
+    if CommandLine.arguments.dropFirst().first == "--emit-large" {
+      let outChunk = [UInt8](repeating: UInt8(ascii: "a"), count: 16_384)
+      let errChunk = [UInt8](repeating: UInt8(ascii: "b"), count: 8_192)
+      for _ in 0..<16 {
+        _ = outChunk.withUnsafeBytes { write(STDOUT_FILENO, $0.baseAddress!, $0.count) }
+        _ = errChunk.withUnsafeBytes { write(STDERR_FILENO, $0.baseAddress!, $0.count) }
+      }
+      return
+    }
+
     let layout = WholeDiskLayout(
       disk: "disk0", diskSize: diskSize,
       partitions: [isc, macOSPart, sfr].sorted { $0.offset < $1.offset },
@@ -226,9 +263,19 @@ import Foundation
     precondition(FreshWholeDiskInstall.removalRefusal(for: direct) != nil)
 
     // Timed-out commands must stop promptly even when SIGTERM is ignored
-    // (as inherited from install.sh or AuroraRecoveryTerminal).
+    // (as inherited from install.sh or AuroraRecoveryTerminal), and even when
+    // a grandchild keeps the stdout/stderr pipes open after the child exits.
+    let okStart = ProcessInfo.processInfo.systemUptime
     let ok = try FreshWholeDiskInstall.run("/bin/sh", ["-c", "printf ok"], timeout: 5)
     precondition(String(decoding: ok, as: UTF8.self) == "ok")
+    precondition(
+      ProcessInfo.processInfo.systemUptime - okStart < 2.0,
+      "fast command must see EOF immediately without waiting for drain timeout")
+
+    // Large simultaneous stdout and stderr must drain completely without deadlocking.
+    let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    let large = try FreshWholeDiskInstall.run(selfPath, ["--emit-large"], timeout: 10)
+    precondition(large.count == 256 * 1024, "large stdout must drain without truncation")
 
     let termStart = ProcessInfo.processInfo.systemUptime
     do {
@@ -247,6 +294,41 @@ import Foundation
     } catch is FreshWholeDiskInstallFailure {}
     let killElapsed = ProcessInfo.processInfo.systemUptime - killStart
     precondition(killElapsed < 8.0, "SIGKILL fallback must stop a SIGTERM-ignoring child")
+
+    func runGrandchildTimeout(_ script: String, label: String) throws {
+      let pidFile = work.appendingPathComponent("grandchild-\(UUID().uuidString).pid")
+      defer {
+        if let text = try? String(contentsOf: pidFile, encoding: .utf8),
+          let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+          pid > 0
+        {
+          kill(pid, SIGKILL)
+        }
+        try? FileManager.default.removeItem(at: pidFile)
+      }
+      let expanded =
+        script
+        .replacingOccurrences(of: "__SELF__", with: selfPath)
+        .replacingOccurrences(of: "__PID__", with: pidFile.path)
+      let start = ProcessInfo.processInfo.systemUptime
+      do {
+        _ = try FreshWholeDiskInstall.run("/bin/sh", ["-c", expanded], timeout: 0.2)
+        fatalError("\(label) must fail")
+      } catch is FreshWholeDiskInstallFailure {}
+      precondition(
+        ProcessInfo.processInfo.systemUptime - start < 8.0,
+        "\(label) must not hang when a grandchild keeps stdout/stderr open")
+    }
+
+    try runGrandchildTimeout(
+      "'__SELF__' --grandchild-hold quiet & echo $! > '__PID__'; wait",
+      label: "SIGTERM timed-out command with grandchild")
+    try runGrandchildTimeout(
+      "trap '' TERM; '__SELF__' --grandchild-hold quiet & echo $! > '__PID__'; wait",
+      label: "SIGKILL timed-out command with grandchild")
+    try runGrandchildTimeout(
+      "trap '' TERM; '__SELF__' --grandchild-hold noisy & echo $! > '__PID__'; wait",
+      label: "SIGKILL timed-out command with noisy grandchild")
 
     // Destructive container deletion in MacOSRemovalActions must not escalate
     // a timeout to SIGKILL mid-flight while its catch block inspects the disk.
@@ -270,6 +352,10 @@ import Foundation
       recoveryActions.contains("forceKillOnTimeout: Bool = true")
         && recoveryActions.contains("if forceKillOnTimeout"),
       "RecoveryActions.run must default forceKillOnTimeout to true and gate SIGKILL on it")
+    precondition(
+      recoveryActions.contains("FreshWholeDiskInstall.PipeCollector()")
+        && !recoveryActions.contains("readDataToEndOfFile()"),
+      "RecoveryActions.run must drain output via PipeCollector after waitUntilExit")
 
     print("fresh-whole-disk-gate: all checks passed")
   }

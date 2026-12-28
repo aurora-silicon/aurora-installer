@@ -196,10 +196,16 @@ enum RecoveryActions {
     process.standardOutput = output
     process.standardError = output
     process.standardInput = FileHandle.nullDevice
-    do { try process.run() } catch {
+    let collector = FreshWholeDiskInstall.PipeCollector()
+    do {
+      try collector.start(reading: output.fileHandleForReading)
+      try process.run()
+    } catch {
+      collector.cancel()
       log?.finish(status: -1, reason: "Could not launch: " + error.localizedDescription)
       throw error
     }
+    defer { collector.cancel() }
     let stopped = CommandTimeout()
     let timer = timeout.map { seconds in
       let item = DispatchWorkItem {
@@ -221,9 +227,11 @@ enum RecoveryActions {
       DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
       return item
     }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     timer?.cancel()
+    let drainDeadline: DispatchTime =
+      stopped.fired ? .now() + .milliseconds(100) : .now() + .seconds(5)
+    let data = collector.finish(timeout: drainDeadline)
     let name = URL(fileURLWithPath: path).lastPathComponent
     log?.output(String(decoding: data, as: UTF8.self))
     if stopped.fired, let timeout {
@@ -232,7 +240,8 @@ enum RecoveryActions {
     }
     log?.finish(status: process.terminationStatus)
     try check(
-      process.terminationStatus == 0, "\(name) failed (\(process.terminationStatus)).")
+      process.terminationReason == .exit && process.terminationStatus == 0,
+      "\(name) failed (\(process.terminationStatus)).")
     return data
   }
   static func disk(_ path: String) throws -> [String: Any] {

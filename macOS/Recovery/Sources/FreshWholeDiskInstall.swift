@@ -165,21 +165,128 @@ enum FreshWholeDiskInstall {
     FreshWholeDiskInstallFailure(message: message)
   }
 
-  private final class PipeData {
+  /// Drains a child process pipe on a non-blocking dispatch source so the child
+  /// never stalls on a full pipe and a grandchild keeping the write end open
+  /// cannot block `run` after the child exits.
+  final class PipeCollector: @unchecked Sendable {
+    private static let maximumBytesPerCallback = 262_144
     private let lock = NSLock()
     private var bytes = Data()
+    private var source: (any DispatchSourceRead)?
+    private let drained = DispatchSemaphore(value: 0)
+    private let queue = DispatchQueue(label: "org.aurorasilicon.recovery.pipe-drain")
 
-    func store(_ data: Data) {
-      lock.lock()
-      bytes = data
-      lock.unlock()
+    deinit {
+      cancel()
     }
 
-    func load() -> Data {
+    func start(reading handle: FileHandle) throws {
+      let descriptor = dup(handle.fileDescriptor)
+      guard descriptor >= 0 else {
+        throw FreshWholeDiskInstall.failure("Could not duplicate command pipe (errno \(errno)).")
+      }
+      let flags = fcntl(descriptor, F_GETFL)
+      guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+        flags >= 0,
+        fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0
+      else {
+        let errorNumber = errno
+        _ = close(descriptor)
+        throw FreshWholeDiskInstall.failure(
+          "Could not configure command pipe (errno \(errorNumber)).")
+      }
+      let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+      source.setEventHandler { [weak self] in
+        guard let self else { return }
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var consumed = 0
+        while consumed < Self.maximumBytesPerCallback,
+          let active = self.activeSource(),
+          !active.isCancelled
+        {
+          let count = chunk.withUnsafeMutableBytes {
+            FreshWholeDiskInstall.posixRead(descriptor, $0.baseAddress!, $0.count)
+          }
+          if count > 0 {
+            consumed += count
+            self.append(Data(chunk[0..<count]))
+          } else if count < 0 && errno == EINTR {
+            continue
+          } else if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return
+          } else {
+            active.cancel()
+            return
+          }
+        }
+      }
+      source.setCancelHandler { [drained] in
+        _ = close(descriptor)
+        drained.signal()
+      }
+      lock.lock()
+      self.source = source
+      lock.unlock()
+      source.resume()
+    }
+
+    func finish(timeout: DispatchTime) -> Data {
+      if let current = activeSource() {
+        if drained.wait(timeout: timeout) == .timedOut {
+          current.cancel()
+          drained.wait()
+        }
+        lock.lock()
+        self.source = nil
+        lock.unlock()
+      }
       lock.lock()
       defer { lock.unlock() }
       return bytes
     }
+
+    func cancel() {
+      _ = finish(timeout: .now())
+    }
+
+    private func activeSource() -> (any DispatchSourceRead)? {
+      lock.lock()
+      defer { lock.unlock() }
+      return source
+    }
+
+    private func append(_ chunk: Data) {
+      lock.lock()
+      bytes.append(chunk)
+      lock.unlock()
+    }
+  }
+
+  private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var fired: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return value
+    }
+
+    func fire() {
+      lock.lock()
+      value = true
+      lock.unlock()
+    }
+  }
+
+  private static func posixRead(
+    _ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int
+  ) -> Int {
+    #if canImport(Darwin)
+      return Darwin.read(fd, bytes, count)
+    #else
+      return Glibc.read(fd, bytes, count)
+    #endif
   }
 
   private static func posixWrite(_ fd: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
@@ -254,34 +361,32 @@ enum FreshWholeDiskInstall {
     process.standardOutput = out
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
+    let outCollector = PipeCollector()
+    let errCollector = PipeCollector()
+    try outCollector.start(reading: out.fileHandleForReading)
+    defer { outCollector.cancel() }
+    try errCollector.start(reading: err.fileHandleForReading)
+    defer { errCollector.cancel() }
     try process.run()
+    let stopped = TimeoutFlag()
     let timer = timeout.map { seconds in
       // A command that outlives its limit is ended, and fails by its status.
       let item = DispatchWorkItem {
-        stopProcess(process)
+        if process.isRunning {
+          stopped.fire()
+          stopProcess(process)
+        }
       }
       DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
       return item
     }
-    let outData = PipeData()
-    let errData = PipeData()
-    let draining = DispatchGroup()
-    draining.enter()
-    DispatchQueue.global().async {
-      outData.store(out.fileHandleForReading.readDataToEndOfFile())
-      draining.leave()
-    }
-    draining.enter()
-    DispatchQueue.global().async {
-      errData.store(err.fileHandleForReading.readDataToEndOfFile())
-      draining.leave()
-    }
     process.waitUntilExit()
     timer?.cancel()
-    draining.wait()
-    let data = outData.load()
-    let message = errData.load()
-    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+    let drainDeadline: DispatchTime =
+      stopped.fired ? .now() + .milliseconds(100) : .now() + .seconds(5)
+    let data = outCollector.finish(timeout: drainDeadline)
+    let message = errCollector.finish(timeout: drainDeadline)
+    guard !stopped.fired, process.terminationReason == .exit, process.terminationStatus == 0 else {
       let text = String(decoding: message.isEmpty ? data : message, as: UTF8.self)
       throw failure(
         "\((path as NSString).lastPathComponent) \(arguments.joined(separator: " ")) failed (\(process.terminationStatus)): \(text.trimmingCharacters(in: .whitespacesAndNewlines))"
