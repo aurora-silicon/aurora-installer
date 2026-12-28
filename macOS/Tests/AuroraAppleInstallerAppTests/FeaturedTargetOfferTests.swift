@@ -46,12 +46,16 @@
       XCTAssertEqual(link.page.absoluteString, "https://omarchy.org/#install")
       XCTAssertEqual(aurora.inDeveloperMode.externalTargets.map(\.id), ["omarchy"])
       XCTAssertTrue(InstallerFlavour.omarchy.externalTargets.isEmpty)
+      var expected = ["fedora", "arch", "nixos", "debian", "ubuntu"]
+      if DistributionDescriptor.steamos.availability != .hidden {
+        expected.append("steamos")
+      }
       for list in [
-        DistributionRegistry.all, DeveloperMode.distributions(isOn: true),
+        DistributionRegistry.installable + [.omarchy], DeveloperMode.distributions(isOn: true),
         DeveloperMode.distributions(isOn: false),
       ] {
         for offered in [aurora.offered(from: list), AuroraWelcomeView.shown(list, in: aurora)] {
-          XCTAssertEqual(offered.map(\.targetID), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+          XCTAssertEqual(offered.map(\.targetID), expected)
           XCTAssertNil(aurora.featured(in: offered))
         }
       }

@@ -142,9 +142,13 @@
     /// Omarchy's tile is one of the grid's, with the same size, and its name
     /// and note stay inside it.
     func testTheLinkTileSitsInTheGrid() throws {
-      let list = DistributionRegistry.all
+      let list = DistributionRegistry.installable
       let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
-      XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+      var expected = ["fedora", "arch", "nixos", "debian", "ubuntu"]
+      if DistributionDescriptor.steamos.availability != .hidden {
+        expected.append("steamos")
+      }
+      XCTAssertEqual(listed.map(\.id), expected)
       for size in Self.sizes {
         for selection in [AuroraDistribution.fedora, .omarchy] {
           let hosted = host(
