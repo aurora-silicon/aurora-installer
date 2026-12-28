@@ -16,8 +16,9 @@ enum TrademarkNotice {
       + "trademark of the GNOME Foundation in the United States or other countries.",
     "Apple, Mac, MacBook and macOS are trademarks of Apple Inc., "
       + "registered in the U.S. and other countries.",
-    "KDE Plasma screenshot by the KDE Community, CC BY 4.0. GNOME screenshot by the GNOME "
-      + "Project, CC BY-SA 4.0; the resized copy is shared under the same licence.",
+    "KDE Plasma and GNOME desktop screenshots captured by Aurora Silicon on Fedora; default "
+      + "wallpaper by the Fedora Design Team, CC BY-SA 4.0; the downscaled copies are shared "
+      + "under the same licence.",
     "The Fedora Remix mark is used as the Fedora Project's secondary trademark guidelines "
       + "allow for content derived in part from Fedora.",
     "\u{201C}NixOS Logo\u{201D} by Simon Frankau, Tim Cuthbertson and Daniel Baker, maintained by "
