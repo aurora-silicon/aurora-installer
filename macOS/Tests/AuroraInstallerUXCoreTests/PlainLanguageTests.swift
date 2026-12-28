@@ -968,7 +968,7 @@
       }
     }
 
-    func testRecoveryDoesNotPromiseADesktopLogOrOfferErase() throws {
+    func testRecoveryDoesNotPromiseADesktopLog() throws {
       for reason in EngineFailureReason.allCases {
         for unchanged in [false, true] {
           let notice = EngineFailureNotice(
@@ -977,8 +977,6 @@
             notice, technicalDetail: "detail", inRecovery: true)
           let remedy = failure.remedy ?? ""
           XCTAssertFalse(remedy.contains("~/Library/Logs"), "\(reason)")
-          XCTAssertFalse(remedy.contains("Erase Linux"), "\(reason)")
-          XCTAssertFalse(remedy.contains("Erase the unfinished"), "\(reason)")
           if reason == .unclassified {
             XCTAssertTrue(remedy.contains("before leaving Recovery"))
             let desktop = PlainLanguage.engineFailure(
@@ -989,19 +987,20 @@
       }
     }
 
-    func testRecoverySpaceShortfallKeepsTheNumbersAndExplainsWhereToFreeSpace() throws {
-      let error = InstallerAllocationRecommendationError.insufficientSpace(
-        requiredBytes: 40_000_000_001, availableBytes: 31_000_000_000)
-      let failure = PlainLanguage.failure(for: error, inRecovery: true)
-      let desktop = PlainLanguage.failure(for: error, inRecovery: false)
-      XCTAssertEqual(failure.headline, desktop.headline)
-      XCTAssertTrue(failure.headline.contains("10 GB"))
-      XCTAssertEqual(failure.plainDetail, desktop.plainDetail)
-      let remedy = try XCTUnwrap(failure.remedy)
-      XCTAssertTrue(remedy.contains("Restart in macOS"))
-      XCTAssertTrue(remedy.contains("return to Recovery"))
-      XCTAssertFalse(remedy.contains("Erase Linux"))
-      XCTAssertTrue(try XCTUnwrap(desktop.remedy).contains("Erase Linux"))
+    func testRecoveryLeavesBootLoaderUpdatesToMacOS() throws {
+      for reason in [EngineFailureReason.reinstallRequired, .bootLoaderUpdateRefused] {
+        for unchanged in [false, true] {
+          let notice = EngineFailureNotice(
+            reason: reason, exitStatus: 1, diskUnchanged: unchanged, summary: "")
+          let failure = PlainLanguage.engineFailure(
+            notice, technicalDetail: "detail", inRecovery: true)
+          let remedy = try XCTUnwrap(failure.remedy)
+          XCTAssertTrue(remedy.contains("in macOS"))
+          XCTAssertFalse(remedy.contains("Erase Linux"))
+          XCTAssertFalse(remedy.contains("Check again"))
+          XCTAssertFalse(failure.replanAvailable)
+        }
+      }
     }
 
     func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {

@@ -849,10 +849,10 @@
         ? "The disk wasn’t changed."
         : "The installer couldn’t confirm whether disk changes started."
       // The desktop user's Library isn't the home directory of the Recovery app.
-      let diagnostics =
+      let engineDiagnosticsLocation =
         inRecovery
         ? "In Details, choose Copy and save the text before leaving Recovery."
-        : engineDiagnosticsLocation
+        : Self.engineDiagnosticsLocation
       // The helper's summary names the check that stopped and why. It is
       // already one printable line; a blank one leaves only the disk state.
       let cause = notice.summary.isEmpty ? diskState : "\(notice.summary) \(diskState)"
@@ -873,7 +873,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "\(snapshots)Choose \(replanAction) to make a new plan, then review it."
-            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
+            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
           replanAvailable: unchanged
         )
       case .diskLayoutChanged:
@@ -884,7 +884,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose \(replanAction) to make a new plan, then review it."
-            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
+            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
           replanAvailable: unchanged
         )
       case .deviceUnsupported:
@@ -903,8 +903,8 @@
             ? "The plan failed a safety check. \(diskState)" : cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Choose Check again to make a new plan. \(diagnostics)"
-            : "Copy the details and check Completed steps before you try again. \(diagnostics)"
+            ? "Choose Check again to make a new plan. \(engineDiagnosticsLocation)"
+            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)"
         )
       case .firmwarePreparation:
         return FailureDisplay(
@@ -921,7 +921,7 @@
           plainDetail: cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(diagnostics)"
+            ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(engineDiagnosticsLocation)"
             : "Copy the details and check Completed steps before you try again."
         )
       case .apfsVerificationFailed:
@@ -939,7 +939,7 @@
                 + "macOS volume and container. Then restart macOS and try installing again."
               : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
                 + "macOS volume and container. Copy the details and check Completed steps before "
-                + "you try again. \(diagnostics)"
+                + "you try again. \(engineDiagnosticsLocation)"
         )
       case .apfsResizeFailed:
         return FailureDisplay(
@@ -957,7 +957,7 @@
               : "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
                 + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
                 + "the container, and the internal disk. Copy the details and check Completed steps "
-                + "before you try again. \(diagnostics)"
+                + "before you try again. \(engineDiagnosticsLocation)"
         )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)
@@ -970,7 +970,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? updateGuidance(update, inRecovery: inRecovery)
-            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
+            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
           actionURL: unchanged && !inRecovery ? softwareUpdateSettingsURL : nil,
           actionTitle: unchanged && !inRecovery ? openSoftwareUpdate : nil
         )
@@ -1012,7 +1012,7 @@
           technicalDetail: technicalDetail,
           remedy: inRecovery
             ? recoveryBootLoaderRemedy
-            : "\(bootLoaderUpdateRemedy) Or choose Erase Linux and install again. \(diagnostics)"
+            : "\(bootLoaderUpdateRemedy) Or choose Erase Linux and install again. \(engineDiagnosticsLocation)"
         )
       case .bootLoaderUpdateRefused:
         return FailureDisplay(
@@ -1024,8 +1024,8 @@
           remedy: inRecovery
             ? recoveryBootLoaderRemedy
             : unchanged
-              ? "Fix the problem above, then choose Check again and Update boot loader. \(diagnostics)"
-              : "Choose Check again, then Update boot loader again to finish. \(diagnostics)"
+              ? "Fix the problem above, then choose Check again and Update boot loader. \(engineDiagnosticsLocation)"
+              : "Choose Check again, then Update boot loader again to finish. \(engineDiagnosticsLocation)"
         )
       case .startOverRequired:
         return FailureDisplay(
@@ -1035,9 +1035,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose Check again to start over."
-            : inRecovery
-              ? "Copy the details and check Completed steps. Open \(windowTitle) in macOS to review the unfinished installation."
-              : "Erase the unfinished Linux installation, then choose Check again. \(diagnostics)"
+            : "Erase the unfinished Linux installation, then choose Check again. \(engineDiagnosticsLocation)"
         )
       case .macOSSpaceRequired:
         return FailureDisplay(
@@ -1064,9 +1062,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
-            : inRecovery
-              ? "Open \(windowTitle) in macOS. Remove only what this attempt left on the disk. Keep the earlier installation and start it once, or choose another version."
-              : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
+            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1074,8 +1070,8 @@
           plainDetail: cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Choose Check again to start over. \(diagnostics)"
-            : "Copy the details and check Completed steps before you try again. \(diagnostics)"
+            ? "Choose Check again to start over. \(engineDiagnosticsLocation)"
+            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)"
         )
       }
     }
@@ -1395,9 +1391,8 @@
             plainDetail:
               "Aurora needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
             technicalDetail: technical,
-            remedy: inRecovery
-              ? "Restart in macOS and free space on the selected disk. Then return to Recovery and open \(windowTitle) again."
-              : "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
+            remedy:
+              "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
           )
         case .noEligibleCandidate:
           return FailureDisplay(
