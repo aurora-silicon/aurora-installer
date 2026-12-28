@@ -98,7 +98,8 @@ def restart(d, keep_durable=True):
             os.unlink(f)
 
 
-def install(binary, d, disk, phrase="remove macos and all its data", dry=False, preflight=None):
+def install(binary, d, disk, phrase="remove macos and all its data", dry=False, preflight=None,
+            timeout=600):
     """Runs the disk stage. These cases carry no release, so the read-only
     check of the later stages' inputs is skipped unless `preflight` gives the
     arguments for it (fresh-payload-test.py covers that check)."""
@@ -108,7 +109,7 @@ def install(binary, d, disk, phrase="remove macos and all its data", dry=False, 
     cmd.extend(["--test-skip-preflight"] if preflight is None else preflight)
     if dry:
         cmd.append("--dry-run")
-    return subprocess.run(cmd, input=phrase + "\n", capture_output=True, text=True, timeout=600)
+    return subprocess.run(cmd, input=phrase + "\n", capture_output=True, text=True, timeout=timeout)
 
 
 def state(d):
@@ -222,9 +223,9 @@ def check_dry_run(binary, d, disk):
     req = json.loads(original)
     before = os.stat(disk.path).st_mtime_ns
 
-    def check(label, value, refusal=None):
+    def check(label, value, refusal=None, timeout=600):
         request.write_text(json.dumps(value))
-        p = install(binary, d, disk, dry=True, phrase="")
+        p = install(binary, d, disk, dry=True, phrase="", timeout=timeout)
         if (os.stat(disk.path).st_mtime_ns != before or state(d).get("log")
                 or durable(d) or Path(d, "journal.json").exists() or "Type “" in p.stdout):
             fail(f"dry run changed the disk, started a journal or asked for confirmation: {label}")
@@ -244,6 +245,10 @@ def check_dry_run(binary, d, disk):
         check("unreachable root", dict(req, root=offline), "curl 7")
         stalled = dict(req["boot"], source="https://example.invalid/slow.img")
         check("stalled boot", dict(req, boot=stalled), "timed out")
+        overlong = dict(req["boot"], source="https://example.invalid/overlong.img")
+        check("overlong boot", dict(req, boot=overlong), "longer", timeout=20)
+        stuck = dict(req["boot"], source="https://example.invalid/overlong-stuck.img")
+        check("overlong stuck boot", dict(req, boot=stuck), "longer", timeout=20)
         check("valid images", req)
     finally:
         request.write_bytes(original)
@@ -445,6 +450,19 @@ def main():
     if durable(d) != [saved] or json.loads(Path(saved).read_bytes()) != before_timeout:
         fail("stalled root changed the durable journal")
     lines.append("stalled root.img: reported unfinished, durable journal unchanged")
+    restart(d)
+
+    # An overlong stream after the layout exists must stop promptly even when
+    # SIGTERM is ignored, and leave root pending.
+    overlong = dict(req["root"], source="https://example.invalid/overlong.img")
+    Path(d, "request.json").write_text(json.dumps(dict(req, root=overlong)))
+    p = install(binary, d, disk, timeout=20)
+    if (p.returncode != 1 or "longer" not in p.stderr or "unfinished" not in p.stderr
+            or "Nothing was changed" in p.stderr):
+        fail(f"overlong root: {p.returncode} {p.stderr}")
+    if durable(d) != [saved] or json.loads(Path(saved).read_bytes()) != before_timeout:
+        fail("overlong root changed the durable journal")
+    lines.append("overlong root.img: stopped promptly, reported unfinished, durable journal unchanged")
     restart(d)
 
     json.dump(req, open(os.path.join(d, "request.json"), "w"))

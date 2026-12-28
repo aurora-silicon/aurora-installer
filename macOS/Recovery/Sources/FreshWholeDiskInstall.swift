@@ -700,11 +700,20 @@ enum FreshWholeDiskInstall {
   }
 
   private static func closeImageInput(_ input: FileHandle, process: Process?) {
-    if let process, process.isRunning {
-      process.terminate()
-      process.waitUntilExit()
+    // Close the read end first so an overlong stream stops with EPIPE/SIGPIPE
+    // even when the launcher or Recovery ignores SIGTERM.
+    input.closeFile()
+    guard let process, process.isRunning else { return }
+    process.terminate()
+    let deadline = ProcessInfo.processInfo.systemUptime + 2
+    while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+      usleep(20_000)
     }
-    if process == nil { input.closeFile() }
+    if process.isRunning {
+      let pid = process.processIdentifier
+      if pid > 0 { kill(pid, SIGKILL) }
+    }
+    process.waitUntilExit()
   }
 
   private static func checkDownload(_ process: Process, image: String, state: String) throws {

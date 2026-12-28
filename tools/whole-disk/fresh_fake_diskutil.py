@@ -33,8 +33,10 @@ usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil|mou
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
+import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -98,6 +100,31 @@ def main():
                               ("--proto-redir", "=https")):
             if option not in args or args[args.index(option) + 1] != value:
                 die(f"missing curl option {option} {value}")
+        if args[-1] == "https://example.invalid/overlong.img":
+            # Launcher and Recovery ignore SIGTERM; keep streaming past the
+            # expected size so closing the pipe must stop it promptly.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            block = b"\x00" * 65536
+            try:
+                while True:
+                    sys.stdout.buffer.write(block)
+                    sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                sys.exit(23)
+        if args[-1] == "https://example.invalid/overlong-stuck.img":
+            # Ignore SIGTERM, write a full 4 MiB chunk past the 64 MiB fixture
+            # so readData(ofLength: 4 MiB) returns immediately, then stall
+            # without writing so only the SIGKILL fallback can end the process.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            block = b"\x00" * 65536
+            try:
+                for _ in range((68 << 20) // len(block)):
+                    sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                sys.exit(23)
+            time.sleep(60)
+            sys.exit(0)
         sys.exit(28 if args[-1] == "https://example.invalid/slow.img" else 7)
     state = json.load(open(state_path))
     parts = entries(image)
