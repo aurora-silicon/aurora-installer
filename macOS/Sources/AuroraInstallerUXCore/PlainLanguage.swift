@@ -840,7 +840,8 @@
     /// appears only when the helper proved it from the installation journal.
     public static func engineFailure(
       _ notice: EngineFailureNotice,
-      technicalDetail: String
+      technicalDetail: String,
+      inRecovery: Bool = AuroraRecoveryInstall.isActive
     ) -> FailureDisplay {
       let unchanged = notice.diskUnchanged
       let diskState =
@@ -959,10 +960,10 @@
           plainDetail: "This Mac’s firmware is older than \(needed). \(diskState)",
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Install \(update) in System Settings → General → Software Update, then open \(windowTitle) again."
+            ? updateGuidance(update, inRecovery: inRecovery)
             : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
-          actionURL: unchanged ? softwareUpdateSettingsURL : nil,
-          actionTitle: unchanged ? openSoftwareUpdate : nil
+          actionURL: unchanged && !inRecovery ? softwareUpdateSettingsURL : nil,
+          actionTitle: unchanged && !inRecovery ? openSoftwareUpdate : nil
         )
       case .networkUnavailable:
         return FailureDisplay(
@@ -992,7 +993,8 @@
           remedy: !unchanged
             ? "Copy the details and check Completed steps before you try again."
             : NativeInstallerExecutor.isPrebootAdminListSummary(notice.summary)
-              ? prebootAdminListRemedy : "Update the installer and choose Check again."
+              ? (inRecovery ? recoveryAdminListRemedy : prebootAdminListRemedy)
+              : "Update the installer and choose Check again."
         )
       case .reinstallRequired:
         return FailureDisplay(
@@ -1072,6 +1074,23 @@
     /// count purgeable space, such as iCloud files it can download again.
     static let purgeableSpaceNote =
       "Finder may count space macOS hasn’t freed yet, so free a little more than shown."
+
+    private static func updateGuidance(_ update: String, inRecovery: Bool) -> String {
+      if inRecovery {
+        return
+          "Restart in macOS and install \(update) using Software Update. Then return to Recovery and open \(windowTitle) again."
+      }
+      return
+        "Install \(update) in System Settings → General → Software Update, then open \(windowTitle) again."
+    }
+
+    private static let recoveryFirmwareRemedy =
+      "Restart in macOS and check Software Update. After updating, return to Recovery and open \(windowTitle) again."
+
+    // In Recovery, / refers to the running recovery system.
+    private static let recoveryAdminListRemedy =
+      "Restart in the macOS installation you selected and open \(windowTitle) there. If the check fails again, follow the repair instructions in macOS."
+
     /// macOS writes its Preboot list of Recovery administrators from its
     /// accounts, and rewrites it on request. Nothing of the installer's runs.
     static let prebootAdminListRemedy =
@@ -1169,7 +1188,7 @@
             || (notice.reason == .recoveryPreparation
               && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
         {
-          let display = engineFailure(notice, technicalDetail: technical)
+          let display = engineFailure(notice, technicalDetail: technical, inRecovery: inRecovery)
           return FailureDisplay(
             headline: display.headline, plainDetail: display.plainDetail,
             technicalDetail: display.technicalDetail, remedy: display.remedy,
@@ -1224,7 +1243,7 @@
               "Keep your Mac plugged in. Copy the details and check Completed steps before you try again."
           )
         case .engineFailed(let notice):
-          return engineFailure(notice, technicalDetail: technical)
+          return engineFailure(notice, technicalDetail: technical, inRecovery: inRecovery)
         case .helperRejected(let domain, let code):
           let replaced = ClosedEngineHelperError.beingReplaced as NSError
           if domain == replaced.domain, code == replaced.code {
@@ -1399,10 +1418,9 @@
             plainDetail:
               "This Mac’s firmware is older than macOS \(version), which this release needs. The disk wasn’t changed.",
             technicalDetail: technical,
-            remedy:
-              "Install macOS \(version) or later in System Settings → General → Software Update, then open \(windowTitle) again.",
-            actionURL: softwareUpdateSettingsURL,
-            actionTitle: openSoftwareUpdate
+            remedy: updateGuidance("macOS \(version) or later", inRecovery: inRecovery),
+            actionURL: inRecovery ? nil : softwareUpdateSettingsURL,
+            actionTitle: inRecovery ? nil : openSoftwareUpdate
           )
         case .firmwareBelowRelease(let version, let check, let detected, let required):
           return FailureDisplay(
@@ -1410,10 +1428,11 @@
             plainDetail:
               "This Mac’s \(check) is \(detected). Aurora needs \(required) or later. The disk wasn’t changed.",
             technicalDetail: technical,
-            remedy:
-              "Install any update in System Settings → General → Software Update, then open \(windowTitle) again. If there’s none, reinstall macOS \(version) from Recovery.",
-            actionURL: softwareUpdateSettingsURL,
-            actionTitle: openSoftwareUpdate
+            remedy: inRecovery
+              ? recoveryFirmwareRemedy
+              : "Install any update in System Settings → General → Software Update, then open \(windowTitle) again. If there’s none, reinstall macOS \(version) from Recovery.",
+            actionURL: inRecovery ? nil : softwareUpdateSettingsURL,
+            actionTitle: inRecovery ? nil : openSoftwareUpdate
           )
         case .firmwareUnavailable:
           return FailureDisplay(
@@ -1421,8 +1440,7 @@
             plainDetail:
               "The release has no boot firmware for this Mac’s macOS and firmware versions. The disk wasn’t changed.",
             technicalDetail: technical,
-            remedy:
-              "Update macOS, then choose Check again."
+            remedy: inRecovery ? recoveryFirmwareRemedy : "Update macOS, then choose Check again."
           )
         case .releaseLacksMachOStartup:
           return FailureDisplay(

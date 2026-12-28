@@ -663,6 +663,71 @@
       XCTAssertTrue(heldRemedy.hasSuffix("then review it."))
     }
 
+    func testRecoveryFirmwareGuidanceKeepsTheVersionWithoutOpeningSettings() throws {
+      let summary = try XCTUnwrap(EngineFailureReason.macOSUpdateSummary(version: "26.6.2"))
+      let failures: [(error: any Error, namesVersion: Bool)] = [
+        (InstallerPlanPreparationError.macOSUpdateRequired(version: "26.6.2"), true),
+        (
+          EngineXPCSubmissionError.engineFailed(
+            EngineFailureNotice(
+              reason: .macOSUpdateRequired, exitStatus: 1, diskUnchanged: true, summary: summary)),
+          true
+        ),
+        (
+          InstallerPlanPreparationError.firmwareBelowRelease(
+            version: "26.6.2", check: "Recovery", detected: "1", required: "2"),
+          false
+        ),
+        (InstallerPlanPreparationError.firmwareUnavailable, false),
+      ]
+      for (error, namesVersion) in failures {
+        let recovery = PlainLanguage.failure(for: error, inRecovery: true)
+        let desktop = PlainLanguage.failure(for: error, inRecovery: false)
+        XCTAssertEqual(recovery.headline, desktop.headline)
+        XCTAssertEqual(recovery.plainDetail, desktop.plainDetail)
+        XCTAssertEqual(recovery.technicalDetail, desktop.technicalDetail)
+        XCTAssertNil(recovery.actionURL)
+        XCTAssertNil(recovery.actionTitle)
+        let remedy = try XCTUnwrap(recovery.remedy)
+        XCTAssertTrue(remedy.hasPrefix("Restart in macOS"))
+        XCTAssertTrue(remedy.contains("Software Update"))
+        XCTAssertTrue(remedy.contains("return to Recovery"))
+        if namesVersion {
+          XCTAssertTrue(remedy.contains("macOS 26.6.2 or later"))
+          XCTAssertEqual(desktop.actionURL, PlainLanguage.softwareUpdateSettingsURL)
+        }
+      }
+    }
+
+    func testRecoveryPrebootRefusalPointsBackToTheSelectedSystem() throws {
+      let summary =
+        "The current macOS volume owner could not be verified: "
+        + "the Preboot volume has no list of Recovery administrators."
+      let error = EngineXPCSubmissionError.engineFailed(
+        EngineFailureNotice(
+          reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: true, summary: summary))
+      let failure = PlainLanguage.failure(for: error, inRecovery: true)
+      let remedy = try XCTUnwrap(failure.remedy)
+      XCTAssertTrue(remedy.contains("macOS installation you selected"))
+      XCTAssertFalse(remedy.contains("updatePreboot"))
+      XCTAssertEqual(failure.plainDetail, summary + " The disk wasn’t changed.")
+      XCTAssertEqual(
+        PlainLanguage.failure(for: error, inRecovery: false).remedy,
+        PlainLanguage.prebootAdminListRemedy)
+    }
+
+    func testRecoveryKeepsTheWarningWhenTheDiskMayHaveChanged() throws {
+      for reason in [EngineFailureReason.macOSUpdateRequired, .recoveryPreparation] {
+        let notice = EngineFailureNotice(
+          reason: reason, exitStatus: 1, diskUnchanged: false, summary: "")
+        let failure = PlainLanguage.engineFailure(
+          notice, technicalDetail: "detail", inRecovery: true)
+        XCTAssertTrue(try XCTUnwrap(failure.remedy).hasPrefix("Copy the details"))
+        XCTAssertNil(failure.actionURL)
+        XCTAssertNil(failure.actionTitle)
+      }
+    }
+
     func testAMacOnOlderFirmwareIsToldWhichMacOSToInstall() throws {
       let summary = try XCTUnwrap(EngineFailureReason.macOSUpdateSummary(version: "26.6.2"))
       let failure = PlainLanguage.failure(
