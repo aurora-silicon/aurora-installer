@@ -473,6 +473,11 @@ struct RecoveryHandoffView: View {
     if owner != nil { startupDiskSheet = Self.startupDiskContext(isVerifying: true) }
     Task { @MainActor in
       defer { busy = false }
+      // Another window may have started the handoff while this task was queued.
+      guard !session.isBusy, !finisherRunning, !session.recoveryHandoffInOtherWindow else {
+        startupDiskSheet = nil
+        return
+      }
       do {
         let accepted = try await session.prepareRecoveryHandoffAndShutdown(
           choosingStartupDisk: owner)
