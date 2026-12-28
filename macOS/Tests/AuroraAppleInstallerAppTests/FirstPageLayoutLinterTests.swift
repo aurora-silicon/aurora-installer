@@ -219,10 +219,14 @@
               let leftMargin = picture.minX - card.minX
               let rightMargin = card.maxX - picture.maxX
               if desktop.illustration == .shell {
-                // Horizontal slim row: top and left margins match.
+                // Horizontal shell row: top, left and bottom margins match.
+                let bottomMargin = card.maxY - picture.maxY
                 XCTAssertEqual(
                   topMargin, leftMargin, accuracy: Self.tolerance,
                   "\(ctx): uneven shell margin top=\(topMargin) left=\(leftMargin)")
+                XCTAssertEqual(
+                  bottomMargin, leftMargin, accuracy: Self.tolerance,
+                  "\(ctx): uneven shell bottom margin bottom=\(bottomMargin) left=\(leftMargin)")
               } else {
                 // Vertical card: top, left and right margins match within 1 pt.
                 let margins = [topMargin, leftMargin, rightMargin]
@@ -238,6 +242,35 @@
               XCTAssertEqual(
                 natural / rendered, 1.0, accuracy: 0.02,
                 "\(ctx): \(id) picture cropped or distorted (natural \(natural) vs rendered \(rendered))"
+              )
+            }
+
+            // 5. No dead empty area inside graphical cards below their caption:
+            //    empty space below the last content of a card must be at most
+            //    its bottom margin plus 4 pt (fails on stretched cards).
+            let bottomMarginLimit = DistributionChooserLayout.style.desktopCardPadding + 4.0
+            let kdeBlurb = try XCTUnwrap(frames["desktop-blurb-kde"], ctx)
+            let gnomeBlurb = try XCTUnwrap(frames["desktop-blurb-gnome"], ctx)
+            let kdeBottomGap = kdeCard.maxY - kdeBlurb.maxY
+            let gnomeBottomGap = gnomeCard.maxY - gnomeBlurb.maxY
+            XCTAssertLessThanOrEqual(
+              min(kdeBottomGap, gnomeBottomGap), bottomMarginLimit,
+              "\(ctx): graphical row has empty band below caption (kde=\(kdeBottomGap) pt, gnome=\(gnomeBottomGap) pt > \(bottomMarginLimit) pt)"
+            )
+            if listName != "6-long" {
+              XCTAssertLessThanOrEqual(
+                kdeBottomGap, bottomMarginLimit,
+                "\(ctx): kde card empty space below text \(kdeBottomGap) pt > \(bottomMarginLimit) pt"
+              )
+              XCTAssertLessThanOrEqual(
+                gnomeBottomGap, bottomMarginLimit,
+                "\(ctx): gnome card empty space below text \(gnomeBottomGap) pt > \(bottomMarginLimit) pt"
+              )
+            } else {
+              XCTAssertLessThanOrEqual(
+                max(kdeBottomGap, gnomeBottomGap),
+                DistributionChooserLayout.style.desktopCardPadding + 20.0,
+                "\(ctx): long-text graphical card bottom gap \(max(kdeBottomGap, gnomeBottomGap)) pt"
               )
             }
           }
