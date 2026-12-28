@@ -219,14 +219,26 @@
               let leftMargin = picture.minX - card.minX
               let rightMargin = card.maxX - picture.maxX
               if desktop.illustration == .shell {
-                // Horizontal shell row: top, left and bottom margins match.
+                // Horizontal shell row: capped at KDE/GNOME picture height,
+                // symmetrically centred vertically, leading edge aligned.
                 let bottomMargin = card.maxY - picture.maxY
+                let kdePic = try XCTUnwrap(frames["desktop-picture-kde"], ctx)
+                let gnomePic = try XCTUnwrap(frames["desktop-picture-gnome"], ctx)
+                XCTAssertLessThanOrEqual(
+                  picture.height, min(kdePic.height, gnomePic.height) + Self.tolerance,
+                  "\(ctx): shell preview taller than graphical desktops (\(picture.height) > \(min(kdePic.height, gnomePic.height)))"
+                )
                 XCTAssertEqual(
-                  topMargin, leftMargin, accuracy: Self.tolerance,
-                  "\(ctx): uneven shell margin top=\(topMargin) left=\(leftMargin)")
+                  leftMargin, DistributionChooserLayout.style.desktopCardPadding,
+                  accuracy: Self.tolerance,
+                  "\(ctx): shell left margin \(leftMargin) != \(DistributionChooserLayout.style.desktopCardPadding)"
+                )
                 XCTAssertEqual(
-                  bottomMargin, leftMargin, accuracy: Self.tolerance,
-                  "\(ctx): uneven shell bottom margin bottom=\(bottomMargin) left=\(leftMargin)")
+                  topMargin, bottomMargin, accuracy: Self.tolerance,
+                  "\(ctx): shell vertical margins uneven top=\(topMargin) bottom=\(bottomMargin)")
+                XCTAssertGreaterThanOrEqual(
+                  topMargin, DistributionChooserLayout.style.desktopCardPadding - Self.tolerance,
+                  "\(ctx): shell top margin \(topMargin) < padding")
               } else {
                 // Vertical card: top, left and right margins match within 1 pt.
                 let margins = [topMargin, leftMargin, rightMargin]
@@ -301,6 +313,24 @@
       let onDark = InstallerPalette.accessibleForegroundColor(on: deepIndigo)
       XCTAssertGreaterThanOrEqual(InstallerPalette.contrastRatio(onDark, deepIndigo), 4.5)
       XCTAssertGreaterThan(onDark.usingColorSpace(.sRGB)!.redComponent, 0.95)
+    }
+
+    func testFooterTrademarkNoticeMeetsWCAGAAContrastInLightAndDark() {
+      for (name, palette) in [("aurora", InstallerPalette.aurora), ("omarchy", .omarchy)] {
+        for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+          let appearance = NSAppearance(named: appearanceName)!
+          var fg = palette.footerNoteText.nsColor
+          var bg = palette.background.nsColor
+          appearance.performAsCurrentDrawingAppearance {
+            fg = palette.footerNoteText.nsColor.usingColorSpace(.sRGB) ?? fg
+            bg = palette.background.nsColor.usingColorSpace(.sRGB) ?? bg
+          }
+          let ratio = InstallerPalette.contrastRatio(fg, bg)
+          XCTAssertGreaterThanOrEqual(
+            ratio, 4.5,
+            "\(name) \(appearanceName.rawValue) footer trademark text contrast \(ratio) < 4.5")
+        }
+      }
     }
   }
 #endif
