@@ -95,7 +95,9 @@ struct InstallerLogView: View {
         .accessibilityAddTraits(.updatesFrequently)
       }
       Spacer(minLength: 8)
-      if let url = store.file?.url {
+      if AuroraRecoveryInstall.isActive {
+        Text("Save the log before leaving Recovery.")
+      } else if let url = store.file?.url {
         Button {
           NSWorkspace.shared.activateFileViewerSelecting([url])
         } label: {

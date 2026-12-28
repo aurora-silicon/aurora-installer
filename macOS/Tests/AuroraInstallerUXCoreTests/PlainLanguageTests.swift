@@ -944,6 +944,66 @@
       XCTAssertFalse(display.replanAvailable)
     }
 
+    func testRecoveryFirstAidStartsFromTheCurrentSession() throws {
+      for reason in [EngineFailureReason.apfsVerificationFailed, .apfsResizeFailed] {
+        for unchanged in [false, true] {
+          let error = EngineXPCSubmissionError.engineFailed(
+            EngineFailureNotice(
+              reason: reason, exitStatus: 1, diskUnchanged: unchanged, summary: "APFS error"))
+          let display = PlainLanguage.failure(for: error, inRecovery: true)
+          let desktop = PlainLanguage.failure(for: error, inRecovery: false)
+          XCTAssertEqual(display.plainDetail, desktop.plainDetail)
+          XCTAssertEqual(display.technicalDetail, desktop.technicalDetail)
+          XCTAssertFalse(display.replanAvailable)
+          let remedy = try XCTUnwrap(display.remedy)
+          XCTAssertTrue(remedy.contains("Quit " + PlainLanguage.windowTitle))
+          XCTAssertTrue(remedy.contains("Disk Utility"))
+          XCTAssertTrue(remedy.contains("First Aid"))
+          XCTAssertFalse(remedy.contains("Start your Mac in macOS Recovery"))
+          XCTAssertEqual(remedy.contains("Completed steps"), !unchanged)
+          XCTAssertEqual(remedy.contains("backup"), reason == .apfsResizeFailed)
+          XCTAssertEqual(remedy.contains("Show All Devices"), reason == .apfsResizeFailed)
+          XCTAssertTrue(try XCTUnwrap(desktop.remedy).contains("Start your Mac in macOS Recovery"))
+        }
+      }
+    }
+
+    func testRecoveryDoesNotPromiseADesktopLogOrOfferErase() throws {
+      for reason in EngineFailureReason.allCases {
+        for unchanged in [false, true] {
+          let notice = EngineFailureNotice(
+            reason: reason, exitStatus: 1, diskUnchanged: unchanged, summary: "")
+          let failure = PlainLanguage.engineFailure(
+            notice, technicalDetail: "detail", inRecovery: true)
+          let remedy = failure.remedy ?? ""
+          XCTAssertFalse(remedy.contains("~/Library/Logs"), "\(reason)")
+          XCTAssertFalse(remedy.contains("Erase Linux"), "\(reason)")
+          XCTAssertFalse(remedy.contains("Erase the unfinished"), "\(reason)")
+          if reason == .unclassified {
+            XCTAssertTrue(remedy.contains("before leaving Recovery"))
+            let desktop = PlainLanguage.engineFailure(
+              notice, technicalDetail: "detail", inRecovery: false)
+            XCTAssertTrue(try XCTUnwrap(desktop.remedy).contains("~/Library/Logs"))
+          }
+        }
+      }
+    }
+
+    func testRecoverySpaceShortfallKeepsTheNumbersAndExplainsWhereToFreeSpace() throws {
+      let error = InstallerAllocationRecommendationError.insufficientSpace(
+        requiredBytes: 40_000_000_001, availableBytes: 31_000_000_000)
+      let failure = PlainLanguage.failure(for: error, inRecovery: true)
+      let desktop = PlainLanguage.failure(for: error, inRecovery: false)
+      XCTAssertEqual(failure.headline, desktop.headline)
+      XCTAssertTrue(failure.headline.contains("10 GB"))
+      XCTAssertEqual(failure.plainDetail, desktop.plainDetail)
+      let remedy = try XCTUnwrap(failure.remedy)
+      XCTAssertTrue(remedy.contains("Restart in macOS"))
+      XCTAssertTrue(remedy.contains("return to Recovery"))
+      XCTAssertFalse(remedy.contains("Erase Linux"))
+      XCTAssertTrue(try XCTUnwrap(desktop.remedy).contains("Erase Linux"))
+    }
+
     func testAPFSVerificationFailureGuidesToRecoveryFirstAid() throws {
       let matchedSummary =
         "macOS APFS verification failed before resizing the disk (error -69716). "

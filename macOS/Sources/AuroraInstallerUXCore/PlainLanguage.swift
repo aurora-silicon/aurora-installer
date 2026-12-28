@@ -848,6 +848,11 @@
         unchanged
         ? "The disk wasn’t changed."
         : "The installer couldn’t confirm whether disk changes started."
+      // The desktop user's Library isn't the home directory of the Recovery app.
+      let diagnostics =
+        inRecovery
+        ? "In Details, choose Copy and save the text before leaving Recovery."
+        : engineDiagnosticsLocation
       // The helper's summary names the check that stopped and why. It is
       // already one printable line; a blank one leaves only the disk state.
       let cause = notice.summary.isEmpty ? diskState : "\(notice.summary) \(diskState)"
@@ -868,7 +873,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "\(snapshots)Choose \(replanAction) to make a new plan, then review it."
-            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
+            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
           replanAvailable: unchanged
         )
       case .diskLayoutChanged:
@@ -879,7 +884,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose \(replanAction) to make a new plan, then review it."
-            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
+            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
           replanAvailable: unchanged
         )
       case .deviceUnsupported:
@@ -898,8 +903,8 @@
             ? "The plan failed a safety check. \(diskState)" : cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Choose Check again to make a new plan. \(engineDiagnosticsLocation)"
-            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)"
+            ? "Choose Check again to make a new plan. \(diagnostics)"
+            : "Copy the details and check Completed steps before you try again. \(diagnostics)"
         )
       case .firmwarePreparation:
         return FailureDisplay(
@@ -916,7 +921,7 @@
           plainDetail: cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(engineDiagnosticsLocation)"
+            ? "This isn’t a network or disk space problem, and checking again won’t help. Copy the details and report them on GitHub Issues. \(diagnostics)"
             : "Copy the details and check Completed steps before you try again."
         )
       case .apfsVerificationFailed:
@@ -927,12 +932,14 @@
               + diskState
             : cause,
           technicalDetail: technicalDetail,
-          remedy: unchanged
-            ? "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
-              + "macOS volume and container. Then restart macOS and try installing again."
-            : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
-              + "macOS volume and container. Copy the details and check Completed steps before "
-              + "you try again. \(engineDiagnosticsLocation)"
+          remedy: inRecovery
+            ? recoveryFirstAid(unchanged: unchanged, resize: false)
+            : unchanged
+              ? "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+                + "macOS volume and container. Then restart macOS and try installing again."
+              : "Start your Mac in macOS Recovery, open Disk Utility, and run First Aid on your "
+                + "macOS volume and container. Copy the details and check Completed steps before "
+                + "you try again. \(diagnostics)"
         )
       case .apfsResizeFailed:
         return FailureDisplay(
@@ -941,14 +948,16 @@
             ? "macOS stopped while resizing APFS container structures. " + diskState
             : cause,
           technicalDetail: technicalDetail,
-          remedy: unchanged
-            ? "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
-              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
-              + "the container, and the internal disk. Then restart macOS and try installing again."
-            : "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
-              + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
-              + "the container, and the internal disk. Copy the details and check Completed steps "
-              + "before you try again. \(engineDiagnosticsLocation)"
+          remedy: inRecovery
+            ? recoveryFirstAid(unchanged: unchanged, resize: true)
+            : unchanged
+              ? "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+                + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+                + "the container, and the internal disk. Then restart macOS and try installing again."
+              : "Make sure your backup is current. Start your Mac in macOS Recovery, open Disk "
+                + "Utility (View → Show All Devices), and run First Aid on each macOS volume, "
+                + "the container, and the internal disk. Copy the details and check Completed steps "
+                + "before you try again. \(diagnostics)"
         )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)
@@ -961,7 +970,7 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? updateGuidance(update, inRecovery: inRecovery)
-            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)",
+            : "Copy the details and check Completed steps before you try again. \(diagnostics)",
           actionURL: unchanged && !inRecovery ? softwareUpdateSettingsURL : nil,
           actionTitle: unchanged && !inRecovery ? openSoftwareUpdate : nil
         )
@@ -1001,8 +1010,9 @@
           headline: "Update this installation’s boot loader first",
           plainDetail: cause,
           technicalDetail: technicalDetail,
-          remedy:
-            "\(bootLoaderUpdateRemedy) Or choose Erase Linux and install again. \(engineDiagnosticsLocation)"
+          remedy: inRecovery
+            ? recoveryBootLoaderRemedy
+            : "\(bootLoaderUpdateRemedy) Or choose Erase Linux and install again. \(diagnostics)"
         )
       case .bootLoaderUpdateRefused:
         return FailureDisplay(
@@ -1011,9 +1021,11 @@
             ? bootLoaderUpdateState(unchanged: unchanged)
             : "\(notice.summary) \(bootLoaderUpdateState(unchanged: unchanged))",
           technicalDetail: technicalDetail,
-          remedy: unchanged
-            ? "Fix the problem above, then choose Check again and Update boot loader. \(engineDiagnosticsLocation)"
-            : "Choose Check again, then Update boot loader again to finish. \(engineDiagnosticsLocation)"
+          remedy: inRecovery
+            ? recoveryBootLoaderRemedy
+            : unchanged
+              ? "Fix the problem above, then choose Check again and Update boot loader. \(diagnostics)"
+              : "Choose Check again, then Update boot loader again to finish. \(diagnostics)"
         )
       case .startOverRequired:
         return FailureDisplay(
@@ -1023,7 +1035,9 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Choose Check again to start over."
-            : "Erase the unfinished Linux installation, then choose Check again. \(engineDiagnosticsLocation)"
+            : inRecovery
+              ? "Copy the details and check Completed steps. Open \(windowTitle) in macOS to review the unfinished installation."
+              : "Erase the unfinished Linux installation, then choose Check again. \(diagnostics)"
         )
       case .macOSSpaceRequired:
         return FailureDisplay(
@@ -1050,7 +1064,9 @@
           technicalDetail: technicalDetail,
           remedy: unchanged
             ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
-            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
+            : inRecovery
+              ? "Open \(windowTitle) in macOS. Remove only what this attempt left on the disk. Keep the earlier installation and start it once, or choose another version."
+              : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1058,8 +1074,8 @@
           plainDetail: cause,
           technicalDetail: technicalDetail,
           remedy: unchanged
-            ? "Choose Check again to start over. \(engineDiagnosticsLocation)"
-            : "Copy the details and check Completed steps before you try again. \(engineDiagnosticsLocation)"
+            ? "Choose Check again to start over. \(diagnostics)"
+            : "Copy the details and check Completed steps before you try again. \(diagnostics)"
         )
       }
     }
@@ -1074,6 +1090,21 @@
     /// count purgeable space, such as iCloud files it can download again.
     static let purgeableSpaceNote =
       "Finder may count space macOS hasn’t freed yet, so free a little more than shown."
+
+    private static let recoveryBootLoaderRemedy =
+      "Open \(windowTitle) in macOS to review the boot loader update for this installation."
+
+    private static func recoveryFirstAid(unchanged: Bool, resize: Bool) -> String {
+      let review = unchanged ? "" : "Copy the details and check Completed steps. "
+      if resize {
+        return
+          "\(review)Make sure your backup is current. Quit \(windowTitle). In Disk Utility, "
+          + "choose View → Show All Devices and run First Aid on each macOS volume, "
+          + "the container, and the internal disk."
+      }
+      return
+        "\(review)Quit \(windowTitle). In Disk Utility, run First Aid on the selected macOS volume and its container."
+    }
 
     private static func updateGuidance(_ update: String, inRecovery: Bool) -> String {
       if inRecovery {
@@ -1364,8 +1395,9 @@
             plainDetail:
               "Aurora needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
             technicalDetail: technical,
-            remedy:
-              "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
+            remedy: inRecovery
+              ? "Restart in macOS and free space on the selected disk. Then return to Recovery and open \(windowTitle) again."
+              : "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
           )
         case .noEligibleCandidate:
           return FailureDisplay(
