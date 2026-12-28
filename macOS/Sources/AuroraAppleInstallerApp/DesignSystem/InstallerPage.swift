@@ -40,9 +40,11 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   /// With `scrolls`: when the content fits, lay it out in the whole room
   /// between the title and the footer, so flexible parts (the chooser's hero
   /// card) grow into it instead of leaving an empty band; when it doesn't
-  /// fit, scroll as usual. Before scrolling it tries the content once more
-  /// with less height (see `InstallerCompactReader`).
+  /// fit, scroll as usual.
   var grows = false
+  /// With `grows`: before scrolling, try the content once more with less
+  /// height (see `InstallerCompactReader`).
+  var compacts = false
   @ViewBuilder var content: () -> Content
   @ViewBuilder var note: () -> Note
   @ViewBuilder var actions: () -> Actions
@@ -87,16 +89,17 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
   }
 
   @ViewBuilder private var contentArea: some View {
-    if scrolls, grows {
-      // The first layout that fits wins: the content at its own height,
-      // stretched to the room; else the same content in a scroll view.
+    if scrolls, grows, compacts {
+      // `ViewThatFits` stops the app when two of its views carry the same
+      // explicit identity. The stacks keep an `id` in the content from
+      // reaching it.
       ViewThatFits(in: .vertical) {
-        content()
+        VStack(spacing: 0) { content() }
           .padding(.vertical, Space.l)
           .frame(
             maxWidth: .infinity, maxHeight: .infinity,
             alignment: centersContent ? .center : .topLeading)
-        content()
+        VStack(spacing: 0) { content() }
           .environment(\.installerCompactHeight, true)
           .padding(.vertical, Space.s)
           .frame(
@@ -108,6 +111,18 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
             Rectangle().fill(flavour.palette.border.color).frame(height: 1)
               .accessibilityHidden(true)
           }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    } else if scrolls, grows {
+      // The first layout that fits wins: the content at its own height,
+      // stretched to the room; else the same content in a scroll view.
+      ViewThatFits(in: .vertical) {
+        content()
+          .padding(.vertical, Space.l)
+          .frame(
+            maxWidth: .infinity, maxHeight: .infinity,
+            alignment: centersContent ? .center : .topLeading)
+        scrolling
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     } else if scrolls {

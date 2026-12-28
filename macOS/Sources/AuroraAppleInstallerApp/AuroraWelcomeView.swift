@@ -199,7 +199,7 @@ struct AuroraWelcomeView: View {
   private var chooser: some View {
     InstallerPage(
       header: InstallerPageHeader(device: device, channel: channel), step: .choose,
-      title: "What would you like to install?", scrolls: true, grows: true
+      title: "What would you like to install?", scrolls: true, grows: true, compacts: true
     ) {
       Group {
         if showsHero, let featured {
