@@ -2,7 +2,7 @@ import Foundation
 
 /// What an install report says about this Mac and this release. Every value is
 /// shared by all Macs of the model or everyone installing the release.
-public struct InstallStatsFacts: Equatable, Sendable {
+public struct InstallStatsFacts: Codable, Equatable, Sendable {
   public let installer: String
   public let channel: String
   /// The signed catalog's sequence number: it names the published release, and
@@ -46,7 +46,7 @@ public struct InstallStatsFacts: Equatable, Sendable {
 
 /// The steps the Install screen lists (`PlainLanguage.installSteps`), by the
 /// names the statistics service accepts.
-public enum InstallStatsPhase: String, CaseIterable, Sendable {
+public enum InstallStatsPhase: String, CaseIterable, Codable, Sendable {
   case gettingReady = "getting_ready"
   case checkingMac = "checking_mac"
   case makingRoom = "making_room"
@@ -62,9 +62,13 @@ public enum InstallStatsPhase: String, CaseIterable, Sendable {
 struct InstallStatsClock: Sendable {
   private let startedAt: Date
   private var starts: [(phase: InstallStatsPhase, at: Date)]
+  /// False for a resumed installation: its earlier steps are replayed all at
+  /// once, so when each one began isn't known.
+  private let timesSteps: Bool
 
-  init(startedAt: Date) {
+  init(startedAt: Date, timesSteps: Bool = true) {
     self.startedAt = startedAt
+    self.timesSteps = timesSteps
     starts = [(.gettingReady, startedAt)]
   }
 
@@ -81,6 +85,7 @@ struct InstallStatsClock: Sendable {
   func totalSeconds(until end: Date) -> Int { Self.rounded(end.timeIntervalSince(startedAt)) }
 
   func phaseSeconds(until end: Date) -> [String: Int] {
+    guard timesSteps else { return [:] }
     var result = [String: Int]()
     for (index, start) in starts.enumerated() {
       let next = index + 1 < starts.count ? starts[index + 1].at : end
@@ -96,12 +101,52 @@ struct InstallStatsClock: Sendable {
 }
 
 /// How the installation gets its space, or what it renews.
-public enum InstallStatsMode: String, Sendable {
+public enum InstallStatsMode: String, Codable, Sendable {
   /// Another system gives up space.
   case alongside
   case freeSpace = "free_space"
   case reinstall
   case bootUpdate = "boot_update"
+}
+
+/// What an installation's report needs, kept on this Mac beside the saved job
+/// until the result is known: an installation can finish after a restart or
+/// after Try again, when the plan and the choice are gone from memory. Without
+/// a yes it is never sent.
+struct SavedInstallStats: Codable, Equatable, Sendable {
+  struct Failure: Codable, Equatable, Sendable {
+    let phase: InstallStatsPhase
+    /// Nil in a record an older version of the app saved.
+    var reason: InstallStatsFailureReason?
+    let endedAt: Date
+  }
+
+  let reportID: UUID
+  let facts: InstallStatsFacts
+  let mode: InstallStatsMode
+  let encrypted: Bool
+  let linuxBytes: UInt64
+  let startedAt: Date
+  /// Nil until the person answers; the installer asks once, at the end. After
+  /// a no there is no record.
+  var shares: Bool?
+  /// A failure the person can still continue from. It is the result only if
+  /// they start over instead.
+  var failure: Failure?
+}
+
+/// The question at the end of an installation whose report the person hasn't
+/// decided about. Nothing is sent unless the answer is Share.
+public struct InstallStatsQuestion: Equatable, Sendable {
+  /// The report as it will be sent. For a failure the installation can still
+  /// continue from, the result is left open.
+  public let report: String
+  public let resultIsKnown: Bool
+
+  public init(report: String, resultIsKnown: Bool) {
+    self.report = report
+    self.resultIsKnown = resultIsKnown
+  }
 }
 
 /// The one report the installer sends when the person chose to share it.
@@ -113,6 +158,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
   let reportID: String
   let outcome: String
   let failedPhase: String?
+  let failedReason: String?
   let mode: String
   /// Nil for a boot loader update, which leaves the disk as it is.
   let encrypted: Bool?
@@ -133,6 +179,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     case chip, seconds
     case reportID = "report_id"
     case failedPhase = "failed_phase"
+    case failedReason = "failed_reason"
     case macOS = "macos"
     case diskGB = "disk_gb"
     case phaseSeconds = "phase_seconds"
@@ -141,12 +188,13 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
   /// `failedPhase` nil means the installer finished.
   init(
     facts: InstallStatsFacts, mode: InstallStatsMode, encrypted: Bool, linuxBytes: UInt64,
-    failedPhase: InstallStatsPhase?,
+    failedPhase: InstallStatsPhase?, failedReason: InstallStatsFailureReason? = nil,
     clock: InstallStatsClock, endedAt: Date, id: UUID = UUID()
   ) {
     reportID = id.uuidString.lowercased()
     outcome = failedPhase == nil ? "completed" : "failed"
     self.failedPhase = failedPhase?.rawValue
+    self.failedReason = failedPhase == nil ? nil : failedReason?.rawValue
     self.mode = mode.rawValue
     self.encrypted = mode == .bootUpdate ? nil : encrypted
     installer = facts.installer
@@ -173,6 +221,13 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     return try encoder.encode(self)
   }
 
+  /// The finished report, laid out for the person to read.
+  var readable: String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+  }
+
   /// The report as the person sees it before installing. What isn't known yet
   /// says so; everything else is the value that will be sent.
   public static func preview(
@@ -181,7 +236,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     let start = Date(timeIntervalSinceReferenceDate: 0)
     let sample = InstallStatsReport(
       facts: facts, mode: mode, encrypted: encrypted, linuxBytes: linuxBytes,
-      failedPhase: .gettingReady,
+      failedPhase: .gettingReady, failedReason: .other,
       clock: InstallStatsClock(startedAt: start), endedAt: start)
     guard let body = try? sample.body(),
       var fields = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -189,6 +244,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     fields["report_id"] = "random, new for each installation"
     fields["outcome"] = "completed or failed"
     fields["failed_phase"] = "only if it fails: the step that stopped"
+    fields["failed_reason"] = "only if it fails: one word from a fixed list"
     fields["seconds"] = "total time, rounded to 10 seconds"
     fields["phase_seconds"] = "time for each step, rounded to 10 seconds"
     guard

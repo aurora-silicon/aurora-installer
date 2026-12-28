@@ -517,7 +517,33 @@ class JobPersistenceTests(unittest.TestCase):
         with patch("ctypes.CDLL") as libc, patch.object(os, "fsync", side_effect=sync):
             libc.return_value.syncfs.side_effect = syncfs
             self.assertEqual(self.publish(), self.path)
-        self.assertEqual(events, ["file", "volume", "directory"])
+        self.assertEqual(events, ["file"] + ["volume", "directory"] * 2)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_old_job_keeps_its_clusters_until_the_new_entry_is_flushed(self):
+        # FAT frees them at the last close, in a write that can land first.
+        old = self.path.stat()
+        real_fsync = os.fsync
+        held = []
+
+        def holds_old():
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    if os.path.samestat(os.fstat(int(fd)), old):
+                        return True
+                except OSError:
+                    pass  # The descriptor of the listing itself.
+            return False
+
+        def sync(fd):
+            real_fsync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                held.append(holds_old())
+
+        with patch.object(os, "fsync", side_effect=sync):
+            self.publish()
+        self.assertEqual(held, [True, False])
+        self.assertFalse(holds_old())
 
     def test_file_sync_failure_keeps_original(self):
         with patch.object(os, "fsync", side_effect=OSError("storage full")):
@@ -525,6 +551,15 @@ class JobPersistenceTests(unittest.TestCase):
                 self.publish()
         self.assertEqual(self.path.read_bytes(), b"prior job")
         self.assertEqual(list(self.directory.iterdir()), [self.path])
+
+    def test_cleanup_failure_preserves_write_error(self):
+        with (
+            patch.object(os, "fsync", side_effect=OSError("storage full")),
+            patch.object(os, "unlink", side_effect=OSError("cleanup failed")),
+        ):
+            with self.assertRaisesRegex(AO.OwnerError, "Cannot save.*storage full"):
+                self.publish()
+        self.assertEqual(self.path.read_bytes(), b"prior job")
 
     def test_directory_sync_failure_stops_after_rename(self):
         def sync(fd):
@@ -557,6 +592,8 @@ class JobPersistenceTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
     def test_compare_all_bytes_after_volume_flush(self):
+        self.path.unlink()  # A first job is flushed once.
+
         def changed(fd):
             self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
             self.assertEqual(self.path.read_bytes(), b"new job")
@@ -1688,6 +1725,42 @@ class Stage1JobCompressionTests(unittest.TestCase):
                 self.assertEqual(events, ["flush", "readback"])
                 with AO.stage1_job_writer_lock(esp):
                     self.assertTrue(AO.read_stage1_job(job)["compress"])
+
+    def test_rename_error_leaves_publication_uncertain(self):
+        import errno
+
+        replace = os.replace
+        _, obj, sha = self.FIXTURES[0]
+        for writer, publish, refusal in self._writers():
+            for prior in (False, True):
+                for applied in (False, True):
+                    with (
+                        self.subTest(writer=writer, prior=prior, applied=applied),
+                        tempfile.TemporaryDirectory() as td,
+                    ):
+                        esp = Path(td) / "esp"
+                        job = esp / "stage1-job.json"
+                        if prior:
+                            publish(esp, obj, sha, False)
+                            before = job.read_bytes()
+
+                        def fail_rename(*args, **kwargs):
+                            if applied:
+                                replace(*args, **kwargs)
+                            raise OSError(errno.EIO, "rename I/O error")
+
+                        with patch.object(os, "replace", fail_rename):
+                            with self.assertRaises(refusal) as ctx:
+                                publish(esp, obj, sha, True)
+                        self.assertIn("rename I/O error", str(ctx.exception))
+                        self.assertIn("Stay in Linux and check the EFI partition", str(ctx.exception))
+                        self.assertEqual(list(esp.iterdir()), [job] if prior or applied else [])
+                        if applied:
+                            self.assertTrue(AO.read_stage1_job(job)["compress"])
+                        elif prior:
+                            self.assertEqual(job.read_bytes(), before)
+                        with AO.stage1_job_writer_lock(esp):
+                            pass
 
     def test_lock_is_released_after_a_failed_publication(self):
         import errno

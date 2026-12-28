@@ -1,6 +1,10 @@
 # aurora-whole-disk
 
+**Keep macOS installed.** The installer and Linux planner remain disabled under [issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423). The behavior below describes the gated implementation.
+
 The Linux half of removing macOS so Aurora gets the whole internal disk. The deletion itself runs in the installation's paired Recovery (`aura remove-macos`), after its recovery account is proven to be a working owner. Design: [macOS/docs/whole-disk.md](../../macOS/docs/whole-disk.md).
+
+For encrypted Btrfs, the planner reserves 1 GiB in addition to allocated chunks when it checks the temporary copy space. When allocation already exceeds the limit, the planner also reports occupied physical bytes where it can verify the profile totals against the device allocation. It counts both copies of DUP blocks and excludes GlobalReserve because Btrfs already includes that space in Metadata. This shows whether packing the same blocks more tightly could fit the limit. A separate minimum device size estimate still matters because of where the blocks sit. The shortfalls overlap. None of these figures predicts how much file deletion would free. Missing, inconsistent or unsupported usage data leaves the allocation refusal in force.
 
 ```sh
 sudo aurora-whole-disk plan                 # dry run: what Recovery would delete and keep

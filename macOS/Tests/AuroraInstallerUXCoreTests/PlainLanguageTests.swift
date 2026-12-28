@@ -1,8 +1,8 @@
 #if os(macOS)
   import Foundation
-  import AuroraAppleInstallerTrustCore
   import XCTest
 
+  @testable import AuroraAppleInstallerTrustCore
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
@@ -47,6 +47,33 @@
           FailureDisplay(
             headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
             isBlockedModel: true)))
+    }
+
+    func testAnUnfinishedResizeIsShownInItsOwnWordsWithTheWayOut() {
+      func page(free: UInt64) -> [String] {
+        let error = NativeInspectionError.containerSmallerThanPartition(
+          partition: "disk0s2", partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560, freeBytes: free)
+        return PlainLanguage.messageLines(PlainLanguage.diskCheckFailure(error))
+      }
+      var lines = [
+        "An earlier resize of this disk hasn’t finished, for example a shrink that was interrupted.",
+        "Nothing is lost: macOS and your files are intact, and this check changed nothing.",
+        "If a resize is still running, let it finish and choose Check again.",
+        "If it’s stuck or was interrupted, restart this Mac and open the installer again.",
+        "If this page comes back, end the resize in Terminal: run sudo diskutil apfs resizeContainer disk0s2 1888865296384 and enter your password.",
+        "You can select and copy the command in Details.",
+        "When it finishes, choose Check again.",
+        "If the installer still stops, save the Installer Log (Command-L) and share it on GitHub Issues.",
+      ]
+      XCTAssertEqual(page(free: 200_000_000_000), lines)
+      // Where macOS would refuse the command, everything about it goes.
+      lines.removeSubrange(4...6)
+      XCTAssertEqual(page(free: 50_000_000_000), lines)
+      // An error without a way out of its own is named, as before.
+      XCTAssertEqual(
+        PlainLanguage.diskCheckFailure(NativeInspectionError.invalidLayout),
+        "The disk compatibility check failed. Installation is unavailable. Details: invalidLayout")
     }
 
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
@@ -655,11 +682,11 @@
       }
     }
 
-    func testAnEarlierInstallationOfThisReleaseIsNamedAndLeftForThePersonToRemove() throws {
+    func testAnEarlierInstallationOfThisReleaseIsNamedAndNeverOfferedForErasing() throws {
       let summary =
         "This disk still holds an earlier install of this release: disk0s4 (EFI ID, 524.3 MB), "
         + "disk0s5 (Boot ID, 2.1 GB), disk0s6 (Root ID, 120.0 GB). "
-        + "Remove it first, then install again."
+        + "Start that one once, or choose another version."
       let display = PlainLanguage.engineFailure(
         EngineFailureNotice(
           reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: true,
@@ -669,15 +696,15 @@
         display.headline, "An earlier installation of this release is still on this Mac")
       XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
       let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
       XCTAssertTrue(remedy.contains("Check again"), remedy)
       XCTAssertFalse(display.replanAvailable)
     }
 
-    func testARetryKeepsTheEarlierInstallationsPartitionsAndRemovalInstructions() throws {
+    func testAFailureAfterDiskChangesKeepsTheEarlierInstallationAndOffersNoRetry() throws {
       let summary =
         "This disk still holds an earlier install of this release: disk0s6 (Root ID, 120.0 GB). "
-        + "Remove it first, then install again."
+        + "Start that one once, or choose another version."
       let error = EngineXPCSubmissionError.engineFailed(
         EngineFailureNotice(
           reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: false,
@@ -688,9 +715,11 @@
       XCTAssertTrue(display.plainDetail.hasPrefix(summary), display.plainDetail)
       XCTAssertEqual(display.technicalDetail, String(describing: error))
       let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
-      XCTAssertTrue(remedy.contains(PlainLanguage.retry), remedy)
-      XCTAssertTrue(display.retryRecoveryAvailable)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
+      XCTAssertTrue(remedy.contains("Remove only what this attempt left"), remedy)
+      XCTAssertTrue(display.plainDetail.contains("made its own partitions"), display.plainDetail)
+      // Trying again would meet the same earlier installation.
+      XCTAssertFalse(display.retryRecoveryAvailable)
     }
 
     func testAResetOnlyErasingFixesOffersEraseLinuxNotCheckAgain() throws {
@@ -1369,6 +1398,17 @@
       XCTAssertEqual(failure.headline, PlainLanguage.blockedHeadline)
     }
 
+    func testHostBlockedUsesNotReadyHeadlineWithoutClaimingUnsupportedModel() {
+      let reason = "Start this installer from macOS on your Mac’s internal storage."
+      let failure = PlainLanguage.failure(
+        for: InstallerAssetPreparationError.hostBlocked(reason)
+      )
+
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+      XCTAssertEqual(failure.plainDetail, reason)
+    }
+
     func testDigestShorteningKeepsBothEnds() {
       let digest = "sha256:" + String(repeating: "a", count: 56) + "beefcafe"
 
@@ -1407,8 +1447,6 @@
     }
 
     func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
-      XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
@@ -1452,6 +1490,45 @@
         PlainLanguage.nextActionMessage(
           .enterRecovery, installConf: .recorded, warnings: [tuningWarning]
         ).contains(tuningWarning))
+    }
+
+    func testPrefetchMeteredWarningAndOfflineTitle() {
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .waitingForNetwork),
+        "Waiting for an internet connection…")
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .awaitingMeteredConfirmation(total: 4_000_000_000)),
+        "Hotspot or metered connection")
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .waitingForNetwork))
+      XCTAssertNil(
+        PlainLanguage.prefetchMeteredWarning(
+          for: .downloading(completed: 0, total: 4_000_000_000, metered: false)))
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .verified))
+
+      let confirmSized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 4_000_000_000))
+      XCTAssertNotNil(confirmSized)
+      XCTAssertTrue(confirmSized?.contains("hotspot or metered") == true)
+      XCTAssertTrue(confirmSized?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+      XCTAssertTrue(confirmSized?.contains("Nothing downloads until you confirm") == true)
+
+      let confirmUnsized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 0))
+      XCTAssertNotNil(confirmUnsized)
+      XCTAssertTrue(confirmUnsized?.contains("gigabytes") == true)
+      XCTAssertTrue(confirmUnsized?.contains("Nothing downloads until you confirm") == true)
+
+      let sizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 500_000_000, total: 4_000_000_000, metered: true))
+      XCTAssertNotNil(sizedWarning)
+      XCTAssertTrue(sizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(sizedWarning?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+
+      let unsizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 0, total: 0, metered: true))
+      XCTAssertNotNil(unsizedWarning)
+      XCTAssertTrue(unsizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(unsizedWarning?.contains("gigabytes") == true)
     }
 
     func testCopyAuditOmitsAsahiExceptTheInstallerEngine() throws {

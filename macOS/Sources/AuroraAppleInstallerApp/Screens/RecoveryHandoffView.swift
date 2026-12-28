@@ -17,12 +17,13 @@ struct RecoveryHandoffView: View {
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
   /// The "Shut down this Mac now?" dialog, low in the window, under the art
-  /// and the steps. It is up when the page opens; Cancel puts it away and
-  /// Shut Down… in the footer brings it back.
-  @State private var showingShutdownConfirmation = true
+  /// and the steps. Shut Down… in the footer opens it and Hide puts it away.
+  @State var showingShutdownConfirmation = false
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
+  /// The password sheet that chooses the new system as the startup disk again.
+  @State private var startupDiskSheet: CredentialSheetContext?
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -77,20 +78,59 @@ struct RecoveryHandoffView: View {
       targetDetail: session?.recoveryTargetDetail)
   }
 
+  private static func startupDiskContext(
+    error: CredentialSheetError? = nil, isVerifying: Bool = false
+  ) -> CredentialSheetContext {
+    CredentialSheetContext(
+      kind: .retryRecoveryAuthorization, bindingDigest: "", error: error, isVerifying: isVerifying)
+  }
+
+  /// The volume's name without its size.
+  private var startupDiskName: String {
+    Self.resolvedPickName(
+      resolvedTargetVolumeName: session?.recoveryAccount?.target?.volumeName,
+      fallbackVolumeName: volumeName,
+      distributionName: selection.distribution.descriptor?.startupName
+        ?? selection.distribution.title,
+      targetDetail: nil)
+  }
+
   /// The mockups' words (Restart, OmarchyRestart).
   enum Copy {
     static let title = "One restart to finish"
     static let dialogTitle = "Shut down this Mac now?"
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
+    static let reinstallNote =
+      "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
     static func steps(pick name: String) -> [String] {
       [
         "Shut down with the button below.",
-        "Hold the power button until you see “Loading startup options”.",
+        "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
+    /// Holding the power button, the step people miss: drawn stronger.
+    static let powerButtonStep = 1
+    static let enterPassword = "Enter Password…"
+    static func needsStartupDisk(_ reason: String?) -> Bool {
+      reason?.contains(RecoveryStartupDiskRefusal.summary) == true
+    }
+    static func failure(_ reason: String?, pick name: String) -> String {
+      needsStartupDisk(reason)
+        ? "Don’t shut down yet.\nYour Mac would start another system next. With your password, the installer chooses \(name) again."
+        : "Don’t shut down yet.\nThe startup setup needs a fix first."
+    }
+    static func startupDisk(pick name: String) -> CredentialSheet.Copy {
+      CredentialSheet.Copy(
+        title: "Choose the startup disk",
+        description:
+          "Use a macOS administrator account. Your password lets the installer choose \(name) as the startup disk. Then your Mac shuts down.",
+        action: "Shut Down")
+    }
+    /// The new system is already the startup disk, but can't start before its
+    /// step in Recovery: a short press ends on Apple's reinstall screen.
     static func dialogBody(pick name: String) -> String {
-      "Then hold the power button and pick \(name)."
+      "Once it’s off, hold the power button, then pick \(name). A short press shows “macOS needs to be reinstalled”. Don’t reinstall."
     }
   }
 
@@ -123,7 +163,7 @@ struct RecoveryHandoffView: View {
         .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
-        Button("Reset or Erase…", action: onReinstall)
+        Button(PlainLanguage.otherSystems, action: onReinstall)
           .auroraSecondaryButton()
           .disabled(busy)
       }
@@ -161,10 +201,25 @@ struct RecoveryHandoffView: View {
       Text("The installed app shuts down here.\nThis simulation keeps your Mac running.")
     }
     .alert("Couldn’t prepare to shut down", isPresented: $showingFailure) {
+      if Copy.needsStartupDisk(failure) {
+        Button(Copy.enterPassword) { startupDiskSheet = Self.startupDiskContext() }
+      }
       Button("Show Details") { showingDetails = true }
       Button("Close", role: .cancel) {}
     } message: {
-      Text("Don’t shut down yet.\nThe startup setup needs a fix first.")
+      Text(Copy.failure(failure, pick: startupDiskName))
+    }
+    .sheet(
+      isPresented: Binding(
+        get: { startupDiskSheet != nil }, set: { if !$0 { startupDiskSheet = nil } })
+    ) {
+      if let context = startupDiskSheet {
+        CredentialSheet(
+          context: context, isSimulation: session?.isSimulation ?? true,
+          onCancel: { startupDiskSheet = nil },
+          onSubmit: { shutDown(choosingStartupDisk: $0) },
+          copy: Copy.startupDisk(pick: startupDiskName))
+      }
     }
     .sheet(isPresented: $showingDetails) {
       InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
@@ -195,7 +250,7 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
+    VStack(alignment: .leading, spacing: Space.s) {
       Text(Copy.title)
         .font(Font.largeTitle.weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
@@ -215,14 +270,24 @@ struct RecoveryHandoffView: View {
             )
             .accessibilityHidden(true)
           Text(step)
-            .font(InstallerTheme.body)
-            .foregroundStyle(flavour.palette.secondaryText.color)
+            .font(
+              index == Copy.powerButtonStep
+                ? InstallerTheme.body.weight(.semibold) : InstallerTheme.body
+            )
+            .foregroundStyle(
+              index == Copy.powerButtonStep
+                ? flavour.palette.text.color : flavour.palette.secondaryText.color
+            )
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(index + 1): \(step)")
       }
+      Text(Copy.reinstallNote)
+        .font(InstallerTheme.caption)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -234,8 +299,9 @@ struct RecoveryHandoffView: View {
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
   static let dialogRoom: CGFloat = 172
-  /// The dialog's width. The window is never narrower than 800.
-  static let dialogWidth: CGFloat = 460
+  /// The dialog's width: its text fits on two lines, also with the longest
+  /// name. The window is never narrower than 800.
+  static let dialogWidth: CGFloat = 700
   /// The room inside the dialog's edge, all round.
   static let dialogPadding = Space.xl
 
@@ -257,14 +323,14 @@ struct RecoveryHandoffView: View {
           .fixedSize(horizontal: false, vertical: true)
         HStack(spacing: Space.s) {
           Spacer(minLength: 0)
-          Button(PlainLanguage.cancel) {
+          Button(PlainLanguage.hide) {
             showingShutdownConfirmation = false
             shutDownButtonFocused = true
           }
           .auroraSecondaryButton(size: .regular)
           .keyboardShortcut(.cancelAction)
-          // Not bound to Return: the dialog is open when the page appears,
-          // so a stray key press must never shut the Mac down.
+          // Not bound to Return: Return opens the dialog, so a second press
+          // must never shut the Mac down.
           Button(PlainLanguage.prepareAndShutDownConfirmationAction) { confirmShutdown() }
             .auroraPrimaryButton(size: .regular)
             .disabled(busy)
@@ -312,7 +378,7 @@ struct RecoveryHandoffView: View {
   static let declinedShutdownNote =
     "Your Mac didn’t shut down.\nSave your work, then choose Apple menu → Shut Down."
 
-  private func shutDown() {
+  private func shutDown(choosingStartupDisk owner: MachineOwnerAuthorization? = nil) {
     guard let session else {
       showingShutdownPreview = true
       return
@@ -320,15 +386,29 @@ struct RecoveryHandoffView: View {
     busy = true
     failure = nil
     shutdownNote = nil
+    InstallerLog.progress(
+      owner == nil
+        ? "Shut Down… chosen: checking the startup setup"
+        : "Choosing the new system as the startup disk again")
+    if owner != nil { startupDiskSheet = Self.startupDiskContext(isVerifying: true) }
     Task { @MainActor in
       defer { busy = false }
       do {
-        let accepted = try await session.prepareRecoveryHandoffAndShutdown()
+        let accepted = try await session.prepareRecoveryHandoffAndShutdown(
+          choosingStartupDisk: owner)
+        startupDiskSheet = nil
         if !accepted {
           shutdownNote = Self.declinedShutdownNote
         }
       } catch {
+        if error.localizedDescription.contains(RecoveryStartupDiskRefusal.notChanged) {
+          startupDiskSheet = Self.startupDiskContext(error: .credentialsRejected)
+          InstallerLog.error("macOS didn’t accept the account for the startup disk")
+          return
+        }
+        startupDiskSheet = nil
         failure = error.localizedDescription
+        InstallerLog.error("Didn’t ask macOS to shut down: \(error.localizedDescription)")
         showingFailure = true
       }
     }
