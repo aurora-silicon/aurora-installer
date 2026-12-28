@@ -544,8 +544,9 @@ struct AuroraWelcomeView: View {
   /// Extra setup guidance shown under the choices when a distribution needs it.
   nonisolated static func setupNote(for distribution: AuroraDistribution) -> String? {
     guard distribution == .steamos else { return nil }
-    return
-      "Only a Bluetooth keyboard? Connect it to the Mac by its cable, or use a USB keyboard, until you have signed in to Steam. Bluetooth doesn't work while SteamOS installs."
+    return "Only a Bluetooth keyboard? Connect it to the Mac by its cable, or use a USB "
+      + "keyboard, until you have signed in to Steam. Bluetooth doesn't work while SteamOS "
+      + "installs."
   }
 
   /// The distribution's trademark notice, with its markdown links live.

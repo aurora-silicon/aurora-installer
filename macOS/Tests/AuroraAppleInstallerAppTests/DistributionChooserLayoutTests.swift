@@ -409,7 +409,8 @@
           tiles[3].minX, tiles[0].minX, accuracy: 1.0, "\(size): second row leading-aligned")
         XCTAssertNotNil(hosted.frames["desktop-only"], "\(size): Game Mode is one row")
         XCTAssertNil(hosted.frames["desktop-gamemode"], "\(size)")
-        XCTAssertNotNil(hosted.frames["setup-note"], "\(size): SteamOS shows Bluetooth keyboard note")
+        XCTAssertNotNil(
+          hosted.frames["setup-note"], "\(size): SteamOS shows Bluetooth keyboard note")
         XCTAssertNotNil(hosted.frames["notice"], "\(size)")
 
         let next = host(size, list, selection: AuroraInstallationSelection(omarchyNext))
