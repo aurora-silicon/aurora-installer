@@ -673,9 +673,12 @@ enum FreshWholeDiskInstall {
     if image.source.hasPrefix("https://") {
       let p = Process()
       p.executableURL = URL(fileURLWithPath: tools.curl)
+      // -q must be first. A curl config can redirect the image to a file or
+      // append statistics to its bytes. Limit stalls, not the whole download.
       p.arguments = [
-        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir",
-        "=https", image.source,
+        "-q", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+        "--proto-redir", "=https", "--connect-timeout", "20", "--speed-limit", "1",
+        "--speed-time", "45", image.source,
       ]
       let pipe = Pipe()
       p.standardOutput = pipe
@@ -704,6 +707,18 @@ enum FreshWholeDiskInstall {
     if process == nil { input.closeFile() }
   }
 
+  private static func checkDownload(_ process: Process, image: String, state: String) throws {
+    process.waitUntilExit()
+    let status = process.terminationStatus
+    if process.terminationReason == .exit && status == 28 {
+      throw failure(
+        "The download of the \(image) timed out. \(state) Check your connection and try again.")
+    }
+    guard status == 0 else {
+      throw failure("The download of the \(image) stopped (curl \(status)). \(state)")
+    }
+  }
+
   /// Streams a boot/root image from its local file or https source without
   /// writing, checking it is exactly the pinned size and SHA-256. Runs before
   /// macOS is deleted so a dead URL or wrong local bytes cannot cost the
@@ -729,12 +744,7 @@ enum FreshWholeDiskInstall {
       digest.update(data)
     }
     if let process {
-      process.waitUntilExit()
-      guard process.terminationStatus == 0 else {
-        throw failure(
-          "The download of the \(role.rawValue) image stopped (curl \(process.terminationStatus)). Nothing was changed."
-        )
-      }
+      try checkDownload(process, image: "\(role.rawValue) image", state: "Nothing was changed.")
     }
     guard received == image.size else {
       throw failure(
@@ -801,12 +811,7 @@ enum FreshWholeDiskInstall {
       }
     }
     if let process {
-      process.waitUntilExit()
-      guard process.terminationStatus == 0 else {
-        throw failure(
-          "The download of the image stopped (curl \(process.terminationStatus)). \(part.identifier) is unfinished."
-        )
-      }
+      try checkDownload(process, image: "image", state: "\(part.identifier) is unfinished.")
     }
     guard received == image.size else {
       throw failure(

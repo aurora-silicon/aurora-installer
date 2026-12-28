@@ -12,6 +12,7 @@ for fresh-install-test.py. Only what aurora-fresh-install calls:
   mount -u -w MOUNTPOINT
   system_profiler SPHardwareDataType -xml
   bputil -d -v GROUP
+  curl (offline and timeout fixtures only)
 
 Partition N is GPT entry N. The APFS view (which container holds which
 volumes) lives in STATE beside the image. A startup container made by
@@ -26,7 +27,7 @@ reports ("fail": it fails; default disabled). STATE["recovery"] is which recover
 (the default; not paired with macOS), "macos" (macOS's own, paired),
 "garbled" (output without the fields) or "fail".
 
-usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil|mount|system_profiler) ARGS...
+usage: fresh_fake_diskutil.py IMAGE STATE (diskutil|newfs_msdos|nvram|bputil|mount|system_profiler|curl) ARGS...
 """
 
 import json
@@ -88,6 +89,16 @@ def u5(*parts):
 
 def main():
     image, state_path, prog, *args = sys.argv[1:]
+    if prog == "curl":
+        # No network. Require curl to ignore its config before it reads other options.
+        if args[:1] != ["-q"]:
+            die("curl must start with -q")
+        for option, value in (("--connect-timeout", "20"), ("--speed-limit", "1"),
+                              ("--speed-time", "45"), ("--proto", "=https"),
+                              ("--proto-redir", "=https")):
+            if option not in args or args[args.index(option) + 1] != value:
+                die(f"missing curl option {option} {value}")
+        sys.exit(28 if args[-1] == "https://example.invalid/slow.img" else 7)
     state = json.load(open(state_path))
     parts = entries(image)
     by_id = {f"disk0s{i + 1}": x for i, x in parts}

@@ -59,13 +59,8 @@ def setup(workdir, name, lba):
                  "curl"):
         p = os.path.join(tools, prog)
         with open(p, "w") as f:
-            if prog == "curl":
-                # Disk-image runs use local images; an https image must fail
-                # before macOS is deleted rather than reaching the network.
-                f.write("#!/bin/sh\nexit 7\n")
-            else:
-                f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
-                        f"{disk.path} {d}/state.json {prog} \"$@\"\n")
+            f.write(f"#!/bin/sh\nexec python3 -I {HERE}/fresh_fake_diskutil.py "
+                    f"{disk.path} {d}/state.json {prog} \"$@\"\n")
         os.chmod(p, stat.S_IRWXU)
     images = {}
     for role in ("boot", "root"):
@@ -246,7 +241,9 @@ def check_dry_run(binary, d, disk):
         check("wrong boot bytes", dict(req, boot=dict(req["boot"], sha256="0" * 64)), "SHA-256")
         check("wrong root bytes", dict(req, root=dict(req["root"], sha256="0" * 64)), "SHA-256")
         offline = dict(req["root"], source="https://example.invalid/root.img")
-        check("unreachable root", dict(req, root=offline), "download")
+        check("unreachable root", dict(req, root=offline), "curl 7")
+        stalled = dict(req["boot"], source="https://example.invalid/slow.img")
+        check("stalled boot", dict(req, boot=stalled), "timed out")
         check("valid images", req)
     finally:
         request.write_bytes(original)
@@ -435,6 +432,21 @@ def main():
     req["root"]["sha256"] = good
     refuse_pin(binary, d, disk, dict(req, boot=req["root"]), "boot", "new boot before root retry")
     lines.append("changed boot.img refused before retrying the unfinished root.img")
+
+    # A timeout after the layout has changed must leave root pending.
+    saved, = durable(d)
+    before_timeout = json.loads(Path(saved).read_bytes())
+    slow = dict(req["root"], source="https://example.invalid/slow.img")
+    Path(d, "request.json").write_text(json.dumps(dict(req, root=slow)))
+    p = install(binary, d, disk)
+    if (p.returncode != 1 or "timed out" not in p.stderr or "unfinished" not in p.stderr
+            or "Nothing was changed" in p.stderr):
+        fail(f"stalled root: {p.returncode} {p.stderr}")
+    if durable(d) != [saved] or json.loads(Path(saved).read_bytes()) != before_timeout:
+        fail("stalled root changed the durable journal")
+    lines.append("stalled root.img: reported unfinished, durable journal unchanged")
+    restart(d)
+
     json.dump(req, open(os.path.join(d, "request.json"), "w"))
     p = install(binary, d, disk)
     if p.returncode or check_done(disk, "after bad digest") != golden:
