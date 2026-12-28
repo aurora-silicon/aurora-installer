@@ -947,7 +947,7 @@ struct AuroraWelcomeView: View {
     } content: {
       GeometryReader { cardGeometry in
         let innerHeight = max(36, cardGeometry.size.height - 2 * style.desktopCardPadding)
-        let maxPictureWidth = max(64, (cardGeometry.size.width * 0.52).rounded(.down))
+        let maxPictureWidth = max(64, (cardGeometry.size.width - 200).rounded(.down))
         let pictureWidth = min(
           maxPictureWidth, (innerHeight * style.desktopFrameAspectRatio).rounded(.down))
         let pictureHeight = min(

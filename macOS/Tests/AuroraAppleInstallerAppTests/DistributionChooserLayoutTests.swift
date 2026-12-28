@@ -215,7 +215,14 @@
           let gnome = try XCTUnwrap(hosted.frames["desktop-gnome"])
           let minimal = try XCTUnwrap(hosted.frames["desktop-minimal"])
           XCTAssertLessThanOrEqual(minimal.maxY, footer.minY + 0.5, "\(preset) at \(size)")
-          XCTAssertLessThan(minimal.height, kde.height, "shell row is slim in \(preset) at \(size)")
+          if preset.desktopLayout == .rows {
+            XCTAssertLessThan(
+              minimal.height, kde.height, "shell row is slim in \(preset) at \(size)")
+          } else {
+            XCTAssertGreaterThanOrEqual(
+              minimal.height, preset.slimShellMinHeight - 0.5,
+              "shell row keeps at least its floor height in \(preset) at \(size)")
+          }
           // Every desktop card sits inset by at least 3 pt inside the scroll
           // view so its 3 pt keyboard focus ring is never clipped on any edge.
           for card in [kde, gnome, minimal] {
