@@ -409,6 +409,7 @@
           tiles[3].minX, tiles[0].minX, accuracy: 1.0, "\(size): second row leading-aligned")
         XCTAssertNotNil(hosted.frames["desktop-only"], "\(size): Game Mode is one row")
         XCTAssertNil(hosted.frames["desktop-gamemode"], "\(size)")
+        XCTAssertNotNil(hosted.frames["setup-note"], "\(size): SteamOS shows Bluetooth keyboard note")
         XCTAssertNotNil(hosted.frames["notice"], "\(size)")
 
         let next = host(size, list, selection: AuroraInstallationSelection(omarchyNext))
@@ -419,6 +420,7 @@
         XCTAssertEqual(cards[0].width, cards[1].width, accuracy: 0.5, "\(size)")
         XCTAssertEqual(cards[0].height, cards[1].height, accuracy: 0.5, "\(size)")
         XCTAssertNil(next.frames["desktop-only"], "\(size)")
+        XCTAssertNil(next.frames["setup-note"], "\(size)")
       }
       // The selection, profile ids, notice and VoiceOver come from the data.
       var selection = AuroraInstallationSelection(steamOS)
@@ -434,6 +436,8 @@
         [URL(string: "https://omarchy.org/")!])
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityLabel(for: steamOS), "SteamOS")
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityValue(for: steamOS), "SteamOS for Aurora")
+      XCTAssertTrue(AuroraWelcomeView.setupNote(for: .steamos)?.contains("Bluetooth") == true)
+      XCTAssertNil(AuroraWelcomeView.setupNote(for: .fedora))
       // Nothing leaks into what this build ships or installs.
       XCTAssertFalse(DistributionRegistry.all.contains(steamOS))
       XCTAssertFalse(AuroraInstallationSelection.allProfileIDs.contains("steamos-gamemode"))
