@@ -814,22 +814,20 @@ struct AuroraWelcomeView: View {
     let cardInnerWidth = max(80, columnWidth - 2 * style.desktopCardPadding)
     let naturalPictureHeight = (cardInnerWidth / style.desktopFrameAspectRatio).rounded(.down)
     let verticalGaps = style.desktopRowSpacing * CGFloat(shellCount)
-    // Reserve a crisp slim row height for each shell option; graphical cards
-    // fill the rest so both columns end flush at the bottom.
-    let shellHeight: CGFloat =
-      shellCount > 0
-      ? min(
-        style.slimShellMaxHeight,
-        max(style.slimShellMinHeight, (height * 0.20).rounded(.down)))
-      : 0
-    let topHeight = max(
-      style.desktopMinRowHeight, height - CGFloat(shellCount) * shellHeight - verticalGaps)
-    // Keep the picture whole with identical top, left and right margins.
-    let maxPictureHeight = max(48, topHeight - 2 * style.desktopCardPadding - 48)
+    // Graphical cards hug their picture + caption with no empty band below;
+    // cap picture height only on very short windows so the shell row keeps at
+    // least `slimShellMinHeight` without overflowing.
+    let reservedForShells = CGFloat(shellCount) * style.slimShellMinHeight + verticalGaps
+    let maxGraphicalHeight = max(style.desktopMinRowHeight, height - reservedForShells)
+    let maxPictureHeight = max(48, maxGraphicalHeight - 2 * style.desktopCardPadding - 48)
     let pictureSlotHeight = min(naturalPictureHeight, maxPictureHeight)
 
     return ScrollView(.vertical) {
-      VStack(alignment: .leading, spacing: style.desktopRowSpacing) {
+      SideBySideDesktopStack(
+        spacing: style.desktopRowSpacing,
+        minTotalHeight: height,
+        minShellHeight: style.slimShellMinHeight
+      ) {
         HStack(alignment: .top, spacing: columnSpacing) {
           ForEach(graphical) { desktop in
             let isSelected = selection.desktop == desktop.desktop
@@ -881,22 +879,21 @@ struct AuroraWelcomeView: View {
                 .padding(.horizontal, Space.xxs)
               }
               .padding(style.desktopCardPadding)
-              .frame(maxWidth: .infinity, minHeight: topHeight, alignment: .topLeading)
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .focused($focusedDesktop, equals: desktop.desktop)
             .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
           }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: width, alignment: .topLeading)
 
         ForEach(shells) { desktop in
-          let pictureSize = Layout.desktopPictureFrameSize(
-            rowHeight: shellHeight, cardWidth: width, isSlim: true, style: style)
-          desktopRowCard(
-            desktop: desktop, isSelected: selection.desktop == desktop.desktop,
-            rowHeight: shellHeight, pictureSize: pictureSize, isSlim: true)
+          sideBySideShellCard(
+            desktop: desktop, isSelected: selection.desktop == desktop.desktop)
         }
       }
+      .frame(width: width, alignment: .topLeading)
       .padding(inset)
       .frame(width: width + 2 * inset, alignment: .topLeading)
     }
@@ -932,6 +929,74 @@ struct AuroraWelcomeView: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Desktop")
     .chooserFrame("desktop-list", to: onLayoutFrame)
+  }
+
+  /// Full-width shell row below side-by-side graphical cards: takes the
+  /// remaining pane height so both columns end flush, growing its 16:10
+  /// terminal preview along with the row height while preserving equal
+  /// `desktopCardPadding` margins on top, left and bottom.
+  private func sideBySideShellCard(
+    desktop: DesktopDescriptor, isSelected: Bool
+  ) -> some View {
+    SelectionCard(
+      selected: isSelected,
+      style: style,
+      label: desktop.title + ", " + desktop.blurb
+    ) {
+      selection.desktop = desktop.desktop
+    } content: {
+      GeometryReader { cardGeometry in
+        let innerHeight = max(36, cardGeometry.size.height - 2 * style.desktopCardPadding)
+        let maxPictureWidth = max(64, (cardGeometry.size.width * 0.52).rounded(.down))
+        let pictureWidth = min(
+          maxPictureWidth, (innerHeight * style.desktopFrameAspectRatio).rounded(.down))
+        let pictureHeight = min(
+          innerHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
+        let isCompact = cardGeometry.size.height < 84
+
+        HStack(alignment: .center, spacing: style.desktopContentSpacing) {
+          Color.clear
+            .frame(width: pictureWidth, height: pictureHeight)
+            .overlay(alignment: .topLeading) {
+              DesktopPreview(desktop: desktop, aspectRatio: nil)
+                .clipShape(
+                  RoundedRectangle(
+                    cornerRadius: style.desktopPictureCornerRadius, style: .continuous)
+                )
+                .chooserFrame("desktop-picture-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+            }
+
+          VStack(alignment: .leading, spacing: isCompact ? Space.xxs : Space.xs) {
+            Text(desktop.title)
+              .font(isCompact ? InstallerTheme.label : InstallerTheme.heading)
+              .foregroundStyle(flavour.palette.text.color)
+              .lineLimit(1)
+            Text(desktop.blurb)
+              .font(isCompact ? InstallerTheme.caption : InstallerTheme.detail)
+              .foregroundStyle(flavour.palette.secondaryText.color)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+              .chooserFrame("desktop-blurb-\(desktop.desktop.rawValue)", to: onLayoutFrame)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+          if isSelected {
+            Image(systemName: "checkmark.circle.fill")
+              .font(isCompact ? .body : .title3)
+              .foregroundStyle(flavour.palette.accent.color)
+              .accessibilityHidden(true)
+          }
+        }
+        .padding(.leading, style.desktopCardPadding)
+        .padding(.vertical, style.desktopCardPadding)
+        .padding(.trailing, style.desktopCardTrailingPadding)
+        .frame(
+          width: cardGeometry.size.width, height: cardGeometry.size.height, alignment: .leading)
+      }
+      .frame(maxWidth: .infinity, minHeight: style.slimShellMinHeight, maxHeight: .infinity)
+    }
+    .focused($focusedDesktop, equals: desktop.desktop)
+    .chooserFrame("desktop-\(desktop.desktop.rawValue)", to: onLayoutFrame)
   }
 
   private func desktopRows(
@@ -1272,5 +1337,60 @@ private struct SubtleBackLinkBody: View {
       .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 4, style: .continuous))
       .pointerStyle(isEnabled ? .link : .default)
       .onHover { hovered = $0 }
+  }
+}
+
+/// Stacks the side-by-side graphical desktop row at its exact natural height (so
+/// cards end right below their caption with no empty band) and gives any shell
+/// row below the remaining pane height so both columns end flush at the bottom.
+private struct SideBySideDesktopStack: Layout {
+  let spacing: CGFloat
+  let minTotalHeight: CGFloat
+  let minShellHeight: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let top = subviews.first else {
+      return CGSize(width: proposal.width ?? 0, height: minTotalHeight)
+    }
+    let width = proposal.width ?? 0
+    let topSize = top.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    let shells = subviews.dropFirst()
+    let shellMinSum = shells.reduce(CGFloat(0)) { total, subview in
+      let natural = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+      return total + max(minShellHeight, natural)
+    }
+    let totalGaps = spacing * CGFloat(shells.count)
+    let needed = topSize.height + totalGaps + shellMinSum
+    return CGSize(width: width, height: max(minTotalHeight, needed))
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    guard let top = subviews.first else { return }
+    let width = bounds.width
+    let topHeight = top.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+    top.place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY),
+      proposal: ProposedViewSize(width: width, height: topHeight))
+
+    let shells = Array(subviews.dropFirst())
+    guard !shells.isEmpty else { return }
+    let totalGaps = spacing * CGFloat(shells.count)
+    let remaining = max(
+      CGFloat(shells.count) * minShellHeight,
+      bounds.height - topHeight - totalGaps)
+    let eachShellHeight = (remaining / CGFloat(shells.count)).rounded(.down)
+    var y = bounds.minY + topHeight + spacing
+    for (index, shell) in shells.enumerated() {
+      let shellHeight =
+        index == shells.count - 1
+        ? max(minShellHeight, bounds.maxY - y)
+        : eachShellHeight
+      shell.place(
+        at: CGPoint(x: bounds.minX, y: y),
+        proposal: ProposedViewSize(width: width, height: shellHeight))
+      y += shellHeight + spacing
+    }
   }
 }

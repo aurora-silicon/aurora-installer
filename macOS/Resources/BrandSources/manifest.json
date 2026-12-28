@@ -8,13 +8,13 @@
     "description": "KDE Plasma and GNOME show the screenshots above, credited in About Aurora Installer; the minimal shell is a drawn illustration."
   },
   "KDE-Desktop.png": {
-    "source": "https://kde.org/content/plasma-desktop/plasma-launcher.png",
-    "source_sha256": "79046ba02eda26c78b88f71a44c9c35eef03ce74ca38556c5a44f93608cd8dca",
-    "attribution": "KDE Community; Plasma desktop screenshot from kde.org",
+    "source": "Aurora Silicon capture of KDE Plasma 6 default desktop on Apple Silicon (2880x1800)",
+    "source_sha256": "2bb641079a28896ff3cfbdc7b1cecc99acbd66c93d158120a0720eed217f94f5",
+    "attribution": "Aurora Silicon capture; KDE Plasma 6 desktop artwork by the KDE Community",
     "license": "https://creativecommons.org/licenses/by/4.0/",
-    "license_basis": "invent.kde.org/websites/kde-org README: content is CC-BY-4.0 unless specified otherwise",
-    "transformation": "Downscaled to 640x360, full screenshot retained; magick SOURCE -resize 640x -strip OUTPUT",
-    "sha256": "741eafc2c491e9b8270fcadb9b15b71233df4f1069eb4ce9dde1e29af0c6e56d"
+    "license_basis": "Aurora Silicon screenshot of KDE Plasma 6 default Breeze artwork (CC BY 4.0 / LGPL-3.0-or-later)",
+    "transformation": "Downscaled to 1280x800 (16:10 Retina), full screenshot retained; magick SOURCE -resize 1280x800! -strip OUTPUT",
+    "sha256": "88f234836b0a437fbf2ddf139292478fe3fc658567ca2797bb3ad8410a98cfa0"
   },
   "GNOME-Desktop.png": {
     "source": "https://gitlab.gnome.org/Teams/Websites/www.gnome.org/-/raw/099e9130e16c633fc767dab14e5b85b9b0880167/src/tex/49/overview.png",
