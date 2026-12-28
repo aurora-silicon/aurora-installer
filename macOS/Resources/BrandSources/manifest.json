@@ -8,22 +8,22 @@
     "description": "KDE Plasma and GNOME show the screenshots above, credited in About Aurora Installer; the minimal shell is a drawn illustration."
   },
   "KDE-Desktop.png": {
-    "source": "Aurora Silicon capture of KDE Plasma 6 default desktop on Apple Silicon (2880x1800)",
-    "source_sha256": "2bb641079a28896ff3cfbdc7b1cecc99acbd66c93d158120a0720eed217f94f5",
-    "attribution": "Aurora Silicon capture; KDE Plasma 6 desktop artwork by the KDE Community",
+    "source": "Aurora Silicon capture of Fedora KDE Plasma 6 default desktop on Apple Silicon (2880x1800)",
+    "source_sha256": "848ec8ef0df20825f68e178d95869a441f8cb56e2a2bd269e24f006820d7fcde",
+    "attribution": "Aurora Silicon capture; Fedora KDE Plasma 6 default desktop",
     "license": "https://creativecommons.org/licenses/by/4.0/",
-    "license_basis": "Aurora Silicon screenshot of KDE Plasma 6 default Breeze artwork (CC BY 4.0 / LGPL-3.0-or-later)",
+    "license_basis": "Aurora Silicon screenshot of Fedora KDE Plasma 6 default desktop (CC BY 4.0 / CC BY-SA 4.0)",
     "transformation": "Downscaled to 1280x800 (16:10 Retina), full screenshot retained; magick SOURCE -resize 1280x800! -strip OUTPUT",
-    "sha256": "88f234836b0a437fbf2ddf139292478fe3fc658567ca2797bb3ad8410a98cfa0"
+    "sha256": "be41f17a173f10b15b0ba791e18e9bef5f5306b60d4e337a9467e6168f88ae45"
   },
   "GNOME-Desktop.png": {
-    "source": "https://gitlab.gnome.org/Teams/Websites/www.gnome.org/-/raw/099e9130e16c633fc767dab14e5b85b9b0880167/src/tex/49/overview.png",
-    "source_sha256": "2f8798b128cb79b090dca738492cc6a8d19004a6b3f8e867e714a028347647f7",
-    "attribution": "The GNOME Project",
+    "source": "Aurora Silicon capture of Fedora GNOME default desktop on Apple Silicon (2880x1800)",
+    "source_sha256": "47c88d055f0d9f10e0bfcad23d07fd31204bf1f3bf75fe31ebba1806414be14a",
+    "attribution": "Aurora Silicon capture; Fedora GNOME default desktop",
     "license": "https://creativecommons.org/licenses/by-sa/4.0/",
     "adaptation_license": "The downscaled copy is shared under CC BY-SA 4.0 as well",
-    "transformation": "Downscaled to 640x400, full screenshot retained; magick SOURCE -resize 640x -strip OUTPUT",
-    "sha256": "94a4fb9fc0c67fb13eb21ba7b10eeb3b218d88852a20b0374eaf4b576d8fe01c"
+    "transformation": "Downscaled to 1280x800 (16:10 Retina), full screenshot retained; magick SOURCE -resize 1280x800! -strip OUTPUT",
+    "sha256": "5fd906a9af34f3601d0763f45a231cd6ad353fbb9718b3a15e1a6a81377e5330"
   },
   "Omarchy-Desktop.png": {
     "source": "https://raw.githubusercontent.com/omacom/omarchy/quattro/themes/white/preview.png",

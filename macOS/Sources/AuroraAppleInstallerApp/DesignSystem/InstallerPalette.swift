@@ -163,6 +163,9 @@ struct InstallerPalette: Sendable, Equatable {
   let secondaryText: Pair
   /// Captions and footers.
   let tertiaryText: Pair
+  /// Footer legal/trademark notice text with >= 4.5:1 WCAG AA contrast in both
+  /// Light and Dark appearances against `background`.
+  let footerNoteText: Pair
   /// The default button's fill and its label.
   let primary: Pair
   let onPrimary: Pair
@@ -201,7 +204,8 @@ extension InstallerPalette {
     InstallerPalette(
       background: background, surface: surface, raised: raised, border: border,
       strongBorder: strongBorder, text: text, secondaryText: secondaryText,
-      tertiaryText: tertiaryText, primary: developer, onPrimary: onDeveloper,
+      tertiaryText: tertiaryText, footerNoteText: footerNoteText, primary: developer,
+      onPrimary: onDeveloper,
       accent: developer, onAccent: onDeveloper, link: developer, gradient: gradient,
       macOSSegment: macOSSegment, macOSUsed: macOSUsed, noticeSurface: noticeSurface,
       noticeBorder: noticeBorder, noticeText: noticeText, danger: danger,
@@ -232,6 +236,7 @@ extension InstallerPalette {
     text: .system(.label),
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
+    footerNoteText: Pair(AuroraDesign.aurora.secondaryText),
     primary: .system(.accent),
     onPrimary: .accessibleForeground(on: .accent),
     accent: .system(.accent),
@@ -261,6 +266,7 @@ extension InstallerPalette {
     text: .system(.label),
     secondaryText: .system(.secondaryLabel),
     tertiaryText: .system(.tertiaryLabel),
+    footerNoteText: Pair(AuroraDesign.omarchy.secondaryText),
     primary: .system(.accent),
     onPrimary: .accessibleForeground(on: .accent),
     accent: .system(.accent),

@@ -55,6 +55,8 @@ struct DistributionChooserStyle: Sendable, Equatable {
   var desktopFrameAspectRatio: CGFloat
   var desktopPictureMaxWidthFraction: CGFloat
   var desktopPictureCornerRadius: CGFloat
+  var shellMinTextWidth: CGFloat
+  var shellCompactHeightThreshold: CGFloat
 
   // Selection cues (never by colour alone)
   var selectedBorderWidth: CGFloat
@@ -72,9 +74,9 @@ struct DistributionChooserStyle: Sendable, Equatable {
   /// graphical desktops side by side with equal top/left/right margins around
   /// whole uncropped 16:10 pictures, and the shell desktop as a slim row below.
   static let sideBySide = DistributionChooserStyle(
-    listWidthFraction: 0.32,
-    listMinWidth: 224,
-    listMaxWidth: 288,
+    listWidthFraction: 0.30,
+    listMinWidth: 216,
+    listMaxWidth: 256,
     paneSpacing: Space.l,
     headingSpacing: Space.s,
     listInset: Space.xs,
@@ -102,6 +104,8 @@ struct DistributionChooserStyle: Sendable, Equatable {
     desktopFrameAspectRatio: 1.6,
     desktopPictureMaxWidthFraction: 0.48,
     desktopPictureCornerRadius: 9,
+    shellMinTextWidth: 200,
+    shellCompactHeightThreshold: 84,
     selectedBorderWidth: 2,
     unselectedBorderWidth: 1,
     increasedContrastBorderWidth: 1.5,
@@ -426,6 +430,7 @@ struct AuroraWelcomeView: View {
             .foregroundStyle(flavour.palette.text.color)
         }
         Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
+          .foregroundStyle(flavour.palette.footerNoteText.color)
       }
       .chooserFrame("notice", to: onLayoutFrame)
     } actions: {
@@ -890,7 +895,8 @@ struct AuroraWelcomeView: View {
 
         ForEach(shells) { desktop in
           sideBySideShellCard(
-            desktop: desktop, isSelected: selection.desktop == desktop.desktop)
+            desktop: desktop, isSelected: selection.desktop == desktop.desktop,
+            maxPictureHeight: pictureSlotHeight)
         }
       }
       .frame(width: width, alignment: .topLeading)
@@ -932,11 +938,11 @@ struct AuroraWelcomeView: View {
   }
 
   /// Full-width shell row below side-by-side graphical cards: takes the
-  /// remaining pane height so both columns end flush, growing its 16:10
-  /// terminal preview along with the row height while preserving equal
-  /// `desktopCardPadding` margins on top, left and bottom.
+  /// remaining pane height so both columns end flush, scaling its 16:10
+  /// terminal preview up to the graphical desktop picture height (never larger
+  /// than KDE/GNOME) with symmetric vertical margins and leading alignment.
   private func sideBySideShellCard(
-    desktop: DesktopDescriptor, isSelected: Bool
+    desktop: DesktopDescriptor, isSelected: Bool, maxPictureHeight: CGFloat
   ) -> some View {
     SelectionCard(
       selected: isSelected,
@@ -947,12 +953,14 @@ struct AuroraWelcomeView: View {
     } content: {
       GeometryReader { cardGeometry in
         let innerHeight = max(36, cardGeometry.size.height - 2 * style.desktopCardPadding)
-        let maxPictureWidth = max(64, (cardGeometry.size.width - 200).rounded(.down))
+        let cappedHeight = min(innerHeight, maxPictureHeight)
+        let maxPictureWidth = max(
+          64, (cardGeometry.size.width - style.shellMinTextWidth).rounded(.down))
         let pictureWidth = min(
-          maxPictureWidth, (innerHeight * style.desktopFrameAspectRatio).rounded(.down))
+          maxPictureWidth, (cappedHeight * style.desktopFrameAspectRatio).rounded(.down))
         let pictureHeight = min(
-          innerHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
-        let isCompact = cardGeometry.size.height < 84
+          cappedHeight, (pictureWidth / style.desktopFrameAspectRatio).rounded(.down))
+        let isCompact = cardGeometry.size.height < style.shellCompactHeightThreshold
 
         HStack(alignment: .center, spacing: style.desktopContentSpacing) {
           Color.clear
