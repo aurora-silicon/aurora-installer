@@ -171,6 +171,7 @@ class FakeEnv:
         self.stub_img.write_bytes(b"STUB" * 1024)
         self.isc_img.write_bytes(b"ISCP" * 512)
         self.backup_dir = self.tmp / "backups"
+        self.fs_uuid = "fake-backup-fs-uuid"
         self.inspect_text = inspect_text if inspect_text is not None else sample_inspect(os_fw=os_fw)
         self.default_vol = default_vol
         self.volumes = volumes
@@ -361,6 +362,13 @@ class FakeEnv:
             if cmd[1] == "resize":
                 self._grew = True
             return subprocess_result(0, "")
+        if cmd[0] == "findmnt":
+            fs_uuid = self.fs_uuid
+            if isinstance(fs_uuid, dict):
+                fs_uuid = fs_uuid.get(cmd[-1])
+            if fs_uuid is None:
+                return subprocess_result(1, "")
+            return subprocess_result(0, f"{fs_uuid}\n")
         if cmd[0] == "zstd":
             return real_subprocess_run(cmd, **kw)
         raise AssertionError(f"unexpected subprocess.run(): {cmd}")
@@ -3164,6 +3172,165 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(env.events, [("bless-set", "Aurora")])
                 self.assertEqual(env.default_vol, "Aurora")
                 self.assertFalse(state_path.exists())
+
+    def test_cancel_retry_refuses_copied_record_on_different_storage_and_cleans_original(self):
+        for argv in ([], ["--stage-only"]):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                self.assertEqual(self._run(env, argv)[0], 0)
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                marker = env.backup_dir / f".{CONTAINER}-backup-id"
+                self.assertTrue(marker.exists())
+                real_unlink = UG.os.unlink
+
+                def fail_record_unlink(path, *args, **kwargs):
+                    if path == record.name:
+                        raise OSError("cannot remove record")
+                    return real_unlink(path, *args, **kwargs)
+
+                with mock.patch.object(UG.os, "unlink", fail_record_unlink), self.assertRaises(OSError):
+                    self._run(env, ["--cancel"])
+                self.assertTrue(record.exists())
+                self.assertTrue(marker.exists())
+                saved = record.read_bytes()
+                self.assertTrue(json.loads(saved)["rollback_verified"])
+
+                # Mount a different directory at the same path with only a copied record.
+                original = env.backup_dir.rename(env.tmp / "original")
+                env.backup_dir.mkdir()
+                record.write_bytes(saved)
+                env.events.clear()
+                with self.assertRaisesRegex(UG.Stop, "Rollback verified.*Cannot confirm the original backup storage"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(record.read_bytes(), saved)
+                self.assertEqual(env.events, [])
+
+                # A symlinked marker pointing back to the original directory must not pass O_NOFOLLOW.
+                marker.symlink_to(original / marker.name)
+                with self.assertRaisesRegex(UG.Stop, "Cannot confirm the original backup storage"):
+                    self._run(env, ["--cancel"])
+                self.assertEqual(record.read_bytes(), saved)
+                self.assertEqual(env.events, [])
+
+                # Reconnecting the original directory permits read-only verification and cleanup.
+                env.backup_dir.rename(env.tmp / "other")
+                original.rename(env.backup_dir)
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertFalse(record.exists())
+                self.assertFalse(marker.exists())
+                self.assertEqual(env.events, [])
+
+    def test_cancel_verifies_filesystem_uuid_across_remount_and_rejects_different_device(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(UG.sys, "platform", "linux"):
+            env = FakeEnv(tmp)
+            env.fs_uuid = "UUID-ORIG-1234"
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            marker = env.backup_dir / f".{CONTAINER}-backup-id"
+            self.assertEqual(self._run(env, [])[0], 0)
+            self.assertEqual(json.loads(record.read_text())["backup_fs_uuid"], "UUID-ORIG-1234")
+
+            # Simulate a different device mounted at the same path even when the marker was copied.
+            env.events.clear()
+            for wrong_uuid in ("UUID-OTHER-9999", None):
+                with self.subTest(wrong_uuid=wrong_uuid):
+                    env.fs_uuid = wrong_uuid
+                    with self.assertRaisesRegex(UG.Stop, "Cannot confirm the original backup storage"):
+                        self._run(env, ["--cancel"])
+                    self.assertTrue(record.exists())
+                    self.assertTrue(marker.exists())
+                    self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+
+            # A legitimate remount of the original filesystem preserves the UUID and finishes cleanup.
+            env.events.clear()
+            env.fs_uuid = "UUID-ORIG-1234"
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertFalse(record.exists())
+            self.assertFalse(marker.exists())
+            self.assertEqual(env.events, [])
+
+    def test_cancel_refuses_vanished_backup_subdir_instead_of_silent_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir = env.tmp / "usb" / "aurora"
+            self.assertEqual(self._run(env, [])[0], 0)
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            marker = env.backup_dir / f".{CONTAINER}-backup-id"
+            self.assertTrue(record.exists())
+            self.assertTrue(marker.exists())
+
+            real_save_state = UG.Upgrade.save_state
+            vanished = [False]
+
+            def vanish_after_rollback_verified(self_up, data):
+                real_save_state(self_up, data)
+                if data.get("rollback_verified") and not vanished[0]:
+                    vanished[0] = True
+                    env.backup_dir.rename(env.tmp / "unmounted-aurora")
+
+            with mock.patch.object(UG.Upgrade, "save_state", vanish_after_rollback_verified), \
+                    self.assertRaisesRegex(UG.Stop, "Rollback verified.*Cannot confirm the original backup storage"):
+                self._run(env, ["--cancel"])
+            self.assertTrue(vanished[0])
+            self.assertFalse(env.backup_dir.exists())
+
+            # Reconnecting the original subdirectory allows cleanup, even if the state file was
+            # already removed before unlink (marker must still be cleaned up).
+            (env.tmp / "unmounted-aurora").rename(env.backup_dir)
+            real_unlink = UG.os.unlink
+
+            def missing_record_unlink(path, *args, **kwargs):
+                if path == record.name:
+                    real_unlink(path, *args, **kwargs)
+                    raise FileNotFoundError(path)
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(UG.os, "unlink", missing_record_unlink):
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertFalse(record.exists())
+            self.assertFalse(marker.exists())
+
+    def test_copied_record_still_allows_full_rollback_after_backup_disk_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self.assertEqual(self._run(env, [])[0], 0)
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            saved = record.read_bytes()
+            env.backup_dir.rename(env.tmp / "lost-disk")
+            env.backup_dir.mkdir()
+            record.write_bytes(saved)
+            env.events.clear()
+
+            with self.assertRaisesRegex(UG.Stop, "Rollback verified.*Cannot confirm the original backup storage"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.default_vol, "Aurora")
+            self.assertEqual(env.events.count(("stub", "rollback")), 1)
+            self.assertTrue(record.exists())
+            self.assertTrue(json.loads(record.read_text())["rollback_verified"])
+
+    def test_cancel_accepts_older_record_without_backup_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self.assertEqual(self._run(env, [])[0], 0)
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            marker = env.backup_dir / f".{CONTAINER}-backup-id"
+            state = json.loads(record.read_text())
+            state.pop("backup_id", None)
+            state.pop("backup_fs_uuid", None)
+            record.write_text(json.dumps(state))
+            if marker.exists():
+                marker.unlink()
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertFalse(record.exists())
+
+    def test_backup_fs_uuid_reads_findmnt_on_linux(self):
+        with mock.patch.object(UG.sys, "platform", "linux"):
+            with mock.patch.object(UG.subprocess, "run", return_value=subprocess_result(0, "1234-ABCD\n")):
+                self.assertEqual(UG.Upgrade.backup_fs_uuid("/mnt/backup"), "1234-ABCD")
+            for result in (subprocess_result(0, "\n"), subprocess_result(0, "a\nb\n"), subprocess_result(1, "1234")):
+                with mock.patch.object(UG.subprocess, "run", return_value=result):
+                    self.assertIsNone(UG.Upgrade.backup_fs_uuid("/mnt/backup"))
+            with mock.patch.object(UG.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertIsNone(UG.Upgrade.backup_fs_uuid("/mnt/backup"))
 
 
 class ProgressRetryTests(unittest.TestCase):
