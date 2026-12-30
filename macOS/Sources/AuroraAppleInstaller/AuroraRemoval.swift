@@ -246,6 +246,9 @@
     /// A fresh install that stopped after creating its startup container,
     /// proved by the installer's own journal.
     let partial: RemovalPartialInstallation?
+    /// A lone leftover Aurora/Asahi EFI partition blocking free-space reclaim,
+    /// proved by its Stage 2 boot object.
+    var leftoverEFI: RemovalLeftoverEFI? = nil
     /// The binding of the native installer journal that proves `installation`
     /// is its own, when the asahi installer's files on it don't.
     let nativeJournal: String?
@@ -318,10 +321,27 @@
         nativeJournal = nil
         partial = RemovalPartialInstallation(
           name: system?.name ?? stub.name, stub: stub, journal: journal)
+        leftoverEFI = nil
         members = [stub]
         self.macOS = macOS
         targetMacOSBytes = target
         self.startup = startup == .macOS ? nil : startup
+      case .leftoverEFI(let esp, let macOS, let target, let refusal):
+        let proof: RemovalLeftoverEFI?
+        do { proof = try disks.leftoverEFIEvidence(for: esp, disk: snapshot.disk) } catch {
+          throw RemovalFailure(message: refusal)
+        }
+        guard let proof else { throw RemovalFailure(message: refusal) }
+        kind = .installation
+        installation = nil
+        evidence = nil
+        partial = nil
+        leftoverEFI = proof
+        nativeJournal = nil
+        members = [esp]
+        self.macOS = macOS
+        targetMacOSBytes = target
+        startup = nil
       }
     }
 
@@ -418,6 +438,11 @@
         return
           "Found “\(partial.name)”, left by an installation that didn’t finish. \(first)Removal permanently deletes it and gives its space back to macOS."
       }
+      if let leftoverEFI {
+        let espName = leftoverEFI.esp.name.isEmpty ? "" : " “\(leftoverEFI.esp.name)”"
+        return
+          "Found a leftover Aurora EFI partition\(espName). Removal permanently deletes it and gives \(RemovalText.size(reclaimBytes)) back to macOS."
+      }
       if let installation {
         if startup != nil {
           return
@@ -472,6 +497,16 @@
             bytes: partial.stub.size))
         notes.append(
           "The installation stopped after it made this startup container. Nothing else is deleted."
+        )
+      } else if let leftoverEFI {
+        let espName = leftoverEFI.esp.name.isEmpty ? "" : " “\(leftoverEFI.esp.name)”"
+        deletions.append(
+          AuroraRemovalItem(
+            title: "EFI partition\(espName)",
+            detail: "\(leftoverEFI.esp.identifier) · left after removing Linux",
+            bytes: leftoverEFI.esp.size))
+        notes.append(
+          "No Aurora startup container or Linux partitions remain on this disk. Deleting this leftover EFI partition lets macOS take back the free space behind it."
         )
       } else {
         notes.append(
@@ -569,6 +604,9 @@
   protocol RemovalDiskOperating: Sendable {
     func snapshot() throws -> RemovalSnapshot
     func evidence(for installation: RemovalInstallation, disk: String) throws -> RemovalEvidence
+    /// Inspects a lone leftover EFI partition read-only and returns proof when
+    /// it holds an aura or m1n1 Stage 2 boot object.
+    func leftoverEFIEvidence(for esp: RemovalPartition, disk: String) throws -> RemovalLeftoverEFI?
     func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup
     /// Makes the running macOS the startup disk (`nextOnly`: for the next
     /// restart only), authorized by a local owner.
@@ -594,6 +632,10 @@
   }
 
   extension RemovalDiskOperating {
+    func leftoverEFIEvidence(for esp: RemovalPartition, disk: String) throws -> RemovalLeftoverEFI?
+    {
+      nil
+    }
     func startupStores(_ snapshot: RemovalSnapshot) throws -> [String]? { nil }
     func unmountVolumes(of partition: RemovalPartition, in snapshot: RemovalSnapshot) throws
       -> [String]
@@ -651,6 +693,13 @@
         // went no further.
         guard let journals, let stub = first.partitions.first(where: { $0 == partial.stub }),
           try journals.creator(of: stub, in: first) == partial.journal
+        else { throw changed }
+      }
+      if let leftoverEFI = plan.leftoverEFI {
+        // Re-verify the exact leftover EFI partition and its Stage 2 digest
+        // before deleting anything.
+        guard let liveESP = first.partitions.first(where: { $0 == leftoverEFI.esp }),
+          try disks.leftoverEFIEvidence(for: liveESP, disk: first.disk) == leftoverEFI
         else { throw changed }
       }
       if let erased = plan.erased {
@@ -749,7 +798,7 @@
         let target = try plan.live(member, in: current)
         try record("removing-\(member.uuid)")
         do {
-          if plan.kind == .eraseToFreeSpace ? member.type == "Apple_APFS" : index == 0 {
+          if member.type == "Apple_APFS" {
             // Without a new name, current macOS deletes the physical store too.
             try disks.deleteContainer(target, disk: current.disk)
           } else {
