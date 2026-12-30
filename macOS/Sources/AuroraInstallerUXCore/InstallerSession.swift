@@ -488,6 +488,8 @@
         if hasExecutionStarted {
           phase = .failed(PlainLanguage.failure(for: error))
           await refreshPendingOptions(after: error)
+        } else if let failure = error as? AccountSetupFailure {
+          phase = .unsupported(PlainLanguage.recoveryInspectionFailure(failure.message))
         } else {
           phase = .unsupported(PlainLanguage.failure(for: error))
         }

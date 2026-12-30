@@ -5,6 +5,9 @@
   import RecoveryAccountCore
 
   public struct RecoveryAccountReply: Codable, Equatable, Sendable {
+    public static let multipleInstallations =
+      "More than one installation needs attention. Open Recovery for the installation you want to finish."
+
     public let ticket: String?
     public let target: RecoveryAccountTarget?
     public let record: RecoveryAccountRecord?
@@ -462,9 +465,7 @@
       // Historical completed journals may name the same still-live target.
       guard let first = found.first else { return nil }
       guard found.allSatisfy({ $0.target == first.target && $0.espUUID == first.espUUID }) else {
-        throw AccountSetupFailure(
-          "More than one installation needs attention. Open Recovery for the installation you want to finish."
-        )
+        throw AccountSetupFailure(RecoveryAccountReply.multipleInstallations)
       }
       return first
     }

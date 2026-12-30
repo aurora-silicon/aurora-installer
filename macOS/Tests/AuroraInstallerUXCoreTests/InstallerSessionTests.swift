@@ -428,6 +428,50 @@
       }
     }
 
+    func testInitialRecoveryCheckExplainsFailureAndAllowsAnotherCheck() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.hasCompletedInstallation = true
+      let session = InstallerSession(environment: environment)
+      let detail = UUID().uuidString
+      environment.initialAccountError = AccountSetupFailure(detail)
+      await session.inspect()
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected the Recovery check to stop before installation")
+      }
+      XCTAssertEqual(failure.headline, "Couldn’t check Recovery setup")
+      XCTAssertTrue(failure.remedy?.contains(PlainLanguage.checkAgain) == true)
+      XCTAssertTrue(failure.remedy?.contains("keep macOS") == true)
+      XCTAssertFalse(String(describing: failure).contains(detail))
+      XCTAssertNil(failure.technicalDetail)
+      XCTAssertTrue(PlainLanguage.checkAgainCanHelp(failure))
+      XCTAssertTrue(session.canInspect)
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertNil(session.credentialSheet.context)
+      environment.initialAccountError = nil
+      await session.inspect()
+      XCTAssertEqual(session.recoveryAccount, environment.accountReply)
+      XCTAssertEqual(environment.accountCalls, ["inspect", "inspect"])
+      XCTAssertEqual(environment.executeCount, 0)
+      XCTAssertEqual(environment.prepareCount, 0)
+      XCTAssertEqual(environment.prefetchStartCount, 0)
+      XCTAssertEqual(environment.requestShutdownCount, 0)
+    }
+
+    func testInitialRecoveryCheckKeepsTheMultipleInstallationGuidance() async {
+      let environment = MockInstallerEnvironment()
+      environment.initialAccountError = AccountSetupFailure(
+        RecoveryAccountReply.multipleInstallations)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected a choice of installation")
+      }
+      XCTAssertEqual(failure.plainDetail, RecoveryAccountReply.multipleInstallations)
+      XCTAssertNil(failure.technicalDetail)
+      XCTAssertNil(session.recoveryAccount)
+    }
+
     func testFinishOldRecoveryUserInMacOSWithoutShutdownOrReinstall() async throws {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(
@@ -2551,10 +2595,12 @@
       if handoffFails { throw AccountSetupFailure("fixture failure") }
       return handoffOverride ?? accountReply!
     }
+    var initialAccountError: (any Error)?
     /// Thrown by inspection once an installation has run.
     var completedAccountError: (any Error)?
     func inspectRecoveryAccount() async throws -> RecoveryAccountReply? {
       accountCalls.append("inspect")
+      if executeCount == 0, let initialAccountError { throw initialAccountError }
       if executeCount > 0, let completedAccountError { throw completedAccountError }
       // A fresh mock has no completed target until execution, just like the
       // helper's on-disk discovery. Existing-install fixtures remain resumable.
