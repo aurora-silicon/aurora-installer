@@ -70,6 +70,14 @@
     @ObservationIgnored private var sharedStats: SavedInstallStats?
     @ObservationIgnored private(set) var installStatsDelivery: Task<Void, Never>?
     public private(set) var recoveryAccount: RecoveryAccountReply?
+    private var recoveryReminder: RecoveryReminder?
+    public var waitingForRecovery: Bool { recoveryReminder != nil }
+    public var recoveryResumeHeadline: String {
+      recoveryReminder?.launcherActive == true
+        ? "Your installation is waiting for its last step" : "Check your last installation"
+    }
+    public private(set) var recoveryResumeMessage: String?
+    public private(set) var recoveryResumeSwitchedOff = false
 
     /// Live per-artifact download progress keyed by role, published from the
     /// stager's handler after a main-actor hop.
@@ -147,7 +155,8 @@
 
     public var isSimulation: Bool { environment.isSimulation }
     public var canInspect: Bool {
-      !isBusy && preparationDrain == nil && !isExecuting && !hasExecutionStarted
+      !waitingForRecovery && !isBusy && preparationDrain == nil && !isExecuting
+        && !hasExecutionStarted
     }
     public var canChangeChannel: Bool {
       recoveryAccount == nil && canInspect && !isEditingSize && credentialSheet.context == nil
@@ -415,6 +424,10 @@
     // MARK: Inspection
 
     public func inspect() async {
+      await inspect(recoveryReminder: nil)
+    }
+
+    public func inspect(recoveryReminder reminder: RecoveryReminder?) async {
       guard canInspect else { return }
       operationID = UUID()
       resetForInspection()
@@ -439,6 +452,11 @@
         // inventory does not recognize the distribution's stub volume name.
         // Resume before checking whether another fresh installation could fit.
         if host.supported, !environment.installationBlocked {
+          if let reminder {
+            lastHost = host
+            recoveryReminder = reminder
+            return
+          }
           recoveryAccount = try await environment.inspectRecoveryAccount()
         }
         if recoveryAccount?.target == nil, let partitions = partitionsPhase(for: host) {
@@ -492,6 +510,41 @@
           phase = .unsupported(PlainLanguage.failure(for: error))
         }
       }
+    }
+
+    /// True asks the window to return to the chooser. Only a fresh helper
+    /// reply for this job and volume can enter the handoff. No saved ticket,
+    /// owner credential or shutdown action is involved.
+    public func resumeWaitingRecovery() async -> Bool {
+      guard let reminder = recoveryReminder, let host = lastHost, !isBusy else { return false }
+      isBusy = true
+      defer { isBusy = false }
+      do {
+        try await environment.startHelperWithDialog(
+          reenablingSwitchedOff: recoveryResumeSwitchedOff)
+        guard let reply = try await environment.inspectRecoveryAccount(),
+          reminder.matches(reply)
+        else {
+          recoveryReminder = nil
+          return true
+        }
+        recoveryReminder = nil
+        recoveryResumeMessage = nil
+        recoveryAccount = reply
+        layoutListsRecoveryTarget = true
+        phase = .existingInstallRefused(host: host)
+      } catch {
+        switch error as? InstallerHelperSetupError {
+        case .cancelled: recoveryResumeMessage = "You cancelled. Continue when you’re ready."
+        case .busy: recoveryResumeMessage = PlainLanguage.authorizeHelperBusy
+        case .switchedOff:
+          recoveryResumeSwitchedOff = true
+          recoveryResumeMessage = PlainLanguage.authorizeHelperSwitchedOff
+        default:
+          recoveryResumeMessage = "The installer couldn’t verify the last step. Try again."
+        }
+      }
+      return false
     }
 
     private static func helperCanBeStartedToResume(_ helper: HelperDisplay) -> Bool {

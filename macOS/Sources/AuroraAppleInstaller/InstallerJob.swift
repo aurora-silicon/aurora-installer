@@ -177,6 +177,40 @@
       try PrivateInstallerJobFiles(directory: directory).remove("pending-installation.json")
     }
 
+    private static let reminderName = "waiting-for-recovery.json"
+
+    public func saveRecoveryReminder(_ reminder: RecoveryReminder?) throws {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      guard let reminder else {
+        try files.remove(Self.reminderName)
+        return
+      }
+      guard reminder.valid else { throw InstallerJobError.unsafeState }
+      try files.write(JSONEncoder().encode(reminder), name: Self.reminderName, maximumBytes: 512)
+    }
+
+    public func waitingForRecovery() throws -> RecoveryReminder? {
+      try waitingForRecovery { try $0.status() }
+    }
+
+    func waitingForRecovery(check: (RecoveryReminder) throws -> RecoveryReminder.Status) throws
+      -> RecoveryReminder?
+    {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      guard let data = try files.read(Self.reminderName, maximumBytes: 512) else { return nil }
+      var reminder = try JSONDecoder().decode(RecoveryReminder.self, from: data)
+      guard reminder.valid else { throw InstallerJobError.unsafeState }
+      let status = try check(reminder)
+      if status == .missing {
+        if try files.read(Self.reminderName, maximumBytes: 512) == data {
+          try files.remove(Self.reminderName)
+        }
+        return nil
+      }
+      reminder.observedStatus = status
+      return reminder
+    }
+
     /// The report a shared installation sends once its result is known. It
     /// decides nothing about the job.
     public func loadInstallStats() throws -> Data? {

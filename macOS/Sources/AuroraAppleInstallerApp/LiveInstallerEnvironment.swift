@@ -415,7 +415,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if let recoveryAccountInspector {
       reply = try await recoveryAccountInspector()
     } else {
+      try await InstallerHelperSetup.ensureSessionLease()
       reply = try await accountClient().recoveryAccount(action: "inspect")
+      // A missing helper never clears the reminder. Only a successful
+      // authenticated inspection can replace it or report no work left.
+      if reply.target == nil || reply.reminder != nil {
+        do {
+          try Self.pendingJobStore().saveRecoveryReminder(reply.reminder)
+        } catch {
+          InstallerLog.error("Couldn’t save the Recovery reminder.")
+        }
+      }
     }
     return reply.target == nil ? nil : reply
   }

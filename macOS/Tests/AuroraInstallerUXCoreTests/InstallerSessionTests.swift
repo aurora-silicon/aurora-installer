@@ -1339,6 +1339,72 @@
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
     }
 
+    func testReopeningWaitingRecoveryAsksOnlyOnContinueAndCanRetryCancellation() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.hasCompletedInstallation = true
+      let binding = String(repeating: "a", count: 64)
+      let target = try XCTUnwrap(environment.accountReply?.target)
+      let original = RecoveryAccountReply(ticket: "expired", target: target, jobBinding: binding)
+      let reminder = try XCTUnwrap(original.reminder)
+      environment.accountReply = RecoveryAccountReply(
+        ticket: "fresh", target: target, jobBinding: binding)
+      let session = InstallerSession(environment: environment)
+      await session.inspect(recoveryReminder: reminder)
+      XCTAssertTrue(session.waitingForRecovery)
+      XCTAssertEqual(session.recoveryResumeHeadline, "Check your last installation")
+      XCTAssertFalse(session.canChangeChannel)
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertTrue(environment.calls.isEmpty)
+      XCTAssertTrue(environment.accountCalls.isEmpty)
+      environment.ensureHelperError = InstallerHelperSetupError.cancelled
+      let cancelled = await session.resumeWaitingRecovery()
+      XCTAssertFalse(cancelled)
+      XCTAssertTrue(session.waitingForRecovery)
+      XCTAssertNotNil(session.recoveryResumeMessage)
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertTrue(environment.accountCalls.isEmpty)
+      let resumed = await session.resumeWaitingRecovery()
+      XCTAssertFalse(resumed)
+      XCTAssertFalse(session.waitingForRecovery)
+      XCTAssertEqual(session.recoveryAccount?.ticket, "fresh")
+      XCTAssertEqual(environment.calls, ["dialog", "dialog"])
+      XCTAssertEqual(environment.accountCalls, ["inspect"])
+      XCTAssertEqual(environment.requestShutdownCount, 0)
+      XCTAssertEqual(environment.executeCount, 0)
+    }
+
+    func testWaitingRecoveryCannotResumeAFinishedOrDifferentInstallation() async throws {
+      for change in ["finished", "job", "volume", "ticket"] {
+        let environment = MockInstallerEnvironment()
+        environment.hasCompletedInstallation = true
+        let binding = String(repeating: "a", count: 64)
+        let target = try XCTUnwrap(environment.accountReply?.target)
+        let reminder = try XCTUnwrap(
+          RecoveryAccountReply(
+            ticket: "old", target: target, jobBinding: binding
+          ).reminder)
+        let session = InstallerSession(environment: environment)
+        await session.inspect(recoveryReminder: reminder)
+        let other = RecoveryAccountTarget(
+          volumeName: target.volumeName, systemUUID: UUID().uuidString,
+          dataUUID: target.dataUUID, groupUUID: target.groupUUID, prebootUUID: target.prebootUUID)
+        environment.accountReply =
+          change == "finished"
+          ? nil
+          : RecoveryAccountReply(
+            ticket: change == "ticket" ? nil : "new", target: change == "volume" ? other : target,
+            jobBinding: change == "job" ? String(repeating: "b", count: 64) : binding)
+        let back = await session.resumeWaitingRecovery()
+        XCTAssertTrue(back, change)
+        XCTAssertNil(session.recoveryAccount)
+        XCTAssertFalse(session.waitingForRecovery)
+        XCTAssertEqual(environment.accountCalls, ["inspect"])
+        XCTAssertEqual(environment.requestShutdownCount, 0)
+        XCTAssertEqual(environment.executeCount, 0)
+      }
+    }
+
     func testPostRebootPendingInstallationPromptsToStartStoppedHelperAndResumesSavedJob()
       async throws
     {

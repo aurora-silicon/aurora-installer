@@ -588,7 +588,8 @@
         let record = try await Task.detached {
           try RecoveryAccountInstaller.inspect(completed.target)
         }.value
-        return RecoveryAccountReply(ticket: id, target: completed.target, record: record)
+        return RecoveryAccountReply(
+          ticket: id, target: completed.target, record: record, jobBinding: completed.binding)
       }
       guard let (approved, expiry) = recoveryAccountTargets[ticket], expiry > Date(),
         let observed = try await Task.detached(operation: {

@@ -376,6 +376,8 @@ struct AuroraAppleInstallerApp: App {
 
   @State private var choosingSystem = true
   @State private var checkedPendingInstallation = false
+  @State private var recoveryReminder: RecoveryReminder?
+  @State private var manualRecoveryCheck: RecoveryReminder?
   @State private var showsRemoval = false
   /// The startup container chosen with Erase on the Partitions screen.
   @State private var removalTarget: DiskLayoutDisplay.EraseTarget?
@@ -549,8 +551,11 @@ struct AuroraAppleInstallerApp: App {
   private var liveContent: some View {
     OnePageInstallerView(
       environment: LiveInstallerEnvironment(selection: selection), channel: channel,
-      selection: selection, startAtPlan: true,
-      onSessionAvailable: { liveSession = $0 }, onRemoveLinux: { showsRemoval = true },
+      selection: selection, startAtPlan: true, recoveryReminder: recoveryReminder,
+      onSessionAvailable: {
+        liveSession = $0
+        recoveryReminder = nil
+      }, onRemoveLinux: { showsRemoval = true },
       onEraseInstallation: {
         removalTarget = $0
         showsRemoval = true
@@ -560,6 +565,7 @@ struct AuroraAppleInstallerApp: App {
         showsRemoval = true
       },
       onChooseSystem: {
+        if liveSession?.waitingForRecovery != true { manualRecoveryCheck = nil }
         liveSession?.cancelPrefetchOnQuit()
         liveSession = nil
         choosingSystem = true
@@ -615,9 +621,22 @@ struct AuroraAppleInstallerApp: App {
         guard !isSimulation, !checkedPendingInstallation else { return }
         checkedPendingInstallation = true
         do {
-          if let hint = try LiveInstallerEnvironment.pendingJobStore().load() {
+          let store = try LiveInstallerEnvironment.pendingJobStore()
+          if let hint = try store.load() {
             selection = InstallerFlavour.current.clampSelection(hint.ticket.selection)
             choosingSystem = false
+          } else if let reminder = await Task.detached(
+            priority: .userInitiated,
+            operation: {
+              try? store.waitingForRecovery()
+            }
+          ).value, !Task.isCancelled, choosingSystem, !showsRemoval, !removalNeedsReview {
+            if reminder.manualCheckOnly {
+              manualRecoveryCheck = reminder
+            } else {
+              recoveryReminder = reminder
+              choosingSystem = false
+            }
           }
         } catch {
           // The live environment reports unsafe state before fresh admission.
@@ -728,6 +747,14 @@ struct AuroraAppleInstallerApp: App {
             && (liveSession?.isExecuting == true
               || (!isSimulation && liveSession?.canChangeChannel != true))
         )
+        if let reminder = manualRecoveryCheck, choosingSystem, !isSimulation {
+          Button("Check Last Installation…") {
+            recoveryReminder = reminder
+            choosingSystem = false
+            generation = UUID()
+          }
+          .disabled(removalNeedsReview || showsRemoval || removalBusy)
+        }
         Divider()
         Button("Erase Linux…") {
           removalTarget = nil
