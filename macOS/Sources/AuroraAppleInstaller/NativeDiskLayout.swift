@@ -102,6 +102,7 @@
       let snapshot = disk.snapshot
       let rows = try NativeDiskInventory.extents(snapshot)
       let windowsESPs = NativePartitionErase.possibleWindowsESPs(in: rows.compactMap(\.partition))
+      let protectedESPs = windowsESPs.union(NativePartitionErase.unrecognizedESPs(in: disk))
       let known = try NativeKnownInstallations.recognize(disk)
       var regions = [Region]()
       var index = 0
@@ -118,8 +119,8 @@
           continue
         }
         let facts = disk.containers.first { $0.storeUUID == part.uuid }
-        // Never fold a possible Windows boot partition into a Linux erase row.
-        if windowsESPs.contains(part.uuid) {
+        // Never fold a Windows or unrecognized EFI partition into a Linux erase row.
+        if protectedESPs.contains(part.uuid) {
           regions.append(
             Region(
               kind: .other, identifier: part.identifier, uuid: part.uuid,
@@ -159,14 +160,16 @@
                 isRunningMacOS: part.uuid == snapshot.macOSStoreUUID))
           } else if let stub = facts?.systems.first(where: \.stub) {
             // Another installer's Linux: its startup container, then its own
-            // EFI and Linux partitions.
+            // EFI and Linux partitions. Stop before any second or trailing EFI.
             var end = part.end
             var sawESP = false
+            var sawLinux = false
             while index < rows.count, let next = rows[index].partition,
-              !windowsESPs.contains(next.uuid),
-              next.type == "Linux Filesystem" || (next.type == "EFI" && !sawESP)
+              !protectedESPs.contains(next.uuid),
+              next.type == "Linux Filesystem" || (next.type == "EFI" && !sawESP && !sawLinux)
             {
               sawESP = sawESP || next.type == "EFI"
+              sawLinux = sawLinux || next.type == "Linux Filesystem"
               end = next.end
               index += 1
             }
@@ -187,10 +190,11 @@
           }
         case "EFI", "Linux Filesystem":
           // Linux partitions with no startup container of their own: not an
-          // installation, whatever the EFI partition is called.
+          // installation, whatever the EFI partition is called. Stop before
+          // any following EFI partition so another system is never folded in.
           var end = part.end
           while index < rows.count, let next = rows[index].partition,
-            !windowsESPs.contains(next.uuid), ["EFI", "Linux Filesystem"].contains(next.type)
+            next.type == "Linux Filesystem"
           {
             end = next.end
             index += 1
@@ -212,9 +216,9 @@
       regions = Self.joiningStartupVolumes(
         regions, disk: disk, deferPermissionDenied: deferPermissionDenied)
       // Linux without a startup container of its own may be started by any.
-      // A possible Windows ESP may also serve an existing startup volume.
+      // A protected ESP may also serve an existing startup volume.
       let hasLooseLinux =
-        !windowsESPs.isEmpty || regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
+        !protectedESPs.isEmpty || regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
       let present = Set(snapshot.partitions.map(\.uuid))
       func starts(_ region: Region) -> Bool {
         disk.containers.contains { container in
