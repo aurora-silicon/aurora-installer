@@ -768,7 +768,7 @@
           var message: String
           if let erased = approved.plan.erased {
             message =
-              "“\(erased.name)” was erased. Its space is now \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
+              "“\(erased.name)” was erased. macOS wasn’t resized."
           } else {
             message =
               name.map {
@@ -830,9 +830,23 @@
           return AuroraRemovalReply(requiresReview: phase != "checking", message: message)
         }
       }.value
-      // The installer stays usable after erasing Linux. Keep its administrator
-      // process and completed journal so the same app can install again.
-      return reply
+      guard reply.completed, approved.plan.kind == .eraseToFreeSpace else { return reply }
+      // The old approval has been consumed. A second, read-only scan may
+      // offer growth, but a refusal must never turn a finished erase into
+      // a failed one or make a different gap eligible.
+      do {
+        let growth = try await Task.detached {
+          try AuroraRemovalPlan(returningSpaceOn: disks, after: approved.plan)
+        }.value
+        let ticket = growth.ticket(id: UUID())
+        removalPlan = (ticket, growth, Date().addingTimeInterval(300))
+        return AuroraRemovalReply(completed: true, spaceReview: ticket, message: reply.message)
+      } catch {
+        let reason =
+          (error as? PostEraseSpaceRefusal)?.message
+          ?? "The installer couldn’t verify the new disk layout or the APFS size limit. Check the partitions again before using the space."
+        return AuroraRemovalReply(completed: true, message: reply.message + " " + reason)
+      }
     }
 
     private func requireNoInterruptedRemoval() throws {
