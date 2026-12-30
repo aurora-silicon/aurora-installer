@@ -9,6 +9,18 @@
   /// It preserves Apple's system container and Recovery partition, the
   /// running macOS, and EFI partitions needed by startup containers that stay.
   enum NativePartitionErase {
+    /// Windows may put a reserved or recovery partition between its EFI and
+    /// data partitions. Use physical partition order, ignoring labels and gaps.
+    static func possibleWindowsESPs(in diskOrder: [RemovalPartition]) -> Set<String> {
+      Set(
+        zip(diskOrder, diskOrder.dropFirst()).compactMap { esp, next in
+          guard esp.type == "EFI",
+            ["Microsoft Basic Data", "Microsoft Reserved", "Windows Recovery"].contains(next.type)
+          else { return nil }
+          return esp.uuid
+        })
+    }
+
     static func refusal(
       members: [RemovalPartition], disk: NativeCollectedDisk, deferPermissionDenied: Bool = false
     ) -> String? {
@@ -41,6 +53,9 @@
       // An EFI partition stays while a kept container may start from it.
       let erased = Set(members.map(\.uuid))
       guard members.contains(where: { $0.type == "EFI" }) else { return nil }
+      if !possibleWindowsESPs(in: parts).isDisjoint(with: erased) {
+        return "This EFI partition may be needed to start Windows. The installer will keep it."
+      }
       func unknown(_ name: String) -> String {
         "The installer can’t tell which EFI partition \(name) starts from, so it won’t erase any while \(name) is there. Erase \(name) first."
       }

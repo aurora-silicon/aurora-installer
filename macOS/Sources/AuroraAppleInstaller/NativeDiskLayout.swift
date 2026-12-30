@@ -101,6 +101,7 @@
     init(_ disk: NativeCollectedDisk, deferPermissionDenied: Bool = false) throws {
       let snapshot = disk.snapshot
       let rows = try NativeDiskInventory.extents(snapshot)
+      let windowsESPs = NativePartitionErase.possibleWindowsESPs(in: rows.compactMap(\.partition))
       let known = try NativeKnownInstallations.recognize(disk)
       var regions = [Region]()
       var index = 0
@@ -117,6 +118,15 @@
           continue
         }
         let facts = disk.containers.first { $0.storeUUID == part.uuid }
+        // Never fold a possible Windows boot partition into a Linux erase row.
+        if windowsESPs.contains(part.uuid) {
+          regions.append(
+            Region(
+              kind: .other, identifier: part.identifier, uuid: part.uuid,
+              offsetBytes: part.offset, lengthBytes: part.size,
+              name: part.name.isEmpty ? "EFI partition" : "EFI partition “\(part.name)”"))
+          continue
+        }
         switch part.type {
         case "Apple_APFS_ISC", "Apple_APFS_Recovery":
           regions.append(
@@ -153,6 +163,7 @@
             var end = part.end
             var sawESP = false
             while index < rows.count, let next = rows[index].partition,
+              !windowsESPs.contains(next.uuid),
               next.type == "Linux Filesystem" || (next.type == "EFI" && !sawESP)
             {
               sawESP = sawESP || next.type == "EFI"
@@ -179,7 +190,7 @@
           // installation, whatever the EFI partition is called.
           var end = part.end
           while index < rows.count, let next = rows[index].partition,
-            ["EFI", "Linux Filesystem"].contains(next.type)
+            !windowsESPs.contains(next.uuid), ["EFI", "Linux Filesystem"].contains(next.type)
           {
             end = next.end
             index += 1
@@ -201,7 +212,9 @@
       regions = Self.joiningStartupVolumes(
         regions, disk: disk, deferPermissionDenied: deferPermissionDenied)
       // Linux without a startup container of its own may be started by any.
-      let hasLooseLinux = regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
+      // A possible Windows ESP may also serve an existing startup volume.
+      let hasLooseLinux =
+        !windowsESPs.isEmpty || regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
       let present = Set(snapshot.partitions.map(\.uuid))
       func starts(_ region: Region) -> Bool {
         disk.containers.contains { container in
