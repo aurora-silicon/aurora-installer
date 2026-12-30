@@ -33,7 +33,8 @@
       init(
         size: CGSize, distributions: [DistributionDescriptor],
         selection: AuroraInstallationSelection, flavour: InstallerFlavour = .featuringOmarchy,
-        channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
+        channel: ReleaseChannel? = nil,
+        availability: [ReleaseChannel: ReleaseChannelAvailability] = [:],
         checkRecovery: Bool = false, unfinishedOwner: Bool = false
       ) {
         window = NSWindow(
@@ -299,7 +300,7 @@
           let hosted = Hosted(
             size: size, distributions: Self.lists[0],
             selection: AuroraInstallationSelection(distribution), channel: .edge,
-            availability: .notPublished)
+            availability: [.edge: .notPublished])
           defer { hosted.window.close() }
           let label = "\(distribution.id) at \(size)"
           let notice = try XCTUnwrap(hosted.frames["notice"], label)
