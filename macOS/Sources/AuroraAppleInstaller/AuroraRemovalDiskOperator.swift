@@ -355,9 +355,9 @@
 
     func leftoverEFIEvidence(for esp: RemovalPartition, disk: String) throws -> RemovalLeftoverEFI?
     {
-      let bootObject = try withEFIPartition(esp.identifier, uuid: esp.uuid) { info in
+      let bootObject: Data? = try withEFIPartition(esp.identifier, uuid: esp.uuid) { info in
         try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
-      } read: { tree in
+      } read: { tree -> Data? in
         if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
           return standard
         }

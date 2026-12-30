@@ -792,7 +792,7 @@
       var removed = Set<String>()
       // Delete the startup container first: if a volume is busy, diskutil refuses
       // before the Linux partitions are touched. No force-unmount or -force fallback.
-      for (index, member) in plan.members.enumerated() {
+      for member in plan.members {
         let current = try disks.snapshot()
         try plan.validate(current, removed: removed)
         let target = try plan.live(member, in: current)
