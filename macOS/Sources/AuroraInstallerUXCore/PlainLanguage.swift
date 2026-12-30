@@ -480,9 +480,9 @@
     ]
     public static let bootLoaderUpdateReviewTitle = "Review the boot loader update"
     public static let bootLoaderUpdateReviewDetail =
-      "Installs this release’s boot loader (Stage 1). Linux, its files, its partitions and the EFI partition stay as they are. You finish the update in Recovery with your macOS password."
+      "Checks this release’s boot loader (Stage 1). If a local check can’t confirm it’s current, the installer may download the full image. Linux and the EFI partition stay as they are. Finish any update in Recovery with your macOS password."
     public static let bootLoaderUpdateAcknowledgement =
-      "I’ll finish the update in Recovery."
+      "I agree to download the full image if needed and finish the update in Recovery."
     public static let bootLoaderUpdateHeadline = "Finish the update in Recovery"
     public static let bootLoaderUpToDateHeadline = "The boot loader is up to date"
     public static let bootLoaderUpToDateMessage =

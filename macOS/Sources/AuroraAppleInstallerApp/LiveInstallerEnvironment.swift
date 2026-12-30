@@ -328,6 +328,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
+  private var checksStage1Locally = false
   private var preparationGeneration = UUID()
 
   private func inspectCurrentHost() async throws -> AppleSiliconHostInspection {
@@ -449,7 +450,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       URL(fileURLWithPath: "/System/Library/PreferencePanes/StartupDisk.prefPane"))
   }
 
-  var payloadPrefetchRequired: Bool { true }
+  var payloadPrefetchRequired: Bool {
+    lock.withLock { preparedPlan == nil || !checksStage1Locally }
+  }
 
   var payloadPrefetchState: PayloadPrefetchState {
     prefetch.currentState()
@@ -769,9 +772,18 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       progress: progress)
   }
 
+  func prepareBootLoaderUpdatePlan(
+    sourceIdentifier: String,
+    progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+  ) async throws -> PlanPreparationDisplay {
+    try await preparePlan(
+      auroraBytes: nil, preservingStage1: true, preservedSource: sourceIdentifier,
+      updatingBootLoader: true, progress: progress)
+  }
+
   private func preparePlan(
     auroraBytes: UInt64?, preservingStage1: Bool, target: InstallerPlanTarget? = nil,
-    preservedSource: String? = nil,
+    preservedSource: String? = nil, updatingBootLoader: Bool = false,
     progress: @escaping @Sendable (AssetProgressUpdate) -> Void
   ) async throws -> PlanPreparationDisplay {
     try Task.checkCancellation()
@@ -855,7 +867,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // The payload is pinned by the verified catalog and does not depend on the
     // plan, so it downloads while the engine checks the Mac and the owner picks
     // a size. The session cancels it if this preparation fails.
-    try beginPayloadPrefetch(release.assets.payload, generation: generation)
+    let developerStage1URL = DeveloperMode.shared.effectiveStage1Path.map {
+      URL(fileURLWithPath: $0)
+    }
+    let localCheck =
+      updatingBootLoader && developerStage1URL == nil
+      && release.assets.canCheckStage1Locally
+    if !localCheck {
+      try beginPayloadPrefetch(release.assets.payload, generation: generation)
+    } else {
+      InstallerLog.progress("Checking the installed boot loader before downloading the image")
+    }
     try await prefetch.waitForRetirement()
     try requirePreparation(generation)
 
@@ -997,9 +1019,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     let developerInstallMode = preservingStage1 ? nil : DeveloperMode.shared.effectiveInstallMode
     let developerStubName = preservingStage1 ? nil : DeveloperMode.shared.effectiveStubName
-    let developerStage1URL = DeveloperMode.shared.effectiveStage1Path.map {
-      URL(fileURLWithPath: $0)
-    }
     let developerStage2URL =
       preservingStage1
       ? nil : DeveloperMode.shared.effectiveStage2Path.map { URL(fileURLWithPath: $0) }
@@ -1031,6 +1050,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       guard preparationGeneration == generation, !Task.isCancelled else {
         throw CancellationError()
       }
+      checksStage1Locally = localCheck
       preparedPlan = prepared
       planReview = prepared.review
       releaseConfiguration = configuration
@@ -1690,7 +1710,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       EngineFailureUserLog.write(notice, operation: "update-stage1")
       throw EngineXPCSubmissionError.engineFailed(notice)
     }
-    // The download is kept: resetting the installation next can use it.
     InstallerLog.progress("The boot loader update finished: next \(progress.nextAction)")
     return Self.bootLoaderCompletionDisplay(progress)
   }

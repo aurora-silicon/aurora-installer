@@ -726,6 +726,12 @@
       sourceIdentifier: String,
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay
+    /// The same targeted plan as Reset, with the option to check Stage 1
+    /// before downloading the distribution image.
+    func prepareBootLoaderUpdatePlan(
+      sourceIdentifier: String,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay
     /// Invalidates in-flight read-only preparation and its retained approval authority.
     /// It never cancels helper-owned installation work.
     func cancelPlanPreparation()
@@ -903,6 +909,13 @@
       progress: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {
       throw InstallerJobError.unavailable
+    }
+    public func prepareBootLoaderUpdatePlan(
+      sourceIdentifier: String,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay {
+      try await preparePreservedReinstallPlan(
+        sourceIdentifier: sourceIdentifier, progress: progress)
     }
     public func cancelPlanPreparation() { discardApproval() }
     public func hasPendingInstallation() throws -> Bool { false }

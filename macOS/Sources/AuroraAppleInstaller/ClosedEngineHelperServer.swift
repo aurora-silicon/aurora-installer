@@ -576,7 +576,8 @@
       }
 
       let package = try InstallerPerformance.measure("helper_import") {
-        try importer.prepare(from: packageDirectory, in: workingDirectory)
+        try importer.prepare(
+          from: packageDirectory, in: workingDirectory, stage1Update: operation == .updateStage1)
       }
       var registeredPackage = false
       defer {

@@ -331,6 +331,23 @@ def check_stage1_macho(esp):
         raise ValueError('esp/aurora/stage1.macho is not the Mach-O boot object for esp/aurora/stage1.bin')
 
 
+def stage1_identity(archive):
+    """Hash the common boot object apart from the fields filled for the installation."""
+    name = 'esp/aurora/stage1.macho'
+    if name not in archive.namelist():
+        return None
+    obj = archive.read(name)
+    marker = b'AURORA-S1-CFG01\0'
+    if obj.count(marker) != 1:
+        return None
+    start = obj.index(marker) + len(marker)
+    # Keep the v1 word. Only the following settings and CRC vary with the ESP.
+    if obj[start:start + 4] != b'\x01\0\0\0' or start + 244 > len(obj):
+        return None
+    canonical = obj[:start + 4] + bytes(240) + obj[start + 244:]
+    return {'kind': 'macho-cfg01-v1', 'sha256': hashlib.sha256(canonical).hexdigest()}
+
+
 def check_secure_stage1_macho(esp):
     """aura's secure-flavour Stage 1 object, which Recovery enrolls when the
     owner chooses their own key, is optional. When it is there it must be a
@@ -538,6 +555,7 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
             archive.writestr(prefix + aurora_recovery.MANIFEST_NAME, json.dumps(recovery_manifest, sort_keys=True, indent=2) + '\n')
     with zipfile.ZipFile(payload) as archive:
         aurora_recovery.validate_payload(archive)
+        identity = stage1_identity(archive)
     title = {'fedora': 'Aurora Fedora Remix', 'arch': 'Aurora Alarm', 'nixos': 'Aurora NixOS', 'omarchy': 'Omarchy Aurora',
              'debian': 'Aurora, based on Debian testing', 'ubuntu': 'Aurora, based on Ubuntu 26.04'}[profile.split('-')[0]]
     # omarchy_target and omarchy-native-v1 are the published metadata contract
@@ -574,6 +592,8 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     # after the owner acknowledges the installer's experimental note.
     supported_models.stage1_caution()
     template['aurora_stage1'] = {'kind': 'common-raw-v1', 'qualified_machines': qualified_machines(identifiers)}
+    if identity:
+        template['aurora_stage1_identity'] = identity
     if stage2_members:
         template['aurora_stage2'] = {'kind': 'board-file-v1', 'board_members': stage2_members}
     # What M4 and later Macs start from, so the installer can refuse one before

@@ -28,8 +28,8 @@
     public let customStage1URL: URL?
     /// Verified custom Aura Stage 2 binary carried in Developer mode.
     public let customStage2URL: URL?
-    /// Non-nil when the helper downloads and verifies `payloadURL` in parallel
-    /// with disk preparation instead of importing it up front from the app.
+    /// A fresh install may download the verified payload alongside disk
+    /// preparation. A Stage 1 update may first check its installed copy.
     public let deferredPayload: PinnedInstallerArtifact?
     public let bindingDigest: String
     public let planDigest: String
@@ -167,7 +167,9 @@
         tree.read("request.json", maximum: Self.maximumControlFileBytes))
       let identity = try decodeIdentity(
         tree.read("identity.json", maximum: Self.maximumControlFileBytes))
-      try validateBindings(manifest: manifest, request: request, identity: identity)
+      try validateBindings(
+        manifest: manifest, request: request, identity: identity,
+        stage1Update: allowsRecoveryTemplate)
       guard package.installationIntent == intent, request.operation == operation,
         package.manifestURL == package.packageURL.appendingPathComponent("manifest.json"),
         package.requestURL == package.packageURL.appendingPathComponent("request.json"),
@@ -210,7 +212,8 @@
 
     public func prepare(
       from packageDirectory: FileHandle,
-      in destinationDirectory: URL
+      in destinationDirectory: URL,
+      stage1Update: Bool = false
     ) throws -> ImportedEngineHandoffPackage {
       let sourceDescriptor = packageDirectory.fileDescriptor
       try validateSourceDirectory(sourceDescriptor)
@@ -234,7 +237,8 @@
       try validateBindings(
         manifest: manifest,
         request: request,
-        identity: identity
+        identity: identity,
+        stage1Update: stage1Update
       )
       // Older packages carried an engine archive or a repair manifest for the
       // retired engine. A new submission must name only native execution.
@@ -986,7 +990,8 @@
     private func validateBindings(
       manifest: ImportedManifest,
       request: ImportedRequest,
-      identity: ImportedIdentity
+      identity: ImportedIdentity,
+      stage1Update: Bool = false
     ) throws {
       var planFields = [
         request.deviceIdentifier,
@@ -1029,6 +1034,10 @@
         manifest.payloadSource == nil
           || (request.operation == "install"
             && ["free", "resize"].contains(request.candidateKind))
+          || (stage1Update && request.operation == ImportedInstallationIntent.reinstallOperation
+            && request.candidateKind == "reinstall" && manifest.recoveryTemplate != nil
+            && manifest.customStage1 == nil && manifest.customStage2 == nil
+            && manifest.payloadSource?.stagedParts.isEmpty == true)
       else {
         throw EngineHandoffImportError.bindingMismatch
       }

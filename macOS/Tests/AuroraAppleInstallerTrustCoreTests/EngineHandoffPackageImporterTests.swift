@@ -696,6 +696,44 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: stagedPartsDirectory.path))
     }
 
+    func testOnlyAnExplicitStage1UpdateCanDeferAReinstallPayload() throws {
+      let fixture = try makeDeferredFixture(
+        part0: Data("part-zero-".utf8), part1: Data("part-one!!".utf8), stagedPart0Bytes: nil,
+        reinstall: true)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let importer = EngineHandoffPackageImporter()
+      func prepare(update: Bool) throws -> ImportedEngineHandoffPackage {
+        let directory = try openDirectory(fixture.source)
+        defer { try? directory.close() }
+        return try importer.prepare(from: directory, in: fixture.destination, stage1Update: update)
+      }
+      // Reset has no Recovery template. Neither operation can defer this.
+      XCTAssertThrowsError(try prepare(update: true))
+      let template = Data("recovery".utf8)
+      try writePrivate(
+        template,
+        to: fixture.source.appendingPathComponent(
+          NativeRecoveryTemplate.archiveFileName))
+      let url = fixture.source.appendingPathComponent("manifest.json")
+      var manifest = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+      manifest["recovery_template"] = [
+        "file_name": NativeRecoveryTemplate.archiveFileName,
+        "digest": digest(template), "size_bytes": template.count,
+      ]
+      try JSONSerialization.data(withJSONObject: manifest).write(to: url, options: .atomic)
+      XCTAssertThrowsError(try prepare(update: false))
+      let imported = try prepare(update: true)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: imported.payloadURL.path))
+      let payload = try XCTUnwrap(imported.deferredPayload)
+      let plan = try importer.stage1UpdatePlan(imported, owner: geteuid())
+      XCTAssertEqual(plan.payloadDigest, payload.expectedDigest)
+      XCTAssertThrowsError(try importer.preservedExecutionPlan(imported, owner: geteuid()))
+      XCTAssertThrowsError(
+        try importer.reopenRetained(
+          named: imported.packageURL.lastPathComponent, in: fixture.destination))
+    }
+
     func testPrepareDeferredPayloadRejectsTamperedPartNonHTTPSAndReinstall() throws {
       let part0 = Data("part-zero-".utf8)
       let part1 = Data("part-one!!".utf8)

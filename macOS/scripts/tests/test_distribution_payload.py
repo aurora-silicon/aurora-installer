@@ -433,6 +433,30 @@ class DistributionPayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'existing payload member inventory differs'):
             payload.assemble(self.bundle, self.app, output, reuse_payload=True, release_id='fixture')
 
+    def test_stage1_identity_excludes_only_the_fill_and_crc(self):
+        raw = self.bundle / 'esp/aurora/stage1.bin'
+        prefix = b'codeAURORA-S1-CFG01\0\x01\0\0\0'
+        suffix = b'trailerSTACKBOT'
+
+        def assemble(name, settings, code=prefix):
+            raw.write_bytes(code + settings + suffix)
+            self.write_stage_one_macho()
+            metadata, output = self.assembled(name)
+            self.assertIn('aurora_stage1_identity', metadata)
+            with zipfile.ZipFile(output / metadata['package']) as archive:
+                self.assertEqual(payload.stage1_identity(archive), metadata['aurora_stage1_identity'])
+                obj = archive.read('esp/aurora/stage1.macho')
+            return metadata['aurora_stage1_identity'], obj
+
+        original, obj = assemble('original', bytes(240))
+        self.assertEqual(original, {'kind': 'macho-cfg01-v1', 'sha256': hashlib.sha256(obj).hexdigest()})
+        self.assertEqual(original, assemble('filled', bytes(range(240)))[0])
+        self.assertNotEqual(original, assemble('new-code', bytes(240), b'X' + prefix[1:])[0])
+
+    def test_stage1_identity_is_absent_for_an_unknown_configuration(self):
+        metadata, _ = self.assembled('no-identity')
+        self.assertNotIn('aurora_stage1_identity', metadata)
+
     def test_a_payload_without_a_confined_stage2_still_serves_m1_to_m3(self):
         # One payload serves every Mac; the native installer refuses M4 and later on it.
         (self.bundle / 'esp/m1n1/boot-ctxr.bin').unlink()
