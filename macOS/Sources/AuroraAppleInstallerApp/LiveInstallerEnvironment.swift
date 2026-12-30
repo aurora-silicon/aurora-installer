@@ -507,24 +507,28 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     var knownInstallations = [NativeKnownInstallation]()
     var diskLayout: NativeDiskLayout?
     await settleCustomStub()
-    do {
-      let inspection = try await inspector.inspect(host: host, metadata: nil)
-      guard
-        inspection.validated.deviceIdentifier == host.identity.deviceIdentifier
-      else {
-        engineFailure = PlainLanguage.engineIdentityMismatch
-        throw InstallerAppError.hostChanged
+    if case .blocked(let reason) = host.eligibility {
+      InstallerLog.progress("Disk check skipped: \(reason)")
+    } else {
+      do {
+        let inspection = try await inspector.inspect(host: host, metadata: nil)
+        guard
+          inspection.validated.deviceIdentifier == host.identity.deviceIdentifier
+        else {
+          engineFailure = PlainLanguage.engineIdentityMismatch
+          throw InstallerAppError.hostChanged
+        }
+        engine = inspection.validated
+        transcript = inspection.transcript
+        knownInstallations = inspection.knownInstallations
+        diskLayout = inspection.diskLayout
+      } catch InstallerAppError.hostChanged {
+        // engineFailure already set above.
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        engineFailure = PlainLanguage.diskCheckFailure(error)
       }
-      engine = inspection.validated
-      transcript = inspection.transcript
-      knownInstallations = inspection.knownInstallations
-      diskLayout = inspection.diskLayout
-    } catch InstallerAppError.hostChanged {
-      // engineFailure already set above.
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      engineFailure = PlainLanguage.diskCheckFailure(error)
     }
     if let engineFailure {
       InstallerLog.error(engineFailure)

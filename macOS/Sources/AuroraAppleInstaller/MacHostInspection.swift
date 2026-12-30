@@ -486,6 +486,33 @@
         try commands.run(.rootDiskInfo),
         command: "diskutil-info-root"
       )
+      if let internalFlag = root["Internal"] as? NSNumber,
+        CFGetTypeID(internalFlag) == CFBooleanGetTypeID(),
+        !internalFlag.boolValue
+      {
+        let fileVault = (root["FileVault"] as? NSNumber).map(\.boolValue) ?? false
+        let containerName =
+          (root["APFSContainerReference"] as? String).flatMap {
+            APFSContainerIdentifier($0)?.rawValue
+          } ?? "external"
+        let physicalStore =
+          (root["APFSPhysicalStores"] as? [[String: Any]])?.first?["APFSPhysicalStore"] as? String
+          ?? (root["DeviceIdentifier"] as? String ?? "external")
+        let size = (root["APFSContainerSize"] as? NSNumber)?.uint64Value ?? 0
+        let free = min((root["APFSContainerFree"] as? NSNumber)?.uint64Value ?? 0, size)
+        return (
+          inspection: APFSStorageInspection(
+            containerIdentifier: containerName,
+            physicalStoreIdentifier: physicalStore,
+            isInternal: false,
+            containerSizeBytes: size,
+            containerFreeBytes: free,
+            minimumPreferredSizeBytes: size
+          ),
+          fileVaultEnabled: fileVault,
+          isInternal: false
+        )
+      }
       let containerName = try string("APFSContainerReference", in: root)
       guard let container = APFSContainerIdentifier(containerName) else {
         throw AppleSiliconHostInspectionError.unsafeContainerIdentifier(
