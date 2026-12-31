@@ -1352,7 +1352,8 @@
       let session = InstallerSession(environment: environment)
       await session.inspect(recoveryCheck: .saved(reminder))
       XCTAssertTrue(session.waitingForRecovery)
-      XCTAssertEqual(session.recoveryResumeHeadline, "Check your last installation")
+      XCTAssertEqual(session.recoveryResumeHeadline, "Check Aurora")
+      XCTAssertEqual(session.recoveryResumeLines, [PlainLanguage.recoveryResumeContinuePrompt])
       XCTAssertFalse(session.canChangeChannel)
       XCTAssertNil(session.recoveryAccount)
       XCTAssertTrue(environment.calls.isEmpty)
@@ -1472,6 +1473,8 @@
       let session = InstallerSession(environment: environment)
       await session.inspect(recoveryCheck: .discover)
       XCTAssertEqual(session.recoveryResumeHeadline, "Check your last installation")
+      XCTAssertEqual(
+        session.recoveryResumeLines.first, PlainLanguage.recoveryResumeDiscoverNotice)
       XCTAssertTrue(session.waitingForRecovery)
       XCTAssertTrue(environment.accountCalls.isEmpty)
       XCTAssertTrue(environment.calls.isEmpty)
@@ -1524,6 +1527,217 @@
       XCTAssertTrue(session.canStartHelperToResume)
       XCTAssertFalse(session.waitingForRecovery)
       XCTAssertTrue(environment.accountCalls.isEmpty)
+    }
+
+    func testWaitingRecoveryNamesInstallationAndDisambiguatesDuplicateNamesWithSize() async throws {
+      let gb: UInt64 = 1_000_000_000
+      let fedoraUUID = UUID()
+      let debianSmallUUID = UUID()
+      let debianLargeUUID = UUID()
+      let binding = String(repeating: "a", count: 64)
+
+      func reminder(for systemUUID: UUID, volumeName: String, stripObservedName: Bool = false)
+        throws -> RecoveryReminder
+      {
+        let target = RecoveryAccountTarget(
+          volumeName: volumeName, systemUUID: systemUUID.uuidString,
+          dataUUID: UUID().uuidString, groupUUID: UUID().uuidString,
+          prebootUUID: UUID().uuidString)
+        let raw = try XCTUnwrap(
+          RecoveryAccountReply(ticket: "t", target: target, jobBinding: binding).reminder)
+        if !stripObservedName { return raw }
+        return try JSONDecoder().decode(RecoveryReminder.self, from: JSONEncoder().encode(raw))
+      }
+
+      // Three Aurora installations with distinct names: name only, no size.
+      var uniqueDisk = LayoutFixture()
+      uniqueDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      uniqueDisk.add(
+        .linux, "Aurora Fedora Remix", 80 * gb, recognized: true,
+        systemVolumeUUID: fedoraUUID.uuidString)
+      uniqueDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true,
+        systemVolumeUUID: debianSmallUUID.uuidString)
+      uniqueDisk.add(
+        .linux, "Aurora Ubuntu 26.04", 90 * gb, recognized: true,
+        systemVolumeUUID: UUID().uuidString)
+
+      let uniqueEnvironment = MockInstallerEnvironment()
+      uniqueEnvironment.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true, diskLayout: uniqueDisk.display())
+      let uniqueSession = InstallerSession(environment: uniqueEnvironment)
+      // Even when the persisted reminder had no observed name, diskLayout resolves it.
+      await uniqueSession.inspect(
+        recoveryCheck: .saved(
+          try reminder(
+            for: debianSmallUUID, volumeName: "Aurora Debian Testing", stripObservedName: true)))
+      XCTAssertEqual(uniqueSession.recoveryResumeHeadline, "Check Aurora Debian Testing")
+      XCTAssertEqual(
+        uniqueSession.recoveryResumeLines, [PlainLanguage.recoveryResumeContinuePrompt])
+
+      // Two installations share the same display name (case-insensitively): include size.
+      var duplicateDisk = LayoutFixture()
+      duplicateDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      duplicateDisk.add(
+        .linux, "Aurora Fedora Remix", 80 * gb, recognized: true,
+        systemVolumeUUID: fedoraUUID.uuidString)
+      duplicateDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true,
+        systemVolumeUUID: debianSmallUUID.uuidString)
+      duplicateDisk.add(
+        .linux, "aurora debian testing", 120 * gb, recognized: true,
+        systemVolumeUUID: debianLargeUUID.uuidString)
+
+      let duplicateEnvironment = MockInstallerEnvironment()
+      duplicateEnvironment.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true, diskLayout: duplicateDisk.display())
+
+      let smallSession = InstallerSession(environment: duplicateEnvironment)
+      await smallSession.inspect(
+        recoveryCheck: .saved(
+          try reminder(for: debianSmallUUID, volumeName: "Aurora Debian Testing")))
+      XCTAssertEqual(smallSession.recoveryResumeHeadline, "Check Aurora Debian Testing (60 GB)")
+
+      let largeSession = InstallerSession(environment: duplicateEnvironment)
+      await largeSession.inspect(
+        recoveryCheck: .finishOwner(
+          try reminder(for: debianLargeUUID, volumeName: "aurora debian testing")))
+      XCTAssertEqual(largeSession.recoveryResumeHeadline, "Check aurora debian testing (120 GB)")
+
+      // The uniquely named Fedora installation on the same disk still omits size.
+      let fedoraSession = InstallerSession(environment: duplicateEnvironment)
+      await fedoraSession.inspect(
+        recoveryCheck: .saved(try reminder(for: fedoraUUID, volumeName: "Aurora Fedora Remix")))
+      XCTAssertEqual(fedoraSession.recoveryResumeHeadline, "Check Aurora Fedora Remix")
+
+      // Non-startable rows (such as an `.other` data partition or standalone Linux
+      // data row without a startup volume) sharing the same name never trigger
+      // duplicate-name disambiguation.
+      var nonStartableDisk = LayoutFixture()
+      nonStartableDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      nonStartableDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true,
+        systemVolumeUUID: debianSmallUUID.uuidString)
+      nonStartableDisk.add(.other, "Aurora Debian Testing", 60 * gb)
+      nonStartableDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, hasStartupVolume: false)
+      let nonStartableEnv = MockInstallerEnvironment()
+      nonStartableEnv.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true,
+        diskLayout: nonStartableDisk.display())
+      let nonStartableSession = InstallerSession(environment: nonStartableEnv)
+      await nonStartableSession.inspect(
+        recoveryCheck: .saved(
+          try reminder(for: debianSmallUUID, volumeName: "Aurora Debian Testing")))
+      XCTAssertEqual(
+        nonStartableSession.recoveryResumeHeadline, "Check Aurora Debian Testing")
+
+      // When two startable installations share BOTH name and formatted size so
+      // their finished labels still collide, append the partition identifier.
+      var sameSizeDisk = LayoutFixture()
+      sameSizeDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      let firstPartition = sameSizeDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true,
+        systemVolumeUUID: debianSmallUUID.uuidString)
+      let secondPartition = sameSizeDisk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true,
+        systemVolumeUUID: debianLargeUUID.uuidString)
+      let sameSizeEnv = MockInstallerEnvironment()
+      sameSizeEnv.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true, diskLayout: sameSizeDisk.display())
+
+      let firstSameSizeSession = InstallerSession(environment: sameSizeEnv)
+      await firstSameSizeSession.inspect(
+        recoveryCheck: .saved(
+          try reminder(for: debianSmallUUID, volumeName: "Aurora Debian Testing")))
+      XCTAssertEqual(
+        firstSameSizeSession.recoveryResumeHeadline,
+        "Check Aurora Debian Testing (60 GB · \(firstPartition))")
+
+      let secondSameSizeSession = InstallerSession(environment: sameSizeEnv)
+      await secondSameSizeSession.inspect(
+        recoveryCheck: .saved(
+          try reminder(for: debianLargeUUID, volumeName: "Aurora Debian Testing")))
+      XCTAssertEqual(
+        secondSameSizeSession.recoveryResumeHeadline,
+        "Check Aurora Debian Testing (60 GB · \(secondPartition))")
+    }
+
+    func testWaitingRecoverySaysWhenTheInstallationNameCannotBeRead() async throws {
+      let binding = String(repeating: "c", count: 64)
+      let missingUUID = UUID()
+      let target = RecoveryAccountTarget(
+        volumeName: "Aurora Debian Testing", systemUUID: missingUUID.uuidString,
+        dataUUID: UUID().uuidString, groupUUID: UUID().uuidString,
+        prebootUUID: UUID().uuidString)
+      let raw = try XCTUnwrap(
+        RecoveryAccountReply(ticket: "t", target: target, jobBinding: binding).reminder)
+      let stripped = try JSONDecoder().decode(
+        RecoveryReminder.self, from: JSONEncoder().encode(raw))
+      XCTAssertNil(stripped.observedVolumeName)
+
+      // No diskLayout and no observed name: explicitly says the name couldn't be read.
+      let environment = MockInstallerEnvironment()
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.ensureHelperError = InstallerHelperSetupError.cancelled
+      let session = InstallerSession(environment: environment)
+      await session.inspect(recoveryCheck: .saved(stripped))
+      XCTAssertEqual(session.recoveryResumeHeadline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        session.recoveryResumeLines,
+        [
+          PlainLanguage.recoveryResumeUnreadableNameNotice,
+          "Continue to check it. macOS may ask to start the installation service.",
+        ])
+
+      // Cancelling the helper prompt keeps the unreadable-name notice visible.
+      _ = await session.resumeWaitingRecovery()
+      XCTAssertEqual(
+        session.recoveryResumeLines,
+        [
+          PlainLanguage.recoveryResumeUnreadableNameNotice,
+          "You cancelled. Continue when you’re ready.",
+        ])
+
+      // Other installations on the disk are never guessed when the saved volume isn't found.
+      var otherDisk = LayoutFixture()
+      let gb: UInt64 = 1_000_000_000
+      otherDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      otherDisk.add(
+        .linux, "Aurora Fedora Remix", 80 * gb, recognized: true,
+        systemVolumeUUID: UUID().uuidString)
+      let otherEnvironment = MockInstallerEnvironment()
+      otherEnvironment.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true, diskLayout: otherDisk.display())
+      let otherSession = InstallerSession(environment: otherEnvironment)
+      await otherSession.inspect(recoveryCheck: .saved(stripped))
+      XCTAssertEqual(
+        otherSession.recoveryResumeHeadline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        otherSession.recoveryResumeLines.first, PlainLanguage.recoveryResumeUnreadableNameNotice)
+
+      // Matching row in diskLayout whose volume name is blank still says it couldn't be read
+      // and includes the size it does know.
+      var blankDisk = LayoutFixture()
+      blankDisk.add(
+        .macOS, "Macintosh HD", 240 * gb, free: 90 * gb, systemVolumeUUID: UUID().uuidString)
+      blankDisk.add(
+        .linux, "   ", 75 * gb, recognized: true, systemVolumeUUID: missingUUID.uuidString)
+      let blankEnvironment = MockInstallerEnvironment()
+      blankEnvironment.host = HostDisplay(
+        chipAndSpace: "Apple M2 · 90 GB free", supported: true, diskLayout: blankDisk.display())
+      let blankSession = InstallerSession(environment: blankEnvironment)
+      await blankSession.inspect(recoveryCheck: .saved(stripped))
+      XCTAssertEqual(
+        blankSession.recoveryResumeHeadline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        blankSession.recoveryResumeLines.first,
+        "The installation’s name couldn’t be read (75 GB).")
     }
 
     func testPostRebootPendingInstallationPromptsToStartStoppedHelperAndResumesSavedJob()

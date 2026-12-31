@@ -549,6 +549,57 @@
           RecoveryReminder(jobBinding: "invalid", systemVolume: volume)))
     }
 
+    func testRecoveryReminderObservesLiveVolumeNameWithoutPersistingIt() throws {
+      let root = try workspace()
+      let store = PendingInstallerJobStore(directory: root)
+      let volume = UUID()
+      let reminder = RecoveryReminder(
+        jobBinding: String(repeating: "d", count: 64), systemVolume: volume,
+        observedVolumeName: "Aurora Debian Testing")
+      try store.saveRecoveryReminder(reminder)
+      let bytes = try Data(contentsOf: root.appendingPathComponent("waiting-for-recovery.json"))
+      let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: String])
+      XCTAssertEqual(
+        fields,
+        ["jobBinding": reminder.jobBinding, "systemVolume": reminder.systemVolume.uuidString])
+      func list(_ id: UUID, role: String, name: String?) throws -> Data {
+        var entry: [String: Any] = ["APFSVolumeUUID": id.uuidString, "Roles": [role]]
+        if let name { entry["Name"] = name }
+        return try PropertyListSerialization.data(
+          fromPropertyList: ["Containers": [["Volumes": [entry]]]], format: .binary, options: 0)
+      }
+      let named = try RecoveryReminder.observedSystemVolume(
+        volume, in: list(volume, role: "System", name: "  Aurora Debian Testing  "))
+      XCTAssertTrue(named.present)
+      XCTAssertEqual(named.name, "Aurora Debian Testing")
+      let blank = try RecoveryReminder.observedSystemVolume(
+        volume, in: list(volume, role: "System", name: "   "))
+      XCTAssertTrue(blank.present)
+      XCTAssertNil(blank.name)
+      let unnamed = try RecoveryReminder.observedSystemVolume(
+        volume, in: list(volume, role: "System", name: nil))
+      XCTAssertTrue(unnamed.present)
+      XCTAssertNil(unnamed.name)
+      let dataRole = try RecoveryReminder.observedSystemVolume(
+        volume, in: list(volume, role: "Data", name: "Aurora Debian Testing"))
+      XCTAssertFalse(dataRole.present)
+      XCTAssertNil(dataRole.name)
+      let loaded = try XCTUnwrap(
+        try store.observeWaitingForRecovery {
+          let observed = try RecoveryReminder.observedSystemVolume(
+            $0.systemVolume,
+            in: list($0.systemVolume, role: "System", name: "Aurora Debian Testing"))
+          return RecoveryReminder.Observation(
+            status: observed.present ? .unknown : .missing, volumeName: observed.name)
+        })
+      XCTAssertEqual(loaded.observedVolumeName, "Aurora Debian Testing")
+      let unreadable = try XCTUnwrap(
+        try store.observeWaitingForRecovery { _ in
+          RecoveryReminder.Observation(status: .unknown, volumeName: nil)
+        })
+      XCTAssertNil(unreadable.observedVolumeName)
+    }
+
     func testClearingATerminalHintCannotClearAnotherJob() throws {
       let store = PendingInstallerJobStore(directory: try workspace())
       let first = PendingInstallerJob(

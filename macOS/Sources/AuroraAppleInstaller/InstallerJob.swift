@@ -190,24 +190,31 @@
     }
 
     public func waitingForRecovery() throws -> RecoveryReminder? {
-      try waitingForRecovery { try $0.status() }
+      try observeWaitingForRecovery { try $0.observe() }
     }
 
     func waitingForRecovery(check: (RecoveryReminder) throws -> RecoveryReminder.Status) throws
       -> RecoveryReminder?
     {
+      try observeWaitingForRecovery { RecoveryReminder.Observation(status: try check($0)) }
+    }
+
+    func observeWaitingForRecovery(
+      _ observe: (RecoveryReminder) throws -> RecoveryReminder.Observation
+    ) throws -> RecoveryReminder? {
       let files = try PrivateInstallerJobFiles(directory: directory)
       guard let data = try files.read(Self.reminderName, maximumBytes: 512) else { return nil }
       var reminder = try JSONDecoder().decode(RecoveryReminder.self, from: data)
       guard reminder.valid else { throw InstallerJobError.unsafeState }
-      let status = try check(reminder)
-      if status == .missing {
+      let observation = try observe(reminder)
+      if observation.status == .missing {
         if try files.read(Self.reminderName, maximumBytes: 512) == data {
           try files.remove(Self.reminderName)
         }
         return nil
       }
-      reminder.observedStatus = status
+      reminder.observedStatus = observation.status
+      reminder.observedVolumeName = observation.volumeName
       return reminder
     }
 

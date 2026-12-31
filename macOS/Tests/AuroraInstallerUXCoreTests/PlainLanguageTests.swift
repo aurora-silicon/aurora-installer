@@ -34,6 +34,80 @@
       XCTAssertEqual(PlainLanguage.messageLines(""), [])
     }
 
+    func testRecoveryResumeCopyNamesDisambiguatesAndExplainsUnreadableNames() {
+      let unique = PlainLanguage.recoveryResumeCopy(
+        volumeName: "Aurora Debian Testing", bytes: 60_000_000_000, duplicateName: false,
+        launcherActive: false, isDiscover: false, message: nil)
+      XCTAssertEqual(unique.headline, "Check Aurora Debian Testing")
+      XCTAssertEqual(unique.lines, [PlainLanguage.recoveryResumeContinuePrompt])
+
+      let duplicate = PlainLanguage.recoveryResumeCopy(
+        volumeName: "Aurora Debian Testing", bytes: 60_000_000_000, duplicateName: true,
+        launcherActive: false, isDiscover: false, message: nil)
+      XCTAssertEqual(duplicate.headline, "Check Aurora Debian Testing (60 GB)")
+      XCTAssertEqual(duplicate.lines, [PlainLanguage.recoveryResumeContinuePrompt])
+
+      let duplicateWithoutSize = PlainLanguage.recoveryResumeCopy(
+        volumeName: "Aurora Debian Testing", bytes: nil, duplicateName: true,
+        launcherActive: false, isDiscover: false, message: nil)
+      XCTAssertEqual(duplicateWithoutSize.headline, "Check Aurora Debian Testing")
+
+      let waitingUnique = PlainLanguage.recoveryResumeCopy(
+        volumeName: "Aurora Debian Testing", bytes: 60_000_000_000, duplicateName: false,
+        launcherActive: true, isDiscover: false, message: nil)
+      XCTAssertEqual(
+        waitingUnique.headline, "Aurora Debian Testing is waiting for its last step")
+
+      let waitingDuplicate = PlainLanguage.recoveryResumeCopy(
+        volumeName: "Aurora Debian Testing", bytes: 60_000_000_000, duplicateName: true,
+        launcherActive: true, isDiscover: false, message: nil)
+      XCTAssertEqual(
+        waitingDuplicate.headline, "Aurora Debian Testing (60 GB) is waiting for its last step")
+
+      let unreadable = PlainLanguage.recoveryResumeCopy(
+        volumeName: "   ", bytes: nil, duplicateName: false, launcherActive: false,
+        isDiscover: false, message: nil)
+      XCTAssertEqual(unreadable.headline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        unreadable.lines,
+        [
+          PlainLanguage.recoveryResumeUnreadableNameNotice,
+          "Continue to check it. macOS may ask to start the installation service.",
+        ])
+
+      let unreadableWithSizeAndCancel = PlainLanguage.recoveryResumeCopy(
+        volumeName: nil, bytes: 60_000_000_000, duplicateName: false, launcherActive: true,
+        isDiscover: false, message: "You cancelled. Continue when you’re ready.")
+      XCTAssertEqual(
+        unreadableWithSizeAndCancel.headline, PlainLanguage.recoveryResumeWaitingHeadline)
+      XCTAssertEqual(
+        unreadableWithSizeAndCancel.lines,
+        [
+          "The installation’s name couldn’t be read (60 GB).",
+          "You cancelled. Continue when you’re ready.",
+        ])
+
+      let discover = PlainLanguage.recoveryResumeCopy(
+        volumeName: nil, bytes: nil, duplicateName: false, launcherActive: false,
+        isDiscover: true, message: nil)
+      XCTAssertEqual(discover.headline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        discover.lines,
+        [
+          PlainLanguage.recoveryResumeDiscoverNotice,
+          "Continue to check. macOS may ask to start the installation service.",
+        ])
+
+      let discoverNotFound = PlainLanguage.recoveryResumeCopy(
+        volumeName: nil, bytes: nil, duplicateName: false, launcherActive: false,
+        isDiscover: true,
+        message: "No installation was found with a Recovery step left to finish.")
+      XCTAssertEqual(discoverNotFound.headline, PlainLanguage.recoveryResumeDefaultHeadline)
+      XCTAssertEqual(
+        discoverNotFound.lines,
+        ["No installation was found with a Recovery step left to finish."])
+    }
+
     func testCheckAgainIsOfferedOnlyWhereItCanEndDifferently() {
       XCTAssertTrue(
         PlainLanguage.checkAgainCanHelp(

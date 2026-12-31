@@ -20,7 +20,8 @@
     mutating func add(
       _ kind: NativeDiskLayout.Kind, _ name: String, _ bytes: UInt64, free: UInt64? = nil,
       recognized: Bool = false, partial: Bool = false, members: Int = 1, refusal: String? = nil,
-      hasStartupVolume: Bool = true, startsWithEFI: Bool = false, leftover: Bool = false
+      hasStartupVolume: Bool = true, startsWithEFI: Bool = false, leftover: Bool = false,
+      systemVolumeUUID: String? = nil
     ) -> String {
       let identifier = kind == .free ? nil : "disk0s\(number)"
       let uuids = identifier.map { first in
@@ -31,8 +32,8 @@
         NativeDiskLayout.Region(
           kind: kind, identifier: identifier, uuid: identifier.map { "uuid-\($0)" },
           offsetBytes: offset, lengthBytes: bytes, name: name, freeBytes: free,
-          recognized: recognized, partial: partial, hasStartupVolume: hasStartupVolume,
-          startsWithEFI: startsWithEFI,
+          systemVolumeUUID: systemVolumeUUID, recognized: recognized, partial: partial,
+          hasStartupVolume: hasStartupVolume, startsWithEFI: startsWithEFI,
           isRunningMacOS: kind == .macOS && number == 3,
           memberUUIDs: uuids ?? [],
           eraseRefusal: refusal
@@ -96,6 +97,26 @@
       let rows = disk.display().rows
       XCTAssertEqual(rows[1].detail, "19 GB")
       XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
+    }
+
+    func testStartupVolumeRowsPreserveTheirSystemVolumeUUID() throws {
+      let macUUID = UUID().uuidString
+      let auroraUUID = UUID().uuidString
+      let copyUUID = UUID().uuidString
+      var disk = LayoutFixture()
+      let mac = disk.add(
+        .macOS, "Macintosh HD", 260 * gb, free: 110 * gb, systemVolumeUUID: macUUID)
+      let aurora = disk.add(
+        .linux, "Aurora Debian Testing", 60 * gb, recognized: true, systemVolumeUUID: auroraUUID)
+      let copy = disk.add(
+        .linux, "Aurora Debian Testing 2", 80 * gb, systemVolumeUUID: copyUUID)
+      let orphan = disk.add(
+        .linux, "EFI - EDGE", 6 * gb, members: 3, hasStartupVolume: false, startsWithEFI: true)
+      let layout = disk.display()
+      XCTAssertEqual(layout.row(mac)?.systemVolumeUUID, macUUID)
+      XCTAssertEqual(layout.row(aurora)?.systemVolumeUUID, auroraUUID)
+      XCTAssertEqual(layout.row(copy)?.systemVolumeUUID, copyUUID)
+      XCTAssertNil(layout.row(orphan)?.systemVolumeUUID)
     }
 
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {

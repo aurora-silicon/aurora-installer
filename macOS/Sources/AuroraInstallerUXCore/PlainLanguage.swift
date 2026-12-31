@@ -407,6 +407,78 @@
       return "\(volumeName) (\(detail))"
     }
 
+    /// Headline and detail lines shown before starting the installation service
+    /// to check a waiting Recovery step.
+    public struct RecoveryResumeCopy: Equatable, Sendable {
+      public let headline: String
+      public let lines: [String]
+
+      public init(headline: String, lines: [String]) {
+        self.headline = headline
+        self.lines = lines
+      }
+    }
+
+    public static let recoveryResumeDefaultHeadline = "Check your last installation"
+    public static let recoveryResumeWaitingHeadline =
+      "Your installation is waiting for its last step"
+    public static let recoveryResumeContinuePrompt =
+      "Continue to check this installation. macOS may ask to start the installation service."
+    public static let recoveryResumeUnreadableNameNotice =
+      "The installation’s name couldn’t be read."
+    public static let recoveryResumeDiscoverNotice =
+      "The installation’s name isn’t known until the check runs."
+
+    public static func recoveryResumeCopy(
+      volumeName: String?, bytes: UInt64?, duplicateName: Bool,
+      partitionIdentifier: String? = nil, launcherActive: Bool,
+      isDiscover: Bool, message: String?
+    ) -> RecoveryResumeCopy {
+      let trimmedName = volumeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let sizeText = bytes.flatMap { $0 > 0 ? PlainLanguage.bytes($0) : nil }
+      if let name = trimmedName, !name.isEmpty {
+        var detailParts = [String]()
+        if duplicateName, let sizeText {
+          detailParts.append(sizeText)
+        }
+        if duplicateName,
+          let partition = partitionIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !partition.isEmpty
+        {
+          detailParts.append(partition)
+        }
+        let targetDetail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+        let target = recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
+        let headline =
+          launcherActive ? "\(target) is waiting for its last step" : "Check \(target)"
+        return RecoveryResumeCopy(
+          headline: headline,
+          lines: [message ?? recoveryResumeContinuePrompt])
+      }
+      if isDiscover {
+        if let message {
+          return RecoveryResumeCopy(headline: recoveryResumeDefaultHeadline, lines: [message])
+        }
+        return RecoveryResumeCopy(
+          headline: recoveryResumeDefaultHeadline,
+          lines: [
+            recoveryResumeDiscoverNotice,
+            "Continue to check. macOS may ask to start the installation service.",
+          ])
+      }
+      let headline =
+        launcherActive ? recoveryResumeWaitingHeadline : recoveryResumeDefaultHeadline
+      let unreadableNotice =
+        if let sizeText {
+          "The installation’s name couldn’t be read (\(sizeText))."
+        } else {
+          recoveryResumeUnreadableNameNotice
+        }
+      let actionLine =
+        message ?? "Continue to check it. macOS may ask to start the installation service."
+      return RecoveryResumeCopy(headline: headline, lines: [unreadableNotice, actionLine])
+    }
+
     /// One short line per step: the page is gone once the Mac is off.
     public static func shutdownConfirmationBody(
       volumeName: String = "Aurora", targetDetail: String? = nil

@@ -16,7 +16,10 @@
       guard let jobBinding, let target, let ticket, !ticket.isEmpty, message == nil,
         (try? target.validate()) != nil, let volume = UUID(uuidString: target.systemUUID)
       else { return nil }
-      let reminder = RecoveryReminder(jobBinding: jobBinding, systemVolume: volume)
+      let name = target.volumeName.trimmingCharacters(in: .whitespacesAndNewlines)
+      let reminder = RecoveryReminder(
+        jobBinding: jobBinding, systemVolume: volume,
+        observedVolumeName: name.isEmpty ? nil : name)
       return reminder.valid ? reminder : nil
     }
 
@@ -35,12 +38,22 @@
   /// An untrusted display hint. Never send either field to the helper.
   public struct RecoveryReminder: Codable, Equatable, Sendable {
     let jobBinding: String
-    let systemVolume: UUID
+    public let systemVolume: UUID
 
     // This observation belongs to this launch only, never the saved record.
     enum CodingKeys: String, CodingKey { case jobBinding, systemVolume }
     enum Status: Sendable { case waiting, disabled, missing, unknown }
+    struct Observation: Equatable, Sendable {
+      let status: Status
+      let volumeName: String?
+
+      init(status: Status, volumeName: String? = nil) {
+        self.status = status
+        self.volumeName = volumeName
+      }
+    }
     var observedStatus: Status = .unknown
+    public internal(set) var observedVolumeName: String? = nil
     public var launcherActive: Bool { observedStatus == .waiting }
     // Enrollment can disable the launcher before account setup finishes.
     // Keep a manual check available until the helper verifies completion.
@@ -62,16 +75,27 @@
 
     /// Read-only. Never mount a volume to decide whether to offer Continue.
     /// A failed inventory is not proof that the volume was erased.
-    func status() throws -> Status {
+    func observe() throws -> Observation {
       let bytes = try AccountNativeCommand.checked(
         "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
-      guard try Self.containsSystemVolume(systemVolume, in: bytes) else { return .missing }
-      guard let info = try? AccountNativeCommand.disk(systemVolume.uuidString),
-        let identity = info["VolumeUUID"] as? String, UUID(uuidString: identity) == systemVolume,
-        let mount = info["MountPoint"] as? String, mount.hasPrefix("/")
-      else { return .unknown }
-      return Self.launcherStatus(at: URL(fileURLWithPath: mount, isDirectory: true))
+      let observed = try Self.observedSystemVolume(systemVolume, in: bytes)
+      guard observed.present else { return Observation(status: .missing) }
+      let info = try? AccountNativeCommand.disk(systemVolume.uuidString)
+      let matchingInfo =
+        (info?["VolumeUUID"] as? String).flatMap(UUID.init(uuidString:)) == systemVolume
+        ? info : nil
+      let diskName = (matchingInfo?["VolumeName"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let name = observed.name ?? (diskName?.isEmpty == false ? diskName : nil)
+      guard let mount = matchingInfo?["MountPoint"] as? String, mount.hasPrefix("/") else {
+        return Observation(status: .unknown, volumeName: name)
+      }
+      return Observation(
+        status: Self.launcherStatus(at: URL(fileURLWithPath: mount, isDirectory: true)),
+        volumeName: name)
     }
+
+    func status() throws -> Status { try observe().status }
 
     /// Recovery's receipt is root-only. Check only the names at the volume
     /// root. An unmounted volume or an unreadable directory proves nothing.
@@ -83,7 +107,9 @@
       return names.contains("IAPhysicalMedia-disabled.plist") ? .disabled : .unknown
     }
 
-    static func containsSystemVolume(_ id: UUID, in bytes: Data) throws -> Bool {
+    static func observedSystemVolume(_ id: UUID, in bytes: Data) throws -> (
+      present: Bool, name: String?
+    ) {
       guard
         let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
           as? [String: Any], let containers = plist["Containers"] as? [[String: Any]],
@@ -101,11 +127,18 @@
             guard let roles = volume["Roles"] as? [String] else {
               throw InstallerJobError.unavailable
             }
-            return roles.contains("System")
+            guard roles.contains("System") else { return (false, nil) }
+            let raw = (volume["Name"] as? String)?
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (true, raw?.isEmpty == false ? raw : nil)
           }
         }
       }
-      return false
+      return (false, nil)
+    }
+
+    static func containsSystemVolume(_ id: UUID, in bytes: Data) throws -> Bool {
+      try observedSystemVolume(id, in: bytes).present
     }
   }
 

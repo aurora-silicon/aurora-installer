@@ -109,10 +109,7 @@ struct OnePageInstallerView: View {
         InstallerMessage(
           symbol: "arrow.clockwise.circle",
           headline: session.recoveryResumeHeadline,
-          lines: [
-            session.recoveryResumeMessage
-              ?? "Continue to check the installation. macOS may ask to start the installation service."
-          ]
+          lines: session.recoveryResumeLines
         ) {
           EmptyView()
         } actions: {
