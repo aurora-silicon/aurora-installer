@@ -45,6 +45,17 @@ def wifi_tree(tag, boards=("hokkaido", "maldives")):
     return t
 
 
+def own_digests(tree, board="hokkaido"):
+    """What all_firmware holds of a raw tree: the board's files, links as copies."""
+    out = {}
+    for rel, v in tree.items():
+        if board in rel:
+            if isinstance(v, tuple):
+                v = tree[f"{rel.rsplit('/', 1)[0]}/{v[1]}"]
+            out[rel] = awf.sha256(v)
+    return out
+
+
 class FakeVol:
     """The parts of apfs_ro.Volume the tool uses, over an in-memory tree."""
 
@@ -225,6 +236,40 @@ class UpdateTest(Case):
         self.assertEqual(awf.tree_hashes(esp), before)
         self.assertFalse(self.backups.exists())
 
+    def test_an_esp_with_only_this_board_is_not_a_change(self):
+        # The installer writes this Mac's board, macOS ships every one. This
+        # board's aliases can name another board's file.
+        system = wifi_tree("old")
+        system["C-4387__s-C2/maldives.trx"] = system["C-4387__s-C2/hokkaido.trx"]
+        system["C-4387__s-C2/hokkaido.trx"] = ("link", "maldives.trx")
+        esp = make_esp(self.root, wifi_tree("old", boards=(BOARD,)))
+        before = awf.tree_hashes(esp)
+        # No room for a second vendorfw, and none is needed.
+        with Disk(esp, awf.tree_size(esp)).patch():
+            self.assertEqual(self.update(esp, self.macos(system)), "identical")
+        self.assertEqual(awf.tree_hashes(esp), before)
+
+    def test_other_boards_files_go_with_the_next_change(self):
+        # An earlier version of the tool put every board's files on the ESP.
+        esp = make_esp(self.root, wifi_tree("old"))
+        system = wifi_tree("old", boards=("hokkaido", "maldives", "hokkaidox"))
+        self.assertEqual(self.update(esp, self.macos(system)), "identical")
+        # A chain of links through other boards' files, and one to nothing.
+        system = wifi_tree("new", boards=("hokkaido", "maldives", "hokkaidox"))
+        d = "C-4387__s-C2"
+        system[f"{d}/hokkaido.trx"] = ("link", "maldives-X0.trx")
+        system[f"{d}/hokkaido.sig"] = ("link", "gone.sig")
+        self.assertEqual(self.update(esp, self.macos(system)), "updated")
+        wifi = {k: v for k, v in self.manifest(esp).items() if k.startswith(awf.PKG_PREFIX)}
+        self.assertEqual({k.split(",")[1].split(".")[0].split("-")[0] for k in wifi}, {BOARD})
+        self.assertEqual(wifi["brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin"],
+                         awf.sha256(b"new maldives firmware"))
+        raw = awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz")
+        self.assertEqual(raw[f"{d}/hokkaido.trx"], awf.sha256(b"new maldives firmware"))
+        self.assertEqual({rel for rel in raw if "maldives" in rel or "hokkaidox" in rel
+                          or rel.endswith(".sig")}, set())
+        self.assertEqual(self.update(esp, self.macos(system)), "identical")
+
     def test_newer_macos_replaces_only_wifi(self):
         esp = make_esp(self.root, wifi_tree("old"))
         old = self.manifest(esp)
@@ -241,7 +286,7 @@ class UpdateTest(Case):
         self.assertNotEqual(new[name], old[name])
         # all_firmware now carries the macOS tree, so a later rebuild agrees.
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(new_tree))
+                         own_digests(new_tree))
         with tarfile.open(esp / "asahi" / "all_firmware.tar.gz") as tar:
             names = tar.getnames()
         self.assertIn("firmware/bluetooth/BCM4387C2_hokkaido.bin", names)
@@ -298,11 +343,11 @@ class UpdateTest(Case):
                         esp / "asahi" / "all_firmware.tar.gz")
         self.assertEqual(self.update(esp, self.macos(new_tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(new_tree))
+                         own_digests(new_tree))
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
 
     def test_too_little_space_refuses_before_building_anything(self):
-        esp = make_esp(self.root, wifi_tree("old"))
+        esp = make_esp(self.root, wifi_tree("old", boards=(BOARD,)))
         before = awf.tree_hashes(esp)
         full = types.SimpleNamespace(f_bavail=0, f_frsize=4096)
         built = AssertionError("staged a package the ESP cannot hold")
@@ -313,6 +358,7 @@ class UpdateTest(Case):
                 self.update(esp, self.macos(wifi_tree("new")))
         # The estimate is the size of the current package at least.
         self.assertGreaterEqual(refused.exception.need, awf.tree_size(esp / "vendorfw"))
+        self.assertIn(f"{refused.exception.need:,} bytes", str(refused.exception))
         self.assertEqual(awf.tree_hashes(esp), before)
         self.assertFalse(self.backups.exists())
 
@@ -358,7 +404,7 @@ class UpdateTest(Case):
         self.assertEqual(awf.leftovers(esp), [])
         self.assertEqual(self.manifest(esp), self.manifest(ref) | self.manifest(esp))
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(wifi_tree("new")))
+                         own_digests(wifi_tree("new")))
 
     def test_raw_tree_with_a_member_twice_reads_as_tar_extracts_it(self):
         tree = wifi_tree("old")
@@ -412,19 +458,19 @@ class UpdateTest(Case):
         self.assertEqual(awf.tree_hashes(esp), before)
 
     def test_raw_tree_with_a_hard_link_to_nothing_is_rebuilt_not_a_crash(self):
-        esp, tree = self.hard_link_esp("maldives.clmb", "firmware/wifi/C-4387__s-C2/gone.clmb")
-        self.assertNotIn("C-4387__s-C2/maldives.clmb",
+        esp, tree = self.hard_link_esp("hokkaido.clmb", "firmware/wifi/C-4387__s-C2/gone.clmb")
+        self.assertNotIn("C-4387__s-C2/hokkaido.clmb",
                          awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"))
         self.assertEqual(self.update(esp, self.macos(tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
 
     def assert_bad_hard_link_is_rebuilt(self, linkname, before=()):
-        esp, tree = self.hard_link_esp("maldives.clmb", linkname, before)
+        esp, tree = self.hard_link_esp("hokkaido.clmb", linkname, before)
         all_fw = esp / "asahi" / "all_firmware.tar.gz"
-        self.assertNotIn("C-4387__s-C2/maldives.clmb", awf.raw_wifi(all_fw))
+        self.assertNotIn("C-4387__s-C2/hokkaido.clmb", awf.raw_wifi(all_fw))
         self.assertEqual(self.update(esp, self.macos(tree)), "updated")
-        self.assertEqual(awf.raw_wifi(all_fw), awf.tree_digest(tree))
+        self.assertEqual(awf.raw_wifi(all_fw), own_digests(tree))
 
     def test_hard_link_to_a_directory_is_rebuilt_not_a_crash(self):
         self.assert_bad_hard_link_is_rebuilt("firmware/wifi/C-4387__s-C2")
@@ -499,7 +545,7 @@ class UpdateTest(Case):
         with mock.patch.object(awf.BroadcomWiFi, "convert", convert):
             self.assertEqual(self.update(esp, self.macos(tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
 
     def test_raw_tree_that_does_not_read_is_not_a_crash(self):
         esp = make_esp(self.root, wifi_tree("old"))
@@ -534,7 +580,7 @@ class UpdateTest(Case):
         esp = make_esp(self.root, wifi_tree("old"))
         new_tree = wifi_tree("new")
         self.update(esp, self.macos(new_tree))
-        ref = make_esp(self.root / "ref", new_tree)
+        ref = make_esp(self.root / "ref", wifi_tree("new", boards=(BOARD,)))
         self.assertEqual((esp / "vendorfw" / "manifest.txt").read_text(),
                          (ref / "vendorfw" / "manifest.txt").read_text())
 
@@ -977,6 +1023,36 @@ class SecureBootTest(Case):
                       self.out)
 
 
+class BootNetworkTest(unittest.TestCase):
+    def test_unit_starts_without_pulling_in_network_startup(self):
+        unit = ROOT / "tools/wifi-firmware/aurora-wifi-firmware.service"
+        lines = unit.read_text().splitlines()
+        after = set()
+        for line in lines:
+            key, _, value = line.partition("=")
+            if key == "After":
+                after.update(value.split())
+            if key in ("After", "Wants", "Requires", "BindsTo"):
+                self.assertNotIn("network-online.target", value.split())
+                self.assertNotIn("NetworkManager-wait-online.service", value.split())
+        self.assertTrue({"multi-user.target", "local-fs.target", "network.target"} <= after)
+        self.assertIn("WantedBy=multi-user.target", lines)
+        self.assertIn("Type=exec", lines)
+        self.assertIn("ExecStart=/usr/bin/aurora-wifi-firmware boot", lines)
+        self.assertIn("SuccessExitStatus=1 2", lines)
+
+    def test_uses_distribution_wait_and_tolerates_a_failed_job(self):
+        with mock.patch.object(awf.subprocess, "run", return_value=types.SimpleNamespace(returncode=1)) as run:
+            awf.wait_for_network()
+        run.assert_called_once_with(["systemctl", "--no-ask-password", "--job-mode=fail",
+                                     "start", "network-online.target"], check=False)
+
+    def test_missing_systemctl_does_not_prevent_the_read(self):
+        with mock.patch.object(awf.subprocess, "run", side_effect=FileNotFoundError()), \
+                self.assertLogs(awf.log, level="WARNING"):
+            awf.wait_for_network()
+
+
 class MainTest(Case):
     """The commands as the boot unit and a person run them."""
 
@@ -984,6 +1060,9 @@ class MainTest(Case):
         super().setUp()
         self.esp = make_esp(self.root, wifi_tree("old"))
         self.mac = self.macos(wifi_tree("new"))
+        wait = mock.patch.object(awf, "wait_for_network")
+        self.wait = wait.start()
+        self.addCleanup(wait.stop)
         self.saved = {k: getattr(awf, k) for k in ("STATE_DIR", "BACKUP_ROOT", "wifi_board",
                                                    "restore_image", "exchange", "verify",
                                                    "mac_board", "os_fw_version")}
@@ -1025,12 +1104,9 @@ class MainTest(Case):
         self.assertEqual(st["result"], "verified")
         self.assertEqual(st["esp_wifi"], awf.esp_wifi_digest(self.esp))
         # Later boots do not read the macOS tree again.
-        stage = awf.stage_wifi
-        awf.stage_wifi = lambda *a, **k: self.fail("the macOS tree was read again")
-        try:
+        with mock.patch.object(awf, "stage_tree",
+                               side_effect=AssertionError("the macOS tree was read again")):
             self.assertEqual(self.run_main("boot"), 0)
-        finally:
-            awf.stage_wifi = stage
         self.assertEqual(awf.read_state()["result"], "verified")
 
     def checked(self):
@@ -1068,17 +1144,42 @@ class MainTest(Case):
 
     def test_a_checked_boot_needs_no_network(self):
         self.checked()
+        self.wait.reset_mock()
         with mock.patch.object(awf, "restore_image", side_effect=AssertionError("network read")):
             self.assertEqual(self.run_main("boot"), 0)
+        self.wait.assert_not_called()
         # A new stub firmware version is another restore image: read it once.
         calls = []
         with mock.patch.object(awf, "os_fw_version", return_value="26.3"), \
                 mock.patch.object(awf, "restore_image", side_effect=lambda **kw: calls.append(1) or [self.mac]):
             self.run_main("boot")
         self.assertEqual(calls, [1])
+        self.wait.assert_called_once_with()
+
+    def test_pending_link_check_waits_before_verification_only_on_the_next_boot(self):
+        self.assertEqual(self.run_main("update"), 0)
+        st = awf.read_state()
+        st["pending"].update(probes=["link:brcmfmac"], boot_id="current")
+        awf.write_state(st)
+        with mock.patch.object(awf, "boot_id", return_value="current"):
+            self.assertEqual(self.run_main("boot"), 0)
+        self.wait.assert_not_called()
+
+        def verify(state, esp):
+            self.wait.assert_called_once_with()
+            return "waiting"
+
+        with mock.patch.object(awf, "boot_id", return_value="next"), \
+                mock.patch.object(awf, "verify", side_effect=verify) as check:
+            self.assertEqual(self.run_main("boot"), 0)
+        check.assert_called_once()
 
     def test_unreachable_at_boot_is_not_now(self):
-        with mock.patch.object(awf, "restore_image", side_effect=awf.NotNow("offline")):
+        def offline():
+            self.wait.assert_called_once_with()
+            raise awf.NotNow("offline")
+
+        with mock.patch.object(awf, "restore_image", side_effect=offline):
             self.assertEqual(self.run_main("boot"), 2)
         self.assertIsNone(awf.read_state().get("refused"))
 
@@ -1108,6 +1209,24 @@ class MainTest(Case):
         self.assertTrue(reads, "a state without a tool digest skipped the check")
         self.assertEqual(awf.read_state().get("tool"), awf.tool_digest())
 
+    def test_check_requires_the_same_staging_space_as_update(self):
+        before = awf.tree_hashes(self.esp)
+        used = awf.tree_size(self.esp)
+        # The early vendorfw estimate fits. The rebuilt files and the
+        # 4 MiB reserve together do not.
+        with Disk(self.esp, used + (4 << 20)).patch():
+            with self.assertRaises(awf.NoSpace) as refused:
+                self.update(self.esp, self.mac)
+        exact = refused.exception.need
+        self.assertGreater(exact, 4 << 20)
+        with Disk(self.esp, used + exact - 1).patch():
+            self.assertEqual(self.run_main("check"), 1)
+        with Disk(self.esp, used + exact).patch():
+            self.assertEqual(self.run_main("check"), 0)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+        self.assertFalse(self.backups.exists())
+        self.assertFalse(self.state.exists())
+
     def test_a_refusal_is_remembered_until_its_inputs_change(self):
         full = types.SimpleNamespace(f_bavail=0, f_frsize=4096)
         with mock.patch.object(awf.os, "statvfs", return_value=full):
@@ -1121,6 +1240,7 @@ class MainTest(Case):
                 self.assertEqual(self.run_main("boot"), 1)
             # A person asking for it still gets a full try.
             self.assertEqual(self.run_main("update"), 1)
+            self.wait.assert_called_once_with()
         # Space freed on the ESP: the boot tries again and the change goes in.
         self.assertEqual(self.run_main("boot"), 0)
         st = awf.read_state()
@@ -1210,12 +1330,13 @@ class MainTest(Case):
         self.assertNotEqual(reverted, changed)
         self.assertEqual(self.run_main("boot"), 0)
         self.assertEqual(awf.tree_hashes(self.esp), reverted)
+        self.wait.assert_not_called()
         # update brings it back, and the boot unit follows again.
         self.assertEqual(self.run_main("update"), 0)
         manifest = awf.radio_in(awf.parse_manifest(
             (self.esp / "vendorfw" / "manifest.txt").read_text("ascii")))
-        self.assertEqual(awf.wifi_in(manifest), {
-            k: v.sha for k, v in awf.converted(self.staged_new()).items()})
+        self.assertEqual({k: v for k, v in manifest.items() if k.startswith(awf.PKG_PREFIX)}, {
+            k: v.sha for k, v in awf.converted(self.staged_new()).items() if BOARD in k})
         self.assertEqual(awf.esp_wifi_digest(self.esp), awf.sha256("".join(
             f"{k} {v}\n" for k, v in sorted(manifest.items())).encode()))
         self.assertIsNone(awf.read_state().get("refused_build"))
@@ -1284,6 +1405,16 @@ class SelectionTest(Case):
         self.assertEqual(awf.os_fw_version(dt), "13.5")
         (dt / "chosen" / "asahi,os-fw-version").write_bytes(b"iBoot-1\0")
         self.assertIsNone(awf.os_fw_version(dt))
+        # aurora,os-fw-version wins; asahi, is the LEGACY-ASAHI(2027-02-28) fallback.
+        (dt / "chosen" / "aurora,os-fw-version").write_bytes(b"27.2\0")
+        self.assertEqual(awf.os_fw_version(dt), "27.2")
+        (dt / "chosen" / "asahi,os-fw-version").unlink()
+        self.assertEqual(awf.os_fw_version(dt), "27.2")
+        # Malformed or degenerate aurora,os-fw-version falls back to valid asahi,os-fw-version.
+        (dt / "chosen" / "asahi,os-fw-version").write_bytes(b"13.5\0")
+        for bad in (b"", b"\0", b"  \0", b"\0ignored", b"not-a-ver\0"):
+            (dt / "chosen" / "aurora,os-fw-version").write_bytes(bad)
+            self.assertEqual(awf.os_fw_version(dt), "13.5")
         self.assertIsNone(awf.mac_board(self.root / "nothing"))
 
     def test_the_source_is_the_stub_versions_restore_image(self):
@@ -1336,6 +1467,59 @@ class SelectionTest(Case):
         ):
             with self.assertRaises(awf.Refused):
                 awf.parse_manifest(bad)
+
+    def test_esp_all_firmware_prefers_aurora_with_asahi_fallback(self):
+        esp = self.root / "esp-resolve"
+        esp.mkdir()
+        # Neither directory -> legacy default.
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "asahi" / "all_firmware.tar.gz")
+        # aurora/ dir alone -> aurora path.
+        (esp / "aurora").mkdir()
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "aurora" / "all_firmware.tar.gz")
+        # aurora/ dir exists (e.g. aurora/boot.bin) while archive is still under asahi/ -> legacy archive.
+        (esp / "asahi").mkdir()
+        (esp / "asahi" / "all_firmware.tar.gz").write_bytes(b"old")
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "asahi" / "all_firmware.tar.gz")
+        # Both archives present -> aurora/ wins.
+        (esp / "aurora" / "all_firmware.tar.gz").write_bytes(b"new")
+        self.assertEqual(awf.esp_all_firmware(esp), esp / "aurora" / "all_firmware.tar.gz")
+        # Leftover detection covers both aurora/ and asahi/.
+        (esp / "aurora" / "all_firmware.tar.gz.new").write_bytes(b"a")
+        (esp / "asahi" / "all_firmware.tar.gz.new").write_bytes(b"b")
+        self.assertEqual(
+            set(awf.leftovers(esp)),
+            {esp / "aurora" / "all_firmware.tar.gz.new", esp / "asahi" / "all_firmware.tar.gz.new"},
+        )
+
+    def test_aurora_all_firmware_update_dry_run_and_rollback(self):
+        old_tree = wifi_tree("old")
+        new_tree = wifi_tree("new")
+        esp = make_esp(self.root / "aurora-esp", old_tree)
+        (esp / "aurora").mkdir()
+        shutil.move(str(esp / "asahi" / "all_firmware.tar.gz"),
+                    str(esp / "aurora" / "all_firmware.tar.gz"))
+        macos = self.macos(new_tree)
+        res = self.update(esp, macos, dry_run=True)
+        self.assertEqual(res, "dry-run")
+        self.assertTrue(any("aurora/all_firmware.tar.gz" in line for line in self.out), self.out)
+
+        before = awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz")
+        res = self.update(esp, macos)
+        self.assertEqual(res, "updated")
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"),
+                         own_digests(new_tree))
+        self.assertFalse((esp / "asahi" / "all_firmware.tar.gz").exists())
+        backups = list(self.backups.iterdir())
+        self.assertEqual((backups[0] / awf.ALL_FIRMWARE_PATH_FILE).read_text().strip(),
+                         "aurora/all_firmware.tar.gz")
+        # Revert restores aurora/all_firmware.tar.gz.
+        awf.revert(esp, backup_root=self.backups, out=lambda _: None, swap=lambda a, b: False)
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"), before)
+        self.assertFalse((esp / "asahi" / "all_firmware.tar.gz").exists())
+        # Legacy backup without all_firmware.path restores to esp_all_firmware(esp).
+        (backups[0] / awf.ALL_FIRMWARE_PATH_FILE).unlink()
+        awf.revert(esp, backup_root=self.backups, out=lambda _: None, swap=lambda a, b: False)
+        self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"), before)
 
 if __name__ == "__main__":
     unittest.main()

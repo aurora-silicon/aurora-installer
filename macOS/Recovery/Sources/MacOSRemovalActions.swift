@@ -15,7 +15,7 @@ extension RecoveryActions {
     let config = try configuration.get()
     return WholeDiskInstallation(
       systemUUID: config.systemUUID.uppercased(), groupUUID: config.groupUUID.uppercased(),
-      espUUID: config.espUUID.uppercased())
+      espUUID: config.espUUID.uppercased(), bootMode: config.installationBootMode)
   }
 
   private static func plist(_ arguments: [String]) throws -> [String: Any] {
@@ -53,15 +53,54 @@ extension RecoveryActions {
     for record in entries.first?["Partitions"] as? [[String: Any]] ?? [] {
       if let id = record["DeviceIdentifier"] as? String { infos[id] = try disk(id) }
     }
+    let apfs = try plist(["apfs", "list", "-plist"])
+    let groups = try plist(["apfs", "listVolumeGroups", "-plist"])
     return try WholeDiskLayout.parse(
       disk: wholeName, diskSize: (whole["Size"] as? NSNumber)?.uint64Value ?? 0, list: list,
-      infos: infos, apfs: try plist(["apfs", "list", "-plist"]),
-      groups: try plist(["apfs", "listVolumeGroups", "-plist"]))
+      infos: infos, apfs: apfs, groups: groups, checkStartupVolume: isAuroraStartupVolume)
   }
 
-  /// Find My keeps Activation Lock on this Mac after macOS is gone, and then
-  /// only the Apple Account's password can restore it. Turn it off first.
-  /// Fails closed: when the firmware variables can't be read, removal stops.
+  /// Only a missing entry is evidence of absence. FileManager.fileExists
+  /// would also return false on a failed read or a permission error.
+  private static func entryExists(_ url: URL) throws -> Bool {
+    var info = stat()
+    if lstat(url.path, &info) == 0 { return true }
+    if errno == ENOENT { return false }
+    throw RecoveryFailure(message: "Couldn’t inspect \(url.lastPathComponent).")
+  }
+
+  /// Check both the device and the path before trusting a negative result.
+  /// A mount disappearing halfway through a probe would also give ENOENT.
+  private static func isAuroraStartupVolume(_ id: String, container: String) throws -> Bool {
+    if id == systemUUID { return true }
+    func verify(_ info: [String: Any]) throws {
+      try check(
+        (info["VolumeUUID"] as? String)?.uppercased() == id
+          && info["APFSContainerReference"] as? String == container,
+        "The System volume being checked doesn’t match its APFS container.")
+    }
+    var info = try disk(id)
+    try verify(info)
+    if (info["MountPoint"] as? String)?.isEmpty != false {
+      try run("/usr/sbin/diskutil", ["mount", "readOnly", id], timeout: 30)
+      info = try disk(id)
+      try verify(info)
+    }
+    guard let mount = info["MountPoint"] as? String, mount.hasPrefix("/") else {
+      throw RecoveryFailure(message: "The System volume couldn’t be mounted for review.")
+    }
+    try verify(disk(mount))
+    let root = URL(fileURLWithPath: mount, isDirectory: true)
+    let markers = ["Aurora/Recovery/State/installation.json", "Finish Installation.app"]
+    let marked = try markers.contains { try entryExists(root.appendingPathComponent($0)) }
+    try verify(disk(mount))
+    return marked
+  }
+
+  /// Find My / Activation Lock keeps Activation Lock on this Mac after macOS
+  /// is gone, and then only the Apple Account's password can restore it. Turn
+  /// it off first. Fails closed when NVRAM cannot be read, when Activation
+  /// Lock status cannot be read, or when either source reports it enabled.
   static func findMyEnabled() throws -> Bool {
     let unknown = RecoveryFailure(
       message:
@@ -71,7 +110,82 @@ extension RecoveryActions {
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
         as? [String: Any], !values.isEmpty
     else { throw unknown }
-    return MacOSRemoval.findMyOn(nvram: values)
+    guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/system_profiler"),
+      let result = try? AccountNativeCommand.run(
+        "/usr/sbin/system_profiler", ["SPHardwareDataType", "-xml"], timeout: 30),
+      result.status == 0,
+      let hardwareProfile = try? PropertyListSerialization.propertyList(
+        from: result.output, format: nil) as? [[String: Any]]
+    else {
+      throw RecoveryFailure(
+        message:
+          "This Mac’s Activation Lock status couldn’t be read. Confirm Find My Mac is off in macOS or at icloud.com/find, then try again in this Recovery. macOS was not removed."
+      )
+    }
+    return MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile)
+  }
+
+  private static func plistContainsUUID(_ value: Any, _ expected: String) -> Bool {
+    if let text = value as? String { return text.uppercased() == expected }
+    if let array = value as? [Any] { return array.contains { plistContainsUUID($0, expected) } }
+    if let dictionary = value as? [String: Any] {
+      return dictionary.contains {
+        $0.key.uppercased() == expected || plistContainsUUID($0.value, expected)
+      }
+    }
+    return false
+  }
+
+  /// Reads the live stub metadata, Preboot recovery plists and APFS crypto
+  /// users, and enforces `MacOSRemoval.requireRecoveryReady`.
+  private static func verifyRecoveryReadiness(_ owner: RecoveryAccountRecord) throws {
+    let core = volume.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
+    let hasInstallMarker = try entryExists(volume.appendingPathComponent(".IAPhysicalMedia"))
+    let hasSystemVersion = try entryExists(core.appendingPathComponent("SystemVersion.plist"))
+    let hasDisabledSystemVersion = try entryExists(
+      core.appendingPathComponent("SystemVersion-disabled.plist"))
+    // Use the same group, Data and Preboot bindings used by finalization.
+    let context = try RecoveryAccountInstaller.context(owner.target, writable: false)
+    let expectedUUID = owner.generatedUID.uppercased()
+    var missing = [String]()
+    for name in MacOSRemoval.requiredPrebootFiles {
+      if name == RecoveryDiskToken.fileName {
+        if !RecoveryDiskToken.matches(
+          database: context.database, metadata: context.metadata,
+          read: RecoveryAccountInstaller.readConfinedRecord)
+        {
+          missing.append(name)
+        }
+        continue
+      }
+      let path = context.metadata.appendingPathComponent(name)
+      guard let bytes = try? RecoveryAccountInstaller.protectedRead(path, limit: 4 << 20),
+        let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil)
+      else {
+        missing.append(name)
+        continue
+      }
+      switch name {
+      case "AdminUserRecoveryInfo.plist":
+        let admins = plist as? [String: Any]
+        let entry = admins?[owner.username] as? [String: Any]
+        if (entry?["GeneratedUID"] as? String)?.uppercased() != expectedUUID {
+          missing.append(name)
+        }
+      case "AllUsersInfo.plist", "CryptoUserInfo.plist":
+        if !plistContainsUUID(plist, expectedUUID) { missing.append(name) }
+      default:
+        break
+      }
+    }
+    let usersPlist = try plist(["apfs", "listUsers", "-plist", owner.target.dataUUID])
+    let readiness = WholeDiskRecoveryReadiness(
+      hasInstallMarker: hasInstallMarker,
+      hasSystemVersion: hasSystemVersion,
+      hasDisabledSystemVersion: hasDisabledSystemVersion,
+      missingPrebootFiles: missing)
+    try MacOSRemoval.requireRecoveryReady(
+      readiness, owner: owner.username, generatedUID: owner.generatedUID, usersPlist: usersPlist)
   }
 
   /// The journal holds what the deletion was about to do; only root may
@@ -95,7 +209,9 @@ extension RecoveryActions {
           "This installation’s recovery account isn’t a working owner yet: \(error.localizedDescription) macOS was not removed."
       )
     }
-    if let gate = MacOSRemoval.ownerGate(phase: record?.phase) { throw gate }
+    if let gate = MacOSRemoval.ownerGate(phase: record?.phase, volumeName: volumeName) {
+      throw gate
+    }
     guard let record else {
       throw RecoveryFailure(
         message: "This installation has no recovery account. macOS was not removed.")
@@ -121,15 +237,6 @@ extension RecoveryActions {
   private static func readLineTrimmed() -> String {
     (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces)
   }
-  private static func readSecret(_ prompt: String) -> Data {
-    let size = 1024
-    var buffer = [CChar](repeating: 0, count: size)
-    defer { buffer.withUnsafeMutableBytes { aurora_account_wipe($0.baseAddress, $0.count) } }
-    guard readpassphrase(prompt, &buffer, size, RPP_ECHO_OFF) != nil else { return Data() }
-    let length = buffer.firstIndex(of: 0) ?? 0
-    return Data(buffer[..<length].map { UInt8(bitPattern: $0) })
-  }
-
   /// What the owner reviews before removal: one reading of the disk, planned,
   /// and the owner who stays. Nothing is written to get it.
   struct MacOSRemovalReview {
@@ -151,7 +258,8 @@ extension RecoveryActions {
   /// Every check before the confirmation, shared by `aura remove-macos` and
   /// Utilities → Remove macOS…. Throws `MacOSRemovalNeedsOwner` when the owner
   /// step comes first.
-  static func prepareMacOSRemoval() throws -> MacOSRemovalPreparation {
+  static func prepareMacOSRemoval(dryRun: Bool = false) throws -> MacOSRemovalPreparation {
+    try MacOSRemoval.requireEnabled()
     try recoveryOnly()
     _ = try installed()
     // Paired Recovery of this installation: after removal it is the Mac's
@@ -159,10 +267,23 @@ extension RecoveryActions {
     try requireEnrollmentEnvironment()
     // The journal lives on this volume; the app may get here before its
     // background setup made the volume writable.
-    try run("/sbin/mount", ["-u", "-w", volume.path])
+    if !dryRun { try run("/sbin/mount", ["-u", "-w", volume.path]) }
     let installation = try wholeDiskInstallation()
-    if let resumed = try resumeWholeDiskRemoval(installation) { return .resumed(resumed) }
+    if let resumed = try resumeWholeDiskRemoval(installation, dryRun: dryRun) {
+      return .resumed(resumed)
+    }
+    let owner = try verifiedWholeDiskOwner()
+    let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
+    return .review(MacOSRemovalReview(installation: installation, plan: plan, owner: owner))
+  }
+
+  private static func verifiedWholeDiskOwner() throws -> RecoveryAccountRecord {
+    _ = try installed()
+    try check(
+      pendingStage1Update() == nil,
+      "A startup software update is waiting. Open Aurora Installer to finish it first.")
     let owner = try wholeDiskOwner()
+    try verifyRecoveryReadiness(owner)
     try check(
       try targetIsDefaultBoot(),
       "Choose \(volumeName) as the startup disk first (Apple menu → Startup Disk), so the Mac starts Aurora without macOS. macOS was not removed."
@@ -171,8 +292,7 @@ extension RecoveryActions {
       !(try findMyEnabled()),
       "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. macOS was not removed."
     )
-    let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
-    return .review(MacOSRemovalReview(installation: installation, plan: plan, owner: owner))
+    return owner
   }
 
   /// Deletes the reviewed macOS container. The phrase and the owner's password
@@ -180,12 +300,20 @@ extension RecoveryActions {
   static func performMacOSRemoval(_ review: MacOSRemovalReview, phrase: String, password: Data)
     throws -> String
   {
+    try MacOSRemoval.requireEnabled()
     guard MacOSRemoval.confirms(phrase) else {
       throw RecoveryFailure(message: "The confirmation didn’t match. macOS was not removed.")
     }
+    // A confirmation window can stay open while ownership, Startup Disk,
+    // Activation Lock or the Recovery metadata changes. Recheck them all.
+    try recoveryOnly()
+    try requireEnrollmentEnvironment()
+    let installation = try wholeDiskInstallation()
+    try check(
+      try installation == review.installation && verifiedWholeDiskOwner() == review.owner,
+      "The installation or its owner changed during review. macOS was not removed.")
     try verifyOwnerPassword(review.owner, password)
     let plan = review.plan
-    let installation = review.installation
     // The disk must still be the one reviewed, immediately before deletion.
     try MacOSRemoval.requireUnchanged(plan, now: try readWholeDisk(), installation: installation)
     // Delete by the partition's UUID, not its position: resolve it once more
@@ -196,6 +324,9 @@ extension RecoveryActions {
         && target["ParentWholeDisk"] as? String == plan.disk,
       "The macOS partition’s identity changed since it was reviewed. Nothing was changed; review it again."
     )
+    try check(
+      try !entryExists(wholeDiskJournal),
+      "A removal record appeared during review. Check the disk again before continuing.")
     let journal = MacOSRemoval.journal(plan, removedAt: Date())
     try saveJournal(journal)
     InstallerLog.shared.append("Removing macOS: deleting container \(plan.macOS.uuid).")
@@ -216,15 +347,22 @@ extension RecoveryActions {
           "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `aura remove-macos` again to check the disk, and save Window → Installer Log."
       )
     }
-    try finishWholeDiskRemoval(plan, journal: journal)
+    let after = try readWholeDisk()
+    try MacOSRemoval.verifyRemoved(plan, after: after)
+    // Apply the same startup-volume and gap checks on the first run and resume.
+    try check(
+      try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
+      "The removal could not be verified. Don’t restart. Save Window → Installer Log.")
+    try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
   }
 
   static func removeMacOS(dryRun: Bool) throws {
+    try MacOSRemoval.requireEnabled()
     let review: MacOSRemovalReview
-    switch try prepareMacOSRemoval() {
+    switch try prepareMacOSRemoval(dryRun: dryRun) {
     case .resumed(let message):
       print(message)
       return
@@ -247,12 +385,12 @@ extension RecoveryActions {
   }
 
   /// The record Linux reads, written only after the deletion verified.
-  private static func finishWholeDiskRemoval(_ plan: MacOSRemovalPlan, journal: [String: Any])
+  private static func publishWholeDiskClaim(_ journal: [String: Any], bootMode: BootMode)
     throws
   {
-    try MacOSRemoval.verifyRemoved(plan, after: try readWholeDisk())
     try saveJSON(
-      MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+      MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
+      to: try esp().appendingPathComponent(claimRecordPath))
     var done = journal
     done["phase"] = "complete"
     try saveJournal(done)
@@ -260,10 +398,11 @@ extension RecoveryActions {
 
   /// A deletion interrupted after its journal was written: finish it only when
   /// the disk shows exactly the planned result (MacOSRemoval.resume).
-  private static func resumeWholeDiskRemoval(_ installation: WholeDiskInstallation) throws
+  private static func resumeWholeDiskRemoval(_ installation: WholeDiskInstallation, dryRun: Bool)
+    throws
     -> String?
   {
-    guard FileManager.default.fileExists(atPath: wholeDiskJournal.path) else { return nil }
+    guard try entryExists(wholeDiskJournal) else { return nil }
     let journal: [String: Any]
     do {
       let data = try RecoveryAccountInstaller.protectedRead(wholeDiskJournal, limit: 1 << 16)
@@ -277,22 +416,16 @@ extension RecoveryActions {
           "The macOS removal record is unreadable (\(error.localizedDescription)). Nothing was changed; save Window → Installer Log and ask for help."
       )
     }
-    switch try MacOSRemoval.resume(
+    let outcome = try MacOSRemoval.resume(
       journal: journal, installation: installation, now: try readWholeDisk())
-    {
-    case .complete:
-      return "macOS was already removed from this Mac."
-    case .notStarted:
-      try FileManager.default.removeItem(at: wholeDiskJournal)
-      InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
-      return nil
-    case .finish:
-      try saveJSON(
-        MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
-      var done = journal
-      done["phase"] = "complete"
-      try saveJournal(done)
-      return "The interrupted removal of macOS is complete. Restart into Aurora."
-    }
+    return try outcome.apply(
+      dryRun: dryRun,
+      discardJournal: {
+        try FileManager.default.removeItem(at: wholeDiskJournal)
+        InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
+      },
+      publishClaim: {
+        try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+      })
   }
 }

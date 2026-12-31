@@ -225,8 +225,8 @@
  "firmware": {
   "stub_iboot": "mBoot-18000.161.10",
   "stub_os": "26.6.2",
-  "system_iboot": "mBoot-20457.1.29",
-  "system_os": "27.0"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple MacBook Pro (16-inch, M4 Pro, Nov 2024)",
  "name": "j616s",

@@ -14,6 +14,7 @@
     /// The channel a qualified default stub belongs to, after its version:
     /// "13.5 (Qualified Default)", "27.2 (Edge)".
     public static let developerStubQualifiedNote = "Qualified Default"
+    public static let developerStubAutomatic = "Automatic"
     public static let developerStubCustom = "Custom"
     public static let developerStubCustomNote = "Any version or build"
     public static let developerStubCustomLabel = "Any macOS version or build"
@@ -35,6 +36,14 @@
     public static let developerStubNameLabel = "Startup Options name"
     public static let developerStubNameDefault = "Aurora Developer"
     public static let developerStubSizeLabel = "Stub size"
+    public static let developerStage1Label = "Aura Stage 1"
+    public static let developerStage1Prompt = "Bundled default (.macho)"
+    public static let developerStage1Choose = "Choose…"
+    public static let developerStage1Clear = "Use bundled"
+    public static let developerStage2Label = "Aura Stage 2"
+    public static let developerStage2Prompt = "Bundled default (boot.bin)"
+    public static let developerStage2Choose = "Choose…"
+    public static let developerStage2Clear = "Use bundled"
     public static let developerSameAs = "Same as:"
     public static let developerFooter =
       "Not for daily use. You can remove it later from Installation."
@@ -43,6 +52,7 @@
     public static let developerToolsSection = "Developer tools"
     public static let developerChannelTool = "Release channel"
     public static let developerChannelToolDetail = "Change it in the Release Channel menu."
+    public static let developerReplaceStage1Tool = "Replace or Update Aura Stage 1…"
     public static let developerEraseTool = "Erase a Stub or Installation…"
 
     /// The step bar's names for each developer task.

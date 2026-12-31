@@ -69,7 +69,8 @@ import Foundation
   }
   static func layout(
     partitions: [(String, [String: Any])] = basePartitions,
-    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil
+    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil,
+    checkStartupVolume: (String, String) throws -> Bool = { _, _ in false }
   ) throws -> WholeDiskLayout {
     let list: [String: Any] = [
       "AllDisksAndPartitions": [
@@ -117,7 +118,8 @@ import Foundation
     ]
     return try WholeDiskLayout.parse(
       disk: "disk0", diskSize: 251_000_193_024, list: list,
-      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg)
+      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg,
+      checkStartupVolume: checkStartupVolume)
   }
   static func refused(_ text: String, _ body: () throws -> Void) {
     do {
@@ -130,7 +132,20 @@ import Foundation
 
   static func main() throws {
     // The normal case: exactly macOS goes; six partitions stay.
-    let before = try layout()
+    var probes = [String]()
+    let before = try layout { id, reference in
+      precondition(id == macSystem)
+      probes.append(reference)
+      return false
+    }
+    precondition(probes == ["disk3"])  // No external disk, no unrelated volume.
+    refused("couldn’t check System") {
+      _ = try layout { _, _ in throw MacOSRemovalRefusal(message: "couldn’t check System") }
+    }
+    refused("no macOS") {
+      let startup = try layout { _, _ in true }
+      _ = try MacOSRemoval.plan(startup, installation: installation)
+    }
     let plan = try MacOSRemoval.plan(before, installation: installation)
     precondition(plan.partition.uuid == macStore && plan.partition.identifier == "disk0s2")
     precondition(plan.kept.map(\.uuid) == [isc, stubStore, esp, boot, root, recovery])
@@ -333,14 +348,151 @@ import Foundation
           container(4, "33333333-3333-4333-8333-333333333333", "disk0s3", stubVolumes),
         ]), installation: installation)
     }
-    // Find My, from nvram -x -p: the token's presence, with or without the
-    // variable's GUID prefix.
+    // Find My, from nvram -x -p and optional system_profiler SPHardwareDataType.
     precondition(MacOSRemoval.findMyOn(nvram: ["fmm-mobileme-token-FMM": Data([1])]))
     precondition(
       MacOSRemoval.findMyOn(nvram: [
         "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:fmm-mobileme-token-FMM": Data([1])
       ]))
     precondition(!MacOSRemoval.findMyOn(nvram: ["boot-args": "", "fmm-computer-name": "Mac"]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""],
+        hardwareProfile: [["_items": [["activation_lock_status": "activation_lock_enabled"]]]]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""],
+        hardwareProfile: [["_items": [["activation_lock_status": "unknown_state"]]]]))
+    precondition(
+      !MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""],
+        hardwareProfile: [["_items": [["activation_lock_status": "activation_lock_disabled"]]]]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(nvram: ["boot-args": ""], hardwareProfile: nil))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""], hardwareProfile: [["_items": [["hw_model": "Mac17,3"]]]]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""], hardwareProfile: [["_items": []]]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["fmm-mobileme-token-FMM": Data([1])],
+        hardwareProfile: [["_items": [["activation_lock_status": "activation_lock_disabled"]]]]))
+
+    // Another Aurora startup container that has acquired an Update volume must
+    // be kept as another startup container, never misclassified as macOS.
+    let slotWithUpdateCID = "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"
+    let slotWithUpdate = WholeDiskLayout(
+      disk: "disk0", diskSize: before.diskSize,
+      partitions: Array(withSlot).map {
+        WholeDiskPartition(
+          identifier: $0.0, uuid: $0.1["DiskUUID"] as! String, type: $0.1["Content"] as! String,
+          offset: ($0.1["PartitionMapPartitionOffset"] as! NSNumber).uint64Value,
+          size: ($0.1["Size"] as! NSNumber).uint64Value)
+      },
+      containers: [
+        WholeDiskContainer(
+          uuid: "22222222-2222-4222-8222-222222222222", reference: "disk3", storeUUID: macStore,
+          volumes: before.containers.first(where: { $0.storeUUID == macStore })!.volumes),
+        WholeDiskContainer(
+          uuid: "33333333-3333-4333-8333-333333333333", reference: "disk4", storeUUID: stubStore,
+          volumes: before.containers.first(where: { $0.storeUUID == stubStore })!.volumes),
+        WholeDiskContainer(
+          uuid: slotWithUpdateCID, reference: "disk5", storeUUID: slotStore,
+          volumes: [
+            WholeDiskVolume(
+              uuid: slotSystem, name: "Aurora 27.2", roles: ["System"], group: slotSystem),
+            WholeDiskVolume(
+              uuid: "12345678-1234-4123-8123-1234567890AB", name: "Update", roles: ["Update"],
+              group: nil),
+          ], isStartupContainer: true),
+      ])
+    let slotWithUpdatePlan = try MacOSRemoval.plan(slotWithUpdate, installation: installation)
+    precondition(slotWithUpdatePlan.partition.uuid == macStore)
+    precondition(slotWithUpdatePlan.otherStartupContainers.map(\.uuid) == [slotWithUpdateCID])
+
+    // Recovery Assistant readiness: promoted stub, complete Preboot metadata,
+    // APFS volume owner, and a FileVault recovery key.
+    let ownerGUID = "99999999-1111-4222-8333-444444444444"
+    let readyStub = WholeDiskRecoveryReadiness(
+      hasInstallMarker: false, hasSystemVersion: true, hasDisabledSystemVersion: false,
+      missingPrebootFiles: [])
+    let ownerOnlyUsers: [String: Any] = [
+      "Users": [
+        [
+          "APFSCryptoUserUUID": ownerGUID, "APFSCryptoUserType": "LocalOpenDirectory",
+          "VolumeOwner": true,
+        ]
+      ]
+    ]
+    let ownerAndPRKUsers: [String: Any] = [
+      "Users": [
+        [
+          "APFSCryptoUserUUID": ownerGUID, "APFSCryptoUserType": "LocalOpenDirectory",
+          "VolumeOwner": true,
+        ],
+        [
+          "APFSCryptoUserUUID": "EBC6C064-0000-11AA-AA11-00306543ECAC",
+          "APFSCryptoUserType": "PersonalRecovery", "VolumeOwner": false,
+        ],
+      ]
+    ]
+    try MacOSRemoval.requireRecoveryReady(
+      readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    for fakeFlag in [0, 1, 2] {
+      let user: [String: Any] = ["APFSCryptoUserUUID": ownerGUID, "VolumeOwner": fakeFlag]
+      precondition(
+        !MacOSRemoval.hasVolumeOwner(generatedUID: ownerGUID, usersPlist: ["Users": [user]]))
+    }
+    let duplicate = ownerOnlyUsers["Users"] as! [[String: Any]]
+    precondition(
+      !MacOSRemoval.hasVolumeOwner(
+        generatedUID: ownerGUID, usersPlist: ["Users": duplicate + duplicate]))
+    precondition(
+      !MacOSRemoval.hasRecoveryKey(
+        usersPlist: ["Users": [["APFSCryptoUserType": "PersonalRecovery"]]]))
+    refused("still marked as installing") {
+      try MacOSRemoval.requireRecoveryReady(
+        WholeDiskRecoveryReadiness(
+          hasInstallMarker: true, hasSystemVersion: true, hasDisabledSystemVersion: false,
+          missingPrebootFiles: []),
+        owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    }
+    refused("still marked as installing") {
+      try MacOSRemoval.requireRecoveryReady(
+        WholeDiskRecoveryReadiness(
+          hasInstallMarker: false, hasSystemVersion: false, hasDisabledSystemVersion: true,
+          missingPrebootFiles: []),
+        owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    }
+    refused("Preboot recovery metadata is incomplete") {
+      try MacOSRemoval.requireRecoveryReady(
+        WholeDiskRecoveryReadiness(
+          hasInstallMarker: false, hasSystemVersion: true, hasDisabledSystemVersion: false,
+          missingPrebootFiles: ["CryptoUserInfo.plist", "secureaccesstoken.plist"]),
+        owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    }
+    refused("not listed as an APFS volume owner") {
+      try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: ownerGUID,
+        usersPlist: [
+          "Users": [
+            [
+              "APFSCryptoUserUUID": ownerGUID, "APFSCryptoUserType": "LocalOpenDirectory",
+              "VolumeOwner": false,
+            ],
+            [
+              "APFSCryptoUserUUID": "EBC6C064-0000-11AA-AA11-00306543ECAC",
+              "APFSCryptoUserType": "PersonalRecovery", "VolumeOwner": false,
+            ],
+          ]
+        ])
+    }
+    refused("no FileVault recovery key") {
+      try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerOnlyUsers)
+    }
 
     // An interrupted removal resumes only on an exact match.
     let journal = MacOSRemoval.journal(plan, removedAt: Date(timeIntervalSince1970: 0))
@@ -356,9 +508,135 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
-    let linux = MacOSRemoval.linuxRecord(roundTrip)
+    for outcome in [notStarted, finish, done] {
+      var writes = [String]()
+      let preview = outcome.apply(
+        dryRun: true, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      precondition(writes.isEmpty)
+      if outcome == .finish { precondition(preview?.contains("Dry run") == true) }
+      _ = outcome.apply(
+        dryRun: false, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      switch outcome {
+      case .notStarted: precondition(writes == ["discard"])
+      case .finish: precondition(writes == ["publish"])
+      case .complete: precondition(writes.isEmpty)
+      }
+    }
+    refused("doesn’t match the disk") {
+      _ = try MacOSRemoval.resume(journal: complete, installation: installation, now: before)
+    }
+    // A stale claim flag in a journal must never reach Linux's record.
+    var stale = roundTrip
+    stale["one_shot_initramfs"] = true
+    stale["initramfsFallback"] = "stale"
+    stale["unknown"] = true
+    let clean = MacOSRemoval.linuxRecord(stale, bootMode: .dualBoot)
+    precondition(
+      clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
+        && clean["unknown"] == nil)
+    let cleanSingle = MacOSRemoval.linuxRecord(stale, bootMode: .singleBoot)
+    precondition(
+      cleanSingle["boot_mode"] as? String == "single_boot"
+        && cleanSingle["one_shot_initramfs"] as? Bool == true
+        && cleanSingle["initramfsFallback"] == nil && cleanSingle["unknown"] == nil)
+    for (change, problem) in [
+      (["schema": true], "unreadable"),
+      (["freeSize": 123.75], "incomplete"),
+      (["freeOffset": false], "incomplete"),
+      (["removedSize": 0], "incomplete"),
+      (["removedOffset": UInt64.max], "incomplete"),
+      (["freeSize": UInt64.max], "incomplete"),
+      (["freeOffset": free.offset - 4096, "freeSize": free.size + 4096], "doesn’t match"),
+      (["freeSize": free.size + 4096], "doesn’t match"),
+      (["removedSize": free.size + 4096], "doesn’t match"),
+    ] as [([String: Any], String)] {
+      refused(problem) {
+        _ = try MacOSRemoval.resume(
+          journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
+      }
+    }
+    var shrunken = roundTrip
+    shrunken["removedSize"] = plan.partition.size - 4096
+    refused("doesn’t match") {
+      _ = try MacOSRemoval.resume(journal: shrunken, installation: installation, now: before)
+    }
+    let linux = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
+    precondition(linux["boot_mode"] as? String == "dual_boot" && linux["one_shot_initramfs"] == nil)
+    precondition(MacOSRemoval.initramfsRootFits(journal))
+    let single = MacOSRemoval.linuxRecord(roundTrip, bootMode: .singleBoot)
+    precondition(
+      single["boot_mode"] as? String == "single_boot"
+        && single["one_shot_initramfs"] as? Bool == true)
+    var largeRoot = roundTrip
+    largeRoot["kept"] = (roundTrip["kept"] as! [[String: Any]]).map { part in
+      var part = part
+      if part["uuid"] as? String == root {
+        part["size"] = UInt64(43_972_388 * 4096)
+      }
+      return part
+    }
+    let largeSingle = MacOSRemoval.linuxRecord(largeRoot, bootMode: .singleBoot)
+    precondition(
+      largeSingle["boot_mode"] as? String == "single_boot"
+        && largeSingle["one_shot_initramfs"] == nil
+        && largeSingle["initramfsFallback"] as? String == "root-too-large")
+    var extraPart = roundTrip
+    var extraKept = roundTrip["kept"] as! [[String: Any]]
+    extraKept.append([
+      "uuid": "77777777-7777-4777-8777-777777777777", "type": "Linux Filesystem",
+      "offset": UInt64(60_000_000_000), "size": UInt64(1024 * 1024),
+    ])
+    extraPart["kept"] = extraKept
+    precondition(!MacOSRemoval.initramfsRootFits(extraPart))
+    let extraSingle = MacOSRemoval.linuxRecord(extraPart, bootMode: .singleBoot)
+    precondition(
+      extraSingle["one_shot_initramfs"] == nil
+        && extraSingle["initramfsFallback"] as? String == "layout-not-supported")
+
+    var gapped = roundTrip
+    var gappedKept = roundTrip["kept"] as! [[String: Any]]
+    let bootIndex = gappedKept.firstIndex { $0["uuid"] as? String == boot }!
+    let bootSize = gappedKept[bootIndex]["size"] as! UInt64
+    gappedKept[bootIndex]["size"] = bootSize - UInt64(2 * 1024 * 1024)
+    gapped["kept"] = gappedKept
+    precondition(!MacOSRemoval.initramfsRootFits(gapped))
+
+    var reordered = roundTrip
+    var reorderedKept = roundTrip["kept"] as! [[String: Any]]
+    let espIndex = reorderedKept.firstIndex { $0["uuid"] as? String == esp }!
+    reorderedKept[espIndex]["type"] = "Linux Filesystem"
+    reordered["kept"] = reorderedKept
+    precondition(!MacOSRemoval.initramfsRootFits(reordered))
+
+    let mib = UInt64(1024 * 1024)
+    func keptPart(_ uuid: String, _ type: String, _ offset: UInt64, _ size: UInt64)
+      -> [String: Any]
+    {
+      ["uuid": uuid, "type": type, "offset": offset, "size": size]
+    }
+    let tooLittleRootSpace: [String: Any] = [
+      "installationStoreUUID": stubStore,
+      "espUUID": esp,
+      "freeOffset": 17 * mib,
+      "freeSize": 63 * mib,
+      "kept": [
+        keptPart(isc, "Apple_APFS_ISC", 1 * mib, 16 * mib),
+        keptPart(stubStore, "Apple_APFS", 80 * mib, 16 * mib),
+        keptPart(esp, "EFI", 96 * mib, 8 * mib),
+        keptPart(boot, "Linux Filesystem", 104 * mib, 16 * mib),
+        keptPart(root, "Linux Filesystem", 120 * mib, 16 * mib),
+        keptPart(recovery, "Apple_APFS_Recovery", 144 * mib, 16 * mib),
+      ],
+    ]
+    precondition(!MacOSRemoval.initramfsRootFits(tooLittleRootSpace))
+    let smallSingle = MacOSRemoval.linuxRecord(tooLittleRootSpace, bootMode: .singleBoot)
+    precondition(
+      smallSingle["one_shot_initramfs"] == nil
+        && smallSingle["initramfsFallback"] as? String == "layout-not-supported")
     for (change, why) in [
       (["phase": "deletin"], "unreadable"), (["espUUID": boot], "another installation"),
       (["installationStoreUUID": root], "another startup container"),
@@ -369,7 +647,10 @@ import Foundation
           journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
       }
     }
-    for key in ["removedPartitionUUID", "removedContainerUUID", "kept"] {
+    for key in [
+      "removedPartitionUUID", "removedContainerUUID", "kept", "removedOffset", "removedSize",
+      "freeOffset", "freeSize",
+    ] {
       var missing = roundTrip
       missing.removeValue(forKey: key)
       refused("incomplete") {
@@ -394,6 +675,9 @@ import Foundation
       _ = try MacOSRemoval.resume(journal: roundTrip, installation: installation, now: half)
     }
 
+    precondition(!MacOSRemoval.isEnabled)
+    precondition(MacOSRemoval.disabledMessage.contains("temporarily disabled: see issue #423"))
+    refused("temporarily disabled: see issue #423") { try MacOSRemoval.requireEnabled() }
     precondition(MacOSRemoval.phrase == "remove macos and all its data")
     precondition(MacOSRemoval.confirms("remove macos and all its data"))
     precondition(MacOSRemoval.confirms("  remove macos and all its data "))
@@ -403,22 +687,37 @@ import Foundation
       precondition(!MacOSRemoval.confirms(wrong), wrong)
     }
     // Owner step: only a finalized account lets removal go ahead; none at all
-    // offers account creation, a started one waits for Startup Disk.
-    precondition(MacOSRemoval.ownerGate(phase: "finalized") == nil)
-    precondition(MacOSRemoval.ownerGate(phase: nil)?.canCreate == true)
-    for phase in ["creating", "allocating"] {
-      let gate = MacOSRemoval.ownerGate(phase: phase)
-      precondition(gate?.canCreate == false && gate?.message.contains("wasn’t finished") == true)
-    }
-    for phase in ["prepared", "awaiting-ownership", "unknown"] {
-      let gate = MacOSRemoval.ownerGate(phase: phase)
-      precondition(gate?.canCreate == false && gate?.message.contains("Startup Disk") == true)
-    }
+    // offers account creation, and a started one offers its resumption form.
     precondition(
-      MacOSRemoval.ownerGate(phase: nil)?.message.contains("macOS was not removed") == true)
+      MacOSRemoval.finishAccountCommand(volumeName: "Aurora Test")
+        == "'/Volumes/Aurora Test/aura' finish-recovery-account")
+    precondition(
+      MacOSRemoval.finishAccountCommand(volumeName: " owner's ")
+        == "'/Volumes/ owner'\\''s /aura' finish-recovery-account")
+    precondition(MacOSRemoval.ownerGate(phase: "finalized", volumeName: "Aurora") == nil)
+    precondition(MacOSRemoval.ownerGate(phase: nil, volumeName: "Aurora")?.canCreate == true)
+    for phase in ["creating", "allocating"] {
+      let gate = MacOSRemoval.ownerGate(phase: phase, volumeName: "Aurora")
+      precondition(gate?.canCreate == false && gate?.canResume == true)
+      precondition(gate?.message.contains("wasn’t finished") == true)
+      precondition(gate?.message.contains("finish-recovery-account") == true)
+    }
+    for phase in ["prepared", "awaiting-ownership"] {
+      let gate = MacOSRemoval.ownerGate(phase: phase, volumeName: "Aurora")
+      precondition(gate?.canCreate == false && gate?.canResume == true)
+      precondition(gate?.message.contains("Startup Disk") == true)
+      precondition(
+        gate?.message.contains("'/Volumes/Aurora/aura' finish-recovery-account") == true)
+    }
+    let unknownGate = MacOSRemoval.ownerGate(phase: "unknown", volumeName: "Aurora")
+    precondition(unknownGate?.canCreate == false && unknownGate?.canResume == false)
+    precondition(unknownGate?.message.contains("unknown state") == true)
+    precondition(
+      MacOSRemoval.ownerGate(phase: nil, volumeName: "Aurora")?.message.contains(
+        "macOS was not removed") == true)
     precondition(MacOSRemoval.consequences(owner: "user").contains("need user's password"))
     print(
-      "PASS macOS removal: plan keeps iSC/stub/ESP/Linux/System Recovery; freed extent; dry-run text; claim record; unchanged/changed review; post-delete verification; phrase; owner step; extra volume, dual macOS, duplicate role refusals; Find My; resume (not started, finish, complete, identity/incomplete/mismatch/half refusals); no-macOS, two-macOS, slot kept, unlisted container, overlap, bad first/last, foreign identity, missing field refusals"
+      "PASS macOS removal: plan keeps iSC/stub/ESP/Linux/System Recovery; freed extent; dry-run text; claim record; unchanged/changed review; post-delete verification; phrase; owner step; recovery readiness (promoted, Preboot plists, VolumeOwner, FileVault recovery key); Aurora stub with Update volume kept; extra volume, dual macOS, duplicate role refusals; Find My + Activation Lock; resume (not started, finish, complete, identity/incomplete/mismatch/half refusals); no-macOS, two-macOS, slot kept, unlisted container, overlap, bad first/last, foreign identity, missing field refusals"
     )
   }
 }

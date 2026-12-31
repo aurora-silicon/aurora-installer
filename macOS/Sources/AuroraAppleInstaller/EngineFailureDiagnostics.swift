@@ -48,6 +48,18 @@
     /// network and free space are not the cause. Older apps show this as
     /// unclassified.
     case peripheralInputs = 13
+    /// macOS APFS verification failed before resizing the startup container
+    /// (diskutil error -69716: Storage system verify or repair failed). Older
+    /// apps show this as unclassified.
+    case apfsVerificationFailed = 14
+    /// macOS failed while resizing APFS container structures (diskutil error
+    /// -69606: A problem occurred while resizing APFS Container structures).
+    /// Older apps show this as unclassified.
+    case apfsResizeFailed = 15
+    /// The disk still holds partitions of an earlier installation of the
+    /// same release, with the filesystem IDs this one would get. The summary
+    /// names them. Older apps show this as unclassified.
+    case earlierInstallationPresent = 16
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."
@@ -199,9 +211,12 @@
       // A credential-named key followed by `=` or `:` loses everything after
       // the separator to the end of the line, so multiword values
       // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
+      // Preserve bputil's "failed to set credential: <reason>" error prefix so
+      // diagnostics keep the rejection reason; exact secrets are already
+      // removed above and any later key=value on the line still matches.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+          #"(?im)\b(?!(?<=bputil: failed to set )credential:)([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
@@ -273,20 +288,27 @@
   final class BoundedStandardErrorCollector: @unchecked Sendable {
     static let defaultLimit = 65_536
     static let maximumBytesPerCallback = 262_144
+    static let maximumLineBufferBytes = 65_536
 
     enum SetupError: Error { case descriptorUnavailable }
 
     private let lock = NSLock()
     private let limit: Int
+    private let onLine: (@Sendable (String) -> Void)?
     private var buffer = Data()
+    private var lineBuffer = Data()
     private var truncated = false
     private var source: (any DispatchSourceRead)?
     private let drained = DispatchSemaphore(value: 0)
     private let queue = DispatchQueue(
       label: InstallerProductIdentity.appIdentifier + ".engine-stderr")
 
-    init(limit: Int = BoundedStandardErrorCollector.defaultLimit) {
+    init(
+      limit: Int = BoundedStandardErrorCollector.defaultLimit,
+      onLine: (@Sendable (String) -> Void)? = nil
+    ) {
       self.limit = limit
+      self.onLine = onLine
     }
 
     deinit {
@@ -322,6 +344,7 @@
           } else if count < 0 && errno == EAGAIN {
             return
           } else {
+            self?.flushLine()
             source?.cancel()
             return
           }
@@ -338,6 +361,15 @@
     /// Waits for EOF until the deadline, then cancels the reader, and returns
     /// the retained tail.
     func finish(timeout: DispatchTime = .now() + 5) -> (data: Data, truncated: Bool) {
+      finish(timeout: timeout, flush: true)
+    }
+
+    /// Stops reading now; safe to call more than once.
+    func cancel() {
+      _ = finish(timeout: .now(), flush: false)
+    }
+
+    private func finish(timeout: DispatchTime, flush: Bool) -> (data: Data, truncated: Bool) {
       if let source = lock.withLock({ self.source }) {
         if drained.wait(timeout: timeout) == .timedOut {
           source.cancel()
@@ -345,22 +377,56 @@
         }
         lock.withLock { self.source = nil }
       }
+      if flush { flushLine() }
       return lock.withLock { (buffer, truncated) }
     }
 
-    /// Stops reading now; safe to call more than once.
-    func cancel() {
-      _ = finish(timeout: .now())
-    }
-
     func append(_ chunk: Data) {
-      lock.withLock {
+      let lines: [String] = lock.withLock {
         buffer.append(chunk)
         if buffer.count > limit {
           buffer = Data(buffer.suffix(limit))
           truncated = true
         }
+        guard onLine != nil else { return [] }
+        lineBuffer.append(chunk)
+        return drainCompleteLinesLocked()
       }
+      if let onLine {
+        for line in lines { onLine(line) }
+      }
+    }
+
+    private func flushLine() {
+      guard let onLine else { return }
+      let trailing: String? = lock.withLock {
+        guard !lineBuffer.isEmpty else { return nil }
+        let raw = String(decoding: lineBuffer, as: UTF8.self)
+        lineBuffer.removeAll(keepingCapacity: false)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+      }
+      if let trailing { onLine(trailing) }
+    }
+
+    private func drainCompleteLinesLocked() -> [String] {
+      var lines = [String]()
+      var start = lineBuffer.startIndex
+      while let delimiter = lineBuffer[start...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+        if delimiter > start {
+          let trimmed = String(decoding: lineBuffer[start..<delimiter], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty { lines.append(trimmed) }
+        }
+        start = lineBuffer.index(after: delimiter)
+      }
+      if start > lineBuffer.startIndex {
+        lineBuffer = Data(lineBuffer[start...])
+      }
+      if lineBuffer.count > Self.maximumLineBufferBytes {
+        lineBuffer = Data(lineBuffer.suffix(Self.maximumLineBufferBytes))
+      }
+      return lines
     }
   }
 
@@ -403,12 +469,13 @@
       _ timing: InstallerTimingRecorder, outcome: String, in workingDirectory: URL,
       now: Date = Date()
     ) -> URL? {
-      write(
+      let summaryLine = timing.phaseSummaryLine().map { "summary: \($0)\n" } ?? ""
+      return write(
         """
         Aurora installer timing
         time: \(timestamp(now))
         outcome: \(outcome)
-        \(timing.summary)
+        \(summaryLine)\(timing.summary)
         """, prefix: timingPrefix, in: workingDirectory, now: now)
     }
 

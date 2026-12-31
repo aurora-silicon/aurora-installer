@@ -85,7 +85,7 @@
         channel: channel,
         validationTime: validationTime,
         previouslyAcceptedCatalog: previouslyAcceptedCatalog
-      ).deviceIdentifiers
+      ).support.deviceIdentifiers
     }
 
     /// One channel's catalog, after its signature, rollback floor (the stored
@@ -95,7 +95,7 @@
       channel: ReleaseChannel,
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity?
-    ) async throws -> (payload: Data, deviceIdentifiers: [String]) {
+    ) async throws -> (payload: Data, support: ValidatedSupportCatalog) {
       let documents = try await catalogFetcher.fetch(
         configuration: configuration,
         channel: channel
@@ -109,7 +109,7 @@
         minimumSequence: configuration.minimumCatalogSequence[channel]
       )
       try ReleaseCatalogChannelPolicy.validate(payload: documents.payload, channel: channel)
-      return (documents.payload, support.deviceIdentifiers)
+      return (documents.payload, support)
     }
 
     public func prepareRelease(
@@ -119,22 +119,26 @@
       includePayload: Bool = true
     ) async throws -> PreparedInstallerRelease {
       _ = try assetPreparer.validateHost(request.host)
-      let catalog = try await catalogFetcher.fetch(
-        configuration: request.configuration,
-        channel: request.channel
-      )
+      let catalog = try await InstallerPerformance.measuring("catalog_fetch") {
+        try await catalogFetcher.fetch(
+          configuration: request.configuration, channel: request.channel)
+      }
       let minimumSequence = request.configuration.minimumCatalogSequence[
         request.channel
       ]
-      _ = try AppleInstallerTrustCore().validateSupportCatalog(
-        payload: catalog.payload,
-        signature: catalog.signature,
-        trustRoot: request.configuration.trustRoot,
-        now: request.validationTime,
-        previouslyAccepted: request.previouslyAcceptedCatalog,
-        minimumSequence: minimumSequence
-      )
-      try ReleaseCatalogChannelPolicy.validate(payload: catalog.payload, channel: request.channel)
+      try InstallerPerformance.measure(
+        "catalog_verify", bytes: UInt64(catalog.payload.count + catalog.signature.count)
+      ) {
+        _ = try AppleInstallerTrustCore().validateSupportCatalog(
+          payload: catalog.payload,
+          signature: catalog.signature,
+          trustRoot: request.configuration.trustRoot,
+          now: request.validationTime,
+          previouslyAccepted: request.previouslyAcceptedCatalog,
+          minimumSequence: minimumSequence
+        )
+        try ReleaseCatalogChannelPolicy.validate(payload: catalog.payload, channel: request.channel)
+      }
       let configuration = request.configuration
       InstallerLog.progress(
         ResolvedReleaseSummary(

@@ -1,6 +1,6 @@
 {
  "captured": "2026-11-01",
- "description": "MacBook Pro 16-inch M1 Pro (J316s, T6000), 1 TB, one Aurora Fedora install next to macOS, booting the aura 1.0.0b1-g88c78e46 heap build as Stage 1",
+ "description": "MacBook Pro 16-inch M1 Pro (J316s, T6000), 1 TB, one Aurora Fedora install next to macOS, booting the aura 1.0.0b1-g88c78e46 heap build as Stage 1. The replay simulates a host update from macOS 26.2 to 27.2 and keeps the captured disk and installed stub.",
  "device_identifier": "apple,j316s",
  "disk": {
   "block_size": 4096,
@@ -187,8 +187,8 @@
  "firmware": {
   "stub_iboot": "iBoot-8422.141.2",
   "stub_os": "13.5",
-  "system_iboot": "iBoot-13822.61.10",
-  "system_os": "26.2"
+  "system_iboot": "mBoot-20457.41.3",
+  "system_os": "27.2"
  },
  "model": "Apple MacBook Pro (16-inch, M1 Pro, 2021)",
  "name": "m1pro",

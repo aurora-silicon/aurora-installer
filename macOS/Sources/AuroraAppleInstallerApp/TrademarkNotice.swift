@@ -7,10 +7,11 @@ enum TrademarkNotice {
   static let text = [
     "Aurora is an independent project. It is not provided, supported or endorsed by "
       + "the Fedora Project, Red Hat, Arch Linux, Arch Linux ARM, the NixOS project, "
-      + "the Debian project, KDE e.V., the GNOME Foundation or Apple.",
+      + "the Debian project, Canonical Ltd., KDE e.V., the GNOME Foundation or Apple.",
     "Fedora® is a registered trademark of Red Hat, Inc., or its subsidiaries in the "
       + "United States and other countries. Official Fedora is available at fedoraproject.org.",
     "Debian is a registered trademark owned by Software in the Public Interest, Inc.",
+    "Ubuntu is a registered trademark of Canonical Ltd.",
     "KDE® is a registered trademark of KDE e.V. GNOME is a registered trademark or "
       + "trademark of the GNOME Foundation in the United States or other countries.",
     "Apple, Mac, MacBook and macOS are trademarks of Apple Inc., "

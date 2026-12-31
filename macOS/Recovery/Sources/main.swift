@@ -100,11 +100,17 @@ final class InstallerModel {
     stage = accountNeedsAuthorization ? .account : .complete
   }
 
-  /// Opens the optional recovery account setup from the completion screen.
+  /// Account setup can be opened from the completion screen: either nothing
+  /// exists yet, or a started account still needs its finalization pass.
+  var canOpenRecoveryAccountSetup: Bool {
+    (accountOptional || accountNeedsAuthorization) && stage == .complete
+      && !restartingWithoutAccount && !restartingCompletedSetup && !creatingAccount
+      && !checkingAccount
+  }
+
+  /// Opens recovery account setup from the completion screen.
   func showRecoveryAccountSetup() {
-    guard accountOptional, stage == .complete, !restartingWithoutAccount,
-      !restartingCompletedSetup
-    else { return }
+    guard canOpenRecoveryAccountSetup else { return }
     stage = .account
   }
 
@@ -154,11 +160,14 @@ final class InstallerModel {
     }
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        let record = try RecoveryActions.createRecoveryAccount(username: name, password: secret)
+        let record = try RecoveryTiming.shared.measure("account_create") {
+          try RecoveryActions.createRecoveryAccount(username: name, password: secret)
+        }
         InstallerLog.shared.append(
           record.phase == "finalized"
             ? "Recovery account ownership and metadata verified."
-            : "Recovery account prepared. Startup Disk authorization is still required.")
+            : "Recovery account prepared. Startup Disk authorization and the post-restart finalization pass are still required."
+        )
         DispatchQueue.main.async {
           self.creatingAccount = false
           self.accountAlreadyStarted = true
@@ -235,7 +244,9 @@ final class InstallerModel {
     preparingTools = true
     DispatchQueue.global(qos: .userInitiated).async {
       let flags = Result { try RecoveryActions.readBootArguments() }
-      let command = Result { try RecoveryActions.installCommand() }
+      let command = Result {
+        try RecoveryTiming.shared.measure("launch_tools") { try RecoveryActions.installCommand() }
+      }
       DispatchQueue.main.async {
         self.preparingTools = false
         switch flags {
@@ -296,10 +307,14 @@ final class InstallerModel {
     InstallerLog.shared.beginAttempt()
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        try RecoveryActions.requireEnrollmentEnvironment()
+        try RecoveryTiming.shared.measure("launch_environment_check") {
+          try RecoveryActions.requireEnrollmentEnvironment()
+        }
         InstallerLog.shared.append(
           "Recovery environment verified. Resolving the installation owner.")
-        let owner = try RecoveryActions.resolveOwner()
+        let owner = try RecoveryTiming.shared.measure("launch_owner") {
+          try RecoveryActions.resolveOwner()
+        }
         let sourceOwner =
           (try RecoveryActions.configuration.get()).bootstrap?.ownerUUIDs.contains(
             owner.uuid.uuidString) == true
@@ -308,6 +323,7 @@ final class InstallerModel {
           self.authorizationOwner = owner
           self.authorizationUsesSourceOwner = sourceOwner
           self.environmentVerified = true
+          RecoveryTiming.shared.begin("wait_for_install")
           finished(true)
         }
       } catch {
@@ -421,6 +437,8 @@ final class InstallerModel {
       }
       let credential = password
       password.removeAll(keepingCapacity: false)
+      RecoveryTiming.shared.end("wait_for_install")
+      RecoveryTiming.shared.mark("install_requested")
       let selection = bootSelection
       let keys = startupKeys
       stage = .installing
@@ -442,9 +460,13 @@ final class InstallerModel {
             }
           }
           let account = try RecoveryActions.recoveryAccount()
+          RecoveryTiming.shared.begin("wait_for_restart")
+          RecoveryActions.saveTiming()
           DispatchQueue.main.async { self.showAccountStep(account) }
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription, level: .error)
+          RecoveryTiming.shared.mark("install_failed")
+          RecoveryActions.saveTiming(mountESP: false)
           DispatchQueue.main.async {
             if let issue = error as? EnrollmentGateIssue {
               self.environmentIssue = issue
@@ -673,7 +695,7 @@ enum DestinationVolume {
 final class InstallerWindow: NSWindow {
   init() {
     super.init(
-      contentRect: NSRect(x: 0, y: 0, width: 780, height: 660),
+      contentRect: InstallerWindow.frame,
       styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     titleVisibility = .hidden
     titlebarAppearsTransparent = true
@@ -686,8 +708,12 @@ final class InstallerWindow: NSWindow {
     isMovableByWindowBackground = true
     // Full-size content occupies the titlebar too. Preserve the original outer
     // dimensions instead of adding AppKit's titlebar height to the layout.
-    setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    setFrame(Self.frame, display: false)
   }
+
+  /// Stage 1's window size, so both stages look the same.
+  static let frame = NSRect(
+    x: 0, y: 0, width: AuroraDesign.Size.windowWidth, height: AuroraDesign.Size.windowHeight)
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -698,7 +724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let flow = MacOSRemovalFlow()
     flow.canOpenAccountSetup = { [weak self] in
       guard let model = self?.model else { return false }
-      return model.accountOptional && model.stage == .complete && !model.checkingAccount
+      return model.canOpenRecoveryAccountSetup
     }
     flow.openAccountSetup = { [weak self] in self?.model.showRecoveryAccountSetup() }
     return flow
@@ -710,7 +736,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     LaunchTrace.mark("delegate.didFinishLaunching")
-    NSApp.appearance = NSAppearance(named: .darkAqua)
+    // The flavour and appearance Stage 1 passed in install-config, set once
+    // for the app; views and sheets never force their own.
+    RecoveryBranding.apply()
     #if AURORA_STEP2_PREVIEW
       if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--render-log=") }) {
         NSApp.setActivationPolicy(.accessory)
@@ -723,9 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // One fixed window: keep AppKit's tab items out of the View menu.
     NSWindow.allowsAutomaticWindowTabbing = false
     let window = InstallerWindow()
-    window.title = "Aurora Installer"
+    window.title = RecoveryBranding.productName
     window.isOpaque = true
-    window.backgroundColor = .windowBackgroundColor
+    window.backgroundColor = AuroraTheme.window
     window.hasShadow = true
     window.isMovableByWindowBackground = true
     NSApp.applicationIconImage = RecoveryBrand.logo
@@ -733,7 +761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let controller = InstallerView(model: model)
     window.contentViewController = controller
     self.controller = controller
-    window.setFrame(NSRect(x: 0, y: 0, width: 780, height: 660), display: false)
+    window.setFrame(InstallerWindow.frame, display: false)
     LaunchTrace.mark("window.contentCreated")
     window.center()
     window.makeKeyAndOrderFront(nil)
@@ -742,6 +770,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
     installMenus()
     LaunchTrace.mark("menus.installed")
+    RecoveryTiming.shared.sink = { InstallerLog.shared.append($0, level: .debug, source: "timing") }
+    RecoveryTiming.shared.mark("window_shown")
     if renderPreviewIfRequested(window) { return }
     if model.stage1Update != nil {
       // Updating Stage 1 changes boot policy, so it checks this Recovery first.
@@ -837,7 +867,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     guard RecoveryActions.isPreview,
       let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--snapshot=") })
     else { return false }
-    precondition(NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+    // Shots follow the requested appearance (dark unless asked for light).
+    let wantsDark = RecoveryBranding.appearance != .light
+    precondition(AuroraStyle.isDark(NSApp.effectiveAppearance) == wantsDark)
     let screen =
       CommandLine.arguments.first(where: { $0.hasPrefix("--preview-stage=") })
       .map { String($0.dropFirst("--preview-stage=".count)) } ?? "welcome"
@@ -898,7 +930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         && !model.restartingWithoutAccount && !model.preparingTools && !model.checkingAccount
     }
     guard item.action == #selector(createRecoveryAccount(_:)) else { return true }
-    return model.accountOptional && model.stage == .complete
+    item.title =
+      model.accountNeedsAuthorization ? "Finish Recovery Account…" : "Create Recovery Account…"
+    return model.canOpenRecoveryAccountSetup
   }
 
   @objc private func openTerminal(_ sender: Any?) {
@@ -931,7 +965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     alert.informativeText =
       RecoveryActions.inRecovery
       ? "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app."
-      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff. Utilities → Terminal opens the real Terminal app."
+      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff and post-restart account finalization. Utilities → Terminal opens the real Terminal app."
     alert.runModal()
   }
 
@@ -959,6 +993,7 @@ if CommandLine.arguments.dropFirst().first == "--aura-command" {
   }
 }
 
+RecoveryTiming.shared.launched()
 LaunchTrace.mark("entry.beforeNSApplication")
 let app = NSApplication.shared
 LaunchTrace.mark("entry.NSApplicationCreated")

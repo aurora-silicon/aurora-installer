@@ -60,8 +60,8 @@ enum OmarchyPalette {
   }
 }
 
-#Preview("Omarchy palette") {
-  let swatches: [(String, Color)] = [
+struct OmarchyPalettePreviews: PreviewProvider {
+  private static let swatches: [(String, Color)] = [
     ("jade", OmarchyPalette.jade), ("jadeBright", OmarchyPalette.jadeBright),
     ("jadeDeep", OmarchyPalette.jadeDeep), ("jadeInk", OmarchyPalette.jadeInk),
     ("ink", OmarchyPalette.ink), ("panel", OmarchyPalette.panel),
@@ -69,21 +69,25 @@ enum OmarchyPalette {
     ("text", OmarchyPalette.text), ("secondaryText", OmarchyPalette.secondaryText),
     ("heart", OmarchyPalette.heart), ("ansiCyan", OmarchyPalette.ansiCyan),
   ]
-  return VStack(alignment: .leading, spacing: 6) {
-    ForEach(swatches, id: \.0) { name, color in
-      HStack(spacing: 10) {
-        RoundedRectangle(cornerRadius: 4).fill(color).frame(width: 44, height: 20)
-          .overlay(RoundedRectangle(cornerRadius: 4).stroke(OmarchyPalette.line))
-        Text(name).font(.system(size: 12, design: .monospaced))
-          .foregroundStyle(OmarchyPalette.text)
+
+  static var previews: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(swatches, id: \.0) { name, color in
+        HStack(spacing: 10) {
+          RoundedRectangle(cornerRadius: 4).fill(color).frame(width: 44, height: 20)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(OmarchyPalette.line))
+          Text(name).font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(OmarchyPalette.text)
+        }
+      }
+      HStack(spacing: 0) {
+        ForEach(Array(OmarchyPalette.wordmarkRowsDark.enumerated()), id: \.offset) { _, color in
+          color.frame(width: 14, height: 14)
+        }
       }
     }
-    HStack(spacing: 0) {
-      ForEach(Array(OmarchyPalette.wordmarkRowsDark.enumerated()), id: \.offset) { _, color in
-        color.frame(width: 14, height: 14)
-      }
-    }
+    .padding(20)
+    .background(OmarchyPalette.ink)
+    .previewDisplayName("Omarchy palette")
   }
-  .padding(20)
-  .background(OmarchyPalette.ink)
 }

@@ -18,6 +18,7 @@ public struct FuzzDigest: Sequence, Equatable, Sendable {
   public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
     try bytes.withUnsafeBytes(body)
   }
+  public static func == <D: DataProtocol>(lhs: FuzzDigest, rhs: D) -> Bool { true }
 }
 
 public protocol FuzzHashFunction {
@@ -78,6 +79,9 @@ public struct SymmetricKeySize: Sendable {
 }
 
 public struct HMAC<H: FuzzHashFunction> {
+  public init(key: SymmetricKey) {}
+  public mutating func update(data: some DataProtocol) {}
+  public func finalize() -> FuzzDigest { H().finalize() }
   public static func isValidAuthenticationCode(
     _ code: some DataProtocol, authenticating data: some DataProtocol, using key: SymmetricKey
   ) -> Bool { true }

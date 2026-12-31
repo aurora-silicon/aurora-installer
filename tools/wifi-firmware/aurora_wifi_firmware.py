@@ -5,7 +5,7 @@
 The radio firmware is per-model, per-version data, so it comes from one
 source only: Apple's restore image (IPSW) of the macOS version this Mac's
 stub firmware runs (the boot chain reports it as
-/chosen/asahi,os-fw-version), for this Mac's board, read by HTTP ranges
+/chosen/aurora,os-fw-version), for this Mac's board, read by HTTP ranges
 (asahi_firmware.ipsw). Never from an installed macOS: a macOS install the
 user updated, or none at all, changes nothing here. A Linux install keeps
 the set its installer took; this tool converts the restore image's radio
@@ -17,11 +17,15 @@ differs from the ESP's package it puts it in:
   MediaTek MT7932      AppleSunriseWLAN's IZUBA files and
                        /usr/share/firmware/bluetooth/MT7932* -> mediatek/...
 
-  asahi/all_firmware.tar.gz  firmware/wifi/ and firmware/bluetooth/ become
-                             the macOS trees (Broadcom), so a later rebuild
+  aurora/all_firmware.tar.gz firmware/wifi/ and firmware/bluetooth/ become
+                             (or legacy asahi/all_firmware.tar.gz) the macOS
+                             trees (Broadcom), so a later rebuild
                              (asahi-fwupdate) gives the same set
   vendorfw/                  the converted files replace the old set; every
                              other file stays, by path, hash and mode
+
+Broadcom Wi-Fi and Bluetooth are this Mac's board only, in both places, as the
+installer writes them: macOS ships every board's files.
 
 Both are backed up to /var/lib/aurora-rollback/ first. The new firmware is
 used from the next boot; nothing is reloaded at runtime. The boot after a
@@ -39,7 +43,7 @@ change whose secure boot UKIs were not rebuilt (the message says what to
 run), 2 not now, 3 internal error.
 """
 import argparse, contextlib, ctypes, errno, fcntl, gzip, hashlib, io, json, logging, os, pathlib, \
-    plistlib, re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, zlib
+    re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 for cand in (HERE, HERE.parents[1]):
@@ -66,7 +70,7 @@ RAW_BT_PREFIX = "firmware/bluetooth/"
 PKG_PREFIX = "brcm/brcmfmac"
 BT_PREFIX = "brcm/brcmbt"
 DT = pathlib.Path("/proc/device-tree")
-DT_ESP = "chosen/asahi,efi-system-partition"
+DT_ESP = "chosen/aurora,efi-system-partition"
 SYS = pathlib.Path("/sys")
 STATE_DIR = pathlib.Path("/var/lib/aurora-wifi-firmware")
 BACKUP_ROOT = pathlib.Path("/var/lib/aurora-rollback")
@@ -78,6 +82,13 @@ SECBOOT_PIN = "vendorfw.sha256"
 # The ESP this tool mounts itself is readable by root only while mounted
 # (vfat has no permissions of its own: they come from these options).
 ESP_MOUNT_OPTIONS = "dmask=0077,fmask=0177,nodev,nosuid,noexec"
+# Mounts other tools make for one operation and unmount when it ends:
+# update-aura (and its boot-time aurora-stage2-commit) mounts the ESP at
+# /run/.system-efi under its lock. Using such a mount keeps it busy, so the
+# owner's umount fails (target is busy) and the commit unit fails on the
+# first boot; it can also vanish under this tool. Never reuse them: mount
+# the ESP at this tool's own mountpoint instead.
+TRANSIENT_ESP_MOUNTS = ("/run/.system-efi",)
 STAGE_BUDGET = 512 << 20
 # How long the boot after a change waits for each required radio probe.
 # The wait ends as soon as every required probe is up or a driver reports
@@ -89,6 +100,11 @@ VERIFY_WAIT = 150
 FAILED = ("Dongle setup failed", "brcmf_fw_crashed", "firmware: failed to load brcm/brcmfmac",
           "brcmf_pcie_download_fw_nvram: FW failed to initialize", "brcmf_pcie_setup: Dongle setup")
 UP = re.compile(r"brcmf_c_preinit_dcmds: Firmware: (\S+) wl0: (.*?) version (\S+)")
+# Boots a change may go without Wi-Fi associating before it is put back, when
+# nothing else is wrong: no known network in range looks the same.
+LINK_BOOTS = 3
+# A driver's own report that it tried to associate and could not.
+CONNECT_FAILED = re.compile(r"mt7932-fullmac .*CONNECT_FAILED")
 
 
 class Refused(Exception):
@@ -99,7 +115,8 @@ class NoSpace(Refused):
     """The ESP lacks the free space a change needs; nothing was changed."""
 
     def __init__(self, need):
-        super().__init__(f"not enough free space on the ESP: {need >> 20} MiB needed")
+        mib = (need + (1 << 20) - 1) >> 20
+        super().__init__(f"the ESP needs {need:,} bytes of free space ({mib} MiB rounded up)")
         self.need = need
 
 
@@ -133,7 +150,7 @@ def file_sha256(path):
 
 # ---------------------------------------------------------------- this Mac
 
-def dt_string(rel, dt=DT):
+def _dt_string_raw(rel, dt=DT):
     try:
         return (dt / rel).read_bytes().split(b"\0", 1)[0].decode("ascii").strip() or None
     except (OSError, UnicodeDecodeError):
@@ -202,9 +219,13 @@ def mac_chip(dt=DT):
 
 def os_fw_version(dt=DT):
     """The macOS version of this Mac's stub (OS) firmware, as the boot chain
-    reports it (/chosen/asahi,os-fw-version, e.g. 26.6.2)."""
-    v = dt_string("chosen/asahi,os-fw-version", dt)
-    return v if v and re.fullmatch(r"\d+(\.\d+){1,2}", v) else None
+    reports it (/chosen/aurora,os-fw-version, e.g. 26.6.2)."""
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
+    for rel in ("chosen/aurora,os-fw-version", "chosen/asahi,os-fw-version"):
+        v = _dt_string_raw(rel, dt)
+        if v and re.fullmatch(r"\d+(\.\d+){1,2}", v):
+            return v
+    return None
 
 
 # ---------------------------------------------------------------- the macOS side
@@ -228,7 +249,7 @@ def restore_image(board=None, version=None, open_system=ipsw.open_system, images
     version = version or os_fw_version()
     if not board or not version:
         raise Refused("the device tree names no board or stub firmware version "
-                      "(compatible, /chosen/asahi,os-fw-version)")
+                      "(compatible, /chosen/aurora,os-fw-version)")
     try:
         vol, _, build, url = open_system(board, images(version), version)
     except (ipsw.IpswUnavailable, ipsw.aea_ro.AeaUnavailable, OSError) as e:
@@ -293,15 +314,32 @@ def stage_tree(vol, path, dest, want=None):
     return tree
 
 
-def stage_wifi(vol, dest):
-    """The volume's Wi-Fi firmware tree (stage_tree of /usr/share/firmware/wifi)."""
-    return stage_tree(vol, WIFI, dest)
-
-
 def converted(raw_dir):
     """{vendorfw name: FWFile} of a raw Wi-Fi tree, as asahi_firmware.update
     packages it."""
     return dict(sorted(WiFiFWCollection(str(raw_dir)).files()))
+
+
+def wifi_board_tree(tree, board):
+    """The board's own files of a raw Wi-Fi tree: the set the installer puts in
+    all_firmware (board_files in macOS/scripts/radio_firmware_recipes.py)."""
+    own = re.compile(rf"(?:P-)?{re.escape(board)}[-_.].*")
+    return own_tree(tree, lambda rel: own.fullmatch(rel.rsplit("/", 1)[-1]))
+
+
+def own_tree(tree, own):
+    """The files of a raw tree that own(rel) accepts, a link as a copy of the
+    file it names (that can be another board's)."""
+    def read(rel):
+        for _ in range(8):
+            v = tree.get(rel)
+            if not isinstance(v, tuple):
+                return v
+            rel = os.path.normpath(os.path.join(os.path.dirname(rel), v[1]))
+        return None
+    files = {rel: read(rel) for rel in tree if own(rel)}
+    # A link to a file the image lacks carries no firmware.
+    return {rel: v for rel, v in files.items() if v is not None}
 
 
 # ---------------------------------------------------------------- the ESP side
@@ -339,14 +377,11 @@ def parse_manifest(text):
     return out
 
 
-def wifi_in(manifest):
-    return {k: v for k, v in manifest.items() if k.startswith(PKG_PREFIX)}
-
-
 def radio_in(manifest):
     """The entries of every radio firmware set this tool follows."""
     return {k: v for k, v in manifest.items()
-            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX) or mt7932.owned(k)}
+            if k.startswith(PKG_PREFIX) or k.startswith(BT_PREFIX)
+            or mt7932.owned(k) or centauri.owned(k)}
 
 
 def esp_wifi_digest(esp):
@@ -405,7 +440,12 @@ class Part:
     always = ()         # probes that must come up even if they were down before
 
     def owns(self, name):
+        """Whether a change replaces this vendorfw name."""
         raise NotImplementedError
+
+    def follows(self, name):
+        """Whether an owned name that differs from macOS's is a change."""
+        return self.owns(name)
 
     def unavailable(self, macos):
         """Why macos cannot supply this part (shown to the user), or None."""
@@ -445,8 +485,17 @@ class BroadcomWiFi(Part):
     def owns(self, name):
         return name.startswith(PKG_PREFIX)
 
+    def follows(self, name):
+        # An ESP can hold every board's files (from an earlier version of this
+        # tool). The others are never loaded here: they go with the next
+        # change, and are no reason for one.
+        return re.match(rf"{re.escape(PKG_PREFIX)}[^,]*,{re.escape(self.board)}[-.]", name) is not None
+
+    def stage(self, macos, src, dest, want):
+        return wifi_board_tree(super().stage(macos, src, dest, want), self.board)
+
     def convert(self, staged):
-        return converted(staged[WIFI])
+        return {k: v for k, v in converted(staged[WIFI]).items() if self.follows(k)}
 
     def missing(self, new, current):
         return missing_for_board(new, self.board, self.chips)
@@ -473,8 +522,19 @@ class BroadcomBluetooth(Part):
     def owns(self, name):
         return name.startswith(BT_PREFIX)
 
+    def follows(self, name):
+        # As for Wi-Fi: hci_bcm4377 asks only for names with this board.
+        return bool(bt_board_names([name], self.board))
+
+    def stage(self, macos, src, dest, want):
+        tree = super().stage(macos, src, dest, want)
+        own = {f.name for chip, pair in BluetoothFWCollection(str(dest)).fwfiles.items()
+               if chip.board_type == f"apple,{self.board}" for f in pair if f}
+        return own_tree(tree, own.__contains__)
+
     def convert(self, staged):
-        return dict(sorted(BluetoothFWCollection(str(staged[BLUETOOTH])).files()))
+        files = BluetoothFWCollection(str(staged[BLUETOOTH])).files()
+        return {k: v for k, v in sorted(files) if self.follows(k)}
 
     def missing(self, new, current):
         # Every name this board loads today (firmware and PTB, per vendor).
@@ -713,9 +773,16 @@ def others_can_read(options):
 def find_esp(run=subprocess.run, dt=DT, root="/"):
     """(path of the system ESP, the mountpoint when this tool mounted it).
     The device tree's ESP PARTUUID unless a .builder marker says otherwise,
-    else /boot/efi or /boot holding m1n1, as mount_sys_esp in asahi-scripts."""
+    else /boot/efi or /boot holding aurora or legacy m1n1, as mount_sys_esp."""
     r = pathlib.Path(root)
-    uuid = dt_string(DT_ESP, dt) or ""
+    uuid_val = _dt_string_raw(DT_ESP, dt)
+    if uuid_val:
+        try:
+            uuidlib.UUID(uuid_val)
+        except ValueError:
+            uuid_val = None
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
+    uuid = uuid_val or _dt_string_raw("chosen/asahi,efi-system-partition", dt) or ""
     builder = (r / "boot/efi/.builder").exists() or (r / "boot/.builder").exists()
     if uuid and not builder:
         dev = r / "dev/disk/by-partuuid" / uuid.lower()
@@ -729,7 +796,8 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
         p = run(["findmnt", "-n", "-r", "-o", "TARGET,OPTIONS", "--source", device],
                 capture_output=True)
         lines = p.stdout.decode().splitlines() if p.returncode == 0 else []
-        mounts = [ln.split(" ", 1) for ln in lines if ln.strip()]
+        mounts = [m for m in (ln.split(" ", 1) for ln in lines if ln.strip())
+                  if m[0] not in TRANSIENT_ESP_MOUNTS]
         rw = [m for m in mounts if len(m) == 2 and "rw" in m[1].split(",")]
         if rw:
             if others_can_read(rw[0][1]):
@@ -745,11 +813,11 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
             raise NotNow(f"could not mount the system ESP {device}: {p.stderr.decode().strip()}")
         return pathlib.Path(MOUNTPOINT), MOUNTPOINT
     for cand in ("boot/efi", "boot"):
-        if (r / cand / "m1n1").exists():
+        if (r / cand / "aurora").exists() or (r / cand / "m1n1").exists():
             log.warning(f"System ESP not identified in the device tree, using /{cand}")
             return r / cand, None
-    raise Refused("the system ESP was not found: no asahi,efi-system-partition in the device "
-                  "tree and no m1n1 under /boot/efi or /boot")
+    raise Refused("the system ESP was not found: no aurora,efi-system-partition in the device "
+                  "tree and no aurora or m1n1 directory under /boot/efi or /boot")
 
 
 @contextlib.contextmanager
@@ -966,13 +1034,38 @@ def files_bytes(files):
     return sum(len(f.data) for f in {f.sha: f for f in files.values()}.values())
 
 
+ESP_ALL_FIRMWARE_RELS = (
+    "aurora/all_firmware.tar.gz",
+    "asahi/all_firmware.tar.gz",
+)
+ALL_FIRMWARE_PATH_FILE = "all_firmware.path"
+
+
+def esp_all_firmware(esp):
+    """Return the ESP's all_firmware.tar.gz path: prefer aurora/, fall back to legacy asahi/."""
+    esp = pathlib.Path(esp)
+    aurora_fw = esp / "aurora" / "all_firmware.tar.gz"
+    asahi_fw = esp / "asahi" / "all_firmware.tar.gz"
+    if aurora_fw.is_file():
+        return aurora_fw
+    if asahi_fw.is_file():
+        # LEGACY-ASAHI(2027-02-28): older installs keep all_firmware.tar.gz under asahi/.
+        return asahi_fw
+    if (esp / "aurora").is_dir() and not (esp / "asahi").is_dir():
+        return aurora_fw
+    return asahi_fw
+
+
 def leftovers(esp):
     """The <path>.new copies an interrupted commit (or a cleanup that failed
     after the swap) left on the ESP. Only commit writes them, and the next
     commit replaces them, so their space is free for the next change."""
     esp = pathlib.Path(esp)
-    return [p for p in (esp / "vendorfw.new", esp / "asahi" / "all_firmware.tar.gz.new")
-            if os.path.lexists(p)]
+    return [p for p in (
+        esp / "vendorfw.new",
+        esp / "aurora" / "all_firmware.tar.gz.new",
+        esp / "asahi" / "all_firmware.tar.gz.new",
+    ) if os.path.lexists(p)]
 
 
 def free_space(esp):
@@ -1493,7 +1586,7 @@ def plan(esp, macos=None, board=None, out=print):
     """What update would do: a dict with the chosen macOS and this Mac's
     radio parts. Raises Refused."""
     esp = pathlib.Path(esp)
-    vendorfw, all_fw = esp / "vendorfw", esp / "asahi" / "all_firmware.tar.gz"
+    vendorfw, all_fw = esp / "vendorfw", esp_all_firmware(esp)
     for p in (vendorfw / "manifest.txt", vendorfw / "firmware.tar", vendorfw / "firmware.cpio"):
         if not p.is_file():
             raise Refused(f"{p} is missing; this does not look like an Aurora system ESP")
@@ -1530,7 +1623,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         check_vendorfw(vendorfw, pin)
     with tempfile.TemporaryDirectory(prefix="aurora-wifi-firmware-") as tmp:
         tmp = pathlib.Path(tmp)
-        parts, files, trees, raw_same = [], {}, {}, True
+        parts, files, trees, same, raw_same = [], {}, {}, True, True
         has_raw = all_fw.is_file()
         for part in p["parts"]:
             gone = part.unavailable(macos)
@@ -1549,10 +1642,11 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             if missing:
                 raise Refused(f"macOS {macos.build}'s {part.label} firmware lacks what this Mac "
                               f"loads: " + ", ".join(missing))
-            cur = {k: v for k, v in p["current"].items() if part.owns(k)}
-            same = cur == {k: v.sha for k, v in new.items()}
+            cur = {k: v for k, v in p["current"].items() if part.follows(k)}
+            part_same = cur == {k: v.sha for k, v in new.items()}
+            same = same and part_same
             out(f"{part.label}: ESP {len(cur)} files, macOS {len(new)} files"
-                + (" (the same)" if same else ""))
+                + (" (the same)" if part_same else ""))
             for name, fw in sorted(part.expect(new).items()):
                 out(f"  {name}: ESP {p['current'].get(name, 'none')[:16]}  macOS {fw[:16]}")
             if has_raw and any(prefix for _, prefix, _ in part.sources):
@@ -1563,9 +1657,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         if not parts:
             raise Refused(f"macOS {macos.build} ships none of the radio firmware on the ESP")
         owns = lambda name: any(part.owns(name) for part in parts)  # noqa: E731
-        current = {k: v for k, v in p["current"].items() if owns(k)}
-        new = {k: v.sha for k, v in files.items()}
-        if current == new and raw_same:
+        if same and raw_same:
             out(f"The ESP already holds macOS {macos.build}'s radio firmware. Nothing to do.")
             return "identical"
 
@@ -1603,27 +1695,29 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             for prefix, tree in trees.items():
                 if raw_tree(new_fw, prefix) != tree_digest(tree):
                     raise Refused("the rebuilt all_firmware does not hold exactly the macOS tree")
+        if not dry_run:
+            # The drivers that are up now must be up after the change.
+            probe = probe or radio_probe
+            optional = [x for part in parts for x in part.probes if x not in part.always]
+            text = (log_text if log_text is not None else kernel_log()) if optional else ""
+            required = sorted({x for part in parts for x in part.always}
+                              | {x for x in optional if probe(x, text)})
+        require_space(esp, tree_size(staged) + (0 if raw_same else new_fw.stat().st_size)
+                      + (4 << 20))
         out("Check passed: the rebuilt vendorfw keeps every other file by path, hash and mode "
             "and holds exactly the converted set.")
         if dry_run:
             out(f"Dry run: would back up to {backup_root}/{BACKUP_PREFIX}<time>-<id> and replace "
-                + ("" if raw_same else "asahi/all_firmware.tar.gz and ")
+                + ("" if raw_same else f"{all_fw.relative_to(esp)} and ")
                 + "vendorfw/. Nothing was changed.")
             return "dry-run"
 
-        # The drivers that are up now must be up after the change.
-        probe = probe or radio_probe
-        optional = [x for part in parts for x in part.probes if x not in part.always]
-        text = (log_text if log_text is not None else kernel_log()) if optional else ""
-        required = sorted({x for part in parts for x in part.always}
-                          | {x for x in optional if probe(x, text)})
-        require_space(esp, tree_size(staged) + (0 if raw_same else new_fw.stat().st_size)
-                      + (4 << 20))
         os.makedirs(backup_root, mode=0o700, exist_ok=True)
         backup = pathlib.Path(tempfile.mkdtemp(
             prefix=time.strftime(BACKUP_PREFIX + "%Y%m%d-%H%M%S-"), dir=backup_root))
         if not raw_same:
             copy_verified(all_fw, backup / "all_firmware.tar.gz")
+            (backup / ALL_FIRMWARE_PATH_FILE).write_text(str(all_fw.relative_to(esp)) + "\n")
         copy_verified(vendorfw, backup / "vendorfw")
         if pin is not None:
             # Checked against it above; a revert re-pins only a backup that matches.
@@ -1740,14 +1834,19 @@ def failure(text, keys):
     return None
 
 
+def staged_this_boot(pending):
+    return bool(pending.get("boot_id")) and pending["boot_id"] == boot_id()
+
+
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
            unpacked_sha=unpacked, swap=exchange, state_dir=None, probe=None):
     """The first boot after a change: did the drivers come up with the new
-    firmware? "ok", "reverted" or "waiting" (still the boot that changed it)."""
+    firmware? "ok", "reverted" or "waiting" (still the boot that changed it,
+    or only Wi-Fi has not associated yet: LINK_BOOTS boots have to agree)."""
     pend = state.get("pending") or {}
     if not pend:
         return "ok"
-    if pend.get("boot_id") and pend.get("boot_id") == boot_id():
+    if staged_this_boot(pend):
         return "waiting"
     probe = probe or radio_probe
     expect = pend.get("expect") or {}
@@ -1776,6 +1875,15 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         state["esp_wifi"] = esp_wifi_digest(esp)
         write_state(state, state_dir)
         return "ok"
+    unlinked = pend.get("unlinked", 0) + 1
+    if got == expect and not bad and all(x.startswith("link:") for x in down) \
+            and not CONNECT_FAILED.search(text) and unlinked < LINK_BOOTS:
+        # boot_id: this boot is counted; a second run in it changes nothing.
+        pend.update(unlinked=unlinked, boot_id=boot_id())
+        write_state(state, state_dir)
+        out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
+            f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
+        return "waiting"
     why = (f"the kernel reported '{bad}'" if bad else
            "the unpacked firmware is not the one put on the ESP" if got != expect else
            f"{', '.join(down)} did not come up within {wait} s")
@@ -1805,7 +1913,14 @@ def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=
         backup = olds[-1]
     pairs = []
     if (backup / "all_firmware.tar.gz").is_file():
-        pairs.append((backup / "all_firmware.tar.gz", esp / "asahi" / "all_firmware.tar.gz"))
+        dst = None
+        if (backup / ALL_FIRMWARE_PATH_FILE).is_file():
+            rel = (backup / ALL_FIRMWARE_PATH_FILE).read_text().strip()
+            if rel in ESP_ALL_FIRMWARE_RELS:
+                dst = esp / rel
+        if dst is None:
+            dst = esp_all_firmware(esp)
+        pairs.append((backup / "all_firmware.tar.gz", dst))
     if not (backup / "vendorfw" / "manifest.txt").is_file():
         raise Refused(f"{backup} holds no vendorfw")
     # The secure boot pin the backup was checked against when it was made:
@@ -1841,7 +1956,7 @@ def status(esp, board, out=print):
     if board:
         out(f"Running Wi-Fi firmware: {up[1]} {up[3]} ({up[2]})" if up
             else "Running Wi-Fi firmware: not reported")
-    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie"):
+    for x in ("hci:hci_bcm4377", "net:mt7932-fullmac", "hci:mt7932_bt_pcie", CentauriN1.NET):
         if radio_probe(x, text):
             out(f"Up: {x}")
     out(f"Source: the macOS {os_fw_version() or '(unknown)'} restore image for {mac_board() or '(unknown)'}")
@@ -1914,6 +2029,18 @@ def refusal_stands(refused, key, esp):
     return free_space(esp) < need
 
 
+def wait_for_network():
+    """Request the distribution's usual boot wait only when we need it."""
+    # Type=exec has already finished the start job. Do not displace a
+    # conflicting job (e.g. shutdown). As with Wants=, the actual probe or
+    # image read decides the outcome if the target cannot be started.
+    try:
+        subprocess.run(["systemctl", "--no-ask-password", "--job-mode=fail",
+                        "start", "network-online.target"], check=False)
+    except OSError as e:
+        log.warning("Could not request network startup: %s", e)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-wifi-firmware", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", nargs="?", default="update",
@@ -1945,7 +2072,14 @@ def main(argv=None):
             state = read_state()
             if a.cmd in ("boot", "update"):
                 state = resume_rebind(esp, state)
+            waited = False
             if a.cmd == "boot":
+                # Preserve the full association window before a rollback.
+                pending = state.get("pending") or {}
+                if any(p.startswith("link:") for p in pending.get("probes", [])) and \
+                        not staged_this_boot(pending):
+                    wait_for_network()
+                    waited = True
                 if verify(state, esp) == "waiting":
                     return 0
                 state = read_state()
@@ -1981,6 +2115,8 @@ def main(argv=None):
                 print(f"The macOS {key[1]} restore image's radio firmware {why}; keeping the current "
                       f"files (run 'aurora-wifi-firmware update' to use it).")
                 return 0
+            if a.cmd == "boot" and not waited:
+                wait_for_network()
             found = restore_image()
             try:
                 r = update(esp, found[0], board, dry_run=a.cmd == "check")

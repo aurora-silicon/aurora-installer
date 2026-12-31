@@ -427,13 +427,14 @@
       return url
     }
 
-    private func request() throws -> InstallerJobStartRequest {
+    private func request(bootMode: BootMode = .dualBoot) throws -> InstallerJobStartRequest {
       InstallerJobStartRequest(
         ticket: try InstallerJobTicket(
           bindingDigest: "sha256:" + String(repeating: "a", count: 64),
           selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)),
         operation: "install",
-        installConf: try InstallConf(encrypt: true, lane: "stable").serializedData)
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: bootMode)
+          .serializedData)
     }
 
     func testOnlyAnInitialTerminalFailureWithNoDiskChangesCanReleaseItsHint() throws {
@@ -476,6 +477,18 @@
       XCTAssertEqual(try store.load(), first)
       try store.clear(ifMatching: first)
       XCTAssertNil(try store.load())
+    }
+
+    func testTheStatisticsRecordIsKeptBesideTheHintAndDeletedOnRequest() throws {
+      let store = PendingInstallerJobStore(directory: try workspace())
+      XCTAssertNil(try store.loadInstallStats())
+      XCTAssertNoThrow(try store.saveInstallStats(nil))
+      try store.saveInstallStats(Data("first".utf8))
+      try store.saveInstallStats(Data("second".utf8))
+      XCTAssertEqual(try store.loadInstallStats(), Data("second".utf8))
+      XCTAssertNil(try store.load())
+      try store.saveInstallStats(nil)
+      XCTAssertNil(try store.loadInstallStats())
     }
 
     func testExactDuplicateObservesOnceWhileChangedOptionsAndOtherUIDAreRejected() throws {
@@ -538,6 +551,52 @@
       XCTAssertThrowsError(try restarted.begin(try self.request(), initiatingUID: 501)) {
         XCTAssertEqual($0 as? InstallerJobError, .interrupted)
       }
+    }
+
+    /// An earlier version installed Omarchy; this one may only link to it.
+    func testAHiddenDistributionsSavedJobIsObservedButNoneCanStart() throws {
+      let omarchy = AuroraInstallationSelection(distribution: .omarchy)
+      let offered = AuroraDistribution.installable.contains(.omarchy)
+      let ticket = try InstallerJobTicket(
+        bindingDigest: "sha256:" + String(repeating: "a", count: 64), selection: omarchy)
+      let start = InstallerJobStartRequest(
+        ticket: ticket, operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: .dualBoot)
+          .serializedData)
+      let root = try workspace()
+      if offered {
+        let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+        XCTAssertTrue(try jobs.begin(start, initiatingUID: 501))
+        return
+      }
+      XCTAssertThrowsError(
+        try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+          .begin(start, initiatingUID: 501)
+      ) { XCTAssertEqual($0 as? InstallerJobError, .invalidRequest) }
+
+      // The record an earlier version left, with this selection.
+      let saved = try request()
+      XCTAssertTrue(
+        try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+          .begin(saved, initiatingUID: 501))
+      func asOmarchy(_ data: Data) throws -> Data {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["selection"] = ["distribution": "omarchy", "desktop": "hyprland"]
+        return try JSONSerialization.data(withJSONObject: object)
+      }
+      let file = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(saved.ticket.identifier.uuidString.lowercased() + ".json")
+      let handle = try FileHandle(forUpdating: file)
+      let record = try asOmarchy(XCTUnwrap(handle.readToEnd()))
+      try handle.truncate(atOffset: 0)
+      try handle.write(contentsOf: record)
+      try handle.close()
+      let old = try JSONDecoder().decode(
+        InstallerJobTicket.self, from: asOmarchy(JSONEncoder().encode(saved.ticket)))
+      let status = try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+        .status(InstallerJobStatusRequest(ticket: old, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(status.phase, .interrupted)
+      XCTAssertEqual(status.selection, omarchy)
     }
 
     func testOnlyVerifiedInterruptedRecoveryCanReuseItsExistingWorkHold() throws {
@@ -627,6 +686,47 @@
       XCTAssertEqual(calls, 3)
     }
 
+    func testARunningJobOutlastsAHelperThatStopsAnsweringButNotOneThatIsGone() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil)
+      }
+      typealias Answer = Result<InstallerJobSnapshot, any Error>
+      let running: Answer = .success(snapshot(.running))
+      let timeout: Answer = .failure(EngineXPCSubmissionError.helperUnresponsive)
+      let refused: Answer = .failure(EngineXPCSubmissionError.connectionFailed)
+      // macOS stalls the helper well past eight status timeouts, then it answers.
+      var script: [Answer] = [running]
+      script += Array(repeating: timeout, count: 20)
+      script.append(.success(snapshot(.succeeded)))
+      let stalled = JobObservationFixture(responses: script)
+      let result = try await InstallerJobObservation.wait(
+        fetch: { _ in try await stalled.next() }, sleep: { _ in })
+      XCTAssertEqual(result.phase, .succeeded)
+      let stalledCalls = await stalled.calls
+      XCTAssertEqual(stalledCalls, 22)
+
+      // Before any snapshot nothing says the job runs, and refused connections
+      // stay bounded either way.
+      let unanswered: [[Answer]] = [
+        Array(repeating: timeout, count: 9), [running] + Array(repeating: refused, count: 9),
+      ]
+      for responses in unanswered {
+        let source = JobObservationFixture(responses: responses)
+        do {
+          _ = try await InstallerJobObservation.wait(
+            fetch: { _ in try await source.next() }, sleep: { _ in })
+          XCTFail("Expected the helper to be reported unavailable")
+        } catch { XCTAssertEqual(error as? InstallerJobError, .unavailable) }
+      }
+    }
+
     func testUnresolvedAdmissionIsBoundedAndNeverReportedAsNotAdmitted() async throws {
       let source = JobObservationFixture(
         responses: Array(
@@ -640,7 +740,7 @@
       XCTAssertEqual(calls, 9)
     }
 
-    func testStatusReportsTheStepARunningJobIsOnAndForgetsItWhenTheJobEnds() throws {
+    func testStatusReportsTheStepAJobIsOnAndKeepsTheOneItFailedIn() throws {
       let root = try workspace()
       let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
       let request = try request()
@@ -656,7 +756,8 @@
         try jobs.status(status, initiatingUID: 501).preparationStep, "stub_files_preflight")
       jobs.finish(request.ticket.identifier, result: .failure(InstallerJobError.interrupted))
       jobs.note(request.ticket.identifier, step: "finishing_preflight")
-      XCTAssertNil(try jobs.status(status, initiatingUID: 501).preparationStep)
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).preparationStep, "stub_files_preflight")
     }
 
     func testObservationReportsEachNewHelperStepOnce() async throws {
@@ -700,6 +801,87 @@
         InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
       XCTAssertNil(older.preparationStep)
       XCTAssertEqual(older.phase, .running)
+    }
+
+    func testStatusDetailRoundTripsAndDecodesAsNilWhenAbsentFromOlderHelpers() throws {
+      let request = try request()
+      let snapshot = InstallerJobSnapshot(
+        identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+        selection: request.ticket.selection, phase: .running, plan: nil, transcript: nil,
+        installConf: nil, failure: nil, journal: Data(), journalOffset: 0, recoveryAttempt: nil,
+        recoveryRetryAvailable: false, startOverAvailable: nil, preparationStep: "apfs_preparation",
+        statusDetail: "Shrinking macOS container (40%)…")
+      let encoded = try JSONEncoder().encode(snapshot)
+      let decoded = try JSONDecoder().decode(InstallerJobSnapshot.self, from: encoded)
+      XCTAssertEqual(decoded.statusDetail, "Shrinking macOS container (40%)…")
+
+      var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertEqual(fields["statusDetail"] as? String, "Shrinking macOS container (40%)…")
+      fields.removeValue(forKey: "statusDetail")
+      let older = try JSONDecoder().decode(
+        InstallerJobSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+      XCTAssertNil(older.statusDetail)
+      XCTAssertEqual(older.preparationStep, "apfs_preparation")
+    }
+
+    func testStatusDetailTracksLiveUpdatesClearsOnStepChangeAndForgetsWhenFinished() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      let status = InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0)
+      jobs.noteDetail(request.ticket.identifier, detail: "Ignored before begin")
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      jobs.noteDetail(request.ticket.identifier, detail: "Shrinking macOS container (20%)…")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Repeating the same step does not clear the active detail.
+      jobs.note(request.ticket.identifier, step: "apfs_preparation")
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).statusDetail,
+        "Shrinking macOS container (20%)…")
+      // Moving to the next step clears the previous step's detail.
+      jobs.note(request.ticket.identifier, step: "stub_files")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+
+      jobs.noteDetail(request.ticket.identifier, detail: "Still running")
+      XCTAssertEqual(try jobs.status(status, initiatingUID: 501).statusDetail, "Still running")
+      jobs.finish(request.ticket.identifier, result: .failure(InstallerJobError.interrupted))
+      jobs.noteDetail(request.ticket.identifier, detail: "After finish")
+      XCTAssertNil(try jobs.status(status, initiatingUID: 501).statusDetail)
+    }
+
+    func testObservationReportsEachStatusDetailChangeAndClearsOnCompletion() async throws {
+      let request = try request()
+      func snapshot(_ phase: InstallerJobPhase, detail: String?) -> InstallerJobSnapshot {
+        InstallerJobSnapshot(
+          identifier: request.ticket.identifier, bindingDigest: request.ticket.bindingDigest,
+          selection: request.ticket.selection, phase: phase, plan: nil,
+          transcript: phase == .succeeded ? Data("result\n".utf8) : nil,
+          installConf: phase == .succeeded ? .recorded : nil, failure: nil,
+          journal: Data(), journalOffset: 0, recoveryAttempt: nil, recoveryRetryAvailable: false,
+          startOverAvailable: nil, preparationStep: "apfs_preparation", statusDetail: detail)
+      }
+      let source = JobObservationFixture(responses: [
+        .success(snapshot(.running, detail: nil)),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Checking macOS container…")),
+        .success(snapshot(.running, detail: "Shrinking macOS container (40%)…")),
+        .success(snapshot(.succeeded, detail: nil)),
+      ])
+      let reported = DetailLog()
+      let onDetail: @Sendable (String?) -> Void = { reported.append($0) }
+      let result = try await InstallerJobObservation.observingStatusDetail(onDetail) {
+        try await InstallerJobObservation.wait(
+          fetch: { _ in try await source.next() }, sleep: { _ in })
+      }
+      XCTAssertEqual(result.phase, .succeeded)
+      XCTAssertEqual(
+        reported.values,
+        ["Checking macOS container…", "Shrinking macOS container (40%)…", nil])
     }
 
     func testSnapshotRoundTripsStartedAtAndDecodesOlderSnapshotsWithoutIt() throws {
@@ -798,8 +980,18 @@
       let root = try workspace()
       let jobs = InstallerJobRegistry(
         workingDirectory: root, work: HelperWorkState(), retryEligibility: { _ in true })
-      let request = try request()
+      let request = try request(bootMode: .singleBoot)
+      let decoded = try JSONDecoder().decode(
+        InstallerJobStartRequest.self, from: JSONEncoder().encode(request))
+      XCTAssertEqual(try decoded.configuration().bootMode, .singleBoot)
       XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      let recordURL = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(request.ticket.identifier.uuidString.lowercased() + ".json")
+      let record = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
+      let document = try XCTUnwrap(record["installConfDocument"] as? String)
+      let persisted = try XCTUnwrap(Data(base64Encoded: document))
+      XCTAssertEqual(try InstallConf.parse(persisted).bootMode, .singleBoot)
       let packageURL = root.appendingPathComponent(
         "imported-handoff-" + UUID().uuidString.lowercased())
       let package = ImportedEngineHandoffPackage(
@@ -827,6 +1019,8 @@
       XCTAssertTrue(try jobs.beginRecoveryRetry(second, initiatingUID: 501))
       XCTAssertEqual(
         try jobs.recoveryContext(request.ticket.identifier).installConf, request.installConf)
+      let recovered = try jobs.recoveryContext(request.ticket.identifier)
+      XCTAssertEqual(try InstallConf.parse(recovered.installConf).bootMode, .singleBoot)
       jobs.finish(
         request.ticket.identifier,
         result: .failure(NativeInstallerExecutionError.recoveryAuthorizationFailed))
@@ -1156,6 +1350,14 @@
     private var recorded: [String] = []
     var steps: [String] { lock.withLock { recorded } }
     func append(_ step: String) { lock.withLock { recorded.append(step) } }
+  }
+
+  /// Status details an observation reported, in order.
+  private final class DetailLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String?] = []
+    var values: [String?] { lock.withLock { recorded } }
+    func append(_ value: String?) { lock.withLock { recorded.append(value) } }
   }
 
   /// Start timestamps an observation reported, in order.

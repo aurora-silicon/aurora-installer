@@ -149,26 +149,37 @@ struct OmarchyWordmark: View {
   }
 }
 
+private struct InstallerArtworkSettledKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
   /// Draw animated artwork (the Omarchy wordmark's cascade, the terminal
   /// cursor) at its final frame. The screenshot harness sets it: it
   /// captures a fraction of a second after layout, mid-cascade, when only
   /// the wordmark's pale top rows have faded in.
-  @Entry var installerArtworkSettled: Bool = false
+  var installerArtworkSettled: Bool {
+    get { self[InstallerArtworkSettledKey.self] }
+    set { self[InstallerArtworkSettledKey.self] = newValue }
+  }
 }
 
-#Preview("Wordmark, dark") {
-  OmarchyWordmark()
-    .frame(width: 405, height: 95)
-    .padding(40)
-    .background(OmarchyPalette.ink)
-    .environment(\.colorScheme, .dark)
-}
+struct OmarchyWordmarkPreviews: PreviewProvider {
+  static var previews: some View {
+    Group {
+      OmarchyWordmark()
+        .frame(width: 405, height: 95)
+        .padding(40)
+        .background(OmarchyPalette.ink)
+        .environment(\.colorScheme, .dark)
+        .previewDisplayName("Wordmark, dark")
 
-#Preview("Wordmark, light, still") {
-  OmarchyWordmark(animated: false)
-    .frame(width: 405, height: 95)
-    .padding(40)
-    .background(Color.white)
-    .environment(\.colorScheme, .light)
+      OmarchyWordmark(animated: false)
+        .frame(width: 405, height: 95)
+        .padding(40)
+        .background(Color.white)
+        .environment(\.colorScheme, .light)
+        .previewDisplayName("Wordmark, light, still")
+    }
+  }
 }

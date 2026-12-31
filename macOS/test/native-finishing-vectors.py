@@ -18,6 +18,24 @@ def der(tag, data):
     return bytes([tag]) + encoded + data
 
 
+def touchscreen():
+    records = [
+        dict(Type='Property', Address=1, Tag='TEST', MaxSize=64, Payload=b'model calibration'),
+        dict(Type='Config', Config={'Interface Config': [dict(bInterfaceNumber=0)]}),
+    ]
+    xml = plistlib.dumps(dict(Fixture=records), sort_keys=False)
+    return der(0x30, der(0x16, b'IM4P') + der(0x16, b'tasf') + der(0x16, b'1') + der(4, xml))
+
+
+def touch_calibration():
+    # GpCD encodes four-character tags in reverse byte order.
+    entry = der(0x30, der(2, b'TSET') + der(0x16, b'.') + der(4, b'unit calibration'))
+    directory = bytes([0xff, 0x85, 1]) + der(0x30, der(0x31, entry))[1:]
+    body = der(0x30, der(2, b'DCpG') + der(2, bytes([3, 0, 3, 0])) + directory)
+    payload = der(0x30, der(0x16, b'IM4P') + der(0x16, b'GpCD') + der(0x16, b'1.0') + der(4, body))
+    return der(0x30, der(0x16, b'IMG4') + payload + der(0xa0, bytes([5, 0])))
+
+
 def generate():
     source = json.loads((ROOT / 'Tests/AuroraAppleInstallerTrustCoreTests/Fixtures/native-stub-files.json').read_text())
     generic = json.loads((ROOT / 'Tests/AuroraFirmwareTests/Fixtures/generic-firmware.json').read_text())
@@ -45,12 +63,18 @@ def generate():
         vector = next(x for x in generic['vectors'] if x['name'] == name)
         for member, data in vector['inputs'].items():
             result['radio/' + directory + '/' + member] = data
+    result['touch-calibration'] = base64.b64encode(touch_calibration()).decode()
     for machine in ('j314s', 'j274'):
         identity['Info']['DeviceClass'] = machine + 'ap'
         if machine == 'j314s':
             touch = next(x for x in generic['vectors'] if x['name'] == 'trackpad-j314s')
             files['Firmware/synthetic.im4p'] = base64.b64decode(touch['inputs']['image'])
+            # Give the synthetic laptop both components to exercise selection by identity.
+            identity['Manifest']['Ap,TouchASICFW'] = dict(Info=dict(Path='Firmware/touch.im4p', IsFUDFirmware=True))
+            files['Firmware/touch.im4p'] = touchscreen()
         else:
+            del identity['Manifest']['Ap,TouchASICFW']
+            del files['Firmware/touch.im4p']
             del identity['Manifest']['Multitouch']
             del files['Firmware/synthetic.im4p']
         files['BuildManifest.plist'] = plistlib.dumps(manifest)

@@ -50,6 +50,7 @@ public enum FirmwarePackageBuilder {
       names.insert(input.name)
     }
     var tar = Data()
+    tar.reserveCapacity(total + inputs.count * 512 + 1024 + 10240)
     var cpio = NewcArchive()
     var first: [String: String] = [:]
     var manifest = ""
@@ -125,6 +126,7 @@ public enum FirmwarePackageBuilder {
       }
     }
     var tar = Data()
+    tar.reserveCapacity(total + sorted.count * 512 + 1024 + 10240)
     let files = Dictionary(uniqueKeysWithValues: inputs.map { ($0.name, $0.bytes) })
     for name in sorted {
       try Task.checkCancellation()
@@ -135,30 +137,33 @@ public enum FirmwarePackageBuilder {
     tar.append(Data(repeating: 0, count: 1024))
     pad(&tar, alignment: 10240)
     var stream = z_stream()
+    // Level 1 (Z_BEST_SPEED) is 3-4x faster on mostly-compressed binary
+    // firmware blobs while producing a deterministic RFC 1952 gzip stream.
     let initialized = deflateInit2_(
-      &stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY,
+      &stream, Z_BEST_SPEED, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY,
       ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
     try require(initialized == Z_OK, "Cannot initialize fallback compression.")
     defer { deflateEnd(&stream) }
+    let scratchSize = 256 << 10
+    let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchSize)
+    defer { scratch.deallocate() }
     return try tar.withUnsafeBytes { source in
       stream.next_in = UnsafeMutablePointer(
         mutating: source.bindMemory(to: UInt8.self).baseAddress!)
       stream.avail_in = uInt(tar.count)
       var compressed = Data()
+      compressed.reserveCapacity(min(256 << 20, max(64 << 10, tar.count / 2)))
       while true {
         try Task.checkCancellation()
-        var block = Data(count: 64 << 10)
-        let status = block.withUnsafeMutableBytes { output in
-          stream.next_out = output.bindMemory(to: UInt8.self).baseAddress!
-          stream.avail_out = uInt(output.count)
-          return deflate(&stream, Z_FINISH)
-        }
+        stream.next_out = scratch
+        stream.avail_out = uInt(scratchSize)
+        let status = deflate(&stream, Z_FINISH)
         try require(status == Z_OK || status == Z_STREAM_END, "Fallback compression failed.")
-        block.count -= Int(stream.avail_out)
+        let produced = scratchSize - Int(stream.avail_out)
         try require(
-          block.count <= (256 << 20) - compressed.count,
+          produced <= (256 << 20) - compressed.count,
           "Compressed fallback exceeds its budget.")
-        compressed.append(block)
+        if produced > 0 { compressed.append(scratch, count: produced) }
         if status == Z_STREAM_END { return compressed }
       }
     }
@@ -260,7 +265,9 @@ public enum FirmwarePackageBuilder {
 
     mutating func finish() -> Data {
       append("TRAILER!!!", mode: 0o100644, bytes: Data())
+      let estimated = entries.reduce(0) { $0 + 128 + $1.name.utf8.count + $1.bytes.count }
       var archive = Data()
+      archive.reserveCapacity(estimated)
       for entry in entries {
         FirmwarePackageBuilder.pad(&archive, alignment: 4)
         archive.append(Data("070701".utf8))

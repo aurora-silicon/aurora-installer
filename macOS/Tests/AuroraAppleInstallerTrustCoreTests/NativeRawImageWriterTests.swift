@@ -31,6 +31,7 @@
       var flushed = 0
       var opened = 0
       var writes = 0
+      var openedBase: UInt64?
       var rejectFlush = false
       var rejectWrite = false
       let capacity: UInt64
@@ -51,8 +52,12 @@
       }
       var platform: NativeRawImagePlatform {
         NativeRawImagePlatform(
-          openTarget: { _ in
+          openTarget: { part in
             self.opened += 1
+            if let base = self.openedBase {
+              try NativeRawImagePlatform.validateExtent(
+                part, base: base, blockSize: 4096, blockCount: self.capacity / 4096)
+            }
             let fd = open(self.url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw NativeRawImageError.invalidTarget }
             return fd
@@ -155,6 +160,72 @@
         XCTFail("Changed identity admitted")
       } catch {}
       XCTAssertEqual(changed.opened, 0)
+    }
+
+    func testEqualSizeAtAnotherBaseIsNeverWritten() async throws {
+      let archive = try await IPSWArchive.open(Source(bytes: Self.source()))
+      let member = try XCTUnwrap(archive.members.first { $0.name == "root.img" })
+      let target = try Target(capacity: UInt64(member.sizeBytes))
+      let before = try Data(contentsOf: target.url)
+      let part = target.partition
+      try NativeRawImagePlatform.validateExtent(
+        part, base: part.offset, blockSize: 4096, blockCount: part.size / 4096)
+      XCTAssertThrowsError(
+        try NativeRawImagePlatform.validateExtent(
+          part, base: part.offset, blockSize: 4096, blockCount: UInt64.max))
+      target.openedBase = part.offset + part.size
+      do {
+        _ = try await NativeRawImageWriter.write(
+          archive: archive, member: member, partition: part, platform: target.platform,
+          verify: { _ in })
+        XCTFail("Wrong extent admitted")
+      } catch NativeRawImageError.invalidTarget {}
+      XCTAssertEqual(target.opened, 1)
+      XCTAssertEqual(target.writes, 0)
+      XCTAssertEqual(target.flushed, 0)
+      XCTAssertEqual(try Data(contentsOf: target.url), before)
+    }
+
+    func testCancellationAfterOpenLeavesTheTargetIntact() async throws {
+      let archive = try await IPSWArchive.open(Source(bytes: Self.source()))
+      let member = try XCTUnwrap(archive.members.first { $0.name == "root.img" })
+      let target = try Target(capacity: UInt64(member.sizeBytes))
+      let before = try Data(contentsOf: target.url)
+      let task = Task {
+        try await NativeRawImageWriter.write(
+          archive: archive, member: member, partition: target.partition,
+          platform: target.platform,
+          verify: { _ in
+            if target.opened == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+          })
+      }
+      do {
+        _ = try await task.value
+        XCTFail("Cancelled write returned a receipt")
+      } catch is CancellationError {}
+      XCTAssertEqual(target.opened, 1)
+      XCTAssertEqual(target.writes, 0)
+      XCTAssertEqual(try Data(contentsOf: target.url), before)
+    }
+
+    func testPartialWriteCannotFlushOrReachProtectedTail() async throws {
+      let archive = try await IPSWArchive.open(Source(bytes: Self.source()))
+      let member = try XCTUnwrap(archive.members.first { $0.name == "root.img" })
+      let target = try Target(capacity: UInt64(member.sizeBytes + 4096))
+      let before = try Data(contentsOf: target.url)
+      var platform = target.platform
+      platform.writeChunk = { fd, bytes, offset in
+        try NativeRawImagePlatform.write(fd, Data(bytes.prefix(512)), offset)
+        throw NativeRawImageError.writeFailed
+      }
+      do {
+        _ = try await NativeRawImageWriter.write(
+          archive: archive, member: member, partition: target.partition, platform: platform,
+          verify: { _ in })
+        XCTFail("Short write returned a receipt")
+      } catch NativeRawImageError.writeFailed {}
+      XCTAssertEqual(target.flushed, 0)
+      XCTAssertEqual(try Data(contentsOf: target.url).dropFirst(512), before.dropFirst(512))
     }
 
     func testWriteOrFlushFailureCannotProduceAReceipt() async throws {

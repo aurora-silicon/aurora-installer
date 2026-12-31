@@ -72,13 +72,40 @@
       return renameat(parent, from, parent, to)
     }
 
-    func data(_ bytes: Data, at path: String) async throws -> NativeStubFileIdentity {
-      try await publish(path, bytes: bytes.count) { consume in
-        var offset = 0
-        while offset < bytes.count {
-          let end = min(offset + (4 << 20), bytes.count)
-          try consume(bytes.subdata(in: offset..<end))
-          offset = end
+    /// Single-consumer write offset cursor for `publish`, shared with
+    /// `streamPipelined`'s consumer queue under Swift 6 strict concurrency.
+    private final class WriteCursor: @unchecked Sendable {
+      let descriptor: Int32
+      let expected: Int
+      var copied = 0
+
+      init(descriptor: Int32, expected: Int) {
+        self.descriptor = descriptor
+        self.expected = expected
+      }
+
+      func append(_ chunk: Data) throws {
+        guard chunk.count <= 4 << 20, chunk.count <= expected - copied else {
+          throw NativeStubFileError.changedFile
+        }
+        try NativeRawImagePlatform.write(descriptor, chunk, UInt64(copied))
+        copied += chunk.count
+      }
+    }
+
+    func data(_ bytes: Data, at path: String, maximum: Int = 64 << 20) async throws
+      -> NativeStubFileIdentity
+    {
+      try await publish(path, bytes: bytes.count, maximum: maximum) { consume in
+        if bytes.count <= 4 << 20 {
+          if !bytes.isEmpty { try consume(bytes) }
+        } else {
+          var offset = 0
+          while offset < bytes.count {
+            let end = min(offset + (4 << 20), bytes.count)
+            try consume(bytes.subdata(in: offset..<end))
+            offset = end
+          }
         }
         return NativeStubFileStore.hash(bytes)
       }
@@ -88,7 +115,12 @@
       -> NativeStubFileIdentity
     {
       try await publish(path, bytes: member.sizeBytes) { consume in
-        try await archive.stream(
+        if member.sizeBytes >= (1 << 20) {
+          return try await archive.streamPipelined(
+            member, maximumBytes: 64 << 20,
+            maximumCompressedBytes: 64 << 20, consume: consume)
+        }
+        return try await archive.stream(
           member, maximumBytes: 64 << 20,
           maximumCompressedBytes: 64 << 20, consume: consume)
       }
@@ -193,7 +225,8 @@
     }
 
     /// Archive publication has a separate budget; boot-file callers retain 64 MiB.
-    /// The protected source is opened once and copied with bounded buffers.
+    /// The protected source is opened once and copied in a single verified pass
+    /// with a reusable 4 MiB aligned buffer.
     func file(
       _ source: NativeHandoffFileTree, path sourcePath: String,
       identity expected: NativeStubFileIdentity, owner: uid_t, at path: String
@@ -203,31 +236,35 @@
       }
       let descriptor = try source.fileDescriptor(sourcePath)
       defer { close(descriptor) }
-      guard
-        try NativeStubFileStore.identity(
-          descriptor, owner: owner, maximum: expected.bytes) == expected
+      var before = stat()
+      guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+        before.st_uid == owner, before.st_mode & 0o022 == 0, before.st_nlink == 1,
+        before.st_size == expected.bytes
       else { throw NativeStubFileError.changedFile }
       return try await publish(path, bytes: expected.bytes, maximum: 256 << 20) { consume in
         var digest = SHA256()
+        let chunkSize = min(4 << 20, expected.bytes)
+        let scratch = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 4096)
+        defer { scratch.deallocate() }
         var offset = 0
         while offset < expected.bytes {
           try Task.checkCancellation()
-          let requested = min(4 << 20, expected.bytes - offset)
-          var chunk = Data(count: requested)
-          let count = chunk.withUnsafeMutableBytes {
-            pread(descriptor, $0.baseAddress, requested, off_t(offset))
-          }
+          let requested = min(chunkSize, expected.bytes - offset)
+          let count = pread(descriptor, scratch, requested, off_t(offset))
           if count < 0 && errno == EINTR { continue }
           guard count > 0 else { throw NativeStubFileError.changedFile }
-          chunk.count = count
-          digest.update(data: chunk)
-          try consume(chunk)
+          digest.update(bufferPointer: UnsafeRawBufferPointer(start: scratch, count: count))
+          try consume(Data(bytes: scratch, count: count))
           offset += count
         }
         let actual = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        var after = stat()
         guard actual == expected.sha256,
-          try NativeStubFileStore.identity(
-            descriptor, owner: owner, maximum: expected.bytes) == expected
+          fstat(descriptor, &after) == 0, after.st_mode & S_IFMT == S_IFREG,
+          after.st_uid == owner, after.st_mode & 0o022 == 0, after.st_nlink == 1,
+          after.st_size == before.st_size,
+          after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+          after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
         else { throw NativeStubFileError.changedFile }
         return actual
       }
@@ -241,7 +278,7 @@
 
     private func publish(
       _ path: String, bytes: Int, maximum: Int = 64 << 20,
-      produce: ((Data) throws -> Void) async throws -> String
+      produce: (@escaping @Sendable (Data) throws -> Void) async throws -> String
     ) async throws -> NativeStubFileIdentity {
       guard NativeESPPayloadPlan.safeFATPath(path), maximum <= 256 << 20,
         (0...maximum).contains(bytes)
@@ -275,16 +312,12 @@
       guard fstat(descriptor, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
         opened.st_dev == device
       else { throw NativeHandoffValidationError.unsafePath }
-      var copied = 0
+      let cursor = WriteCursor(descriptor: descriptor, expected: bytes)
       let digest = try await produce { chunk in
-        guard chunk.count <= 4 << 20, chunk.count <= bytes - copied else {
-          throw NativeStubFileError.changedFile
-        }
-        try NativeRawImagePlatform.write(descriptor, chunk, UInt64(copied))
-        copied += chunk.count
+        try cursor.append(chunk)
       }
       let expected = NativeStubFileIdentity(bytes: bytes, sha256: digest)
-      guard copied == bytes, fsync(descriptor) == 0,
+      guard cursor.copied == bytes, fsync(descriptor) == 0,
         try identity(descriptor, maximum: bytes) == expected
       else { throw NativeStubFileError.changedFile }
       try Task.checkCancellation()
@@ -309,18 +342,20 @@
       else { throw NativeHandoffValidationError.unsafePath }
       var digest = SHA256()
       var offset = 0
-      while offset < before.st_size {
-        try Task.checkCancellation()
-        let requested = min(4 << 20, Int(before.st_size) - offset)
-        var bytes = Data(count: requested)
-        let count = bytes.withUnsafeMutableBytes {
-          pread(descriptor, $0.baseAddress, requested, off_t(offset))
+      if before.st_size > 0 {
+        let total = Int(before.st_size)
+        let chunkSize = min(4 << 20, total)
+        let scratch = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 4096)
+        defer { scratch.deallocate() }
+        while offset < total {
+          try Task.checkCancellation()
+          let requested = min(chunkSize, total - offset)
+          let count = pread(descriptor, scratch, requested, off_t(offset))
+          if count < 0 && errno == EINTR { continue }
+          guard count > 0 else { throw NativeStubFileError.changedFile }
+          digest.update(bufferPointer: UnsafeRawBufferPointer(start: scratch, count: count))
+          offset += count
         }
-        if count < 0 && errno == EINTR { continue }
-        guard count > 0 else { throw NativeStubFileError.changedFile }
-        bytes.count = count
-        digest.update(data: bytes)
-        offset += count
       }
       var after = stat()
       guard fstat(descriptor, &after) == 0, after.st_dev == before.st_dev,

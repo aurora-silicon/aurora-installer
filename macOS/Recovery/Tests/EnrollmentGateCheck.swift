@@ -198,8 +198,84 @@ import Foundation
     } catch FixtureFailure.selectionFailed {}
     precondition(events == ["bputil", "bless"])
 
+    // A failed retry after selecting this installation selects the previous
+    // startup volume again, whatever the retry's error was.
+    for (status, output) in [
+      (Int32(17), "pairing (17)"), (Int32(1), "Manifest verification failed"),
+    ] {
+      events = []
+      do {
+        try RecoveryBootPolicyAuthorization.run(
+          authorize: {
+            events.append("bputil")
+            if events.count == 1 {
+              throw RecoveryBootPolicyAuthorization.CommandFailure(
+                status: 17, output: "pairing (17)")
+            }
+            throw RecoveryBootPolicyAuthorization.CommandFailure(status: status, output: output)
+          },
+          isTargetDefault: { false },
+          selectTarget: { events.append("bless") },
+          restorePrevious: { events.append("restore") })
+        preconditionFailure("Failed retry was accepted")
+      } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed(let s, _) {
+        precondition(status == 17 && s == 17)
+      } catch let error as RecoveryBootPolicyAuthorization.CommandFailure {
+        precondition(status == 1 && error.status == 1)
+      }
+      precondition(events == ["bputil", "bless", "bputil", "restore"])
+    }
+
+    // The previous startup volume cannot be selected again: reported as such.
+    events = []
+    do {
+      try RecoveryBootPolicyAuthorization.run(
+        authorize: {
+          events.append("bputil")
+          throw RecoveryBootPolicyAuthorization.CommandFailure(status: 17, output: "pairing (17)")
+        },
+        isTargetDefault: { false },
+        selectTarget: { events.append("bless") },
+        restorePrevious: {
+          events.append("restore")
+          throw FixtureFailure.selectionFailed
+        })
+      preconditionFailure("Unrestored startup volume was accepted")
+    } catch RecoveryBootPolicyAuthorization.Failure.startupNotRestored(let status, _) {
+      precondition(status == 17)
+    }
+    precondition(events == ["bputil", "bless", "bputil", "restore"])
+
+    // Nothing to restore when the installation was already the default, or
+    // when the retry succeeds.
+    events = []
+    do {
+      try RecoveryBootPolicyAuthorization.run(
+        authorize: {
+          events.append("bputil")
+          throw RecoveryBootPolicyAuthorization.CommandFailure(status: 17, output: "pairing (17)")
+        },
+        isTargetDefault: { true },
+        selectTarget: { events.append("bless") },
+        restorePrevious: { events.append("restore") })
+      preconditionFailure("Persistent pairing error was accepted")
+    } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {}
+    precondition(events == ["bputil", "bputil"])
+    events = []
+    try RecoveryBootPolicyAuthorization.run(
+      authorize: {
+        events.append("bputil")
+        if events.count == 1 {
+          throw RecoveryBootPolicyAuthorization.CommandFailure(status: 17, output: "pairing (17)")
+        }
+      },
+      isTargetDefault: { false },
+      selectTarget: { events.append("bless") },
+      restorePrevious: { events.append("restore") })
+    precondition(events == ["bputil", "bless", "bputil"])
+
     print(
-      "PASS environment classifications; selection/readback/shutdown ordering; no shutdown on failed or changed selection; bputil pairing (17) single-retry recovery"
+      "PASS environment classifications; selection/readback/shutdown ordering; no shutdown on failed or changed selection; bputil pairing (17) single-retry recovery; previous startup volume restored after a failed retry"
     )
   }
 }

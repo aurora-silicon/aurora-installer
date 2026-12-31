@@ -12,6 +12,7 @@ One row: Aurora mark (32) + "Aurora Installer" (`mastheadTitle`) + channel label
 - Nothing overlays the title. The badge sits in the row.
 - At narrow widths only the trailing Mac or volume name truncates (middle truncation, full text in its help tag). Brand, channel and badge never truncate. Layout test: Developer badge + "Release Candidate" + a 40-character volume name at 800 wide.
 - The mark is `accessibilityHidden` (the title says "Aurora").
+- The Mac's glyph left of its name is one spec in both stages (`AuroraDesign.MachineGlyph`): SF Symbol `laptopcomputer` (MacBook), `macmini`, `macstudio` or `desktopcomputer`, 17 pt light, centred in a 30 x 30 box, 12 from the name. Never a drawn outline.
 - Distro names and maintenance mode names are not in the masthead; the page title carries them.
 - Stage 2 replaces the centred 60-pt "Aurora Linux" wordmark (`AuroraWordmark.swift`).
 
@@ -72,7 +73,7 @@ One sheet at a time. `sheetTitle` in `text` (never accent), one line of message,
 
 ## About panel and Legal window (both stages)
 
-About: a small fixed panel (`NSPanel`, 360 wide; a SwiftUI `Window` scene in Stage 1): mark 96 · "Aurora Installer" (`sheetTitle`) · "Version 0.1.0" with "Build 2611301059" in `caption` secondary and selectable, both read from the bundle's Info.plist · one line: "Installs Linux on your Apple silicon Mac." · links: Website · GitHub · Legal and Trademarks. The mark hosts the canary egg. It is a custom panel because the standard About panel cannot host the egg and its credits box is where today's crammed legal text came from.
+About: a small fixed panel (`NSPanel`, 360 wide; a SwiftUI `Window` scene in Stage 1): mark 96 · "Aurora Installer" (`sheetTitle`) · "Version 0.2.0" with "Build 2611301059" in `caption` secondary and selectable, both read from the bundle's Info.plist · one line: "Installs Linux on your Apple silicon Mac." · links: Website · GitHub · Legal and Trademarks. The mark hosts the canary egg. It is a custom panel because the standard About panel cannot host the egg and its credits box is where today's crammed legal text came from.
 
 Links in Recovery: try `NSWorkspace.open`; if it returns false, show the URL as selectable text in place.
 

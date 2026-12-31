@@ -4,6 +4,7 @@
 with synthetic APFS containers). The loop-device run with a real btrfs root
 is tools/whole-disk/image-test.sh."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -13,8 +14,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -37,6 +40,59 @@ class Slice:
         with open(self.path, "rb") as f:
             f.seek(self.start + off)
             return f.read(n)
+
+
+class ProductName(unittest.TestCase):
+    def test_product_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(wd.product_name(d), "Aurora")
+            for text, name in [("Omarchy\n", "Omarchy"), ("", "Aurora"), ("a\nb", "Aurora"),
+                               ("$(reboot)", "Aurora"), ("x" * 40, "Aurora")]:
+                with open(os.path.join(d, "product"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                with self.subTest(text=text):
+                    self.assertEqual(wd.product_name(d), name)
+
+    def test_messages_use_the_product_name(self):
+        group = "326D29E1-E8AC-4D6E-BD52-753C93AE5386"
+        source = os.path.join(HERE, "..", "tools", "whole-disk", "aurora_whole_disk.py")
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(source, d)
+            with open(os.path.join(d, "product"), "w", encoding="utf-8") as f:
+                f.write("Omarchy\n")
+            code = ("import aurora_whole_disk as wd, sys\n"
+                    f"print(wd.owner_problem(False, None, {group!r})['problem'])\n"
+                    f"print(wd.owner_problem(True, None, {group!r})['problem'])\n"
+                    "print(wd.OWNER_PHASES['creating'])\n"
+                    "print(wd.CLAIM_NAME)\n")
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+                [d, os.path.join(HERE, "..", "asahi_firmware")]))
+            out = subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                                 capture_output=True, text=True).stdout
+        self.assertIn("no Omarchy Recovery", out)
+        self.assertIn("Omarchy Installer → Utilities → Create Recovery Account…", out)
+        self.assertIn("Open Omarchy Installer", out)
+        # The partition name on disk is not a message: it never changes.
+        self.assertEqual(out.splitlines()[-1], "Aurora (from macOS)")
+        self.assertEqual(out.replace("Aurora (from macOS)", "").count("Aurora"), 0)
+
+
+class StartupMarkers(unittest.TestCase):
+    def test_synthetic_apfs_marker_absent_present_and_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = os.path.join(directory, "container.img")
+            for marked in (False, True):
+                with open(image, "wb") as f:
+                    f.write(fx.container(fx.MAC_VOLUMES, startup_marker=marked))
+                vols = wd.container_info(image)
+                self.assertEqual(wd.looks_like_macos(vols), not marked)
+                self.assertIsNone(wd.macos_problem(vols))
+            # Damage the fs tree without touching the container or volume roles.
+            with open(image, "r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                f.write(b"\x01")
+            with self.assertRaisesRegex(wd.apfs_ro.ApfsError, "bad checksum"):
+                wd.container_info(image)
 
 
 @unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
@@ -98,20 +154,32 @@ class WholeDiskImage(unittest.TestCase):
         wd.container_info = self.inspect
         try:
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch.object(wd, "check_removal_space") as space:
                 rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": None,
                                                          "phase": None,
                                                          "problem": "no recovery account"})
+            space.assert_not_called()
             self.assertEqual(rc, 3)
             self.assertIn("macOS can't be removed yet: no recovery account", out.getvalue())
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch.object(wd, "check_removal_space") as space:
                 rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": "owner",
                                                          "phase": "finalized", "problem": None})
+            space.assert_called_once()
             self.assertEqual(rc, 0)
             self.assertIn("'/Volumes/Aurora/aura' remove-macos --dry-run", out.getvalue())
             self.assertIn("Owner for future startup changes: owner", out.getvalue())
             self.assertIn("Utilities → Remove macOS…", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(
+                    wd, "check_removal_space", side_effect=wd.Refusal("no copy space")):
+                rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": "owner",
+                                                              "phase": "finalized", "problem": None})
+            self.assertEqual(rc, 3)
+            self.assertIn("Keep macOS", out.getvalue())
+            self.assertIn("no copy space", out.getvalue())
+            self.assertNotIn("remove-macos", out.getvalue())
+            self.assertNotIn("Utilities →", out.getvalue())
         finally:
             wd.container_info = orig
 
@@ -159,10 +227,20 @@ class WholeDiskImage(unittest.TestCase):
                               "still on the disk"),
                              ({"installationStoreUUID": self.byname["root"]["uuid"]},
                               "another startup container"),
-                             ({"freeOffset": self.byname["stub"]["start"]}, "no longer free")]:
+                             ({"freeOffset": self.byname["stub"]["start"]}, "extents"),
+                             ({"freeSize": record["freeSize"] - 4096,
+                               "removedSize": record["removedSize"] - 4096}, "no longer free")]:
             with self.subTest(change=change):
                 with self.assertRaisesRegex(wd.Refusal, text):
                     wd.claim_plan(gpt, chosen, dict(record, **change), self.inspect)
+
+    def append_claim(self, start, size):
+        sector = self.gpt["sector"]
+        spec = (f"start={start // sector}, size={size // sector}, type={wd.LINUX}, "
+                f"name=\"{wd.CLAIM_NAME}\"\n")
+        subprocess.run(["sfdisk", "--quiet", "--append", self.img], input=spec, text=True,
+                       check=True)
+        self.gpt = wd.read_gpt(self.img)
 
     def test_claim_resumes_after_partition_added(self):
         """A claim that stopped after sfdisk --append finishes on the same
@@ -172,11 +250,7 @@ class WholeDiskImage(unittest.TestCase):
         gpt = wd.read_gpt(self.img)
         self.gpt = gpt
         _, start, size, _ = wd.claim_plan(gpt, chosen, record, self.inspect)
-        spec = (f"start={start // 512}, size={size // 512}, type={wd.LINUX}, "
-                f"name=\"{wd.CLAIM_NAME}\"\n")
-        subprocess.run(["sfdisk", "--quiet", "--append", self.img], input=spec, text=True,
-                       check=True)
-        self.gpt = wd.read_gpt(self.img)
+        self.append_claim(start, size)
         _, _, _, resume = wd.claim_plan(self.gpt, chosen, record, self.inspect)
         self.assertEqual((resume["start"], resume["size"]), (start, size))
         other = json.loads(json.dumps(self.gpt))
@@ -186,18 +260,36 @@ class WholeDiskImage(unittest.TestCase):
         with self.assertRaisesRegex(wd.Refusal, "no longer free"):
             wd.claim_plan(other, chosen, record, self.inspect)
 
+    def test_interrupted_claim_must_match_the_whole_gap(self):
+        chosen = wd.read_chosen(self.chosen)
+        record = self.remove_macos()
+        size = record["freeSize"] - MIB
+        self.append_claim(record["freeOffset"], size)
+        with self.assertRaisesRegex(wd.Refusal, "no longer free"):
+            wd.claim_plan(self.gpt, chosen, record, self.inspect)
+        # Even if the record agrees with the short partition, removing it
+        # from the layout reveals a larger gap between the kept partitions.
+        short = dict(record, freeSize=size, removedSize=size)
+        with self.assertRaisesRegex(wd.Refusal, "no longer free"):
+            wd.claim_plan(self.gpt, chosen, short, self.inspect)
+
     def test_malformed_records_refuse(self):
         chosen = wd.read_chosen(self.chosen)
         record = self.remove_macos()
         gpt = wd.read_gpt(self.img)
         self.gpt = gpt
-        for key in ("espUUID", "freeOffset", "installationStoreUUID", "removedPartitionUUID"):
+        for key in ("espUUID", "freeOffset", "freeSize", "installationStoreUUID",
+                    "removedPartitionUUID", "removedContainerUUID", "removedOffset", "removedSize"):
             with self.subTest(missing=key):
                 broken = {k: v for k, v in record.items() if k != key}
                 with self.assertRaisesRegex(wd.Refusal, "incomplete"):
                     wd.claim_plan(gpt, chosen, broken, self.inspect)
-        with self.assertRaisesRegex(wd.Refusal, "incomplete"):
-            wd.claim_plan(gpt, chosen, dict(record, freeSize="lots"), self.inspect)
+        for change in ({"schema": True}, {"freeSize": "lots"}, {"freeSize": str(record["freeSize"])},
+                       {"freeSize": record["freeSize"] + 0.75}, {"freeSize": 1 << 80},
+                       {"removedOffset": True}, {"removedOffset": record["freeOffset"] - 512},
+                       {"removedSize": 0}, {"removedSize": record["freeSize"] - 1}):
+            with self.subTest(change=change), self.assertRaises(wd.Refusal):
+                wd.claim_plan(gpt, chosen, dict(record, **change), self.inspect)
         with self.assertRaisesRegex(wd.Refusal, "not one this tool knows"):
             wd.claim_plan(gpt, chosen, ["schema", 1], self.inspect)
         bad = os.path.join(self.dir, "removed.json")
@@ -244,7 +336,10 @@ class WholeDiskImage(unittest.TestCase):
                             ("prepared", "Startup Disk"), ("awaiting-ownership", "Startup Disk"),
                             ("odd", "unknown state")]:
             with self.subTest(phase=phase):
-                self.assertIn(text, wd.owner_problem(True, pointer(phase), group)["problem"])
+                problem = wd.owner_problem(True, pointer(phase), group)["problem"]
+                self.assertIn(text, problem)
+                if phase in ("allocating", "creating", "prepared", "awaiting-ownership"):
+                    self.assertIn("finish-recovery-account", problem)
         other = pointer("finalized", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")
         self.assertIn("another installation", wd.owner_problem(True, other, group)["problem"])
         self.assertIn("unreadable", wd.owner_problem(True, b"{oops", group)["problem"])
@@ -252,6 +347,162 @@ class WholeDiskImage(unittest.TestCase):
         self.assertIn("no recovery account", wd.owner_problem(True, None, group)["problem"])
         self.assertIn("no Aurora Recovery", wd.owner_problem(False, pointer("finalized"),
                                                              group)["problem"])
+        self.assertIn("still marked as installing",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=False)["problem"])
+        self.assertIn("Preboot recovery metadata is incomplete",
+                      wd.owner_problem(True, pointer("finalized"), group,
+                                       promoted=True,
+                                       preboot_missing=["CryptoUserInfo.plist"])["problem"])
+        self.assertIsNone(
+            wd.owner_problem(True, pointer("finalized"), group,
+                             promoted=True, preboot_missing=[])["problem"])
+
+    def test_aurora_stub_with_update_volume_not_misclassified_as_macos(self):
+        chosen = wd.read_chosen(self.chosen)
+        slot_group = "78A69912-55FA-4775-B4CF-8F1F27E04585"
+        slot_vols = [
+            {"name": "Aurora 27.2 - Data", "role": 0x40, "group": slot_group,
+             "encrypted": True, "aurora_stub": False},
+            {"name": "Aurora 27.2", "role": 0x1, "group": slot_group,
+             "encrypted": False, "aurora_stub": True},
+            {"name": "Preboot", "role": 0x10, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Recovery", "role": 0x4, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+            {"name": "Update", "role": 0xC0, "group": "0" * 32,
+             "encrypted": False, "aurora_stub": False},
+        ]
+        gpt = json.loads(json.dumps(self.gpt))
+        for p in gpt["parts"]:
+            if p["name"] == "boot":
+                p["type"] = wd.APFS
+        boot_node = next(p["node"] for p in gpt["parts"] if p["name"] == "boot")
+        layout = wd.classify(
+            gpt, chosen,
+            lambda n: slot_vols if n == boot_node else self.inspect(n))
+        self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
+        self.assertEqual([o["node"] for o in layout["others"]], [boot_node])
+
+    def test_only_an_absent_startup_marker_allows_macos_classification(self):
+        chosen = wd.read_chosen(self.chosen)
+        volumes = [types.SimpleNamespace(**v) for v in self.inspect(self.byname["macos"]["node"])]
+        system = next(v for v in volumes if v.role == wd.apfs_ro.ROLE_SYSTEM)
+        system.incompat = 0
+        system.resolve = wd.apfs_ro.Volume.resolve.__get__(system)
+        system.children = mock.Mock(return_value={})
+
+        def inspect(node):
+            if node != self.byname["macos"]["node"]:
+                return self.inspect(node)
+            with mock.patch.object(wd.apfs_ro, "Container") as reader:
+                reader.return_value.volumes.return_value = volumes
+                return wd.container_info(self.img)
+
+        layout = wd.classify(self.gpt, chosen, inspect)
+        self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
+        system.children.return_value = {"Finish Installation.app": (44, 4)}
+        self.assertIsNone(wd.classify(self.gpt, chosen, inspect)["macos"])
+        system.children.return_value = {"Aurora": (42, 10)}  # link in a marker path
+        with self.assertRaisesRegex(wd.Refusal, "not a directory"):
+            wd.classify(self.gpt, chosen, inspect)
+        for error in (OSError("I/O error"), wd.apfs_ro.ApfsError("bad tree"), KeyError("entry")):
+            with self.subTest(error=error):
+                system.children.side_effect = error
+                with self.assertRaisesRegex(wd.Refusal, "couldn't be read"):
+                    wd.classify(self.gpt, chosen, inspect)
+
+    def test_owner_state_checks_promotion_and_preboot_plists(self):
+        import plistlib
+        from unittest import mock
+
+        group = wd.norm(fx.STUB_GROUP)
+        uid = "99999999-1111-4222-8333-444444444444"
+        pointer = json.dumps({
+            "username": "aurora-owner",
+            "generatedUID": uid,
+            "phase": "finalized",
+            "target": {"groupUUID": group},
+        }).encode()
+        sys_files = {
+            "/Aurora/Recovery/State/installation.json": b'{"status":"installed"}',
+            "/Aurora/Recovery/account-target.json": pointer,
+            "/aura": b"bin",
+            "/System/Library/CoreServices/SystemVersion.plist": b"<plist/>",
+        }
+        preboot_files = {
+            f"/{group}/var/db/AdminUserRecoveryInfo.plist": plistlib.dumps(
+                {"aurora-owner": {"GeneratedUID": uid}}),
+            f"/{group}/var/db/AllUsersInfo.plist": plistlib.dumps([{"GeneratedUID": uid}]),
+            f"/{group}/var/db/CryptoUserInfo.plist": plistlib.dumps({uid: {"UserName": "aurora-owner"}}),
+            f"/{group}/var/db/secureaccesstoken.plist": plistlib.dumps({"SecureAccessToken": b"tok"}),
+        }
+
+        class FakeVol:
+            def __init__(self, files):
+                self._files = files
+
+            def resolve(self, path):
+                if path not in self._files:
+                    raise wd.apfs_ro.ApfsPathNotFound(path)
+                return (path, 0)
+
+            def read_file(self, ino):
+                return self._files[ino]
+
+        class FakeContainer:
+            def __init__(self, s_files, p_files):
+                self._s, self._p = FakeVol(s_files), FakeVol(p_files)
+
+            def volume(self, role=None):
+                if role == wd.apfs_ro.ROLE_SYSTEM:
+                    return self._s
+                if role == wd.ROLE_PREBOOT:
+                    return self._p
+                raise KeyError(role)
+
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, preboot_files)):
+            self.assertIsNone(wd.owner_state("/dev/null", group)["problem"])
+
+        for marker in ("/.IAPhysicalMedia", "/System/Library/CoreServices/SystemVersion-disabled.plist"):
+            with self.subTest(marker=marker):
+                container = FakeContainer(sys_files, preboot_files)
+                resolve = container._s.resolve
+
+                def unreliable_lookup(path):
+                    if path == marker:
+                        raise OSError("I/O error")
+                    return resolve(path)
+
+                with mock.patch.object(wd.apfs_ro, "Container", return_value=container):
+                    container._s.resolve = unreliable_lookup
+                    self.assertIn("unreadable", wd.owner_state("/dev/null", group)["problem"])
+
+        for key in ("generatedUID", "phase", "username", "target"):
+            with self.subTest(key=key):
+                invalid = json.loads(pointer)
+                invalid[key] = ["unexpected"]
+                files = dict(sys_files)
+                files["/Aurora/Recovery/account-target.json"] = json.dumps(invalid).encode()
+                with mock.patch.object(wd.apfs_ro, "Container",
+                                       return_value=FakeContainer(files, preboot_files)):
+                    self.assertIsNotNone(wd.owner_state("/dev/null", group)["problem"])
+
+        installing = dict(sys_files)
+        installing["/.IAPhysicalMedia"] = b"<plist/>"
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(installing, preboot_files)):
+            self.assertIn("still marked as installing",
+                          wd.owner_state("/dev/null", group)["problem"])
+
+        missing_token = dict(preboot_files)
+        del missing_token[f"/{group}/var/db/secureaccesstoken.plist"]
+        with mock.patch.object(wd.apfs_ro, "Container",
+                               return_value=FakeContainer(sys_files, missing_token)):
+            prob = wd.owner_state("/dev/null", group)["problem"]
+            self.assertIn("Preboot recovery metadata is incomplete", prob)
+            self.assertIn("secureaccesstoken.plist", prob)
 
     def test_no_macos_and_two_macos(self):
         chosen = wd.read_chosen(self.chosen)
@@ -286,6 +537,33 @@ class WholeDiskImage(unittest.TestCase):
         with self.assertRaisesRegex(wd.Refusal, "EFI partition isn't on this disk"):
             wd.classify(self.gpt, other, self.inspect)
 
+    def test_chosen_aurora_names_first(self):
+        # setUp writes the legacy asahi, names (LEGACY-ASAHI(2027-02-28)); aurora, ones win.
+        legacy = wd.read_chosen(self.chosen)
+        self.assertEqual((legacy["os_fw"], legacy["system_fw"], legacy["iboot1"]),
+                         ("13.5", "26.6.2", "mBoot-18000.161.10"))
+        for k, v in {"aurora,efi-system-partition": U["esp"], "aurora,os-fw-version": "27.2",
+                     "aurora,system-fw-version": "27.2.1", "aurora,iboot1-version": "iBoot-2"}.items():
+            with open(os.path.join(self.chosen, k), "wb") as f:
+                f.write(v.encode() + b"\0")
+        new = wd.read_chosen(self.chosen)
+        self.assertEqual((new["esp"], new["os_fw"], new["system_fw"], new["iboot1"]),
+                         (wd.norm(U["esp"]), "27.2", "27.2.1", "iBoot-2"))
+        for k in ("efi-system-partition", "os-fw-version", "system-fw-version", "iboot1-version"):
+            os.unlink(os.path.join(self.chosen, "asahi," + k))
+        self.assertEqual(wd.read_chosen(self.chosen), new)
+
+    def test_chosen_degenerate_aurora_falls_back_to_legacy(self):
+        # Empty, leading-NUL, whitespace, non-ASCII, or malformed aurora,* must not mask valid asahi,*.
+        for bad_esp in (b"", b"\0", b"  \n\0", b"\0" + U["esp"].encode(), b"not-a-uuid\0", b"\xff\xfe\0"):
+            with open(os.path.join(self.chosen, "aurora,efi-system-partition"), "wb") as f:
+                f.write(bad_esp)
+            with open(os.path.join(self.chosen, "aurora,os-fw-version"), "wb") as f:
+                f.write(b"\0ignored")
+            got = wd.read_chosen(self.chosen)
+            self.assertEqual(got["esp"], wd.norm(self.byname["esp"]["uuid"]))
+            self.assertEqual(got["os_fw"], "13.5")
+
     def test_chosen_required(self):
         with self.assertRaisesRegex(wd.Refusal, "device tree"):
             wd.read_chosen(os.path.join(self.dir, "none"))
@@ -315,6 +593,8 @@ class V2Planner(unittest.TestCase):
             at += mib
         self.chosen = {"esp": wd.norm(U["esp"]), "group": wd.norm(fx.STUB_GROUP)}
         self.record = {"schema": 1, "phase": "removed", "removedPartitionUUID": U["macos"],
+                       "removedContainerUUID": "22222222-2222-4222-8222-222222222222",
+                       "removedOffset": 513 * MIB, "removedSize": 6144 * MIB,
                        "freeOffset": 513 * MIB, "freeSize": 6144 * MIB,
                        "installationStoreUUID": U["stub"], "espUUID": U["esp"]}
 
@@ -325,7 +605,8 @@ class V2Planner(unittest.TestCase):
                           "type": TYPE[name].upper(), "uuid": wd.norm(U[name]),
                           "name": wd.CLAIM_NAME if name == "new" else name, "attrs": ""})
         parts.sort(key=lambda p: p["start"])
-        return {"disk": "/dev/d", "sector": 4096, "first": MIB, "last": 15 << 30, "parts": parts}
+        last = max(15 << 30, parts[-1]["start"] + parts[-1]["size"])
+        return {"disk": "/dev/d", "sector": 4096, "first": MIB, "last": last, "parts": parts}
 
     def inspect(self, node):
         vols = {"/dev/d1": fx.ISC_VOLUMES, "/dev/d3": fx.STUB_VOLUMES, "/dev/d7": fx.RECOVERY_VOLUMES}
@@ -334,6 +615,56 @@ class V2Planner(unittest.TestCase):
 
     def stage(self, rows=None, v2=None, devs=("/dev/d6",), record=None):
         return wd.v2_stage(self.gpt(rows), self.chosen, record or self.record, v2, devs, self.inspect)
+
+    def test_encrypted_capacity_before_removal(self):
+        rows = dict(self.rows, macos=(513, 6144), root=(9217, 8192), recovery=(17409, 1024))
+        gpt = self.gpt(rows)
+        original = json.dumps(gpt)
+        layout = {"macos": gpt["parts"][1], "own": gpt["parts"][2], "others": []}
+        crypt = dict(node="/dev/dm-9", part="/dev/d6", offset=16 * MIB, length=(8192 - 16) * MIB)
+        limit = (6144 - 16 - 1024) * MIB
+        fs = dict(path=crypt["node"], size=crypt["length"], used=limit, devid="3")
+        minimum = subprocess.CompletedProcess([], 0, "4294967296 bytes (4.00GiB)\n", "")
+        with mock.patch.object(wd, "run", side_effect=AssertionError("unexpected command")), \
+                mock.patch.object(wd.subprocess, "run", return_value=minimum) as inspect, \
+                mock.patch.object(wd, "root_crypt", return_value=crypt), \
+                mock.patch.object(wd, "root_devices", return_value=[crypt["part"]]), \
+                mock.patch.object(wd, "stale_parts", return_value=[]) as stale, \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            self.assertEqual(inspect.call_args.args[0],
+                             ["btrfs", "inspect-internal", "min-dev-size", "--id", "3", "/fixture"])
+            self.assertIn("cannot be copied in full", out.getvalue())
+            self.assertIn(f"shrink btrfs to {(6144 - 16) * MIB:,} bytes", out.getvalue())
+            self.assertIn(f"{limit:,} bytes", out.getvalue())
+            fs["used"] += 1
+            inspect.reset_mock()
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds this by 1 byte") as refused:
+                wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            self.assertIn("occupied physical space could not be confirmed", str(refused.exception))
+            self.assertIn("minimum device size is 4,294,967,296 bytes", str(refused.exception))
+            self.assertEqual([c.args[0] for c in inspect.call_args_list], [
+                ["btrfs", "--format", "json", "filesystem", "df", "--raw", "/fixture"],
+                ["btrfs", "inspect-internal", "min-dev-size", "--id", "3", "/fixture"]])
+            stale.return_value = ["/dev/d6"]
+            with self.assertRaisesRegex(wd.Refusal, "kernel partition geometry"):
+                wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            with self.assertRaisesRegex(wd.Refusal, "directly after"):
+                wd.check_removal_space(gpt, self.chosen, dict(layout, macos=layout["own"]), "/fixture")
+
+            # The original fixture fits in full and needs no shrink estimate.
+            stale.return_value = []
+            direct = self.gpt(dict(self.rows, macos=(513, 6144)))
+            crypt["length"] = (4096 - 16) * MIB
+            fs.update(size=crypt["length"], used=2 << 30)
+            inspect.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()) as summary:
+                wd.check_removal_space(direct, self.chosen, layout, "/fixture")
+            self.assertNotIn("cannot be copied", summary.getvalue())
+            self.assertNotIn("shrink btrfs", summary.getvalue())
+            inspect.assert_not_called()
+        self.assertEqual(original, json.dumps(gpt))
 
     def test_plan_packs_partitions_after_isc(self):
         st = self.stage()
@@ -407,6 +738,10 @@ class V2Planner(unittest.TestCase):
         with self.assertRaisesRegex(wd.Refusal, "no claim record"):
             self.stage(rows)
         bad = json.loads(json.dumps(v2))
+        bad["v2"]["moves"]["stub"]["from"] += MIB
+        with self.assertRaisesRegex(wd.Refusal, "recorded free extent"):
+            self.stage(rows, bad)
+        bad = json.loads(json.dumps(v2))
         bad["v2"]["moves"]["esp"]["from"] += MIB
         with self.assertRaisesRegex(wd.Refusal, "EFI partition isn't where claimed.json says"):
             self.stage(rows, bad)
@@ -420,10 +755,12 @@ class V2Planner(unittest.TestCase):
     def test_refusals_before_anything_moves(self):
         cases = [
             # The hole after the stub, not before it, with no claim that moved it.
-            (dict(self.rows, stub=(513, 1024)), {"freeOffset": 1537 * MIB, "freeSize": 6144 * MIB},
+            (dict(self.rows, stub=(513, 1024)), {"freeOffset": 1537 * MIB, "removedOffset": 1537 * MIB},
              ("/dev/d6",), "no claim record"),
             # Recovery's record names other space than the hole before the stub.
-            (self.rows, {"freeOffset": 9217 * MIB}, ("/dev/d6",),
+            (self.rows, {"freeOffset": 1025 * MIB, "removedOffset": 1025 * MIB}, ("/dev/d6",),
+             "directly before the startup container"),
+            (self.rows, {"freeSize": 6143 * MIB, "removedSize": 6143 * MIB}, ("/dev/d6",),
              "directly before the startup container"),
             # Another partition between /boot and root.
             (dict(self.rows, swap=(9217, 1024), root=(10241, 3072)), {}, ("/dev/d6",),
@@ -443,7 +780,7 @@ class V2Planner(unittest.TestCase):
     def test_stub_bigger_than_hole_refuses(self):
         rows = {"isc": (1, 512), "stub": (1537, 2048), "esp": (3585, 512), "boot": (4097, 1024),
                 "root": (5121, 4096), "recovery": (9217, 1024)}
-        record = dict(self.record, freeSize=1024 * MIB)
+        record = dict(self.record, freeSize=1024 * MIB, removedSize=1024 * MIB)
         with self.assertRaisesRegex(wd.Refusal, "overlap"):
             self.stage(rows, None, ("/dev/d6",), record)
 
@@ -454,7 +791,8 @@ class V2Planner(unittest.TestCase):
         rows = {"isc": (6, 128000), "stub": (44100394, 610304), "esp": (44710698, 128000),
                 "boot": (44838698, 262144), "root": (45100842, 14867712),
                 "recovery": (59968630, 1310709)}
-        record = dict(self.record, freeOffset=128006 * s, freeSize=(44100394 - 128006) * s)
+        record = dict(self.record, freeOffset=128006 * s, freeSize=(44100394 - 128006) * s,
+                      removedOffset=128006 * s, removedSize=(44100394 - 128006) * s)
         gpt = self.gpt(rows, unit=s)
         st = wd.v2_stage(gpt, self.chosen, record, None, ("/dev/d6",), self.inspect)
         moves = st["plan"]["moves"]
@@ -486,7 +824,13 @@ class V2Planner(unittest.TestCase):
         plan, v2, states = self.walk()
         self.assertTrue(wd.move_gate(self.gpt(states[0][0]), self.chosen))
         self.assertTrue(wd.move_gate(self.gpt(states[1][0]), self.chosen))
-        self.assertFalse(wd.move_gate(self.gpt(states[2][0]), self.chosen))
+        # All three moved, the space now before the root: an encrypted root
+        # is moved by `move` as well.
+        self.assertTrue(wd.move_gate(self.gpt(states[2][0]), self.chosen))
+        moved = dict(states[2][0])
+        moved["root"] = (states[2][0]["boot"][0] + states[2][0]["boot"][1],
+                         sum(states[2][0]["root"]) - sum(states[2][0]["boot"]))
+        self.assertFalse(wd.move_gate(self.gpt(moved), self.chosen))
         with_macos = dict(self.rows, macos=(513, 6144))
         self.assertFalse(wd.move_gate(self.gpt(with_macos), self.chosen))
 
@@ -496,21 +840,1368 @@ ATTRS = {"isc": 0x1000000000000021, "stub": 0x20, "recovery": 0x8000000000000004
 
 
 @unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
+class Initramfs(unittest.TestCase):
+    def setUp(self):
+        fixture = V2Planner()
+        fixture.setUp()
+        self.fixture = fixture
+        self.gpt = fixture.gpt()
+        self.root = dict(self.gpt["parts"][-2])
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = os.path.join(self.temp.name, wd.RECORD)
+        self.done = os.path.join(self.temp.name, wd.DONE)
+        self.record = dict(fixture.record, boot_mode="single_boot", one_shot_initramfs=True)
+        wd.write_atomic(self.path, self.record)
+        self.argv = ["initramfs", "--yes", "--disk", "/dev/d", "--esp-part", "/dev/d4",
+                     "--root-part", "/dev/d6"]
+        self.edits = []
+        self.copies = []
+
+        @contextlib.contextmanager
+        def esp_mount(node, *args, **kwargs):
+            self.assertEqual(node, "/dev/d4")
+            yield self.temp.name
+
+        def edit(disk, gpt, ops, before_store=None):
+            if before_store is not None:
+                before_store()
+            rows = {p["uuid"]: dict(p) for p in gpt["parts"]}
+            for op, uid, offset in ops:
+                if op == "move":
+                    rows[uid]["start"] = offset
+                elif op == "extend":
+                    rows[uid]["size"] = offset - rows[uid]["start"]
+            self.edits.append(ops)
+            self.gpt = dict(gpt, parts=sorted(rows.values(), key=lambda p: p["start"]))
+            return self.gpt
+
+        def direct(node, write=False):
+            def copy(src, dst, size, progress=False):
+                self.assertEqual(node, "/dev/d")
+                self.assertTrue(write)
+                self.copies.append((src, dst, size))
+                return "verified"
+
+            return types.SimpleNamespace(copy=copy, sha256=lambda off, size: "verified",
+                                         close=lambda: None)
+
+        patches = mock.patch.multiple(
+            wd, read_chosen=lambda path: fixture.chosen, read_gpt=lambda disk: self.gpt,
+            RUN_DIR=os.path.join(self.temp.name, "run"),
+            container_info=fixture.inspect, esp_mounted=esp_mount,
+            disk_locked=lambda disk: contextlib.nullcontext(),
+            exclusive=lambda *args: contextlib.nullcontext(), gpt_edit=edit, Direct=direct,
+            kernel_parts=lambda disk: {wd.partnum(p["node"]): (p["start"], p["size"])
+                                       for p in self.gpt["parts"]},
+            kernel_sync=mock.DEFAULT, initramfs_filesystem=lambda node: "ext4",
+            initramfs_grow=mock.DEFAULT, require_enabled=lambda: None)
+        self.mocks = patches.start()
+        self.addCleanup(patches.stop)
+
+    def run_initramfs(self, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = wd.main(self.argv + list(flags))
+        return rc, out.getvalue()
+
+    def test_boot_mode_and_boolean_gate(self):
+        for record in (dict(self.record, boot_mode="dual_boot"),
+                       dict(self.record, one_shot_initramfs=False),
+                       dict(self.record, one_shot_initramfs=1), {}):
+            with self.subTest(record=record):
+                wd.write_atomic(self.path, record)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+                self.assertIn("skipping", message)
+                self.assertEqual(wd.read_record(self.path), record)
+        self.assertFalse(os.path.exists(self.done))
+        self.assertEqual(self.edits, [])
+
+    def test_stale_geometry_is_only_fatal_with_pending_initramfs_migration(self):
+        stale = wd.StaleGeometry("test stale ESP")
+        with mock.patch.object(wd, "require_geometry", side_effect=stale) as geometry:
+            for record in (None, dict(self.record, boot_mode="dual_boot"),
+                           dict(self.record, migrationBackend="userland")):
+                if record is None:
+                    os.unlink(self.path)
+                else:
+                    wd.write_atomic(self.path, record)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+            geometry.assert_not_called()
+            wd.write_atomic(self.path, self.record)
+            rc, message = self.run_initramfs()
+            self.assertEqual(rc, 3, message)
+            geometry.assert_called_once_with("/dev/d", self.gpt["parts"][0])
+        self.assertEqual(self.edits, [])
+
+    def test_userland_fallback_counts_distinct_boots_and_stays_selected(self):
+        def fallback(done=None, dry_run=False):
+            record = wd.read_record(self.path)
+            return wd.single_boot_userland(record, done, self.path, self.temp.name, dry_run)
+
+        attempted = os.path.join(self.temp.name, wd.INITRAMFS_ATTEMPTED)
+        with open(attempted, "w"):
+            pass
+        self.assertFalse(fallback())
+        os.unlink(attempted)
+        self.assertFalse(fallback(dry_run=True))
+        self.assertFalse(fallback({"layout": "initramfs"}))
+        self.assertEqual(wd.read_record(self.path), self.record)
+        self.assertFalse(fallback())
+        self.assertFalse(fallback())
+        record = wd.read_record(self.path)
+        self.assertEqual(record["missedInitramfsBoots"], 1)
+        wd.write_atomic(self.path, dict(record, lastMissedInitramfsBoot="previous-boot"))
+        self.assertTrue(fallback())
+        self.assertEqual(wd.read_record(self.path)["missedInitramfsBoots"], 2)
+        with open(attempted, "w"):
+            pass
+        self.assertTrue(fallback())
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("handed off to userland", message)
+        self.assertEqual(self.edits, [])
+
+    def test_luks_growth_is_pending_until_mounted_root_is_grown(self):
+        with mock.patch.object(wd, "initramfs_filesystem", return_value="crypto_LUKS"):
+            with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                    self.fail_at(point, "initramfs-claimed"))):
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 2, message)
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        pending = os.path.join(self.temp.name, wd.LUKS_GROW)
+        self.assertFalse(os.path.exists(self.path))
+        part = self.gpt["parts"][-2]
+        self.assertEqual(wd.read_record(pending), {"rootUUID": part["uuid"]})
+        argv = ["--disk", "/dev/d", "--esp", self.temp.name,
+                "claim", "--grow-luks", "--yes"]
+        offset = 16 * MIB
+        room = part["size"] - offset
+        crypt = dict(part=part["node"], node="/dev/dm-0", name="cryptroot",
+                     offset=offset, length=room - MIB)
+        run = mock.Mock(return_value="btrfs\n")
+        with (mock.patch.object(wd, "run", run),
+              mock.patch.object(wd, "root_crypt", return_value=dict(crypt, part="/dev/wrong")),
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(wd.main(argv), 2, err.getvalue())
+            self.assertIn("not on the migrated partition", err.getvalue())
+        self.assertTrue(os.path.exists(pending))
+        run.reset_mock()
+        with (mock.patch.object(wd, "run", run),
+              mock.patch.object(wd, "root_crypt", return_value=crypt),
+              mock.patch.object(wd, "crypt_mapping", return_value=dict(crypt, length=room)),
+              mock.patch.object(wd, "btrfs_devs", return_value=[{"size": room}]),
+              mock.patch.object(wd.os, "sync"), contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(wd.main(argv), 0, out.getvalue())
+            self.assertFalse(os.path.exists(pending))
+            self.assertEqual(wd.main(argv), 0, out.getvalue())
+        self.assertEqual(run.call_args_list, [
+            mock.call(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", "/"]),
+            mock.call(["cryptsetup", "resize", "cryptroot"]),
+            mock.call(["btrfs", "filesystem", "resize", "max", "/"]),
+        ])
+
+    def test_single_boot_moves_extends_and_clears_marker_once(self):
+        rc, message = self.run_initramfs("--dry-run")
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(self.edits, [])
+        self.assertFalse(os.path.exists(self.done))
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(self.copies, [(6657 * MIB, 513 * MIB, 1024 * MIB),
+                                       (7681 * MIB, 1537 * MIB, 512 * MIB),
+                                       (8193 * MIB, 2049 * MIB, 1024 * MIB),
+                                       (9217 * MIB, 3073 * MIB, 4096 * MIB)])
+        root = self.gpt["parts"][-2]
+        end = self.root["start"] + self.root["size"]
+        self.assertEqual(root, dict(self.root, start=3073 * MIB, size=end - 3073 * MIB))
+        self.assertEqual(self.edits[-1], [("move", root["uuid"], 3073 * MIB),
+                                          ("extend", root["uuid"], end)])
+        self.assertEqual(self.mocks["kernel_sync"].call_count, 4)
+        self.mocks["initramfs_grow"].assert_called_once_with(root["node"], "ext4", wd.RUN_DIR)
+        self.assertEqual(wd.read_record(self.done)["claimedPartitionUUID"], root["uuid"])
+        self.assertFalse(os.path.exists(self.path))
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("No removal record", message)
+        self.assertEqual(len(self.edits), 4)
+
+    def test_post_switch_root_checksum_mismatch_returns_four(self):
+        direct = wd.Direct
+
+        def mismatching_root(node, write=False):
+            dev = direct(node, write)
+            if node == self.root["node"]:
+                dev.sha256 = lambda off, size: "mismatch"
+            return dev
+
+        geometry = wd.require_geometry
+        calls = []
+
+        def later_stale(disk, part):
+            calls.append(part["node"])
+            if len(calls) > 10:
+                raise wd.StaleGeometry("late geometry must not mask the mismatch")
+            return geometry(disk, part)
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_root), \
+                mock.patch.object(wd, "require_geometry", side_effect=later_stale):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn(f"{self.root['node']} doesn't read as the copy after the switch", message)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(wd.read_record(self.path), self.record)
+        faulted = wd.read_record(self.done)
+        self.assertEqual(faulted["phase"], "moving")
+        self.assertEqual(faulted["fault"], "post-switch-mismatch")
+        self.mocks["initramfs_grow"].assert_not_called()
+        edits = len(self.edits)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), edits)
+        self.mocks["initramfs_grow"].assert_not_called()
+
+    def test_resumes_after_copy_switch_or_growth_failure(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertEqual(len(self.edits), 2)
+        self.assertTrue(os.path.exists(self.path))
+        grow = self.mocks["initramfs_grow"]
+        grow.side_effect = wd.Refusal("growth failed")
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("growth failed", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(wd.read_record(self.done)["phase"], "moving")
+        grow.side_effect = None
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "initramfs-claimed"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertEqual(wd.read_record(self.done)["phase"], "claimed")
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(grow.call_count, 2)
+
+    def test_interrupted_copies_resume_without_switching_table(self):
+        initial = json.loads(json.dumps(self.gpt))
+        for point, edits_before in (("copied-stub", 0), ("copied-esp", 1),
+                                    ("copied-boot", 2), ("copied-root", 3)):
+            with self.subTest(point=point):
+                self.gpt = json.loads(json.dumps(initial))
+                self.copies.clear()
+                self.edits.clear()
+                self.mocks["initramfs_grow"].reset_mock()
+                wd.write_atomic(self.path, self.record)
+                if os.path.exists(self.done):
+                    os.unlink(self.done)
+                with mock.patch.object(wd, "test_stop", side_effect=lambda p, want=point:
+                                       self.fail_at(p, want)):
+                    rc, message = self.run_initramfs()
+                self.assertEqual(rc, 2, message)
+                self.assertIn(f"Interrupted at {point}", message)
+                self.assertEqual(len(self.edits), edits_before)
+                self.assertEqual(len(self.copies), edits_before + 1)
+                self.assertTrue(os.path.exists(self.done))
+                self.assertEqual(wd.read_record(self.done)["phase"], "moving")
+                self.mocks["initramfs_grow"].assert_not_called()
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_esp_post_switch_mismatch_is_not_mounted_rw_and_stays_faulted(self):
+        base_direct = wd.Direct
+
+        def mismatching_esp(node, write=False):
+            dev = base_direct(node, write)
+            if node == "/dev/d4":
+                dev.sha256 = lambda off, size: "mismatch"
+            elif node == "/dev/d" and not write:
+                dev.sha256 = lambda off, size: "old" if off == 7681 * MIB else "new"
+            return dev
+
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_esp), \
+                mock.patch.object(wd, "esp_mounted", observed_mount):
+            rc, message = self.run_initramfs()
+            self.assertEqual(rc, 4, message)
+            self.assertIn("doesn't read as the copy after the switch", message)
+            self.assertEqual(len(self.edits), 2)
+            self.assertEqual(len(self.copies), 2)
+            self.assertNotIn(2, rw_mounts)
+            faulted = wd.read_record(self.done)
+            self.assertEqual(faulted["pendingESP"]["from"], 7681 * MIB)
+            self.assertEqual(faulted["pendingESP"]["to"], 1537 * MIB)
+            rw_count = len(rw_mounts)
+            rc, message = self.run_initramfs()
+            self.assertEqual(rc, 4, message)
+            self.assertIn("doesn't read as the copy after the switch", message)
+            self.assertEqual(len(self.edits), 2)
+            self.assertEqual(len(self.copies), 2)
+            self.assertEqual(len(rw_mounts), rw_count)
+
+    def test_pending_esp_dry_run_and_decline_are_read_only(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertEqual(len(self.edits), 2)
+        self.assertTrue(wd.read_record(self.done).get("pendingESP"))
+        with open(self.path, "rb") as f:
+            record_before = f.read()
+        with open(self.done, "rb") as f:
+            done_before = f.read()
+
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "esp_mounted", observed_mount):
+            rc, message = self.run_initramfs("--dry-run")
+            self.assertEqual(rc, 0, message)
+            self.assertIn("Dry run: nothing was changed.", message)
+            self.assertEqual(rw_mounts, [])
+            with open(self.path, "rb") as f:
+                self.assertEqual(f.read(), record_before)
+            with open(self.done, "rb") as f:
+                self.assertEqual(f.read(), done_before)
+            argv = [arg for arg in self.argv if arg != "--yes"]
+            out = io.StringIO()
+            with mock.patch("builtins.input", return_value="no"), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = wd.main(argv)
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("Nothing was changed.", out.getvalue())
+            self.assertEqual(rw_mounts, [])
+            with open(self.path, "rb") as f:
+                self.assertEqual(f.read(), record_before)
+            with open(self.done, "rb") as f:
+                self.assertEqual(f.read(), done_before)
+
+    def test_pending_esp_node_readback_mismatch_stays_faulted(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        base_direct = wd.Direct
+
+        def mismatching_node(node, write=False):
+            dev = base_direct(node, write)
+            if node == "/dev/d4":
+                dev.sha256 = lambda off, size: "node-mismatch"
+            return dev
+
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_node), \
+                mock.patch.object(wd, "esp_mounted", observed_mount):
+            for flags in ((), ("--dry-run",)):
+                with self.subTest(flags=flags):
+                    before_done = wd.read_record(self.done)
+                    rc, message = self.run_initramfs(*flags)
+                    self.assertEqual(rc, 4, message)
+                    self.assertIn("doesn't read as the copy after the switch", message)
+                    self.assertEqual(rw_mounts, [])
+                    self.assertEqual(wd.read_record(self.done), before_done)
+                    self.assertEqual(len(self.edits), 2)
+
+    def test_pending_esp_readback_error_returns_four_and_keeps_pending(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        before = wd.read_record(self.done)
+        base_direct = wd.Direct
+
+        def failing_disk(node, write=False):
+            if node == "/dev/d" and not write:
+                raise OSError("simulated EIO")
+            return base_direct(node, write)
+
+        with mock.patch.object(wd, "Direct", side_effect=failing_disk):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be read back after the switch", message)
+        self.assertEqual(wd.read_record(self.done), before)
+
+    def test_pending_esp_clear_failure_returns_four_and_keeps_pending(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "table-esp"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        before = wd.read_record(self.done)
+        original_write = wd.write_atomic
+
+        def fail_pending_clear(path, obj):
+            if (path == self.done and isinstance(obj, dict) and "pendingESP" not in obj
+                    and os.path.exists(self.done)
+                    and isinstance(wd.read_record(self.done), dict)
+                    and "pendingESP" in wd.read_record(self.done)):
+                raise OSError("simulated clear failure")
+            return original_write(path, obj)
+
+        with mock.patch.object(wd, "write_atomic", side_effect=fail_pending_clear):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be marked verified after the switch", message)
+        self.assertEqual(wd.read_record(self.done), before)
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_root_clear_failure_returns_four_and_keeps_pending_verify(self):
+        original_write = wd.write_atomic
+
+        def fail_root_clear(path, obj):
+            if path == self.done and isinstance(obj, dict) and "pendingVerify" not in obj:
+                current = wd.read_record(self.done) if os.path.exists(self.done) else None
+                if (isinstance(current, dict)
+                        and current.get("pendingVerify", {}).get("key") == "root"):
+                    raise OSError("simulated root clear failure")
+            return original_write(path, obj)
+
+        with mock.patch.object(wd, "write_atomic", side_effect=fail_root_clear):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("couldn't be marked verified after the switch", message)
+        pending = wd.read_record(self.done)
+        self.assertNotIn("fault", pending)
+        self.assertEqual(pending["pendingVerify"]["key"], "root")
+        self.assertEqual(pending["pendingVerify"]["sha256"], "verified")
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_failed_fault_write_keeps_boot_pending_verify(self):
+        base_direct = wd.Direct
+
+        def mismatching_boot(node, write=False):
+            dev = base_direct(node, write)
+            if node == "/dev/d5":
+                dev.sha256 = lambda off, size: "mismatch"
+            return dev
+
+        original_mount = wd.esp_mounted
+
+        @contextlib.contextmanager
+        def fail_fault_write(node, run_dir, write=False):
+            if write and len(self.edits) >= 3:
+                raise OSError("simulated fault-write failure")
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_boot), \
+                mock.patch.object(wd, "esp_mounted", fail_fault_write):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertIn("couldn't record the verification fault", message)
+        self.assertEqual(len(self.edits), 3)
+        self.assertEqual(len(self.copies), 3)
+        self.mocks["initramfs_grow"].assert_not_called()
+        pending = wd.read_record(self.done)
+        self.assertNotIn("fault", pending)
+        self.assertEqual(pending["pendingVerify"]["key"], "boot")
+        expected = pending["pendingVerify"]
+
+        with mock.patch.object(wd, "Direct", side_effect=mismatching_boot):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("doesn't read as the copy after the switch", message)
+        self.assertEqual(len(self.edits), 3)
+        self.assertEqual(len(self.copies), 3)
+        self.mocks["initramfs_grow"].assert_not_called()
+        self.assertEqual(wd.read_record(self.done)["pendingVerify"], expected)
+
+    def test_power_cut_during_root_verify_keeps_pending_and_dry_run_is_read_only(self):
+        base_direct = wd.Direct
+
+        def cut_root_read(node, write=False):
+            if node == self.root["node"]:
+                raise OSError("simulated power cut during post-switch read")
+            return base_direct(node, write)
+
+        with mock.patch.object(wd, "Direct", side_effect=cut_root_read):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 4, message)
+        self.assertIn("simulated power cut", message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(len(self.copies), 4)
+        self.mocks["initramfs_grow"].assert_not_called()
+        pending = wd.read_record(self.done)
+        self.assertEqual(pending["pendingVerify"]["key"], "root")
+        self.assertEqual(pending["pendingVerify"]["sha256"], "verified")
+
+        with open(self.done, "rb") as f:
+            done_before = f.read()
+        original_mount = wd.esp_mounted
+        rw_mounts = []
+
+        @contextlib.contextmanager
+        def observed_mount(node, run_dir, write=False):
+            if write:
+                rw_mounts.append(len(self.edits))
+            with original_mount(node, run_dir, write=write) as where:
+                yield where
+
+        with mock.patch.object(wd, "esp_mounted", observed_mount):
+            rc, message = self.run_initramfs("--dry-run")
+            self.assertEqual(rc, 0, message)
+            self.assertIn("Dry run: nothing was changed.", message)
+        self.assertEqual(rw_mounts, [])
+        with open(self.done, "rb") as f:
+            self.assertEqual(f.read(), done_before)
+
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertEqual(len(self.edits), 4)
+        self.assertEqual(len(self.copies), 4)
+        self.mocks["initramfs_grow"].assert_called_once()
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_unsupported_root_falls_back_before_writing_claimed(self):
+        with mock.patch.object(
+                wd, "initramfs_filesystem",
+                side_effect=wd.RootUnsupported("Single Boot requires a single-device btrfs root.")):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("falls back to the userland move and claim", message)
+        self.assertEqual(self.copies, [])
+        self.assertEqual(self.edits, [])
+        self.assertFalse(os.path.exists(self.done))
+        record = wd.read_record(self.path)
+        self.assertFalse(record["one_shot_initramfs"])
+        self.assertEqual(record["initramfsFallback"], "root-unsupported")
+
+    def test_finished_migration_skips_exclusive_checks(self):
+        with mock.patch.object(wd, "test_stop", side_effect=lambda point: (
+                self.fail_at(point, "initramfs-claimed"))):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertEqual(wd.read_record(self.done)["phase"], "claimed")
+        with mock.patch.object(
+                wd, "exclusive", side_effect=AssertionError("finished migration reopened a partition")):
+            rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertFalse(os.path.exists(self.path))
+
+    def fail_at(self, point, fail):
+        if point == fail:
+            raise wd.Refusal(f"Interrupted at {point}")
+
+    def test_large_root_falls_back_to_userland_claim(self):
+        self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
+        self.gpt["parts"][-1]["start"] = 16385 * MIB
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 0, message)
+        self.assertIn("falls back to the userland move and claim", message)
+        self.assertEqual(self.copies, [])
+        self.assertEqual(self.edits, [])
+        self.assertFalse(os.path.exists(self.done))
+        record = wd.read_record(self.path)
+        self.assertEqual(record["boot_mode"], "single_boot")
+        self.assertFalse(record["one_shot_initramfs"])
+        self.assertEqual(record["initramfsFallback"], "root-too-large")
+
+    def test_premove_layout_refusals_fall_back_to_userland(self):
+        original = json.loads(json.dumps(self.gpt))
+
+        extra = json.loads(json.dumps(original))
+        recovery = extra["parts"].pop()
+        added = {"node": "/dev/d8", "start": recovery["start"], "size": 512 * MIB,
+                 "type": wd.LINUX, "uuid": wd.norm(U["swap"]), "name": "swap", "attrs": ""}
+        recovery["start"] += added["size"]
+        extra["parts"] += [added, recovery]
+        extra["parts"].sort(key=lambda p: p["start"])
+
+        gapped = json.loads(json.dumps(original))
+        gapped["parts"][-3]["size"] -= 2 * MIB  # /boot, immediately before root
+
+        rows = {"isc": (1, 16), "stub": (80, 16), "esp": (96, 8),
+                "boot": (104, 16), "root": (120, 16), "recovery": (144, 16)}
+        small = self.fixture.gpt(rows)
+        small_record = dict(self.record, freeOffset=17 * MIB, freeSize=63 * MIB,
+                            removedOffset=17 * MIB, removedSize=63 * MIB)
+
+        for name, gpt, record in (("extra partition", extra, self.record),
+                                  ("gap before root", gapped, self.record),
+                                  ("less than 1 GiB growth", small, small_record)):
+            with self.subTest(layout=name):
+                self.gpt = gpt
+                self.copies.clear()
+                self.edits.clear()
+                self.mocks["initramfs_grow"].reset_mock()
+                wd.write_atomic(self.path, record)
+                if os.path.exists(self.done):
+                    os.unlink(self.done)
+                rc, message = self.run_initramfs()
+                self.assertEqual(rc, 0, message)
+                self.assertIn("falls back to the userland move and claim", message)
+                self.assertEqual(self.copies, [])
+                self.assertEqual(self.edits, [])
+                self.mocks["initramfs_grow"].assert_not_called()
+                self.assertFalse(os.path.exists(self.done))
+                written = wd.read_record(self.path)
+                self.assertEqual(written["boot_mode"], "single_boot")
+                self.assertFalse(written["one_shot_initramfs"])
+                self.assertEqual(written["initramfsFallback"], "layout-not-supported")
+
+    def test_corrupt_record_still_refuses_without_fallback(self):
+        bad = dict(self.record, espUUID=wd.norm(U["boot"]))
+        wd.write_atomic(self.path, bad)
+        rc, message = self.run_initramfs()
+        self.assertEqual(rc, 2, message)
+        self.assertIn("another installation", message)
+        self.assertEqual(wd.read_record(self.path), bad)
+        self.assertFalse(os.path.exists(self.done))
+
+    def test_started_migration_is_never_handed_back_to_userland(self):
+        self.gpt["parts"][-2]["size"] = 7 * 1024 * MIB
+        self.gpt["parts"][-1]["start"] = 16385 * MIB
+        plan = wd.v2_stage(self.gpt, self.fixture.chosen, self.record, None,
+                           [self.root["node"]], self.fixture.inspect)["plan"]
+        done = dict(self.record, layout="initramfs", phase="moving", v2=plan, rootFormat="ext4")
+        wd.write_atomic(self.done, done)
+        rc, message = self.run_initramfs("--dry-run")
+        self.assertEqual(rc, 0, message)
+        self.assertNotIn("falls back", message)
+        self.assertEqual(wd.read_record(self.path), self.record)
+
+
+class DracutInitramfs(unittest.TestCase):
+    def test_module_is_opt_in_except_for_host_with_pending_single_boot(self):
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "module-setup.sh")
+        with open(module) as f, tempfile.TemporaryDirectory() as esp:
+            script = f.read().replace("@PYTHON@", '"$PYTHON"').replace(
+                "/boot/efi /boot /efi", '"$ESP"')
+            env = dict(os.environ, PYTHON=sys.executable, ESP=esp,
+                       AURORA_WHOLE_DISK_INCLUDE_INITRAMFS="", hostonly="")
+
+            def check(**overrides):
+                return subprocess.run(
+                    ["bash", "-c", "require_binaries() { return 0; }\n" + script + "\ncheck"],
+                    env=dict(env, **overrides), check=False).returncode
+
+            marker = os.path.join(esp, wd.RECORD)
+            self.assertEqual(check(), 255)
+            self.assertEqual(check(AURORA_WHOLE_DISK_INCLUDE_INITRAMFS="1"), 0)
+            record = dict(boot_mode="single_boot", one_shot_initramfs=True)
+            wd.write_atomic(marker, record)
+            self.assertEqual(check(), 255)
+            self.assertEqual(check(hostonly="yes"), 0)
+            for invalid in (dict(record, boot_mode="dual_boot"),
+                            dict(record, one_shot_initramfs=1),
+                            dict(record, migrationBackend="userland")):
+                wd.write_atomic(marker, invalid)
+                self.assertEqual(check(hostonly="yes"), 255)
+
+
+    def test_install_walks_stdlib_and_distinct_platstdlib(self):
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "module-setup.sh")
+        with tempfile.TemporaryDirectory() as d:
+            python = os.path.join(d, "python")
+            with open(python, "w") as f:
+                f.write("""#!/bin/bash
+if [[ $* == *platstdlib* ]]; then
+  printf '%s\n' "$PLATSTDLIB"
+else
+  printf '%s\n' "$STDLIB"
+fi
+""")
+            os.chmod(python, 0o755)
+            stdlib = os.path.join(d, "stdlib")
+            platstdlib = os.path.join(d, "platstdlib")
+            libdir = os.path.join(d, "lib")
+            prefix = os.path.join(d, "prefix")
+            for path in (stdlib, platstdlib, libdir, prefix):
+                os.makedirs(path)
+            for name in ("site.py", "os.py"):
+                with open(os.path.join(stdlib, name), "w") as f:
+                    f.write("# stdlib\n")
+            os.makedirs(os.path.join(stdlib, "tkinter"))
+            with open(os.path.join(stdlib, "tkinter", "__init__.py"), "w") as f:
+                f.write("# unused gui toolkit\n")
+            for name in ("archive.so", "_tkinter-test.so"):
+                with open(os.path.join(platstdlib, name), "w") as f:
+                    f.write("native\n")
+            for name in ("aurora_whole_disk.py", "apfs_ro.py"):
+                with open(os.path.join(libdir, name), "w") as f:
+                    f.write("# tool\n")
+            with open(module) as f:
+                script = f.read()
+            script = script.replace("@PYTHON@", python)
+            script = script.replace("@LIBDIR@", libdir).replace("@PREFIX@", prefix)
+            script_path = os.path.join(d, "module-setup.sh")
+            with open(script_path, "w") as f:
+                f.write(script)
+            installed = os.path.join(d, "installed.txt")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir)
+            with open(os.path.join(bin_dir, "ldd"), "w") as f:
+                f.write("#!/bin/bash\nexit 0\n")
+            os.chmod(os.path.join(bin_dir, "ldd"), 0o755)
+
+            def install(stdlib_path, platstdlib_path):
+                with open(installed, "w"):
+                    pass
+                wrapper = """set -eu
+inst_multiple() { return 0; }
+inst_simple() { printf '%s\n' "$1" >> "$INSTALLED"; }
+inst_hook() { return 0; }
+source "$MODULE"
+install
+"""
+                env = dict(
+                    os.environ, STDLIB=stdlib_path, PLATSTDLIB=platstdlib_path,
+                    INSTALLED=installed, MODULE=script_path, moddir=os.path.join(d, "modules"),
+                    initdir=os.path.join(d, "initrd"),
+                    PATH=bin_dir + os.pathsep + os.environ["PATH"])
+                result = subprocess.run(
+                    ["bash", "-c", wrapper], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with open(installed) as f:
+                    return f.read().splitlines()
+
+            separate = install(stdlib, platstdlib)
+            self.assertIn(os.path.join(stdlib, "site.py"), separate)
+            self.assertIn(os.path.join(stdlib, "os.py"), separate)
+            self.assertIn(os.path.join(platstdlib, "archive.so"), separate)
+            self.assertNotIn(os.path.join(stdlib, "tkinter", "__init__.py"), separate)
+            self.assertNotIn(os.path.join(platstdlib, "_tkinter-test.so"), separate)
+            same = install(stdlib, stdlib)
+            self.assertEqual(same.count(os.path.join(stdlib, "site.py")), 1)
+            self.assertEqual(same.count(os.path.join(stdlib, "os.py")), 1)
+
+    def hook_fixture(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = temp.name
+        fake = os.path.join(root, "aurora-whole-disk")
+        counter = os.path.join(root, "calls")
+        run_dir = os.path.join(root, "run")
+        with open(fake, "w") as f:
+            f.write("""#!/bin/bash
+count=0
+[[ -f $COUNTER ]] && count=$(cat "$COUNTER")
+count=$((count + 1))
+printf '%s\n' "$count" > "$COUNTER"
+echo 'hook line one'
+if [[ ${FAKE_SLEEP:-0} == 1 ]]; then sleep 2; fi
+echo 'hook line two' >&2
+exit "${FAKE_RC:-0}"
+""")
+        os.chmod(fake, 0o755)
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "initramfs-runner.sh")
+        with open(module) as f:
+            script = f.read()
+        script = script.replace("/usr/bin/aurora-whole-disk", fake)
+        script = script.replace("/run/aurora-whole-disk", run_dir)
+        script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
+        script = script.replace("/dev/kmsg", "/dev/null")
+        # Root, or a Mac's user, can write the real one: the output would go there.
+        script = script.replace("/dev/console", os.path.join(root, "console"))
+        hook = os.path.join(root, "hook.sh")
+        with open(hook, "w") as f:
+            f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
+        env = dict(os.environ, COUNTER=counter, FAKE_RC="0")
+        return hook, run_dir, counter, env, script
+
+    def test_hook_streams_output_and_does_not_repeat_a_completed_attempt(self):
+        hook, run_dir, counter, env, script = self.hook_fixture()
+        self.assertNotIn("reboot -f", script)
+        self.assertNotIn("output=$(", script)
+        self.assertIn("PYTHONUNBUFFERED=1", script)
+        env.update(FAKE_SLEEP="1", FAKE_RC="0")
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            ["bash", hook], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        first = proc.stdout.readline()
+        elapsed = time.monotonic() - started
+        rest = proc.stdout.read()
+        proc.stdout.close()
+        rc = proc.wait()
+        self.assertEqual(rc, 0, first + rest)
+        self.assertIn("hook line one", first)
+        self.assertLess(elapsed, 1.2)
+        self.assertIn("hook line two", rest)
+        with open(counter) as f:
+            self.assertEqual(f.read().strip(), "1")
+        again = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        with open(counter) as f:
+            self.assertEqual(f.read().strip(), "1")
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
+    def test_vm_hook_probe_passes_not_ready_through(self):
+        vmtest = os.path.join(HERE, "..", "tools", "whole-disk", "vm-test.sh")
+        with open(vmtest) as f:
+            text = f.read()
+        self.assertIn('SYSCONFDIR="$work/sysconfig"', text)
+        block = text.split("cat > \"$work/hook-probe.sh\" <<'SH'\n", 1)[1].split(
+            "\nSH\n", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            migrate = os.path.join(d, "migrate")
+            with open(migrate, "w") as f:
+                f.write("#!/bin/bash\nexit 5\n")
+            os.chmod(migrate, 0o755)
+            cmdline = os.path.join(d, "cmdline")
+            with open(cmdline, "w") as f:
+                f.write("console=ttyS0 aurora.vm.case=interrupt-cut\n")
+            mounts = os.path.join(d, "mounts")
+            with open(mounts, "w"):
+                pass
+            fragment = block.replace("/etc/aurora-vm-test/migrate", migrate)
+            fragment = fragment.replace("/proc/cmdline", cmdline)
+            fragment = fragment.replace("/proc/mounts", mounts)
+            fragment = fragment.replace("/dev/mapper/aurora-vm-root", os.path.join(d, "root"))
+            fragment = fragment.replace("/dev/console", "/dev/null")
+            probe = os.path.join(d, "probe.sh")
+            with open(probe, "w") as f:
+                f.write("#!/bin/bash\n" + fragment + "\n")
+            result = subprocess.run(
+                ["bash", probe, "initramfs", "--yes"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+
+    def test_hook_does_not_repeat_a_real_failed_attempt_in_the_same_boot(self):
+        hook, run_dir, counter, env, _ = self.hook_fixture()
+        env["FAKE_RC"] = "2"
+        for _ in range(2):
+            result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-hook-ran")))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+        with open(counter) as f:
+            self.assertEqual(f.read().strip(), "1")
+
+    def test_hook_replays_fatal_statuses_without_repeating(self):
+        for code in ("3", "4", "137"):
+            with self.subTest(rc=code):
+                hook, run_dir, counter, env, _ = self.hook_fixture()
+                env["FAKE_RC"] = code
+                for _ in range(2):
+                    result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(code), result.stdout + result.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
+                with open(os.path.join(run_dir, "initramfs-fatal")) as f:
+                    self.assertEqual(f.read().strip(), code)
+                self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
+    def test_hook_fails_closed_when_fatal_outcome_cannot_be_recorded(self):
+        for code in ("3", "4", "137"):
+            with self.subTest(rc=code):
+                hook, run_dir, counter, env, _ = self.hook_fixture()
+                os.makedirs(run_dir)
+                os.symlink("missing/fatal", os.path.join(run_dir, "initramfs-fatal"))
+                env["FAKE_RC"] = code
+                first = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(first.returncode, int(code), first.stdout + first.stderr)
+                second = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(second.returncode, 4, second.stdout + second.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
+                self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+                self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+
+    def test_hook_retries_not_ready_once_before_mount(self):
+        hook, run_dir, counter, env, _ = self.hook_fixture()
+        env["FAKE_RC"] = "5"
+        first = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-attempted")))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "initramfs-hook-ran")))
+        env["FAKE_RC"] = "0"
+        second = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertTrue(os.path.exists(os.path.join(run_dir, "initramfs-ran")))
+        third = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(third.returncode, 0, third.stderr)
+        with open(counter) as f:
+            self.assertEqual(f.read().strip(), "2")
+
+    def test_runner_waits_for_the_firmware_esp_without_polling_when_systemd_asks(self):
+        for chosen_name in ("aurora,efi-system-partition", "asahi,efi-system-partition"):
+            with self.subTest(chosen=chosen_name):
+                hook, run_dir, _, env, script = self.hook_fixture()
+                root = os.path.dirname(run_dir)
+                chosen = os.path.join(root, "chosen")
+                os.mkdir(chosen)
+                uuid = "11111111-0000-4000-8000-00000ABCDEF4"
+                with open(os.path.join(chosen, chosen_name), "wb") as f:
+                    f.write(uuid.encode() + b"\0")
+                bin_dir = os.path.join(root, "bin")
+                os.mkdir(bin_dir)
+                udev_log = os.path.join(root, "udevadm.log")
+                with open(os.path.join(bin_dir, "udevadm"), "w") as f:
+                    f.write("#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$UDEV_LOG\"\n")
+                with open(os.path.join(bin_dir, "tr"), "w") as f:
+                    f.write("#!/bin/bash\nexec /usr/bin/tr \"$@\"\n")
+                with open(os.path.join(bin_dir, "modprobe"), "w") as f:
+                    f.write("#!/bin/bash\nexit 0\n")
+                for name in ("udevadm", "tr", "modprobe"):
+                    os.chmod(os.path.join(bin_dir, name), 0o755)
+                env = dict(env, PATH=bin_dir + os.pathsep + env["PATH"],
+                           AURORA_WHOLE_DISK_WAIT_FOR_ESP="1", UDEV_LOG=udev_log)
+                result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("udevadm wait --initialized=yes --settle --timeout=90", script)
+                with open(udev_log) as f:
+                    wait = f.read()
+                self.assertIn("--initialized=yes --settle --timeout=90", wait)
+                self.assertIn("/dev/disk/by-partuuid/" + uuid.lower(), wait)
+
+    def test_runner_fails_for_stale_geometry_or_post_switch_mismatch(self):
+        for code in ("3", "4"):
+            with self.subTest(rc=code):
+                hook, _, counter, env, _ = self.hook_fixture()
+                env["FAKE_RC"] = code
+                result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(code), result.stdout + result.stderr)
+                self.assertIn("hook line one", result.stdout + result.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
+
+    def test_dracut_hook_delegates_to_the_shared_runner_and_dies_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            runner = os.path.join(d, "runner")
+            with open(runner, "w") as f:
+                f.write("#!/bin/bash\nexit 4\n")
+            os.chmod(runner, 0o755)
+            source = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                                  "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+            with open(source) as f:
+                script = f.read()
+            self.assertIn("/usr/lib/aurora-whole-disk/initramfs-runner", script)
+            script = script.replace("/usr/lib/aurora-whole-disk/initramfs-runner", runner)
+            hook = os.path.join(d, "dracut-hook")
+            with open(hook, "w") as f:
+                f.write("die() { echo HOOK_DIED >&2; exit 1; }\n" + script)
+            result = subprocess.run(["bash", hook], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HOOK_DIED", result.stdout + result.stderr)
+
+
+class MkinitcpioInitramfs(unittest.TestCase):
+    def mkinitcpio_path(self, *parts):
+        return os.path.join(HERE, "..", "tools", "whole-disk", "mkinitcpio", *parts)
+
+    def hooks_after_dropin(self, hooks):
+        conf = self.mkinitcpio_path("96-aurora-whole-disk.conf")
+        script = 'HOOKS=({}); source "$1"; printf "%s\\n" "${{HOOKS[@]}}"'.format(hooks)
+        result = subprocess.run(["bash", "-c", script, "hooks", conf],
+                                check=True, capture_output=True, text=True)
+        return result.stdout.split()
+
+    def test_dropin_inserts_before_encryption_or_filesystems_once(self):
+        self.assertEqual(
+            self.hooks_after_dropin("base systemd modconf block sd-encrypt aurora-root filesystems fsck"),
+            ["base", "systemd", "modconf", "block", "aurora-whole-disk", "sd-encrypt",
+             "aurora-root", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base udev block encrypt filesystems fsck"),
+            ["base", "udev", "block", "aurora-whole-disk", "encrypt", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base systemd block filesystems fsck"),
+            ["base", "systemd", "block", "aurora-whole-disk", "filesystems", "fsck"])
+        self.assertEqual(
+            self.hooks_after_dropin("base filesystems aurora-whole-disk fsck aurora-whole-disk"),
+            ["base", "aurora-whole-disk", "filesystems", "fsck"])
+
+    def test_systemd_unit_is_required_before_cryptsetup_and_sysroot(self):
+        with open(self.mkinitcpio_path("aurora-whole-disk-initramfs.service")) as f:
+            service = f.read()
+        with open(self.mkinitcpio_path("aurora-whole-disk-sysroot.conf")) as f:
+            sysroot = f.read()
+        self.assertIn("Before=cryptsetup-pre.target sysroot.mount initrd-root-device.target", service)
+        self.assertIn("Before=aurora-initrd-root.service", service)
+        self.assertIn("After=systemd-udevd.service systemd-udev-trigger.service", service)
+        self.assertIn(
+            "After=aurora-vendor-firmware.service aurora-vendorfw-initrd.service "
+            "omarchy-vendorfw-initrd.service", service)
+        self.assertIn("Environment=AURORA_WHOLE_DISK_WAIT_FOR_ESP=1", service)
+        self.assertIn("ExecStart=/usr/lib/aurora-whole-disk/initramfs-runner", service)
+        self.assertIn("Requires=aurora-whole-disk-initramfs.service", sysroot)
+        self.assertIn("After=aurora-whole-disk-initramfs.service", sysroot)
+
+    def test_busybox_hook_retries_in_hook_passes_and_stops_closed_on_fatal_rc(self):
+        with tempfile.TemporaryDirectory() as d:
+            runner = os.path.join(d, "runner")
+            with open(runner, "w") as f:
+                f.write("#!/bin/bash\nexit \"${FAKE_RC:-0}\"\n")
+            os.chmod(runner, 0o755)
+            with open(self.mkinitcpio_path("aurora-whole-disk.hook")) as f:
+                hook_text = f.read().replace(
+                    "/usr/lib/aurora-whole-disk/initramfs-runner", runner)
+            hook = os.path.join(d, "hook")
+            with open(hook, "w") as f:
+                f.write(hook_text)
+            prefix = ("err() { printf '%s\\n' \"$*\" >&2; }\n"
+                      "launch_interactive_shell() { echo HOOK_FATAL; }\n")
+            for code, fatal in (("0", False), ("3", True), ("4", True)):
+                with self.subTest(rc=code):
+                    script = prefix + "source \"$1\"\nrun_earlyhook\n"
+                    result = subprocess.run(["bash", "-c", script, "hook", hook],
+                                            env=dict(os.environ, FAKE_RC=code),
+                                            capture_output=True, text=True)
+                    if fatal:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("HOOK_FATAL", result.stdout)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertNotIn("HOOK_FATAL", result.stdout)
+
+    def test_install_hook_packs_python_systemd_units_and_runscript(self):
+        source = self.mkinitcpio_path("aurora-whole-disk.install")
+        with tempfile.TemporaryDirectory() as d:
+            python = os.path.join(d, "python")
+            with open(python, "w") as f:
+                f.write("""#!/bin/bash
+if [[ $* == *platstdlib* ]]; then
+  printf '%s\n' "$PLATSTDLIB"
+else
+  printf '%s\n' "$STDLIB"
+fi
+""")
+            os.chmod(python, 0o755)
+            stdlib = os.path.join(d, "stdlib")
+            platstdlib = os.path.join(d, "platstdlib")
+            libdir = os.path.join(d, "lib")
+            prefix = os.path.join(d, "prefix")
+            for path in (stdlib, platstdlib, os.path.join(libdir, "initcpio"), prefix):
+                os.makedirs(path)
+            for name in ("site.py", "os.py"):
+                with open(os.path.join(stdlib, name), "w") as f:
+                    f.write("# stdlib\n")
+            os.makedirs(os.path.join(stdlib, "tkinter"))
+            with open(os.path.join(stdlib, "tkinter", "__init__.py"), "w") as f:
+                f.write("# unused gui toolkit\n")
+            for name in ("archive.so", "_tkinter-test.so"):
+                with open(os.path.join(platstdlib, name), "w") as f:
+                    f.write("native\n")
+            for name in ("aurora_whole_disk.py", "apfs_ro.py", "initramfs-runner"):
+                with open(os.path.join(libdir, name), "w") as f:
+                    f.write("# tool\n")
+            for name in ("aurora-whole-disk-initramfs.service", "aurora-whole-disk-sysroot.conf"):
+                with open(os.path.join(libdir, "initcpio", name), "w") as f:
+                    f.write("# initrd integration\n")
+            with open(source) as f:
+                script = f.read()
+            script = script.replace("@PYTHON@", python)
+            script = script.replace("@LIBDIR@", libdir).replace("@PREFIX@", prefix)
+            install = os.path.join(d, "aurora-whole-disk.install")
+            with open(install, "w") as f:
+                f.write(script)
+            log = os.path.join(d, "added.txt")
+            wrapper = """set -eu
+add_binary() { printf 'binary:%s\n' "$1" >> "$ADDED"; }
+add_module() { printf 'module:%s\n' "$1" >> "$ADDED"; }
+add_file() { printf 'file:%s>%s\n' "$1" "${2:-$1}" >> "$ADDED"; }
+add_symlink() { printf 'symlink:%s>%s\n' "$1" "$2" >> "$ADDED"; }
+add_runscript() { printf 'runscript\n' >> "$ADDED"; }
+source "$INSTALL_HOOK"
+build
+"""
+            env = dict(os.environ, STDLIB=stdlib, PLATSTDLIB=platstdlib,
+                       ADDED=log, INSTALL_HOOK=install, BUILDROOT=os.path.join(d, "root"))
+            result = subprocess.run(["bash", "-c", wrapper], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with open(log) as f:
+                added = f.read().splitlines()
+        self.assertIn("binary:bash", added)
+        self.assertIn("binary:mkdir", added)
+        self.assertIn("binary:rm", added)
+        self.assertIn("binary:udevadm", added)
+        self.assertIn("symlink:/usr/bin/sh>bash", added)
+        self.assertIn("runscript", added)
+        self.assertIn(f"file:{os.path.join(stdlib, 'site.py')}>{os.path.join(stdlib, 'site.py')}", added)
+        self.assertIn(
+            f"file:{os.path.join(platstdlib, 'archive.so')}>{os.path.join(platstdlib, 'archive.so')}", added)
+        self.assertNotIn(
+            f"file:{os.path.join(stdlib, 'tkinter', '__init__.py')}>"
+            f"{os.path.join(stdlib, 'tkinter', '__init__.py')}", added)
+        self.assertNotIn(
+            f"file:{os.path.join(platstdlib, '_tkinter-test.so')}>"
+            f"{os.path.join(platstdlib, '_tkinter-test.so')}", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-initramfs.service')}>"
+            "/usr/lib/systemd/system/aurora-whole-disk-initramfs.service", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-sysroot.conf')}>"
+            "/usr/lib/systemd/system/sysroot.mount.d/aurora-whole-disk.conf", added)
+        self.assertIn(
+            f"file:{os.path.join(libdir, 'initcpio', 'aurora-whole-disk-sysroot.conf')}>"
+            "/usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-whole-disk.conf", added)
+        self.assertIn(
+            "symlink:/usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service>"
+            "../aurora-whole-disk-initramfs.service", added)
+
+    @unittest.skipIf(sys.platform == "darwin" or not shutil.which("make"),
+                     "needs make and the GNU install and sed")
+    def test_make_install_wires_mkinitcpio_and_the_shared_runner(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = subprocess.run(
+                ["make", "install", f"DESTDIR={d}"],
+                cwd=os.path.join(HERE, "..", "tools", "whole-disk"),
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected = [
+                "usr/lib/aurora-whole-disk/initramfs-runner",
+                "usr/lib/aurora-whole-disk/initcpio/aurora-whole-disk-initramfs.service",
+                "usr/lib/aurora-whole-disk/initcpio/aurora-whole-disk-sysroot.conf",
+                "usr/lib/initcpio/install/aurora-whole-disk",
+                "usr/lib/initcpio/hooks/aurora-whole-disk",
+                "etc/mkinitcpio.conf.d/96-aurora-whole-disk.conf",
+                "usr/lib/dracut/modules.d/90aurora-whole-disk/aurora-whole-disk-initramfs.sh",
+            ]
+            for rel in expected:
+                self.assertTrue(os.path.exists(os.path.join(d, rel)), rel)
+            with open(os.path.join(d, "usr/lib/initcpio/install/aurora-whole-disk")) as f:
+                install_hook = f.read()
+            self.assertNotIn("@PYTHON@", install_hook)
+            self.assertNotIn("@LIBDIR@", install_hook)
+            self.assertNotIn("@PREFIX@", install_hook)
+            self.assertIn("/usr/lib/aurora-whole-disk", install_hook)
+
+
+class InitramfsHelpers(unittest.TestCase):
+    def test_esp_lookup_found_immediately_does_not_sleep(self):
+        esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
+        present = {"/sys/class/block/vda4/partition", "/dev/vda4"}
+        for queried, reported in ((esp_uuid, esp_uuid.lower()),
+                                  (esp_uuid.lower(), esp_uuid.upper())):
+            with self.subTest(queried=queried, reported=reported):
+                commands = []
+
+                def fake_run(argv, input=None, check=True):
+                    commands.append(argv)
+                    return reported + "\n"
+
+                with mock.patch.object(wd.os.path, "exists",
+                                       side_effect=present.__contains__), \
+                        mock.patch.object(wd.os, "listdir", return_value=["vda", "vda4"]), \
+                        mock.patch.object(wd, "run", side_effect=fake_run), \
+                        mock.patch.object(wd.time, "sleep") as sleep:
+                    self.assertEqual(wd.initramfs_esp(queried), "/dev/vda4")
+                    sleep.assert_not_called()
+                self.assertEqual(commands, [[
+                    "blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", "/dev/vda4"]])
+
+    def test_esp_lookup_polls_until_apple_nvme_partition_appears(self):
+        esp_uuid = "11111111-0000-4000-8000-00000abcdef4"
+        scans = []
+        now = [0.0]
+
+        def listdir(path):
+            scans.append(path)
+            return ["vda", "vda4"] if len(scans) >= 3 else ["vda"]
+
+        def exists(path):
+            return "vda4" in path and len(scans) >= 3
+
+        def fake_run(argv, input=None, check=True):
+            return esp_uuid.lower() + "\n"
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(wd.os.path, "exists", side_effect=exists), \
+                mock.patch.object(wd.os, "listdir", side_effect=listdir), \
+                mock.patch.object(wd, "run", side_effect=fake_run), \
+                mock.patch.object(wd.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(wd.time, "sleep", side_effect=sleep) as sleep_mock:
+            self.assertEqual(wd.initramfs_esp(esp_uuid), "/dev/vda4")
+        self.assertEqual(len(scans), 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_unprobed_esp_times_out_and_returns_five_for_pre_mount_retry(self):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(wd.os.path, "exists", return_value=False), \
+                mock.patch.object(wd.os, "listdir", return_value=["vda"]), \
+                mock.patch.object(wd.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(wd.time, "sleep", side_effect=sleep) as sleep_mock:
+            with self.assertRaisesRegex(wd.NotReady, "isn't visible yet"):
+                wd.initramfs_esp(wd.norm(U["esp"]))
+        self.assertGreaterEqual(now[0], wd.ESP_PROBE_SECONDS)
+        self.assertLess(now[0], wd.ESP_PROBE_SECONDS + 2 * wd.ESP_PROBE_INTERVAL)
+        self.assertLessEqual(sleep_mock.call_count, 81)
+        err = io.StringIO()
+        with mock.patch.object(wd, "REMOVE_MACOS_ENABLED", True), \
+                mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \
+                tempfile.TemporaryDirectory() as run_dir, contextlib.redirect_stderr(err):
+            self.assertEqual(wd.main(["--run-dir", run_dir, "initramfs"]), 5)
+        self.assertIn("not visible", err.getvalue())
+
+    def test_root_format_refusals_are_explicitly_fallback_eligible(self):
+        with mock.patch.object(wd, "run", return_value="ext4\n"):
+            self.assertEqual(wd.initramfs_filesystem("/dev/d6"), "ext4")
+        with mock.patch.object(wd, "run", return_value="xfs\n"):
+            with self.assertRaisesRegex(wd.RootUnsupported, "Unsupported root format"):
+                wd.initramfs_filesystem("/dev/d6")
+
+        def multi(argv, input=None, check=True):
+            return "btrfs\n" if argv[0] == "blkid" else "num_devices 2\n"
+
+        with mock.patch.object(wd, "run", side_effect=multi):
+            with self.assertRaisesRegex(wd.RootUnsupported, "single-device btrfs"):
+                wd.initramfs_filesystem("/dev/d6")
+
+    def test_offline_growth_for_ext4_btrfs_and_deferred_luks(self):
+        with mock.patch.object(wd, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            wd.initramfs_grow("/dev/d6", "crypto_LUKS", "/unused")
+            run.assert_not_called()
+        result = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(wd.subprocess, "run", return_value=result) as check, \
+                mock.patch.object(wd, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            wd.initramfs_grow("/dev/d6", "ext4", "/unused")
+            check.assert_called_once_with(
+                ["e2fsck", "-fy", "/dev/d6"], capture_output=True, text=True)
+            run.assert_called_once_with(["resize2fs", "/dev/d6"])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(wd, "run") as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            wd.initramfs_grow("/dev/d6", "btrfs", d)
+            where = os.path.join(d, "root")
+            self.assertEqual(run.call_args_list, [
+                mock.call(["mount", "-t", "btrfs", "-o", "subvolid=5,nodev,nosuid,noexec",
+                           "/dev/d6", where]),
+                mock.call(["btrfs", "filesystem", "resize", "max", where]),
+                mock.call(["umount", where]),
+            ])
+
+    def test_grow_luks_ext4_after_unlock(self):
+        with tempfile.TemporaryDirectory() as esp:
+            uid = wd.norm(U["root"])
+            part = {"uuid": uid, "node": "/dev/d6", "size": 200 * MIB}
+            done = dict(
+                schema=1, boot_mode="single_boot", one_shot_initramfs=True,
+                layout="initramfs", phase="claimed", rootFormat="crypto_LUKS",
+                claimedPartitionUUID=uid, claimedSize=part["size"])
+            wd.write_atomic(os.path.join(esp, wd.DONE), done)
+            wd.write_atomic(os.path.join(esp, wd.LUKS_GROW), {"rootUUID": uid})
+            crypt = {"part": "/dev/d6", "node": "/dev/dm-0", "name": "root",
+                     "offset": 16 * MIB, "length": 100 * MIB}
+            room = part["size"] - crypt["offset"]
+            a = types.SimpleNamespace(
+                disk="/dev/d", root="/", grow_luks=True, dry_run=False, yes=True)
+            calls = []
+
+            def fake_run(argv, input=None, check=True):
+                calls.append(argv)
+                if argv[0] == "findmnt" and "FSTYPE" in argv:
+                    return "ext4\n"
+                if argv[0] == "findmnt" and "SOURCE" in argv:
+                    return "cryptroot\n"
+                return ""
+
+            with mock.patch.object(wd, "disk_locked", lambda disk: contextlib.nullcontext()), \
+                    mock.patch.object(wd, "read_gpt", return_value={"parts": [part]}), \
+                    mock.patch.object(wd, "require_geometry"), \
+                    mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd, "crypt_mapping",
+                                      side_effect=[crypt, dict(crypt, length=room)]), \
+                    mock.patch.object(wd.os, "sync"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(wd.grow_luks_root(a, {"esp": U["esp"]}, esp), 0,
+                                 out.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(esp, wd.LUKS_GROW)))
+            self.assertEqual(calls, [
+                ["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", "/"],
+                ["findmnt", "-n", "-o", "SOURCE", "--mountpoint", "/"],
+                ["cryptsetup", "resize", "root"],
+                ["resize2fs", "/dev/dm-0"],
+            ])
+
+    def test_pending_verify_readback_error_halts_as_mismatch(self):
+        uid = wd.norm(U["root"])
+        done = {"pendingVerify": {
+            "key": "root", "uuid": uid, "from": 9217 * MIB, "to": 3073 * MIB,
+            "size": 4096 * MIB, "sha256": "verified",
+        }}
+        parts = [{"uuid": uid, "node": "/dev/d6", "start": 3073 * MIB, "size": 7168 * MIB}]
+        with mock.patch.object(wd, "exclusive", side_effect=wd.Refusal("device is in use")):
+            with self.assertRaisesRegex(wd.PostSwitchMismatch, "couldn't be read back"):
+                wd.initramfs_pending_verify(done, parts)
+
+    def test_move_one_refuses_self_and_neighbor_overlap_before_copying(self):
+        part = {"node": "/dev/d6", "uuid": "U", "start": 100 * MIB, "size": 50 * MIB}
+        neighbor = {"node": "/dev/d5", "uuid": "V", "start": 20 * MIB, "size": 30 * MIB}
+        for dst in (80 * MIB, 20 * MIB):
+            with self.subTest(dst=dst), mock.patch.object(wd, "Direct") as direct, \
+                    mock.patch.object(wd, "exclusive"):
+                gpt = {"first": MIB, "last": 1000 * MIB, "parts": [neighbor, part]}
+                with self.assertRaisesRegex(wd.Refusal, "isn't clear"):
+                    wd._move_one("/dev/d", gpt, part, dst, "root", 150 * MIB)
+                direct.assert_not_called()
+
+
+def sfdisk_has_sector_size():
+    """Ubuntu 24.04's sfdisk (2.39) has no --sector-size."""
+    return "--sector-size" in subprocess.run(["sfdisk", "--help"], capture_output=True,
+                                             text=True).stdout
+
+
+@unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
 class RawGpt(unittest.TestCase):
     """The tool's own GPT editor on an image file (both sector sizes): only
     the planned fields change, every other byte of every entry (attribute
     bits 3-47 too) stays, in both copies."""
 
     def make(self, sector):
+        self.sfdisk = ["sfdisk"]
+        if sector != 512:
+            if not sfdisk_has_sector_size():
+                self.skipTest("needs an sfdisk with --sector-size")
+            self.sfdisk += ["--sector-size", str(sector)]
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
         self.img = os.path.join(self.dir, "disk.img")
         with open(self.img, "wb") as f:
             f.truncate(15 << 30)
-        subprocess.run(["sfdisk", "--quiet", "--sector-size", str(sector), self.img],
+        subprocess.run([*self.sfdisk, "--quiet", self.img],
                        input=fx.sfdisk_script(sector), text=True, check=True)
         self.ss = sector
-        t = json.loads(subprocess.run(["sfdisk", "--json", "--sector-size", str(sector), self.img],
+        t = json.loads(subprocess.run([*self.sfdisk, "--json", self.img],
                                       capture_output=True, text=True, check=True).stdout)
         self.by = {p["name"]: {"uuid": p["uuid"].upper(), "start": p["start"] * sector,
                                "size": p["size"] * sector, "node": p["node"]}
@@ -583,8 +2274,8 @@ class RawGpt(unittest.TestCase):
                 isc = self.by["isc"]["uuid"]
                 self.assertEqual(wd.entry_info(bytes.fromhex(after[isc]["backup"][1]))["attrs"],
                                  0x1000000000000021)
-                v = subprocess.run(["sfdisk", "--verify", "--sector-size", str(sector),
-                                    self.img], capture_output=True, text=True)
+                v = subprocess.run([*self.sfdisk, "--verify", self.img],
+                                   capture_output=True, text=True)
                 self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
 
     def test_add_and_merge(self):
@@ -614,6 +2305,28 @@ class RawGpt(unittest.TestCase):
         self.assertEqual(wd.entry_info(a)["attrs"], ATTRS["root"])
         self.assertEqual(wd.entry_info(a)["first"] * 512, macos["start"])
         self.check_only(before, after, {root["uuid"], wd.norm(uid)})
+
+    def test_move_and_extend_keeps_the_entry_and_its_end(self):
+        """An encrypted root's entry: new first LBA, old last LBA, nothing
+        else, in one table write."""
+        self.make(512)
+        root, macos = self.by["root"], self.by["macos"]
+        self.edit_raw(512, [("delete", macos["uuid"])])
+        gpt = wd.read_gpt(self.img)
+        before = wd.gpt_raw_entries(self.img, 512)
+        end = root["start"] + root["size"]
+        gpt = wd.gpt_edit(self.img, gpt, [("move", root["uuid"], macos["start"]),
+                                          ("extend", root["uuid"], end)])
+        moved = next(p for p in gpt["parts"] if p["uuid"] == root["uuid"])
+        self.assertEqual((moved["start"], moved["start"] + moved["size"]), (macos["start"], end))
+        after = wd.gpt_raw_entries(self.img, 512)
+        self.check_only(before, after, {root["uuid"]})
+        b = bytes.fromhex(before[root["uuid"]]["primary"][1])
+        a = bytes.fromhex(after[root["uuid"]]["primary"][1])
+        self.assertEqual(after[root["uuid"]]["primary"][0], before[root["uuid"]]["primary"][0])
+        self.assertEqual(a[:32] + a[40:], b[:32] + b[40:])  # all but the first LBA
+        with self.assertRaisesRegex(wd.Refusal, "sector boundary"):
+            wd.gpt_edit(self.img, gpt, [("extend", root["uuid"], macos["start"])])
 
     def test_torn_primary_falls_back_to_backup(self):
         self.make(512)
@@ -734,6 +2447,121 @@ class RawGpt(unittest.TestCase):
                          live["last"])
 
 
+class ProgressReports(unittest.TestCase):
+    """The optional progress command (AURORA_WHOLE_DISK_PROGRESS)."""
+
+    class Child:
+        def __init__(self, running):
+            self.running = running
+
+        def poll(self):
+            return None if self.running else 0
+
+    def reporter(self, command="show --now", running=False):
+        self.now, self.calls = 0.0, []
+
+        def start(argv, **kw):
+            self.calls.append(argv)
+            self.assertTrue(kw["start_new_session"])
+            return self.Child(running)
+
+        old = os.environ.get(wd.PROGRESS_ENV)
+        if command is None:
+            os.environ.pop(wd.PROGRESS_ENV, None)
+        else:
+            os.environ[wd.PROGRESS_ENV] = command
+        self.addCleanup(lambda: os.environ.pop(wd.PROGRESS_ENV, None) if old is None
+                        else os.environ.__setitem__(wd.PROGRESS_ENV, old))
+        def pause(seconds):
+            self.now += seconds
+
+        return wd.Progress(clock=lambda: self.now, start=start, pause=pause)
+
+    def test_nothing_is_started_without_the_variable(self):
+        p = self.reporter(command=None)
+        p.measure(100, "Moving")
+        p.add(50)
+        p.say(100, "Restarting")
+        self.assertEqual(self.calls, [])
+
+    def test_bytes_become_a_percentage_between_the_bounds_with_the_time_left(self):
+        p = self.reporter()
+        p.measure(1000, "Moving", lo=10, hi=100)
+        self.assertEqual(self.calls, [["show", "--now", "10", "Moving."]])
+        self.now = 2
+        p.add(100)
+        self.assertEqual(self.calls[-1], ["show", "--now", "19", "Moving."])
+        self.now = 10
+        p.add(400)  # half done in 10 s: 10 s to go
+        self.assertEqual(self.calls[-1], ["show", "--now", "55", "Moving, less than a minute left."])
+        self.now = 200
+        p.add(1)  # slower by more than a minute: the estimate may go up
+        self.assertEqual(self.calls[-1][3], "Moving, about 4 minutes left.")
+        self.now = 202
+        p.add(1)
+        self.assertEqual(self.calls[-1][3], "Moving, about 4 minutes left.")
+        self.now = 1000
+        p.add(10_000)
+        self.assertEqual(self.calls[-1][2], "100")
+        p.done()
+        p.add(1)
+        self.assertEqual(len(self.calls), 6)
+
+    def test_the_estimate_does_not_waver_at_a_minute_boundary(self):
+        p = self.reporter()
+        p.measure(1000, "Moving")
+        self.now = 100
+        p.add(400)  # 150 s to go: 3 minutes
+        self.now = 101
+        p.add(110)  # 97 s: 2 minutes
+        self.now = 130
+        p.add(1)  # 124 s, which alone would say 3 again
+        self.assertEqual([c[3] for c in self.calls[1:]],
+                         ["Moving, about 3 minutes left.", "Moving, about 2 minutes left.",
+                          "Moving, about 2 minutes left."])
+
+    def test_the_last_report_before_a_restart_is_held(self):
+        p = self.reporter()
+        p.say(100, "Restarting", hold=3)
+        self.assertEqual(self.calls, [["show", "--now", "100", "Restarting"]])
+        self.assertEqual(self.now, 3)
+
+    def test_a_held_report_gives_up_on_a_report_that_never_ends(self):
+        p = self.reporter(running=True)
+        p.say(1, "Moving")
+        p.say(100, "Restarting", hold=3)
+        self.assertEqual(len(self.calls), 1)
+        self.assertLess(self.now, 4)
+
+    def test_at_most_one_report_a_second_while_measuring(self):
+        p = self.reporter()
+        p.measure(1000, "Moving")
+        for _ in range(5):
+            self.now += 0.3
+            p.add(1)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_report_is_skipped_while_the_one_before_still_runs(self):
+        p = self.reporter(running=True)
+        p.say(None, "Growing")
+        self.assertEqual(self.calls, [["show", "--now", "", "Growing"]])
+        self.now = 60
+        p.say(100, "Restarting")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_missing_command_is_ignored(self):
+        os.environ[wd.PROGRESS_ENV] = "/nonexistent/progress-command"
+        self.addCleanup(os.environ.pop, wd.PROGRESS_ENV, None)
+        p = wd.Progress()
+        p.say(1, "Moving")
+        self.assertIsNone(p.child)
+
+    def test_time_left(self):
+        self.assertEqual(wd.time_left(1), "less than a minute left")
+        self.assertEqual(wd.time_left(2), "about 2 minutes left")
+        self.assertEqual(wd.time_left(182), "about 3 h 2 min left")
+
+
 class SmallChecks(unittest.TestCase):
     def test_read_gpt_needs_sector_size(self):
         orig = wd.run
@@ -780,6 +2608,43 @@ class SmallChecks(unittest.TestCase):
             for k, v in saved.items():
                 setattr(wd, k, v)
 
+    def test_btrfs_rejects_unavailable_or_incomplete_geometry(self):
+        # Even 'show --raw' can succeed with an inaccessible device and
+        # advertise the mapped root as size 0, used 0 and MISSING.
+        good = "devid 1 size 1024 used 512 path /dev/null\n"
+        for report in (
+                "devid 1 size 0 used 0 path /dev/null MISSING\n",
+                "devid 1 size 0 used 0 path /dev/null\n",
+                "devid 1 size 1024 used 0 path /dev/null\n",
+                "devid 1 size 1024 used 1025 path /dev/null\n",
+                good.rstrip() + " MISSING\n",
+                good + "devid 2 size 1024 used 512 path missing\n",
+                good + "devid 2 size unknown used 512 path /dev/zero\n",
+                good + good,
+                "Total devices 2 FS bytes used 512\n" + good,
+                ""):
+            with self.subTest(report=report), mock.patch.object(wd, "run", return_value=report):
+                with self.assertRaisesRegex(wd.Refusal, "btrfs"):
+                    wd.btrfs_devs("/")
+
+    def test_root_devices_rejects_missing_second_device_before_claim(self):
+        show = ("Total devices 2 FS bytes used 512\n"
+                "devid 1 size 1024 used 512 path /dev/null\n"
+                "devid 2 size 0 used 0 path /dev/zero MISSING\n")
+        with mock.patch.object(wd, "run", side_effect=["btrfs\n", show]) as run:
+            with self.assertRaisesRegex(wd.Refusal, "btrfs"):
+                wd.root_devices("/")
+            self.assertEqual(run.call_count, 2)
+
+    def test_btrfs_allows_an_unallocated_new_device_beside_root(self):
+        show = ("Total devices 2 FS bytes used 512\n"
+                "devid 1 size 1024 used 512 path /dev/null\n"
+                "devid 2 size 2048 used 0 path /dev/zero\n")
+        with mock.patch.object(wd, "run", return_value=show):
+            self.assertEqual(wd.btrfs_devs("/"), [
+                {"devid": "1", "size": 1024, "used": 512, "path": "/dev/null"},
+                {"devid": "2", "size": 2048, "used": 0, "path": "/dev/zero"}])
+
     def test_root_devices_resolves_links(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
@@ -794,6 +2659,492 @@ class SmallChecks(unittest.TestCase):
             self.assertEqual(wd.root_devices("/"), ["/dev/null"])
         finally:
             wd.run = orig
+
+    def test_remove_macos_disabled_by_default(self):
+        self.assertFalse(wd.REMOVE_MACOS_ENABLED)
+        with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
+            wd.require_enabled()
+        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"], ["initramfs"],
+                     ["thaw"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err):
+                rc = wd.main(argv)
+            self.assertEqual(rc, 2)
+            self.assertIn("temporarily disabled: see issue #423", err.getvalue())
+
+
+class EncryptedRoot(unittest.TestCase):
+    """An encrypted (dm-crypt) root: what is read of the mapping and what
+    of the partition has to be copied. The move itself is in image-test.sh."""
+
+    CRYPT = {"node": "/dev/dm-0", "name": "root", "part": "/dev/vda6", "offset": 16 * MIB,
+             "length": 100 * 1024 * MIB}
+
+    def test_copy_space_checks_mapping_and_allocation(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"])
+        fs = dict(path=crypt["node"], size=crypt["length"], used=2 << 30)
+        hole = crypt["offset"] + (3 << 30)
+        self.assertEqual(wd.crypt_copy_space(crypt, part, hole + MIB - 1, [fs]), 3 << 30)
+        for devices in ([], [fs, fs], [dict(fs, path="/dev/dm-8")], [dict(fs, size=fs["size"] + 1)],
+                        [dict(fs, used=0)], [dict(fs, used=fs["size"] + 1)]):
+            with self.subTest(devices=devices), self.assertRaises(wd.Refusal):
+                wd.crypt_copy_space(crypt, part, hole, devices)
+        for changed in (dict(part, size=part["size"] - 1), dict(part, node="/dev/vda7")):
+            with self.assertRaises(wd.Refusal):
+                wd.crypt_copy_space(crypt, changed, hole, [fs])
+        with self.assertRaisesRegex(wd.Refusal, "1 GiB reserve"):
+            wd.crypt_copy_space(crypt, part, wd.MIN_CLAIM, [fs])
+        with self.assertRaisesRegex(wd.Refusal, "1,048,576 bytes"):
+            wd.crypt_copy_space(crypt, part, hole - 4096, [fs])
+
+    def test_physical_usage_excludes_reserve_and_counts_both_dup_copies(self):
+        rows = [
+            {"bg-type": "Data", "bg-profile": "single", "total": 32 * MIB, "used": 24 * MIB},
+            {"bg-type": "Metadata", "bg-profile": "DUP", "total": 8 * MIB, "used": 5 * MIB},
+            {"bg-type": "System", "bg-profile": "DUP", "total": 2 * MIB, "used": MIB},
+            {"bg-type": "GlobalReserve", "bg-profile": "single", "total": MIB, "used": MIB},
+        ]
+
+        def usage(items, allocated=52 * MIB):
+            return wd.btrfs_physical_used(json.dumps({"filesystem-df": items}), allocated)
+
+        self.assertEqual(usage(rows), 36 * MIB)
+        self.assertEqual(usage(rows[:3][::-1]), 36 * MIB)
+        self.assertIsNone(usage(rows, 52 * MIB + 4096))
+        self.assertIsNone(usage([dict(row, used=0) for row in rows]))
+        for items in (None, {}, rows[1:], rows + [rows[0]], rows + [None], rows + [{}]):
+            with self.subTest(items=items):
+                self.assertIsNone(usage(items))
+        for bad in ({"used": -1}, {"total": 0}, {"used": 33 * MIB}, {"used": True},
+                    {"total": "0"}, {"bg-profile": "RAID1"}, {"bg-type": "Data+Metadata"}):
+            with self.subTest(field=bad):
+                self.assertIsNone(usage([dict(rows[0], **bad)] + rows[1:]))
+
+    def test_occupied_and_shrink_limits_are_separate_and_diagnostic_only(self):
+        target = 3 << 30
+        fs = dict(size=6 << 30, used=4 << 30, devid="5")
+        df = json.dumps({"filesystem-df": [
+            {"bg-type": "Data", "bg-profile": "single", "total": 3 << 30, "used": 2 << 30},
+            {"bg-type": "Metadata", "bg-profile": "DUP", "total": 504 * MIB, "used": 99 * MIB},
+            {"bg-type": "System", "bg-profile": "DUP", "total": 8 * MIB, "used": MIB}]})
+        minimum = subprocess.CompletedProcess([], 0, "4294967296 bytes (4.00GiB)\n", "")
+        with mock.patch.object(wd.subprocess, "run") as read:
+            read.side_effect = [subprocess.CompletedProcess([], 0, df, ""), minimum]
+            note = wd.allocation_diagnostics("/fixture", fs, target)
+            self.assertIn(f"exceed the allocation limit by {200 * MIB:,} bytes", note)
+            self.assertIn("exceeds the temporary shrink target", note)
+            self.assertIn("limits overlap", note)
+            for reply in (subprocess.CompletedProcess([], 1, df, ""),
+                          subprocess.CompletedProcess([], 0, df, "warning"),
+                          FileNotFoundError(), subprocess.TimeoutExpired("btrfs", 15)):
+                with self.subTest(reply=reply):
+                    read.side_effect = [reply, subprocess.TimeoutExpired("btrfs", 15)]
+                    note = wd.allocation_diagnostics("/fixture", fs, target)
+                    self.assertIn("occupied physical space could not be confirmed", note)
+                    self.assertIn("couldn't query the minimum", note)
+            read.reset_mock()
+            read.side_effect = [subprocess.CompletedProcess([], 0, df, "")]
+            note = wd.allocation_diagnostics("/fixture", dict(fs, size=fs["used"]), fs["used"])
+            self.assertIn("Unused space inside allocated chunks", note)
+            self.assertEqual(read.call_count, 1)
+
+    def test_minimum_shrink_bound_is_required_only_for_shrink(self):
+        target = 2 << 30
+        fs = dict(size=3 << 30, devid="4")
+        result = subprocess.CompletedProcess([], 0, f"{target} bytes (2.00GiB)\n", "")
+        with mock.patch.object(wd.subprocess, "run", return_value=result) as inspect:
+            wd.check_btrfs_shrink("/fixture", fs, fs["size"])
+            inspect.assert_not_called()
+            wd.check_btrfs_shrink("/fixture", fs, target)
+            self.assertEqual(inspect.call_args.kwargs["timeout"], 15)
+            with self.assertRaisesRegex(wd.Refusal, "exceeds the temporary shrink target"):
+                wd.check_btrfs_shrink("/fixture", fs, target - 4096)
+            for code, text, error in ((1, result.stdout, ""), (0, result.stdout, "warning"),
+                                      (0, "unknown", ""), (0, "0 bytes (0.00B)", ""),
+                                      (0, "4294967296 bytes (4.00GiB)", ""),
+                                      (0, result.stdout * 2, "")):
+                inspect.return_value = subprocess.CompletedProcess([], code, text, error)
+                with self.subTest(output=text), self.assertRaises(wd.Refusal):
+                    wd.check_btrfs_shrink("/fixture", fs, target)
+            for error in (FileNotFoundError(), subprocess.TimeoutExpired("btrfs", 15)):
+                inspect.side_effect = error
+                with self.assertRaises(wd.Refusal):
+                    wd.check_btrfs_shrink("/fixture", fs, target)
+
+    def test_shrink_confirms_fresh_device_before_and_after_resize(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"])
+        fs = dict(path=crypt["node"], size=crypt["length"], used=1 << 30, devid="3")
+        target = 3 << 30
+        st = dict(old=part, size=target + crypt["offset"])
+        a = types.SimpleNamespace(root="/fixture")
+        note = mock.Mock()
+        with mock.patch.object(wd, "crypt_problem", return_value=None), \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]) as devices, \
+                mock.patch.object(wd, "check_btrfs_shrink") as minimum, \
+                mock.patch.object(wd, "run") as run, mock.patch.object(wd, "PROGRESS"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            minimum.side_effect = wd.Refusal("minimum unknown")
+            with self.assertRaisesRegex(wd.Refusal, "minimum unknown"):
+                wd.crypt_prepare(a, st, crypt, note)
+            minimum.assert_called_once_with(a.root, fs, target)
+            note.assert_not_called()
+            run.assert_not_called()
+            minimum.side_effect = None
+            devices.side_effect = [[fs], [dict(fs, devid="4", size=target)]]
+            with self.assertRaisesRegex(wd.Refusal, "after the resize"):
+                wd.crypt_prepare(a, st, crypt, note)
+            run.assert_called_once_with(["btrfs", "filesystem", "resize", f"3:{target}", a.root])
+            note.assert_called_once_with("root-shrinking", shrinkTo=target)
+
+    def test_allocation_growth_blocks_resize_and_frozen_copy(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"], start=MIB, uuid="U")
+        fs = dict(path=crypt["node"], size=crypt["length"], used=(2 << 30) + 1)
+        hole = crypt["offset"] + (3 << 30)
+        a = types.SimpleNamespace(root="/fixture", reboot_on_stale=True, progress_from=0)
+        plan = dict(root=dict(uuid="U", start=MIB, end=MIB + part["size"]), newRoot=dict(size=hole))
+        note = mock.Mock()
+        with mock.patch.object(wd, "crypt_problem", return_value=None), \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]), \
+                mock.patch.object(wd, "run") as run, mock.patch.object(wd, "Direct") as direct, \
+                mock.patch.object(wd, "require_geometry"), mock.patch.object(wd, "PROGRESS"), \
+                mock.patch.object(wd, "frozen") as freeze:
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds"):
+                wd.crypt_prepare(a, dict(old=part, size=hole), crypt, note)
+            note.assert_not_called()
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds"):
+                wd.crypt_move(a, "/dev/vda", dict(parts=[part]), plan, crypt, note)
+            freeze.assert_called_once_with(a.root, None)
+            run.assert_not_called()
+            direct.assert_not_called()
+
+    def test_move_exception_thaws_only_before_gpt_write(self):
+        gib = 1 << 30
+        crypt = dict(self.CRYPT, length=50 * gib - self.CRYPT["offset"])
+        part = {"node": crypt["part"], "uuid": "U", "start": 100 * gib, "size": 50 * gib}
+        gpt = {"parts": [part]}
+        plan = {"root": {"uuid": "U", "start": 100 * gib, "end": 150 * gib},
+                "newRoot": {"start": 20 * gib, "size": 80 * gib}}
+        a = types.SimpleNamespace(root="/", reboot_on_stale=True, progress_from=0)
+        for failure in ("before write", "readback", "record"):
+            with self.subTest(failure=failure), contextlib.ExitStack() as stack:
+                def edit(_disk, _gpt, _ops, before_store):
+                    if failure == "before write":
+                        raise wd.Refusal(failure)
+                    before_store()
+                    self.assertIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+                    if failure == "readback":
+                        raise wd.Refusal(failure)
+                    return {"parts": [dict(part, start=20 * gib, size=130 * gib)]}
+
+                def note(phase, **kw):
+                    if phase == "moved-root":
+                        raise OSError(failure)
+
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                stack.enter_context(mock.patch.dict(os.environ, {wd.TEST_NO_RESTART: ""}))
+                stack.enter_context(mock.patch.object(wd, "require_geometry"))
+                stack.enter_context(mock.patch.object(wd, "crypt_problem", return_value=None))
+                fs = dict(size=MIB, used=MIB, path=crypt["node"])
+                stack.enter_context(mock.patch.object(wd, "btrfs_devs", return_value=[fs]))
+                stack.enter_context(mock.patch.object(wd, "disk_locked", contextlib.nullcontext))
+                dev = stack.enter_context(mock.patch.object(wd, "Direct")).return_value
+                dev.copy.return_value = dev.sha256.return_value = "hash"
+                stack.enter_context(mock.patch.object(wd, "gpt_edit", side_effect=edit))
+                stack.enter_context(mock.patch.object(wd, "PROGRESS"))
+                stack.enter_context(mock.patch.object(wd, "test_stop"))
+                stack.enter_context(mock.patch.object(wd, "root_has_async_discard",
+                                                      return_value=False))
+                stack.enter_context(mock.patch.object(wd.fcntl, "ioctl"))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                err = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                thaw = stack.enter_context(mock.patch.object(wd, "thaw"))
+                restart = stack.enter_context(mock.patch.object(wd, "restart_now"))
+                if failure == "record":
+                    self.assertEqual(wd.crypt_move(a, "/dev/vda", gpt, plan, crypt, note), 3)
+                    self.assertIn("Couldn't record the root move", err.getvalue())
+                else:
+                    with self.assertRaisesRegex(wd.Refusal, failure):
+                        wd.crypt_move(a, "/dev/vda", gpt, plan, crypt, note)
+                self.assertEqual(thaw.call_count, int(failure == "before write"))
+                self.assertEqual(restart.call_count, int(failure != "before write"))
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)
+
+    def test_thaw_requires_readable_geometry_of_encrypted_partition(self):
+        a = types.SimpleNamespace(chosen="/unused", disk="/dev/vda", root="/")
+        part = {"node": self.CRYPT["part"], "uuid": "U", "start": MIB, "size": MIB}
+        with mock.patch.dict(os.environ, {wd.TEST_NO_RESTART: ""}), \
+                mock.patch.object(wd, "read_chosen"), \
+                mock.patch.object(wd, "read_gpt", return_value={"parts": [part]}) as read_gpt, \
+                mock.patch.object(wd, "root_crypt", return_value=self.CRYPT) as root_crypt, \
+                mock.patch.object(wd, "kernel_parts", return_value={"6": (0, MIB)}) as kernel, \
+                mock.patch.object(wd, "thaw") as thaw, \
+                mock.patch.object(wd, "restart_now") as restart, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wd.cmd_thaw(a), 3)
+            restart.assert_called_once_with()
+            read_gpt.return_value = {"parts": []}
+            with self.assertRaisesRegex(wd.Refusal, "isn't in the partition table"):
+                wd.cmd_thaw(a)
+            read_gpt.return_value = {"parts": [part]}
+            root_crypt.side_effect = wd.Refusal("unreadable mapping")
+            with self.assertRaisesRegex(wd.Refusal, "unreadable mapping"):
+                wd.cmd_thaw(a)
+            root_crypt.side_effect = None
+            kernel.side_effect = OSError("unreadable kernel geometry")
+            with self.assertRaisesRegex(wd.Refusal, "unreadable kernel geometry"):
+                wd.cmd_thaw(a)
+            thaw.assert_not_called()
+            kernel.side_effect = None
+            kernel.return_value = {"6": (MIB, MIB)}
+            self.assertEqual(wd.cmd_thaw(a), 0)
+            thaw.assert_called_once()
+
+    def test_root_has_async_discard_parses_mount_options(self):
+        btrfs_async = ("rw,relatime,seclabel,compress=zstd:1,ssd,"
+                       "discard=async,space_cache=v2,subvol=/root\n")
+        btrfs_nodiscard = "rw,relatime,seclabel,compress=zstd:1,ssd,space_cache=v2,subvol=/root\n"
+        btrfs_sync = "rw,relatime,ssd,discard,space_cache=v2\n"
+        with mock.patch.object(wd, "run", return_value=btrfs_async) as run:
+            self.assertTrue(wd.root_has_async_discard("/"))
+            run.assert_called_once_with(["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", "/"])
+        with mock.patch.object(wd, "run", return_value=btrfs_nodiscard):
+            self.assertFalse(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value=btrfs_sync):
+            self.assertFalse(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value=btrfs_nodiscard + btrfs_async):
+            self.assertTrue(wd.root_has_async_discard("/"))
+        with mock.patch.object(wd, "run", return_value="\n"):
+            with self.assertRaisesRegex(wd.Refusal, "mount options"):
+                wd.root_has_async_discard("/")
+
+    def test_frozen_disables_and_restores_async_discard_around_freeze(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            events = []
+
+            def fake_run(argv, **kw):
+                events.append(argv)
+                if argv[0] == "findmnt":
+                    # Async discard is active initially, gone after remount,nodiscard.
+                    if ["mount", "-o", "remount,nodiscard", td] in events:
+                        return "rw,relatime,ssd,space_cache=v2\n"
+                    return "rw,relatime,ssd,discard=async,space_cache=v2\n"
+                return ""
+
+            def fake_ioctl(_fd, req, _arg):
+                events.append(("ioctl", req))
+
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=fake_ioctl):
+                with wd.frozen(td, run_dir):
+                    self.assertTrue(os.path.isfile(marker))
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(events, [
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ["mount", "-o", "remount,nodiscard", td],
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ("ioctl", wd.FIFREEZE),
+                ("ioctl", wd.FITHAW),
+                ["mount", "-o", "remount,discard=async", td],
+            ])
+
+            # Without discard=async, frozen() skips remounting and writes no marker.
+            events.clear()
+            with mock.patch.object(wd, "run", side_effect=lambda argv, **kw: (
+                    events.append(argv) or "rw,relatime,ssd,space_cache=v2\n")), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=fake_ioctl):
+                with wd.frozen(td, run_dir):
+                    self.assertFalse(os.path.exists(marker))
+            self.assertEqual(events, [
+                ["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", td],
+                ("ioctl", wd.FIFREEZE),
+                ("ioctl", wd.FITHAW),
+            ])
+
+    def test_frozen_skips_restore_after_switch_or_when_thaw_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            remounts = []
+
+            def fake_run(argv, **kw):
+                if argv[0] == "findmnt":
+                    return "rw,ssd\n" if remounts else "rw,ssd,discard=async\n"
+                remounts.append(argv)
+                return ""
+
+            # After switching(), restart_now() runs without thawing or remounting.
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl"), \
+                    mock.patch.object(wd, "thaw") as thaw, \
+                    mock.patch.object(wd, "restart_now") as restart:
+                with wd.frozen(td, run_dir) as switching:
+                    switching()
+                restart.assert_called_once_with()
+                thaw.assert_not_called()
+            self.assertEqual(remounts, [["mount", "-o", "remount,nodiscard", td]])
+            self.assertTrue(os.path.isfile(marker))
+
+            # If FITHAW fails unexpectedly, do not remount a still-frozen fs.
+            remounts.clear()
+            with mock.patch.object(wd, "run", side_effect=fake_run), \
+                    mock.patch.object(wd.fcntl, "ioctl"), \
+                    mock.patch.object(wd, "thaw", return_value=None):
+                with wd.frozen(td, run_dir):
+                    pass
+            self.assertEqual(remounts, [["mount", "-o", "remount,nodiscard", td]])
+            self.assertTrue(os.path.isfile(marker))
+
+    def test_frozen_failure_paths_and_restores_on_freeze_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+
+            # Remount nodiscard fails -> refuse before FIFREEZE, clear marker.
+            def fail_nodiscard(argv, **kw):
+                if argv[0] == "findmnt":
+                    return "rw,discard=async\n"
+                raise wd.Refusal("mount failed")
+
+            with mock.patch.object(wd, "run", side_effect=fail_nodiscard), \
+                    mock.patch.object(wd.fcntl, "ioctl") as ioctl:
+                with self.assertRaisesRegex(wd.Refusal, "disable async discard"):
+                    with wd.frozen(td, run_dir):
+                        pass
+                ioctl.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+
+            # discard=async still active after remount -> refuse before FIFREEZE.
+            with mock.patch.object(wd, "run", return_value="rw,discard=async\n"), \
+                    mock.patch.object(wd.fcntl, "ioctl") as ioctl:
+                with self.assertRaisesRegex(wd.Refusal, "still active"):
+                    with wd.frozen(td, run_dir):
+                        pass
+                ioctl.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+
+            # FIFREEZE fails after remount,nodiscard -> restore discard=async and clear marker.
+            calls = []
+
+            def ok_remount(argv, **kw):
+                calls.append(argv)
+                if argv[0] == "findmnt":
+                    if ["mount", "-o", "remount,nodiscard", td] in calls:
+                        return "rw,ssd\n"
+                    return "rw,ssd,discard=async\n"
+                return ""
+
+            with mock.patch.object(wd, "run", side_effect=ok_remount), \
+                    mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EBUSY, "busy")):
+                with self.assertRaisesRegex(wd.Refusal, "Couldn't freeze"):
+                    with wd.frozen(td, run_dir):
+                        pass
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(calls[-1], ["mount", "-o", "remount,discard=async", td])
+
+    def test_cmd_thaw_restores_async_discard_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            marker = os.path.join(run_dir, wd.RESTORE_DISCARD_ASYNC)
+            part = {"node": self.CRYPT["part"], "uuid": "U", "start": MIB, "size": MIB}
+            a = types.SimpleNamespace(chosen="/unused", disk="/dev/vda", root=td, run_dir=run_dir)
+            for thaw_result, expect_restore in ((True, True), (False, True), (None, False)):
+                with self.subTest(thaw_result=thaw_result):
+                    wd._write_discard_marker(run_dir)
+                    with mock.patch.dict(os.environ, {wd.TEST_NO_RESTART: ""}), \
+                            mock.patch.object(wd, "read_chosen"), \
+                            mock.patch.object(wd, "read_gpt", return_value={"parts": [part]}), \
+                            mock.patch.object(wd, "root_crypt", return_value=self.CRYPT), \
+                            mock.patch.object(wd, "kernel_parts", return_value={"6": (MIB, MIB)}), \
+                            mock.patch.object(wd, "thaw", return_value=thaw_result), \
+                            mock.patch.object(wd, "run") as run, \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(wd.cmd_thaw(a), 0)
+                    if expect_restore:
+                        run.assert_called_once_with(["mount", "-o", "remount,discard=async", td])
+                        self.assertFalse(os.path.exists(marker))
+                    else:
+                        run.assert_not_called()
+                        self.assertTrue(os.path.isfile(marker))
+
+        with mock.patch.object(wd.fcntl, "ioctl", return_value=0):
+            self.assertIs(wd.thaw(0), True)
+        with mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EINVAL, "not frozen")):
+            self.assertIs(wd.thaw(0), False)
+        with mock.patch.object(wd.fcntl, "ioctl", side_effect=OSError(errno.EPERM, "denied")):
+            self.assertIsNone(wd.thaw(0))
+
+    def test_crypt_table(self):
+        line = "0 419397632 crypt aes-xts-plain64 :64:logon:cryptsetup:x-d0 0 259:6 32768 " \
+            "1 allow_discards\n"
+        self.assertEqual(wd.parse_crypt_table(line), (32768 * 512, 419397632 * 512))
+        for bad in ("",
+                    "0 100 linear 259:6 0\n",
+                    "0 100 crypt aes-xts-plain64 0 0 259:6\n",                 # too short
+                    "8 100 crypt aes-xts-plain64 0 0 259:6 32768\n",           # not from 0
+                    "0 100 crypt aes-xts-plain64 0 8 259:6 32768\n",           # iv offset
+                    "0 100 crypt aes-xts-plain64 0 x 259:6 32768\n",
+                    line + "419397632 8 crypt aes-xts-plain64 0 0 259:6 9\n"):  # two segments
+            with self.subTest(table=bad), self.assertRaises(wd.Refusal):
+                wd.parse_crypt_table(bad)
+
+    def test_what_is_copied(self):
+        c, part = self.CRYPT, 16 * MIB + 100 * 1024 * MIB
+        # The LUKS header and the file system, never more than the partition.
+        self.assertEqual(wd.crypt_need(c, 40 * 1024 * MIB, part), 16 * MIB + 40 * 1024 * MIB)
+        self.assertEqual(wd.crypt_need(c, 40 * 1024 * MIB + 1, part),
+                         16 * MIB + 40 * 1024 * MIB + 4096)
+        self.assertEqual(wd.crypt_need(c, 100 * 1024 * MIB, part), part)
+        # The file system a hole can take is what crypt_need then fits into
+        # it, also when the hole isn't a whole number of MiB.
+        for hole in (50 * 1024 * MIB, 50 * 1024 * MIB + 4096, 16 * MIB + 5, 3 * MIB):
+            room = wd.crypt_fs_room(c, hole)
+            self.assertEqual(room % MIB, 0)
+            if room:
+                self.assertLessEqual(wd.crypt_need(c, room, part), hole)
+            else:
+                self.assertLess(hole, 17 * MIB)
+
+    def with_tools(self, kind, show):
+        saved = {k: getattr(wd, k) for k in ("run", "crypt_mapping")}
+        wd.run = lambda argv, input=None, check=True: {
+            "findmnt": "btrfs\n", "btrfs": show, "lsblk": kind}[argv[0]]
+        wd.crypt_mapping = lambda node: dict(self.CRYPT, node=node)
+        self.addCleanup(lambda: [setattr(wd, k, v) for k, v in saved.items()])
+
+    def test_encrypted_root_counts_as_its_partition_only_when_asked(self):
+        self.with_tools("crypt\n", "\tdevid 1 size 10 used 5 path /dev/null\n")
+        crypt = wd.root_crypt("/")
+        self.assertEqual(crypt["node"], "/dev/null")
+        # Without it (the claim that adds a plain partition) it still refuses.
+        with self.assertRaisesRegex(wd.Refusal, "unencrypted"):
+            wd.root_devices("/")
+        wd.run = lambda argv, input=None, check=True: {
+            "findmnt": "btrfs\n", "btrfs": "\tdevid 1 size 10 used 5 path /dev/null\n",
+            "lsblk": "part\n" if argv[-1] == "/dev/zero" else "crypt\n"}[argv[0]]
+        self.assertEqual(wd.root_devices("/", None, dict(crypt, part="/dev/zero")), ["/dev/zero"])
+
+    def test_plain_or_two_device_root_is_not_encrypted(self):
+        self.with_tools("part\n", "\tdevid 1 size 10 used 5 path /dev/null\n")
+        self.assertIsNone(wd.root_crypt("/"))
+        self.with_tools("crypt\n", "\tdevid 1 size 10 used 5 path /dev/null\n"
+                                   "\tdevid 2 size 10 used 5 path /dev/zero\n")
+        self.assertIsNone(wd.root_crypt("/"))
+
+    def test_plan_names_the_encrypted_copy(self):
+        plan = {"moves": {}, "root": {"uuid": "U", "start": 900, "end": 1000},
+                "newRoot": {"start": 100, "size": 800}}
+        saved = wd.MOVED
+        wd.MOVED = ()
+        try:
+            self.assertIn("copied as it is to byte 100", wd.plan_lines(plan, self.CRYPT)[-1])
+            self.assertNotIn("copied as it is", wd.plan_lines(plan)[-1])
+        finally:
+            wd.MOVED = saved
 
 
 if __name__ == "__main__":

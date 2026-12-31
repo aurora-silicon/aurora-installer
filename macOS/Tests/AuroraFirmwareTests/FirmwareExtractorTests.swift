@@ -6,14 +6,13 @@ import XCTest
 final class FirmwareExtractorTests: XCTestCase, @unchecked Sendable {
   func testBundledRecipeAdmitsOnlyItsExactModelAndBoundedPartialDownload() throws {
     let plan = try FirmwareExtractionPlan.bundled(for: "apple,j700")
-    // The 6 GHz policy table adds one 14,728,357-byte output. Its compressed
-    // extents lie in segments already fetched for the other radio files, so
-    // the partial download is unchanged; only local publication space grows.
-    XCTAssertEqual(plan.authenticatedRangeBytes, 15_996_940)
-    XCTAssertEqual(plan.sourceSizeBytes, 19_772_231_540)
+    // Pin the 26B123 range budget separately from the space needed to
+    // publish the 14 extracted files, including filesystem block rounding.
+    XCTAssertEqual(plan.authenticatedRangeBytes, 11_865_228)
+    XCTAssertEqual(plan.sourceSizeBytes, 25_595_669_503)
     XCTAssertEqual(plan.outputs.count, 14)
-    XCTAssertEqual(plan.outputs.reduce(0) { $0 + $1.sizeBytes }, 46_743_151)
-    XCTAssertEqual(plan.requiredDiskBytes, 47_824_896)
+    XCTAssertEqual(plan.outputs.reduce(0) { $0 + $1.sizeBytes }, 52_957_109)
+    XCTAssertEqual(plan.requiredDiskBytes, 54_042_624)
     for model in ["apple,j614s", "apple,j414s", "j700", "apple,j700/../other"] {
       XCTAssertThrowsError(try FirmwareExtractionPlan.bundled(for: model))
     }

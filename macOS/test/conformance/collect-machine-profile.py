@@ -33,7 +33,20 @@ def dt(path):
 
 def dt_str(path):
     v = dt(path)
-    return None if v is None else v.split(b'\0')[0].decode(errors='replace')
+    if v is None:
+        return None
+    s = v.split(b'\0', 1)[0].decode(errors='replace').strip()
+    return s or None
+
+
+def dt_uuid(path):
+    s = dt_str(path)
+    if not s:
+        return None
+    try:
+        return str(uuidlib.UUID(s))
+    except ValueError:
+        return None
 
 
 def dt_u(path):
@@ -168,9 +181,12 @@ def main():
     disk = '/dev/nvme0n1'
     chosen = {}
     for name in sorted(os.listdir(CHOSEN)):
-        if any(name.startswith(p) for p in ('asahi,', 'u-boot,')) and 'mac-address' not in name \
-                and name not in ('asahi,efi-system-partition',):
-            chosen[name] = dt_str(os.path.join(CHOSEN, name))
+        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi, names.
+        if any(name.startswith(p) for p in ('aurora,', 'asahi,', 'u-boot,')) and 'mac-address' not in name \
+                and name not in ('aurora,efi-system-partition', 'asahi,efi-system-partition'):
+            val = dt_str(os.path.join(CHOSEN, name))
+            if val is not None:
+                chosen[name] = val
     comp = dt('/proc/device-tree/compatible').split(b'\0')
     g = gpt(disk)
     for p in g['partitions']:
@@ -191,7 +207,9 @@ def main():
         'compatible': [c.decode() for c in comp if c],
         'model': dt_str('/proc/device-tree/model'),
         'chosen': chosen,
-        'esp_partuuid': dt_str(CHOSEN + '/asahi,efi-system-partition'),
+        'esp_partuuid': dt_uuid(CHOSEN + '/aurora,efi-system-partition')
+        or dt_uuid(CHOSEN + '/asahi,efi-system-partition')
+        or dt_str(CHOSEN + '/asahi,efi-system-partition'),
         'kernel': os.uname().release,
         'disk': g,
     }

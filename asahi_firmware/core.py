@@ -7,6 +7,10 @@ UBOOT_FILES = set([
     "asmedia/asm2214a-apple.bin"
 ])
 
+def is_macos_sidecar(name):
+    """Return whether one path component is AppleDouble or Finder metadata."""
+    return name.startswith("._") or name == ".DS_Store"
+
 class FWFile(object):
     def __init__(self, name, data, sha=None):
         # sha: data's known SHA-256 (an alias of a file already read).
@@ -28,17 +32,20 @@ class FWFile(object):
 class FWPackageBusy(RuntimeError):
     """Another run is writing a package into the same directory."""
 
+class FWPackageConflict(ValueError):
+    """Collectors disagree on the contents or mode of one output name."""
+
 class FWPackage(object):
     # The package is built under temporary names beside the final ones and
     # renamed into place by close(), so a run that fails (or never reaches
     # close()) leaves the previous package as it was.
     #
     # close() renames the files one at a time, manifest.txt last. When a
-    # rename fails, the files already renamed are put back from the copies
-    # kept of the previous ones, so the directory holds the old package or
-    # the new one, not a mix. A crash or power loss during close() can leave
-    # a mix, or a missing file on filesystems where the backup is renamed
-    # aside. A new manifest is installed only after the package files.
+    # rename or directory sync fails, the files already renamed are put
+    # back from the copies kept of the previous ones. A second filesystem
+    # error, crash or power loss during close() can leave a mix, or a
+    # missing file on filesystems where the backup is renamed aside.
+    # A new manifest is installed only after the package files.
     #
     # The directory is locked (flock) from the start to the end of the
     # package: a second run on the same directory fails with FWPackageBusy
@@ -54,13 +61,14 @@ class FWPackage(object):
         self._lock = None
         try:
             self._take_lock()
-            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w")
+            self.tarfile = tarfile.open(self._stage(self.tar_path), mode="w", bufsize=1 << 20)
             self.cpiofile = cpio.CPIO(self._stage(self.cpio_path))
         except BaseException:
             self.abort()
             raise
         self.closed = False
         self.hashes = {}
+        self.names = {}
         self.manifest = []
 
     def _take_lock(self):
@@ -153,12 +161,18 @@ class FWPackage(object):
             self._fsync(tmp)
         order = sorted(self._staged, key=lambda f: f == self.manifest_path)
         done = []
+        dirs = set()
         try:
             for final in order:
                 old = self._backup(final)
                 done.append((final, old))
+                dirs.add(os.path.dirname(final) or ".")
                 os.replace(self._staged[final], final)
                 del self._staged[final]
+            # Keep the previous copies until the directory changes are
+            # durable, not just until the final rename succeeds.
+            for d in sorted(dirs):
+                self._fsync(d, directory=True)
         except BaseException:
             for final, old in reversed(done):
                 try:
@@ -174,9 +188,14 @@ class FWPackage(object):
                         os.replace(old, final)
                 except OSError:
                     pass
+            # The original failure must still be reported if syncing the
+            # restored names fails too. This remains best-effort rollback.
+            for d in sorted(dirs):
+                try:
+                    self._fsync(d, directory=True)
+                except OSError:
+                    pass
             raise
-        for d in sorted(set(os.path.dirname(f) or "." for f, _ in done)):
-            self._fsync(d, directory=True)
         for _, old in done:
             if old is not None:
                 try:
@@ -246,6 +265,13 @@ class FWPackage(object):
         if mode is not None:
             ti.mode = mode
         key = (data.sha, ti.mode)
+        if name in self.names:
+            if self.names[name] != key:
+                raise FWPackageConflict("Conflicting firmware output name")
+            # Repeating the same output must not create a self-hardlink or
+            # a second CPIO/manifest record. Other names still deduplicate.
+            return
+        self.names[name] = key
         fd = None
         if key in self.hashes:
             ti.type = tarfile.LNKTYPE

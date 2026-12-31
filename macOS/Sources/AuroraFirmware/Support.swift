@@ -124,3 +124,32 @@ public func verifyStage1(_ input: URL, digest: String, size: String) throws {
   let data = try readRegular(input, maximum: 16 * 1024 * 1024)
   try require(data.count == size && data.sha256 == digest, "Raw Stage 1 is missing or changed.")
 }
+
+/// Disjoint per-index result storage for bounded `DispatchQueue.concurrentPerform`
+/// workers under Swift 6 strict concurrency. Each worker writes only to its own
+/// index range before the caller collects results sequentially.
+struct ConcurrentSlotBuffer<T>: @unchecked Sendable {
+  private let base: UnsafeMutablePointer<T?>
+  let count: Int
+
+  init(count: Int) {
+    self.count = count
+    base = UnsafeMutablePointer<T?>.allocate(capacity: max(1, count))
+    if count > 0 { base.initialize(repeating: nil, count: count) }
+  }
+
+  func store(_ value: T, at index: Int) {
+    precondition(index >= 0 && index < count)
+    base[index] = value
+  }
+
+  func load(at index: Int) -> T? {
+    precondition(index >= 0 && index < count)
+    return base[index]
+  }
+
+  func deallocate() {
+    if count > 0 { base.deinitialize(count: count) }
+    base.deallocate()
+  }
+}

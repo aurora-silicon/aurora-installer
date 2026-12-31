@@ -125,6 +125,20 @@
    "sha256": "b3f4cb057d73722af2a2840884778fd9fc5f433aa263d37767ebd44529b3c6f4",
    "size_bytes": 20928022286,
    "url": "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw"
+  },
+  {
+   "boards": {
+    "j804ap": 45,
+    "j833ctap": 46
+   },
+   "build": "26B7124",
+   "recipes": {
+    "45": "2d89be1ed4e247b2483ddcf23a58036ef360bc0013858b7b65602a6db8f2971d",
+    "46": "6be4e734e41377e1291c4254346555e2492251c2412d92033308f98b4ba08ee6"
+   },
+   "sha256": "44f88c404b409847bd164f1e87a7e3d3968b9c68376a76c913c4902ca0fb4bfc",
+   "size_bytes": 20867518362,
+   "url": "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw"
   }
  ],
  "kind": "aurora-speaker-tuning-restore-images",

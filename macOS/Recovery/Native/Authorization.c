@@ -123,6 +123,8 @@ static int authorization_run_logged(const char *executable, char *const argument
     term.c_lflag |= ECHO;
     term.c_lflag &= ~ECHONL;
     if(tcsetattr(slave,TCSANOW,&term)) { close(master);close(slave);return TERMINAL_FAILED; }
+    long open_max=sysconf(_SC_OPEN_MAX);
+    int fd_limit=(open_max>=64 && open_max<=4096)?(int)open_max:4096;
     pid_t child=fork();
     if(child<0) { close(master);close(slave);return FORK_FAILED; }
     if(!child) {
@@ -132,7 +134,9 @@ static int authorization_run_logged(const char *executable, char *const argument
         for(int fd=0;fd<3;fd++) {
             if(dup2(slave,fd)<0 || fcntl(fd,F_SETFD,0)<0)_exit(123);
         }
-        if(slave>2)close(slave);
+        /* Close slave and any non-CLOEXEC descriptors inherited from the parent. */
+        for(int fd=3;fd<fd_limit;fd++)close(fd);
+        if(slave>=fd_limit)close(slave);
         execv(executable,arguments);_exit(127);
     }
     close(slave);
@@ -148,7 +152,11 @@ static int authorization_run_logged(const char *executable, char *const argument
             if(done==child) { exited=true;result=WIFEXITED(status)?WEXITSTATUS(status):CHILD_SIGNAL; }
             else if(done<0) { if(errno==EINTR)continue;result=WAIT_FAILED;break; }
         }
-        if(time(NULL)>=deadline) { result=TIMED_OUT;break; }
+        if(time(NULL)>=deadline) {
+            /* Bound the drain even after waitpid has collected the exit status. */
+            if(!exited)result=TIMED_OUT;
+            break;
+        }
         /* kmutil prints Password: before getpass(""). Sending immediately
          * races getpass's TCSAFLUSH and loses the response. Wait for its echo
          * mode transition instead of guessing a delay or resending secrets. */

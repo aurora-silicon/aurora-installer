@@ -65,13 +65,12 @@
         try? FileManager.default.removeItem(at: metadata.fileURL.deletingLastPathComponent())
       }
       struct Reached: Error { let url: URL }
-      for (device, chip, boot, macOS, recovery) in [
-        ("apple,j274", UInt64(0x8103), "iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
-        ("apple,j413", 0x8112, "mBoot-20457.41.3", "27.2", "26.2.123.0.0,0"),
-        ("apple,j414s", 0x6020, "iBoot-11881.1.1", "15.1", "24.1.0.0.0,0"),
+      for (device, chip) in [
+        ("apple,j274", UInt64(0x8103)), ("apple,j413", 0x8112), ("apple,j414s", 0x6020),
       ] {
         let hardware = NativeInspectionHardware(
-          chipID: chip, bootVersion: boot, macOSVersion: macOS, recoveryVersion: recovery)
+          chipID: chip, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+          recoveryVersion: "26.2.123.0.0,0")
         let estimator = NativeStubStagingEstimator(
           facts: { .init(deviceIdentifier: device, hardware: hardware) }, boardID: { 1 },
           open: { throw Reached(url: $0) })
@@ -79,7 +78,8 @@
           _ = try await estimator.requiredFreeBytes(deviceIdentifier: device, metadata: metadata)
           XCTFail("\(device): the stand-in reader returned")
         } catch let reached as Reached {
-          XCTAssertTrue(reached.url.lastPathComponent.hasSuffix("_Restore.ipsw"), device)
+          XCTAssertEqual(
+            reached.url.lastPathComponent, "UniversalMac_27.2_26B123_Restore.ipsw", device)
         }
       }
     }

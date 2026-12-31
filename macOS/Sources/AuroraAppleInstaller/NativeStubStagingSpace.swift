@@ -226,8 +226,28 @@
       guard offset >= 0, count > 0, offset <= sizeBytes - count else {
         throw NativeStubFileError.invalidPlan
       }
-      if count >= 65_536 { return try await source.read(offset: offset, count: count) }
       let size = NativeStubRestoreCache.windowBytes
+      if count >= 65_536 {
+        let first = offset / size
+        let last = (offset + count - 1) / size
+        if count <= 2 * size,
+          (first...last).allSatisfy({ windows[$0] != nil || pending[$0] != nil })
+        {
+          var bytes = Data()
+          bytes.reserveCapacity(count)
+          var cursor = offset
+          while cursor < offset + count {
+            let index = cursor / size
+            let window = try await self.window(index, size: size)
+            let end = min(index * size + window.count, offset + count)
+            guard end > cursor else { throw NativeStubFileError.invalidPlan }
+            bytes.append(window.subdata(in: (cursor - index * size)..<(end - index * size)))
+            cursor = end
+          }
+          return bytes
+        }
+        return try await source.read(offset: offset, count: count)
+      }
       var bytes = Data()
       var cursor = offset
       while cursor < offset + count {
@@ -321,6 +341,7 @@
       if try NativeBootChain.machORefusal(
         metadata: data, deviceIdentifier: deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],
+        overrideVersion: stubOverride?.version,
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)) != nil
       {
         throw InstallerPlanPreparationError.releaseLacksMachOStartup
@@ -357,9 +378,11 @@
       }
       let requirement: NativeStubStagingRequirement
       do {
-        requirement = try await NativeStubStagingRequirement.estimate(
-          source: open(firmware.sourceURL), firmware: firmware,
-          deviceIdentifier: deviceIdentifier, boardID: boardID(), chipID: facts.hardware.chipID)
+        requirement = try await InstallerPerformance.measuring("ipsw_stub_estimate") {
+          try await NativeStubStagingRequirement.estimate(
+            source: open(firmware.sourceURL), firmware: firmware,
+            deviceIdentifier: deviceIdentifier, boardID: boardID(), chipID: facts.hardware.chipID)
+        }
       } catch NativeFirmwareSelectionError.updateArchiveOnly(let version) {
         // An update archive whose Recovery image patches an earlier one.
         throw InstallerPlanPreparationError.firmwareArchiveUnsupported(version: version)
@@ -398,6 +421,36 @@
           requiredBytes: overflow ? .max : required, availableBytes: macOSFreeBytes)
       }
       return limited
+    }
+
+    /// A shrink of macOS refused for its size counts Aurora's partition and
+    /// the download, not what the stub stage needs afterwards. This raises the
+    /// requirement to cover both, so the person frees space once. Freed bytes
+    /// count toward either limit, so the larger shortfall is enough.
+    public static func includingStaging(
+      _ error: InstallerAllocationRecommendationError, inventory: ValidatedEngineInventory,
+      target: InstallerPlanTarget?, macOSStoreIdentifier: String, macOSFreeBytes: UInt64,
+      outstandingDownloadBytes: UInt64, stagingBytes: UInt64
+    ) -> InstallerAllocationRecommendationError {
+      guard case .insufficientSpace(let required, let available) = error else { return error }
+      let candidates = inventory.candidates.filter {
+        ["free", "resize"].contains($0.kind) && (target?.matches($0) ?? true)
+      }
+      // Files deleted in macOS help only a shrink of macOS itself.
+      guard candidates.count == 1, let candidate = candidates.first, candidate.kind == "resize",
+        candidate.sourceIdentifier == macOSStoreIdentifier
+      else { return error }
+      var needed = InstallerAllocationRecommendation.alignUp(
+        candidate.minimumInstallBytes, unit: NativePlanRequest.allocationUnitBytes)
+      for bytes in [outstandingDownloadBytes, stagingBytes] {
+        let (sum, overflow) = needed.addingReportingOverflow(bytes)
+        guard !overflow else { return error }
+        needed = sum
+      }
+      let shortfall = max(
+        required - min(required, available), needed - min(needed, macOSFreeBytes))
+      let (total, overflow) = available.addingReportingOverflow(shortfall)
+      return overflow ? error : .insufficientSpace(requiredBytes: total, availableBytes: available)
     }
   }
 #endif

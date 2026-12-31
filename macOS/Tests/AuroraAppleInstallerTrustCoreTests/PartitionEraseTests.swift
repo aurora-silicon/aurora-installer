@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
   import XCTest
 
@@ -88,6 +89,322 @@
       XCTAssertLessThanOrEqual(recommendation.maximumBytes, free.lengthBytes)
       XCTAssertGreaterThan(
         recommendation.maximumBytes + NativePlanRequest.allocationUnitBytes, free.lengthBytes)
+    }
+
+    func testTwoMemberBtrfsRootPerRowEraseAndFreshInstallPath() throws {
+      // Synthetic copy of a 251 GB internal GPT layout whose Btrfs root spans
+      // two internal Linux partitions separated by the Fedora startup container:
+      // ISC (576.7 MB), macOS (73.1 GB), Linux Btrfs member 2 (27.9 GB),
+      // Fedora stub (6.0 GB), EFI (524.3 MB), /boot (1.1 GB),
+      // Linux Btrfs member 1 (136.5 GB), Apple Recovery (5.4 GB).
+      let diskSize: UInt64 = 251_000_193_024
+      let iscUUID = Fixture.uuid(101)
+      let macOSStoreUUID = Fixture.uuid(102)
+      let macOSContainerUUID = Fixture.uuid(120)
+      let member2UUID = Fixture.uuid(103)
+      let stubUUID = Fixture.uuid(104)
+      let stubContainerUUID = Fixture.uuid(140)
+      let stubGroupUUID = Fixture.uuid(149)
+      let espUUID = Fixture.uuid(105)
+      let bootUUID = Fixture.uuid(106)
+      let member1UUID = Fixture.uuid(107)
+      let recoveryUUID = Fixture.uuid(108)
+      let btrfsFSID = "2F2D58AC-1BCD-4CE0-A66C-DEF37F2F873A"
+
+      let iscSize: UInt64 = 576_716_800
+      let macOSSize: UInt64 = 73_100_001_280
+      let member2Size: UInt64 = 27_900_002_304
+      let stubSize: UInt64 = 5_999_951_872
+      let espSize: UInt64 = 524_288_000
+      let bootSize: UInt64 = 1_100_001_280
+      let recoverySize: UInt64 = 5_368_709_120
+      let recoveryOffset = diskSize - 24_576 - recoverySize
+
+      var offset: UInt64 = 24_576
+      func makePart(_ index: Int, _ type: String, _ uuid: String, _ size: UInt64, _ name: String)
+        -> RemovalPartition
+      {
+        let part = RemovalPartition(
+          identifier: "disk0s\(index)", uuid: uuid, type: type, offset: offset, size: size,
+          name: name)
+        offset += size
+        return part
+      }
+
+      let isc = makePart(1, "Apple_APFS_ISC", iscUUID, iscSize, "iSCPreboot")
+      let macOS = makePart(2, "Apple_APFS", macOSStoreUUID, macOSSize, "")
+      let member2 = makePart(3, "Linux Filesystem", member2UUID, member2Size, "")
+      let stub = makePart(4, "Apple_APFS", stubUUID, stubSize, "")
+      let esp = makePart(5, "EFI", espUUID, espSize, "EFI - AUROR")
+      let boot = makePart(6, "Linux Filesystem", bootUUID, bootSize, "")
+      let member1 = makePart(7, "Linux Filesystem", member1UUID, recoveryOffset - offset, "")
+      let recovery = RemovalPartition(
+        identifier: "disk0s8", uuid: recoveryUUID, type: "Apple_APFS_Recovery",
+        offset: recoveryOffset, size: recoverySize, name: "RecoveryOSContainer")
+
+      let snapshot = RemovalSnapshot(
+        disk: "disk0", devicePath: "/dev/disk0", diskSize: diskSize,
+        macOSStoreUUID: macOSStoreUUID, macOSContainerUUID: macOSContainerUUID,
+        partitions: [isc, macOS, member2, stub, esp, boot, member1, recovery],
+        containers: [
+          RemovalContainer(
+            uuid: macOSContainerUUID, storeUUID: macOSStoreUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: Fixture.uuid(201), name: "Macintosh HD", roles: ["System"],
+                group: Fixture.uuid(209), identifier: "disk4s1")
+            ]),
+          RemovalContainer(
+            uuid: stubContainerUUID, storeUUID: stubUUID,
+            volumes: Fixture.systemVolumes(
+              "Aurora Fedora Remix", number: 2, group: stubGroupUUID)),
+        ])
+      let containerFacts: [NativeContainerFacts] = [
+        NativeContainerFacts(
+          storeUUID: macOSStoreUUID, capacity: macOSSize, free: 16 << 30,
+          preferredMinimum: 58 << 30,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(209), label: "Macintosh HD", stub: false, version: "26.7.3")
+          ]),
+        NativeContainerFacts(
+          storeUUID: stubUUID, capacity: stubSize, free: 500_000_000, preferredMinimum: 0,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: stubGroupUUID, label: "Aurora Fedora Remix", stub: true, version: "26.7.3",
+              bootPartitions: [espUUID])
+          ]),
+      ]
+
+      let disk = FakeRemovalDisk(snapshot, install: nil)
+      disk.btrfsSuperblocks[member1UUID] = NativeBtrfsSuperblock(fsid: btrfsFSID, numDevices: 2)
+      disk.btrfsSuperblocks[member2UUID] = NativeBtrfsSuperblock(fsid: btrfsFSID, numDevices: 2)
+      let collect: @Sendable () throws -> NativeCollectedDisk = {
+        NativeCollectedDisk(
+          snapshot: disk.state,
+          containers: containerFacts.filter { fact in
+            disk.state.partitions.contains { $0.uuid == fact.storeUUID }
+          })
+      }
+
+      // 1. Combined Erase Linux refuses this non-standard 5-partition Linux layout.
+      XCTAssertThrowsError(try RemovalLayout.recognize(disk.state))
+
+      // 2. Partitions screen exposes both Linux rows as erasable while protecting
+      // ISC, running macOS, and Apple Recovery.
+      let initialLayout = try NativeDiskLayout(try collect())
+      XCTAssertEqual(
+        initialLayout.regions.map(\.kind),
+        [.appleSystem, .macOS, .linux, .linux, .appleSystem])
+      XCTAssertFalse(initialLayout.regions[0].isErasable)
+      XCTAssertFalse(initialLayout.regions[1].isErasable)
+      XCTAssertTrue(initialLayout.regions[2].isErasable)
+      XCTAssertFalse(initialLayout.regions[2].recognized)
+      XCTAssertFalse(initialLayout.regions[2].hasStartupVolume)
+      XCTAssertFalse(initialLayout.regions[2].startsWithEFI)
+      XCTAssertEqual(initialLayout.regions[2].memberUUIDs, [member2UUID])
+      XCTAssertTrue(initialLayout.regions[3].isErasable)
+      XCTAssertTrue(initialLayout.regions[3].recognized)
+      XCTAssertEqual(
+        initialLayout.regions[3].memberUUIDs, [stubUUID, espUUID, bootUUID, member1UUID])
+      XCTAssertFalse(initialLayout.regions[4].isErasable)
+
+      // 3. Multi-device Btrfs check identifies disk0s3 as peer of disk0s7.
+      let peerCheck = try XCTUnwrap(
+        NativeBtrfsSuperblock.multiDevicePeerPartitions(
+          for: member1, in: disk.state, read: disk.btrfsSuperblock(of:)))
+      XCTAssertEqual(peerCheck.deviceCount, 2)
+      XCTAssertEqual(peerCheck.peers.map(\.identifier), ["disk0s3"])
+
+      // 4. Per-row Erase of the Fedora row warns about disk0s3 and deletes s4..s7.
+      let fedoraPlan = try AuroraRemovalPlan(erasing: stubUUID, disks: disk, collect: collect)
+      let fedoraTicket = fedoraPlan.ticket(id: UUID())
+      XCTAssertEqual(fedoraTicket.kind, .eraseToFreeSpace)
+      XCTAssertTrue(fedoraTicket.erases(exactly: [stubUUID, espUUID, bootUUID, member1UUID]))
+      XCTAssertTrue(
+        fedoraTicket.notes.contains {
+          $0.contains("disk0s7") && $0.contains("2-device Btrfs") && $0.contains("disk0s3")
+        }, fedoraTicket.notes.joined(separator: "\n"))
+      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(fedoraPlan) { _ in }
+
+      // 5. Per-row Erase of the 27.9 GB Linux member deletes disk0s3 and merges
+      // both old Linux regions into one contiguous ~172 GB free extent after macOS.
+      let member2Plan = try AuroraRemovalPlan(erasing: member2UUID, disks: disk, collect: collect)
+      let member2Ticket = member2Plan.ticket(id: UUID())
+      XCTAssertEqual(member2Ticket.kind, .eraseToFreeSpace)
+      XCTAssertTrue(member2Ticket.erases(exactly: [member2UUID]))
+      XCTAssertTrue(
+        member2Ticket.notes.contains {
+          $0.contains("disk0s3") && $0.contains("not among the remaining partitions on this disk")
+        }, member2Ticket.notes.joined(separator: "\n"))
+      let expectedMergedFree = NativeInspectionMath.alignDown(recovery.offset - macOS.end)
+      XCTAssertEqual(member2Ticket.freedBytes, expectedMergedFree)
+      try AuroraRemovalExecutor(disks: disk, collect: collect).execute(member2Plan) { _ in }
+
+      // 6. Both Linux members are gone; macOS, ISC, and Recovery are untouched;
+      // one contiguous free-space install target and Return Free Space are ready.
+      let after = try collect()
+      XCTAssertEqual(
+        after.snapshot.partitions.map(\.uuid), [iscUUID, macOSStoreUUID, recoveryUUID])
+      XCTAssertEqual(after.snapshot.partitions[1].size, macOSSize)
+      let transcript = try NativeDiskInventory.transcript(
+        device: "apple,j700", snapshot: after.snapshot, containers: after.containers,
+        metadata: NativeInspectionPolicy.sealed().baselineMetadata, stubBytes: stubSize)
+      let inventory = try XCTUnwrap(
+        AppleInstallerTrustCore().validateEngineTranscript(transcript).inventory)
+      let free = try XCTUnwrap(
+        inventory.candidates.first { $0.kind == "free" && $0.offsetBytes == macOS.end })
+      XCTAssertEqual(free.lengthBytes, expectedMergedFree)
+      let removalAfter = try RemovalLayout.recognize(after.snapshot)
+      guard case .freeSpace(let keptMacOS, let targetBytes) = removalAfter else {
+        return XCTFail("Expected reclaimable freeSpace after erasing both Linux rows")
+      }
+      XCTAssertEqual(keptMacOS.uuid, macOSStoreUUID)
+      XCTAssertEqual(targetBytes, recovery.offset - macOS.offset)
+    }
+
+    func testAStartupVolumeBehindItsLinuxIsErasedTogetherWithIt() throws {
+      let fixture = try Fixture.base()
+      let esp = fixture.add(
+        "EFI", uuid: Fixture.uuid(700), size: 500 << 20, name: "EFI", after: 40 << 30)
+      let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(710), size: 1 << 30)
+      let root = fixture.add("Linux Filesystem", uuid: Fixture.uuid(720), size: 4 << 30)
+      let stub = fixture.addContainer(
+        uuid: Fixture.uuid(740), size: 8 << 30, after: 0,
+        volumes: Fixture.systemVolumes("Lab Linux", number: 75),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(759), label: "Lab Linux", stub: true, version: "27.2",
+            bootPartitions: [esp])
+        ])
+      let before = fixture.disk.state.partitions
+      let plan = try AuroraRemovalPlan(
+        erasing: stub, disks: fixture.disk, collect: fixture.collect)
+      XCTAssertTrue(plan.ticket(id: UUID()).erases(exactly: [esp, boot, root, stub]))
+      // The container still goes first.
+      XCTAssertEqual(plan.members.map(\.uuid), [stub, esp, boot, root])
+      try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+        _ in
+      }
+      XCTAssertEqual(
+        fixture.disk.operations,
+        ["container:\(stub)", "erase:\(esp)", "erase:\(boot)", "erase:\(root)"])
+      XCTAssertEqual(
+        fixture.disk.state.partitions,
+        before.filter { ![esp, boot, root, stub].contains($0.uuid) })
+    }
+
+    func testErasingLinuxKeepsTheNextSystemsEFIOnAMultibootMac() throws {
+      // The J516c had an alignment gap before Windows data. Windows Setup
+      // can also put a reserved or recovery partition after the EFI partition,
+      // and macOS reports some Windows GPT types by raw GUID.
+      let layouts: [(gap: UInt64, intermediates: [String])] = [
+        (0, []), (8 << 30, []),
+        (0, ["Microsoft Reserved"]), (8 << 30, ["Microsoft Reserved"]),
+        (0, ["E3C9E316-0B5C-4DB8-817D-F92DF00215AE"]),
+        (0, ["Windows Recovery"]), (8 << 30, ["Windows Recovery"]),
+        (0, ["DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"]),
+        (0, ["Microsoft Reserved", "Windows Recovery"]),
+        (8 << 30, ["Microsoft Reserved", "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"]),
+      ]
+      for (gap, intermediates) in layouts {
+        let fixture = try Fixture.base()
+        let esp = fixture.add(
+          "EFI", uuid: Fixture.uuid(801), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+        let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(802), size: 1 << 30)
+        let winEFI = fixture.add(
+          "EFI", uuid: Fixture.uuid(803), size: 512 << 20,
+          name: gap == 0 ? "WINEFI" : "", after: gap)
+        for (offset, intermediate) in intermediates.enumerated() {
+          fixture.add(
+            intermediate, uuid: Fixture.uuid(805 + offset),
+            size: intermediate.lowercased().contains("reserved")
+              || intermediate.hasPrefix("E3C9E316") ? 16 << 20 : 768 << 20)
+        }
+        fixture.add(
+          "Microsoft Basic Data", uuid: Fixture.uuid(804), size: 20 << 30,
+          name: "Windows11", after: intermediates.isEmpty ? 16 << 20 : 0)
+        let before = fixture.disk.state.partitions
+        let layout = try NativeDiskLayout(fixture.collect())
+        let row = layout.regions.first { $0.uuid == winEFI }
+        XCTAssertEqual(row?.kind, .other)
+        XCTAssertTrue(row?.name.contains("EFI") == true)
+        XCTAssertEqual(row?.isErasable, false)
+        XCTAssertThrowsError(
+          try AuroraRemovalPlan(erasing: winEFI, disks: fixture.disk, collect: fixture.collect))
+        let plan = try AuroraRemovalPlan(
+          erasing: esp, disks: fixture.disk, collect: fixture.collect)
+        XCTAssertEqual(plan.members.map(\.uuid), [esp, boot])
+        try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+          _ in
+        }
+        XCTAssertEqual(
+          fixture.disk.state.partitions, before.filter { $0.uuid != esp && $0.uuid != boot })
+      }
+    }
+
+    func testErasingLinuxKeepsAnotherLinuxOrUnknownSystemsEFIAfterIt() throws {
+      // Another Linux immediately after our Linux stays in its own row and is
+      // never folded into our erase plan.
+      do {
+        let fixture = try Fixture.base()
+        let esp1 = fixture.add(
+          "EFI", uuid: Fixture.uuid(821), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+        let root1 = fixture.add("Linux Filesystem", uuid: Fixture.uuid(822), size: 10 << 30)
+        let esp2 = fixture.add(
+          "EFI", uuid: Fixture.uuid(823), size: 512 << 20, name: "EFI - OTHER")
+        let root2 = fixture.add("Linux Filesystem", uuid: Fixture.uuid(824), size: 10 << 30)
+        let before = fixture.disk.state.partitions
+        let layout = try NativeDiskLayout(fixture.collect())
+        let first = try XCTUnwrap(layout.regions.first { $0.uuid == esp1 })
+        let second = try XCTUnwrap(layout.regions.first { $0.uuid == esp2 })
+        XCTAssertEqual(first.memberUUIDs, [esp1, root1])
+        XCTAssertEqual(second.memberUUIDs, [esp2, root2])
+        let plan = try AuroraRemovalPlan(
+          erasing: esp1, disks: fixture.disk, collect: fixture.collect)
+        XCTAssertEqual(plan.members.map(\.uuid), [esp1, root1])
+        try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+          _ in
+        }
+        XCTAssertEqual(
+          fixture.disk.state.partitions, before.filter { $0.uuid != esp1 && $0.uuid != root1 })
+      }
+
+      // An unknown system's EFI (FreeBSD, unknown GUID, or lone EFI) is kept
+      // out of our Linux row and is never erasable on its own.
+      let unknownFollowers: [String?] = [
+        "516E7CB6-6ECF-11D6-8FF8-00022D09712B",
+        "11111111-2222-3333-4444-555555555555",
+        nil,
+      ]
+      for follower in unknownFollowers {
+        for gap: UInt64 in [0, 4 << 30] {
+          let fixture = try Fixture.base()
+          let esp = fixture.add(
+            "EFI", uuid: Fixture.uuid(831), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+          let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(832), size: 1 << 30)
+          let otherEFI = fixture.add(
+            "EFI", uuid: Fixture.uuid(833), size: 512 << 20, name: "OTHER", after: gap)
+          if let follower {
+            fixture.add(follower, uuid: Fixture.uuid(834), size: 8 << 30)
+          }
+          let before = fixture.disk.state.partitions
+          let layout = try NativeDiskLayout(fixture.collect())
+          let row = try XCTUnwrap(layout.regions.first { $0.uuid == otherEFI })
+          XCTAssertEqual(row.kind, .other)
+          XCTAssertFalse(row.isErasable)
+          XCTAssertThrowsError(
+            try AuroraRemovalPlan(erasing: otherEFI, disks: fixture.disk, collect: fixture.collect))
+          let plan = try AuroraRemovalPlan(
+            erasing: esp, disks: fixture.disk, collect: fixture.collect)
+          XCTAssertEqual(plan.members.map(\.uuid), [esp, boot])
+          try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+            _ in
+          }
+          XCTAssertEqual(
+            fixture.disk.state.partitions, before.filter { $0.uuid != esp && $0.uuid != boot })
+        }
+      }
     }
 
     func testAPartitionWithAnotherFileSystemIsErasedAndAnAPFSDataContainerDeleted() throws {
@@ -203,6 +520,35 @@
       XCTAssertEqual(
         fixture.disk.state.containers,
         before.containers.filter { $0.storeUUID != secondary })
+    }
+
+    /// The review draws only each line's title, so it has to name everything
+    /// a person could miss in the container.
+    func testTheReviewNamesEverySystemAndDataVolumeOfAContainer() throws {
+      let backup = RemovalVolume(uuid: Fixture.uuid(741), name: "Backups", roles: ["Backup"])
+      let photos = RemovalVolume(uuid: Fixture.uuid(742), name: "Photo Archive", roles: [])
+      let music = RemovalVolume(uuid: Fixture.uuid(743), name: "Music", roles: [])
+      let leftData = RemovalVolume(
+        uuid: Fixture.uuid(744), name: "Old Mac - Data", roles: ["Data"], group: Fixture.uuid(744))
+      let systems =
+        Fixture.systemVolumes("macOS Beta", number: 71)
+        + Fixture.systemVolumes("macOS Work", number: 72)
+      let cases: [([RemovalVolume], String)] = [
+        (
+          systems + [photos, backup],
+          "Startup container “macOS Beta”, “macOS Work”, “Photo Archive”, “Backups”"
+        ),
+        ([photos, music], "APFS container “Photo Archive”, “Music”"),
+        ([leftData], "APFS container “Old Mac - Data”"),
+        (Fixture.systemVolumes("macOS Beta", number: 71), "Startup container “macOS Beta”"),
+      ]
+      for (volumes, title) in cases {
+        let fixture = try Fixture.base()
+        let store = fixture.addContainer(
+          uuid: Fixture.uuid(701), size: 60 << 30, after: 1 << 30, volumes: volumes)
+        let part = try XCTUnwrap(fixture.disk.state.partitions.first { $0.uuid == store })
+        XCTAssertEqual(RemovalText.erasedItem(part, fixture.disk.state).title, title)
+      }
     }
 
     func testTheRunningStoreIsProtectedEvenWhenItIsNotTheFirstMacOS() throws {
@@ -396,7 +742,7 @@
       ) {
         XCTAssertEqual(
           ($0 as? RemovalFailure)?.message,
-          "The bootloader of “Asahi” couldn’t be read, so any EFI partition might be the one it starts from. Erase “Asahi” first. Nothing was changed."
+          "The installer can’t tell which EFI partition “Asahi” starts from, so it won’t erase any while “Asahi” is there. Erase “Asahi” first. Nothing was changed."
         )
       }
       // The container itself may still go.
@@ -422,11 +768,225 @@
       }
       XCTAssertNil(NativeDiskCollector.bootPartitions(Refusing()))
       XCTAssertNil(NativeDiskCollector.bootPartitions(Missing()))
+      XCTAssertTrue(NativeDiskCollector.bootPartitionProbe(Missing()).missing)
+      XCTAssertFalse(NativeDiskCollector.bootPartitionProbe(Refusing()).missing)
       XCTAssertEqual(NativeDiskCollector.bootPartitions(Naming(value: "other=1")), [])
       XCTAssertEqual(
         NativeDiskCollector.bootPartitions(
           Naming(value: "chosen.asahi,efi-system-partition=\(Fixture.uuid(811).lowercased())")),
         [Fixture.uuid(811)])
+    }
+
+    func testBootPartitionProbeDistinguishesPermissionDeniedAndAcceptsPaddedBootObjects() throws {
+      struct Denied: RemovalFileReading {
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          throw RemovalFailure(message: "permission denied", permissionDenied: true)
+        }
+      }
+      struct OtherFailure: RemovalFileReading {
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          throw RemovalFailure(message: "too large")
+        }
+      }
+      struct Padded: RemovalFileReading {
+        let esp: String
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          XCTAssertEqual(limit, RemovalEvidence.maximumStubBootObjectBytes)
+          XCTAssertGreaterThanOrEqual(limit, 150 << 20)
+          var image = AuroraRemovalTests.auroraStage1(esp: esp)
+          image.append(Data(count: 70 << 20))
+          return image
+        }
+      }
+      let denied = NativeDiskCollector.bootPartitionProbe(Denied())
+      XCTAssertNil(denied.partitions)
+      XCTAssertTrue(denied.permissionDenied)
+      let failed = NativeDiskCollector.bootPartitionProbe(OtherFailure())
+      XCTAssertNil(failed.partitions)
+      XCTAssertFalse(failed.permissionDenied)
+      XCTAssertFalse(failed.missing)
+      let padded = NativeDiskCollector.bootPartitionProbe(
+        Padded(esp: Fixture.uuid(811).lowercased()))
+      XCTAssertEqual(padded.partitions, [Fixture.uuid(811)])
+      XCTAssertFalse(padded.permissionDenied)
+
+      // RemovalFileTree marks EACCES as permissionDenied when running unprivileged.
+      if geteuid() != 0 {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("boot.bin")
+        try Data("stage1".utf8).write(to: file)
+        XCTAssertEqual(chmod(file.path, 0o000), 0)
+        defer { _ = chmod(file.path, 0o600) }
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let tree = try RemovalFileTree(descriptor: fd)
+        XCTAssertThrowsError(try tree.read(["boot.bin"], limit: 1 << 20)) {
+          let failure = $0 as? RemovalFailure
+          XCTAssertEqual(failure?.permissionDenied, true)
+        }
+      }
+    }
+
+    /// J413: a system with the disk's only EFI partition, and the startup
+    /// volume of an old test whose bootloader can't be read.
+    func testALeftoverStartupVolumeDoesntKeepTheOnlyLinuxSystem() throws {
+      func disk(
+        names: Bool = true, unreadable: Bool? = nil, extra: String? = nil
+      ) throws -> (NativeCollectedDisk, [RemovalPartition]) {
+        let fixture = try Fixture.base()
+        let esp = Fixture.uuid(811)
+        let stub = fixture.addContainer(
+          uuid: Fixture.uuid(801), size: 2_499_805_184, after: 1 << 30,
+          volumes: Fixture.systemVolumes("Fedora", number: 81),
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(819), label: "Fedora", stub: true, version: "27.2",
+              bootPartitions: names ? [esp] : unreadable == nil ? [Fixture.uuid(899)] : nil,
+              bootPartitionsPermissionDenied: unreadable)
+          ])
+        fixture.add("EFI", uuid: esp, size: 500 << 20)
+        fixture.add("Linux Filesystem", uuid: Fixture.uuid(812), size: 4 << 30)
+        if let extra {
+          fixture.add(extra, uuid: Fixture.uuid(813), size: 4 << 30, after: 1 << 30)
+        }
+        fixture.addContainer(
+          uuid: Fixture.uuid(901), size: 6 << 30, after: 1 << 30,
+          volumes: Fixture.systemVolumes("Aurora Linux", number: 91),
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(919), label: "Aurora Linux", stub: true, version: "27.2")
+          ])
+        let disk = try fixture.collect()
+        let members = [stub, esp, Fixture.uuid(812)]
+        return (disk, disk.snapshot.partitions.filter { members.contains($0.uuid) })
+      }
+      let (only, members) = try disk()
+      XCTAssertEqual(members.count, 3)
+      XCTAssertNil(NativePartitionErase.refusal(members: members, disk: only))
+      // Without its own startup container the row could be the leftover's.
+      XCTAssertNotNil(
+        NativePartitionErase.refusal(
+          members: members.filter { $0.type != "Apple_APFS" }, disk: only))
+      // Something else on the disk may be what the unread bootloader starts.
+      for extra in ["EFI", "Linux Filesystem", "Microsoft Basic Data"] {
+        let (other, members) = try disk(extra: extra)
+        XCTAssertNotNil(NativePartitionErase.refusal(members: members, disk: other), extra)
+      }
+      // The system's own startup container must name the EFI partition.
+      let (elsewhere, same) = try disk(names: false)
+      XCTAssertNotNil(NativePartitionErase.refusal(members: same, disk: elsewhere))
+      // Only root can read it: the screen leaves the decision to the helper.
+      let (denied, row) = try disk(names: false, unreadable: true)
+      XCTAssertNil(
+        NativePartitionErase.refusal(members: row, disk: denied, deferPermissionDenied: true))
+      XCTAssertNotNil(NativePartitionErase.refusal(members: row, disk: denied))
+    }
+
+    /// J413, 24 December: a finished installation, one that stopped before it
+    /// got a boot object, and an old startup volume without one. None of them
+    /// may hold the others back, on the screen or in the helper.
+    func testInstallationsWithoutABootObjectDontHoldEachOtherBack() throws {
+      let fixture = try Fixture.base()
+      func add(_ title: String, _ base: Int, linux: Bool, boot: [String]?) {
+        fixture.addContainer(
+          uuid: Fixture.uuid(base), size: 6 << 30, after: 1 << 30,
+          volumes: Fixture.systemVolumes(title, number: base / 10),
+          systems: [
+            NativeSystemVolumeFacts(
+              group: Fixture.uuid(base + 9), label: title, stub: true, version: "27.2",
+              bootPartitions: boot, bootObjectMissing: boot == nil ? true : nil)
+          ])
+        guard linux else { return }
+        fixture.add("EFI", uuid: Fixture.uuid(base + 11), size: 500 << 20)
+        fixture.add("Linux Filesystem", uuid: Fixture.uuid(base + 12), size: 1 << 30)
+        fixture.add("Linux Filesystem", uuid: Fixture.uuid(base + 13), size: 4 << 30)
+      }
+      add("Aurora Fedora Remix 2", 500, linux: true, boot: [Fixture.uuid(511)])
+      add("Aurora Fedora Remix 3", 600, linux: true, boot: nil)
+      add("Aurora Fedora Remix 4", 700, linux: true, boot: nil)
+      add("Aurora Linux", 900, linux: false, boot: nil)
+      let layout = try NativeDiskLayout(try fixture.collect())
+      for base in [500, 600, 700, 900] {
+        let region = try XCTUnwrap(layout.regions.first { $0.uuid == Fixture.uuid(base) })
+        XCTAssertNil(region.eraseRefusal, region.name)
+        XCTAssertNoThrow(
+          try AuroraRemovalPlan(
+            erasing: Fixture.uuid(base), disks: fixture.disk, collect: fixture.collect),
+          region.name)
+      }
+      // An EFI partition without its startup volume may still be anyone's.
+      let disk = try fixture.collect()
+      let esp = disk.snapshot.partitions.filter { $0.uuid == Fixture.uuid(611) }
+      XCTAssertNotNil(NativePartitionErase.refusal(members: esp, disk: disk))
+      // A boot object that names another row's EFI partition keeps that row.
+      let named = try Fixture.base()
+      named.addInstallation("Aurora Fedora Remix", espName: "EFI", at: 1 << 30, base: 400)
+      named.addContainer(
+        uuid: Fixture.uuid(900), size: 6 << 30, after: 1 << 30,
+        volumes: Fixture.systemVolumes("Other", number: 90),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(909), label: "Other", stub: true, version: "27.2",
+            bootPartitions: [Fixture.uuid(410)])
+        ])
+      XCTAssertThrowsError(
+        try AuroraRemovalPlan(
+          erasing: Fixture.auroraStub, disks: named.disk, collect: named.collect))
+    }
+
+    func testPermissionDeniedBootObjectDefersOnlyOnDisplayLayoutNotInHelper() throws {
+      var fixture = try Fixture.base()
+      fixture.addContainer(
+        uuid: Fixture.uuid(801), size: 2_499_805_184, after: 1 << 30,
+        volumes: Fixture.systemVolumes("NixOS Air", number: 81),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(819), label: "NixOS Air", stub: true, version: "13.5",
+            bootPartitions: nil, bootPartitionsPermissionDenied: true)
+        ])
+      let esp = fixture.add("EFI", uuid: Fixture.uuid(811), size: 500 << 20, after: 2 << 30)
+      fixture.add("Linux Filesystem", uuid: Fixture.uuid(812), size: 4 << 30)
+      let disk = try fixture.collect()
+
+      // The Partitions screen defers EACCES to the privileged helper.
+      let display = try NativeDiskLayout(disk, deferPermissionDenied: true)
+      let row = try XCTUnwrap(display.regions.first { $0.uuid == esp })
+      XCTAssertNil(row.eraseRefusal)
+      XCTAssertTrue(row.isErasable)
+
+      // The helper's strict check (default) still refuses unreadable boot objects.
+      let strict = try NativeDiskLayout(disk)
+      XCTAssertEqual(
+        strict.regions.first { $0.uuid == esp }?.eraseRefusal,
+        "The installer can’t tell which EFI partition “NixOS Air” starts from, so it won’t erase any while “NixOS Air” is there. Erase “NixOS Air” first."
+      )
+      XCTAssertThrowsError(
+        try AuroraRemovalPlan(erasing: esp, disks: fixture.disk, collect: fixture.collect)
+      ) {
+        XCTAssertEqual(
+          ($0 as? RemovalFailure)?.message,
+          "The installer can’t tell which EFI partition “NixOS Air” starts from, so it won’t erase any while “NixOS Air” is there. Erase “NixOS Air” first. Nothing was changed."
+        )
+      }
+
+      // A genuinely missing or corrupt boot object still refuses on the Partitions screen.
+      var missingFixture = try Fixture.base()
+      missingFixture.addContainer(
+        uuid: Fixture.uuid(802), size: 2_499_805_184, after: 1 << 30,
+        volumes: Fixture.systemVolumes("Broken", number: 82),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(829), label: "Broken", stub: true, version: "13.5")
+        ])
+      let otherESP = missingFixture.add(
+        "EFI", uuid: Fixture.uuid(813), size: 500 << 20, after: 2 << 30)
+      let missingDisplay = try NativeDiskLayout(
+        try missingFixture.collect(), deferPermissionDenied: true)
+      XCTAssertEqual(
+        missingDisplay.regions.first { $0.uuid == otherESP }?.eraseRefusal,
+        "The installer can’t tell which EFI partition “Broken” starts from, so it won’t erase any while “Broken” is there. Erase “Broken” first."
+      )
     }
 
     func testApplesPartitionsAreProtectedByPositionToo() throws {
@@ -610,7 +1170,7 @@
         NativePartitionErase.refusal(
           members: disk.snapshot.partitions.filter { [esp, Fixture.uuid(812)].contains($0.uuid) },
           disk: disk),
-        "The bootloader of disk0s4 couldn’t be read, so any EFI partition might be the one it starts from. Erase disk0s4 first."
+        "The installer can’t tell which EFI partition disk0s4 starts from, so it won’t erase any while disk0s4 is there. Erase disk0s4 first."
       )
     }
 

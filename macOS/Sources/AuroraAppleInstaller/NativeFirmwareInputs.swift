@@ -122,21 +122,41 @@
       guard maximum > 0, maximum <= 256 << 20 else { throw NativeFirmwareInputFailure.budget }
       let descriptor = try tree.fileDescriptor(path)
       defer { close(descriptor) }
-      let identity = try NativeStubFileStore.identity(
-        descriptor, owner: owner, maximum: maximum,
-        admitsHardLinks: tree.admitsHardLinks(descriptor))
-      guard identity.bytes > 0 || allowsEmpty, expected == nil || identity == expected else {
+      var info = stat()
+      let admitsHardLinks = tree.admitsHardLinks(descriptor)
+      guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+        info.st_uid == owner, info.st_mode & 0o022 == 0,
+        info.st_nlink == 1 || (admitsHardLinks && info.st_nlink > 1),
+        info.st_size >= 0, info.st_size <= maximum
+      else { throw NativeStubFileError.unsafeFile }
+      let size = Int(info.st_size)
+      guard size > 0 || allowsEmpty, expected == nil || expected?.bytes == size else {
         throw NativeFirmwareInputFailure.invalidSource
       }
-      var data = Data()
-      let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-      while data.count < identity.bytes {
-        try Task.checkCancellation()
-        let chunk = try handle.read(upToCount: min(4 << 20, identity.bytes - data.count)) ?? Data()
-        guard !chunk.isEmpty else { throw NativeFirmwareInputFailure.invalidSource }
-        data.append(chunk)
+      var data = Data(count: size)
+      var hash = SHA256()
+      try data.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress else { return }
+        var offset = 0
+        while offset < size {
+          try Task.checkCancellation()
+          let requested = min(4 << 20, size - offset)
+          let got = pread(descriptor, base.advanced(by: offset), requested, off_t(offset))
+          if got < 0 && errno == EINTR { continue }
+          guard got > 0 else { throw NativeStubFileError.changedFile }
+          hash.update(
+            bufferPointer: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: got))
+          offset += got
+        }
       }
-      guard NativeStubFileStore.hash(data) == identity.sha256 else {
+      var after = stat()
+      guard fstat(descriptor, &after) == 0, after.st_size == info.st_size,
+        after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+        after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec
+      else { throw NativeStubFileError.changedFile }
+      let identity = NativeStubFileIdentity(
+        bytes: size, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+      guard expected == nil || identity == expected else {
         throw NativeFirmwareInputFailure.invalidSource
       }
       return data

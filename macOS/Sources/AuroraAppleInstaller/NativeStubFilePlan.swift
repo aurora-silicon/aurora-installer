@@ -71,6 +71,7 @@
     let recoveryImage: UpdateArchiveFullImage.Header?
     let copies: [Copy]
     let linkTargets: [String: String]
+    let admittedDataOffsets: [String: Int]
 
     /// `admitRecords` false selects the same files without reading each
     /// member's local record. Only a space estimate may skip that admission;
@@ -117,12 +118,6 @@
       guard members[layout.member("BuildManifest.plist")] != nil else {
         throw NativeStubFileError.invalidPlan
       }
-      func read(_ name: String) async throws -> Data {
-        guard let member = members[layout.member(name)] else {
-          throw NativeStubFileError.invalidPlan
-        }
-        return try await archive.read(member, maximumBytes: 32 << 20)
-      }
       func plist(_ data: Data) throws -> [String: Any] {
         guard
           let object = try PropertyListSerialization.propertyList(from: data, format: nil)
@@ -131,10 +126,19 @@
         return object
       }
       try source.requirePinnedSource(bytes: archive.sizeBytes)
-      let manifestBytes = try await read("BuildManifest.plist")
+      let manifestMember = members[layout.member("BuildManifest.plist")]!
+      guard let cachesMember = members[layout.member("usr/standalone/bootcaches.plist")],
+        let versionMember = members[layout.member("SystemVersion.plist")]
+      else { throw NativeStubFileError.invalidPlan }
+      async let manifestTask = archive.read(manifestMember, maximumBytes: 32 << 20)
+      async let cachesTask = archive.read(cachesMember, maximumBytes: 32 << 20)
+      async let versionTask = archive.read(versionMember, maximumBytes: 32 << 20)
+      let (manifestBytes, cachesBytes, versionBytes) = try await (
+        manifestTask, cachesTask, versionTask
+      )
       var document = try plist(manifestBytes)
-      let caches = try plist(await read("usr/standalone/bootcaches.plist"))
-      var version = try plist(await read("SystemVersion.plist"))
+      let caches = try plist(cachesBytes)
+      var version = try plist(versionBytes)
       guard let bless = caches["bless2"] as? [String: Any],
         bless["RestoreBundlePath"] == nil || bless["RestoreBundlePath"] is String
       else { throw NativeStubFileError.invalidPlan }
@@ -247,16 +251,48 @@
       // Admit every selected local record before disk preparation. Links are
       // confined to the selected framework tree and are never extraction paths.
       var links = [String: String]()
+      var admittedOffsets = [String: Int]()
       let selected = Set(copies.map(\.member) + [recoveryMember.name])
-      for name in selected.sorted() where admitRecords {
-        let member = members[name]!
-        if member.isSymbolicLink {
-          guard name.hasPrefix(layout.member(bootability) + "/"),
-            !selected.contains(where: { $0.hasPrefix(name + "/") })
-          else { throw NativeStubFileError.invalidPlan }
-          links[name] = try await archive.symbolicLinkTarget(member)
-        } else {
-          _ = try await archive.dataOffset(for: member)
+      if admitRecords {
+        let bootabilityPrefix = layout.member(bootability) + "/"
+        var ordered = [IPSWArchiveMember]()
+        ordered.reserveCapacity(selected.count)
+        for name in selected.sorted() {
+          let member = members[name]!
+          if member.isSymbolicLink {
+            guard name.hasPrefix(bootabilityPrefix),
+              !selected.contains(where: { $0.hasPrefix(name + "/") })
+            else { throw NativeStubFileError.invalidPlan }
+          }
+          ordered.append(member)
+        }
+        ordered.sort { $0.localHeaderOffset < $1.localHeaderOffset }
+        enum AdmittedRecord: Sendable {
+          case link(String, String)
+          case file(String, Int)
+        }
+        try await withThrowingTaskGroup(of: AdmittedRecord.self) { group in
+          var next = 0
+          let limit = IPSWArchive.rangesInFlight
+          func enqueue() {
+            let member = ordered[next]
+            next += 1
+            group.addTask {
+              try Task.checkCancellation()
+              if member.isSymbolicLink {
+                return .link(member.name, try await archive.symbolicLinkTarget(member))
+              }
+              return .file(member.name, try await archive.dataOffset(for: member))
+            }
+          }
+          while next < min(limit, ordered.count) { enqueue() }
+          while let result = try await group.next() {
+            switch result {
+            case .link(let name, let target): links[name] = target
+            case .file(let name, let offset): admittedOffsets[name] = offset
+            }
+            if next < ordered.count { enqueue() }
+          }
         }
       }
       for name in links.keys {
@@ -285,6 +321,7 @@
       }
       self.copies = copies
       self.linkTargets = links
+      self.admittedDataOffsets = admittedOffsets
     }
 
     /// Whether the stub's restore directory gets a manifest component. The

@@ -85,13 +85,15 @@
     /// doesn't say; the payload is checked again once it is here. Only an
     /// execute-window chip needs a confined Stage 2.
     static func machORefusal(
-      metadata: Data, deviceIdentifier: String, firmware: String, executeWindow: Bool = true
+      metadata: Data, deviceIdentifier: String, firmware: String, overrideVersion: String? = nil,
+      executeWindow: Bool = true
     ) throws
       -> NativeBootChainError?
     {
       let template = try NativePayloadPreflight.target(metadata)
       let board = String(deviceIdentifier.dropFirst(6))
-      guard try qualifiedFirmware(template: template, board: board + "ap").contains(firmware)
+      let qualified = try qualifiedFirmware(template: template, board: board + "ap")
+      guard admitsCommon(qualified, firmware: firmware, overrideVersion: overrideVersion)
       else { return .missingMachOStage1 }
       guard let declared = try machODeclaration(template: template) else { return nil }
       guard declared.stage1 else { return .missingMachOStage1 }
@@ -112,7 +114,8 @@
     /// existed.
     static func admit(
       metadata: Data, archive: IPSWArchive, deviceIdentifier: String, firmware: String,
-      executeWindow: Bool = false, requireConfinedStage2: Bool = true,
+      overrideVersion: String? = nil, executeWindow: Bool = false,
+      requireConfinedStage2: Bool = true,
       allowsLegacyStage1: Bool = false
     ) async throws -> NativeBootChainAdmission {
       let template = try NativePayloadPreflight.target(metadata)
@@ -143,7 +146,9 @@
         throw NativePayloadPreflightError.invalidMetadata
       }
       let qualified = try qualifiedFirmware(template: template, board: board)
-      let common = members[commonStage1] != nil && qualified.contains(firmware)
+      let common =
+        members[commonStage1] != nil
+        && admitsCommon(qualified, firmware: firmware, overrideVersion: overrideVersion)
       // The board-specific raw Stage 1s (stage1-j700.bin, stage1-j613.bin) have
       // no boot object, so they are never installed. Only a reset that keeps an
       // installation's existing legacy Stage 1, enrolling nothing, goes on without one.
@@ -167,17 +172,14 @@
       var expandedStage1: UInt64?
       guard let member = members[commonStage1] else { throw NativeBootChainError.missingStage1 }
       let bytes = try await archive.read(member, maximumBytes: 64 << 20)
-      let filled = try fillStage1(
-        bytes, uuid: "00000000-0000-0000-0000-000000000000",
-        path: executeWindow
-          ? AuraStage1Format.confinedStage2Path
-          : template["next_object"] as? String ?? AuraStage1Format.standardStage2Path,
-        windowMilliseconds: window)
+      let objectBytes = try await archive.read(object, maximumBytes: 64 << 20)
       do {
-        // Recovery enrolls this object after partitioning, so refuse here what it would refuse.
-        let carried = try MachOBootObject.fill(
-          try await archive.read(object, maximumBytes: 64 << 20), raw: bytes, filled: filled)
-        if executeWindow { expandedStage1 = try MachOBootObject.expandExecuteWindow(carried).size }
+        expandedStage1 = try checkStage1Object(
+          objectBytes, raw: bytes,
+          path: executeWindow
+            ? AuraStage1Format.confinedStage2Path
+            : template["next_object"] as? String ?? AuraStage1Format.standardStage2Path,
+          windowMilliseconds: window, executeWindow: executeWindow)
       } catch is MachOBootObject.Invalid {
         throw NativeBootChainError.invalidStage1
       }
@@ -205,6 +207,18 @@
       return NativeBootChainAdmission(
         stage1Member: stage1, stage1MachOMember: stage1MachO, executeWindow: executeWindow,
         expandedStage1Bytes: expandedStage1, windowMilliseconds: window, espLayout: layout)
+    }
+
+    /// A fresh developer pick may use a different version on a board the
+    /// payload supports. Bind that exception to the selected version, including
+    /// when Recovery handoff reads the installed ProductVersion back.
+    static func admitsCommon(_ qualified: [String], firmware: String, overrideVersion: String?)
+      -> Bool
+    {
+      if let overrideVersion {
+        return firmware == overrideVersion && qualified.contains { !$0.isEmpty }
+      }
+      return qualified.contains(firmware)
     }
 
     static func qualifiedFirmware(template: [String: Any], board: String) throws -> [String] {
@@ -237,6 +251,20 @@
         Set(boardMembers.values).count == boardMembers.count
       else { throw NativeBootChainError.invalidQualification }
       return (boardMembers[board] ?? standard, Set(boardMembers.values).union([standard]))
+    }
+
+    /// Fills `raw` for a placeholder ESP and carries it in `object`, padded for
+    /// the execute window where asked: what Recovery does when it enrolls the
+    /// object after partitioning, so a preflight refuses here what it would
+    /// refuse. Returns the padded object's whole size, or nil when unpadded.
+    static func checkStage1Object(
+      _ object: Data, raw: Data, path: String, windowMilliseconds: UInt32, executeWindow: Bool
+    ) throws -> UInt64? {
+      let filled = try fillStage1(
+        raw, uuid: "00000000-0000-0000-0000-000000000000", path: path,
+        windowMilliseconds: windowMilliseconds)
+      let carried = try MachOBootObject.fill(object, raw: raw, filled: filled)
+      return executeWindow ? try MachOBootObject.expandExecuteWindow(carried).size : nil
     }
 
     static func fillStage1(

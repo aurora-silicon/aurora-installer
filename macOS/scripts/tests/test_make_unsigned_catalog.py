@@ -94,6 +94,11 @@ class CatalogGeneratorTests(unittest.TestCase):
         document["device_identifiers"] = ["apple,j700"]
         self.assertRejected(document, "every supported Mac must be enabled")
 
+    def test_uefi_preview_is_not_a_release_profile(self):
+        document = dict(self.inputs, installation_profile="uefi-only")
+        self.assertRejected(document, "not an Aurora installer profile")
+        self.assertRejected(document, "not an Aurora installer profile", developer=True)
+
     def assertRejected(self, document: dict, fragment: str, developer: bool = False) -> None:
         result = self.generate(document, developer=developer)
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -127,6 +132,17 @@ class CatalogGeneratorTests(unittest.TestCase):
             self.assertTrue(all(m["installationProfile"] == profile for m in catalog["models"]))
         self.assertRejected(dict(self.inputs, installation_profile="debian-hyprland"),
                             "not an Aurora installer profile")
+
+    def test_ubuntu_has_gnome_and_minimal_profiles(self):
+        for desktop in ("gnome", "minimal"):
+            profile = "ubuntu-" + desktop
+            result = self.generate(dict(self.inputs, installation_profile=profile))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog = json.loads((self.directory / "catalog.json").read_text())
+            self.assertTrue(all(m["installationProfile"] == profile for m in catalog["models"]))
+        for profile in ("ubuntu-kde", "ubuntu-hyprland"):
+            self.assertRejected(dict(self.inputs, installation_profile=profile),
+                                "not an Aurora installer profile")
 
     def test_unknown_installation_profile_is_rejected(self):
         self.inputs["installation_profile"] = "fedora-unknown"

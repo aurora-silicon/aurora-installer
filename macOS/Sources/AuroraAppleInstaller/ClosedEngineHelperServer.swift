@@ -170,6 +170,8 @@
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
     private let espDisks: any InstallConfESPDiskOperating
     private let selfUninstaller: any HelperSelfUninstalling
+    private let retirementCollect:
+      @Sendable () throws -> NativeAPFSStartJournalRetirement.LiveDiskFacts
     /// Jobs and replacement share this state; see `HelperWorkState`.
     nonisolated let work: HelperWorkState
     nonisolated let jobs: InstallerJobRegistry
@@ -183,6 +185,7 @@
     private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
     private var removalPlan: (ticket: AuroraRemovalTicket, plan: AuroraRemovalPlan, expires: Date)?
     private var paginationRetirementDeadline: Task<Void, Never>?
+    private var paginationRetirementGeneration: UInt64 = 0
 
     public init(
       workingDirectory: URL,
@@ -205,6 +208,7 @@
       }
       removalAdminValidator = requireRemovalAdministrator
       espDisks = DiskutilInstallConfESPOperator()
+      retirementCollect = { try NativeAPFSStartJournalRetirement.LiveDiskFacts.live() }
     }
 
     init(
@@ -220,7 +224,11 @@
       work: HelperWorkState = HelperWorkState(),
       retryEligibility: (@Sendable (InstallerJobPlanIdentity) -> Bool)? = nil,
       currentBootSessionUUID: (@Sendable () -> String?)? = nil,
-      currentBootTime: (@Sendable () -> Date?)? = nil
+      currentBootTime: (@Sendable () -> Date?)? = nil,
+      retirementCollect:
+        @escaping @Sendable () throws -> NativeAPFSStartJournalRetirement.LiveDiskFacts = {
+          try NativeAPFSStartJournalRetirement.LiveDiskFacts.live()
+        }
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
@@ -235,6 +243,7 @@
       self.removalCollect = removalCollect
       self.removalAdminValidator = removalAdminValidator
       self.espDisks = espDisks
+      self.retirementCollect = retirementCollect
     }
 
     /// Run once when the helper starts, before it accepts a connection:
@@ -242,6 +251,14 @@
     /// removed. Each holds a full payload.
     public nonisolated func removeUnusedImports() {
       jobs.removeUnusedPackages()
+    }
+
+    nonisolated func retireUnmutatedAPFSStartJournal(
+      for identity: InstallerJobPlanIdentity, retirement: UUID
+    ) {
+      _ = NativeAPFSStartJournalRetirement.retireAfterAbandonIfUnmutated(
+        identity: identity, in: workingDirectory, retirement: retirement,
+        collect: retirementCollect)
     }
 
     /// Run once when the helper starts, before it accepts a connection:
@@ -256,6 +273,7 @@
     /// `delivered` fires once the connection that carried it has closed. A
     /// replacement hold refuses new work until the helper unregisters.
     func retireAfterCompletion(delivered: HelperReplyDelivery = .immediate) {
+      paginationRetirementGeneration &+= 1
       paginationRetirementDeadline?.cancel()
       paginationRetirementDeadline = nil
       guard selfUninstaller.shouldRetire else { return }
@@ -267,16 +285,29 @@
     /// Keeps the helper available while the app drains remaining paginated log
     /// pages after a terminal status reply, while preserving bounded cleanup if
     /// the client disconnects and never returns for the next page.
+    @discardableResult
     func deferRetirementForLogPagination(
       timeout: Duration = LaunchdHelperSelfUninstaller.defaultDeliveryDeadline
-    ) {
-      guard selfUninstaller.shouldRetire, !isRetiring else { return }
+    ) -> UInt64 {
+      guard selfUninstaller.shouldRetire, !isRetiring else {
+        return paginationRetirementGeneration
+      }
+      paginationRetirementGeneration &+= 1
+      let generation = paginationRetirementGeneration
       paginationRetirementDeadline?.cancel()
       paginationRetirementDeadline = Task.detached { [weak self] in
         try? await Task.sleep(for: timeout, clock: .suspending)
         guard !Task.isCancelled else { return }
-        await self?.retireAfterCompletion(delivered: .immediate)
+        await self?.retireIfPaginationDeadlineCurrent(generation: generation)
       }
+      return generation
+    }
+
+    /// Checks inside the actor that an expired pagination timer has not been
+    /// superseded by a newer page extending the deadline before retiring.
+    func retireIfPaginationDeadlineCurrent(generation: UInt64) {
+      guard paginationRetirementGeneration == generation else { return }
+      retireAfterCompletion(delivered: .immediate)
     }
 
     public func recoveryAccount(
@@ -319,11 +350,24 @@
         throw AccountSetupFailure(
           "The account target changed or expired. Reopen this installer to inspect it again.")
       }
+      // Only a repair of the startup disk sends a password with the hand-off.
+      let startup =
+        action == "handoff" && !password.isEmpty
+        ? try MachineOwnerAuthorization(username: username, password: password) : nil
+      let validator = credentialValidator
       let record: RecoveryAccountRecord? = try await Task.detached {
         if action == "handoff" {
+          if let startup {
+            try RecoveryAccountHandoff.selectStartup(
+              observed.target, authorization: startup,
+              accepts: {
+                (try? validator.validate($0)) != nil
+                  && OpenDirectoryAdministratorMembership().isAdministrator($0.username)
+              })
+          }
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
-          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target)
+          try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           return try RecoveryAccountInstaller.inspect(observed.target)
         }
@@ -528,12 +572,17 @@
       defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
+      let observeDetail: @Sendable (String?) -> Void = {
+        registry.noteDetail(identifier, detail: $0)
+      }
       // The job's log takes every line logged while it runs, without the
       // password even where a tool or library repeats it.
       return try await InstallerLog.logging(
         into: registry.log(for: identifier), secrets: [authorization.password]
       ) {
-        try await InstallerTimingRecorder.attempt(operation.rawValue, observe: observe) {
+        try await InstallerTimingRecorder.attempt(
+          operation.rawValue, observe: observe, observeDetail: observeDetail
+        ) {
           try await executeSubmittedPackage(
             packageDirectory: packageDirectory, authorization: authorization,
             operation: operation, progress: nil, jobIdentifier: identifier,
@@ -585,11 +634,15 @@
       defer { keepAwake.release() }
       let registry = jobs
       let observe: @Sendable (String) -> Void = { registry.note(identifier, step: $0) }
+      let observeDetail: @Sendable (String?) -> Void = {
+        registry.noteDetail(identifier, detail: $0)
+      }
       return try await InstallerLog.logging(
         into: registry.log(for: identifier), secrets: [authorization.password]
       ) {
         try await InstallerTimingRecorder.attempt(
-          EngineHandoffOperation.retryRecoveryAuthorization.rawValue, observe: observe
+          EngineHandoffOperation.retryRecoveryAuthorization.rawValue, observe: observe,
+          observeDetail: observeDetail
         ) {
           try await retryRegisteredJobAttempt(identifier: identifier, authorization: authorization)
         }
@@ -624,10 +677,14 @@
       }
     }
 
-    /// Every attempt that reached its execution journal reports where its
-    /// time went, whether it finished or stopped.
+    /// Every attempt reports where its time went in the Installer Log, and
+    /// writes the detailed timing file once it reached its execution journal.
     private func writeTiming(_ timing: InstallerTimingRecorder?, outcome: String) {
-      guard let timing, timing.persisted else { return }
+      guard let timing else { return }
+      if let line = timing.phaseSummaryLine(end: InstallerTimingRecorder.now()) {
+        InstallerLog.record(.progress, source: "timing", line)
+      }
+      guard timing.persisted else { return }
       EngineFailureDiagnosticsStore.writeTiming(timing, outcome: outcome, in: workingDirectory)
     }
 
@@ -1039,7 +1096,7 @@
         else {
           throw InstallerJobError.invalidRequest
         }
-        let conf = try InstallConf.parse(request.installConf)
+        let conf = try request.configuration()
         let server = server
         let jobs = server.jobs
         let isNew = try jobs.begin(request, initiatingUID: initiatingUID)
@@ -1108,7 +1165,22 @@
         if let cleanup = try jobs.abandon(request, initiatingUID: initiatingUID) {
           try? FileManager.default.removeItem(at: cleanup)
         }
-        reply(try JSONEncoder().encode(snapshot), nil)
+        let encoded = try JSONEncoder().encode(snapshot)
+        if snapshot.phase == .failed, let identity = snapshot.plan,
+          !server.isRetiring, (try? server.work.beginJob()) != nil
+        {
+          let server = server
+          let retirement = request.ticket.identifier
+          Task.detached {
+            do {
+              defer { server.work.endJob() }
+              server.retireUnmutatedAPFSStartJournal(for: identity, retirement: retirement)
+            }
+            reply(encoded, nil)
+          }
+        } else {
+          reply(encoded, nil)
+        }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))
       }

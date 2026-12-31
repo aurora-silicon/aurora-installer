@@ -96,18 +96,24 @@ enum RecoveryActions {
     try check(
       String(decoding: usage, as: UTF8.self).contains("--compress"),
       "This Recovery's kmutil cannot compress startup software, which this Mac needs.")
-    let expanded = try MachOBootObject.expandExecuteWindow(stage1, window: window)
-    try expanded.requireSpace(freeBytes: freeBytes(path.deletingLastPathComponent()))
-    try expanded.write(to: path)
+    let expanded = try RecoveryTiming.shared.measure("expand_stage1") {
+      () throws -> ExpandedMachOBootObject in
+      let expanded = try MachOBootObject.expandExecuteWindow(stage1, window: window)
+      try expanded.requireSpace(freeBytes: freeBytes(path.deletingLastPathComponent()))
+      try expanded.write(to: path)
+      return expanded
+    }
     try inspectStagedStage1(
       at: path, readOnlySize: expanded.readOnlySize, staged: "padded and checked")
   }
   static func inspectStagedStage1(at path: URL, readOnlySize: UInt64, staged: String) throws {
     let output: Data
     do {
-      output = try run(
-        "/usr/bin/kmutil", ["inspect", "-z", "-B", path.path, "--show-mach-boot-properties"],
-        timeout: 300)
+      output = try RecoveryTiming.shared.measure("kmutil_inspect") {
+        try run(
+          "/usr/bin/kmutil", ["inspect", "-z", "-B", path.path, "--show-mach-boot-properties"],
+          timeout: 300)
+      }
     } catch {
       throw RecoveryFailure(
         message:
@@ -334,13 +340,16 @@ enum RecoveryActions {
     try check(inRecovery && geteuid() == 0, "Open Aurora Installer in its paired Recovery.")
     try verifyVolume()
   }
-  static func esp() throws -> URL {
+  static func esp(mountIfNeeded: Bool = true) throws -> URL {
     var info = try disk(espUUID)
     try check(
       (info["DiskUUID"] as? String)?.uppercased() == espUUID
         && (info["Content"] as? String) == "EFI",
       "The startup partition does not match this installation.")
     if (info["MountPoint"] as? String)?.isEmpty != false {
+      guard mountIfNeeded else {
+        throw RecoveryFailure(message: "The startup partition is not mounted.")
+      }
       try run("/usr/sbin/diskutil", ["mount", espUUID])
       info = try disk(espUUID)
     }
@@ -480,6 +489,7 @@ enum RecoveryActions {
   ) throws {
     let args = RecoveryBootPolicy.authorizationArguments(
       groupUUID: groupUUID, allowCustomBootArguments: allowCustomBootArguments)
+    var previousBoot: String?
     do {
       try RecoveryBootPolicyAuthorization.run(
         authorize: {
@@ -491,17 +501,29 @@ enum RecoveryActions {
         },
         isTargetDefault: targetIsDefaultBoot,
         selectTarget: {
+          previousBoot = try currentBootVolume()
           InstallerLog.shared.append(
             "bputil reported a pairing error (17); selecting this installation as the startup volume and retrying once."
           )
           try authorized(
             "/usr/sbin/bless", ["--mount", volume.path, "--setBoot", "--user", owner.username],
             owner: owner, password: password)
+        },
+        restorePrevious: {
+          guard let previousBoot else { return }
+          InstallerLog.shared.append(
+            "bputil still failed; selecting the previous startup volume again.")
+          try selectStartupVolume(previousBoot, owner: owner, password: password)
         })
     } catch RecoveryBootPolicyAuthorization.Failure.pairingRetryFailed {
       throw RecoveryFailure(
         message:
           "bputil could not authorize this installation because this Recovery session is not paired with it (pairing 17), even after selecting it as the startup disk. Shut down, hold the power button continuously until Startup Options appears, select this installation, and try again."
+      )
+    } catch RecoveryBootPolicyAuthorization.Failure.startupNotRestored {
+      throw RecoveryFailure(
+        message:
+          "bputil could not authorize this installation, and the previous startup disk could not be selected again. Before restarting, choose your macOS disk in Startup Disk (Apple menu), or the Mac will try to start this unfinished installation. Open Window → Installer Log for the command output."
       )
     } catch let error as RecoveryBootPolicyAuthorization.CommandFailure {
       let reason =
@@ -518,15 +540,17 @@ enum RecoveryActions {
     progress: @escaping (Double, String) -> Void
   ) throws {
     // Repeat the check here so bypassing the GUI cannot reach any write.
-    try requireEnrollmentEnvironment()
+    try RecoveryTiming.shared.measure("environment_check") { try requireEnrollmentEnvironment() }
     InstallerLog.shared.append(
       "Recovery environment verified. Checking the installation’s recovery account.")
     if let selected = try RecoveryAccountInstaller.selectedOwner(system: volume) {
       if owner.uuid.uuidString == selected.generatedUID {
         InstallerLog.shared.append(
           "Verifying the recovery account and completing its ownership metadata.")
-        let final = try RecoveryAccountInstaller.finalize(
-          selected.target, password: Data(password.utf8), installationPending: true)
+        let final = try RecoveryTiming.shared.measure("account_finalize") {
+          try RecoveryAccountInstaller.finalize(
+            selected.target, password: Data(password.utf8), installationPending: true)
+        }
         try RecoveryAccountInstaller.requireOwnership(final)
         InstallerLog.shared.append("Recovery account ownership verified.")
       } else {
@@ -534,7 +558,7 @@ enum RecoveryActions {
           ["prepared", "awaiting-ownership"].contains(selected.phase),
           "The recovery account is not ready for initial enrollment.")
         InstallerLog.shared.append(
-          "Initial enrollment uses the recorded macOS owner. Authorize the new recovery account in Startup Disk after setup."
+          "Initial enrollment uses the recorded macOS owner. After Startup Disk authorization, finish the new recovery account in this Recovery."
         )
       }
     }
@@ -543,6 +567,14 @@ enum RecoveryActions {
     try check(
       AuraBootMode(recorded: config.bootMode) == selection.mode,
       "This installation uses \(config.bootMode) boot mode only.")
+    // Linux's first boot reads this policy; without either key setup writes
+    // none, as before. Enforcing needs Stage 1 key-block support that this
+    // build doesn't have yet, so it's refused before any startup change.
+    let policy = StartupSecurityPolicy.configured(
+      measuredBoot: config.measuredBoot, enforce: config.secureBootEnforce)
+    try check(
+      policy?.enforce != true,
+      "Enforcing startup security isn't available in this installer yet. Nothing was changed.")
     guard let chip = chipID() else {
       throw RecoveryFailure(message: "Could not read this Mac's chip, so nothing was changed.")
     }
@@ -550,8 +582,11 @@ enum RecoveryActions {
       AuraBootMode.required(chipID: chip) == selection.mode,
       "This Mac cannot start from the startup software in this installation's files. Run the Aurora installer again."
     )
-    try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
+    try RecoveryTiming.shared.measure("owner_check") {
+      try RecoveryOwnerResolver.verify(owner, current: resolveOwner())
+    }
     progress(0.05, "Verifying the installation files")
+    RecoveryTiming.shared.begin("verify_files")
     let m = try manifest()
     try check(
       m["defaultMode"] as? String == config.bootMode,
@@ -586,6 +621,7 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "This boot mode’s complete startup bundle has not been staged yet.")
     }
+    RecoveryTiming.shared.end("verify_files")
     progress(0.15, "Checking the recovery environment")
     try run("/sbin/mount", ["-u", "-w", volume.path])
     let fm = FileManager.default
@@ -704,16 +740,22 @@ enum RecoveryActions {
         phase: journal.phase, persist: record,
         stage: {
           // Inside this block so that a refusal restores the files and clears the journal.
-          try stageStage1(enrolledStage1, mode: selection.mode, at: stage1Path)
+          try RecoveryTiming.shared.measure("stage_stage1") {
+            try stageStage1(enrolledStage1, mode: selection.mode, at: stage1Path)
+          }
         },
         authorizePolicy: {
           try transaction.clearImmutableFlags()
           progress(0.3, "Authorizing the boot environment")
-          try authorizeBootPolicy(
-            groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
-            owner: owner, password: password)
+          try RecoveryTiming.shared.measure("authorize_policy") {
+            try authorizeBootPolicy(
+              groupUUID: groupUUID, allowCustomBootArguments: allowsCustomBootArguments,
+              owner: owner, password: password)
+          }
         },
         installBundle: {
+          RecoveryTiming.shared.begin("install_bundle")
+          defer { RecoveryTiming.shared.end("install_bundle") }
           if journal.replacedISC {
             try run("/usr/sbin/diskutil", ["mount", prebootUUID])
             let preboot = try disk(prebootUUID)
@@ -731,23 +773,40 @@ enum RecoveryActions {
           if let keys {
             try StartupKeyFiles.write(keys, esp: espRoot) { try atomic($0, to: $1) }
           }
+          if let policy {
+            try StartupKeyFiles.write(policy, esp: espRoot) { try atomic($0, to: $1) }
+            InstallerLog.shared.append(policy.summary)
+          } else {
+            try StartupKeyFiles.removePolicy(esp: espRoot)
+          }
         },
         verifyBundle: {
+          RecoveryTiming.shared.begin("verify_bundle")
+          defer { RecoveryTiming.shared.end("verify_bundle") }
           try check(
             try Data(contentsOf: target) == stage2,
             "The pending startup bundle changed; its recovery record was preserved.")
           if let keys { try StartupKeyFiles.verify(keys, esp: espRoot) }
+          if let policy {
+            try StartupKeyFiles.verify(policy, esp: espRoot)
+          } else {
+            try StartupKeyFiles.verifyNoPolicy(esp: espRoot)
+          }
         },
         enroll: {
           progress(
             0.55, selection.mode == .macho ? slowEnrollment : "Installing the startup software")
-          try authorized(
-            "/usr/bin/kmutil",
-            selection.mode.enrollmentArguments(stage1: stage1Path.path, volume: volume.path),
-            owner: owner, password: password)
+          try RecoveryTiming.shared.measure("enroll_kmutil") {
+            try authorized(
+              "/usr/bin/kmutil",
+              selection.mode.enrollmentArguments(stage1: stage1Path.path, volume: volume.path),
+              owner: owner, password: password)
+          }
         },
         finalize: {
           progress(0.85, "Finishing installation")
+          RecoveryTiming.shared.begin("finalize")
+          defer { RecoveryTiming.shared.end("finalize") }
           // Keep autolaunch until both version metadata and receipt are durable.
           try RecoveryVersionMetadata.showForStartupDisk(system: volume)
           try RecoveryFileTransaction.flushDirectory(core)
@@ -761,6 +820,7 @@ enum RecoveryActions {
           if let executeWindow { installation["executeWindowSize"] = executeWindow }
           // A later Stage 1 update fills the same keys; public keys only.
           for (key, value) in keys?.receiptFields ?? [:] { installation[key] = value }
+          for (key, value) in policy?.receiptFields ?? [:] { installation[key] = value }
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
               withJSONObject: installation, options: [.prettyPrinted, .sortedKeys]), to: receipt)
@@ -829,7 +889,8 @@ enum RecoveryActions {
       wasPresent: journal.iscVarWasPresent)
   }
 
-  static func targetIsDefaultBoot() throws -> Bool {
+  /// The default startup volume's device, as `bless --getBoot` reports it.
+  static func currentBootVolume() throws -> String {
     let bytes = try run("/usr/sbin/bless", ["--getBoot", "--plist"])
     guard
       let info = try PropertyListSerialization.propertyList(from: bytes, format: nil)
@@ -839,7 +900,36 @@ enum RecoveryActions {
       throw RecoveryFailure(
         message: "Couldn’t read the default startup volume. The Mac has not been shut down.")
     }
-    return (try disk(boot)["APFSVolumeGroupID"] as? String)?.uppercased() == groupUUID
+    return boot
+  }
+
+  static func targetIsDefaultBoot() throws -> Bool {
+    return (try disk(currentBootVolume())["APFSVolumeGroupID"] as? String)?.uppercased()
+      == groupUUID
+  }
+
+  /// Selects the volume `device` (from `currentBootVolume`) as the default
+  /// startup volume again, mounting it read only if Recovery has not, and
+  /// reads the selection back.
+  static func selectStartupVolume(_ device: String, owner: RecoveryOwner, password: String)
+    throws
+  {
+    var mount = try disk(device)["MountPoint"] as? String
+    if mount?.isEmpty != false {
+      try run("/usr/sbin/diskutil", ["mount", "readOnly", device])
+      mount = try disk(device)["MountPoint"] as? String
+    }
+    guard let mount, mount.hasPrefix("/") else {
+      throw RecoveryFailure(message: "Couldn’t mount the previous startup volume \(device).")
+    }
+    try authorized(
+      "/usr/sbin/bless", ["--mount", mount, "--setBoot", "--user", owner.username],
+      owner: owner, password: password)
+    let group = { (d: String) in (try? disk(d)["APFSVolumeGroupID"] as? String)?.uppercased() }
+    let wanted = group(device)
+    try check(
+      wanted != nil && group(try currentBootVolume()) == wanted,
+      "The previous startup volume was not confirmed as the startup disk.")
   }
 
   // Returns false when owner authorization is needed. This repair deliberately
@@ -888,11 +978,19 @@ enum RecoveryActions {
   static func accountTarget() throws -> RecoveryAccountTarget {
     try recoveryOnly()
     _ = try installed()
+    return try accountTarget(disk: disk) {
+      try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    }
+  }
+
+  private static func accountTarget(
+    disk: (String) throws -> [String: Any], volumes: () throws -> Data
+  ) throws -> RecoveryAccountTarget {
     let system = try disk(systemUUID)
     guard let containerID = system["APFSContainerReference"] as? String else {
       throw RecoveryFailure(message: "Cannot identify this installation’s APFS container.")
     }
-    let bytes = try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    let bytes = try volumes()
     guard
       let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
         as? [String: Any], let containers = tree["Containers"] as? [[String: Any]]
@@ -944,23 +1042,33 @@ enum RecoveryActions {
     try installed()["recoveryAccountRequired"] as? Bool == true
   }
 
+  /// The Stage 2 a restart will boot. The distribution may have updated it
+  /// since setup; that is logged, not refused (RecoveryStage2Check).
+  static func checkInstalledStage2() throws {
+    let config = try configuration.get()
+    let bundled = try asset("raw/boot.bin", manifest: manifest())
+    let target = try esp().appendingPathComponent(config.stage2Path)
+    let limit =
+      AuraBootMode(recorded: config.bootMode) == .macho
+      ? ExecuteWindow.auraSlot : MachOBootObject.maximumCustomStage2Bytes
+    if let installed = try RecoveryStage2Check.update(at: target, bundled: bundled, limit: limit) {
+      InstallerLog.shared.append(
+        "Stage 2 at \(config.stage2Path) was updated since setup (SHA-256 \(hash(installed)); setup installed \(hash(bundled))). Restarting with the updated one."
+      )
+    }
+  }
+
   static func restartCompletedSetup() throws {
     try recoveryOnly()
     let record = try installed()
     try RecoveryDirectRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
-      verifyBundle: {
-        let config = try configuration.get()
-        let expected = try asset("raw/boot.bin", manifest: manifest())
-        let target = try esp().appendingPathComponent(config.stage2Path)
-        try check(
-          try Data(contentsOf: target) == expected,
-          "The installed startup bundle changed. Restore it before restarting.")
-      },
+      verifyBundle: { try checkInstalledStage2() },
       isTargetDefault: targetIsDefaultBoot,
       restart: {
         InstallerLog.shared.append("Setup complete. Restarting now.")
+        timeRestart()
         _ = try run("/sbin/shutdown", ["-r", "now"])
       })
   }
@@ -968,12 +1076,7 @@ enum RecoveryActions {
   static func skipRecoveryAccountAndRestart() throws {
     try recoveryOnly()
     let record = try installed()
-    let config = try configuration.get()
-    let expected = try asset("raw/boot.bin", manifest: manifest())
-    let target = try esp().appendingPathComponent(config.stage2Path)
-    try check(
-      try Data(contentsOf: target) == expected,
-      "The installed startup bundle changed. Restore it before restarting.")
+    try checkInstalledStage2()
     try RecoveryAccountRestart.perform(
       receipt: record,
       hasPendingInstallation: FileManager.default.fileExists(atPath: pendingInstallation.path),
@@ -986,6 +1089,7 @@ enum RecoveryActions {
       },
       restart: {
         InstallerLog.shared.append("Recovery account deferred by request. Restarting now.")
+        timeRestart()
         _ = try run("/sbin/shutdown", ["-r", "now"])
       })
   }
@@ -1002,9 +1106,44 @@ enum RecoveryActions {
     // With no credential yet, finalize leaves the prepared account unchanged.
     return try RecoveryAccountInstaller.finalize(target, password: password)
   }
+
+  /// `aura finish-recovery-account`: resumes the account record after account
+  /// creation or after Startup Disk ownership is granted. Startup Disk restarts
+  /// the Mac by itself, so this command is the explicit second pass that writes
+  /// and verifies the Recovery metadata once the account is an APFS owner.
+  static func finishRecoveryAccountCommand() throws {
+    try requireEnrollmentEnvironment()
+    _ = try installed()
+    try RecoveryAccountFinish.perform(
+      account: {
+        // recoveryAccount() runs the live APFS ownership check on a finalized
+        // record before it is reported as successful.
+        try recoveryAccount().map {
+          RecoveryAccountFinish.Record(username: $0.username, phase: $0.phase)
+        }
+      },
+      readPassword: { readSecret("Password for \($0): ") },
+      resume: {
+        let final = try createRecoveryAccount(username: $0, password: $1)
+        return RecoveryAccountFinish.Record(username: final.username, phase: final.phase)
+      },
+      report: { print($0) })
+  }
 }
 
 extension RecoveryActions {
+  static func readSecret(_ prompt: String) -> Data {
+    // readpassphrase truncates silently at size-1 bytes; the buffer is one
+    // byte past the validatePassword limit so oversized input stays detectable
+    // and RecoveryAccountFinish rejects it instead of using a truncated one.
+    let size = RecoveryAccountFinish.promptBufferSize
+    var buffer = [CChar](repeating: 0, count: size)
+    defer { buffer.withUnsafeMutableBytes { aurora_account_wipe($0.baseAddress, $0.count) } }
+    guard readpassphrase(prompt, &buffer, size, RPP_ECHO_OFF) != nil else { return Data() }
+    let length = buffer.firstIndex(of: 0) ?? 0
+    return Data(buffer[..<length].map { UInt8(bitPattern: $0) })
+  }
+
   static func installed() throws -> [String: Any] {
     guard recovering,
       let value = try JSONSerialization.jsonObject(with: Data(contentsOf: receipt))
@@ -1041,9 +1180,48 @@ extension RecoveryActions {
     }
     return cleaned
   }
+  /// Stay outside the writable command path and the installer command log.
+  private static func recoveryStatus() throws -> RecoveryStatus {
+    guard inRecovery, geteuid() == 0 else { throw EnrollmentGateIssue.notRecovery }
+    _ = try installed()
+    let config = try configuration.get()
+    let system = try AccountNativeCommand.disk(volume.path)
+    guard (system["VolumeUUID"] as? String)?.uppercased() == config.systemUUID,
+      (system["APFSVolumeGroupID"] as? String)?.uppercased() == config.groupUUID,
+      (system["MountPoint"] as? String) == volume.path,
+      let container = system["APFSContainerReference"] as? String, !container.isEmpty
+    else { throw EnrollmentGateIssue.cannotVerify }
+    let policy = try AccountNativeCommand.checked("/usr/bin/bputil", ["-d", "-v", groupUUID])
+    guard let text = String(data: policy, encoding: .utf8),
+      RecoveryStatus.paired(policy: text, group: config.groupUUID)
+    else { throw EnrollmentGateIssue.cannotVerify }
+    let target = try accountTarget(disk: AccountNativeCommand.disk) {
+      try AccountNativeCommand.checked("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+    }
+    return RecoveryStatus.inspect(
+      target: target, system: volume, container: container, disk: AccountNativeCommand.disk,
+      users: try? RecoveryAccountInstaller.users(target),
+      read: RecoveryAccountInstaller.readConfinedRecord)
+  }
+
   static func cli(_ arguments: [String]) throws {
+    if arguments.first == "recovery-status" {
+      guard arguments == ["recovery-status"] else {
+        throw RecoveryFailure(message: "Usage: aura recovery-status")
+      }
+      do {
+        print(try recoveryStatus().report)
+      } catch {
+        throw RecoveryFailure(
+          message: "Could not verify the installed system and paired Recovery. Keep macOS.")
+      }
+      return
+    }
     try recoveryOnly()
-    try run("/sbin/mount", ["-u", "-w", volume.path])
+    // Removal owns its remount, after the feature gate and only for a real run.
+    if arguments.first != "remove-macos" {
+      try run("/sbin/mount", ["-u", "-w", volume.path])
+    }
     switch arguments {
     case ["recover"]:
       let record = try installed()
@@ -1084,11 +1262,15 @@ extension RecoveryActions {
       try run("/usr/sbin/nvram", ["boot-args=" + after])
       try check(try readBootArguments() == after, "Firmware boot arguments did not verify.")
       print("Aura \(arguments[0]) \(arguments[1]) for the next boot.")
+    case ["finish-recovery-account"]:
+      try finishRecoveryAccountCommand()
     case ["remove-macos"], ["remove-macos", "--dry-run"]:
       try removeMacOS(dryRun: arguments.count == 2)
     default:
       throw RecoveryFailure(
-        message: "Usage: aura [recover | debug on/off | proxy on/off | remove-macos [--dry-run]]")
+        message:
+          "Usage: aura [recover | finish-recovery-account | recovery-status | debug on/off | proxy on/off | remove-macos [--dry-run]]"
+      )
     }
   }
   static func installCommand() throws {
@@ -1143,7 +1325,7 @@ extension RecoveryActions {
   static let stubStage1Path = "Finish Installation.app/Contents/Resources/boot.bin"
   static let stubStage1MachOPath = "Finish Installation.app/Contents/Resources/boot.macho"
 
-  /// A Stage 1 the macOS installer staged that isn't enrolled yet.
+  /// A staged Stage 1 that still needs enrollment or cleanup.
   static func pendingStage1Update() -> Stage1Reenrollment? {
     guard recovering, let config = try? configuration.get() else { return nil }
     return Stage1Reenrollment.pending(
@@ -1224,7 +1406,9 @@ extension RecoveryActions {
     let stage1Path = operation.appendingPathComponent("stage1")
     let marker = volume.appendingPathComponent(".IAPhysicalMedia")
     let disabledMarker = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
+    let completed = update.receipt(after: record, stage2SHA256: hash(stage2))
     try Stage1ReenrollmentRunner.run(
+      finishOnly: update.finishOnly,
       stage: {
         try stageStage1(enrolledStage1, mode: mode, at: stage1Path)
       },
@@ -1242,14 +1426,21 @@ extension RecoveryActions {
       },
       record: {
         progress(0.85, "Finishing the update")
+        // Keep the update discoverable until the stub copies and launcher are durable.
+        if !update.finishOnly {
+          var pending = completed
+          pending["stage1CleanupPending"] = true
+          try RecoveryFileTransaction.write(
+            JSONSerialization.data(
+              withJSONObject: pending, options: [.prettyPrinted, .sortedKeys]), to: receipt)
+        }
+        // A later Reset compares these with the payload's Stage 1, and the
+        // unprivileged app reads boot.bin to check which EFI partition stays.
         try RecoveryFileTransaction.write(
-          JSONSerialization.data(
-            withJSONObject: update.receipt(after: record, stage2SHA256: hash(stage2)),
-            options: [.prettyPrinted, .sortedKeys]), to: receipt)
-        // A later Reset compares these with the payload's Stage 1.
-        try RecoveryFileTransaction.write(raw, to: volume.appendingPathComponent(stubStage1Path))
+          raw, to: volume.appendingPathComponent(stubStage1Path), protect: false, mode: 0o644)
         try RecoveryFileTransaction.write(
-          stage1, to: volume.appendingPathComponent(stubStage1MachOPath))
+          stage1, to: volume.appendingPathComponent(stubStage1MachOPath), protect: false,
+          mode: 0o644)
       },
       finish: {
         // The volume starts its new Stage 1 again instead of this app.
@@ -1259,8 +1450,12 @@ extension RecoveryActions {
         if fm.fileExists(atPath: marker.path) {
           try RecoveryFileTransaction.write(Data(contentsOf: marker), to: disabledMarker)
           try fm.removeItem(at: marker)
-          try RecoveryFileTransaction.flushDirectory(volume)
         }
+        // A previous attempt may have removed the marker but stopped before flushing it.
+        try RecoveryFileTransaction.flushDirectory(volume)
+        try RecoveryFileTransaction.write(
+          JSONSerialization.data(
+            withJSONObject: completed, options: [.prettyPrinted, .sortedKeys]), to: receipt)
       })
     try? fm.removeItem(at: stage1Path)
     InstallerLog.shared.append(
@@ -1279,6 +1474,28 @@ extension RecoveryActions {
       pendingStage1Update() == nil,
       "The startup software update didn't finish. Open Aurora Installer again to finish it.")
     InstallerLog.shared.append("Startup software updated. Restarting now.")
+    timeRestart()
     _ = try run("/sbin/shutdown", ["-r", "now"])
+  }
+
+  /// The Recovery timing log, kept on the stub with the setup state and on the
+  /// startup partition, where Linux and a later installer run can read it
+  /// without APFS. Best effort: a timing log never stops setup.
+  /// When `mountESP` is false (such as on the failure path), the ESP copy is
+  /// written only if the ESP is already mounted, so logging never mounts the
+  /// ESP read-write on its own.
+  static let timingESPPath = "aurora/logs/recovery-timing.log"
+  static func saveTiming(mountESP: Bool = true) {
+    guard inRecovery else { return }
+    RecoveryTiming.shared.save(to: state.appendingPathComponent("timing.log"))
+    if let espRoot = try? esp(mountIfNeeded: mountESP) {
+      RecoveryTiming.shared.save(to: espRoot.appendingPathComponent(timingESPPath))
+    }
+  }
+  /// Closes the wait for Restart and saves the timing log before shutdown.
+  static func timeRestart() {
+    RecoveryTiming.shared.end("wait_for_restart")
+    RecoveryTiming.shared.mark("restart_requested")
+    saveTiming()
   }
 }

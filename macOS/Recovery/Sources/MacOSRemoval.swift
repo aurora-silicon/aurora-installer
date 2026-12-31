@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Removing macOS so Aurora can use the whole internal disk.
@@ -12,8 +13,18 @@ import Foundation
 /// paired Recovery, its EFI partition, every other startup container and
 /// every non-APFS partition. What goes: exactly one APFS container that holds
 /// a full macOS, which is a System volume with a Data volume in the same
-/// volume group and an Update volume. Startup containers made by the
-/// installer have no Update volume. Anything else is refused, never guessed.
+/// volume group and an Update volume, and not an Aurora startup container
+/// (startup containers may also acquire an Update volume during firmware
+/// updates). Anything else is refused, never guessed.
+
+/// JSON and property lists bridge booleans and floats through NSNumber.
+/// Neither is a valid disk offset, byte count or record version.
+private func diskInteger(_ value: Any?) -> UInt64? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+    !["f", "d"].contains(String(cString: number.objCType))
+  else { return nil }
+  return UInt64(number.stringValue)
+}
 
 struct WholeDiskPartition: Equatable {
   let identifier: String
@@ -37,14 +48,31 @@ struct WholeDiskContainer: Equatable {
   /// The partition UUID of the container's one physical store.
   let storeUUID: String
   let volumes: [WholeDiskVolume]
+  /// True when this container's System volume holds an Aurora startup
+  /// container marker (such as `Aurora/Recovery/State/installation.json` or
+  /// `Finish Installation.app`), so an Update volume inside another Aurora
+  /// startup slot can never be mistaken for macOS.
+  let isStartupContainer: Bool
+
+  init(
+    uuid: String, reference: String, storeUUID: String, volumes: [WholeDiskVolume],
+    isStartupContainer: Bool = false
+  ) {
+    self.uuid = uuid
+    self.reference = reference
+    self.storeUUID = storeUUID
+    self.volumes = volumes
+    self.isStartupContainer = isStartupContainer
+  }
 
   /// The roles a macOS container holds, each at most once.
   static let macOSRoles: Set<String> = ["System", "Data", "Preboot", "Recovery", "VM", "Update"]
 
-  /// Looks like a macOS container: a System volume and an Update volume.
-  /// Startup containers made by the installer have no Update volume.
+  /// Looks like a macOS container: a System volume and an Update volume,
+  /// and not an Aurora startup container.
   var looksLikeMacOS: Bool {
-    volumes.contains { $0.roles.contains("System") }
+    !isStartupContainer
+      && volumes.contains { $0.roles.contains("System") }
       && volumes.contains { $0.roles.contains("Update") }
   }
 
@@ -94,6 +122,7 @@ struct WholeDiskInstallation: Equatable {
   let systemUUID: String
   let groupUUID: String
   let espUUID: String
+  var bootMode: BootMode = .dualBoot
 }
 
 struct MacOSRemovalPlan: Equatable {
@@ -121,11 +150,56 @@ struct MacOSRemovalNeedsOwner: Error, LocalizedError, Equatable {
   /// True when no recovery account was started: Create Recovery Account… fixes it.
   /// False when one waits for Startup Disk authorization.
   let canCreate: Bool
+  /// True when the existing account form can resume this record.
+  let canResume: Bool
   let message: String
   var errorDescription: String? { message }
 }
 
+/// Observed on-disk readiness of this installation's startup container for
+/// standalone Recovery Assistant authentication once macOS is removed.
+struct WholeDiskRecoveryReadiness: Equatable {
+  /// `.IAPhysicalMedia` at the System volume root (must be absent).
+  let hasInstallMarker: Bool
+  /// `System/Library/CoreServices/SystemVersion.plist` (must be present).
+  let hasSystemVersion: Bool
+  /// `System/Library/CoreServices/SystemVersion-disabled.plist` (must be absent).
+  let hasDisabledSystemVersion: Bool
+  /// Required recovery metadata files present under `Preboot/<group>/var/db/`
+  /// and verified for this owner (`AdminUserRecoveryInfo.plist`,
+  /// `AllUsersInfo.plist`, `CryptoUserInfo.plist`, `secureaccesstoken.plist`).
+  let missingPrebootFiles: [String]
+}
+
 enum MacOSRemoval {
+  /// Feature gate: Remove macOS is off by default until #423 is fixed and
+  /// verified on hardware. Shared with the installer's Single Boot presentation.
+  static let isEnabled = MacOSRemovalFeature.isEnabled
+  static let disabledIssueURL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
+  static let disabledMessage =
+    "Remove macOS is temporarily disabled: see issue #423 (\(disabledIssueURL)). macOS was not removed."
+
+  static func requireEnabled() throws {
+    guard isEnabled else { throw MacOSRemovalRefusal(message: disabledMessage) }
+  }
+
+  /// Preboot recovery metadata files expected under `Preboot/<group>/var/db/`.
+  static let requiredPrebootFiles = [
+    "AdminUserRecoveryInfo.plist",
+    "AllUsersInfo.plist",
+    "CryptoUserInfo.plist",
+    "secureaccesstoken.plist",
+  ]
+
+  /// APFS cryptographic user types accepted by Recovery Assistant when FileVault
+  /// recovery-key authentication is required.
+  static let recoveryKeyUserTypes: Set<String> = [
+    "PersonalRecovery",
+    "Personal Recovery Key",
+    "iCloudRecovery",
+    "iCloud Recovery",
+  ]
+
   /// Typed in full to confirm. Lower case, so caps lock can't make it differ.
   static let phrase = "remove macos and all its data"
 
@@ -134,29 +208,46 @@ enum MacOSRemoval {
     typed.trimmingCharacters(in: .whitespaces) == phrase
   }
 
+  /// Shell-quote one path for a command the owner can copy into Terminal.
+  static func shellQuoted(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
+  /// The explicit finalization command for this installation's `aura` script.
+  static func finishAccountCommand(volumeName: String) -> String {
+    shellQuoted("/Volumes/" + volumeName + "/aura") + " finish-recovery-account"
+  }
+
   /// The owner step before removal, from the recovery account's recorded
   /// phase (nil: never started). Only a finalized account, which Recovery has
   /// also read back as an APFS volume owner, may stand alone after macOS.
-  static func ownerGate(phase: String?) -> MacOSRemovalNeedsOwner? {
+  static func ownerGate(phase: String?, volumeName: String = "Aurora") -> MacOSRemovalNeedsOwner? {
+    let finish = finishAccountCommand(volumeName: volumeName)
     switch phase {
     case "finalized": return nil
     case nil:
       return MacOSRemovalNeedsOwner(
-        canCreate: true,
+        canCreate: true, canResume: false,
         message:
-          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), authorize it in Startup Disk, and come back. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
+          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), authorize it in Startup Disk, and finish it after that restart with `\(finish)`. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
       )
     case "allocating", "creating":
       return MacOSRemovalNeedsOwner(
-        canCreate: false,
+        canCreate: false, canResume: true,
         message:
-          "This installation’s recovery account wasn’t finished. Quit and open Aurora Installer again in this Recovery to finish it, authorize it in Startup Disk, then come back. macOS was not removed."
+          "This installation’s recovery account wasn’t finished. Finish it in Aurora Installer (or with `\(finish)` in this Recovery’s Terminal), authorize it in Startup Disk, then run `\(finish)` once more after that restart. macOS was not removed."
+      )
+    case "prepared", "awaiting-ownership":
+      return MacOSRemovalNeedsOwner(
+        canCreate: false, canResume: true,
+        message:
+          "This installation’s recovery account still needs the finalization pass that follows Startup Disk authorization. If you have not authorized it yet, restart, choose this installation in Startup Disk and authorize the account there. Startup Disk restarts the Mac immediately: open this installation’s Recovery again and finish the account in Aurora Installer (or with `\(finish)` in Terminal) before trying removal again. macOS was not removed."
       )
     default:
       return MacOSRemovalNeedsOwner(
-        canCreate: false,
+        canCreate: false, canResume: false,
         message:
-          "This installation’s recovery account isn’t authorized yet. Restart, choose this installation in Startup Disk and authorize the account there, then open Recovery again. macOS was not removed."
+          "This installation’s recovery account is in an unknown state. Save Window → Installer Log and ask for help before changing anything. macOS was not removed."
       )
     }
   }
@@ -170,9 +261,74 @@ enum MacOSRemoval {
         system firmware stays at its current version; Aurora's startup firmware is
         updated by Aurora Installer's startup-firmware path.
       - Startup security changes need \(owner)'s password, in this Recovery.
+      - Make sure Find My Mac / Activation Lock is off in macOS (System Settings →
+        Apple Account → iCloud → Find My Mac) or at icloud.com/find before removing
+        macOS, as Apple silicon Activation Lock cannot always be detected from NVRAM alone.
       - To get macOS back you erase the Mac in DFU mode (a second Mac with Finder or
         Apple Configurator, or a Linux computer with idevicerestore) and restore it.
     """
+  }
+
+  /// True when `diskutil apfs listUsers -plist` lists `generatedUID` as a
+  /// VolumeOwner on the startup Data volume.
+  static func hasVolumeOwner(generatedUID: String, usersPlist: [String: Any]) -> Bool {
+    let want = generatedUID.uppercased()
+    guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
+    let matches = users.filter { ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == want }
+    guard matches.count == 1, let owner = matches[0]["VolumeOwner"] as? NSNumber,
+      CFGetTypeID(owner) == CFBooleanGetTypeID()
+    else { return false }
+    return owner.boolValue
+  }
+
+  /// True when `diskutil apfs listUsers -plist` lists a FileVault recovery key
+  /// (Personal Recovery Key or iCloud Recovery Key) on the startup Data volume.
+  static func hasRecoveryKey(usersPlist: [String: Any]) -> Bool {
+    guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
+    return users.contains {
+      guard let kind = $0["APFSCryptoUserType"] as? String,
+        let raw = $0["APFSCryptoUserUUID"] as? String, UUID(uuidString: raw) != nil
+      else { return false }
+      return recoveryKeyUserTypes.contains(kind)
+    }
+  }
+
+  /// Verifies that the startup container can stand alone for Recovery Assistant
+  /// authentication once macOS is gone: promoted out of the installing state,
+  /// complete Preboot recovery metadata for the owner, verified APFS volume
+  /// owner, and a FileVault recovery key so Boot Recovery Authentication cannot
+  /// hide the startup volume ("Your Mac has no volumes to recover").
+  static func requireRecoveryReady(
+    _ readiness: WholeDiskRecoveryReadiness, owner: String, generatedUID: String,
+    usersPlist: [String: Any]
+  ) throws {
+    if readiness.hasInstallMarker || !readiness.hasSystemVersion
+      || readiness.hasDisabledSystemVersion
+    {
+      throw MacOSRemovalRefusal(
+        message:
+          "This installation’s startup container is still marked as installing (.IAPhysicalMedia present or SystemVersion.plist hidden). Finish recovery account setup in this Recovery first. macOS was not removed."
+      )
+    }
+    if !readiness.missingPrebootFiles.isEmpty {
+      let names = readiness.missingPrebootFiles.sorted().joined(separator: ", ")
+      throw MacOSRemovalRefusal(
+        message:
+          "This installation’s Preboot recovery metadata is incomplete (missing or mismatched: \(names)). Finish recovery account setup in this Recovery first. macOS was not removed."
+      )
+    }
+    guard hasVolumeOwner(generatedUID: generatedUID, usersPlist: usersPlist) else {
+      throw MacOSRemovalRefusal(
+        message:
+          "\(owner) is not listed as an APFS volume owner of this installation’s Data volume. Authorize \(owner) in Startup Disk first. macOS was not removed."
+      )
+    }
+    guard hasRecoveryKey(usersPlist: usersPlist) else {
+      throw MacOSRemovalRefusal(
+        message:
+          "This installation’s startup container has no FileVault recovery key (Personal Recovery Key) on its Data volume. Without one, macOS Recovery Assistant can reject the standalone startup container with “Your Mac has no volumes to recover” (leaving only Erase Mac), locking out Recovery and future startup security changes. macOS was not removed."
+      )
+    }
   }
 
   static func plan(_ layout: WholeDiskLayout, installation: WholeDiskInstallation) throws
@@ -334,11 +490,32 @@ enum MacOSRemoval {
   }
 
   /// Find My, from the firmware variables (`nvram -x -p`). Its token stays in
-  /// NVRAM while Find My is on.
+  /// NVRAM while Find My is on on Macs that store it there.
   static func findMyOn(nvram: [String: Any]) -> Bool {
     nvram.keys.contains {
       $0 == "fmm-mobileme-token-FMM" || $0.hasSuffix(":fmm-mobileme-token-FMM")
     }
+  }
+
+  /// Activation Lock / Find My status from both NVRAM and `system_profiler
+  /// SPHardwareDataType -xml`. Fails closed whenever NVRAM shows a Find My
+  /// token or the hardware data does not explicitly report
+  /// `activation_lock_disabled`: a missing or unreadable status is not evidence
+  /// that Activation Lock is off.
+  static func activationLockBlocked(
+    nvram: [String: Any], hardwareProfile: [[String: Any]]?
+  ) -> Bool {
+    if findMyOn(nvram: nvram) { return true }
+    guard let hardwareProfile else { return true }
+    var explicitlyDisabled = false
+    for section in hardwareProfile {
+      for item in section["_items"] as? [[String: Any]] ?? [] {
+        guard let raw = item["activation_lock_status"] as? String else { return true }
+        if raw.lowercased() != "activation_lock_disabled" { return true }
+        explicitlyDisabled = true
+      }
+    }
+    return !explicitlyDisabled
   }
 
   /// The journal written just before `diskutil apfs deleteContainer`.
@@ -352,12 +529,99 @@ enum MacOSRemoval {
     return journal
   }
 
+  /// Why the exact one-boot/root layout in a removal journal cannot use the
+  /// initramfs path, or nil when it can. This mirrors the Linux
+  /// `v2_stage()`/`cmd_initramfs()` preconditions so Recovery never selects a
+  /// one-shot marker that the initramfs would have to refuse.
+  static func initramfsFallbackReason(_ journal: [String: Any]) -> String? {
+    let unsupported = "layout-not-supported"
+    let mib = UInt64(1024 * 1024)
+    let minClaim = UInt64(1 << 30)
+    func number(_ value: Any?) -> UInt64? {
+      if let n = value as? UInt64 { return n }
+      if let n = value as? Int, n >= 0 { return UInt64(n) }
+      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
+      return nil
+    }
+    func alignUp(_ value: UInt64) -> UInt64? {
+      let (sum, overflow) = value.addingReportingOverflow(mib - 1)
+      guard !overflow else { return nil }
+      return sum / mib * mib
+    }
+    guard let kept = journal["kept"] as? [[String: Any]], kept.count == 6,
+      let freeOffset = number(journal["freeOffset"]),
+      let freeSize = number(journal["freeSize"]), freeSize > 0,
+      let installationStore = journal["installationStoreUUID"] as? String,
+      let espUUID = journal["espUUID"] as? String
+    else { return unsupported }
+    let (freeEnd, freeOverflow) = freeOffset.addingReportingOverflow(freeSize)
+    guard !freeOverflow else { return unsupported }
+    var parts = [WholeDiskPartition]()
+    for part in kept {
+      guard let type = part["type"] as? String, let uuid = part["uuid"] as? String,
+        let offset = number(part["offset"]), let size = number(part["size"]), size > 0,
+        !offset.addingReportingOverflow(size).overflow
+      else { return unsupported }
+      parts.append(
+        WholeDiskPartition(
+          identifier: "", uuid: uuid, type: type, offset: offset, size: size))
+    }
+    parts.sort { $0.offset < $1.offset }
+    let types = [
+      "Apple_APFS_ISC", "Apple_APFS", "EFI", "Linux Filesystem", "Linux Filesystem",
+      "Apple_APFS_Recovery",
+    ]
+    guard parts.map(\.type) == types, parts[1].uuid == installationStore,
+      parts[2].uuid == espUUID
+    else { return unsupported }
+    let isc = parts[0]
+    let stub = parts[1]
+    let esp = parts[2]
+    let boot = parts[3]
+    let root = parts[4]
+    guard isc.end <= freeOffset, freeEnd <= stub.offset else { return unsupported }
+    let chain = [stub, esp, boot, root]
+    for (a, b) in zip(chain, chain.dropFirst()) {
+      guard b.offset >= a.end, b.offset - a.end < mib else { return unsupported }
+    }
+    var at = isc.end
+    for part in [stub, esp, boot] {
+      guard let target = alignUp(at), target >= freeOffset else { return unsupported }
+      let (end, overflow) = target.addingReportingOverflow(part.size)
+      guard !overflow, end <= freeEnd, end <= part.offset else { return unsupported }
+      at = end
+    }
+    guard let rootStart = alignUp(at), rootStart >= freeOffset, rootStart < root.offset else {
+      return unsupported
+    }
+    let capacity = root.offset - rootStart
+    guard capacity >= minClaim else { return unsupported }
+    return root.size <= capacity ? nil : "root-too-large"
+  }
+
+  /// Whether the journal's layout can use the one-shot initramfs migration.
+  static func initramfsRootFits(_ journal: [String: Any]) -> Bool {
+    initramfsFallbackReason(journal) == nil
+  }
+
   /// Linux's record (`removed.json`) from the journal, once the deletion verified.
-  static func linuxRecord(_ journal: [String: Any]) -> [String: Any] {
-    var record = journal
+  static func linuxRecord(_ journal: [String: Any], bootMode: BootMode) -> [String: Any] {
+    // Never inherit stale flags from an earlier attempt.
+    let fields: Set<String> = [
+      "schema", "removedPartitionUUID", "removedContainerUUID", "removedOffset", "removedSize",
+      "freeOffset", "freeSize", "installationStoreUUID", "espUUID", "removedAt",
+    ]
+    var record = journal.filter { fields.contains($0.key) }
     record["phase"] = "removed"
-    record.removeValue(forKey: "kept")
-    record.removeValue(forKey: "disk")
+    record["boot_mode"] = bootMode == .singleBoot ? "single_boot" : "dual_boot"
+    if bootMode == .singleBoot {
+      if let fallback = initramfsFallbackReason(journal) {
+        record["one_shot_initramfs"] = nil
+        record["initramfsFallback"] = fallback
+      } else {
+        record["one_shot_initramfs"] = true
+      }
+    }
     return record
   }
 
@@ -370,6 +634,25 @@ enum MacOSRemoval {
     /// The container is gone and every kept partition is exactly as planned:
     /// write Linux's record and finish.
     case finish
+
+    /// A dry run may report the outcome, but never mutate the journal or ESP.
+    func apply(
+      dryRun: Bool, discardJournal: () throws -> Void, publishClaim: () throws -> Void
+    ) rethrows -> String? {
+      switch self {
+      case .complete:
+        return "macOS was already removed from this Mac."
+      case .notStarted:
+        if !dryRun { try discardJournal() }
+        return nil
+      case .finish:
+        if dryRun {
+          return "Dry run: macOS is gone. The removal record and EFI partition were left unchanged."
+        }
+        try publishClaim()
+        return "The interrupted removal of macOS is complete. Restart into Aurora."
+      }
+    }
   }
 
   /// What an existing journal means for this installation and this disk.
@@ -387,11 +670,7 @@ enum MacOSRemoval {
       guard let raw = journal[key] as? String, let id = UUID(uuidString: raw) else { return nil }
       return id.uuidString
     }
-    func number(_ value: Any?) -> UInt64? {
-      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
-      return nil
-    }
-    guard journal["schema"] as? Int == 1, let phase = journal["phase"] as? String,
+    guard diskInteger(journal["schema"]) == 1, let phase = journal["phase"] as? String,
       ["deleting", "complete"].contains(phase)
     else { throw refuse("is unreadable or from another version") }
     guard uuid("espUUID") == installation.espUUID.uppercased() else {
@@ -406,28 +685,55 @@ enum MacOSRemoval {
     guard own.count == 1, uuid("installationStoreUUID") == own[0].storeUUID else {
       throw refuse("names another startup container")
     }
-    if phase == "complete" { return .complete }
-    guard journal["disk"] as? String == layout.disk, let removed = uuid("removedPartitionUUID"),
-      let container = uuid("removedContainerUUID"),
+    guard let removed = uuid("removedPartitionUUID"), let container = uuid("removedContainerUUID"),
+      let offset = diskInteger(journal["removedOffset"]),
+      let size = diskInteger(journal["removedSize"]), size > 0,
+      let freeOffset = diskInteger(journal["freeOffset"]),
+      let freeSize = diskInteger(journal["freeSize"]), freeSize > 0,
+      !offset.addingReportingOverflow(size).overflow,
+      !freeOffset.addingReportingOverflow(freeSize).overflow
+    else { throw refuse("is incomplete") }
+    let parts = layout.partitions.sorted { $0.offset < $1.offset }
+    let partition = parts.first { $0.uuid == removed }
+    let target = layout.containers.first { $0.uuid == container }
+    guard freeOffset <= offset, offset + size <= freeOffset + freeSize,
+      freeOffset + freeSize <= layout.diskSize,
+      parts.contains(where: { $0.type == "Apple_APFS" && $0.uuid == own[0].storeUUID }),
+      parts.contains(where: { $0.type == "EFI" && $0.uuid == installation.espUUID })
+    else { throw refuse("doesn’t match the disk") }
+    if phase == "complete" {
+      // Linux may already have moved the kept partitions and grown the root.
+      guard partition == nil, target == nil else { throw refuse("doesn’t match the disk") }
+      return .complete
+    }
+    guard journal["disk"] as? String == layout.disk,
       let keptRaw = journal["kept"] as? [[String: Any]], !keptRaw.isEmpty
     else { throw refuse("is incomplete") }
     var kept = [[String]]()
     for k in keptRaw {
       guard let id = k["uuid"] as? String, let type = k["type"] as? String,
-        let offset = number(k["offset"]), let size = number(k["size"])
+        let offset = diskInteger(k["offset"]), let size = diskInteger(k["size"])
       else { throw refuse("is incomplete") }
       kept.append([id.uppercased(), type, String(offset), String(size)])
     }
-    let parts = layout.partitions.sorted { $0.offset < $1.offset }
-    let others = parts.filter { $0.uuid != removed }.map {
+    let remaining = parts.filter { $0.uuid != removed }
+    let others = remaining.map {
       [$0.uuid, $0.type, String($0.offset), String($0.size)]
     }
-    guard others == kept else { throw refuse("doesn’t match the disk") }
-    let partitionThere = parts.contains { $0.uuid == removed }
-    let containerThere = layout.containers.contains { $0.uuid == container }
-    switch (partitionThere, containerThere) {
-    case (true, true): return .notStarted
-    case (false, false): return .finish
+    // Only the full gap between the two adjacent kept partitions can be
+    // handed to Linux. Never publish offsets copied blindly from a journal.
+    guard others == kept,
+      zip(remaining, remaining.dropFirst()).contains(where: {
+        $0.end == freeOffset && $1.offset == freeOffset + freeSize
+      })
+    else { throw refuse("doesn’t match the disk") }
+    switch (partition, target) {
+    case (let part?, let apfs?):
+      guard part.type == "Apple_APFS", part.offset == offset, part.size == size,
+        apfs.storeUUID == part.uuid, apfs.holdsMacOS
+      else { throw refuse("doesn’t match the disk") }
+      return .notStarted
+    case (nil, nil): return .finish
     default: throw refuse("doesn’t match the disk (the macOS container is half there)")
     }
   }
@@ -458,7 +764,8 @@ extension WholeDiskLayout {
   /// refuses; nothing is inferred.
   static func parse(
     disk: String, diskSize: UInt64, list: [String: Any], infos: [String: [String: Any]],
-    apfs: [String: Any], groups: [String: Any]
+    apfs: [String: Any], groups: [String: Any],
+    checkStartupVolume: (String, String) throws -> Bool
   ) throws -> WholeDiskLayout {
     func bad(_ what: String) -> MacOSRemovalRefusal {
       MacOSRemovalRefusal(
@@ -467,12 +774,6 @@ extension WholeDiskLayout {
     func uuid(_ value: Any?) -> String? {
       guard let raw = value as? String, let id = UUID(uuidString: raw) else { return nil }
       return id.uuidString
-    }
-    func number(_ value: Any?) -> UInt64? {
-      if let n = value as? UInt64 { return n }
-      if let n = value as? Int, n >= 0 { return UInt64(n) }
-      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
-      return nil
     }
     guard let whole = list["AllDisksAndPartitions"] as? [[String: Any]],
       whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
@@ -485,7 +786,8 @@ extension WholeDiskLayout {
       guard let id = record["DeviceIdentifier"] as? String, let info = infos[id],
         info["ParentWholeDisk"] as? String == disk, info["DeviceIdentifier"] as? String == id,
         let partUUID = uuid(info["DiskUUID"]), let type = info["Content"] as? String,
-        let offset = number(info["PartitionMapPartitionOffset"]), let size = number(info["Size"]),
+        let offset = diskInteger(info["PartitionMapPartitionOffset"]),
+        let size = diskInteger(info["Size"]),
         size > 0, !offset.addingReportingOverflow(size).overflow
       else { throw bad(deviceName(record)) }
       parts.append(
@@ -525,9 +827,18 @@ extension WholeDiskLayout {
         return WholeDiskVolume(
           uuid: vid, name: v["Name"] as? String ?? "", roles: roles.sorted(), group: groupOf[vid])
       }
+      // Probe only after the physical store was matched to this disk. An
+      // unreadable System volume must never be treated as an unmarked one.
+      var isStartup = false
+      if parsed.contains(where: { $0.roles.contains("Update") }) {
+        for system in parsed where system.roles.contains("System") {
+          if try checkStartupVolume(system.uuid, reference) { isStartup = true }
+        }
+      }
       containers.append(
         WholeDiskContainer(
-          uuid: cid, reference: reference, storeUUID: onDisk[0].uuid, volumes: parsed))
+          uuid: cid, reference: reference, storeUUID: onDisk[0].uuid, volumes: parsed,
+          isStartupContainer: isStartup))
     }
     return WholeDiskLayout(
       disk: disk, diskSize: diskSize, partitions: parts.sorted { $0.offset < $1.offset },

@@ -359,6 +359,39 @@
         other)
     }
 
+    func testAMacOSTooFullToShrinkIsToldEverythingToFreeAtOnce() {
+      let resize = candidate(
+        kind: "resize", source: "disk0s2", length: 73 * gib, minimumContainer: 60 * gib)
+      let macOS = inventory([resize])
+      let floor = InstallerAllocationRecommendation.alignUp(
+        resize.minimumInstallBytes, unit: NativePlanRequest.allocationUnitBytes)
+      let refusal = InstallerAllocationRecommendationError.insufficientSpace(
+        requiredBytes: floor, availableBytes: floor - 2 * gib)
+      func complete(
+        _ error: InstallerAllocationRecommendationError, _ inventory: ValidatedEngineInventory,
+        free: UInt64
+      ) -> InstallerAllocationRecommendationError {
+        MacOSStagingAdmission.includingStaging(
+          error, inventory: inventory, target: nil, macOSStoreIdentifier: "disk0s2",
+          macOSFreeBytes: free, outstandingDownloadBytes: 6 * gib, stagingBytes: 12 * gib)
+      }
+      // The partition alone lacks 2 GiB; with the download and the stub stage
+      // macOS lacks 10 GiB, and freeing that much satisfies both checks.
+      XCTAssertEqual(
+        complete(refusal, macOS, free: floor + 8 * gib),
+        .insufficientSpace(requiredBytes: floor + 8 * gib, availableBytes: floor - 2 * gib))
+      // Enough free space for the stage: the partition's own shortfall stays.
+      XCTAssertEqual(complete(refusal, macOS, free: floor + 40 * gib), refusal)
+      // Freeing space in macOS doesn't grow another container or a free extent.
+      for other in [
+        candidate(kind: "resize", source: "disk0s4", length: 73 * gib, minimumContainer: 60 * gib),
+        candidate(kind: "free", source: "disk0", length: 5 * gib),
+      ] {
+        XCTAssertEqual(complete(refusal, inventory([other]), free: 0), refusal)
+      }
+      XCTAssertEqual(complete(.noEligibleCandidate, macOS, free: 0), .noEligibleCandidate)
+    }
+
     func testDecodingAnEncryptedRecoveryImageNeedsThreeCopiesAboveTheDecodeFloor() throws {
       // A 1.14 GB encrypted Recovery image.
       let recovery: UInt64 = 1_140_850_688
@@ -462,7 +495,7 @@
         "os_list": [
           [
             "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
-            "partitions": [["size": "1GiB"]],
+            "partitions": [["size": "1GiB"]], "supported_fw": ["14.8.3"],
           ]
         ]
       ])
@@ -474,57 +507,39 @@
           fileName: "metadata.json", expectedDigest: SHA256Digest(hashing: data).rawValue,
           expectedSizeBytes: UInt64(data.count)),
         fileURL: url, reusedExistingFile: false)
-      // M3 MacBook Airs that still take the 14.8.3 update archive: J615 on
-      // macOS 15 or 26.6.2 (not yet qualified for 25G83) and J613 below 26.6.2.
-      // Planning reads that archive like a restore image.
+      // Planning reads the J613's 14.8.3 update archive like a restore image.
+      let device = "apple,j613"
+      let board: UInt64 = 0x30
+      let hardware = NativeInspectionHardware(
+        chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
+        recoveryVersion: "24.1.0.0.0,0")
       let vectors = try NativeUpdateArchiveTests.vectors()
       let source = try NativeUpdateArchiveTests.updateArchive()
-      for (device, board, hardware) in [
-        (
-          "apple,j615", UInt64(0x32),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
-            recoveryVersion: "24.1.0.0.0,0")
-        ),
-        (
-          "apple,j615", UInt64(0x32),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "mBoot-18000.161.10", macOSVersion: "26.6.2",
-            recoveryVersion: "25.7.83.0.0,0")
-        ),
-        (
-          "apple,j613", UInt64(0x30),
-          NativeInspectionHardware(
-            chipID: 0x8122, bootVersion: "iBoot-11881.1.1", macOSVersion: "15.1",
-            recoveryVersion: "24.1.0.0.0,0")
-        ),
-      ] {
-        for name in ["full", "delta", "no-image", "delta-incomplete"] {
-          let archive = try vectors.archive(name)
-          let estimator = NativeStubStagingEstimator(
-            facts: { .init(deviceIdentifier: device, hardware: hardware) }, boardID: { board },
-            open: { url in
-              XCTAssertEqual(url, source)
-              return NativeStubFileTests.Source(bytes: archive)
-            })
-          do {
-            let bytes = try await estimator.requiredFreeBytes(
-              deviceIdentifier: device, metadata: metadata)
-            XCTAssertEqual(name, "full", "\(device): \(name) was admitted")
-            let expected = try await NativeStubStagingRequirement.estimate(
-              source: NativeStubFileTests.Source(bytes: archive),
-              firmware: NativeUpdateArchiveTests.selection(source), deviceIdentifier: device,
-              boardID: board, chipID: 0x8122)
-            XCTAssertEqual(
-              bytes, expected.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes,
-              device)
-            XCTAssertEqual(expected.largestDecodeBytes, 0, device)
-          } catch {
-            XCTAssertNotEqual(name, "full", "\(device): \(error)")
-            XCTAssertEqual(
-              error as? InstallerPlanPreparationError,
-              .firmwareArchiveUnsupported(version: "14.8.3"), device)
-          }
+      for name in ["full", "delta", "no-image", "delta-incomplete"] {
+        let archive = try vectors.archive(name)
+        let estimator = NativeStubStagingEstimator(
+          facts: { .init(deviceIdentifier: device, hardware: hardware) }, boardID: { board },
+          open: { url in
+            XCTAssertEqual(url, source)
+            return NativeStubFileTests.Source(bytes: archive)
+          })
+        do {
+          let bytes = try await estimator.requiredFreeBytes(
+            deviceIdentifier: device, metadata: metadata)
+          XCTAssertEqual(name, "full", "\(device): \(name) was admitted")
+          let expected = try await NativeStubStagingRequirement.estimate(
+            source: NativeStubFileTests.Source(bytes: archive),
+            firmware: NativeUpdateArchiveTests.selection(source), deviceIdentifier: device,
+            boardID: board, chipID: 0x8122)
+          XCTAssertEqual(
+            bytes, expected.requiredFreeBytes + NativeStubStagingEstimator.planningMarginBytes,
+            device)
+          XCTAssertEqual(expected.largestDecodeBytes, 0, device)
+        } catch {
+          XCTAssertNotEqual(name, "full", "\(device): \(error)")
+          XCTAssertEqual(
+            error as? InstallerPlanPreparationError,
+            .firmwareArchiveUnsupported(version: "14.8.3"), device)
         }
       }
     }
@@ -536,7 +551,7 @@
       func staged(_ extra: [String: Any]) throws -> StagedInstallerArtifact {
         var template: [String: Any] = [
           "omarchy_target": "apple-silicon-full-os", "default_os_name": "Fixture",
-          "partitions": [["size": "1GiB"]],
+          "partitions": [["size": "1GiB"]], "supported_fw": ["26.6.2"],
         ]
         template.merge(extra) { _, new in new }
         let data = try JSONSerialization.data(withJSONObject: ["os_list": [template]])

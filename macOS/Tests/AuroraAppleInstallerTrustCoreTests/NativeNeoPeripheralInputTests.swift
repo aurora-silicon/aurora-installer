@@ -256,10 +256,11 @@
       }
       func preparer(
         address: Data? = nil, lsci: Data? = nil, missingLocal: Bool = false,
-        sensor: NativeSensorInputs? = nil
+        sensor: NativeSensorInputs? = nil,
+        sourceURL: URL = URL(string: "https://example.test/restore.ipsw")!
       ) -> NativeNeoPeripheralPreparer {
         let inventory = NativeNeoInputInventory(
-          recipeSHA256: value.manifest.recipeSHA256,
+          recipeSHA256: value.manifest.recipeSHA256, sourceURL: sourceURL,
           files: rawFiles.map { name, bytes in
             NativeNeoInputInventory.File(
               name: name, bytes: bytes.count,

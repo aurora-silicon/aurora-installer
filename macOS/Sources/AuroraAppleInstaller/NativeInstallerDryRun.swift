@@ -107,6 +107,9 @@
           row["plan"] = planRow
         } catch {
           row["plan_error"] = String(describing: error)
+          if case InstallerAllocationRecommendationError.insufficientSpace = error {
+            row["insufficient_space"] = true
+          }
         }
         candidates.append(row)
       }

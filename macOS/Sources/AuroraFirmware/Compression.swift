@@ -14,7 +14,8 @@ func nativeLZFSE(_ data: Data, expected: Int) throws -> Data {
     }
   }
   try require(count == expected, "LZFSE output length mismatch.")
-  return Data(output.prefix(count))
+  output.count = count
+  return output
 }
 func boundedLZFSE(_ data: Data, maximum: Int) throws -> Data {
   var offset = 0
@@ -75,7 +76,8 @@ func inflateZlib(_ data: Data, expected: Int) throws -> Data {
     }
   }
   try require(status == Z_OK && count == expected, "zlib output length mismatch.")
-  return Data(output.prefix(Int(count)))
+  output.count = Int(count)
+  return output
 }
 
 func lzvnPayload(_ data: Data, expected: Int) throws -> Data {
@@ -195,34 +197,69 @@ func decompressStorage(_ storage: [Data]) throws -> Data {
     }
   }
   var result = Data()
-  for block in blocks {
-    let expected = min(65536, size - result.count)
-    let plain: Data
-    switch kind {
-    case 3, 4:
-      plain =
-        try block.first == 0xff ? Data(block.dropFirst()) : inflateZlib(block, expected: expected)
-    case 7, 8:
-      if block.first == 6 {
-        plain = Data(block.dropFirst())
-      } else {
-        // APFS chunks can contain authenticated padding after LZVN's EOS.
-        // Parse instructions to locate EOS; a byte search could match literals.
-        // The full padded storage has already passed its recipe hash check.
-        let payload = try lzvnPayload(block, expected: expected)
-        let envelope =
-          Data("bvxn".utf8) + littleBytes(expected, count: 4)
-          + littleBytes(payload.count, count: 4) + payload + Data("bvx$".utf8)
-        plain = try boundedLZFSE(envelope, maximum: expected)
-      }
-    default:
-      plain =
-        try block.first != UInt8(ascii: "b")
-        ? Data(block.dropFirst()) : boundedLZFSE(block, maximum: expected)
-    }
-    try require(plain.count == expected, "APFS block output length mismatch.")
+  result.reserveCapacity(size)
+  if blocks.count == 1 {
+    let plain = try decompressAPFSBlock(blocks[0], kind: kind, expected: size)
     result.append(plain)
+  } else {
+    let immutableBlocks = blocks
+    let workers = min(
+      immutableBlocks.count, max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8)))
+    let slots = ConcurrentSlotBuffer<Result<Data, any Error>>(count: immutableBlocks.count)
+    defer { slots.deallocate() }
+    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+      let start = worker * immutableBlocks.count / workers
+      let end = (worker + 1) * immutableBlocks.count / workers
+      for index in start..<end {
+        if Task.isCancelled {
+          slots.store(.failure(CancellationError()), at: index)
+          return
+        }
+        let expected = min(65536, size - index * 65536)
+        do {
+          slots.store(
+            .success(
+              try decompressAPFSBlock(immutableBlocks[index], kind: kind, expected: expected)),
+            at: index)
+        } catch {
+          slots.store(.failure(error), at: index)
+        }
+      }
+    }
+    for index in 0..<immutableBlocks.count {
+      try Task.checkCancellation()
+      guard let outcome = slots.load(at: index) else { throw CancellationError() }
+      result.append(try outcome.get())
+    }
   }
   try require(result.count == size, "APFS file length mismatch.")
   return result
+}
+
+private func decompressAPFSBlock(_ block: Data, kind: Int, expected: Int) throws -> Data {
+  let plain: Data
+  switch kind {
+  case 3, 4:
+    plain =
+      try block.first == 0xff ? Data(block.dropFirst()) : inflateZlib(block, expected: expected)
+  case 7, 8:
+    if block.first == 6 {
+      plain = Data(block.dropFirst())
+    } else {
+      // APFS chunks can contain authenticated padding after LZVN's EOS.
+      // Parse instructions to locate EOS; a byte search could match literals.
+      // The full padded storage has already passed its recipe hash check.
+      let payload = try lzvnPayload(block, expected: expected)
+      let envelope =
+        Data("bvxn".utf8) + littleBytes(expected, count: 4)
+        + littleBytes(payload.count, count: 4) + payload + Data("bvx$".utf8)
+      plain = try boundedLZFSE(envelope, maximum: expected)
+    }
+  default:
+    plain =
+      try block.first != UInt8(ascii: "b")
+      ? Data(block.dropFirst()) : boundedLZFSE(block, maximum: expected)
+  }
+  try require(plain.count == expected, "APFS block output length mismatch.")
+  return plain
 }

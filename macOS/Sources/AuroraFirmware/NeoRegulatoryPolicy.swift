@@ -7,24 +7,24 @@ import Foundation
 public enum NeoRegulatoryPolicy {
   public static let inputSHA256: [String: String] = [
     "IZUBA_TxPwrLimit6G_MT79x1.dat":
-      "bc22e249526867b62542ef61231c14b7027ae49f8c926ad6d73029c742dc53bc",
+      "e774fd68c2b4bebfce5d729e63d3ece6513ca65a7350658ea5a0c6d63859cdab",
     "IZUBA_TxPwrLimit_MT79x1.dat":
       "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38",
     "IZUBA_TxPwrLimit_SAR.dat": "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d",
     "IZUBA_TxPwrLimit_2gCommonPath.dat":
       "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c",
-    "IZUBA_db.dat": "a61e0b70cbc9a381fc41ff9afa8f036cbd032cadad66209134d4a5adfa18c8b2",
+    "IZUBA_db.dat": "a2dbccb78b5fc6c75acd94cf020e8e4323a9696fa35762c10bdc4b0492fe819f",
     "IZUBA_TxPwrLimit_SDB.dat": "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0",
   ]
   static let versions: [String: String] = [
-    "IZUBA_TxPwrLimit6G_MT79x1.dat": "{Ver:Izuba_WLAN_Final_dedicated_v8 Date:2025-12-18 08:36:50}",
+    "IZUBA_TxPwrLimit6G_MT79x1.dat": "{Ver:Izuba_WLAN_Final_dedicated_v8 Date:2026-08-31 11:52:01}",
     "IZUBA_TxPwrLimit_MT79x1.dat": "{Ver:Izuba_WLAN_Final_dedicated_v8 Date:2025-12-18 06:17:25}",
     "IZUBA_TxPwrLimit_SAR.dat":
       "{Ver:J700_Izuba_WLAN_EVT_SAR_Cap_Input_v3.00 Date:2025-10-30 03:06:21}",
     "IZUBA_TxPwrLimit_2gCommonPath.dat":
       "{Ver:Izuba_WLAN_Final_PT_common_path_v1 Date:2025-10-30 02:30:10}",
     "IZUBA_db.dat":
-      "{Ver:2026 Spring_WiFi Channel Matrix_2.4GHz_5GHz_6GHz_Snrs_V2.0 Date:2025-12-11 11:03:09}",
+      "{Ver:2026 Spring_WiFi Channel Matrix_2.4GHz_5GHz_6GHz_Snrs India-Vietnam_V3.0 Date:2026-08-31 11:27:31}",
     "IZUBA_TxPwrLimit_SDB.dat": "{Ver:Izuba_SDB_WLAN_P2_PT_v1 Date:2025-08-09 05:19:31}",
   ]
   private static let formats: [String: String] = [
@@ -41,13 +41,15 @@ public enum NeoRegulatoryPolicy {
   ]
   // SHA-256 of sorted ASCII path<TAB>blob-sha256<LF> records for all 244 policies.
   static let outputInventorySHA256 =
-    "37419c03c0ba222d60eb78fdbdf9fed9ef1d005ef76a8bae0255d4a978defd5d"
-  // CP2 138c4fca: sorted policy-v2/CC.bin<TAB>sha256<LF>, without mediatek/mt7932/.
+    "c9ecf7c25735ea08616d315d6b49a9b75a5430609cd33a0d6fc6ee3195b89f3e"
+  // Sorted policy-v2/CC.bin<TAB>sha256<LF>, without mediatek/mt7932/.
   static let outputV2InventorySHA256 =
-    "472f57a7928301916c825a896b968014c4c9e996dd942adc6d6a38e2af16e11c"
+    "f6f013718affa713e403fca0e90a5aede5d4f6cf716b673c9708114d259e44aa"
   // Unbound v3 archive inventory; these files are never part of deployment.
   static let outputV3ArchiveInventorySHA256 =
-    "cfa39308ebb199b15860bd75c828a3d558e09f814749b883819b09df75179278"
+    "61ebb01881f1895b533626265ea6899bc4fe0bd3c057c8c5f119ebacd01969a2"
+  static let outputV4InventorySHA256 =
+    "cf135037073c756e0195164df6267d7d0ce9e4ab76484778909551af4ec71459"
   private static let groups: [String] = [
     "cck", "ofdm", "ht20", "ht40", "vht20", "vht40", "vht80", "vht160", "ru26", "ru52", "ru106",
     "ru242", "ru484", "ru996", "ru996X2",
@@ -948,7 +950,7 @@ public enum NeoRegulatoryPolicy {
       outputs["mediatek/mt7932/policy-v3/" + country + ".bin"] = Data(archive)
     }
     if authenticated {
-      try check(outputs.count == 129)
+      try check(outputs.count == 144)
       let relative = Dictionary(
         uniqueKeysWithValues: outputs.map {
           (String($0.key.dropFirst("mediatek/mt7932/".count)), $0.value)
@@ -987,6 +989,14 @@ public enum NeoRegulatoryPolicy {
       let country = String(path.suffix(6).prefix(2))
       let data = try NeoFirmwareConversions.policy(Data(bytes), country: country)
       result[path.replacingOccurrences(of: "policy-v3/", with: "policy-v4/")] = data
+    }
+    if authenticated {
+      let bound = result.filter { $0.key.hasPrefix("mediatek/mt7932/policy-v4/") }
+      let relative = Dictionary(
+        uniqueKeysWithValues: bound.map {
+          (String($0.key.dropFirst("mediatek/mt7932/".count)), $0.value)
+        })
+      try verifyOutputs(relative, pins: [:], inventory: outputV4InventorySHA256)
     }
     return result
   }
@@ -1046,7 +1056,7 @@ public enum NeoRegulatoryPolicy {
       }
     }
     if authenticated {
-      try check(v2.count == 120)
+      try check(v2.count == 133)
       let relative = Dictionary(
         uniqueKeysWithValues: v2.map {
           (String($0.key.dropFirst("mediatek/mt7932/".count)), $0.value)

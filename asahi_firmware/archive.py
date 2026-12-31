@@ -27,6 +27,8 @@ the largest 4.6 MB, 87 MB in all.
 """
 import errno, logging, os, shutil, stat, tarfile
 
+from .core import is_macos_sidecar
+
 log = logging.getLogger("asahi_firmware.archive")
 
 __all__ = ["extract_archive", "ArchiveError",
@@ -61,17 +63,23 @@ def _is_file(path):
     except (FileNotFoundError, NotADirectoryError):
         return False
 
-def _make_dirs(dest, parts):
+def _make_dirs(dest, parts, verified_dirs=None):
     """Create dest/parts as real directories. False if a component exists
     and is not a directory (a symbolic link is not one)."""
     path = dest
     for p in parts:
         path = os.path.join(path, p)
+        if verified_dirs is not None and path in verified_dirs:
+            continue
         if _is_dir(path):
+            if verified_dirs is not None:
+                verified_dirs.add(path)
             continue
         if os.path.lexists(path):
             return False
         os.mkdir(path, 0o700)
+        if verified_dirs is not None:
+            verified_dirs.add(path)
     return True
 
 def _clear(path):
@@ -87,21 +95,25 @@ def _clear(path):
 def _inside(dest, path):
     return path == dest or path.startswith(dest + os.sep)
 
-def _extract_member(tar, m, dest, skip, links):
+def _extract_member(tar, m, dest, skip, links, verified_dirs=None):
     parts = _parts(m.name)
     if parts is None:
         skip(m, "not a relative path inside the archive")
         return
     if not parts:
         return
+    # Skip macOS AppleDouble (._*) and Finder (.DS_Store) metadata entries
+    # created when an archive is packed on macOS without COPYFILE_DISABLE=1.
+    if any(is_macos_sidecar(p) for p in parts):
+        return
     if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
         skip(m, "not a file, directory or link")
         return
     if m.isdir():
-        if not _make_dirs(dest, parts):
+        if not _make_dirs(dest, parts, verified_dirs):
             skip(m, "a non-directory is in the way")
         return
-    if not _make_dirs(dest, parts[:-1]):
+    if not _make_dirs(dest, parts[:-1], verified_dirs):
         skip(m, "its directory is not a directory")
         return
     path = os.path.join(dest, *parts)
@@ -139,7 +151,7 @@ def _extract_member(tar, m, dest, skip, links):
             return
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            with os.fdopen(fd, "wb") as out:
+            with os.fdopen(fd, "wb", buffering=1 << 20) as out:
                 shutil.copyfileobj(src, out)
         except BaseException:
             # Do not leave a partial file for the collectors.
@@ -161,9 +173,10 @@ def extract_archive(archive, dest):
         skipped.append(m.name)
 
     links = []
+    verified_dirs = set()
     members = 0
     total = 0
-    with tarfile.open(archive, mode="r:*") as tar:
+    with tarfile.open(archive, mode="r:*", bufsize=1 << 20) as tar:
         for m in tar:
             members += 1
             if members > MAX_MEMBERS:
@@ -178,7 +191,7 @@ def extract_archive(archive, dest):
                     raise ArchiveError(f"{archive}: more than {MAX_TOTAL_SIZE} bytes "
                                        "in all; not a firmware archive")
             try:
-                _extract_member(tar, m, dest, skip, links)
+                _extract_member(tar, m, dest, skip, links, verified_dirs)
             except OSError as e:
                 # For link calls, filename2 is the name being created.
                 path = e.filename2 or e.filename
