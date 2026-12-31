@@ -277,6 +277,10 @@
       XCTAssertEqual(
         PlainLanguage.authorizeSheetDescription(
           for: resetContext, systemName: "Debian Testing"),
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation and installing Debian Testing."
+      )
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetDescription(for: resetContext, systemName: nil),
         "Use a macOS administrator account. Your password approves erasing Linux on this installation."
       )
       XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: resetContext), "Reset")

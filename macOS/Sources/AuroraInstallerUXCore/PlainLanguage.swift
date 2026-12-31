@@ -225,6 +225,10 @@
           "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
       case .install:
         if context.isReset {
+          if let name = trimmedNonEmpty(systemName) {
+            return
+              "Use a macOS administrator account. Your password approves erasing Linux on this installation and installing \(name)."
+          }
           return
             "Use a macOS administrator account. Your password approves erasing Linux on this installation."
         }
