@@ -1801,8 +1801,12 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     return nil
   }
 
-  /// Rejects a 206 partial continuation whose declared Content-Length cannot
-  /// complete the pinned artifact size from `resumedOffset`.
+  /// Rejects a 206 partial continuation whose declared Content-Length either
+  /// overflows `expectedSizeBytes` or contradicts its own `Content-Range` span
+  /// (for example a response claiming `bytes start-(total-1)/total` while
+  /// declaring a shorter body). A valid bounded sub-range slice whose
+  /// `Content-Length` matches `end - start + 1` is accepted so chunked range
+  /// resumers can advance across multiple cuts.
   private static func partialResponseSizeMismatch(
     for http: HTTPURLResponse, resumedOffset: UInt64, expectedSizeBytes: UInt64
   ) -> ArtifactStageError? {
@@ -1819,8 +1823,26 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
       http.value(forHTTPHeaderField: "Content-Encoding")?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased() ?? ""
-    if encoding.isEmpty || encoding == "identity", declared < remaining {
-      return .sizeMismatch(expected: expectedSizeBytes, actual: resumedOffset + declared)
+    guard encoding.isEmpty || encoding == "identity" else { return nil }
+    if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range")?
+      .trimmingCharacters(in: .whitespacesAndNewlines),
+      rangeHeader.lowercased().hasPrefix("bytes ")
+    {
+      let rest = rangeHeader.dropFirst(6)
+      let slashParts = rest.split(separator: "/", omittingEmptySubsequences: false)
+      if slashParts.count == 2 {
+        let bounds = slashParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        if bounds.count == 2,
+          let start = UInt64(bounds[0]),
+          let end = UInt64(bounds[1]),
+          end >= start
+        {
+          let span = end - start + 1
+          if declared < span {
+            return .sizeMismatch(expected: expectedSizeBytes, actual: resumedOffset + declared)
+          }
+        }
+      }
     }
     return nil
   }
