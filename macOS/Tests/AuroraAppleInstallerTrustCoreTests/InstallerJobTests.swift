@@ -1315,6 +1315,104 @@
       XCTAssertEqual(status.phase, .interrupted)
       XCTAssertEqual(status.startOverAvailable, false)
     }
+
+    func testHelperFailurePreservesUnderlyingDomainCodeAndPreAdmissionDiskUnchanged() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+
+      let underlying = NSError(domain: "com.example.helper.import", code: 42, userInfo: nil)
+      jobs.finish(request.ticket.identifier, result: .failure(underlying))
+
+      let snapshot = try jobs.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0, logSequence: 0),
+        initiatingUID: 501)
+      XCTAssertEqual(
+        snapshot.initialFailureWithoutDiskChanges,
+        .helperRejected(domain: "com.example.helper.import", code: 42))
+      XCTAssertThrowsError(try snapshot.requireResult()) {
+        XCTAssertEqual(
+          $0 as? EngineXPCSubmissionError,
+          .helperRejected(domain: "com.example.helper.import", code: 42))
+      }
+      let messages = try XCTUnwrap(snapshot.log).entries.map(\.message)
+      XCTAssertTrue(
+        messages.contains {
+          $0.contains("helper, com.example.helper.import (42), disk unchanged")
+        },
+        "Expected helper log outcome to record real domain/code: \(messages)")
+
+      let restarted = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let restored = try restarted.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(
+        restored.initialFailureWithoutDiskChanges,
+        .helperRejected(domain: "com.example.helper.import", code: 42))
+      XCTAssertThrowsError(try restored.requireResult()) {
+        XCTAssertEqual(
+          $0 as? EngineXPCSubmissionError,
+          .helperRejected(domain: "com.example.helper.import", code: 42))
+      }
+    }
+
+    func testAdmittedHelperFailurePreservesDomainCodeAndMarksDiskMayHaveChanged() throws {
+      let root = try workspace()
+      let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+      let request = try request()
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      let packageURL = root.appendingPathComponent(
+        "imported-handoff-" + UUID().uuidString.lowercased())
+      try FileManager.default.createDirectory(
+        at: packageURL, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let package = ImportedEngineHandoffPackage(
+        packageURL: packageURL, manifestURL: packageURL,
+        requestURL: packageURL, identityURL: packageURL,
+        metadataURL: packageURL, payloadURL: packageURL,
+        bindingDigest: request.ticket.bindingDigest,
+        planDigest: String(repeating: "a", count: 64),
+        deviceIdentifier: "apple,j314s", storeIdentifier: "disk0")
+      try jobs.admitted(request.ticket.identifier, package: package)
+
+      let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC), userInfo: nil)
+      jobs.finish(request.ticket.identifier, result: .failure(underlying))
+
+      let snapshot = try jobs.status(
+        InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0, logSequence: 0),
+        initiatingUID: 501)
+      XCTAssertNil(snapshot.initialFailureWithoutDiskChanges)
+      XCTAssertThrowsError(try snapshot.requireResult()) {
+        XCTAssertEqual(
+          $0 as? EngineXPCSubmissionError,
+          .helperRejected(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)))
+      }
+      let messages = try XCTUnwrap(snapshot.log).entries.map(\.message)
+      XCTAssertTrue(
+        messages.contains {
+          $0.contains("helper, \(NSPOSIXErrorDomain) (\(Int(ENOSPC))), disk may have changed")
+        },
+        "Expected admitted failure log outcome to record real domain/code: \(messages)")
+    }
+
+    func testOlderHelperFailureRecordsFallBackToDefaultAndSanitizeDomain() throws {
+      let legacyJSON = Data(#"{"code":"helper","diskUnchanged":false,"summary":""}"#.utf8)
+      let legacy = try JSONDecoder().decode(InstallerJobFailure.self, from: legacyJSON)
+      XCTAssertNil(legacy.errorDomain)
+      XCTAssertNil(legacy.errorCode)
+      XCTAssertEqual(
+        legacy.submissionError(),
+        .helperRejected(domain: "AuroraInstallerJob", code: 1))
+
+      let dirty = NSError(domain: "com.example.domain\ninjected", code: 7, userInfo: nil)
+      let sanitized = InstallerJobFailure(error: dirty, beforeAdmission: true)
+      XCTAssertEqual(sanitized.errorDomain, "com.example.domain")
+      XCTAssertEqual(sanitized.errorCode, 7)
+      XCTAssertTrue(sanitized.diskUnchanged)
+      XCTAssertEqual(
+        sanitized.submissionError(),
+        .helperRejected(domain: "com.example.domain", code: 7))
+    }
   }
 
   private actor JobObservationFixture {

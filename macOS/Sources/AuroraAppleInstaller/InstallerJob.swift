@@ -228,8 +228,12 @@
     let exitStatus: Int32?
     let diskUnchanged: Bool
     let summary: String
+    /// Underlying helper `NSError` domain and code for `code == "helper"`.
+    /// Older records omit them and fall back to `"AuroraInstallerJob"` / `1`.
+    let errorDomain: String?
+    let errorCode: Int?
 
-    init(error: any Error) {
+    init(error: any Error, beforeAdmission: Bool = false) {
       let submission = EngineXPCErrorBridge.submissionError(
         EngineXPCErrorBridge.serviceError(for: error))
       switch submission {
@@ -239,24 +243,41 @@
         exitStatus = nil
         diskUnchanged = true
         summary = ""
+        errorDomain = nil
+        errorCode = nil
       case .recoveryAuthorizationFailed:
         code = "recovery"
         reason = nil
         exitStatus = nil
         diskUnchanged = false
         summary = ""
+        errorDomain = nil
+        errorCode = nil
       case .engineFailed(let notice):
         code = "engine"
         reason = notice.reason.rawValue
         exitStatus = notice.exitStatus
         diskUnchanged = notice.diskUnchanged
         summary = EngineFailureNotice.sanitizedSummary(notice.summary)
+        errorDomain = nil
+        errorCode = nil
+      case .helperRejected(let domain, let helperCode):
+        let sanitized = EngineFailureNotice.sanitizedSummary(domain, limit: 128)
+        code = "helper"
+        reason = nil
+        exitStatus = nil
+        diskUnchanged = beforeAdmission
+        summary = ""
+        errorDomain = sanitized.isEmpty ? nil : sanitized
+        errorCode = helperCode
       default:
         code = "helper"
         reason = nil
         exitStatus = nil
-        diskUnchanged = false
+        diskUnchanged = beforeAdmission
         summary = ""
+        errorDomain = nil
+        errorCode = nil
       }
     }
 
@@ -269,7 +290,10 @@
           EngineFailureNotice(
             reason: EngineFailureReason(rawValue: reason ?? 0) ?? .unclassified,
             exitStatus: exitStatus ?? -1, diskUnchanged: diskUnchanged, summary: summary))
-      default: .helperRejected(domain: "AuroraInstallerJob", code: 1)
+      default:
+        .helperRejected(
+          domain: errorDomain ?? "AuroraInstallerJob",
+          code: errorCode ?? 1)
       }
     }
   }
@@ -680,8 +704,10 @@
             record.phase = .interrupted
           }
         case .failure(let error):
+          let beforeAdmission =
+            record.phase == .preparing && record.plan == nil && record.recoveryAttempt == nil
           record.phase = .failed
-          record.failure = InstallerJobFailure(error: error)
+          record.failure = InstallerJobFailure(error: error, beforeAdmission: beforeAdmission)
           if record.recoveryAttempt != nil && record.failure?.code == "helper" {
             record.phase = .interrupted
           } else if record.failure?.diskUnchanged == true && record.recoveryAttempt == nil {
@@ -726,6 +752,9 @@
       case .failed:
         guard let failure = record.failure else { return }
         var detail = "\(failure.code)"
+        if let errorDomain = failure.errorDomain, let errorCode = failure.errorCode {
+          detail += ", \(errorDomain) (\(errorCode))"
+        }
         if let reason = failure.reason {
           detail += ", reason \(EngineFailureReason(rawValue: reason) ?? .unclassified)"
         }
