@@ -658,11 +658,7 @@
         guard let reply = result, reply.reminder != nil else {
           throw InstallerJobError.identityMismatch
         }
-        recoveryCheck = nil
-        recoveryResumeMessage = nil
-        recoveryAccount = reply
-        layoutListsRecoveryTarget = true
-        phase = .existingInstallRefused(host: host)
+        enterRecovery(reply, on: host)
       } catch {
         switch error as? InstallerHelperSetupError {
         case .cancelled: recoveryResumeMessage = "You cancelled. Continue when you’re ready."
@@ -675,6 +671,86 @@
         }
       }
       return false
+    }
+
+    private func enterRecovery(_ reply: RecoveryAccountReply, on host: HostDisplay) {
+      recoveryCheck = nil
+      recoveryResumeMessage = nil
+      recoveryAccount = reply
+      layoutListsRecoveryTarget = true
+      phase = .existingInstallRefused(host: host)
+    }
+
+    /// A nil row means the already-open Recovery handoff. Names and disk
+    /// identifiers are presentation only, never sent to the helper.
+    private func startupVolume(rowID: String?) -> UUID? {
+      guard !environment.installationBlocked, environment.engineSupported,
+        !isExecuting, recoveryCheck == nil
+      else { return nil }
+      guard let rowID else { return recoveryAccount?.reminder?.systemVolume }
+      guard case .partitions(let host, let layout) = phase, host.supported,
+        !hasExecutionStarted, preparationDrain == nil,
+        let row = layout.row(rowID), row.kind == .aurora, row.hasStartupVolume, !row.partial,
+        let raw = row.systemVolumeUUID, let id = UUID(uuidString: raw),
+        layout.rows.filter({ $0.systemVolumeUUID.flatMap(UUID.init(uuidString:)) == id }).count == 1
+      else { return nil }
+      return id
+    }
+
+    public func canDiagnoseStartup(rowID: String?) -> Bool {
+      !isBusy && startupVolume(rowID: rowID) != nil
+    }
+
+    public func diagnoseStartup(rowID: String?, reenablingSwitchedOff: Bool = false) async throws
+      -> StartupDiagnostics
+    {
+      guard !isBusy, let id = startupVolume(rowID: rowID),
+        try !environment.hasPendingInstallation()
+      else { throw InstallerJobError.identityMismatch }
+      isBusy = true
+      defer { isBusy = false }
+      try Task.checkCancellation()
+      try await environment.startHelperWithDialog(reenablingSwitchedOff: reenablingSwitchedOff)
+      try Task.checkCancellation()
+      let reports = try await environment.startupDiagnostics()
+      try Task.checkCancellation()
+      let matches = reports.filter { $0.installation.systemVolume == id }
+      // The existing inspect action cannot safely choose between multiple
+      // unfinished installations. Don't offer a handoff it can't resolve.
+      guard matches.count == 1, let report = matches.first,
+        startupVolume(rowID: rowID) == id, try !environment.hasPendingInstallation(),
+        rowID != nil
+          || recoveryAccount?.reminder?.identifiesSameInstallation(as: report.installation) == true
+      else { throw InstallerJobError.identityMismatch }
+      if report.canResume, reports.filter({ $0.recovery != .installedReceipt }).count > 1 {
+        return StartupDiagnostics(
+          installation: report.installation, selection: report.selection, recovery: report.recovery,
+          requiresInstallationChoice: true)
+      }
+      return report
+    }
+
+    /// Diagnostics carry no ticket. Require the same fresh, authenticated
+    /// inspection as Continue on the welcome screen before showing Shut Down.
+    public func resumeStartup(
+      rowID: String, report: StartupDiagnostics,
+      reenablingSwitchedOff: Bool = false
+    ) async throws {
+      let id = report.installation.systemVolume
+      guard !isBusy, report.canResume, startupVolume(rowID: rowID) == id,
+        let host = lastHost, try !environment.hasPendingInstallation()
+      else { throw InstallerJobError.identityMismatch }
+      isBusy = true
+      defer { isBusy = false }
+      try Task.checkCancellation()
+      try await environment.startHelperWithDialog(reenablingSwitchedOff: reenablingSwitchedOff)
+      try Task.checkCancellation()
+      guard let reply = try await environment.inspectRecoveryAccount(),
+        report.installation.matches(reply), startupVolume(rowID: rowID) == id,
+        try !environment.hasPendingInstallation()
+      else { throw InstallerJobError.identityMismatch }
+      try Task.checkCancellation()
+      enterRecovery(reply, on: host)
     }
 
     private static func helperCanBeStartedToResume(_ helper: HelperDisplay) -> Bool {
@@ -1989,10 +2065,12 @@
         let target = refreshed.target, let ticket = refreshed.ticket
       else {
         throw AccountSetupFailure(
-          "No finished installation is on the disk. Install again before you shut down."
+          "The installer couldn’t verify the Recovery target. Check the startup disk before shutting down."
         )
       }
-      if let originalTarget, originalTarget != target {
+      if let originalTarget,
+        originalTarget != target || recoveryAccount?.reminder?.matches(refreshed) == false
+      {
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }
       let reply = try await environment.prepareRecoveryHandoff(
@@ -2000,7 +2078,10 @@
       guard reply.target == target, reply.ticket == ticket else {
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }
-      recoveryAccount = reply
+      // Handoff replies need not repeat the job binding. Keep it for a
+      // second attempt if macOS declines the first shutdown.
+      recoveryAccount = RecoveryAccountReply(
+        ticket: ticket, target: target, record: reply.record, jobBinding: refreshed.jobBinding)
       return environment.requestShutdown()
     }
 

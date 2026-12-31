@@ -35,6 +35,36 @@
         try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path), before)
     }
 
+    func testStartupDiagnosticsAcceptNoInputAndIssueNoTicket() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator())
+      let before = try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path)
+      let reply = try await server.recoveryAccount(
+        action: "diagnose", ticket: "", username: "", password: Data(), recoveryTemplate: Data())
+      XCTAssertEqual(reply.diagnostics, [])
+      XCTAssertNil(reply.ticket)
+      XCTAssertNil(reply.target)
+      for (ticket, username, password, template) in [
+        ("id", "", Data(), Data()), ("", "owner", Data(), Data()),
+        ("", "", Data([1]), Data()), ("", "", Data(), Data([1])),
+      ] {
+        do {
+          _ = try await server.recoveryAccount(
+            action: "diagnose", ticket: ticket, username: username, password: password,
+            recoveryTemplate: template)
+          XCTFail("Diagnostics must not accept a target, credentials or a template")
+        } catch {
+          XCTAssertTrue(error is NativeRecoveryTemplateError || error is ClosedEngineHelperError)
+        }
+      }
+      XCTAssertEqual(
+        try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path), before)
+    }
+
     func testEndpointReportsItsHelperVersionAndEmptyWhenItHasNone() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

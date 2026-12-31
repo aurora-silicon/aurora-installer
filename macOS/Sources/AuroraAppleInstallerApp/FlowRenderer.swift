@@ -2,6 +2,7 @@
   import AppKit
   import AuroraAppleInstallerTrustCore
   import AuroraInstallerUXCore
+  import RecoveryAccountCore
   import SwiftUI
 
   /// Debug-only: drives simulation sessions through the real pages and writes
@@ -159,6 +160,21 @@
           await composite(page: page(session, selection), sheet: render(sheet, size: nil)),
           "reset-sheet")
         save(await page(session, selection, menuRow: row.id), "row-menu")
+        let target = RecoveryAccountTarget(
+          volumeName: row.name, systemUUID: UUID().uuidString, dataUUID: UUID().uuidString,
+          groupUUID: UUID().uuidString, prebootUUID: UUID().uuidString)
+        if let reminder = RecoveryAccountReply(
+          ticket: "simulation", target: target, jobBinding: String(repeating: "a", count: 64)
+        ).reminder {
+          let result = StartupDiagnostics(
+            installation: reminder, selection: .different, recovery: .launcherWaiting)
+          let startup = StartupDiagnosticsSheet(
+            session: session, row: row, name: "\(row.name) · \(PlainLanguage.bytes(row.bytes))",
+            report: result)
+          save(
+            await composite(page: page(session, selection), sheet: render(startup, size: nil)),
+            "startup-diagnostics")
+        }
         await session.reset(row.id)
         session.continueToPlanReview()
         save(await page(session, selection), "reset-review")

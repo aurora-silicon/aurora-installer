@@ -407,6 +407,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       helperCodeSigningRequirement: configuration.helperCodeSigningRequirement)
   }
 
+  func startupDiagnostics() async throws -> [StartupDiagnostics] {
+    guard await helperProbe().isCurrent else { throw InstallerJobError.unavailable }
+    try await InstallerHelperSetup.ensureSessionLease()
+    let reply = try await accountClient().recoveryAccount(action: "diagnose")
+    guard let reports = reply.diagnostics else { throw InstallerJobError.unavailable }
+    return reports
+  }
+
   func inspectRecoveryAccount() async throws -> RecoveryAccountReply? {
     // Registration alone does not authenticate the running service. An older
     // service may reject this app; upgrade it only after the owner authorizes.

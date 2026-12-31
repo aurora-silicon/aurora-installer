@@ -32,11 +32,12 @@ struct PartitionsPanel: View {
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
+  var onStartupHelp: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onOpenStartupDisk: () -> Void = {}
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
-      Text(layout.subtitle)
+      Text(PartitionRowMenu.subtitle(for: layout))
         .font(InstallerTheme.body)
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
@@ -50,7 +51,8 @@ struct PartitionsPanel: View {
           case .row(let row):
             PartitionRowView(
               row: row, enabled: enabled, onErase: onErase, onReset: onReset,
-              onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
+              onUpdateBootLoader: onUpdateBootLoader, onStartupHelp: onStartupHelp,
+              onOpenStartupDisk: onOpenStartupDisk
             )
             .zIndex(row.id == menuPreviewRow ? 1 : 0)
           case .free(_, let bytes, let installable):
@@ -59,6 +61,10 @@ struct PartitionsPanel: View {
         }
       }
       .partitionCard()
+      #if DEBUG
+        // The fourth preview item extends over the installation options.
+        .zIndex(menuPreviewRow == nil ? 0 : 1)
+      #endif
       if let note = eraseNote {
         Label(note, systemImage: "info.circle")
           .font(InstallerTheme.detail)
@@ -152,6 +158,7 @@ struct PartitionRowView: View {
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
+  var onStartupHelp: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onOpenStartupDisk: () -> Void = {}
 
   var body: some View {
@@ -190,6 +197,7 @@ struct PartitionRowView: View {
           if item.separatorBefore { Divider() }
           Button {
             switch item.action {
+            case .startupHelp: onStartupHelp(row)
             case .reset: onReset(row)
             case .updateBootLoader: onUpdateBootLoader(row)
             case .openStartupDisk: onOpenStartupDisk()
@@ -230,7 +238,31 @@ struct PartitionRowView: View {
 
 /// The row's ⋯ menu, defined once for the menu and its rendered preview.
 enum PartitionRowMenu {
-  enum Action { case reset, updateBootLoader, openStartupDisk }
+  enum Action { case startupHelp, reset, updateBootLoader, openStartupDisk }
+
+  static let startupHelpTitle = "Check Startup…"
+
+  static func offersStartupHelp(_ row: DiskLayoutDisplay.Row) -> Bool {
+    row.kind == .aurora && row.hasStartupVolume && !row.partial
+  }
+
+  static func subtitle(for layout: DiskLayoutDisplay) -> String {
+    guard layout.rows.contains(where: offersStartupHelp) else { return layout.subtitle }
+    return
+      "Trouble starting Linux? Choose ⋯ → \(startupHelpTitle) next to its name. \(layout.subtitle)"
+  }
+
+  // A recognized row alone tells us neither the default disk nor whether
+  // Recovery finished. These instructions also work without the helper.
+  static func startupHelp(for row: DiskLayoutDisplay.Row) -> String {
+    """
+    A normal restart skips Startup Options. Reset erases Linux.
+
+    Startup Disk settings may hide “\(row.name)” until setup finishes. After shutdown, hold the power button until “Loading startup options” appears. Choose “\(row.name)”. If you see Finish Installation, follow the prompts.
+
+    If startup fails, note the last screen you saw. See Window → \(InstallerLogWindow.title).
+    """
+  }
 
   struct Item: Identifiable {
     let title: String
@@ -244,7 +276,14 @@ enum PartitionRowMenu {
 
   static func items(for row: DiskLayoutDisplay.Row) -> [Item] {
     let reset = row.reset ?? .unavailable(DiskLayoutDisplay.resetUnavailableReason)
-    return [
+    var items = [Item]()
+    if offersStartupHelp(row) {
+      items.append(
+        Item(
+          title: startupHelpTitle, systemImage: "questionmark.circle", action: .startupHelp,
+          enabled: true))
+    }
+    return items + [
       Item(
         title: "Reset…", systemImage: "arrow.counterclockwise", action: .reset,
         enabled: reset.isAvailable, help: reset.reason),
@@ -689,7 +728,7 @@ struct ResetInstallationSheet: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityFocused($titleFocused)
           Text(
-            "Installs a fresh system in the same \(PlainLanguage.bytes(row.bytes)). The startup volume stays, so you don’t need Recovery again."
+            "Installs a fresh system in the same \(PlainLanguage.bytes(row.bytes)). The startup volume stays. If you only need to finish setup in Recovery, cancel and choose \(PartitionRowMenu.startupHelpTitle) instead."
           )
           .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
           .fixedSize(horizontal: false, vertical: true)

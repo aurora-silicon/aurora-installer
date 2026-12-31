@@ -566,7 +566,7 @@
       async throws -> RecoveryAccountReply
     {
       guard !isRetiring else { throw ClosedEngineHelperError.retiring }
-      guard ["inspect", "handoff", "prepare", "finalize"].contains(action) else {
+      guard ["inspect", "diagnose", "handoff", "prepare", "finalize"].contains(action) else {
         throw ClosedEngineHelperError.invalidOperation
       }
       let updatesTemplate = action == "handoff" || action == "prepare"
@@ -576,6 +576,18 @@
       try work.beginJob()
       defer { work.endJob() }
       let directory = workingDirectory
+      if action == "diagnose" {
+        guard ticket.isEmpty, username.isEmpty, password.isEmpty else {
+          throw ClosedEngineHelperError.invalidOperation
+        }
+        return try await Task.detached {
+          var verified = [CompletedRecoveryInstallation]()
+          _ = try RecoveryAccountHandoff.discover(
+            in: directory, observeVerified: { verified.append($0) })
+          return RecoveryAccountReply(
+            diagnostics: RecoveryAccountHandoff.diagnostics(for: verified))
+        }.value
+      }
       if action == "inspect" {
         guard
           let completed = try await Task.detached(operation: {

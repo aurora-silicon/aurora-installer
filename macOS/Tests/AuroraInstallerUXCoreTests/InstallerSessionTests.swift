@@ -401,6 +401,21 @@
         environment.startupDiskOwners = []
       }
     }
+    func testMissingRecoveryTargetDoesNotRecommendAnotherInstall() async {
+      let environment = MockInstallerEnvironment()
+      let session = InstallerSession(environment: environment)
+      do {
+        _ = try await session.prepareRecoveryHandoffAndShutdown()
+        XCTFail("Expected the missing target to stop shutdown")
+      } catch {
+        XCTAssertTrue(error.localizedDescription.contains("couldn’t verify"))
+        XCTAssertFalse(error.localizedDescription.contains("Install again"))
+      }
+      XCTAssertEqual(environment.requestShutdownCount, 0)
+      XCTAssertEqual(environment.executeCount, 0)
+      XCTAssertEqual(environment.accountCalls, ["inspect"])
+    }
+
     func testRecoveryHandoffFailureDoesNotShutDown() async throws {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(
@@ -1337,6 +1352,167 @@
       await session.submit(try authorization())
       // Setup still runs: it confirms the helper answers and is current.
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
+    }
+
+    private func startupFixture(duplicate: Bool = false) async throws -> (
+      MockInstallerEnvironment, InstallerSession, String, StartupDiagnostics
+    ) {
+      let env = MockInstallerEnvironment()
+      let target = try XCTUnwrap(env.accountReply?.target)
+      let reply = RecoveryAccountReply(
+        ticket: "fresh", target: target, jobBinding: String(repeating: "a", count: 64))
+      env.accountReply = reply
+      let report = StartupDiagnostics(
+        installation: try XCTUnwrap(reply.reminder), selection: .different,
+        recovery: .launcherWaiting)
+      env.reports = [report]
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 240_000_000_000, free: 90_000_000_000)
+      disk.add(
+        .linux, "Aurora", 150_000_000_000, recognized: true, systemVolumeUUID: target.systemUUID)
+      disk.add(
+        .linux, "Aurora", 80_000_000_000, recognized: true,
+        systemVolumeUUID: duplicate ? target.systemUUID : UUID().uuidString)
+      let layout = disk.display()
+      env.host = HostDisplay(chipAndSpace: "Apple M5 Pro", supported: true, diskLayout: layout)
+      let session = InstallerSession(environment: env)
+      await session.inspect()
+      env.accountCalls.removeAll()
+      env.hasCompletedInstallation = true
+      let row = try XCTUnwrap(layout.rows.first { $0.systemVolumeUUID == target.systemUUID })
+      return (env, session, row.id, report)
+    }
+
+    func testStartupCheckOnlyEntersHandoffAfterFreshMatchingInspection() async throws {
+      let (env, session, id, report) = try await startupFixture()
+      XCTAssertTrue(session.canDiagnoseStartup(rowID: id))
+      XCTAssertTrue(env.calls.isEmpty)
+      let result = try await session.diagnoseStartup(rowID: id)
+      XCTAssertEqual(result, report)
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertEqual(env.calls, ["dialog"])
+      XCTAssertEqual(env.accountCalls, ["diagnose"])
+      try await session.resumeStartup(rowID: id, report: result)
+      XCTAssertEqual(session.recoveryAccount?.ticket, "fresh")
+      XCTAssertEqual(env.accountCalls, ["diagnose", "inspect"])
+      XCTAssertFalse(session.canDiagnoseStartup(rowID: id))
+      let handoffReport = try await session.diagnoseStartup(rowID: nil)
+      XCTAssertEqual(handoffReport, report)
+      XCTAssertEqual(env.requestShutdownCount, 0)
+      XCTAssertTrue(env.startupDiskOwners.isEmpty)
+      XCTAssertEqual(env.executeCount, 0)
+    }
+
+    func testStartupRecoveryCannotShutDownAfterJobChangesOnTheSameVolume() async throws {
+      let (env, session, id, report) = try await startupFixture()
+      try await session.resumeStartup(rowID: id, report: report)
+      env.accountReply = RecoveryAccountReply(
+        ticket: "replaced", target: env.accountReply?.target,
+        jobBinding: String(repeating: "b", count: 64))
+      do {
+        _ = try await session.prepareRecoveryHandoffAndShutdown()
+        XCTFail("Different job on the same volume")
+      } catch is AccountSetupFailure {}
+      XCTAssertEqual(env.requestShutdownCount, 0)
+      XCTAssertEqual(env.accountCalls, ["inspect", "inspect"])
+    }
+
+    func testOtherUnfinishedInstallationAllowsInspectionButBlocksResume() async throws {
+      let (env, session, id, report) = try await startupFixture()
+      let target = RecoveryAccountTarget(
+        volumeName: "Other", systemUUID: UUID().uuidString, dataUUID: UUID().uuidString,
+        groupUUID: UUID().uuidString, prebootUUID: UUID().uuidString)
+      let other = RecoveryAccountReply(
+        ticket: "other", target: target, jobBinding: String(repeating: "b", count: 64))
+      env.reports.append(
+        StartupDiagnostics(
+          installation: try XCTUnwrap(other.reminder), selection: .unknown, recovery: .unknown))
+      let result = try await session.diagnoseStartup(rowID: id)
+      XCTAssertEqual(result.selection, report.selection)
+      XCTAssertEqual(result.recovery, report.recovery)
+      XCTAssertFalse(result.canResume)
+      do {
+        try await session.resumeStartup(rowID: id, report: result)
+        XCTFail("An ambiguous report cannot enter the handoff")
+      } catch InstallerJobError.identityMismatch {}
+      XCTAssertEqual(env.accountCalls, ["diagnose"])
+    }
+
+    func testStartupResumeRestartsTheHelperAndCanRetryWhenSwitchedOff() async throws {
+      let (env, session, id, _) = try await startupFixture()
+      let report = try await session.diagnoseStartup(rowID: id)
+      env.ensureHelperError = InstallerHelperSetupError.switchedOff
+      do {
+        try await session.resumeStartup(rowID: id, report: report)
+        XCTFail("Helper stopped")
+      } catch InstallerHelperSetupError.switchedOff {}
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertEqual(env.accountCalls, ["diagnose"])
+      try await session.resumeStartup(rowID: id, report: report, reenablingSwitchedOff: true)
+      XCTAssertEqual(env.calls, ["dialog", "dialog", "dialog:reenable"])
+      XCTAssertEqual(session.recoveryAccount?.ticket, "fresh")
+    }
+
+    func testCancelledStartupResumeCannotEnterRecovery() async throws {
+      let (env, session, id, report) = try await startupFixture()
+      let task = Task { @MainActor in try await session.resumeStartup(rowID: id, report: report) }
+      task.cancel()
+      do {
+        try await task.value
+        XCTFail("Cancelled resume")
+      } catch is CancellationError {}
+      XCTAssertTrue(env.calls.isEmpty)
+      XCTAssertNil(session.recoveryAccount)
+      XCTAssertFalse(session.isBusy)
+    }
+
+    func testStartupCheckRejectsAmbiguousVolumesAndSupportsCancelledRetry() async throws {
+      let (duplicate, blocked, duplicateID, _) = try await startupFixture(duplicate: true)
+      XCTAssertFalse(blocked.canDiagnoseStartup(rowID: duplicateID))
+      XCTAssertTrue(duplicate.calls.isEmpty)
+      let (env, session, id, report) = try await startupFixture()
+      env.ensureHelperError = InstallerHelperSetupError.cancelled
+      do {
+        _ = try await session.diagnoseStartup(rowID: id)
+        XCTFail("Cancelled")
+      } catch InstallerHelperSetupError.cancelled {}
+      XCTAssertTrue(env.accountCalls.isEmpty)
+      XCTAssertFalse(session.isBusy)
+      for reports in [[], [report, report]] {
+        env.reports = reports
+        do {
+          _ = try await session.diagnoseStartup(rowID: id)
+          XCTFail("Ambiguous match")
+        } catch InstallerJobError.identityMismatch {}
+      }
+      XCTAssertTrue(session.canChoosePartitionAction)
+      XCTAssertNil(session.recoveryAccount)
+    }
+
+    func testStartupRecoveryRejectsUnknownFinishedChangedAndPendingJobs() async throws {
+      for change in ["receipt", "unknown", "job", "pending", "gone"] {
+        let (env, session, id, report) = try await startupFixture()
+        var attempt = report
+        switch change {
+        case "receipt", "unknown":
+          attempt = StartupDiagnostics(
+            installation: report.installation, selection: .selected,
+            recovery: change == "receipt" ? .installedReceipt : .unknown)
+        case "job":
+          env.accountReply = RecoveryAccountReply(
+            ticket: "different", target: env.accountReply?.target,
+            jobBinding: String(repeating: "b", count: 64))
+        case "pending": env.pendingInstallation = true
+        default: env.accountReply = nil
+        }
+        do {
+          try await session.resumeStartup(rowID: id, report: attempt)
+          XCTFail(change)
+        } catch InstallerJobError.identityMismatch {}
+        XCTAssertNil(session.recoveryAccount)
+        XCTAssertEqual(env.requestShutdownCount, 0)
+        XCTAssertEqual(env.executeCount, 0)
+      }
     }
 
     func testReopeningWaitingRecoveryAsksOnlyOnContinueAndCanRetryCancellation() async throws {
@@ -2881,6 +3057,12 @@
         dataUUID: "22222222-2222-4222-8222-222222222222",
         groupUUID: "33333333-3333-4333-8333-333333333333",
         prebootUUID: "44444444-4444-4444-8444-444444444444"))
+    var reports = [StartupDiagnostics]()
+    func startupDiagnostics() async throws -> [StartupDiagnostics] {
+      accountCalls.append("diagnose")
+      return reports
+    }
+
     var accountCalls = [String]()
     var hasCompletedInstallation = false
     var handoffFails = false

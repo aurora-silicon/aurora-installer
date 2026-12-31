@@ -21,6 +21,7 @@ struct RecoveryHandoffView: View {
   @State var showingShutdownConfirmation = false
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
+  @State private var showingStartup = false
   @State private var showingDetails = false
   /// The password sheet that chooses the new system as the startup disk again.
   @State private var startupDiskSheet: CredentialSheetContext?
@@ -97,14 +98,15 @@ struct RecoveryHandoffView: View {
 
   /// The mockups' words (Restart, OmarchyRestart).
   enum Copy {
-    static let title = "One restart to finish"
+    static let title = "Finish setup in Recovery"
     static let dialogTitle = "Shut down this Mac now?"
-    static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
+    static let notReady =
+      "Back in macOS? Under Partitions on this Mac, choose ⋯ → \(PartitionRowMenu.startupHelpTitle)"
     static let reinstallNote =
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
     static func steps(pick name: String) -> [String] {
       [
-        "Shut down with the button below.",
+        "Use Shut Down below. A restart skips these steps.",
         "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         "Pick \(name), then Finish Installation, and sign in.",
       ]
@@ -159,8 +161,17 @@ struct RecoveryHandoffView: View {
           .accessibilityHidden(true)
       }
     } note: {
-      Text(shutdownNote ?? Copy.notReady)
-        .reportingFrame("handoff-note", to: onLayoutFrame)
+      Group {
+        if let shutdownNote {
+          Text(shutdownNote)
+        } else if let session, session.recoveryAccount?.reminder != nil {
+          Button(PartitionRowMenu.startupHelpTitle) { showingStartup = true }
+            .buttonStyle(.link).disabled(busy || !session.canDiagnoseStartup(rowID: nil))
+        } else {
+          Text(Copy.notReady)
+        }
+      }
+      .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
         Button(PlainLanguage.otherSystems, action: onReinstall)
@@ -219,6 +230,11 @@ struct RecoveryHandoffView: View {
           onCancel: { startupDiskSheet = nil },
           onSubmit: { shutDown(choosingStartupDisk: $0) },
           copy: Copy.startupDisk(pick: startupDiskName))
+      }
+    }
+    .sheet(isPresented: $showingStartup) {
+      if let session {
+        StartupDiagnosticsSheet(session: session, row: nil, name: pickName)
       }
     }
     .sheet(isPresented: $showingDetails) {

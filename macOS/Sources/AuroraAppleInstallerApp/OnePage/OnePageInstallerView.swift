@@ -19,6 +19,7 @@ struct OnePageInstallerView: View {
   @State private var selectedPartitionOption: String?
   /// The row whose Erase or Reset sheet is open.
   @State private var erasingRow: DiskLayoutDisplay.Row?
+  @State private var startupRow: DiskLayoutDisplay.Row?
   @State private var resettingRow: DiskLayoutDisplay.Row?
   /// Ready to install is on screen instead of Space. Both are the engine's
   /// plan review; this is presentation only.
@@ -246,6 +247,10 @@ struct OnePageInstallerView: View {
             if let target = row.eraseTarget { onEraseInstallation(target) }
           })
       }
+    }
+    .sheet(item: $startupRow) { row in
+      StartupDiagnosticsSheet(
+        session: session, row: row, name: "\(row.name) · \(PlainLanguage.bytes(row.bytes))")
     }
     .sheet(item: $resettingRow) { row in
       ResetInstallationSheet(
@@ -563,6 +568,7 @@ struct OnePageInstallerView: View {
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
+        onStartupHelp: { startupRow = $0 },
         onOpenStartupDisk: { _ = session.openStartupDisk() })
 
     case .preparingPlan(let update):

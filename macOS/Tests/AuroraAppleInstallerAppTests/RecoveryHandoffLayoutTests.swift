@@ -5,7 +5,7 @@
   import AuroraAppleInstallerTrustCore
   @testable import AuroraAppleInstallerApp
 
-  /// The "One restart to finish" page at the window's minimum, default and a
+  /// The Recovery handoff page at the window's minimum, default and a
   /// large size: the "Shut down this Mac now?" dialog sits low in the window,
   /// centred across it, under the art and the steps and above the footer.
   @MainActor

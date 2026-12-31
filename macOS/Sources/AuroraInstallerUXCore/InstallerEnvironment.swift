@@ -663,6 +663,7 @@
 
   public protocol InstallerEnvironment: Sendable {
     var isSimulation: Bool { get }
+    func startupDiagnostics() async throws -> [StartupDiagnostics]
     func inspectRecoveryAccount() async throws -> RecoveryAccountReply?
     /// With an account, the new system is chosen as the startup disk first.
     func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
@@ -919,6 +920,10 @@
     public func startOverPendingInstallation() async throws {
       throw InstallerJobError.unavailable
     }
+    public func startupDiagnostics() async throws -> [StartupDiagnostics] {
+      throw InstallerJobError.unavailable
+    }
+
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
     public func prepareRecoveryHandoff(
       ticket: String, choosingStartupDisk: MachineOwnerAuthorization?
