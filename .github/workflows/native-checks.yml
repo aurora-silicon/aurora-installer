@@ -62,6 +62,9 @@ jobs:
       - name: Run portable integration tests
         run: |
           set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/installer-tests"
+          source "$RUNNER_TEMP/installer-tests/bin/activate"
+          python3 -m pip install --only-binary=:all: cryptography==51.0.1
           bash ./test/all
       - name: Test the partition editor on 4096-byte sectors (the sfdisk of Ubuntu 24.04 can't)
         run: |
