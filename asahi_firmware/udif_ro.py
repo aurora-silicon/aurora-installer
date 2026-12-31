@@ -76,8 +76,11 @@ class Partition:
                 raise UdifError("block table is not contiguous")
             if kind not in (ZERO, RAW, IGNORE, ZLIB, LZFSE):
                 raise UdifError(f"chunk type {kind:#x} not supported")
-            # Zero-fill, ignored and raw chunks are read in place; a
-            # compressed chunk is decoded whole, so its size is capped.
+            # Raw chunks are read in place. Their stored size must cover
+            # exactly the declared sectors, not bytes of the next chunk.
+            if kind == RAW and clen != cnt * SECTOR:
+                raise UdifError("raw chunk length does not match its sectors")
+            # A compressed chunk is decoded whole, so its size is capped.
             if kind in (ZLIB, LZFSE) and cnt * SECTOR > MAX_CHUNK_OUT:
                 raise UdifError("chunk over the decode budget")
             if kind in (RAW, ZLIB, LZFSE) and data_off + base + coff + clen > data_off + data_len:

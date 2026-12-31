@@ -25,6 +25,7 @@ import os
 import plistlib
 import sys
 import urllib.request
+from xml.parsers.expat import ExpatError
 
 from . import aea_ro, apfs_ro, remotezip, udif_ro
 
@@ -105,8 +106,26 @@ def images_for_version(version, entries=None, fetch=None):
 def os_member(manifest, board):
     """The root file system member a BuildManifest names for a board, or
     None when the image does not carry it."""
-    paths = {bi["Manifest"]["OS"]["Info"]["Path"] for bi in manifest.get("BuildIdentities", [])
-             if bi.get("Info", {}).get("DeviceClass") == f"{board}ap" and "OS" in bi.get("Manifest", {})}
+    identities = manifest.get("BuildIdentities", [])
+    if not isinstance(identities, list):
+        raise IpswError("the restore image has malformed BuildIdentities")
+    paths = set()
+    for bi in identities:
+        if not isinstance(bi, dict) or not isinstance(bi.get("Info", {}), dict):
+            raise IpswError("the restore image has a malformed build identity")
+        if bi.get("Info", {}).get("DeviceClass") != f"{board}ap":
+            continue
+        entries = bi.get("Manifest", {})
+        if not isinstance(entries, dict):
+            raise IpswError(f"the restore image has a malformed manifest for {board}")
+        if "OS" not in entries:
+            continue
+        os_entry = entries["OS"]
+        info = os_entry.get("Info") if isinstance(os_entry, dict) else None
+        path = info.get("Path") if isinstance(info, dict) else None
+        if not isinstance(path, str) or not path:
+            raise IpswError(f"the restore image has no usable root file system path for {board}")
+        paths.add(path)
     if len(paths) > 1:
         raise IpswError(f"the restore image names {len(paths)} root file systems for {board}")
     return paths.pop() if paths else None
@@ -116,7 +135,14 @@ def _manifest(z):
     m = z.members.get("BuildManifest.plist")
     if m is None or m.usize > MAX_MANIFEST:
         raise IpswError("the restore image has no usable BuildManifest")
-    return plistlib.loads(m.read(MAX_MANIFEST))
+    raw = m.read(MAX_MANIFEST)
+    try:
+        manifest = plistlib.loads(raw)
+    except (ValueError, ExpatError) as e:
+        raise IpswError("the restore image has a malformed BuildManifest plist") from e
+    if not isinstance(manifest, dict):
+        raise IpswError("the restore image has a malformed BuildManifest plist")
+    return manifest
 
 
 def _prefer(images, preferred_build):

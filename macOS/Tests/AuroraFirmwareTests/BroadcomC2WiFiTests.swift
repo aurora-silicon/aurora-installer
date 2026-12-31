@@ -148,6 +148,38 @@ final class BroadcomC2WiFiTests: XCTestCase {
         outputs.filter { $0.key.hasSuffix(".bin") }, chip: "4388c2", board: "hostomel"), [])
   }
 
+  func testBluetoothBoardSuffixPreservesBoardAndSelection() throws {
+    // Only an exact ES2 suffix on a nonempty board is stripped. The
+    // supported Maldives board must not turn into the unrelated "maldiv".
+    let boards = [
+      ("MALDIVES", "maldives"), ("Maldives", "maldives"),
+      ("MALDIVESES2", "maldives"), ("MaldivesES2", "maldives"),
+      ("MADAGASCAR2", "madagascar2"), ("FOOS", "foos"), ("ES2", "es2"),
+      ("TokaraES2", "tokara"), ("Maldiveses2", "maldiveses2"),
+    ]
+    for (rawBoard, expectedBoard) in boards {
+      let bin = "BCM4387C2_1_PCIE_macOS_\(rawBoard)_CLPC_OS_USI_1.bin"
+      let table = "BCM4387C2_1_PCIE_macOS_\(rawBoard)_CLPC_OS_USI_1.ptb"
+      let other = "BCM4387C2_1_PCIE_macOS_MAUI_CLPC_OS_USI_1.bin"
+      let own = [bin: Data([1]), table: Data([2])]
+      let inputs = own.merging([other: Data([3])]) { first, _ in first }
+      let selected = try BroadcomFirmware.bluetoothInputs(inputs, board: expectedBoard)
+      XCTAssertEqual(selected, own, rawBoard)
+      let expectedOutputs = [
+        "brcm/brcmbt4387c2-apple,\(expectedBoard)-u.bin": Data([1]),
+        "brcm/brcmbt4387c2-apple,\(expectedBoard)-u.ptb": Data([2]),
+      ]
+      XCTAssertEqual(try BroadcomFirmware.bluetooth(own), expectedOutputs, rawBoard)
+      let outputs = try BroadcomFirmware.bluetooth(selected)
+      XCTAssertEqual(outputs, expectedOutputs, rawBoard)
+      XCTAssertEqual(
+        BroadcomFirmware.missingBluetooth(outputs, chip: "4387c2", board: expectedBoard),
+        [], rawBoard)
+      XCTAssertEqual(
+        try BroadcomFirmware.bluetoothInputs(inputs, board: "maldiv"), [:], rawBoard)
+    }
+  }
+
   func testBluetoothInputsAreOneBoardsWithAliasesAsCopies() throws {
     let own = "BCM4388C2_1_PCIE_macOS_Willamette_Garden_CLPC_OS_USI_1.bin"
     let table = "BCM4388C2_P1v1_PCIE_macOS_Willamette_Garden_CLPC_OS_USI_K_R_1.ptb"

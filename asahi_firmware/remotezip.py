@@ -470,7 +470,7 @@ class RemoteFile:
                 self._fetch_run(s, e)
 
     def pread(self, n, off):
-        if off < 0 or off + n > self.size:
+        if off < 0 or n < 0 or off + n > self.size:
             raise RemoteZipError("read past the end")
         if n == 0:
             return b""
@@ -500,6 +500,8 @@ class Member:
 
     @property
     def data_off(self):
+        if self.method == 0 and self.csize != self.usize:
+            raise RemoteZipError(f"{self.name}: inconsistent stored member sizes")
         if self._data_off is None:
             h = self.z.f.pread(30, self.local_off)
             if h[:4] != b"PK\x03\x04":
@@ -512,7 +514,7 @@ class Member:
         """Random access; stored members only."""
         if self.method != 0:
             raise RemoteZipError(f"{self.name}: compressed member, no random access")
-        if off + n > self.usize:
+        if off < 0 or n < 0 or off + n > self.usize:
             raise RemoteZipError("read past the member's end")
         return self.z.f.pread(n, self.data_off + off)
 
@@ -520,10 +522,23 @@ class Member:
         if self.usize > limit or self.csize > limit:
             raise RemoteZipError(f"{self.name}: {max(self.usize, self.csize)} bytes is over the limit")
         raw = self.z.f.pread(self.csize, self.data_off)
+        if len(raw) != self.csize:
+            raise RemoteZipError(f"{self.name}: short member read")
         if self.method == 0:
             return raw
         if self.method == 8:
-            return zlib.decompress(raw, -15)
+            # The central directory's advertised uncompressed size is itself
+            # untrusted. Bound the actual inflation, then require an exact,
+            # complete raw DEFLATE stream with no trailing input.
+            try:
+                decoder = zlib.decompressobj(-15)
+                data = decoder.decompress(raw, self.usize + 1)
+            except zlib.error as e:
+                raise RemoteZipError(f"{self.name}: invalid deflate stream") from e
+            if (len(data) != self.usize or not decoder.eof
+                    or decoder.unconsumed_tail or decoder.unused_data):
+                raise RemoteZipError(f"{self.name}: invalid deflate size or stream")
+            return data
         raise RemoteZipError(f"{self.name}: compression method {self.method}")
 
 

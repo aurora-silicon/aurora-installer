@@ -232,14 +232,14 @@
 
     /// Phases that mutate the target disk or hand off the prepared installation.
     private static let diskChangePhases: Set<String> = [
-      "apfs_preparation", "stub_files", "os_partitions", "payload_download_wait",
-      "payload_preflight_full", "payload_images", "esp_files", "finishing",
+      "apfs_preparation", "stub_files", "os_partitions",
+      "payload_images", "esp_files", "finishing",
       "recovery_handoff", "preserved_reinstall", "stage1_update",
     ]
 
     /// Major phases reported individually in the final summary line.
     private static let reportedPhases: Set<String> = diskChangePhases.union([
-      "payload_download"
+      "payload_download", "payload_preflight_full",
     ])
 
     /// One-line timing summary for the Installer Log showing total Prepare

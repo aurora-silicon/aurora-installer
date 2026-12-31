@@ -1141,6 +1141,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     lock.withLock { planApproval = nil }
   }
 
+  func powerSources() -> AsyncStream<MacPowerSource?> {
+    MacPowerSourceMonitor.updates()
+  }
+
   // MARK: Helper
 
   func refreshHelperStatus() -> HelperDisplay {
