@@ -9,7 +9,7 @@ import re
 import struct
 import xml.etree.ElementTree as ET
 
-from .bluetooth_cal import factory_fields
+from .bluetooth_cal import factory_fields, read_factory_record
 from .core import FWFile
 from .img4 import IM4PError, img4p_extract
 
@@ -200,7 +200,7 @@ def touchscreen_files(root):
         if records:
             path = records[0]
             require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 32 << 20)
-            fields = factory_fields(path.read_bytes(), "GpCD")
+            fields = factory_fields(read_factory_record(path), "GpCD")
             require(fields)
         data = convert(image.read_bytes(), fields)
     except (ValueError, TypeError, KeyError, AttributeError, ET.ParseError) as error:

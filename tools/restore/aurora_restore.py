@@ -29,6 +29,7 @@ It never writes APFS, the startup security policy, NVRAM or the boot loader.
 """
 import argparse
 import concurrent.futures
+import datetime
 import hashlib
 import http.client
 import json
@@ -41,6 +42,7 @@ import sys
 import time
 from types import SimpleNamespace
 import urllib.request
+from xml.parsers.expat import ExpatError
 
 _here = os.path.dirname(os.path.abspath(__file__))
 # Installed: the WHOLE-DISK disk rules and apfs_ro.py sit beside this file. In
@@ -132,29 +134,50 @@ def parse_catalog(catalog, get=fetch):
     bytes), with the boards its .dist accepts."""
     try:
         c = plistlib.loads(catalog)
-    except (plistlib.InvalidFileException, ValueError) as e:
+    except (plistlib.InvalidFileException, ValueError, ExpatError) as e:
         raise Refusal(f"Apple's Software Update catalog isn't a property list: {e}") from e
+    if not isinstance(c, dict) or not isinstance(c.get("Products", {}), dict):
+        raise Refusal("Apple's Software Update catalog has an invalid Products dictionary.")
     found = []
     for pid, p in c.get("Products", {}).items():
-        pkg = [x for x in p.get("Packages", [])
-               if x.get("URL", "").endswith("/InstallAssistant.pkg")]
+        if not isinstance(p, dict):
+            raise Refusal(f"Apple's Software Update catalog has an invalid product {pid!r}.")
+        packages = p.get("Packages", [])
         dists = p.get("Distributions", {})
+        if (not isinstance(packages, list) or
+                any(not isinstance(x, dict) or not isinstance(x.get("URL", ""), str)
+                    for x in packages) or not isinstance(dists, dict)):
+            raise Refusal(f"Apple's Software Update catalog has invalid package data for {pid!r}.")
+        pkg = [x for x in packages if x.get("URL", "").endswith("/InstallAssistant.pkg")]
         dist = dists.get("English") or dists.get("en") or next(iter(dists.values()), None)
         if len(pkg) != 1 or not dist:
             continue
-        found.append((pid, p, pkg[0], dist))
+        raw_size = pkg[0].get("Size")
+        try:
+            if type(raw_size) is not int and not (
+                    isinstance(raw_size, str) and re.fullmatch(r"[0-9]+", raw_size)):
+                raise ValueError("not an integer size")
+            size = int(raw_size)
+        except ValueError as e:
+            raise Refusal(f"Apple's Software Update catalog has invalid installer size for {pid!r}.") from e
+        if (not isinstance(dist, str) or size <= 0 or
+                (p.get("PostDate") is not None and not isinstance(p["PostDate"], datetime.datetime))):
+            raise Refusal(f"Apple's Software Update catalog has invalid installer data for {pid!r}.")
+        found.append((pid, p, pkg[0], dist, size))
 
     def one(item):
-        pid, p, pkg, dist = item
+        pid, p, pkg, dist, size = item
         try:
             d = parse_dist(get(dist).decode("utf-8", "replace"))
         except OSError as e:
             raise Refusal(f"Couldn't read {dist} from Apple's server: {e}") from e
         if not d["version"] or not d["build"]:
             return None
+        if not vkey(d["version"]):
+            raise Refusal(f"Apple's installer distribution has an invalid version for {pid!r}.")
         return {
             "product": pid, "version": d["version"], "build": d["build"], "title": d["title"],
-            "url": pkg["URL"], "size": int(pkg["Size"]), "devices": d["devices"],
+            "url": pkg["URL"], "size": size, "devices": d["devices"],
             "posted": p.get("PostDate").isoformat() if p.get("PostDate") else None,
         }
 
@@ -177,10 +200,13 @@ def load_catalog(refresh=False, get=fetch, cache=CACHE):
     for url in CATALOGS:
         try:
             data = get(url)
-        except OSError as e:
+            installers = parse_catalog(data, get)
+        except (OSError, Refusal) as e:
+            # A fetched catalog can still be unavailable: a bad plist,
+            # incomplete installer metadata, or an unreadable .dist file.
+            # Try the next merged catalog, never cache the failed one.
             errors.append(f"{url}: {e}")
             continue
-        installers = parse_catalog(data, get)
         if installers:
             record = {"catalog": url, "fetched": int(time.time()), "installers": installers}
             try:
@@ -188,6 +214,7 @@ def load_catalog(refresh=False, get=fetch, cache=CACHE):
             except OSError:
                 pass
             return record
+        errors.append(f"{url}: no full installers")
     raise Refusal("Couldn't read Apple's Software Update catalog (is the network up?):\n  "
                   + "\n  ".join(errors))
 
@@ -1568,8 +1595,18 @@ def cancel_request(a):
             return 0  # plain cancel still works, without suggesting --regrow
     elif problem:
         raise Refusal(problem)
-    disk = a.disk or wd.disk_of(chosen["esp"])
-    gpt = wd.read_gpt(disk)
+    try:
+        disk = a.disk or wd.disk_of(chosen["esp"])
+        gpt = wd.read_gpt(disk)
+    except (Refusal, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        if a.regrow:
+            if isinstance(e, Refusal):
+                raise
+            raise Refusal(f"Couldn't inspect the disk for --regrow: {e}. Nothing was changed.") from e
+        # Plain cancel already withdrew the request (or described the dry
+        # run). Failure of the optional grow hint does not undo that result.
+        print("Could not check free space after the root partition; no partition sizes were changed.")
+        return 0
     try:
         crypt = root_crypt(a.root)
         rp, free = regrow_plan(gpt, a.root, crypt=crypt)
