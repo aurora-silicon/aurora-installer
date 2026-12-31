@@ -1877,8 +1877,9 @@
       XCTAssertFalse(provenSession.hasExecutionStarted)
       XCTAssertTrue(provenSession.canInspect)
       XCTAssertTrue(provenFailure.plainDetail.contains("The disk wasn’t changed."))
-      XCTAssertTrue(provenFailure.technicalDetail.contains("com.example.helper.import"))
-      XCTAssertTrue(provenFailure.technicalDetail.contains("42"))
+      XCTAssertEqual(
+        provenFailure.technicalDetail?.contains("com.example.helper.import"), true)
+      XCTAssertEqual(provenFailure.technicalDetail?.contains("42"), true)
 
       // Control: bare helperRejected without pre-admission proof stays locked and cautious.
       let unknownEnv = MockInstallerEnvironment()
@@ -1905,7 +1906,8 @@
       }
       XCTAssertFalse(resumeSession.hasExecutionStarted)
       XCTAssertTrue(resumeFailure.plainDetail.contains("The disk wasn’t changed."))
-      XCTAssertTrue(resumeFailure.technicalDetail.contains("com.example.helper.import"))
+      XCTAssertEqual(
+        resumeFailure.technicalDetail?.contains("com.example.helper.import"), true)
     }
 
     func testEngineRefusalReleasesTheLatchOnlyWithJournalProof() async throws {
