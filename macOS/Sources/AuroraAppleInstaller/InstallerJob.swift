@@ -345,6 +345,8 @@
       switch failure.submissionError() {
       case .machineOwnerCredentialsRejected: return .machineOwnerCredentialsRejected
       case .engineFailed(let notice) where notice.diskUnchanged: return .engineFailed(notice)
+      case .helperRejected(let domain, let code):
+        return .helperRejected(domain: domain, code: code)
       default: return nil
       }
     }
