@@ -80,9 +80,20 @@ def validate_ticket(data):
     require(0 < len(data) <= TICKET_BUDGET and data[0] == 0x30, "the ticket is not a manifest")
     length, content = _der_length(data, 0)
     require(content + length == len(data), "the ticket has trailing or missing bytes")
-    require(content + 2 <= len(data) and data[content] == 0x16, "the ticket is not a manifest")
-    tag, at = _der_length(data, content)
-    require(data[at:at + tag] == b"IM4M", "the ticket is not a manifest")
+    # Match FirmwareDER.children: each immediate field must fit in the
+    # envelope, including fields after the magic. Their contents stay opaque.
+    fields = 0
+    while content < len(data):
+        require(fields < 1024, "too many ticket fields")
+        tag = data[content]
+        length, at = _der_length(data, content)
+        require(length <= len(data) - at, "ticket field escapes its manifest")
+        if fields == 0:
+            require(tag == 0x16 and length == 4 and data[at:at + length] == b"IM4M",
+                    "the ticket is not a manifest")
+        content = at + length
+        fields += 1
+    require(fields > 0, "the ticket is not a manifest")
 
 
 def personalize(image, ticket):

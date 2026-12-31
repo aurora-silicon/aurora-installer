@@ -53,6 +53,31 @@ class PersonalizeTest(unittest.TestCase):
             with self.assertRaises(centauri.Invalid):
                 centauri.personalize(IMAGE, ticket)
 
+    @staticmethod
+    def sequence(body):
+        if len(body) < 128:
+            return bytes([0x30, len(body)]) + body
+        length = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+        return bytes([0x30, 0x80 | len(length)]) + length + body
+
+    def test_ticket_children_must_fit_inside_manifest(self):
+        # Every generated outer envelope is complete. Its inner field is not.
+        for body in (b"\x16\x05IM4M", b"\x16\x7fIM4M",
+                     b"\x16\x04IM4M\x02",
+                     b"\x16\x04IM4M\x04\x03ab",
+                     b"\x16\x04IM4M\x04\x80",
+                     b"\x16\x04IM4M\x04\x81\x01a"):
+            with self.subTest(body=body):
+                with self.assertRaises(centauri.Invalid):
+                    centauri.personalize(IMAGE, self.sequence(body))
+
+    def test_ticket_field_budget_matches_native(self):
+        prefix = b"\x16\x04IM4M"
+        ticket = self.sequence(prefix + b"\x05\x00" * 1023)
+        self.assertEqual(centauri.personalize(IMAGE, ticket)[len(IMAGE):], ticket)
+        with self.assertRaises(centauri.Invalid):
+            centauri.personalize(IMAGE, self.sequence(prefix + b"\x05\x00" * 1024))
+
     def test_the_driver_budget_is_kept(self):
         with mock.patch.object(centauri, "BUDGET", len(IMAGE) + len(TICKET) - 1):
             with self.assertRaises(centauri.Invalid):
@@ -114,6 +139,16 @@ class CollectionTest(unittest.TestCase):
             (root / "j714s" / centauri.ticket_name("j716s")).write_bytes(TICKET)
             files, logs = self.collect_warning(str(root))
         self.assertEqual(files, {})
+
+    def test_truncated_ticket_is_skipped_and_other_models_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(self.tree(tmp, ["j714s", "j716s"]))
+            (root / "j714s" / centauri.ticket_name("j714s")).write_bytes(
+                b"\x30\x06\x16\x05IM4M")
+            files, logs = self.collect_warning(str(root))
+        self.assertEqual(sorted(files), ["apple/centauri/j716s-ftab.bin"])
+        self.assertEqual(files["apple/centauri/j716s-ftab.bin"].sha, PERSONALIZED_SHA256)
+        self.assertEqual(len(logs), 1)
 
     def test_a_bad_directory_leaves_the_others(self):
         with tempfile.TemporaryDirectory() as tmp:
