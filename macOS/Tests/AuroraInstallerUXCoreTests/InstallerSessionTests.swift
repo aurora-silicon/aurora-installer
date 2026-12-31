@@ -1637,6 +1637,37 @@
       return session
     }
 
+    func testTheBatteryNoticeFollowsTheCableAndNeverBlocks() async throws {
+      let environment = MockInstallerEnvironment()
+      let (sources, cable) = AsyncStream<MacPowerSource?>.makeStream()
+      environment.powerStream = sources
+      let session = InstallerSession(environment: environment)
+      let following = Task { await session.followPowerSource() }
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      XCTAssertFalse(session.isOnBattery)
+
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+      cable.yield(.ac)
+      await waitUntil { !session.isOnBattery }
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+      // An unknown source makes no claim about the cable.
+      cable.yield(nil)
+      await waitUntil { !session.isOnBattery }
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertTrue(session.canStartInstallation)
+
+      following.cancel()
+      await following.value
+    }
+
     func testJournalChunksDriveTheInstallingDisplay() async throws {
       let environment = MockInstallerEnvironment()
       environment.journalChunks = try JournalFixture.lines()
@@ -2471,6 +2502,8 @@
   }
 
   final class MockInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
+    var powerStream = AsyncStream<MacPowerSource?> { $0.finish() }
+    func powerSources() -> AsyncStream<MacPowerSource?> { powerStream }
     var statsFacts: InstallStatsFacts?
     private(set) var sentStats = [Data]()
     private(set) var statsChoices = [Bool?]()

@@ -39,6 +39,11 @@ import threading
 import urllib.parse
 import urllib.request
 
+try:
+    from .remotezip import _content_range_matches, _header
+except ImportError:
+    from remotezip import _content_range_matches, _header
+
 SEGMENT = 1 << 20
 CLUSTER_WIDTH = 256
 CLUSTER_HEADER = CLUSTER_WIDTH * 72 + 32
@@ -142,6 +147,16 @@ class AeaUnavailable(AeaError):
 
 # --- HTTP ranges -------------------------------------------------------------
 
+def _exact_range_response(response, lo, hi, total):
+    # Match the numeric range exactly, as the ZIP reader does, rather than
+    # rejecting case-insensitive units or valid leading decimal zeroes.
+    encoding = _header(response.headers, "Content-Encoding")
+    return (response.status == 206
+            and _content_range_matches(_header(response.headers, "Content-Range"), lo, hi, total)
+            and (encoding is None or (isinstance(encoding, str)
+                                      and encoding.strip(" \t").lower() == "identity")))
+
+
 class Ranges:
     """Exact byte ranges of one HTTPS object (the reference's fetchRange)."""
 
@@ -214,8 +229,7 @@ class Ranges:
                         if r.status == 429 or 500 <= r.status <= 599:
                             conn.close()
                             raise AeaUnavailable(f"HTTP {r.status}")
-                        if r.status != 206 or r.headers.get("Content-Range") != f"bytes {lo}-{hi}/{self.size}" \
-                                or r.headers.get("Content-Encoding", "identity") != "identity":
+                        if not _exact_range_response(r, lo, hi, self.size):
                             conn.close()
                             raise AeaError("Apple did not return the exact requested range")
                         data = r.read(n + 1)
@@ -233,8 +247,7 @@ class Ranges:
                     req = urllib.request.Request(self.url, headers={
                         "User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"})
                     with self.open(req, timeout=self.timeout) as r:
-                        if r.status != 206 or r.headers.get("Content-Range") != f"bytes {lo}-{hi}/{self.size}" \
-                                or r.headers.get("Content-Encoding", "identity") != "identity":
+                        if not _exact_range_response(r, lo, hi, self.size):
                             raise AeaError("Apple did not return the exact requested range")
                         data = r.read(n + 1)
                     if len(data) != n:
@@ -620,7 +633,7 @@ class Archive:
 
     def pread(self, n, off):
         """Decoded image bytes [off, off+n)."""
-        if off < 0 or off + n > self.size:
+        if off < 0 or n < 0 or off + n > self.size:
             raise AeaError("read past the decoded image")
         if n == 0:
             return b""

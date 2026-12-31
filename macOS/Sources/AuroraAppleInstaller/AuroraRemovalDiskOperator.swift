@@ -704,9 +704,10 @@
       try Task.checkCancellation()
       _ = try run(arguments)
     }
-    private func plist(_ arguments: [String]) throws -> [String: Any] {
+    func plist(_ arguments: [String]) throws -> [String: Any] {
+      let data = try run(arguments)
       guard
-        let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)
+        let value = try? PropertyListSerialization.propertyList(from: data, format: nil)
           as? [String: Any]
       else {
         throw unreadable("D22", "diskutil \(arguments.first ?? "") gave an unexpected answer")

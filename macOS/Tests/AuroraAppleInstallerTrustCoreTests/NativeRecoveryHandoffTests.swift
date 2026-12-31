@@ -26,22 +26,39 @@
         throw NativeHandoffValidationError.invalidTarget
       }
     }
-    func testSupportedBoardLayoutsKeepTheFastFreshRootPath() async throws {
+    func testSupportedBoardLayoutsVerifyBothImagePrefixesOnFreshHandoff() async throws {
       for index in [1, 2, 3] {
         let fixture = try NativeRecoveryHandoffFixture(index)
         defer { fixture.remove() }
         let result = try await fixture.executor().execute(
           package: fixture.package,
           journal: fixture.journalURL, authorization: fixture.authorization(),
-          requirement: "fixture",
-          fullReadback: false)
+          requirement: "fixture")
         let validated = try AppleInstallerTrustCore().validateEngineTranscript(result)
         XCTAssertEqual(validated.completion, .awaitingRecovery)
-        XCTAssertEqual(fixture.rawReads, ["disk0s6"])
+        XCTAssertEqual(fixture.rawReads, ["disk0s6", "disk0s7"])
         XCTAssertEqual(fixture.blessCalls, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.activeVersion.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.disabledVersion.path))
         XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
+      }
+    }
+
+    func testChangedRootBlocksStartupSelectionOnFreshHandoffAndRetry() async throws {
+      let fixture = try NativeRecoveryHandoffFixture()
+      defer { fixture.remove() }
+      fixture.rejectRoot = true
+      for _ in 0..<2 {
+        fixture.rawReads = []
+        do {
+          _ = try await fixture.executor().execute(
+            package: fixture.package, journal: fixture.journalURL,
+            authorization: fixture.authorization(), requirement: "fixture")
+          XCTFail("Accepted a changed root image")
+        } catch NativeHandoffValidationError.changedContent {}
+        XCTAssertEqual(fixture.rawReads, ["disk0s6", "disk0s7"])
+        XCTAssertEqual(fixture.blessCalls, 0)
+        XCTAssertEqual(try fixture.journalSnapshot().state, .started)
       }
     }
 
@@ -65,11 +82,11 @@
           }
           let result = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTAssertEqual(
             try AppleInstallerTrustCore().validateEngineTranscript(result).completion,
             .awaitingRecovery)
-          XCTAssertEqual(fixture.rawReads, retry ? ["disk0s6", "disk0s7"] : ["disk0s6"])
+          XCTAssertEqual(fixture.rawReads, ["disk0s6", "disk0s7"])
           XCTAssertEqual(fixture.blessCalls, 1)
           XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
         }
@@ -93,7 +110,7 @@
         do {
           _ = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTAssertTrue(accepted, "\(mode) accepted \(path)")
         } catch {
           XCTAssertFalse(accepted, String(describing: error))
@@ -115,7 +132,7 @@
         do {
           let result = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTAssertTrue(onESP, "The handoff accepted an ESP without the confined Stage 2")
           XCTAssertEqual(
             try AppleInstallerTrustCore().validateEngineTranscript(result).completion,
@@ -182,7 +199,7 @@
         do {
           _ = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTFail("Invalid boot mode was accepted")
         } catch {
           XCTAssertEqual(error as? NativeHandoffValidationError, .invalidTarget)
@@ -199,8 +216,7 @@
         do {
           _ = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture",
-            fullReadback: false)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTFail("Old Neo boot member was accepted")
         } catch {
           XCTAssertEqual(error as? NativeHandoffValidationError, .changedContent)
@@ -261,7 +277,7 @@
 
       let transcript = try await fixture.executor().execute(
         package: fixture.package, journal: fixture.journalURL,
-        authorization: fixture.authorization(), requirement: "fixture", fullReadback: true)
+        authorization: fixture.authorization(), requirement: "fixture")
       XCTAssertFalse(transcript.isEmpty)
       XCTAssertEqual(fixture.rawReads, ["disk0s16", "disk0s17"])
       XCTAssertEqual(fixture.blessCalls, 1)
@@ -284,7 +300,7 @@
       do {
         _ = try await fixture.executor().execute(
           package: fixture.package, journal: fixture.journalURL,
-          authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+          authorization: fixture.authorization(), requirement: "fixture")
         XCTFail("Expected startup selection failure")
       } catch let error as NativeHandoffValidationError {
         XCTAssertEqual(error, .startupSelectionFailed(bootPolicyError.reason))
@@ -306,7 +322,7 @@
       do {
         _ = try await fixture.executor().execute(
           package: fixture.package, journal: fixture.journalURL,
-          authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+          authorization: fixture.authorization(), requirement: "fixture")
         XCTFail("Expected recoveryAuthorizationFailed")
       } catch {
         XCTAssertEqual(error as? NativeInstallerExecutionError, .recoveryAuthorizationFailed)
@@ -333,7 +349,7 @@
       do {
         _ = try await fixture.executor().execute(
           package: fixture.package, journal: fixture.journalURL,
-          authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+          authorization: fixture.authorization(), requirement: "fixture")
         XCTFail("Expected authorization failure")
       } catch {
         XCTAssertEqual(error as? NativeInstallerExecutionError, .recoveryAuthorizationFailed)
@@ -345,7 +361,7 @@
       fixture.rawReads = []
       _ = try await fixture.executor().execute(
         package: fixture.package, journal: fixture.journalURL,
-        authorization: fixture.authorization(), requirement: "fixture", fullReadback: true)
+        authorization: fixture.authorization(), requirement: "fixture")
       XCTAssertEqual(fixture.rawReads, ["disk0s6", "disk0s7"])
       XCTAssertEqual(fixture.blessCalls, 2)
       XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
@@ -371,8 +387,7 @@
       fixture.rejectSignature = true
       let result = try await fixture.executor().execute(
         package: fixture.package,
-        journal: fixture.journalURL, authorization: fixture.authorization(), requirement: "fixture",
-        fullReadback: true)
+        journal: fixture.journalURL, authorization: fixture.authorization(), requirement: "fixture")
       XCTAssertEqual(
         try AppleInstallerTrustCore().validateEngineTranscript(result).completion, .awaitingRecovery
       )
@@ -416,7 +431,7 @@
     func testChangedContentSourceOwnerSignatureOrStartupReadbackNeverClaimsCompletion() async throws
     {
       for fault in [
-        "icon", "efi", "root", "owner", "signature", "startup", "mount", "layout", "device",
+        "icon", "efi", "owner", "signature", "startup", "mount", "layout", "device",
         "media",
       ] {
         let fixture = try NativeRecoveryHandoffFixture()
@@ -427,7 +442,6 @@
             to: fixture.system.appendingPathComponent(".VolumeIcon.icns"))
         case "efi":
           try Data("changed".utf8).write(to: fixture.esp.appendingPathComponent("m1n1/boot.bin"))
-        case "root": fixture.rejectRoot = true
         case "owner": fixture.rejectOwner = true
         case "signature": fixture.rejectSignature = true
         case "startup": fixture.rejectStartup = true
@@ -441,7 +455,7 @@
         do {
           _ = try await fixture.executor().execute(
             package: fixture.package, journal: fixture.journalURL,
-            authorization: fixture.authorization(), requirement: "fixture", fullReadback: true)
+            authorization: fixture.authorization(), requirement: "fixture")
           XCTFail("Expected rejection: \(fault)")
         } catch {}
         XCTAssertEqual(try fixture.journalSnapshot().state, .started, fault)
@@ -844,7 +858,8 @@
         command: { try self.command($0, $1) },
         ownerUUID: { _ in self.rejectOwner ? UUID().uuidString : self.vector["ownerUUID"] as! String
         },
-        rawDigest: { identifier, _ in
+        rawDigest: { identifier, bytes in
+          XCTAssertEqual(bytes, 4096)
           self.rawReads.append(identifier)
           let lookup = self.partitionRenumberMap[identifier] ?? identifier
           return self.rejectRoot && lookup == "disk0s7"
