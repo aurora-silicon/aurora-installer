@@ -926,6 +926,8 @@
       await second.waitUntilEntered()
 
       await first.release()
+      await waitUntil { environment.prefetchCompletedCount == 1 }
+      XCTAssertNotEqual(environment.payloadPrefetchState, .verified)
       try await Task.sleep(for: .milliseconds(50))
       XCTAssertNotEqual(session.prefetchState, .verified)
       session.setAcknowledged(true)
@@ -2842,6 +2844,11 @@
     }
 
     private var prefetchProgress: (@Sendable (PayloadPrefetchState) -> Void)?
+    private var prefetchGeneration = 0
+    private var prefetchCompleted = 0
+    var prefetchCompletedCount: Int {
+      prefetchStateLock.withLock { prefetchCompleted }
+    }
 
     func emitPrefetchState(_ state: PayloadPrefetchState) {
       payloadPrefetchState = state
@@ -2851,13 +2858,21 @@
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
+      let (generation, gate, fails, initial) = prefetchStateLock.withLock {
+        prefetchGeneration += 1
+        return (prefetchGeneration, prefetchGate, prefetchFailure, initialPrefetchState)
+      }
       prefetchStartCount += 1
       prefetchProgress = progress
-      emitPrefetchState(initialPrefetchState)
-      let fails = prefetchFailure
-      await prefetchGate?.wait()
+      emitPrefetchState(initial)
+      await gate?.wait()
       if fails { throw PayloadPrefetchError.failed("retry") }
-      payloadPrefetchState = .verified
+      prefetchStateLock.withLock {
+        if prefetchGeneration == generation {
+          latestPrefetchState = .verified
+        }
+        prefetchCompleted += 1
+      }
       progress(.verified)
     }
 
@@ -2874,6 +2889,7 @@
 
     func cancelPayloadPrefetch() {
       prefetchCancelCount += 1
+      prefetchStateLock.withLock { prefetchGeneration += 1 }
     }
 
     private(set) var prefetchRestartCount = 0
