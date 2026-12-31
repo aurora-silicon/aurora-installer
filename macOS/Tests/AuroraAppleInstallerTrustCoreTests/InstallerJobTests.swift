@@ -1334,7 +1334,8 @@
       XCTAssertEqual(
         AuthenticatedEngineXPCSubmitter.initialFailureError(from: snapshot)
           as? InstallerInitialHelperFailure,
-        InstallerInitialHelperFailure(.helperRejected(domain: "com.example.helper.import", code: 42)))
+        InstallerInitialHelperFailure(
+          .helperRejected(domain: "com.example.helper.import", code: 42)))
       XCTAssertThrowsError(try snapshot.requireResult()) {
         XCTAssertEqual(
           $0 as? EngineXPCSubmissionError,

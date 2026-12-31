@@ -1185,7 +1185,8 @@
           }
           return FailureDisplay(
             headline: "Installation didn’t start",
-            plainDetail: "The installation service couldn’t start the job. The disk wasn’t changed.",
+            plainDetail:
+              "The installation service couldn’t start the job. The disk wasn’t changed.",
             technicalDetail: String(describing: initial.underlying),
             remedy: "Open the latest installer and review the installation again."
           )
