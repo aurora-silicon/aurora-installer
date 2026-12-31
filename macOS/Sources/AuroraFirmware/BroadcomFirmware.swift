@@ -263,7 +263,8 @@ public enum BroadcomFirmware {
     if index < parts.count, parts[index] == "Willamette" { index += 1 }
     guard index < parts.count else { return nil }
     var board = parts[index]
-    while let last = board.last, "ES2".contains(last) { board.removeLast() }
+    // ES2 is a suffix, not a set of characters: MALDIVES is a real board.
+    if board.hasSuffix("ES2"), board.count > 3 { board.removeLast(3) }
     let matches = Set(parts.compactMap { vendors[$0] })
     guard matches.count == 1, let vendor = matches.first else { return nil }
     let chip = String(first.lowercased().dropFirst(3))

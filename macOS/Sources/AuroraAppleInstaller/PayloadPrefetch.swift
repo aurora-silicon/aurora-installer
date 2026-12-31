@@ -177,6 +177,7 @@
     private let retryDelays: [Duration]
     private let sleep: @Sendable (Duration) async throws -> Void
     private let retainedBytes: (@Sendable () -> UInt64)?
+    private let savedPartBytes: @Sendable () -> UInt64
 
     /// A multi-gigabyte download on Wi-Fi meets dropped connections and stalls.
     /// Each is retried after these delays; the count starts again once a retry
@@ -194,6 +195,7 @@
         try await Task.sleep(for: $0)
       },
       retainedBytes: (@Sendable () -> UInt64)? = nil,
+      savedPartBytes: @escaping @Sendable () -> UInt64 = { 0 },
       requiresNetwork: Bool = true,
       meteredApproved: Bool = false,
       onState: @escaping @Sendable (PayloadPrefetchState) -> Void = { _ in }
@@ -205,6 +207,7 @@
       self.retryDelays = retryDelays
       self.sleep = sleep
       self.retainedBytes = retainedBytes
+      self.savedPartBytes = savedPartBytes
       self.meteredApproved = meteredApproved
       self.onState = onState
     }
@@ -337,9 +340,14 @@
         }
         do {
           let available = try freeSpace.availableBytes()
-          // An interrupted transfer starts again from zero; only files the
-          // stager kept (verified parts) already occupy their share.
-          let credited = retainedBytes.map { min(completed, $0()) } ?? completed
+          // Only files the stager kept (verified parts and partial resume data)
+          // already occupy their share.
+          var credited = retainedBytes.map { min(completed, $0()) } ?? completed
+          // On relaunch, progress starts at zero even when whole parts remain.
+          // Count them only for space, never as progress or metered approval.
+          if requiredBytes > credited, available < requiredBytes - credited {
+            credited = max(credited, min(downloadBytes, savedPartBytes()))
+          }
           let requiredNow = requiredBytes > credited ? requiredBytes - credited : 0
           if available < requiredNow {
             let error = PayloadPrefetchError.insufficientSpace(
@@ -413,6 +421,10 @@
             total = knownTotal
           }
           if PayloadPrefetchFailure.isTransient(error) {
+            if let retained = retainedBytes?() {
+              let capped = total > 0 ? min(retained, total) : retained
+              completed = max(completed, capped)
+            }
             if completed > furthestFailure {
               transientFailures = 0
               furthestFailure = completed
@@ -1019,6 +1031,7 @@
         freeSpace: self.makeFreeSpace(work),
         keepAwake: self.makeKeepAwake(),
         retainedBytes: { Self.regularFileBytes(in: work) },
+        savedPartBytes: { Self.savedPartBytes(for: artifact, in: work) },
         requiresNetwork: self.requiresNetwork(artifact),
         meteredApproved: initialMeteredApproved,
         onState: { [weak self] state in
@@ -1178,7 +1191,7 @@
 
     /// Pauses the app-side prefetch and waits for active writers to retire so
     /// the privileged helper can safely clone verified parts from the work
-    /// directory and finish the download in parallel with disk preparation.
+    /// directory and finish the download before disk preparation.
     /// Returns `nil` when the canonical payload file is already complete.
     public func pauseForHelperHandoff(for payload: StagedInstallerArtifact) async -> URL? {
       let alreadyVerified = lock.withLock {
@@ -1277,6 +1290,19 @@
       _ = pending
       for observer in observers {
         observer(state)
+      }
+    }
+
+    /// Only count exact-size regular files named in this payload. The stager
+    /// checks their digests before it downloads or assembles anything.
+    static func savedPartBytes(for artifact: PinnedInstallerArtifact, in directory: URL) -> UInt64 {
+      artifact.parts.reduce(0) { total, part in
+        var info = stat()
+        guard lstat(directory.appendingPathComponent(part.fileName).path, &info) == 0,
+          info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+          UInt64(info.st_size) == part.expectedSizeBytes
+        else { return total }
+        return total + part.expectedSizeBytes
       }
     }
 

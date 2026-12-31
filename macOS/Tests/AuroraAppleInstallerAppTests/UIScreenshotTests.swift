@@ -370,6 +370,7 @@
     /// The app's first steps for a new session: inspect this Mac, read the
     /// channels, prepare the plan and show it.
     private static func openPlan(_ session: InstallerSession) async {
+      await session.followPowerSource()
       await session.inspect()
       await session.refreshChannelAvailability()
       if case .welcome = session.phase { await session.continueToPlan() }

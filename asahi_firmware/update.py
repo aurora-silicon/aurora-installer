@@ -3,7 +3,7 @@ import pathlib, sys, tarfile, tempfile, os.path
 
 from .archive import ArchiveError, extract_archive
 
-from .core import FWPackage, FWPackageBusy
+from .core import FWPackage, FWPackageBusy, FWPackageConflict
 from .img4 import IM4PError
 from .wifi import WiFiFWCollection
 from .bluetooth import BluetoothFWCollection
@@ -80,7 +80,7 @@ def main():
 
     try:
         update_firmware(args.source, args.dest)
-    except (OSError, tarfile.TarError, ArchiveError, IM4PError, FWPackageBusy) as e:
+    except (OSError, tarfile.TarError, ArchiveError, IM4PError, FWPackageBusy, FWPackageConflict) as e:
         print(f"asahi-fwextract: {e}", file=sys.stderr)
         sys.exit(1)
 

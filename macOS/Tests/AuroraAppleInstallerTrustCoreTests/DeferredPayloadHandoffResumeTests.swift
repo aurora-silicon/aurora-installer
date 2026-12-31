@@ -216,6 +216,246 @@
       XCTAssertEqual(events.map(\.bytesCompleted), events.map(\.bytesCompleted).sorted())
     }
 
+    func testShortContinuationStartsAfreshOnceAndSucceeds() async throws {
+      let payload = deterministicBytes(count: 64 * 1024, seed: 51)
+      let prefixSize = 24 * 1024
+      let fixture = try makeFixture(partChunks: [], singlePayload: payload)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      try writeMarkedPartial(
+        Data(payload.prefix(prefixSize)),
+        to: fixture.stagingDirectory.appendingPathComponent("aurora.img.zst.resume"),
+        validator: "-"
+      )
+
+      let imported = try await buildAndImport(fixture: fixture)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+
+      let server = try MultiRouteRangeHTTPServer(
+        routes: ["/aurora.img.zst": payload],
+        responseOverride: { path, _, attempt in
+          guard path == "/aurora.img.zst", attempt == 0 else { return nil }
+          let shortBody = Data(payload[prefixSize..<(prefixSize + 4096)])
+          let header =
+            "HTTP/1.1 206 Partial Content\r\n"
+            + "Content-Range: bytes \(prefixSize)-\(payload.count - 1)/\(payload.count)\r\n"
+            + "Content-Length: \(shortBody.count)\r\n"
+            + "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+          return Data(header.utf8) + shortBody
+        }
+      )
+      let baseURL = try await server.start()
+      defer { server.stop() }
+
+      let stager = NativeDeferredPayloadStager(
+        stager: VerifiedArtifactStager(downloader: LocalRedirectDownloader(baseURL: baseURL)),
+        retryDelays: []
+      )
+      try await stager.stage(deferred, in: imported, owner: geteuid(), onProgress: nil)
+
+      XCTAssertEqual(try Data(contentsOf: imported.payloadURL), payload)
+      let requests = server.requests(forPath: "/aurora.img.zst")
+      XCTAssertEqual(requests.count, 2)
+      XCTAssertTrue(requests[0].lowercased().contains("range: bytes=\(prefixSize)-"))
+      XCTAssertFalse(requests[1].lowercased().contains("range: bytes="))
+    }
+
+    func testTwiceShortContinuationFailsClosedAndFreshShortNeverRetries() async throws {
+      let payload = deterministicBytes(count: 64 * 1024, seed: 53)
+      let prefixSize = 16 * 1024
+      let shortFull = Data(payload.prefix(32 * 1024))
+
+      // 1. Carried partial: short 206 -> deletes .resume -> one fresh GET -> still short -> fails closed (2 requests).
+      let carriedFixture = try makeFixture(partChunks: [], singlePayload: payload)
+      defer { try? FileManager.default.removeItem(at: carriedFixture.root) }
+      try writeMarkedPartial(
+        Data(payload.prefix(prefixSize)),
+        to: carriedFixture.stagingDirectory.appendingPathComponent("aurora.img.zst.resume"),
+        validator: "-"
+      )
+      let importedCarried = try await buildAndImport(fixture: carriedFixture)
+      let deferredCarried = try XCTUnwrap(importedCarried.deferredPayload)
+
+      let server = try MultiRouteRangeHTTPServer(
+        routes: ["/aurora.img.zst": payload],
+        responseOverride: { path, head, _ in
+          guard path == "/aurora.img.zst" else { return nil }
+          if head.lowercased().contains("range: bytes=") {
+            let shortBody = Data(payload[prefixSize..<(prefixSize + 4096)])
+            let header =
+              "HTTP/1.1 206 Partial Content\r\n"
+              + "Content-Range: bytes \(prefixSize)-\(payload.count - 1)/\(payload.count)\r\n"
+              + "Content-Length: \(shortBody.count)\r\n"
+              + "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            return Data(header.utf8) + shortBody
+          }
+          let header =
+            "HTTP/1.1 200 OK\r\nContent-Length: \(shortFull.count)\r\nConnection: close\r\n\r\n"
+          return Data(header.utf8) + shortFull
+        }
+      )
+      let baseURL = try await server.start()
+      defer { server.stop() }
+
+      let stager = NativeDeferredPayloadStager(
+        stager: VerifiedArtifactStager(downloader: LocalRedirectDownloader(baseURL: baseURL)),
+        retryDelays: []
+      )
+      do {
+        try await stager.stage(deferredCarried, in: importedCarried, owner: geteuid(), onProgress: nil)
+        XCTFail("Expected twice-short download to fail closed")
+      } catch let error as ArtifactStageError {
+        guard case .sizeMismatch = error else {
+          return XCTFail("Expected sizeMismatch, got \(error)")
+        }
+      }
+      let carriedRequests = server.requests(forPath: "/aurora.img.zst")
+      XCTAssertEqual(carriedRequests.count, 2)
+      XCTAssertTrue(carriedRequests[0].lowercased().contains("range: bytes=\(prefixSize)-"))
+      XCTAssertFalse(carriedRequests[1].lowercased().contains("range: bytes="))
+
+      // 2. Fresh download (no .resume): wrong size stays an error on the very first attempt (1 request).
+      let freshFixture = try makeFixture(partChunks: [], singlePayload: payload)
+      defer { try? FileManager.default.removeItem(at: freshFixture.root) }
+      let importedFresh = try await buildAndImport(fixture: freshFixture)
+      let deferredFresh = try XCTUnwrap(importedFresh.deferredPayload)
+      let beforeCount = server.requests(forPath: "/aurora.img.zst").count
+      do {
+        try await stager.stage(deferredFresh, in: importedFresh, owner: geteuid(), onProgress: nil)
+        XCTFail("Expected fresh short download to fail closed")
+      } catch let error as ArtifactStageError {
+        guard case .sizeMismatch = error else {
+          return XCTFail("Expected sizeMismatch, got \(error)")
+        }
+      }
+      XCTAssertEqual(server.requests(forPath: "/aurora.img.zst").count - beforeCount, 1)
+    }
+
+    func testInterruptedDownloadShortContinuationAndFreshRetryKeepsWrongChecksumAsError()
+      async throws
+    {
+      let payload = deterministicBytes(count: 64 * 1024, seed: 59)
+      let cutAt = 24 * 1024
+      let wrongChecksumBody = Data(repeating: 0xEE, count: payload.count)
+      let fixture = try makeFixture(partChunks: [], singlePayload: payload)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let imported = try await buildAndImport(fixture: fixture)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+
+      // Attempt 0: fresh GET interrupted mid-stream without error (saves .resume).
+      // Attempt 1: Range continuation returns a too-short 206 (discards .resume, restarts once from 0).
+      // Attempt 2: fresh GET returns full-size wrong-checksum bytes -> must fail closed, no Attempt 3.
+      let server = try MultiRouteRangeHTTPServer(
+        routes: ["/aurora.img.zst": payload],
+        responseOverride: { path, _, attempt in
+          guard path == "/aurora.img.zst" else { return nil }
+          switch attempt {
+          case 0:
+            let header =
+              "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            return Data(header.utf8) + Data(payload.prefix(cutAt))
+          case 1:
+            let shortBody = Data(payload[cutAt..<(cutAt + 4096)])
+            let header =
+              "HTTP/1.1 206 Partial Content\r\n"
+              + "Content-Range: bytes \(cutAt)-\(payload.count - 1)/\(payload.count)\r\n"
+              + "Content-Length: \(shortBody.count)\r\n"
+              + "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            return Data(header.utf8) + shortBody
+          default:
+            let header =
+              "HTTP/1.1 200 OK\r\nContent-Length: \(wrongChecksumBody.count)\r\nConnection: close\r\n\r\n"
+            return Data(header.utf8) + wrongChecksumBody
+          }
+        }
+      )
+      let baseURL = try await server.start()
+      defer { server.stop() }
+
+      let stager = NativeDeferredPayloadStager(
+        stager: VerifiedArtifactStager(downloader: LocalRedirectDownloader(baseURL: baseURL)),
+        retryDelays: []
+      )
+      do {
+        try await stager.stage(deferred, in: imported, owner: geteuid(), onProgress: nil)
+        XCTFail("Expected wrong checksum after single fresh retry to fail closed")
+      } catch let error as ArtifactStageError {
+        guard case .digestMismatch = error else {
+          return XCTFail("Expected digestMismatch, got \(error)")
+        }
+      }
+
+      XCTAssertFalse(FileManager.default.fileExists(atPath: imported.payloadURL.path))
+      let requests = server.requests(forPath: "/aurora.img.zst")
+      XCTAssertEqual(requests.count, 3)
+      XCTAssertFalse(requests[0].lowercased().contains("range: bytes="))
+      XCTAssertTrue(requests[1].lowercased().contains("range: bytes=\(cutAt)-"))
+      XCTAssertFalse(requests[2].lowercased().contains("range: bytes="))
+    }
+
+    func testBrokenResumeNotDeletedAndCancellationPreventFreshRetry() async throws {
+      let payload = deterministicBytes(count: 32 * 1024, seed: 61)
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-resume-model-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        try? FileManager.default.removeItem(at: root)
+      }
+
+      let artifact = try PinnedInstallerArtifact(
+        role: "payload",
+        sourceURL: URL(string: "https://downloads.example.com/aurora.img.zst")!,
+        fileName: "aurora.img.zst",
+        expectedDigest: digest(payload),
+        expectedSizeBytes: UInt64(payload.count)
+      )
+      let resumeURL = root.appendingPathComponent("aurora.img.zst.resume")
+      try writeMarkedPartial(Data(payload.prefix(8 * 1024)), to: resumeURL, validator: "-")
+
+      // 1. If the broken .resume file cannot be deleted, stager must NOT retry with it.
+      let lockDir = root
+      let lockedDownloader = ModelShortResumeDownloader {
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockDir.path)
+        throw ArtifactStageError.sizeMismatch(
+          expected: UInt64(payload.count), actual: UInt64(8 * 1024))
+      }
+      let lockedStager = VerifiedArtifactStager(downloader: lockedDownloader)
+      do {
+        _ = try await lockedStager.stage(artifact, in: root)
+        XCTFail("Expected sizeMismatch when broken resume cannot be deleted")
+      } catch let error as ArtifactStageError {
+        guard case .sizeMismatch = error else {
+          return XCTFail("Expected sizeMismatch, got \(error)")
+        }
+      }
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+      XCTAssertEqual(lockedDownloader.calls, 1)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: resumeURL.path))
+
+      // 2. If the task is cancelled when the short continuation fails, no fresh retry runs.
+      let cancelDownloader = ModelShortResumeDownloader {
+        withUnsafeCurrentTask { $0?.cancel() }
+        throw ArtifactStageError.sizeMismatch(
+          expected: UInt64(payload.count), actual: UInt64(8 * 1024))
+      }
+      let cancelStager = VerifiedArtifactStager(downloader: cancelDownloader)
+      let running = Task {
+        try await cancelStager.stage(artifact, in: root)
+      }
+      do {
+        _ = try await running.value
+        XCTFail("Expected CancellationError")
+      } catch is CancellationError {
+        // Expected.
+      }
+      XCTAssertEqual(cancelDownloader.calls, 1)
+    }
+
     func testCorruptCarriedPartialFailsVerificationAndCleanlyRedownloadsFromByteZero()
       async throws
     {
@@ -735,11 +975,44 @@
     }
   }
 
+  private final class ModelShortResumeDownloader: ArtifactDownloading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls = 0
+    private let action: @Sendable () throws -> DownloadedArtifact
+
+    var calls: Int { lock.withLock { _calls } }
+
+    init(action: @escaping @Sendable () throws -> DownloadedArtifact) {
+      self.action = action
+    }
+
+    func download(from sourceURL: URL) async throws -> URL {
+      throw URLError(.cannotOpenFile)
+    }
+
+    func download(
+      from sourceURL: URL, expectedSizeBytes: UInt64, onBytes: ArtifactByteProgressHandler?
+    ) async throws -> URL {
+      throw URLError(.cannotOpenFile)
+    }
+
+    func downloadVerifiedStream(
+      from sourceURL: URL,
+      expectedSizeBytes: UInt64,
+      resumeData: URL,
+      onBytes: ArtifactByteProgressHandler?
+    ) async throws -> DownloadedArtifact {
+      lock.withLock { _calls += 1 }
+      return try action()
+    }
+  }
+
   private final class MultiRouteRangeHTTPServer: @unchecked Sendable {
     private let listener: NWListener
     private let routes: [String: Data]
     private let etags: [String: String]
     private let rejectRangeWith416: Set<String>
+    private let responseOverride: (@Sendable (String, String, Int) -> Data?)?
     private let lock = NSLock()
     private var connections: [NWConnection] = []
     private var receivedByPath: [String: [String]] = [:]
@@ -748,12 +1021,14 @@
     init(
       routes: [String: Data],
       etags: [String: String] = [:],
-      rejectRangeWith416: Set<String> = []
+      rejectRangeWith416: Set<String> = [],
+      responseOverride: (@Sendable (String, String, Int) -> Data?)? = nil
     ) throws {
       listener = try NWListener(using: .tcp, on: .any)
       self.routes = routes
       self.etags = etags
       self.rejectRangeWith416 = rejectRangeWith416
+      self.responseOverride = responseOverride
     }
 
     func start() async throws -> URL {
@@ -793,14 +1068,24 @@
         let head = String(decoding: request[..<end.lowerBound], as: UTF8.self)
         let firstLine = head.components(separatedBy: "\r\n").first ?? ""
         let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? ""
-        self.lock.withLock {
+        let attemptIndex = self.lock.withLock { () -> Int in
+          let idx = self.receivedByPath[path, default: []].count
           self.receivedByPath[path, default: []].append(head)
+          return idx
         }
-        self.respond(head, path: path, on: connection)
+        self.respond(head, path: path, attempt: attemptIndex, on: connection)
       }
     }
 
-    private func respond(_ head: String, path: String, on connection: NWConnection) {
+    private func respond(
+      _ head: String, path: String, attempt: Int, on connection: NWConnection
+    ) {
+      if let raw = responseOverride?(path, head, attempt) {
+        connection.send(
+          content: raw,
+          completion: .contentProcessed { _ in connection.cancel() })
+        return
+      }
       guard let body = routes[path] else {
         let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         connection.send(

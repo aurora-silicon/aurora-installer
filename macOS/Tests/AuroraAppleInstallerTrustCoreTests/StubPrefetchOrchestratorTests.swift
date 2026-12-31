@@ -417,6 +417,63 @@
         "Resumed launch should reuse cached ranges instead of re-downloading the full payload")
     }
 
+    func testCacheWarmsRecoveryUnlessTheLocalPrefixMatches() async throws {
+      let root = try makeTempDir()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let local = root.appendingPathComponent("prefetched.aea")
+      let payload = makeSyntheticAEA1(bodyBytes: 256 << 10)
+      let ipsw = try makeSyntheticIPSW(
+        deviceClass: "j700ap", boardID: 1, chipID: 2,
+        version: "27.4", build: "26D10", recoveryData: payload)
+      let url = try XCTUnwrap(URL(string: "https://updates.cdn-apple.com/test.ipsw"))
+      let source = RecordingRangeSource(bytes: ipsw.archive)
+      let archive = try await IPSWArchive.open(source)
+      let plan = try await NativeStubFilePlan(
+        archive: archive,
+        source: NativeFirmwareSelection(version: "27.4", sourceURL: url, stubBytes: 6_000_000_000),
+        deviceClass: "j700ap", boardID: 1, chipID: 2)
+      let identity = try NativeStubRestoreCache.identity(url: url, bytes: source.sizeBytes)
+      let cache = try NativeStubRestoreCache(
+        source: source, root: NativeStubRestoreCache.root(in: root, identity: identity),
+        owner: geteuid(), identity: identity)
+      let fixture = try NativeStubFileTests.ExecutionFixture(prefetchedRecovery: local)
+      defer { try? FileManager.default.removeItem(at: fixture.directory) }
+      var platform = fixture.platform
+      platform.decode = { input, _, output, _, _ in
+        guard try Data(contentsOf: input) == payload else { throw NativeStubFileError.invalidImage }
+        try (Data("koly".utf8) + Data(count: 508)).write(to: output)
+      }
+      let execution = NativeStubFilesExecution(
+        package: fixture.package, approved: fixture.approved, plan: plan, owner: geteuid(),
+        platform: platform, cache: cache)
+      let recovery = try await archive.dataOffset(for: plan.recoveryMember)
+      let kernel = try XCTUnwrap(plan.readMembers.first { $0.name == "kernelcache.fixture" })
+      let kernelStart = try await archive.dataOffset(for: kernel)
+      func checkWarm(expectingBody: Bool) async {
+        _ = source.takeReads()
+        await execution.warmCache(journal: fixture.journal)
+        let reads = source.takeReads()
+        XCTAssertTrue(reads.contains(kernelStart..<(kernelStart + kernel.sizeBytes)))
+        XCTAssertEqual(reads.contains { $0.contains(recovery + payload.count / 2) }, expectingBody)
+      }
+      await checkWarm(expectingBody: true)
+      var damaged = payload
+      damaged[16] ^= 1
+      try damaged.write(to: local)
+      await checkWarm(expectingBody: true)
+      try payload.write(to: local)
+      await checkWarm(expectingBody: false)
+
+      // Damage beyond the matching prefix must still fall back to the archive.
+      damaged = payload
+      damaged[payload.count - 1] ^= 1
+      try damaged.write(to: local)
+      try await execution.prepare(
+        journal: fixture.journal, authorization: fixture.authorization,
+        sourceBootstrap: fixture.bootstrap)
+      XCTAssertTrue(source.takeReads().contains { $0.contains(recovery + payload.count / 2) })
+    }
+
     // MARK: - Cryptographic AEA1 anchor + trust boundary tests
 
     func testAEA1AnchorMatchesExactPrefixAndRejectsTamperOrWrongProfile() async throws {
@@ -774,6 +831,13 @@
   private final class RecordingRangeSource: FirmwareRangeReading, @unchecked Sendable {
     let bytes: Data
     private let lock = NSLock()
+    private var reads = [Range<Int>]()
+    func takeReads() -> [Range<Int>] {
+      lock.withLock {
+        defer { reads.removeAll() }
+        return reads
+      }
+    }
     private var bytesRead = 0
     private var bodyRangeCount = 0
     private let onRangeRead: (@Sendable (Int, Int, Int) async throws -> Void)?
@@ -792,6 +856,7 @@
     func read(offset: Int, count: Int) async throws -> Data {
       try Task.checkCancellation()
       let rangeIndex = lock.withLock { () -> Int in
+        reads.append(offset..<(offset + count))
         bytesRead += count
         if count == StubPrefetchOrchestrator.rangeBytes {
           bodyRangeCount += 1
