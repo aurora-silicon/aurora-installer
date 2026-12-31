@@ -1331,6 +1331,10 @@
       XCTAssertEqual(
         snapshot.initialFailureWithoutDiskChanges,
         .helperRejected(domain: "com.example.helper.import", code: 42))
+      XCTAssertEqual(
+        AuthenticatedEngineXPCSubmitter.initialFailureError(from: snapshot)
+          as? InstallerInitialHelperFailure,
+        InstallerInitialHelperFailure(.helperRejected(domain: "com.example.helper.import", code: 42)))
       XCTAssertThrowsError(try snapshot.requireResult()) {
         XCTAssertEqual(
           $0 as? EngineXPCSubmissionError,
@@ -1382,6 +1386,7 @@
         InstallerJobStatusRequest(ticket: request.ticket, journalOffset: 0, logSequence: 0),
         initiatingUID: 501)
       XCTAssertNil(snapshot.initialFailureWithoutDiskChanges)
+      XCTAssertNil(AuthenticatedEngineXPCSubmitter.initialFailureError(from: snapshot))
       XCTAssertThrowsError(try snapshot.requireResult()) {
         XCTAssertEqual(
           $0 as? EngineXPCSubmissionError,

@@ -569,7 +569,13 @@
         case .failedBeforeDiskChanges(let failure):
           hasExecutionStarted = false
           let reason = failureReason(failure, lastHelperStep)
-          phase = .failed(PlainLanguage.failure(for: failure))
+          let displayError: any Error
+          if case .helperRejected = failure {
+            displayError = InstallerInitialHelperFailure(failure)
+          } else {
+            displayError = failure
+          }
+          phase = .failed(PlainLanguage.failure(for: displayError))
           reportFailure(failedStats(at: Date(), reason: reason))
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
@@ -1755,14 +1761,19 @@
         return
       }
 
-      if context.kind != .retryRecoveryAuthorization,
-        case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
-        notice.diskUnchanged
-      {
-        // The helper derived this from the run's root-owned journal, not from
-        // engine output: no event, checkpoint or completion was recorded, so
-        // no disk mutation began. The latch may be released, as for rejected
-        // credentials; any new attempt still needs a new reviewed plan.
+      let provenDiskUnchanged: Bool
+      if error is InstallerInitialHelperFailure {
+        provenDiskUnchanged = true
+      } else if case .engineFailed(let notice) = error as? EngineXPCSubmissionError {
+        provenDiskUnchanged = notice.diskUnchanged
+      } else {
+        provenDiskUnchanged = false
+      }
+      if context.kind != .retryRecoveryAuthorization, provenDiskUnchanged {
+        // The helper derived this from the run's root-owned journal or
+        // pre-admission record: no disk mutation began. The latch may be
+        // released, as for rejected credentials; any new attempt still needs
+        // a new reviewed plan.
         hasExecutionStarted = false
         refusedPlan = plan
       }
@@ -1964,8 +1975,9 @@
     /// completed operation, being replaced, busy, or can't be reached.
     static func helperUnavailable(_ error: any Error) -> Bool {
       let states: [ClosedEngineHelperError] = [.retiring, .beingReplaced, .busy]
-      if let helper = error as? ClosedEngineHelperError { return states.contains(helper) }
-      switch error as? EngineXPCSubmissionError {
+      let cause = (error as? InstallerInitialHelperFailure)?.underlying ?? error
+      if let helper = cause as? ClosedEngineHelperError { return states.contains(helper) }
+      switch cause as? EngineXPCSubmissionError {
       case .connectionFailed, .helperUnresponsive:
         return true
       case .helperRejected(let domain, let code):

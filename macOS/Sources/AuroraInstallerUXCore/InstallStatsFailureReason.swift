@@ -55,6 +55,10 @@ enum InstallStatsFailureReason: String, CaseIterable, Codable, Sendable {
   extension InstallStatsFailureReason {
     /// `helperStep` is the last preparation step the helper reported.
     init(error: any Error, helperStep: String?) {
+      if let initial = error as? InstallerInitialHelperFailure {
+        self.init(error: initial.underlying, helperStep: helperStep)
+        return
+      }
       if let failure = error as? InstallerPreSubmissionFailure {
         self = Self.beforeSubmission(failure.underlying) ?? .handoff
       } else if let reason = Self.beforeSubmission(error) {

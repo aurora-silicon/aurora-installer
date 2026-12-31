@@ -1167,6 +1167,32 @@
           remedy: "Open the latest installer and review the installation again.")
       }
 
+      if let initial = error as? InstallerInitialHelperFailure, !retryRecoveryAvailable {
+        let base = failure(
+          for: initial.underlying,
+          retryRecoveryAvailable: false,
+          now: now,
+          timeZone: timeZone
+        )
+        if case .helperRejected(let domain, let code) = initial.underlying {
+          let known = [
+            ClosedEngineHelperError.beingReplaced as NSError,
+            ClosedEngineHelperError.retiring as NSError,
+            ClosedEngineHelperError.busy as NSError,
+          ]
+          if known.contains(where: { $0.domain == domain && $0.code == code }) {
+            return base
+          }
+          return FailureDisplay(
+            headline: "Installation didn’t start",
+            plainDetail: "The installation service couldn’t start the job. The disk wasn’t changed.",
+            technicalDetail: String(describing: initial.underlying),
+            remedy: "Open the latest installer and review the installation again."
+          )
+        }
+        return base
+      }
+
       if retryRecoveryAvailable {
         // Keep the specific cause and remedy when the person needs to
         // fix something before choosing Try again.
