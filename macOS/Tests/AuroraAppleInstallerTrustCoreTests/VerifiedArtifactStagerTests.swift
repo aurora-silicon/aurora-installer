@@ -642,9 +642,10 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       to: directory.appendingPathComponent(fixture.artifact.parts[1].fileName))
 
     // Hold slots 0 and 2 until the last part starts. Slot 1 has to retry
-    // its short response, then pick up the remaining part.
+    // its dropped transfer, then pick up the remaining part.
     let middle = RoutedFixtureDownloader(
-      responses: fixture.responses, firstResponses: [urls[2]: fixture.chunks[2].dropLast()])
+      responses: fixture.responses,
+      firstErrors: [urls[2]: URLError(.networkConnectionLost)])
     let slots = [0, 1, 2].map { index in
       if index == 1 { return middle }
       return RoutedFixtureDownloader(responses: fixture.responses) { _ in

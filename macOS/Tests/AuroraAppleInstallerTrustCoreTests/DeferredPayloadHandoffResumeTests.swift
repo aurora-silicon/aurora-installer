@@ -302,7 +302,8 @@
         retryDelays: []
       )
       do {
-        try await stager.stage(deferredCarried, in: importedCarried, owner: geteuid(), onProgress: nil)
+        try await stager.stage(
+          deferredCarried, in: importedCarried, owner: geteuid(), onProgress: nil)
         XCTFail("Expected twice-short download to fail closed")
       } catch let error as ArtifactStageError {
         guard case .sizeMismatch = error else {
@@ -420,7 +421,8 @@
       // 1. If the broken .resume file cannot be deleted, stager must NOT retry with it.
       let lockDir = root
       let lockedDownloader = ModelShortResumeDownloader {
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockDir.path)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o500], ofItemAtPath: lockDir.path)
         throw ArtifactStageError.sizeMismatch(
           expected: UInt64(payload.count), actual: UInt64(8 * 1024))
       }
