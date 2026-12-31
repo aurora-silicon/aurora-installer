@@ -146,7 +146,7 @@
             .trimmingCharacters(in: .whitespacesAndNewlines)
           return raw.isEmpty ? nil : raw
         }
-        let startupRows = (layout?.rows ?? []).filter(\.hasStartupVolume)
+        let startupRows = (layout?.rows ?? []).filter { $0.kind != .other && $0.hasStartupVolume }
         let matches = startupRows.filter { row in
           guard let uuid = row.systemVolumeUUID else { return false }
           return UUID(uuidString: uuid) == reminder.systemVolume
@@ -158,16 +158,37 @@
           matchedRow.flatMap(displayName)
           ?? (observedName?.isEmpty == false ? observedName : nil)
         let duplicateName: Bool
+        let partitionIdentifier: String?
         if let matchedRow, let resolvedName {
           let key = resolvedName.lowercased()
-          duplicateName = startupRows.contains { other in
+          let sameNamed = startupRows.filter { other in
             other.id != matchedRow.id && displayName(other)?.lowercased() == key
+          }
+          duplicateName = !sameNamed.isEmpty
+          if duplicateName {
+            let matchedSize = matchedRow.bytes > 0 ? PlainLanguage.bytes(matchedRow.bytes) : nil
+            let matchedFinished = PlainLanguage.recoveryTargetLabel(
+              volumeName: resolvedName, targetDetail: matchedSize
+            ).lowercased()
+            let labelStillMatches = sameNamed.contains { other in
+              let otherName = displayName(other) ?? resolvedName
+              let otherSize = other.bytes > 0 ? PlainLanguage.bytes(other.bytes) : nil
+              let otherFinished = PlainLanguage.recoveryTargetLabel(
+                volumeName: otherName, targetDetail: otherSize
+              ).lowercased()
+              return otherFinished == matchedFinished
+            }
+            partitionIdentifier = labelStillMatches ? matchedRow.partitionIdentifier : nil
+          } else {
+            partitionIdentifier = nil
           }
         } else {
           duplicateName = false
+          partitionIdentifier = nil
         }
         return PlainLanguage.recoveryResumeCopy(
           volumeName: resolvedName, bytes: matchedRow?.bytes, duplicateName: duplicateName,
+          partitionIdentifier: partitionIdentifier,
           launcherActive: launcherActive, isDiscover: false, message: message)
       }
     }

@@ -430,14 +430,25 @@
       "The installation’s name isn’t known until the check runs."
 
     public static func recoveryResumeCopy(
-      volumeName: String?, bytes: UInt64?, duplicateName: Bool, launcherActive: Bool,
+      volumeName: String?, bytes: UInt64?, duplicateName: Bool,
+      partitionIdentifier: String? = nil, launcherActive: Bool,
       isDiscover: Bool, message: String?
     ) -> RecoveryResumeCopy {
       let trimmedName = volumeName?.trimmingCharacters(in: .whitespacesAndNewlines)
       let sizeText = bytes.flatMap { $0 > 0 ? PlainLanguage.bytes($0) : nil }
       if let name = trimmedName, !name.isEmpty {
-        let target = recoveryTargetLabel(
-          volumeName: name, targetDetail: duplicateName ? sizeText : nil)
+        var detailParts = [String]()
+        if duplicateName, let sizeText {
+          detailParts.append(sizeText)
+        }
+        if duplicateName,
+          let partition = partitionIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !partition.isEmpty
+        {
+          detailParts.append(partition)
+        }
+        let targetDetail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+        let target = recoveryTargetLabel(volumeName: name, targetDetail: targetDetail)
         let headline =
           launcherActive ? "\(target) is waiting for its last step" : "Check \(target)"
         return RecoveryResumeCopy(
