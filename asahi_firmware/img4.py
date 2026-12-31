@@ -87,10 +87,35 @@ else:
 IA5STRING = asn1.Tag(asn1.Numbers.IA5String, asn1.Types.Primitive, 0)
 OCTETSTRING = asn1.Tag(asn1.Numbers.OctetString, asn1.Types.Primitive, 0)
 INTEGER = asn1.Tag(asn1.Numbers.Integer, asn1.Types.Primitive, 0)
+SEQUENCE = asn1.Tag(asn1.Numbers.Sequence, asn1.Types.Constructed, asn1.Classes.Universal)
+PROPERTIES = asn1.Tag(0, asn1.Types.Constructed, asn1.Classes.Context)
+
+class _IM4PDecoder(asn1.Decoder):
+    """Known IM4P fields use canonical DER, not arbitrary BER forms."""
+
+    def _read_tag(self):
+        tag = self._read_byte()
+        if tag & 0x1f == 0x1f:
+            raise asn1.Error("Unexpected high-tag form in IM4P")
+        return asn1.Tag(tag & 0x1f, tag & 0x20, tag & 0xc0)
+
+    def _read_length(self):
+        length = self._read_byte()
+        if length < 0x80:
+            return length
+        count = length & 0x7f
+        if not 1 <= count <= 4:
+            raise asn1.Error("Invalid IM4P length")
+        data = self._read_bytes(count)
+        length = int.from_bytes(data, "big")
+        if not data[0] or length < 0x80:
+            raise asn1.Error("Noncanonical IM4P length")
+        return length
+
 
 def enter_sequence(decoder, what):
     tag = decoder.peek()
-    if tag is None or tag.nr != asn1.Numbers.Sequence or tag.typ != asn1.Types.Constructed:
+    if tag != SEQUENCE:
         raise IM4PError(f"IM4P {what} is not a sequence")
     decoder.enter()
 
@@ -116,25 +141,36 @@ def decode_header(decoder):
 
 def img4p_extract(data):
     try:
-        decoder = asn1.Decoder()
+        decoder = _IM4PDecoder()
         decoder.start(data)
         name, cdata = decode_header(decoder)
 
+        # Match FirmwareImage.decode: optional compression metadata, then
+        # optional [0] payload properties. The properties are opaque here, but
+        # their enclosing DER length must fit and no further fields may follow.
+        raw_size = None
         tag = decoder.peek()
-        if tag is None:
-            return name, cdata
+        if tag == SEQUENCE:
+            enter_sequence(decoder, "compression info")
+            if read_field(decoder, INTEGER, "compression type") != 1:
+                raise IM4PError("IM4P compression type is not LZFSE")
+            raw_size = read_field(decoder, INTEGER, "uncompressed size")
+            check_raw_size(raw_size)
+            if decoder.peek() is not None:
+                raise IM4PError("IM4P compression info has extra fields")
+            decoder.leave()
 
-        enter_sequence(decoder, "compression info")
-
-        if read_field(decoder, INTEGER, "compression type") != 1:
-            raise IM4PError("IM4P compression type is not LZFSE")
-
-        raw_size = read_field(decoder, INTEGER, "uncompressed size")
-        check_raw_size(raw_size)
+        if decoder.peek() == PROPERTIES:
+            decoder.read()
+        if decoder.peek() is not None:
+            raise IM4PError("IM4P has unexpected trailing fields")
+        decoder.leave()
+        if decoder.peek() is not None:
+            raise IM4PError("IM4P has bytes outside its container")
     except asn1.Error as e:
         raise IM4PError(f"IM4P is not valid DER: {e}") from e
 
-    return name, decode_lzfse(cdata, raw_size)
+    return name, cdata if raw_size is None else decode_lzfse(cdata, raw_size)
 
 if __name__ == "__main__":
     import sys
