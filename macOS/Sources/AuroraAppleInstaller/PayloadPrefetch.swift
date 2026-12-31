@@ -1185,7 +1185,7 @@
 
     /// Pauses the app-side prefetch and waits for active writers to retire so
     /// the privileged helper can safely clone verified parts from the work
-    /// directory and finish the download in parallel with disk preparation.
+    /// directory and finish the download before disk preparation.
     /// Returns `nil` when the canonical payload file is already complete.
     public func pauseForHelperHandoff(for payload: StagedInstallerArtifact) async -> URL? {
       let alreadyVerified = lock.withLock {

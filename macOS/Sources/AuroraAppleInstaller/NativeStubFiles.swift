@@ -10,7 +10,7 @@
     /// space for. Throws `MacOSFreeSpaceShortfall` with the stage's needs.
     func requireStagingSpace(journal: URL) throws
     /// Same pre-disk-change check plus additional headroom required on the
-    /// staging volume (for example, a deferred payload downloading in parallel).
+    /// staging volume (for example, assembling a deferred payload).
     func requireStagingSpace(journal: URL, additionalBytes: UInt64) throws
     /// Refuses, before the first disk change, a stub too small for the padded
     /// Stage 1 Recovery enrolls there.
@@ -388,6 +388,20 @@
       }
     }
 
+    // A match only avoids speculative reads. Recheck at decode time and keep
+    // the full member in the staging budget in case verification fails.
+    private func matchingRecoveryPrefetch(for member: IPSWArchiveMember) async throws -> URL? {
+      guard member == plan.recoveryMember, plan.recoveryImage == nil, package.stubOverride == nil,
+        let url = package.stubRecoveryPrefetchURL,
+        let prefix = try await NativeStubAEAAnchor.readAuthenticatedPrefix(
+          of: member, from: plan.archive),
+        NativeStubAEAAnchor.matches(
+          prefetchedURL: url, owner: owner, expectedSize: member.sizeBytes,
+          authenticatedPrefix: prefix)
+      else { return nil }
+      return url
+    }
+
     func warmCache(journal: URL) async {
       guard cache != nil else { return }
       if let file = try? NativeInstallJournalFile(url: journal, package: package, owner: owner),
@@ -408,7 +422,9 @@
             group.addTask {
               do {
                 try Task.checkCancellation()
-                try await archive.prefetch(member)
+                if try await matchingRecoveryPrefetch(for: member) == nil {
+                  try await archive.prefetch(member)
+                }
                 return true
               } catch is MacOSFreeSpaceShortfall {
                 return false
@@ -984,43 +1000,34 @@
       defer { try? lease.close() }
 
       var decodedFromPrefetch = false
-      if member == plan.recoveryMember, package.stubOverride == nil,
-        let prefetchedURL = package.stubRecoveryPrefetchURL
-      {
-        if let authenticatedPrefix = try? await NativeStubAEAAnchor.readAuthenticatedPrefix(
-          of: member, from: plan.archive),
-          NativeStubAEAAnchor.matches(
-            prefetchedURL: prefetchedURL, owner: owner, expectedSize: member.sizeBytes,
-            authenticatedPrefix: authenticatedPrefix)
+      if let prefetchedURL = try? await matchingRecoveryPrefetch(for: member) {
+        let stagedIdentity: NativeStubFileIdentity?
+        if let cloned = try? NativeStubAEAAnchor.cloneForDecode(
+          from: prefetchedURL, to: input, owner: owner, expectedSize: member.sizeBytes)
         {
-          let stagedIdentity: NativeStubFileIdentity?
-          if let cloned = try? NativeStubAEAAnchor.cloneForDecode(
-            from: prefetchedURL, to: input, owner: owner, expectedSize: member.sizeBytes)
-          {
-            stagedIdentity = cloned
-          } else {
-            stagedIdentity = try? await staging.local(
-              prefetchedURL, at: "input.aea", compressed: false)
-          }
-          if let stagedIdentity, stagedIdentity.bytes == member.sizeBytes {
-            try requireDecodeSpace()
-            do {
-              try await platform.decode(
-                input, stagedIdentity.sha256, output, executable, lease)
-              try verifyDecodedTrailer()
-              decodedFromPrefetch = true
-            } catch is CancellationError {
-              throw CancellationError()
-            } catch let shortfall as MacOSFreeSpaceShortfall {
-              throw shortfall
-            } catch {
-              InstallerLog.progress(
-                "Prefetched recovery image failed verification; downloading fresh copy",
-                source: "stub")
-              try NativeStubDecoder.requireInactiveWorkspaces(directory, owner: owner)
-              _ = unlink(input.path)
-              _ = unlink(output.path)
-            }
+          stagedIdentity = cloned
+        } else {
+          stagedIdentity = try? await staging.local(
+            prefetchedURL, at: "input.aea", compressed: false)
+        }
+        if let stagedIdentity, stagedIdentity.bytes == member.sizeBytes {
+          try requireDecodeSpace()
+          do {
+            try await platform.decode(
+              input, stagedIdentity.sha256, output, executable, lease)
+            try verifyDecodedTrailer()
+            decodedFromPrefetch = true
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch let shortfall as MacOSFreeSpaceShortfall {
+            throw shortfall
+          } catch {
+            InstallerLog.progress(
+              "Prefetched recovery image failed verification; downloading fresh copy",
+              source: "stub")
+            try NativeStubDecoder.requireInactiveWorkspaces(directory, owner: owner)
+            _ = unlink(input.path)
+            _ = unlink(output.path)
           }
         }
       }

@@ -9,7 +9,7 @@
     case noMacRelease, modelNotOnChannel, channelUnreachable
     case allocationClamped, allocationAligned, approvalChanged, credentialsRejected, connectionLost
     case emptyReply, helperFailure, degradedProgress, recoveryRetry, manualRecovery
-    case shutdownFailure, completed, installationMedia, spaceChanged
+    case shutdownFailure, completed, installationMedia, spaceChanged, onBattery
     case partitions, partitionsFreeAfterMacOS, partitionsTwoMacOS, partitionsNoRoom
     case partitionsMovedStartupVolume
 
@@ -47,6 +47,7 @@
       case .completed: "Installation complete → first-boot check"
       case .installationMedia: "Installation media required"
       case .spaceChanged: "Space shrinks before install · engine refuses plan"
+      case .onBattery: "Running on battery · review asks for the charger"
       case .partitions: "Partitions · two Aurora installs, other Linux and free space"
       case .partitionsFreeAfterMacOS: "Partitions · free space right after macOS"
       case .partitionsTwoMacOS: "Partitions · two macOS installs"
@@ -76,6 +77,8 @@
         "Request shutdown from Recovery. Confirm your Mac stays on and the steps remain visible."
       case .spaceChanged:
         "Install the 137 GB plan. The engine refuses it before changing the disk. Choose Check available space: the new plan offers 133 GB, the acknowledgement clears, and the next install succeeds."
+      case .onBattery:
+        "Ready to install asks you to plug in this Mac. Installing must stay available. A simulation never reads this Mac's real power source."
       case .unsupported:
         "The simulated Mac is a MacBook Pro 14-inch (M4 Pro). The message must name it and list the A18 Pro, M1, M2 and M3 families from the simulated signed catalog."
       case .noMacRelease:
@@ -150,6 +153,12 @@
       HelperDisplay(status: scenario == .missingHelper ? .missing : .current)
     }
     public func refreshHelperStatus() -> HelperDisplay { helperStatus }
+    public func powerSources() -> AsyncStream<MacPowerSource?> {
+      AsyncStream {
+        $0.yield(scenario == .onBattery ? .battery : .ac)
+        $0.finish()
+      }
+    }
     public func probeHelperStatus() async -> HelperDisplay { helperStatus }
     public func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool

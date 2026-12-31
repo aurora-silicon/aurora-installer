@@ -274,6 +274,8 @@
         let environment = InstallerSimulationEnvironment(scenario: scenario, delay: .zero)
         XCTAssertTrue(environment.isSimulation)
         let session = InstallerSession(environment: environment)
+        await session.followPowerSource()
+        XCTAssertEqual(session.isOnBattery, scenario == .onBattery, scenario.title)
         await session.inspect()
         switch scenario {
         case .unsupported, .engineUnavailable:

@@ -606,6 +606,11 @@
         "Space for Aurora changed from 70 GB to 80 GB. Check the new size before you install.")
     }
 
+    func testTheBatteryNoticeSaysWhatToDoFirst() {
+      XCTAssertEqual(
+        PlainLanguage.onBattery, "Plug in this Mac before you continue. It’s running on battery.")
+    }
+
     func testApprovedSpaceChangeOffersReplanOnlyWhenTheDiskIsProvenUnchanged() {
       let unchanged = PlainLanguage.failure(
         for: EngineXPCSubmissionError.engineFailed(

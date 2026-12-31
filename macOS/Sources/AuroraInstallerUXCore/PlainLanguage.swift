@@ -58,6 +58,9 @@
     }
 
     public static let replanning = "Checking the new size…"
+    /// On the review while the Mac runs on its battery. It never blocks.
+    public static let onBattery =
+      "Plug in this Mac before you continue. It’s running on battery."
     /// A free-space plan leaves macOS its current size, so only a plan that
     /// shrinks macOS asks to approve a resize.
     public static func planAcknowledgement(resizesMacOS: Bool) -> String {
