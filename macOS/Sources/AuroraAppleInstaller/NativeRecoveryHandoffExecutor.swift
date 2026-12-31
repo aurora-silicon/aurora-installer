@@ -5,7 +5,7 @@
   protocol NativeRecoveryHandoffExecuting: Sendable {
     func execute(
       package: ImportedEngineHandoffPackage, journal: URL,
-      authorization: MachineOwnerAuthorization, requirement: String, fullReadback: Bool
+      authorization: MachineOwnerAuthorization, requirement: String
     ) async throws -> Data
   }
 
@@ -24,7 +24,7 @@
 
     func execute(
       package: ImportedEngineHandoffPackage, journal url: URL,
-      authorization: MachineOwnerAuthorization, requirement: String, fullReadback: Bool
+      authorization: MachineOwnerAuthorization, requirement: String
     ) async throws -> Data {
       let journal = try NativeRecoveryJournal(url: url, package: package, owner: owner)
       let before = try journal.snapshot()
@@ -32,8 +32,7 @@
       try journal.beginHandoff()
       let target = try await platform.prepare(
         package: package, snapshot: before,
-        authorization: authorization, requirement: requirement,
-        fullReadback: fullReadback || before.state == .started)
+        authorization: authorization, requirement: requirement)
       do {
         try platform.select(target, authorization: authorization)
       } catch NativeHandoffValidationError.authorizationFailed {
@@ -41,6 +40,11 @@
           throw NativeRecoveryJournalError.invalidState
         }
         throw NativeInstallerExecutionError.recoveryAuthorizationFailed
+      } catch NativeHandoffValidationError.startupSelectionFailed(let detail) {
+        guard try journal.snapshot().state == .started else {
+          throw NativeRecoveryJournalError.invalidState
+        }
+        throw NativeHandoffValidationError.startupSelectionFailed(detail)
       }
       try journal.recordPrepared()
       return try journal.complete()

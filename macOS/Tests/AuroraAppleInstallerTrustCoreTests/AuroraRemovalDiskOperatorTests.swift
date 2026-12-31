@@ -328,6 +328,44 @@
       }
     }
 
+    func testReusedPartitionNameOrChangedExtentStopsBeforeMutation() throws {
+      let model = F.alarm()
+      let esp = model.partitions[3]
+      for change: [String: Any] in [
+        ["DeviceIdentifier": "disk0s9"], ["ParentWholeDisk": "disk1"],
+        ["Content": "Apple_APFS_Recovery"], ["DiskUUID": F.id(98)],
+        ["PartitionMapPartitionOffset": model.partitions[2].offset],
+        ["Size": esp.size - 4096],
+      ] {
+        let fake = FakeDiskutil(model)
+        fake.override["info -plist disk0s4"] = change
+        let disk = fake.makeOperator()
+        XCTAssertThrowsError(try disk.snapshot())
+        XCTAssertThrowsError(try disk.erasePartition(esp, disk: model.disk))
+        XCTAssertFalse(fake.log.contains { $0.first == "eraseVolume" })
+      }
+    }
+
+    func testCancellationDuringIdentityLookupStopsBeforeMutation() async throws {
+      let task = Task {
+        let model = F.alarm()
+        let fake = FakeDiskutil(model)
+        var disk = fake.makeOperator()
+        let command = disk.commands
+        disk.commands = { arguments in
+          let result = try command(arguments)
+          if arguments.first == "info" { withUnsafeCurrentTask { $0?.cancel() } }
+          return result
+        }
+        do {
+          try disk.erasePartition(model.partitions[3], disk: model.disk)
+          XCTFail("Cancelled removal continued")
+        } catch is CancellationError {}
+        XCTAssertEqual(fake.log, [["info", "-plist", "disk0s4"]])
+      }
+      try await task.value
+    }
+
     func testMutationsUseTheValidatedBSDIdentifierOnlyAfterProvingIdentity() throws {
       let model = F.alarm()
       let fake = FakeDiskutil(model)
@@ -433,10 +471,78 @@
       }
     }
 
-    func testVolumeInTwoGroupsIsRejected() {
-      let fake = FakeDiskutil(F.alarm())
-      fake.duplicateGroupMembership = true
+    /// A container next to the running macOS that can't be read is left out.
+    /// Its partition stays in the layout, so its space is never taken for
+    /// free, and Erase refuses it.
+    func testUnreadableContainerNextToMacOSIsLeftOutButItsPartitionStays() throws {
+      let model = F.alarm()
+      let stub = try XCTUnwrap(
+        model.containers.first {
+          $0.uuid != model.macOSContainerUUID && $0.volumes.contains { $0.roles == ["System"] }
+        })
+      let changes: [(FakeDiskutil) -> Void] = [
+        { $0.duplicateGroupMembership = true },
+        { $0.volumesWithoutRoles = [stub.uuid] },
+      ]
+      for change in changes {
+        let fake = FakeDiskutil(model)
+        change(fake)
+        let snapshot = try fake.makeOperator().snapshot()
+        XCTAssertEqual(snapshot.partitions, model.partitions.sorted { $0.offset < $1.offset })
+        XCTAssertFalse(snapshot.containers.contains { $0.uuid == stub.uuid })
+        XCTAssertTrue(snapshot.containers.contains { $0.uuid == model.macOSContainerUUID })
+        XCTAssertThrowsError(try RemovalLayout.recognize(snapshot))
+        let part = try XCTUnwrap(snapshot.partitions.first { $0.uuid == stub.storeUUID })
+        XCTAssertNotNil(
+          NativePartitionErase.refusal(
+            members: [part], disk: NativeCollectedDisk(snapshot: snapshot, containers: [])))
+      }
+    }
+
+    func testUnreadableRunningMacOSStillRefuses() {
+      let model = F.alarm()
+      let fake = FakeDiskutil(model)
+      fake.volumesWithoutRoles = [model.macOSContainerUUID]
       XCTAssertThrowsError(try fake.makeOperator().snapshot())
+    }
+
+    /// Each refusal says which check it was and on which partition, never a
+    /// volume's name: a photo of the page has to be enough to find the cause.
+    func testUnreadableLayoutNamesTheCheckAndThePartition() {
+      func refusal(_ change: (FakeDiskutil) -> Void) -> String {
+        let fake = FakeDiskutil(F.converged())
+        change(fake)
+        do {
+          _ = try fake.makeOperator().snapshot()
+          return "accepted"
+        } catch { return (error as? RemovalFailure)?.message ?? "\(error)" }
+      }
+      func says(_ text: String) -> String {
+        "Couldn’t verify the macOS disk layout (\(text))."
+      }
+      XCTAssertEqual(
+        refusal { $0.override["info -plist /"] = ["Internal": false] },
+        says("D01: macOS doesn’t report its startup volume as internal"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0"] = ["VirtualOrPhysical": "Virtual"] },
+        says("D08: VirtualOrPhysical of disk0 is Virtual, not Physical"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0s2"] = ["Size": 4096] },
+        says(
+          "D11: Size of disk0s2 is 4096, not "
+            + "\(F.converged().partitions.first { $0.identifier == "disk0s2" }!.size)"))
+      XCTAssertEqual(
+        refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
+        says("D23: disk0s2 has no DiskUUID"))
+      XCTAssertEqual(
+        refusal {
+          $0.override["info -plist disk0s2"] = [
+            "DiskUUID": "0B000000-0000-4000-8000-000000000001"
+          ]
+        },
+        says(
+          "D11: DiskUUID of disk0s2 is 0B000000…, not "
+            + "\(F.converged().partitions.first { $0.identifier == "disk0s2" }!.uuid.prefix(8))…"))
     }
 
     // MARK: Safe file access
@@ -535,6 +641,8 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
+    /// Containers whose volumes `diskutil` lists without their roles.
+    var volumesWithoutRoles = Set<String>()
     var nvram: String
     var bless: String? = "/dev/disk3s1\n"
     var rootGroup: String? = RemovalFixtures.macGroup
@@ -644,6 +752,7 @@
         return root
       case "info -plist \(model.disk)":
         return [
+          "DeviceIdentifier": model.disk,
           "Internal": true, "WholeDisk": true, "VirtualOrPhysical": "Physical",
           "Content": "GUID_partition_scheme", "DeviceTreePath": model.devicePath,
           "Size": model.diskSize,
@@ -653,7 +762,13 @@
           "AllDisksAndPartitions": [
             [
               "DeviceIdentifier": model.disk, "Content": "GUID_partition_scheme",
-              "Partitions": model.partitions.map { ["DeviceIdentifier": $0.identifier] },
+              "Size": model.diskSize,
+              "Partitions": model.partitions.map { part -> [String: Any] in
+                [
+                  "DeviceIdentifier": part.identifier, "Content": part.type,
+                  "Size": part.size, "DiskUUID": part.uuid,
+                ]
+              },
             ]
           ]
         ]
@@ -664,11 +779,13 @@
             return [
               "ContainerReference": reference(container), "APFSContainerUUID": container.uuid,
               "PhysicalStores": [["DeviceIdentifier": store.identifier]],
-              "Volumes": container.volumes.map {
-                [
-                  "APFSVolumeUUID": $0.uuid, "Name": $0.name, "Roles": $0.roles,
-                  "DeviceIdentifier": $0.identifier,
+              "Volumes": container.volumes.map { volume -> [String: Any] in
+                var listed: [String: Any] = [
+                  "APFSVolumeUUID": volume.uuid, "Name": volume.name, "Roles": volume.roles,
+                  "DeviceIdentifier": volume.identifier,
                 ]
+                if volumesWithoutRoles.contains(container.uuid) { listed["Roles"] = nil }
+                return listed
               },
             ]
           }

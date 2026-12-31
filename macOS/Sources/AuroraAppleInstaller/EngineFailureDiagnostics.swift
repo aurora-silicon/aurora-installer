@@ -56,6 +56,10 @@
     /// -69606: A problem occurred while resizing APFS Container structures).
     /// Older apps show this as unclassified.
     case apfsResizeFailed = 15
+    /// The disk still holds partitions of an earlier installation of the
+    /// same release, with the filesystem IDs this one would get. The summary
+    /// names them. Older apps show this as unclassified.
+    case earlierInstallationPresent = 16
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."
@@ -207,9 +211,12 @@
       // A credential-named key followed by `=` or `:` loses everything after
       // the separator to the end of the line, so multiword values
       // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
+      // Preserve bputil's "failed to set credential: <reason>" error prefix so
+      // diagnostics keep the rejection reason; exact secrets are already
+      // removed above and any later key=value on the line still matches.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+          #"(?im)\b(?!(?<=bputil: failed to set )credential:)([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
@@ -462,12 +469,13 @@
       _ timing: InstallerTimingRecorder, outcome: String, in workingDirectory: URL,
       now: Date = Date()
     ) -> URL? {
-      write(
+      let summaryLine = timing.phaseSummaryLine().map { "summary: \($0)\n" } ?? ""
+      return write(
         """
         Aurora installer timing
         time: \(timestamp(now))
         outcome: \(outcome)
-        \(timing.summary)
+        \(summaryLine)\(timing.summary)
         """, prefix: timingPrefix, in: workingDirectory, now: now)
     }
 

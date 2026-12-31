@@ -249,6 +249,83 @@
         ).validate())
     }
 
+    func testLargeUKISucceedsThroughBothNewAndReplaceWritersAndRefusalPerformsZeroWrites()
+      async throws
+    {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-writers-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let store = try NativeESPFileStore(
+        root: root, volumeDevice: "fixture", namespace: "uki-writers-test",
+        verifyMount: { _, _, _ in }, admitFilesystem: { _ in })
+
+      let size = (64 << 20) + 1
+      var firstPayload = Data(count: size)
+      firstPayload[0] = 0x11
+      firstPayload[size - 1] = 0x22
+      var secondPayload = Data(count: size)
+      secondPayload[0] = 0x33
+      secondPayload[size - 1] = 0x44
+
+      for path in [
+        "Aurora/limine/linux-aurora/linux.efi",
+        "EFI/Linux/omarchy_linux-aurora.efi",
+      ] {
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
+        let installed = try await store.data(firstPayload, at: path, maximum: limit)
+        XCTAssertEqual(installed.bytes, size, path)
+        XCTAssertEqual(try store.identity(path, maximum: limit), installed, path)
+
+        let receipt = try await store.replaceData(secondPayload, replacing: installed, at: path)
+        XCTAssertEqual(receipt.previous, installed, path)
+        XCTAssertEqual(receipt.installed.bytes, size, path)
+        XCTAssertEqual(try store.identity(path, maximum: limit), receipt.installed, path)
+        XCTAssertEqual(try store.identity(receipt.backupPath, maximum: limit), installed, path)
+      }
+
+      // Refusal on a non-UKI path (> 64 MiB) or install.conf (> 65_536) performs zero writes.
+      let refusalRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-refusal-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: refusalRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: refusalRoot) }
+      let refusalStore = try NativeESPFileStore(
+        root: refusalRoot, volumeDevice: "fixture", namespace: "uki-refusal-test",
+        verifyMount: { _, _, _ in }, admitFilesystem: { _ in })
+
+      let nonUKI = "EFI/BOOT/BOOTAA64.EFI"
+      let nonUKILimit = NativeESPPayloadPlan.maximumBytes(forESPPath: nonUKI)
+      do {
+        _ = try await refusalStore.data(firstPayload, at: nonUKI, maximum: nonUKILimit)
+        XCTFail("Oversized non-UKI write must be refused")
+      } catch {}
+      XCTAssertTrue(
+        try FileManager.default.contentsOfDirectory(atPath: refusalRoot.path).isEmpty,
+        "Refused new write must leave zero files on disk")
+
+      // Refused replacement leaves existing file untouched with zero backup or staged files.
+      let original = Data([0xAA, 0xBB, 0xCC])
+      let previous = try await refusalStore.data(original, at: nonUKI, maximum: nonUKILimit)
+      do {
+        _ = try await refusalStore.replaceData(firstPayload, replacing: previous, at: nonUKI)
+        XCTFail("Oversized non-UKI replacement must be refused")
+      } catch {}
+      XCTAssertEqual(try refusalStore.identity(nonUKI, maximum: nonUKILimit), previous)
+      let names = refusalStore.replacementPaths(nonUKI)
+      XCTAssertTrue(try refusalStore.tree.isAbsent(names.staged))
+      XCTAssertTrue(try refusalStore.tree.isAbsent(names.backup))
+
+      // Oversized install.conf (> 65_536) is refused with zero writes.
+      let oversizedConf = Data(repeating: 0x41, count: 65_537)
+      do {
+        _ = try await refusalStore.data(
+          oversizedConf, at: InstallConf.relativePath, maximum: 65_536)
+        XCTFail("Oversized install.conf must be refused")
+      } catch {}
+      XCTAssertTrue(try refusalStore.tree.isAbsent(InstallConf.relativePath))
+    }
+
     func testLegacyBootDoesNotWidenModernQualificationOrReplaceItsSelection() async throws {
       let modern = try await Self.plan()
       XCTAssertFalse(modern.usesLegacyStage1)
@@ -538,6 +615,39 @@
       XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(custom))
     }
 
+    func testAnInstallationWithItsOwnIDsHandsThemToTheFirstBoot() async throws {
+      let fixture = try await Fixture(installIDs: true)
+      try await fixture.prepare()
+      let parts = try JSONDecoder().decode(
+        NativeOSPartitionsExecution.Receipt.self,
+        from: Data(
+          contentsOf: URL(
+            fileURLWithPath: fixture.images.base.journal.path + ".native-os-partitions.evidence")))
+      let image = try XCTUnwrap(parts.layout.installIDs)
+      let own = NativeInstallIDs(
+        stubUUID: parts.stubUUID, planDigest: fixture.images.base.approved.planDigest)
+      let expected = try own.document(
+        image: image, bootPartitionUUID: parts.partitions[1].uuid,
+        rootPartitionUUID: parts.partitions[2].uuid)
+      XCTAssertEqual(
+        try Data(contentsOf: fixture.esp.appendingPathComponent(NativeInstallIDs.path)), expected)
+      let before = try Data(contentsOf: fixture.receipt)
+      let receipt = try JSONDecoder().decode(NativeESPFilesExecution.Receipt.self, from: before)
+      let entry = try XCTUnwrap(receipt.files.first { $0.path == NativeInstallIDs.path })
+      XCTAssertEqual(entry.member, NativeInstallIDs.member)
+      XCTAssertEqual(entry.identity.sha256, NativeStubFileStore.hash(expected))
+      XCTAssertEqual(receipt.files.count, fixture.plan.entries.count + 1)
+      // A resumed run finds the same file and changes nothing.
+      try await fixture.prepare()
+      XCTAssertEqual(try Data(contentsOf: fixture.receipt), before)
+
+      let plain = try await Fixture()
+      try await plain.prepare()
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: plain.esp.appendingPathComponent(NativeInstallIDs.path).path))
+    }
+
     func testCustomStage2RefusesConfinedImageLargerThanExecuteWindowSlot() async throws {
       var confinedPlan = try await Self.plan(deviceIdentifier: "apple,j700")
       confinedPlan.executeWindow = true
@@ -569,9 +679,10 @@
       init(
         deviceIdentifier: String = "apple,j700", machO: Bool = false,
         machOSource: ((Data) -> Data)? = nil, secureStage1StandIn: Bool = false,
-        customStage1: Data? = nil, customStage2: Data? = nil
+        customStage1: Data? = nil, customStage2: Data? = nil, installIDs: Bool = false
       ) async throws {
-        let images = try await NativePayloadImageTests.Fixture(deviceIdentifier: deviceIdentifier)
+        let images = try await NativePayloadImageTests.Fixture(
+          deviceIdentifier: deviceIdentifier, installIDs: installIDs)
         self.images = images
         try await images.prepare()
         var plan = try await NativeESPFileTests.plan(deviceIdentifier: deviceIdentifier)

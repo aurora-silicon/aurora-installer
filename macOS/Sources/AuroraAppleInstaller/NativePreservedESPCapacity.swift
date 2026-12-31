@@ -46,8 +46,18 @@
       var required: UInt64 = 0
       for file in files {
         let components = file.path.split(separator: "/").map(String.init)
-        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: file.path)
-        if try volume.read(components, limit: limit) == file.bytes { continue }
+        let limit =
+          file.path == InstallConf.relativePath
+          ? 65_536 : NativeESPPayloadPlan.maximumBytes(forESPPath: file.path)
+        guard !file.bytes.isEmpty, file.bytes.count <= limit else {
+          throw NativeHandoffValidationError.unsafePath
+        }
+        if let existing = try volume.read(components, limit: limit) {
+          if existing == file.bytes { continue }
+          guard !existing.isEmpty else {
+            throw NativeHandoffValidationError.unsafePath
+          }
+        }
         required += (UInt64(file.bytes.count) + unit - 1) / unit * unit + unit
       }
       return required

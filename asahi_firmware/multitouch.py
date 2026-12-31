@@ -1,33 +1,77 @@
 # SPDX-License-Identifier: MIT
 import xml.etree.ElementTree as ET
 import plistlib, base64, struct, os, logging
-from .img4 import img4p_extract
+from xml.parsers.expat import ExpatError
+from .img4 import IM4PError, img4p_extract
 from .core import FWFile
 
 log = logging.getLogger("asahi_firmware.multitouch")
 
+MAX_PLIST_XML = 16 << 20
+MAX_EXPANDED_PLIST_XML = 64 << 20
+MAX_PLIST_NODES = 100000
+MAX_PLIST_DEPTH = 64
+
+
 def load_plist_xml(d):
-    root = ET.fromstring(d.decode("ascii"))
+    if len(d) > MAX_PLIST_XML or not d.isascii() or b"<!ENTITY" in d:
+        raise IM4PError("Invalid multitouch firmware property list")
+    try:
+        root = ET.fromstring(d)
+    except ET.ParseError as e:
+        raise IM4PError("Malformed multitouch firmware property list") from e
 
     idmap = {}
-    def unmunge(el, idmap):
-        if "ID" in el.attrib:
-            idmap[el.attrib["ID"]] = el
-        if "IDREF" in el.attrib:
-            return idmap[el.attrib["IDREF"]]
+    claimed = set()
+
+    def unmunge(el, depth=0):
+        if depth > MAX_PLIST_DEPTH:
+            raise IM4PError("Multitouch firmware property list is too deep")
+        ident = el.get("ID")
+        if ident is not None:
+            if ident in claimed:
+                raise IM4PError("Duplicate multitouch firmware property identifier")
+            claimed.add(ident)
+        ref = el.get("IDREF")
+        if ref is not None:
+            # Only earlier, fully resolved values can be referenced. Using
+            # the original element loses nested IDREF payloads.
+            target = idmap.get(ref)
+            if target is None or target[0].tag != el.tag or len(el):
+                raise IM4PError("Invalid multitouch firmware property reference")
+            result = target
         else:
-            el2 = ET.Element(el.tag)
-            el2.text = el.text
-            el2.tag = el.tag
-            el2.attrib = el.attrib
+            resolved = ET.Element(el.tag)
+            resolved.text = el.text
+            text = el.text or ""
+            size = (2 * len(el.tag.encode()) + 5 + len(text.encode())
+                    + 4 * text.count("&") + 3 * (text.count("<") + text.count(">")))
+            nodes, height = 1, 1
             for child in el:
-                el2.append(unmunge(child, idmap))
+                item, child_size, child_nodes, child_height = unmunge(child, depth + 1)
+                resolved.append(item)
+                size += child_size
+                nodes += child_nodes
+                height = max(height, child_height + 1)
+                if size > MAX_EXPANDED_PLIST_XML or nodes > MAX_PLIST_NODES:
+                    raise IM4PError("Multitouch firmware property references exceed their budget")
+            result = resolved, size, nodes, height
+        _, size, nodes, height = result
+        if size > MAX_EXPANDED_PLIST_XML or nodes > MAX_PLIST_NODES or depth + height > MAX_PLIST_DEPTH:
+            raise IM4PError("Multitouch firmware property references exceed their budget")
+        if ident is not None:
+            idmap[ident] = result
+        return result
 
-            return el2
+    # Count repeated subtrees before materializing the expanded XML. Parsing
+    # the result produces independent containers for the trackpad converter.
+    resolved, _, _, _ = unmunge(root)
     pl = ET.Element("plist")
-    pl.append(unmunge(root, idmap))
-
-    return plistlib.loads(ET.tostring(pl))
+    pl.append(resolved)
+    try:
+        return plistlib.loads(ET.tostring(pl, encoding="utf-8"))
+    except (ValueError, ExpatError) as e:
+        raise IM4PError("Malformed multitouch firmware property list") from e
 
 LOAD_COMMAND_INIT_PAYLOAD = 0
 LOAD_COMMAND_SEND_BLOB = 1

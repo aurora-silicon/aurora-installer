@@ -33,7 +33,7 @@ final class InstallationSelectionTests: XCTestCase {
   }
 
   func testEachLinuxDesktopHasItsOwnProfile() {
-    let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1"
+    let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0"
     let distributions: [AuroraDistribution] = [.fedora, .arch, .nixos, .debian, .ubuntu]
     XCTAssertEqual(
       AuroraDistribution.installable,
@@ -92,7 +92,7 @@ final class InstallationSelectionTests: XCTestCase {
     XCTAssertEqual(selection.desktop, .hyprland)
     XCTAssertEqual(selection.profileID, "omarchy-hyprland")
     XCTAssertEqual(AuroraDistribution.omarchy.availableDesktops, [.hyprland])
-    if ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1" {
+    if ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" {
       try selection.requireMatchingProfile("omarchy-hyprland")
     } else {
       XCTAssertThrowsError(try selection.requireMatchingProfile("omarchy-hyprland"))

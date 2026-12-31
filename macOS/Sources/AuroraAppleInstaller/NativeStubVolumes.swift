@@ -83,7 +83,8 @@
         admit: (RemovalContainer, RemovalContainer) throws -> Void
       ) throws {
         try Task.checkCancellation()
-        let fresh = try platform.snapshot()
+        // Read from diskutil: the volume change is made from this layout.
+        let fresh = try DiskLayoutCache.fresh { try platform.snapshot() }
         let before = try container(fresh)
         let previous = try container(current)
         let kept = before.volumes.filter { item in
@@ -97,6 +98,7 @@
         else { throw NativeAPFSError.changedLayout }
         try platform.verifyPartition(target, current.disk)
         let arguments = try buildArguments(before)
+        try Task.checkCancellation()
         var commandError: (any Error)?
         do { try platform.command(arguments) } catch { commandError = error }
         let after = try platform.snapshot()
@@ -105,7 +107,9 @@
         outside.containers.removeAll { $0.uuid == initial.uuid }
         var expected = current
         expected.containers.removeAll { $0.uuid == initial.uuid }
-        guard outside == expected else { throw NativeAPFSError.changedLayout }
+        guard
+          NativeUpdateVolumeAdmission.matches(outside, recorded: expected, stubStoreUUID: nil)
+        else { throw NativeAPFSError.changedLayout }
         // diskutil can fail at mounting after successfully creating a volume.
         // Admit only the exact requested graph change; never replay a command.
         let admitted = Self.strippingLateUpdate(observed, comparedTo: before)

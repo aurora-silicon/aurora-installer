@@ -110,7 +110,7 @@
           guard try store.tree.isAbsent(store.replacementPaths(entry.path).backup) else {
             throw NativeHandoffValidationError.changedContent
           }
-          guard try await store.data(bytes, at: entry.path) == installed else {
+          guard try await store.data(bytes, at: entry.path, maximum: limit) == installed else {
             throw NativeStubFileError.changedFile
           }
           backup = nil
@@ -137,6 +137,9 @@
       let path = InstallConf.relativePath
       let member = "owner-install-conf"
       let bytes = configuration.serializedData
+      guard !bytes.isEmpty, bytes.count <= 65_536 else {
+        throw NativeHandoffValidationError.unsafePath
+      }
       let installed = NativeStubFileIdentity(
         bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
       let baseline: NativePreservedESPBaseline
@@ -182,7 +185,7 @@
         backup = nil
       } else {
         guard try store.tree.isAbsent(store.replacementPaths(path).backup),
-          try await store.data(bytes, at: path) == installed
+          try await store.data(bytes, at: path, maximum: 65_536) == installed
         else { throw NativeHandoffValidationError.changedContent }
         backup = nil
       }

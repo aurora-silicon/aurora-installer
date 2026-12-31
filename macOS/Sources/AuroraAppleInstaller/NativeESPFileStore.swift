@@ -145,7 +145,7 @@
         bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
       guard installed != previous else { throw NativeHandoffValidationError.invalidTarget }
       let names = replacementPaths(path)
-      guard try await data(bytes, at: names.staged) == installed else {
+      guard try await data(bytes, at: names.staged, maximum: limit) == installed else {
         throw NativeStubFileError.changedFile
       }
       let (parent, leaf) = try tree.writableParent(path)
