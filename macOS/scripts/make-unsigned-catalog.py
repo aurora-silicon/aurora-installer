@@ -118,8 +118,8 @@ def discover_parts(payload: Path) -> list[Path]:
     return parts
 
 
-def part_records(payload: Path, parts: list[Path], base_url: str) -> list[dict]:
-    """Digest every part, proving they concatenate back into the payload."""
+def part_records(payload: Path, parts: list[Path], base_url: str) -> tuple[list[dict], str]:
+    """Return part records and the independently verified whole-payload digest."""
     if len(parts) == 1:
         raise SystemExit(
             f"a split payload needs at least two parts: found {parts[0].name}"
@@ -165,7 +165,7 @@ def part_records(payload: Path, parts: list[Path], base_url: str) -> list[dict]:
             f"parts hash to sha256:{whole.hexdigest()}, payload is "
             f"sha256:{payload_digest}"
         )
-    return records
+    return records, payload_digest
 
 
 def parse_version(value: str) -> tuple[int, int, int]:
@@ -401,7 +401,9 @@ def model_group(inputs: dict, group: dict, assets: Path, base_url: str) -> tuple
     payload_artifact = artifact(payload, base_url)
     parts = discover_parts(payload)
     if parts:
-        payload_artifact["parts"] = part_records(payload, parts, base_url)
+        payload_artifact["parts"], payload_digest = part_records(payload, parts, base_url)
+    else:
+        payload_digest = digest(payload)
     shared = {
         "status": "enabled",
         "asahiInstallerTag": inputs["asahi_installer_tag"],
@@ -409,7 +411,7 @@ def model_group(inputs: dict, group: dict, assets: Path, base_url: str) -> tuple
         "asahiInstallerDataRevision": inputs["asahi_installer_data_revision"],
         "downstreamRevision": inputs["downstream_revision"],
         "metadataDigest": f"sha256:{digest(metadata)}",
-        "payloadDigest": f"sha256:{digest(payload)}",
+        "payloadDigest": f"sha256:{payload_digest}",
         "evidenceRevision": inputs["evidence_revision"],
         "metadataArtifact": artifact(metadata, base_url),
         "payloadArtifact": payload_artifact,
