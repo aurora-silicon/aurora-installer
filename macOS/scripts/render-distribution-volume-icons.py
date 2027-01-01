@@ -97,7 +97,8 @@ def square(logo, size):
         (max(1, round(logo.width * scale)), max(1, round(logo.height * scale))),
         Image.LANCZOS)
     canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
-    canvas.paste(fitted, ((size - fitted.width) // 2, (size - fitted.height) // 2), fitted)
+    # The canvas is transparent: copy the straight RGBA pixels unchanged.
+    canvas.paste(fitted, ((size - fitted.width) // 2, (size - fitted.height) // 2))
     return canvas
 
 

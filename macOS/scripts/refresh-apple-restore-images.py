@@ -14,9 +14,12 @@ Review the diff before committing it, as for any change to a source list.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,10 +75,27 @@ def render(images):
 
 
 def write(images, target=TARGET):
+    # Preserve the old behavior for a symlink to the existing source file.
+    target = target.resolve(strict=True)
     text = target.read_text()
     start = text.index(BEGIN) + len(BEGIN)
     end = text.index(END, start)
-    target.write_text(text[:start] + render(images) + text[end:])
+    updated = text[:start] + render(images) + text[end:]
+    mode = stat.S_IMODE(target.stat().st_mode)
+    # A short write or an interruption must not truncate the existing index.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=target.parent,
+                                         prefix='.' + target.name + '.', delete=False) as output:
+            temporary = Path(output.name)
+            output.write(updated)
+            output.flush()
+            os.fchmod(output.fileno(), mode)
+            os.fsync(output.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv):

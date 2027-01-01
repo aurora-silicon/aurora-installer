@@ -1,10 +1,12 @@
 """The embedded list of Apple's public restore images for Custom stubs."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 INDEX = ROOT / 'Sources/AuroraFirmware/AppleRestoreImageIndex.swift'
@@ -106,15 +108,57 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.script.collect(devices, lambda identifier: firmwares[identifier])
 
+    def test_failed_output_preserves_original_index_and_removes_temporary_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'Index.swift'
+            original = 'head\n  static let source = #"""\n    old\n    """#\ntail\n'
+            target.write_text(original)
+            target.chmod(0o640)
+            real_open = io.open
+
+            class ShortWrite:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self.stream.__exit__(*args)
+
+                def write(self, value):
+                    self.stream.write(value[:4])
+                    self.stream.flush()
+                    raise OSError("synthetic short write")
+
+            def failing_open(*args, **kwargs):
+                stream = real_open(*args, **kwargs)
+                mode = args[1] if len(args) > 1 else kwargs.get('mode', 'r')
+                return ShortWrite(stream) if 'w' in mode else stream
+
+            with mock.patch.object(io, 'open', side_effect=failing_open):
+                with self.assertRaisesRegex(OSError, "synthetic short write"):
+                    self.script.write([], target)
+            self.assertEqual(target.read_text(), original)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(list(Path(folder).iterdir()), [target])
+
     def test_write_replaces_only_the_list(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / 'Index.swift'
             target.write_text('head\n  static let source = #"""\n    old\n    """#\ntail\n')
+            target.chmod(0o640)
             self.script.write([{'version': '15.1', 'build': '24B2083', 'released': '2024-10-31',
                                 'url': 'https://updates.cdn-apple.com/a.ipsw', 'boards': ['j616sap']}], target)
             text = target.read_text()
             self.assertTrue(text.startswith('head\n  static let source = #"""\n    {"schema":1,"images":[\n    {'))
             self.assertTrue(text.endswith('\n    ]}\n    """#\ntail\n'))
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(list(Path(folder).iterdir()), [target])
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import struct, os, logging
-from .img4 import img4p_extract
+from .img4 import IM4PError, img4p_extract
 from .core import FWFile
 from .asmedia import extract_asmedia
 from . import prores
@@ -15,20 +15,27 @@ class KernelFWCollection(object):
 
     def load(self, source_path):
         if os.path.isdir(source_path):
-            for fname in os.listdir(source_path):
-                if fname.startswith("kernelcache"):
-                    kern_path = os.path.join(source_path, fname)
-                    break
-            else:
-                raise Exception("Could not find kernelcache")
+            candidates = [name for name in os.listdir(source_path)
+                          if name.startswith("kernelcache")]
+            if not candidates:
+                raise IM4PError("Could not find kernelcache")
+            if len(candidates) != 1:
+                # Like the native source plan, require an unambiguous kernel.
+                # Directory iteration order does not identify this Mac's image.
+                raise IM4PError("Multiple kernelcache files; supply exactly one")
+            kern_path = os.path.join(source_path, candidates[0])
         else:
             kern_path = source_path
+        if not os.path.isfile(kern_path):
+            raise IM4PError("Kernelcache is not a regular file")
 
         log.info(f"Extracting firmware from kernel at {kern_path}")
 
         with open(kern_path, "rb") as fd:
             im4p = fd.read()
         name, kernel = img4p_extract(im4p)
+        if name != "krnl":
+            raise IM4PError("Unexpected kernelcache IM4P type")
 
         for fwf in extract_asmedia(kernel):
             self.fwfiles.append((fwf.name, fwf))

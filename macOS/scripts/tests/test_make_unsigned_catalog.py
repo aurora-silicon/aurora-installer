@@ -344,6 +344,24 @@ class CatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertTrue(all(m["status"] == "enabled" for m in catalog["models"]))
 
+    def test_channel_check_rejects_duplicate_enabled_board(self) -> None:
+        catalog = {"models": [
+            {"deviceIdentifier": identifier, "status": "enabled"}
+            for identifier in self.inputs["device_identifiers"]
+        ]}
+        path = self.directory / "catalog.json"
+        check_cmd = [sys.executable, str(SCRIPT.with_name("supported_models.py")),
+                     "check-catalog", str(path)]
+        path.write_text(json.dumps(catalog))
+        valid = subprocess.run(check_cmd, capture_output=True, text=True)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        duplicate = dict(catalog["models"][0])
+        catalog["models"].append(duplicate)
+        path.write_text(json.dumps(catalog))
+        result = subprocess.run(check_cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"{duplicate['deviceIdentifier']} is enabled more than once", result.stderr)
+
     def test_an_uppercase_evidence_revision_is_rejected(self) -> None:
         document = json.loads(json.dumps(self.inputs))
         document["evidence_revision"] = "4.0.2-MAC.1"

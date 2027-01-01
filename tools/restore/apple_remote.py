@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.client
 import io
 import plistlib
+import re
 import struct
 import time
 import urllib.error
@@ -113,19 +114,45 @@ class HTTPFile(_Reader):
         return self._retry(lambda: self.opener.open(req, timeout=60))
 
     def _fetch(self, start, end):
+        if not 0 <= start < end <= self.size:
+            raise RemoteError(f"{self.url}: range outside the installer package")
+        want = end - start
         req = urllib.request.Request(
-            self.url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end - 1}"}
+            self.url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end - 1}",
+                               "Accept-Encoding": "identity"}
         )
 
         def read():
             with self.opener.open(req, timeout=60) as r:
                 if r.status != 206:
                     raise RemoteError(f"{self.url}: expected 206, got {r.status}")
-                return r.read()
+                cr = r.headers.get("Content-Range", "").strip(" \t")
+                match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", cr, re.ASCII | re.IGNORECASE)
+                try:
+                    span = tuple(int(field) for field in match.groups()) if match else None
+                except ValueError:
+                    span = None
+                if span != (start, end - 1, self.size):
+                    raise RemoteError(f"{self.url}: server did not return the requested range")
+                encoding = r.headers.get("Content-Encoding", "identity").strip(" \t").lower()
+                if encoding != "identity":
+                    raise RemoteError(f"{self.url}: encoded range response")
+                length = r.headers.get("Content-Length")
+                if length is not None:
+                    length = length.strip(" \t")
+                    if not re.fullmatch(r"[0-9]+", length, re.ASCII) or (length.lstrip("0") or "0") != str(want):
+                        raise RemoteError(f"{self.url}: Content-Length does not match the requested range")
+                # Never read a whole installer when a server supplies an
+                # oversized range. A bounded HTTP read can return short at
+                # EOF instead of raising IncompleteRead; retry it as before.
+                data = r.read(want + 1)
+                if len(data) < want:
+                    raise http.client.IncompleteRead(data, want - len(data))
+                if len(data) != want:
+                    raise RemoteError(f"{self.url}: range response exceeds the requested length")
+                return data
 
         data = self._retry(read)
-        if len(data) != end - start:
-            raise RemoteError(f"{self.url}: short range {len(data)} != {end - start}")
         self.requests += 1
         self.bytes_fetched += len(data)
         return data
