@@ -31,7 +31,8 @@ Linux never collects, stores, or transmits any macOS password:
    owner short name, owner UUID, volume group UUID, and Stage 1 digest are
    written — never any password or credential.
 3. In One True recoveryOS (1TR), `aurora-stage1-enrol.sh` verifies the target
-   volume group and displays one plain no-echo prompt:
+   volume group, which must come from `--esp-job` or `--group`, and displays
+   one plain no-echo prompt:
    `Password for <owner> to authorise the Aurora update: `.
    It passes the password strictly in memory over an anonymous pipe into
    `aurora-auth-pty.sh` for Apple's `bputil` and `kmutil`, retries on wrong
