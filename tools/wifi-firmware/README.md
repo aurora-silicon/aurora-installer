@@ -47,6 +47,8 @@ sudo aurora-wifi-firmware update    # put the restore image's firmware on the ES
 sudo aurora-wifi-firmware revert    # put the files from before the last change back
 ```
 
+The dry run and the retry check at boot count the space that removing leftover staging files and directories would free. They count whole FAT clusters, even for a one-byte file. Both leave the staging files in place until an update starts.
+
 After a `revert` the boot service leaves that build alone; `update`, or a
 new stub firmware version, brings the firmware back.
 

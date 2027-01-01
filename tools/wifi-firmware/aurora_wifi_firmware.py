@@ -1068,11 +1068,23 @@ def leftovers(esp):
     ) if os.path.lexists(p)]
 
 
+def allocated_size(path):
+    """Space removing an ESP staging file or directory would return."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return 0
+    # Linux reports st_blocks in 512-byte units, including the clusters
+    # occupied by the directory itself and the last partial file cluster.
+    size = info.st_blocks * 512
+    if stat.S_ISDIR(info.st_mode):
+        size += sum(allocated_size(child) for child in path.iterdir())
+    return size
+
+
 def free_space(esp):
     """Free bytes on the ESP, counting the space leftovers hold."""
     st = os.statvfs(esp)
-    return st.f_bavail * st.f_frsize + sum(
-        tree_size(p) for p in leftovers(esp) if not p.is_symlink())
+    return st.f_bavail * st.f_frsize + sum(allocated_size(p) for p in leftovers(esp))
 
 
 def require_space(esp, need):
