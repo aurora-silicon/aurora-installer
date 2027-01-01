@@ -946,6 +946,57 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((h["audit"] / "kmutil-1.json").exists())
 
+    def _refused_by_group_lookup(self, lookup, message):
+        """Run with the right --group while diskutil behaves like `lookup`."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            h = self._make_harness(tmp, expected_pass="secret", expected_user="alice")
+            cred = tmp / "cred"
+            cred.write_text("alice\nsecret\n")
+            cred.chmod(0o600)
+            (tmp / "bin" / "diskutil").write_text("#!/bin/sh\n" + lookup)
+            for extra in ([], ["--dry-run"]):
+                with self.subTest(extra=extra):
+                    r = subprocess.run(
+                        ["sh", str(ENROL_SCRIPT), "--owner", "alice", "--bputil", "-nc",
+                         "--volume", str(h["vol"]), "--object", str(h["stage1"]),
+                         "--group", VGID_J413,
+                         "--lab-autofill", "--cred", str(cred), *extra],
+                        env=h["env"], capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, timeout=30,
+                    )
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn(message, r.stderr)
+                    self.assertNotIn("configure-boot", r.stdout)
+                    # Neither Apple tool may have been asked to change anything.
+                    self.assertEqual(list(h["audit"].iterdir()), [])
+
+    def test_refuses_when_the_volume_group_lookup_fails(self):
+        # The group it printed before failing is the right one, and still no proof.
+        self._refused_by_group_lookup(
+            f"echo '   APFS Volume Group:         {VGID_J413}'\nexit 1\n",
+            "diskutil could not read",
+        )
+
+    def test_refuses_an_ambiguous_volume_group(self):
+        line = "echo '   APFS Volume Group:         {}'\n"
+        right = line.format(VGID_J413)
+        for name, second in (
+            ("another group", "11111111-2222-3333-4444-555555555555"),
+            ("the same group", VGID_J413),
+            ("an empty group", ""),
+        ):
+            with self.subTest(second=name):
+                self._refused_by_group_lookup(
+                    right + line.format(second), "exactly one APFS Volume Group")
+        for name, value in (
+            ("all zeros", "00000000-0000-0000-0000-000000000000"),
+            ("malformed", VGID_J413 + "0"),
+        ):
+            with self.subTest(only=name):
+                self._refused_by_group_lookup(
+                    line.format(value), "invalid APFS Volume Group")
+
     def test_compressed_job_refuses_a_raw_plan(self):
         import hashlib
         with tempfile.TemporaryDirectory() as td:

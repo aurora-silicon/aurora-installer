@@ -270,8 +270,22 @@ esac
 [ -d "$VOL" ] || die "target volume $VOL is not mounted"
 
 # Verify live APFS volume group matches expected volume group.
-LIVE_GROUP=$("$DISKUTIL_BIN" info "$VOL" 2>/dev/null | sed -n 's/^ *APFS Volume Group: *//p' | sed -n '1p' | tr 'a-f' 'A-F')
-[ -n "$LIVE_GROUP" ] || die "could not determine APFS Volume Group for $VOL"
+# diskutil runs on its own because a pipe would hide its failure.
+VOL_INFO=$("$DISKUTIL_BIN" info "$VOL" 2>/dev/null) ||
+  die "diskutil could not read $VOL. Nothing was changed."
+LIVE_GROUP=$(printf '%s\n' "$VOL_INFO" | awk '
+  /^[[:space:]]*APFS Volume Group:/ {
+    count++
+    sub(/^[[:space:]]*APFS Volume Group:[[:space:]]*/, "")
+    sub(/[[:space:]]+$/, "")
+    group = toupper($0)
+  }
+  END {
+    if (count != 1) exit 1
+    print group
+  }
+') || die "could not find exactly one APFS Volume Group for $VOL. Nothing was changed."
+validate_uuid "$LIVE_GROUP" || die "invalid APFS Volume Group for $VOL: $LIVE_GROUP. Nothing was changed."
 EXP_UP=$(printf '%s' "$EXPECTED_GROUP" | tr 'a-f' 'A-F')
 validate_uuid "$EXP_UP" || die "invalid volume group UUID: $EXPECTED_GROUP"
 if [ "$LIVE_GROUP" != "$EXP_UP" ]; then
