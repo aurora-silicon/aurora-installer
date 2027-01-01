@@ -224,7 +224,9 @@
         try RecoveryFileTransaction.flushDirectory(system)
         if try shouldRestoreLauncher(
           system: system, resumeAccount: resumeAccount,
-          authorized: { RecoveryAccountInstaller.canResumeAccount(system: system, target: target) })
+          authorized: {
+            try RecoveryAccountInstaller.canResumeAccount(system: system, target: target)
+          })
         {
           let saved = try RecoveryAccountInstaller.protectedRead(
             system.appendingPathComponent("IAPhysicalMedia-disabled.plist"), limit: 65536)
@@ -394,7 +396,7 @@
       partitions: () throws -> [String: Any] = RecoveryAccountHandoff.partitionList,
       liveTarget: (String, String) throws -> RecoveryAccountTarget =
         RecoveryAccountHandoff.liveTarget(group:esp:),
-      finished: (RecoveryAccountTarget) -> Bool = RecoveryAccountHandoff.recoveryFinished(_:)
+      finished: (RecoveryAccountTarget) throws -> Bool = RecoveryAccountHandoff.recoveryFinished(_:)
     ) throws -> CompletedRecoveryInstallation? {
       let directory = workingDirectory.appendingPathComponent(
         "execution-journals", isDirectory: true)
@@ -443,32 +445,42 @@
             try requireLivePartitions(evidence: evidence, listing: listing)
           } catch { continue }
           // Leave completed and deferred installs to the existing-install options.
-          if binding == nil, finished(current) { continue }
+          // An inconclusive owner check must not select a different installation.
+          if binding == nil, try finished(current) { continue }
           found.append(
             CompletedRecoveryInstallation(
               binding: file.deletingPathExtension().lastPathComponent, target: current,
               espUUID: identity.esp))
         }
       }
+      return try uniqueInstallation(found)
+    }
+
+    static func uniqueInstallation(_ found: [CompletedRecoveryInstallation]) throws
+      -> CompletedRecoveryInstallation?
+    {
       // Historical completed journals may name the same still-live target.
-      let identities = Set(found.map { $0.target.systemUUID + ":" + $0.espUUID })
-      guard identities.count <= 1 else {
+      guard let first = found.first else { return nil }
+      guard found.allSatisfy({ $0.target == first.target && $0.espUUID == first.espUUID }) else {
         throw AccountSetupFailure(
-          "Choose which completed installation should receive a recovery account.")
+          "More than one installation needs attention. Open Recovery for the installation you want to finish."
+        )
       }
-      return found.first
+      return first
     }
 
     /// An installed receipt can precede account finalization in paired Recovery.
-    static func recoveryFinished(_ target: RecoveryAccountTarget) -> Bool {
-      guard let info = try? AccountNativeCommand.disk(target.systemUUID),
-        (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
+    static func recoveryFinished(_ target: RecoveryAccountTarget) throws -> Bool {
+      let info = try AccountNativeCommand.disk(target.systemUUID)
+      guard (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
         let mount = info["MountPoint"] as? String, !mount.isEmpty
-      else { return false }
+      else { throw AccountSetupFailure("The mounted recovery volume changed.") }
       let system = URL(fileURLWithPath: mount, isDirectory: true)
-      return recoveryFinished(
+      return try recoveryFinished(
         system: system,
-        authorized: { RecoveryAccountInstaller.canResumeAccount(system: system, target: target) })
+        authorized: {
+          try RecoveryAccountInstaller.canResumeAccount(system: system, target: target)
+        })
     }
 
     static func launcherInactive(system: URL) -> Bool {
@@ -479,16 +491,17 @@
     }
 
     static func needsAccountResume(
-      receipt: [String: Any], authorized: () -> Bool
-    ) -> Bool {
-      return receipt["status"] as? String == "installed"
-        && receipt["recoveryAccountRequired"] as? Bool == true
-        && receipt["recoveryAccountDeferred"] as? Bool != true
-        && authorized()
+      receipt: [String: Any], authorized: () throws -> Bool
+    ) rethrows -> Bool {
+      guard receipt["status"] as? String == "installed",
+        receipt["recoveryAccountRequired"] as? Bool == true,
+        receipt["recoveryAccountDeferred"] as? Bool != true
+      else { return false }
+      return try authorized()
     }
 
     static func shouldRestoreLauncher(
-      system: URL, resumeAccount: Bool, authorized: () -> Bool,
+      system: URL, resumeAccount: Bool, authorized: () throws -> Bool,
       read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
     ) throws -> Bool {
       let receipt = system.appendingPathComponent("Aurora/Recovery/State/installation.json")
@@ -498,23 +511,23 @@
       if value?["recoveryAccountDeferred"] as? Bool == true { return true }
       guard resumeAccount, launcherInactive(system: system) else { return false }
       // A successful handoff permits shutdown. Roll back if authorization changed.
-      guard let value, needsAccountResume(receipt: value, authorized: authorized) else {
+      guard let value, try needsAccountResume(receipt: value, authorized: authorized) else {
         throw AccountSetupFailure("The Recovery account changed. Reopen this installer.")
       }
       return true
     }
 
     static func recoveryFinished(
-      system: URL, authorized: () -> Bool,
+      system: URL, authorized: () throws -> Bool,
       read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
-    ) -> Bool {
+    ) throws -> Bool {
       let state = system.appendingPathComponent("Aurora/Recovery/State")
       guard launcherInactive(system: system),
         let bytes = try? read(state.appendingPathComponent("installation.json"), 65536),
-        let receipt = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+        let receipt = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+        receipt["status"] as? String == "installed"
       else { return false }
-      return receipt["status"] as? String == "installed"
-        && !needsAccountResume(receipt: receipt, authorized: authorized)
+      return try !needsAccountResume(receipt: receipt, authorized: authorized)
     }
 
     static func partitionList() throws -> [String: Any] {

@@ -18,11 +18,13 @@ import Foundation
     // A command: redacted heading, output as detail lines (PTY snapshots
     // are cumulative and may end mid-line), and a failure with its tail.
     let command = CommandLog(
-      "/usr/bin/bputil", ["-nc", "-v", "GROUP", "--user", "owner"], secrets: ["hunter2"], log: log)
+      "/usr/bin/bputil", ["-nc", "-v", "GROUP", "--user", "fixture-user"],
+      secrets: ["hunter2", "fixture-user", "fixture-id"], log: log)
     command.output("first")
-    command.output("first output\r\n\u{1B}[31mpassword: hunter2\u{1B}[0m\nsecond ")
-    command.output("first output\r\n\u{1B}[31mpassword: hunter2\u{1B}[0m\nsecond ")
-    command.output("first output\r\n\u{1B}[31mpassword: hunter2\u{1B}[0m\nsecond half\nthird\n")
+    let prefix = "first output\r\n\u{1B}[31mpassword: hunter2\u{1B}[0m\nsecond "
+    command.output(prefix)
+    command.output(prefix + "fixture-")
+    command.output(prefix + "fixture-user\nthird fixture-id\n")
     command.finish(status: 2, reason: "Authorization failed: refused")
     log.append("Setup failed: bputil failed.", level: .error)
     spin(0.3)
@@ -30,11 +32,11 @@ import Foundation
     try require(
       entries.map(\.message) == [
         "Started #1: /usr/bin/bputil -nc -v GROUP --user [redacted]", "first output",
-        "password: [redacted]", "second half", "third",
+        "password: [redacted]", "second [redacted]", "third [redacted]",
         "Authorization failed: refused after "
           + entries[5].message.split(separator: " ")
           .suffix(3).joined(separator: " "),
-        "output: password: [redacted]", "output: second half", "output: third",
+        "output: password: [redacted]", "output: second [redacted]", "output: third [redacted]",
         "Setup failed: bputil failed.",
       ], "command lines: \(entries.map(\.message))")
     try require(

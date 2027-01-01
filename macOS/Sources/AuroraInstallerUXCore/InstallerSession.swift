@@ -1829,11 +1829,24 @@
     }
 
     public func finalizeRecoveryAccount(password: Data) async throws {
-      guard !isBusy, let ticket = recoveryAccount?.ticket else { return }
+      guard !isBusy, let original = recoveryAccount, let ticket = original.ticket,
+        !ticket.isEmpty, original.message == nil, let account = original.record,
+        account.target == original.target,
+        ["prepared", "awaiting-ownership", "finalized"].contains(account.phase)
+      else { throw AccountSetupFailure("Check the recovery user again.") }
+      try account.validate()
+      try RecoveryAccountInstaller.validatePassword(password)
       isBusy = true
       defer { isBusy = false }
-      recoveryAccount = try await environment.finalizeRecoveryAccount(
+      let reply = try await environment.finalizeRecoveryAccount(
         ticket: ticket, password: password)
+      guard recoveryAccount == original, reply.message == nil, reply.ticket == ticket,
+        reply.target == account.target, let result = reply.record,
+        result.target == account.target, result.username == account.username,
+        result.generatedUID == account.generatedUID, result.phase == "finalized"
+      else { throw AccountSetupFailure("Couldn’t confirm the recovery user. Check again.") }
+      try result.validate()
+      recoveryAccount = reply
     }
 
     public func openStartupDisk() -> Bool { environment.openStartupDisk() }

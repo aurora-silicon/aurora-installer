@@ -1,6 +1,6 @@
 /// The Recovery flow's steps, in order.
 enum Stage: Int, CaseIterable {
-  case welcome, installing, account, complete
+  case welcome, installing, account, complete, checking
 }
 
 /// What a step's primary button is waiting for. While it waits, the button is
@@ -38,6 +38,7 @@ struct RecoveryPrimaryAction: Equatable {
     var restartingWithoutAccount = false
     var restartingCompletedSetup = false
     var accountAlreadyStarted = false
+    var accountNeedsAuthorization = false
     var accountFormValid = false
     var offersAccount = false
   }
@@ -62,7 +63,7 @@ struct RecoveryPrimaryAction: Equatable {
       return RecoveryPrimaryAction(
         title: inputs.updatingStage1 ? "Update" : inputs.recoveryInterface ? "Restore" : "Continue",
         isEnabled: wait == nil, wait: wait)
-    case .installing:
+    case .installing, .checking:
       return nil
     case .account:
       return RecoveryPrimaryAction(
@@ -72,7 +73,7 @@ struct RecoveryPrimaryAction: Equatable {
       return RecoveryPrimaryAction(
         title: inputs.offersAccount
           ? (inputs.accountAlreadyStarted ? "Finish Recovery Account" : "Create Recovery Account")
-          : "Restart",
+          : (inputs.accountNeedsAuthorization ? "Open Startup Disk…" : "Restart"),
         isEnabled: wait == nil, wait: wait)
     }
   }

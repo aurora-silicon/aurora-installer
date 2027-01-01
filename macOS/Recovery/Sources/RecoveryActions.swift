@@ -179,7 +179,11 @@ enum RecoveryActions {
   @discardableResult static func run(
     _ path: String, _ args: [String], timeout: TimeInterval? = nil
   ) throws -> Data {
-    let logged = path != "/usr/sbin/nvram"
+    // These reports can identify the owner or device before we know which
+    // fields to redact. Keep them in memory only.
+    let logged =
+      path != "/usr/sbin/nvram" && !(path == "/usr/bin/bputil" && args.contains("-d"))
+      && !(path == "/usr/sbin/diskutil" && args.contains("-plist"))
     let log = logged ? CommandLog(path, args) : nil
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
@@ -333,7 +337,7 @@ enum RecoveryActions {
         else { throw RecoveryOwnerError.noOwner }
         return (info, users, snapshots)
       })
-    InstallerLog.shared.append("Authorizing owner: \(owner.username) (\(owner.uuid.uuidString))")
+    InstallerLog.shared.append("Resolved the volume owner for authorization.")
     return owner
   }
   static func recoveryOnly() throws {
@@ -441,7 +445,8 @@ enum RecoveryActions {
   private static func runAuthorized(
     _ executable: String, _ arguments: [String], owner: RecoveryOwner, password: String
   ) -> (status: Int32, output: String) {
-    let log = CommandLog(executable, arguments, secrets: [password])
+    let log = CommandLog(
+      executable, arguments, secrets: [password, owner.username, owner.uuid.uuidString])
     let buffer = AuthorizedOutputBuffer(log: log)
     let context = Unmanaged.passUnretained(buffer).toOpaque()
     let argv = ([executable] + arguments).map { strdup($0) } + [nil]
@@ -1104,7 +1109,15 @@ enum RecoveryActions {
     // Startup Disk can leave a matching APFS credential before ownership is
     // granted. Reconcile that proven credential before sending the user back.
     // With no credential yet, finalize leaves the prepared account unchanged.
-    return try RecoveryAccountInstaller.finalize(target, password: password)
+    let account = try RecoveryAccountInstaller.finalize(target, password: password)
+    if account.phase != "finalized" {
+      try RecoveryAccountRestart.resume(phase: account.phase, receipt: installed()) { updated in
+        try RecoveryFileTransaction.write(
+          JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys]),
+          to: receipt)
+      }
+    }
+    return account
   }
 
   /// `aura finish-recovery-account`: resumes the account record after account
@@ -1116,13 +1129,14 @@ enum RecoveryActions {
     _ = try installed()
     try RecoveryAccountFinish.perform(
       account: {
-        // recoveryAccount() runs the live APFS ownership check on a finalized
-        // record before it is reported as successful.
-        try recoveryAccount().map {
-          RecoveryAccountFinish.Record(username: $0.username, phase: $0.phase)
+        // Share the UI's live owner, journal and Preboot checks. An old
+        // finalized receipt alone must never suppress the password prompt.
+        try RecoveryAccountInstaller.setup(accountTarget()).map {
+          RecoveryAccountFinish.Record(
+            username: $0.username, phase: $0.unfinished ? "pending" : "finalized")
         }
       },
-      readPassword: { readSecret("Password for \($0): ") },
+      readPassword: { _ in readSecret("Recovery password: ") },
       resume: {
         let final = try createRecoveryAccount(username: $0, password: $1)
         return RecoveryAccountFinish.Record(username: final.username, phase: final.phase)

@@ -34,7 +34,7 @@ enum RecoveryAccountFinish {
       )
     }
     if record.phase == "finalized" {
-      report("Recovery account \(record.username) is already finalized.")
+      report("The recovery account is already finalized.")
       return
     }
     var password = try readPassword(record.username)
@@ -45,10 +45,10 @@ enum RecoveryAccountFinish {
     let final = try resume(record.username, password)
     if final.phase == "finalized" {
       report(
-        "Recovery account \(final.username) is finalized and ready to authorize startup security.")
+        "The recovery account is finalized and ready to authorize startup security.")
     } else {
       report(
-        "Recovery account \(final.username) is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
+        "The recovery account is still waiting for Startup Disk ownership. Authorize it in Startup Disk, then run this command again after that restart."
       )
     }
   }
