@@ -1,5 +1,6 @@
 """Offline CLI preflight for conformance matrix machine selection."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -78,6 +79,55 @@ class MachineProfileMatrixTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 with self.assertRaises(StopBeforeNetwork):
                     self.run_main(extra)
+
+    def test_esp_cache_is_specific_to_requested_machine_members(self):
+        # Exercise real main() and esp_archive() across machine selections of
+        # one synthetic payload, stopping at the first Stage 2 read in each run.
+        contents = {
+            "esp/aurora/stage1.bin": b"stage1",
+            "esp/m1n1/boot-jfixture1.bin": b"stage2-one",
+            "esp/m1n1/boot-jfixture2.bin": b"stage2-two",
+        }
+        remote = mock.Mock()
+        remote.members.return_value = {name: name for name in contents}
+        remote.extract.side_effect = contents.__getitem__
+        metadata = b"metadata"
+        model = {
+            "status": "enabled", "deviceIdentifier": "apple,jfixture1",
+            "payloadDigest": "sha256:" + "a" * 64,
+            "payloadArtifact": {"sourceURL": "https://example.invalid/payload.zip",
+                                "fileName": "payload.zip", "sizeBytes": 32},
+            "metadataArtifact": {"sourceURL": "https://example.invalid/metadata.json"},
+            "metadataDigest": "sha256:" + hashlib.sha256(metadata).hexdigest(),
+        }
+        self.machines.mkdir()
+        machine_path = self.machines / "one.json"
+
+        class ReadStage2(Exception):
+            pass
+
+        def run(board, expected):
+            machine_path.write_text(json.dumps({"name": "test", "device_identifier": "apple," + board}))
+            argv = [str(SCRIPT), "--dry-run", "unused", "--machines", str(self.machines),
+                    "--cache", str(self.cache), "--distributions", "fedora"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                    conformance, "installer_pins", return_value={"aura": "a", "aura_stage2": "a"}), mock.patch.object(
+                    conformance, "aura_labels", return_value=["test"]), mock.patch.object(
+                    conformance, "stage2_aura_labels", return_value=["test"]), mock.patch.object(
+                    conformance, "load_catalog", return_value=({"models": [model]}, True)), mock.patch.object(
+                    conformance, "fetch", return_value=metadata), mock.patch.object(
+                    conformance, "RemoteZip", return_value=remote), mock.patch.object(
+                    conformance, "stage2_contents", side_effect=ReadStage2) as stage2:
+                with self.assertRaises(ReadStage2):
+                    conformance.main()
+                stage2.assert_called_once_with(expected)
+
+        run("jfixture1", b"stage2-one")
+        run("jfixture2", b"stage2-two")
+        extracted = remote.extract.call_count
+        run("jfixture1", b"stage2-one")
+        self.assertEqual(remote.extract.call_count, extracted,
+                         "the same member selection should reuse its fixture")
 
     def test_nonempty_explicit_subset_may_continue(self):
         self.write_machine("one.json", "one")
