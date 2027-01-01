@@ -898,7 +898,7 @@ def kernel_facts(distro, sources, cache):
 
 
 def distro_parity(sources, cache):
-    """Which distributions pin an older kernel, aura or U-Boot than another."""
+    """Which distributions pin an older or divergent kernel, aura or U-Boot."""
     lagging = {}
     for key, label in (('kernel', 'kernel'), ('aura', 'aura'), ('u_boot', 'U-Boot')):
         commits = {d: s[key] for d, s in sources.items() if s and s[key]}
@@ -907,11 +907,16 @@ def distro_parity(sources, cache):
             for other, theirs in commits.items():
                 if theirs == commit:
                     continue
-                compare = json.loads(fetch('https://api.github.com/repos/aurora-silicon/%s/compare/%s...%s' % (
+                # Only compare metadata is needed; the commit list may be large.
+                compare = json.loads(fetch('https://api.github.com/repos/aurora-silicon/%s/compare/%s...%s?per_page=1' % (
                     repo, commit, theirs), cache, github_headers()))
-                if compare.get('ahead_by', 0) > 0:
-                    lagging.setdefault(d, [])
-                    lagging[d].append('%s %s is %d commits behind %s %s' % (
+                if compare.get('status') == 'diverged':
+                    lagging.setdefault(d, []).append(
+                        '%s %s diverges from %s %s (%d commits here, %d there)' % (
+                            label, commit[:12], other, theirs[:12],
+                            compare['behind_by'], compare['ahead_by']))
+                elif compare.get('status') == 'ahead' and compare.get('ahead_by', 0) > 0:
+                    lagging.setdefault(d, []).append('%s %s is %d commits behind %s %s' % (
                         label, commit[:12], compare['ahead_by'], other, theirs[:12]))
     return {'lagging': {d: '; '.join(v) for d, v in lagging.items()}}
 
