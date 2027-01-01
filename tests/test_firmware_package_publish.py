@@ -188,6 +188,61 @@ class Commit(Workdir):
                     pkg.close()
         return renamed
 
+    def assert_partial_manifest_write_keeps_previous(self, raises):
+        real_open = open
+        writes = []
+
+        class PartialWrite:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def write(self, data):
+                count = self.stream.write(data[:4])
+                self.stream.flush()
+                writes.append(count)
+                if raises:
+                    raise OSError("synthetic staged write failure")
+                return count
+
+        def open_manifest(path, mode, *args, **kwargs):
+            stream = real_open(path, mode, *args, **kwargs)
+            if pathlib.Path(path).name.startswith(".manifest.txt.") and mode == "wb":
+                return PartialWrite(stream)
+            return stream
+
+        pkg = FWPackage(str(self.dest))
+        self.fill(pkg)
+        failure = None
+        with mock.patch.object(core, "open", side_effect=open_manifest, create=True):
+            try:
+                pkg.close()
+            except OSError as error:
+                failure = error
+        self.assertEqual(writes, [4])
+        self.assertEqual(self.state()["manifest.txt"], PREVIOUS["manifest.txt"],
+                         "partial manifest replaced the existing package")
+        self.assertEqual(self.state(), PREVIOUS)
+        self.assertIsInstance(failure, OSError)
+        self.assertEqual(self.leftovers(), [])
+        # The failed writer releases the package lock.
+        with FWPackage(str(self.dest)) as retry:
+            self.fill(retry)
+        self.assertEqual(self.leftovers(), [])
+        self.assertTrue(self.state()["manifest.txt"].startswith(b"FILE a.bin "))
+
+    def test_short_return_staging_manifest_keeps_previous_set(self):
+        self.assert_partial_manifest_write_keeps_previous(raises=False)
+
+    def test_raised_staging_manifest_write_keeps_previous_set(self):
+        self.assert_partial_manifest_write_keeps_previous(raises=True)
+
     def test_failed_rename_restores_the_previous_set(self):
         for failing in ("firmware.cpio", "asm2214a-apple.bin", "manifest.txt"):
             with self.subTest(failing=failing):
