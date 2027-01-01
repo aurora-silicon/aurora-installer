@@ -108,6 +108,51 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.script.collect(devices, lambda identifier: firmwares[identifier])
 
+    def test_refresh_with_no_eligible_images_preserves_existing_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'Index.swift'
+            original = 'head\n  static let source = #"""\n    old\n    """#\ntail\n'
+            writer = self.script.write
+            mac = {'identifier': 'Mac16,7', 'boards': [{'boardconfig': 'J616sAP'}]}
+            for replies in (
+                {'/devices': []},
+                {'/devices': [{'identifier': 'iPhone17,1'}]},
+                {'/devices': [mac], '/device/Mac16,7?type=ipsw': {'firmwares': []}},
+                {'/devices': [mac], '/device/Mac16,7?type=ipsw': {'firmwares': [
+                    {'url': 'https://example.com/invalid.zip', 'buildid': '24B2083',
+                     'version': '15.1', 'releasedate': '2024-10-31'}
+                ]}},
+            ):
+                with self.subTest(replies=replies):
+                    target.write_text(original)
+                    with mock.patch.object(self.script, 'fetch', side_effect=replies.__getitem__), \
+                         mock.patch.object(self.script, 'write', side_effect=lambda rows: writer(rows, target)):
+                        try:
+                            with self.assertRaisesRegex(SystemExit, 'No eligible restore images'):
+                                self.script.main([])
+                        finally:
+                            self.assertEqual(target.read_text(), original)
+
+    def test_nonempty_refresh_still_writes_the_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'Index.swift'
+            target.write_text('head\n  static let source = #"""\n    old\n    """#\ntail\n')
+            writer = self.script.write
+            url = 'https://updates.cdn-apple.com/a/UniversalMac_15.1_24B2083_Restore.ipsw'
+            replies = {
+                '/devices': [{'identifier': 'Mac16,7', 'boards': [{'boardconfig': 'J616sAP'}]}],
+                '/device/Mac16,7?type=ipsw': {'firmwares': [
+                    {'url': url, 'buildid': '24B2083', 'version': '15.1', 'releasedate': '2024-10-31'}
+                ]},
+            }
+            with mock.patch.object(self.script, 'fetch', side_effect=replies.__getitem__), \
+                 mock.patch.object(self.script, 'write', side_effect=lambda rows: writer(rows, target)), \
+                 mock.patch('sys.stdout', new=io.StringIO()):
+                self.script.main([])
+            self.assertIn(url, target.read_text())
+            self.assertIn('j616sap', target.read_text())
+            self.assertNotIn('old', target.read_text())
+
     def test_failed_output_preserves_original_index_and_removes_temporary_file(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / 'Index.swift'
