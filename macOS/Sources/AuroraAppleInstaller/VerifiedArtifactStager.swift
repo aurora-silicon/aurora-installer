@@ -298,6 +298,7 @@ public struct VerifiedArtifactStager: Sendable {
     bundledArtifactDirectory = nil
     requiresBundledArtifacts = false
     localPayloadDirectory = nil
+    retainedImageDirectory = nil
   }
 
   init(
@@ -336,7 +337,8 @@ public struct VerifiedArtifactStager: Sendable {
     guard artifact.role == "payload", !requiresBundledArtifacts,
       let directory = retainedImageDirectory
     else { return nil }
-    return directory
+    return
+      directory
       .appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)), isDirectory: true)
       .appendingPathComponent(artifact.fileName)
   }
