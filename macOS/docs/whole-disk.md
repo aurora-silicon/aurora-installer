@@ -49,6 +49,18 @@ Fresh install ("whole disk" mode) is the same engine after a normal installation
 
 After confirmation, Recovery checks the paired environment, installed state, pending startup update, owner, recovery metadata, Startup Disk and Activation Lock again before verifying the password and final disk layout. A changed owner or a new removal journal also stops deletion.
 
+## Fresh whole-disk installation from recoveryOS
+
+The target is `[iSC][Aurora startup container][EFI][Boot][Root][System Recovery]`, laid out once in that order from System Recovery with nothing moved and one root partition. macOS goes first; Aurora is made in the space it leaves. The feature gate for Remove macOS remains off (`MacOSRemoval.isEnabled = false`, `REMOVE_MACOS_ENABLED = False`); this path is built and disk-image tested, not enabled for owners and not qualified on hardware.
+
+Stages:
+
+1. **Disk.** `aurora-fresh-install` (`Recovery/Tools/FreshWholeDiskInstallTool.swift` over `FreshWholeDisk.swift` and `FreshWholeDiskInstall.swift`) runs as root in recoveryOS. It plans Apple's iSC first, System Recovery last and, between them, exactly one full macOS (or the first partitions of this same layout for a resumed run), refuses macOS's own Recovery and Find My on, asks for the phrase `remove macos and all its data` and a second matching reading, then deletes macOS and creates the new layout in order with journal and resume.
+2. **Startup container.** `aurora-fresh-startup` (`Recovery/Tools/FreshStartupTool.swift` over `FreshStartupContainer.swift`, `FreshStartupInstall.swift` and `FreshStartupFiles.swift`) fills the startup container from the pinned restore image without the macOS installer, makes the four APFS volumes in one group, writes the restore image's stub files and owner-independent System files, and verifies every receipt by readback.
+3. **Payload and startup container contents.** `aurora-fresh-payload` (`Recovery/Tools/FreshPayloadTool.swift` over `FreshPayload.swift` and `FreshPayloadInstall.swift`) verifies the pinned payload ZIP, signed metadata, board/firmware qualification and Recovery app inventory, writes the mapped ESP payload, fills the Stage 1 raw/Mach-O object for the new ESP UUID, stages the signed Recovery app and `Aurora/Recovery/InstallData/AuraPayloads`, writes `install-config.json` with a null bootstrap, and verifies every destination by readback.
+
+First owner and enrollment are not included in this slice: the stages leave a pre-owner startup container, and Aurora cannot boot until a first-owner flow is qualified on hardware. The recoveryOS disk, startup and payload stages run from System Recovery (the last container, kept). Proof without a Mac (`bash tools/whole-disk/fresh-test.sh OUT`) replays the planner, disk stage, startup fill and payload stage on disk images; `Recovery/Tests/Linux/run.sh` checks the restore-image stack.
+
 ## From Recovery
 
 Everything that deletes or authorizes happens in recoveryOS: enrollment, the recovery account (the owner from then on), and the removal. Recovery builds tell recoveryOS from a booted macOS by `/System/Installation/CDIS`, which only recoveryOS has (`RecoveryActions.inRecovery`); the paired-Recovery check (`bputil -d -v <group>`) then proves it is this installation's Recovery. In a normal macOS the menu item isn't there and the command refuses.

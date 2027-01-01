@@ -210,13 +210,14 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   private var stageTitle: String {
     switch model.stage {
+    case .checking: return ""
     case .welcome where updating: return "Update startup software"
     case .welcome: return model.recoveryInterface ? "Repair startup" : "Approve " + systemName
     case .installing where updating: return "Updating startup software"
     case .installing:
       return model.recoveryInterface ? "Restoring startup software" : "Finishing up"
     case .account:
-      return model.accountAlreadyStarted ? "Resume recovery setup" : "Create a recovery account"
+      return model.accountAlreadyStarted ? "Finish the recovery user" : "Create a recovery account"
     case .complete: return doneTitle
     }
   }
@@ -233,6 +234,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       restartingWithoutAccount: model.restartingWithoutAccount,
       restartingCompletedSetup: model.restartingCompletedSetup,
       accountAlreadyStarted: model.accountAlreadyStarted,
+      accountNeedsAuthorization: model.accountNeedsAuthorization,
       accountFormValid: model.canCreateAccount, offersAccount: offersAccount)
   }
 
@@ -252,11 +254,11 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
     // The done and installing pages centre their own headings under the
     // masthead/step bar, matching Stage 1's InstallPanel and DoneView.
-    let done = model.stage == .complete
+    let done = model.stage == .complete || model.stage == .checking
     let installing = model.stage == .installing
     stepBar?.isHidden = done
     titleLabel.isHidden = done || installing
-    backdrop?.celebrating = done
+    backdrop?.celebrating = model.stage == .complete && !model.openedExistingSetup
     backdrop?.pulseTransition()
     if let constraints = contentTopConstraints {
       // Deactivate before activating so no two top constraints hold at once.
@@ -273,6 +275,17 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     }
 
     switch model.stage {
+    case .checking:
+      let checking = label("Checking…", size: 15)
+      checking.isHidden = true
+      content.addSubview(checking)
+      NSLayoutConstraint.activate([
+        checking.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+        checking.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+      ])
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak checking] in
+        checking?.isHidden = false
+      }
     case .welcome: buildWelcome()
     case .installing: buildInstalling()
     case .account: buildAccount()
@@ -390,7 +403,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     let stack = column(spacing: CGFloat(AuroraDesign.Space.l))
     let message =
       model.accountAlreadyStarted
-      ? "Verify your recovery account’s password to resume authorization. Your Linux login is separate."
+      ? "Enter your recovery password twice and click Continue to finish setup. Your Linux login is separate."
       : "Create a separate recovery account for your Linux volume. Next, authorize it as a volume owner to manage Linux boot settings independently of your macOS account. Your Linux login is separate."
     let intro = lede(message)
     stack.addArrangedSubview(intro)
@@ -435,9 +448,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   }
 
   private var doneTitle: String {
+    if model.openedExistingSetup {
+      return model.accountAlreadyStarted
+        ? "Everything is set up." : "Startup software is installed."
+    }
     if model.accountNeedsAuthorization { return "Authorize recovery account" }
+    if model.restoredStartup { return "Recovery complete" }
+    if model.accountAlreadyStarted { return "Check recovery sign-in" }
     if updating { return "Update complete" }
-    return model.recoveryInterface ? "Recovery complete" : "You’re all set."
+    return "You’re all set."
   }
 
   private func buildComplete() {
@@ -474,11 +493,17 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     stack.setCustomSpacing(CGFloat(AuroraDesign.Space.m), after: heading)
 
     let message: String
-    if model.accountNeedsAuthorization {
+    if model.openedExistingSetup {
+      message = "Nothing was changed."
+    } else if model.accountNeedsAuthorization {
       let finish = MacOSRemoval.finishAccountCommand(volumeName: DestinationVolume.name)
       message =
-        systemName + " is ready for authorization. Select “" + DestinationVolume.name
-        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created. Startup Disk restarts the Mac immediately; after that restart, open this installation’s Recovery again and finish the recovery account in Aurora Installer. If the installer does not open, open Terminal in Recovery and run `\(finish)`."
+        "Select “" + DestinationVolume.name
+        + "”, click Restart, then Authorize Users. Use both your macOS and recovery accounts. "
+        + "After restart, use Check Recovery User in the macOS installer. Or open Options once more and finish in Aurora Installer or run \(finish) in Recovery Terminal. Keep macOS."
+    } else if model.accountAlreadyStarted {
+      message =
+        "Your recovery account is saved. Keep macOS. Shut down, hold the power button until startup options appear, then choose Options. Check that your recovery user appears and that its password opens Utilities."
     } else if updating || model.recoveryInterface {
       message =
         "The startup software for “" + DestinationVolume.name
@@ -530,7 +555,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       let action = RecoveryBusyAction(button: start, balanced: false)
       row.addArrangedSubview(action)
       primaryAction = action
-    case .installing: break
+    case .installing, .checking: break
     case .account:
       let skip = RecoveryTextButton(
         title: "Skip, Restart Now", target: self, action: #selector(skipPressed))
@@ -542,6 +567,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       row.addArrangedSubview(action)
       primaryAction = action
     case .complete:
+      if model.openedExistingSetup {
+        row.addArrangedSubview(
+          RecoverySecondaryButton(
+            title: "Restore startup software…", target: self, action: #selector(restorePagePressed))
+        )
+      }
       let restart = RecoveryPrimaryButton(
         title: "Restart", target: self, action: #selector(restartPressed))
       let action = RecoveryBusyAction(button: restart)
@@ -705,6 +736,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     accountPasswordField?.stringValue = ""
     accountConfirmationField?.stringValue = ""
   }
+  @objc private func restorePagePressed() { model.showRepair() }
   @objc private func restartPressed() {
     if offersAccount {
       model.showRecoveryAccountSetup()

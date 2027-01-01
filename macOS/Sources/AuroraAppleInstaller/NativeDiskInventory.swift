@@ -148,6 +148,10 @@
             "reinstall", preserved.stub.identifier, preserved.stub.offset, length,
             minimum: length, identity: preserved.identityDigest, recommend: false))
       }
+      if AuroraRecoveryInstall.isActive {
+        let source = try AuroraRecoveryInstall.requireSession().choice.source
+        candidates.removeAll { !source.admits($0.kind, source: $0.sourceIdentifier) }
+      }
       candidates.sort {
         $0.offsetBytes == $1.offsetBytes ? $0.kind < $1.kind : $0.offsetBytes < $1.offsetBytes
       }

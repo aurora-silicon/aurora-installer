@@ -54,6 +54,8 @@ struct AuroraWelcomeView: View {
   /// Developer mode may add distributions that aren't ready for everyone.
   var distributions: [DistributionDescriptor]
   var onContinue: () -> Void
+  private var onCheckRecovery: (() -> Void)?
+  private var unfinishedOwner: Bool
   /// Reports laid-out frames by identifier, for layout tests.
   private var onLayoutFrame: ((String, CGRect) -> Void)?
   @FocusState private var focusedTile: Int?
@@ -64,6 +66,7 @@ struct AuroraWelcomeView: View {
     channel: ReleaseChannel? = nil,
     availability: [ReleaseChannel: ReleaseChannelAvailability] = [:],
     distributions: [DistributionDescriptor] = DistributionRegistry.installable,
+    unfinishedOwner: Bool = false, onCheckRecovery: (() -> Void)? = nil,
     onContinue: @escaping () -> Void, onLayoutFrame: ((String, CGRect) -> Void)? = nil
   ) {
     self._selection = selection
@@ -72,6 +75,8 @@ struct AuroraWelcomeView: View {
     self.availability = availability
     self.distributions = distributions
     self.onContinue = onContinue
+    self.onCheckRecovery = onCheckRecovery
+    self.unfinishedOwner = unfinishedOwner
     self.onLayoutFrame = onLayoutFrame
   }
 
@@ -148,8 +153,13 @@ struct AuroraWelcomeView: View {
       ) {
         welcome.view
       } note: {
-        Text(OmarchyStrings.current.greeterHint)
+        if unfinishedOwner {
+          Text("Your recovery user isn’t finished yet.").fontWeight(.semibold)
+        } else {
+          Text(OmarchyStrings.current.greeterHint)
+        }
       } actions: {
+        recoveryCheck
         Button("Install \(welcome.target.shortTitle)") {
           select(welcome.target)
           onContinue()
@@ -164,6 +174,17 @@ struct AuroraWelcomeView: View {
       }
     } else {
       chooser
+    }
+  }
+
+  @ViewBuilder
+  private var recoveryCheck: some View {
+    if let onCheckRecovery {
+      Button(
+        unfinishedOwner ? "Finish Recovery User…" : "Check Recovery User…", action: onCheckRecovery
+      )
+      .auroraSecondaryButton()
+      .chooserFrame("check-recovery", to: onLayoutFrame)
     }
   }
 
@@ -205,6 +226,9 @@ struct AuroraWelcomeView: View {
       .frame(maxHeight: .infinity, alignment: showsHero ? .center : .top)
     } note: {
       VStack(alignment: .leading, spacing: Space.xs) {
+        if unfinishedOwner {
+          Text("Your recovery user isn’t finished yet.").fontWeight(.semibold)
+        }
         if let channelNotice {
           Text(channelNotice)
             .foregroundStyle(flavour.palette.text.color)
@@ -213,6 +237,7 @@ struct AuroraWelcomeView: View {
       }
       .chooserFrame("notice", to: onLayoutFrame)
     } actions: {
+      recoveryCheck
       Button("Continue", action: onContinue)
         .auroraPrimaryButton()
         .keyboardShortcut(.defaultAction)

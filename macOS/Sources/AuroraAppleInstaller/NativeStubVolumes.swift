@@ -181,6 +181,20 @@
       }
       let completed = try container(current)
       try validateComplete(completed, label: label)
+      if AuroraRecoveryInstall.isActive {
+        let reference = try platform.containerReference(target, completed)
+        let plan = FreshStartupContainerPlan(
+          disk: current.disk, partition: target.fresh,
+          containerUUID: completed.uuid, label: label)
+        let layout = WholeDiskLayout(
+          disk: current.disk, diskSize: current.diskSize,
+          partitions: current.partitions.map(\.fresh),
+          containers: [completed.fresh(reference: reference)])
+        guard
+          try FreshStartupContainer.next(FreshStartupContainer.classify(plan, layout: layout))
+            == .ready
+        else { throw NativeStubVolumeError.changedVolumes }
+      }
       return Self(
         planDigest: plan, partitionUUID: target.uuid, containerUUID: completed.uuid,
         label: label, volumes: completed.volumes)

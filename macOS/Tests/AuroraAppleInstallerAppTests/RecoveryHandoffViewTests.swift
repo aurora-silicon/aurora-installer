@@ -47,6 +47,15 @@
         RecoveryHandoffView.Copy.steps(pick: "Aurora")[1].contains("don’t just press it"))
     }
 
+    func testAccountHandoffFinishesWithTheRecoveryPassword() {
+      let normal = RecoveryHandoffView.Copy.steps(pick: "Test")
+      let account = RecoveryHandoffView.Copy.steps(pick: "Test", finishingAccount: true)
+      XCTAssertEqual(account.prefix(2), normal.prefix(2))
+      XCTAssertTrue(account.last?.contains("recovery password twice") == true)
+      XCTAssertTrue(account.last?.contains("Continue") == true)
+      XCTAssertFalse(normal.last?.contains("recovery password") == true)
+    }
+
     func testResolvedPickNameKeepsActualAuroraTargetVolume() {
       XCTAssertEqual(
         RecoveryHandoffView.resolvedPickName(

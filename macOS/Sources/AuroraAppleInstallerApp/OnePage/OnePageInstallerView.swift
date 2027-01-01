@@ -35,6 +35,7 @@ struct OnePageInstallerView: View {
   /// the bundle has no release descriptor to fetch from.
   let selection: AuroraInstallationSelection
   let startAtPlan: Bool
+  private var recoveryCheck: InstallerSession.RecoveryCheck?
   let channel: ReleaseChannel?
   let onChannelAvailability: (Bool) -> Void
   let onSessionAvailable: (InstallerSession) -> Void
@@ -42,6 +43,8 @@ struct OnePageInstallerView: View {
   /// Erase one installation: the removal service's review, which must find
   /// the startup container with this partition UUID.
   let onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void
+  /// Give the free space directly after macOS back to it.
+  let onReturnSpace: () -> Void
   let onChooseSystem: (() -> Void)?
   /// Rendering an already driven session: no inspection on appear and no
   /// sheets, which the renderer draws on their own.
@@ -52,10 +55,12 @@ struct OnePageInstallerView: View {
     channel: ReleaseChannel?,
     selection: AuroraInstallationSelection = AuroraInstallationSelection(),
     startAtPlan: Bool = false,
+    recoveryCheck: InstallerSession.RecoveryCheck? = nil,
     onChannelAvailability: @escaping (Bool) -> Void = { _ in },
     onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in },
     onRemoveLinux: @escaping () -> Void = {},
     onEraseInstallation: @escaping (DiskLayoutDisplay.EraseTarget) -> Void = { _ in },
+    onReturnSpace: @escaping () -> Void = {},
     onChooseSystem: (() -> Void)? = nil
   ) {
     _session = State(
@@ -68,11 +73,13 @@ struct OnePageInstallerView: View {
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection
     self.startAtPlan = startAtPlan
+    self.recoveryCheck = recoveryCheck
     self.channel = channel
     self.onChannelAvailability = onChannelAvailability
     self.onSessionAvailable = onSessionAvailable
     self.onRemoveLinux = onRemoveLinux
     self.onEraseInstallation = onEraseInstallation
+    self.onReturnSpace = onReturnSpace
     self.onChooseSystem = onChooseSystem
   }
 
@@ -95,6 +102,7 @@ struct OnePageInstallerView: View {
       onSessionAvailable = { _ in }
       onRemoveLinux = {}
       onEraseInstallation = { _ in }
+      onReturnSpace = {}
       onChooseSystem = {}
       rendersExistingSession = true
     }
@@ -102,7 +110,33 @@ struct OnePageInstallerView: View {
 
   var body: some View {
     Group {
-      if let account = session.recoveryAccount, let target = account.target {
+      if session.waitingForRecovery {
+        InstallerMessage(
+          symbol: "arrow.clockwise.circle",
+          headline: session.recoveryResumeHeadline,
+          lines: [
+            session.recoveryResumeMessage
+              ?? "Continue to check the installation. macOS may ask to start the installation service."
+          ]
+        ) {
+          EmptyView()
+        } actions: {
+          if let onChooseSystem {
+            Button(returnToStartLabel, action: onChooseSystem)
+              .auroraSecondaryButton()
+              .disabled(session.isBusy)
+          }
+          Button(session.recoveryResumeSwitchedOff ? "Turn on and continue" : "Continue…") {
+            Task {
+              if await session.resumeWaitingRecovery() { onChooseSystem?() }
+            }
+          }
+          .auroraPrimaryButton()
+          .keyboardShortcut(.defaultAction)
+          .disabled(session.isBusy)
+        }
+        .frame(maxHeight: .infinity)
+      } else if let account = session.recoveryAccount, let target = account.target {
         RecoveryHandoffView(
           volumeName: target.volumeName, session: session, selection: selection, device: device,
           onReinstall: preservedReinstallAction)
@@ -132,8 +166,18 @@ struct OnePageInstallerView: View {
     }
     .task {
       guard !rendersExistingSession else { return }
+      let check = recoveryCheck
       onSessionAvailable(session)
-      await recheck()
+      await session.inspect(recoveryCheck: check)
+      // Discovery comes only from an explicit click on the welcome page
+      // or menu. A reminder on launch waits for Continue.
+      if check?.requestedByUser == true, !Task.isCancelled,
+        await session.resumeWaitingRecovery()
+      {
+        onChooseSystem?()
+        return
+      }
+      await session.refreshChannelAvailability()
     }
     .task {
       guard !rendersExistingSession else { return }
@@ -531,7 +575,8 @@ struct OnePageInstallerView: View {
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
-        onOpenStartupDisk: { _ = session.openStartupDisk() })
+        onOpenStartupDisk: { _ = session.openStartupDisk() },
+        onReturnSpace: onReturnSpace)
 
     case .preparingPlan(let update):
       DownloadPanel(update: update)
@@ -853,7 +898,7 @@ struct OnePageInstallerView: View {
           .keyboardShortcut(.defaultAction)
       } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
-          session.presentResumeHelperCredentials()
+          Task { await session.startHelperToResume() }
         }
         .auroraPrimaryButton()
         .disabled(!session.canStartHelperToResume)
@@ -1012,11 +1057,9 @@ struct OnePageInstallerView: View {
       tint: isError ? InstallerTheme.danger : InstallerTheme.caution,
       headline: headline,
       lines: PlainLanguage.messageLines(detail),
-      remedy: remedy.map(PlainLanguage.messageLines) ?? []
+      remedy: remedy.map(PlainLanguage.messageLines) ?? [],
+      technical: technical
     ) {
-      if let technical {
-        InstallerDetailsButton(title: "Details", text: technical)
-      }
       if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
           text: session.canRemoveUnfinishedInstallation
@@ -1203,8 +1246,10 @@ struct PrefetchStrip: View {
               .auroraHelpText()
               .textSelection(.enabled)
             if let onRetry {
-              Button(PlainLanguage.prefetchRetry, action: onRetry)
-                .auroraSecondaryButton(size: .regular)
+              InstallerActionRow {
+                Button(PlainLanguage.prefetchRetry, action: onRetry)
+                  .auroraSecondaryButton()
+              }
             }
           } else if case .awaitingMeteredConfirmation = state {
             if let meteredWarning = PlainLanguage.prefetchMeteredWarning(for: state) {

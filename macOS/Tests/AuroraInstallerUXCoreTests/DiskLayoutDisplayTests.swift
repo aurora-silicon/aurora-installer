@@ -98,6 +98,26 @@
       XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
     }
 
+    func testOnlySpaceDirectlyAfterTheRunningMacOSCanGoBackToIt() {
+      // Free space between two Linux systems can't.
+      XCTAssertNil(LayoutFixture.mixed().display().returnableSpaceID)
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      let after = disk.add(.free, "Free", 36 * gb)
+      disk.add(.linux, "Aurora Alarm", 48 * gb, recognized: true)
+      disk.add(.linux, "Fedora Linux with KDE Plasma", 64 * gb)
+      disk.add(.macOS, "Second macOS", 60 * gb, free: 20 * gb)
+      disk.add(.free, "Free", 20 * gb)
+      let layout = disk.display()
+      XCTAssertEqual(layout.returnableSpaceID, after)
+      XCTAssertTrue(layout.entries.contains { $0.id == after })
+      var small = LayoutFixture()
+      small.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      small.add(.free, "Free", gb)
+      small.add(.linux, "Aurora Alarm", 48 * gb, recognized: true)
+      XCTAssertNil(small.display().returnableSpaceID)
+    }
+
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {
       let layout = LayoutFixture.mixed().display()
       XCTAssertEqual(

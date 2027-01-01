@@ -372,12 +372,14 @@
       let disk = fake.makeOperator()
       try disk.deleteContainer(model.partitions[2], disk: "disk0")
       try disk.erasePartition(model.partitions[3], disk: "disk0")
-      try disk.growContainer(model.partitions[1], disk: "disk0")
+      let target = model.partitions[1].size + (1 << 30)
+      try disk.growContainer(model.partitions[1], disk: "disk0", to: target)
+      XCTAssertThrowsError(try disk.growContainer(model.partitions[1], disk: "disk0", to: 0))
       XCTAssertEqual(
         fake.log.filter { $0.first != "info" },
         [
           ["apfs", "deleteContainer", "disk0s3"], ["eraseVolume", "free", "none", "disk0s4"],
-          ["apfs", "resizeContainer", "disk0s2", "0"],
+          ["apfs", "resizeContainer", "disk0s2", "\(target)B"],
         ])
       fake.log = []
       fake.override["info -plist disk0s4"] = ["DiskUUID": F.id(98)]

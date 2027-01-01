@@ -85,6 +85,18 @@
       false
     }
 
+    /// Use the same Recovery marker as the launcher. It only chooses the
+    /// explanation for a refusal and never grants access to a disk.
+    static func nonInternalStorageBlock(inRecovery: Bool) -> AppleSiliconInstallEligibility {
+      if inRecovery {
+        return .blocked(
+          reason:
+            "Installing from Recovery isn't possible yet. Restart into macOS and open the installer there."
+        )
+      }
+      return .blocked(reason: "Start this installer from macOS on your Mac’s internal storage.")
+    }
+
     public func inspect() throws -> AppleSiliconHostInspection {
       let identity = try inspectIdentity()
       let storageProbe = ReadOnlyStorageProbe(commands: commands)
@@ -112,9 +124,8 @@
       let eligibility: AppleSiliconInstallEligibility
 
       if !storage.isInternal {
-        eligibility = .blocked(
-          reason: "Start this installer from macOS on your Mac’s internal storage."
-        )
+        eligibility = Self.nonInternalStorageBlock(
+          inRecovery: FileManager.default.fileExists(atPath: "/System/Installation/CDIS"))
       } else {
         eligibility = .requiresSignedCatalog
       }
@@ -319,7 +330,7 @@
     var arguments: [String] {
       switch self {
       case .rootDiskInfo:
-        ["info", "-plist", "/"]
+        ["info", "-plist", AuroraRecoveryInstall.system]
       case .apfsResizeLimits(let container):
         ["apfs", "resizeContainer", container.rawValue, "limits", "-plist"]
       case .apfsVolumes(let container):

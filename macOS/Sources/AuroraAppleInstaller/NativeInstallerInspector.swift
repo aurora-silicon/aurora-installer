@@ -157,7 +157,7 @@
         rootStore.identifier == host.storage.physicalStoreIdentifier,
         host.storage.isInternal
       else { throw NativeInspectionError.invalidLayout }
-      let root = try plist(["info", "-plist", "/"])
+      let root = try plist(["info", "-plist", AuroraRecoveryInstall.system])
       guard root["APFSContainerReference"] as? String == host.storage.containerIdentifier,
         let stores = root["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1,
         stores[0]["APFSPhysicalStore"] as? String == rootStore.identifier
@@ -245,7 +245,9 @@
           }
           // The booted System volume is normally a mounted snapshot, whose
           // BSD identity differs from the underlying System volume's identity.
-          if container.uuid == before.macOSContainerUUID, group == rootGroup {
+          if !AuroraRecoveryInstall.isActive, container.uuid == before.macOSContainerUUID,
+            group == rootGroup
+          {
             guard let identifier = root["DeviceIdentifier"] as? String,
               NativeInspectionCommands.identifier(identifier), root["MountPoint"] as? String == "/"
             else { throw NativeInspectionError.invalidLayout }

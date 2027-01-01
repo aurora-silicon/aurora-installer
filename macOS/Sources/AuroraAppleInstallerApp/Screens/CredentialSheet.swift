@@ -120,7 +120,8 @@ struct CredentialSheet: View {
     .background(flavour.palette.background.color)
     .disabled(context.isVerifying)
     .onAppear {
-      input.username = isSimulation ? "simulation" : NSUserName()
+      input.username =
+        isSimulation ? "simulation" : (AuroraRecoveryInstall.isActive ? "" : NSUserName())
       if isSimulation { input.password = "simulation-only" }
       if !isSimulation { focus = input.username.isEmpty ? .username : .password }
     }
@@ -141,29 +142,21 @@ struct CredentialSheet: View {
     return switch context.kind {
     case .retryRecoveryAuthorization:
       PlainLanguage.authorizeRetryTitle
-    case .startHelperToResume:
-      PlainLanguage.authorizeStartHelperTitle
     case .install, .updateBootLoader:
       PlainLanguage.authorizeTitle
     }
   }
 
   private var sheetDescription: String {
+    if AuroraRecoveryInstall.isActive {
+      return
+        "Enter an administrator’s short name and password for the selected macOS disk. The administrator must own this volume."
+    }
     if isSimulation {
       return "This simulation uses a test account. No real password is needed."
     }
     if let copy { return copy.description }
-    switch context.kind {
-    case .updateBootLoader:
-      return
-        "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
-    case .startHelperToResume:
-      return
-        "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
-    case .install, .retryRecoveryAuthorization:
-      return
-        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
-    }
+    return PlainLanguage.authorizeDescription(context)
   }
 
   private var primaryTitle: String {
@@ -172,8 +165,6 @@ struct CredentialSheet: View {
       switch context.kind {
       case .retryRecoveryAuthorization:
         return PlainLanguage.authorizeTurnOnAndRetry
-      case .startHelperToResume:
-        return PlainLanguage.authorizeTurnOnAndStartHelper
       case .install, .updateBootLoader:
         return PlainLanguage.authorizeTurnOnAndInstall
       }
@@ -181,7 +172,7 @@ struct CredentialSheet: View {
     switch context.kind {
     case .updateBootLoader:
       return "Update"
-    case .retryRecoveryAuthorization, .startHelperToResume:
+    case .retryRecoveryAuthorization:
       return "Continue"
     case .install:
       return "Install"

@@ -22,6 +22,7 @@ let package = Package(
       name: "AuroraRecovery",
       dependencies: ["RecoveryAuthorization", "RecoveryCompression"],
       path: "Sources",
+      exclude: ["FreshOwner.swift"],
       swiftSettings: [
         .define(buildMode == "recovery" ? "AURORA_STEP2_RECOVERY" : "AURORA_STEP2_PREVIEW")
       ]

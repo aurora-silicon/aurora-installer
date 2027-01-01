@@ -15,6 +15,20 @@
     /// answer it.
     func helperVersion(reply: @escaping @Sendable (String) -> Void)
 
+    /// Holds an open app session lease on this XPC connection so the helper
+    /// stays running while the installer is open and retires once all sessions
+    /// disconnect or end.
+    func holdSession(reply: @escaping @Sendable (Bool) -> Void)
+
+    /// Ends this connection's session lease and retires the helper if no other
+    /// session or background job is active.
+    func retireIfIdle(reply: @escaping @Sendable (Bool) -> Void)
+
+    /// Returns the durable journal phase (`"complete"`, `"stopped"`, or empty)
+    /// for a removal ticket, for connection-loss recovery while the helper
+    /// stays running across operations.
+    func removalStatus(ticket: String, reply: @escaping @Sendable (String) -> Void)
+
     func recoveryAccount(
       action: String, ticket: String, username: String, password: Data,
       recoveryTemplate: Data,
@@ -38,12 +52,32 @@
       reply: @escaping @Sendable (Data?, NSError?) -> Void
     )
 
+    /// Plans giving the free space directly after macOS back to it, whatever
+    /// follows. Takes no arguments and changes nothing; its ticket goes
+    /// through `removalAuthorized`.
+    func freeSpaceReview(reply: @escaping @Sendable (Data?, NSError?) -> Void)
+
     /// Erase on the Partitions screen. `partition` is the chosen row's first
     /// partition UUID; its partitions are deleted and their extent is left
     /// unallocated. An empty ticket asks for the plan, as removal does.
     func erase(
       partition: String, ticket: String, confirmation: String, machineOwner: String,
       password: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
+    /// Executes an approved removal ticket using a 32-byte macOS
+    /// `AuthorizationExternalForm` verified against `securityd` instead of raw
+    /// credentials. Rejected whenever changing the startup disk is required.
+    func removalAuthorized(
+      ticket: String, confirmation: String, authorizationExternalForm: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
+    /// Executes an approved Partitions-screen erase ticket using a 32-byte
+    /// macOS `AuthorizationExternalForm` verified against `securityd`.
+    func eraseAuthorized(
+      partition: String, ticket: String, confirmation: String, authorizationExternalForm: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
     )
 
     func submit(
@@ -151,6 +185,10 @@
     /// service launchd cannot keep alive answers nothing at all, which is
     /// what the timeout is for.
     public func ping(timeout: Duration = .seconds(8)) async throws {
+      if AuroraRecoveryInstall.isActive {
+        _ = try AuroraRecoveryInstall.requireSession()
+        return
+      }
       let connection = makeConnection()
       let connectionHandle = SendableXPCConnection(connection)
       let timer = Task {
@@ -363,9 +401,12 @@
 
     /// - Parameter erasing: Erase on the Partitions screen: the chosen row's
     ///   first partition UUID. Nil for removal, which returns space to macOS.
+    /// - Parameter returningSpace: asks only for the plan that gives the free
+    ///   space directly after macOS back to it.
     public func removal(
       ticket: AuroraRemovalTicket? = nil, confirmation: String = "",
-      authorization: MachineOwnerAuthorization? = nil, erasing: String? = nil
+      authorization: MachineOwnerAuthorization? = nil, erasing: String? = nil,
+      returningSpace: Bool = false
     ) async throws -> AuroraRemovalReply {
       // Failures before the request is handed over mean nothing started, and
       // are told apart from a reply lost after sending.
@@ -405,7 +446,9 @@
             gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
           }
         }
-        if let erasing {
+        if returningSpace, ticket == nil {
+          proxy.freeSpaceReview(reply: respond)
+        } else if let erasing {
           proxy.erase(
             partition: erasing, ticket: ticket?.id.uuidString ?? "", confirmation: confirmation,
             machineOwner: authorization?.username ?? "",
@@ -418,6 +461,125 @@
         }
       }
       return try JSONDecoder().decode(AuroraRemovalReply.self, from: data)
+    }
+
+    /// Executes an approved removal or erase ticket authorized by a macOS
+    /// `AuthorizationExternalForm` instead of raw machine-owner credentials.
+    public func removalAuthorized(
+      ticket: AuroraRemovalTicket, confirmation: String, authorizationExternalForm: Data,
+      erasing: String? = nil
+    ) async throws -> AuroraRemovalReply {
+      do {
+        try await ping()
+      } catch {
+        throw EngineXPCSubmissionError.notSubmitted
+      }
+      let connection = makeConnection()
+      let handle = SendableXPCConnection(connection)
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
+        let gate = EngineXPCReplyGate(continuation: continuation)
+        connection.interruptionHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.invalidationHandler = {
+          gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+        }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            handle.invalidate()
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(throwing: EngineXPCSubmissionError.notSubmitted)
+          handle.invalidate()
+          return
+        }
+        let respond: @Sendable (Data?, NSError?) -> Void = { response, error in
+          defer { handle.invalidate() }
+          if let error {
+            gate.resume(throwing: error)
+          } else if let response {
+            gate.resume(returning: response)
+          } else {
+            gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+          }
+        }
+        if let erasing {
+          proxy.eraseAuthorized(
+            partition: erasing, ticket: ticket.id.uuidString, confirmation: confirmation,
+            authorizationExternalForm: authorizationExternalForm, reply: respond)
+        } else {
+          proxy.removalAuthorized(
+            ticket: ticket.id.uuidString, confirmation: confirmation,
+            authorizationExternalForm: authorizationExternalForm, reply: respond)
+        }
+      }
+      return try JSONDecoder().decode(AuroraRemovalReply.self, from: data)
+    }
+
+    /// Reads the helper's durable removal journal phase (`"complete"`,
+    /// `"stopped"`, or nil when absent/unreachable) for connection-loss
+    /// recovery.
+    public func removalStatus(ticketID: UUID, timeout: Duration = .seconds(3)) async -> String? {
+      let connection = makeConnection()
+      let connectionHandle = SendableXPCConnection(connection)
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        connectionHandle.invalidate()
+      }
+      defer { timer.cancel() }
+      let phase: String = await withCheckedContinuation { continuation in
+        let gate = EngineXPCStringGate(continuation: continuation)
+        connection.interruptionHandler = { gate.resume(returning: "") }
+        connection.invalidationHandler = { gate.resume(returning: "") }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(returning: "")
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(returning: "")
+          connectionHandle.invalidate()
+          return
+        }
+        proxy.removalStatus(ticket: ticketID.uuidString) { reported in
+          gate.resume(returning: reported)
+          connectionHandle.invalidate()
+        }
+      }
+      return phase.isEmpty ? nil : phase
+    }
+
+    /// Asks the helper to retire if no other session or background job is active.
+    public func retireIfIdle(timeout: Duration = .seconds(3)) async -> Bool {
+      let connection = makeConnection()
+      let connectionHandle = SendableXPCConnection(connection)
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        connectionHandle.invalidate()
+      }
+      defer { timer.cancel() }
+      let retired: Bool? = await withCheckedContinuation { continuation in
+        let gate = EngineXPCOptionalBoolGate(continuation: continuation)
+        connection.interruptionHandler = { gate.resume(returning: nil) }
+        connection.invalidationHandler = { gate.resume(returning: nil) }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(returning: nil)
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(returning: nil)
+          connectionHandle.invalidate()
+          return
+        }
+        proxy.retireIfIdle { answer in
+          gate.resume(returning: answer)
+          connectionHandle.invalidate()
+        }
+      }
+      return retired == true
     }
 
     public func recoveryHandoff(
@@ -433,6 +595,12 @@
       let template =
         action == "handoff" || action == "prepare"
         ? try NativeRecoveryTemplate.archiveData(from: NativeRecoveryTemplate.bundledURL()) : Data()
+      if AuroraRecoveryInstall.isActive {
+        let service = try AuroraRecoveryInstall.requireSession().server
+        return try await service.recoveryAccount(
+          action: action, ticket: ticket, username: username,
+          password: password, recoveryTemplate: template)
+      }
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
       let timer = Task {
@@ -505,6 +673,9 @@
         fileDescriptor: descriptor,
         closeOnDealloc: true
       )
+      if AuroraRecoveryInstall.isActive && jobContext == nil {
+        throw AuroraRecoveryError.unavailable
+      }
       if let jobContext {
         return try await submitPersistentJob(
           directoryHandle: directoryHandle, authorization: authorization,
@@ -578,6 +749,21 @@
           any ClosedEngineXPCService, @escaping @Sendable (Data?, NSError?) -> Void
         ) -> Void
     ) async throws -> InstallerJobSnapshot {
+      if AuroraRecoveryInstall.isActive {
+        let endpoint = try AuroraRecoveryInstall.requireSession().endpoint
+        let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+          invoke(endpoint) { data, error in
+            if let error {
+              continuation.resume(throwing: InstallerJobXPCCodec.decodedError(error))
+            } else if let data, data.count <= 12 * 1_048_576 {
+              continuation.resume(returning: data)
+            } else {
+              continuation.resume(throwing: InstallerJobError.unsafeState)
+            }
+          }
+        }
+        return try JSONDecoder().decode(InstallerJobSnapshot.self, from: bytes)
+      }
       let connection = makeConnection()
       let handle = SendableXPCConnection(connection)
       var timer: Task<Void, any Error>?
@@ -1067,8 +1253,215 @@
     }
   }
 
+  /// Holds one persistent, code-signing-pinned XPC connection to the helper
+  /// for the lifetime of the open installer app. If the app crashes, the kernel
+  /// invalidates this connection and the helper retires itself once idle.
+  public final class HelperSessionLease: @unchecked Sendable {
+    private let connectionFactory: @Sendable () -> NSXPCConnection
+    private let lock = NSLock()
+    private var activeConnection: SendableXPCConnection?
+
+    public init(
+      machServiceName: String,
+      helperCodeSigningRequirement: String
+    ) throws {
+      guard AuthenticatedEngineXPCSubmitter.isMachServiceName(machServiceName) else {
+        throw EngineXPCSubmissionError.invalidMachServiceName
+      }
+      guard EngineCodeSigningRequirement.isValid(helperCodeSigningRequirement) else {
+        throw EngineXPCSubmissionError.invalidCodeSigningRequirement
+      }
+      connectionFactory = {
+        let connection = NSXPCConnection(
+          machServiceName: machServiceName,
+          options: .privileged
+        )
+        connection.remoteObjectInterface = NSXPCInterface(
+          with: ClosedEngineXPCService.self
+        )
+        connection.setCodeSigningRequirement(helperCodeSigningRequirement)
+        return connection
+      }
+    }
+
+    init(connectionFactory: @escaping @Sendable () -> NSXPCConnection) {
+      self.connectionFactory = connectionFactory
+    }
+
+    deinit {
+      invalidate()
+    }
+
+    public var isActive: Bool {
+      lock.withLock { activeConnection != nil }
+    }
+
+    /// Acquires (or confirms) the app's session lease on the helper.
+    @discardableResult
+    public func acquire(timeout: Duration = .seconds(3)) async -> Bool {
+      if isActive { return true }
+      let connection = connectionFactory()
+      let handle = SendableXPCConnection(connection)
+      let invalidated = EngineXPCFlag()
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        invalidated.set()
+        handle.invalidate()
+      }
+      defer { timer.cancel() }
+      let accepted: Bool? = await withCheckedContinuation { continuation in
+        let gate = EngineXPCOptionalBoolGate(continuation: continuation)
+        connection.interruptionHandler = { [weak self, weak handle] in
+          invalidated.set()
+          if let handle { self?.clearIfCurrent(handle) }
+          gate.resume(returning: nil)
+        }
+        connection.invalidationHandler = { [weak self, weak handle] in
+          invalidated.set()
+          if let handle { self?.clearIfCurrent(handle) }
+          gate.resume(returning: nil)
+        }
+        connection.activate()
+        guard
+          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            invalidated.set()
+            gate.resume(returning: nil)
+          }) as? ClosedEngineXPCService
+        else {
+          invalidated.set()
+          gate.resume(returning: nil)
+          handle.invalidate()
+          return
+        }
+        proxy.holdSession { ok in
+          gate.resume(returning: ok)
+        }
+      }
+      guard accepted == true else {
+        handle.invalidate()
+        return false
+      }
+      let stored = lock.withLock { () -> Bool in
+        guard !invalidated.isSet else { return false }
+        if activeConnection != nil {
+          return false
+        }
+        activeConnection = handle
+        return true
+      }
+      if !stored {
+        handle.invalidate()
+        return isActive
+      }
+      return true
+    }
+
+    /// Drops the lease connection without sending `retireIfIdle`, simulating an
+    /// abrupt disconnect or releasing a stale handle.
+    public func invalidate() {
+      let existing = lock.withLock { () -> SendableXPCConnection? in
+        defer { activeConnection = nil }
+        return activeConnection
+      }
+      existing?.invalidate()
+    }
+
+    /// Ends the session lease and asks the helper to retire if no other session
+    /// or background job is active.
+    @discardableResult
+    public func releaseAndRetireIfIdle(timeout: Duration = .milliseconds(750)) async -> Bool {
+      let existing = lock.withLock { () -> SendableXPCConnection? in
+        defer { activeConnection = nil }
+        return activeConnection
+      }
+      let handle: SendableXPCConnection
+      let needsActivate: Bool
+      if let existing {
+        handle = existing
+        needsActivate = false
+      } else {
+        handle = SendableXPCConnection(connectionFactory())
+        needsActivate = true
+      }
+      let timer = Task {
+        try await Task.sleep(for: timeout)
+        handle.invalidate()
+      }
+      defer { timer.cancel() }
+      let retired: Bool? = await withCheckedContinuation { continuation in
+        let gate = EngineXPCOptionalBoolGate(continuation: continuation)
+        handle.connection.interruptionHandler = { gate.resume(returning: nil) }
+        handle.connection.invalidationHandler = { gate.resume(returning: nil) }
+        if needsActivate { handle.connection.activate() }
+        guard
+          let proxy = handle.connection.remoteObjectProxyWithErrorHandler({ _ in
+            gate.resume(returning: nil)
+          }) as? ClosedEngineXPCService
+        else {
+          gate.resume(returning: nil)
+          handle.invalidate()
+          return
+        }
+        proxy.retireIfIdle { didRetire in
+          gate.resume(returning: didRetire)
+          handle.invalidate()
+        }
+      }
+      handle.invalidate()
+      return retired == true
+    }
+
+    /// Synchronous, time-bounded teardown safe for `applicationWillTerminate`.
+    /// Replies arrive on XPC's private queue, so waiting briefly on a semaphore
+    /// never deadlocks the main thread.
+    @discardableResult
+    public func releaseAndRetireIfIdleBlocking(timeout: TimeInterval = 0.5) -> Bool {
+      let existing = lock.withLock { () -> SendableXPCConnection? in
+        defer { activeConnection = nil }
+        return activeConnection
+      }
+      let handle: SendableXPCConnection
+      let needsActivate: Bool
+      if let existing {
+        handle = existing
+        needsActivate = false
+      } else {
+        handle = SendableXPCConnection(connectionFactory())
+        needsActivate = true
+      }
+      let semaphore = DispatchSemaphore(value: 0)
+      let retired = EngineXPCFlag()
+      let signaled = EngineXPCFlag()
+      let finish: @Sendable (Bool) -> Void = { didRetire in
+        if didRetire { retired.set() }
+        if signaled.setIfUnset() { semaphore.signal() }
+      }
+      handle.connection.interruptionHandler = { finish(false) }
+      handle.connection.invalidationHandler = { finish(false) }
+      if needsActivate { handle.connection.activate() }
+      if let proxy = handle.connection.remoteObjectProxyWithErrorHandler({ _ in
+        finish(false)
+      }) as? ClosedEngineXPCService {
+        proxy.retireIfIdle { didRetire in
+          finish(didRetire)
+        }
+        _ = semaphore.wait(timeout: .now() + max(0, timeout))
+      }
+      handle.invalidate()
+      return retired.isSet
+    }
+
+    private func clearIfCurrent(_ handle: SendableXPCConnection) {
+      lock.withLock {
+        if activeConnection === handle {
+          activeConnection = nil
+        }
+      }
+    }
+  }
+
   private final class SendableXPCConnection: @unchecked Sendable {
-    private let connection: NSXPCConnection
+    let connection: NSXPCConnection
 
     init(_ connection: NSXPCConnection) {
       self.connection = connection
@@ -1110,6 +1503,13 @@
     private var value = false
     var isSet: Bool { lock.withLock { value } }
     func set() { lock.withLock { value = true } }
+    func setIfUnset() -> Bool {
+      lock.withLock {
+        guard !value else { return false }
+        value = true
+        return true
+      }
+    }
   }
 
   private final class EngineXPCOptionalBoolGate: @unchecked Sendable {

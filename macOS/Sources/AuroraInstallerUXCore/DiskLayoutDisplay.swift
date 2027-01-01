@@ -268,6 +268,21 @@
       }
     }
 
+    /// Smaller gaps aren't worth giving back; the removal service refuses them.
+    public static let returnableFreeBytes: UInt64 = 1 << 30
+
+    /// The free space directly after the macOS that is running, which can go
+    /// back to it whatever else is on the disk. Nil when there is none.
+    public var returnableSpaceID: String? {
+      // Only the running macOS has no Erase at all.
+      guard let running = rows.first(where: { $0.kind == .macOS && $0.erase == nil }),
+        let index = segments.firstIndex(where: { $0.id == running.id }),
+        index + 1 < segments.count, segments[index + 1].kind == .free,
+        segments[index + 1].bytes >= Self.returnableFreeBytes
+      else { return nil }
+      return segments[index + 1].id
+    }
+
     /// Selected before the person chooses: the largest free space, which
     /// changes nothing that is on the disk. Shrinking is never preselected.
     public var preselectedOption: Option? { options.first { $0.kind == .freeSpace } }
@@ -566,6 +581,9 @@
 #if os(macOS)
   /// The Erase sheet's lines, before the removal service's own review.
   public enum EraseSheetText {
+    public static let review =
+      "The installer checks the disk again. You’ll see exactly which partitions will be erased before you confirm."
+
     public static func removes(_ row: DiskLayoutDisplay.Row) -> String {
       let size = PlainLanguage.bytes(row.bytes)
       if row.kind == .aurora {

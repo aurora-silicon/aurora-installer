@@ -48,7 +48,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     stagingEstimate: (@Sendable (String, StagedInstallerArtifact) async throws -> UInt64)? = nil,
     startupCheck: (@Sendable (String, StagedInstallerArtifact) throws -> Void)? = nil,
     macOSFreeBytes: @escaping @Sendable () throws -> UInt64 = {
-      try MacOSStagingVolume.freeBytes()
+      if let directory = AuroraRecoveryInstall.workingDirectory {
+        return try MacOSStagingVolume.freeBytes(directory: directory)
+      }
+      return try MacOSStagingVolume.freeBytes()
     },
     stubVersion: String? = DeveloperMode.shared.requestedStubVersion
   ) {
@@ -415,7 +418,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if let recoveryAccountInspector {
       reply = try await recoveryAccountInspector()
     } else {
+      try await InstallerHelperSetup.ensureSessionLease()
       reply = try await accountClient().recoveryAccount(action: "inspect")
+      // A missing helper never clears the reminder. Only a successful
+      // authenticated inspection can replace it or report no work left.
+      if reply.target == nil || reply.reminder != nil {
+        do {
+          try Self.pendingJobStore().saveRecoveryReminder(reply.reminder)
+        } catch {
+          InstallerLog.error("Couldn’t save the Recovery reminder.")
+        }
+      }
     }
     return reply.target == nil ? nil : reply
   }
@@ -456,9 +469,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   var supportsParallelPayloadDownload: Bool {
-    guard let payload = lock.withLock({ plannedPayload }) else { return false }
-    return VerifiedArtifactStager().requiresNetwork(for: payload.artifact)
+    Self.canDeferPayload(
+      lock.withLock { plannedPayload?.artifact }, inRecovery: AuroraRecoveryInstall.isActive)
   }
+
+  // Recovery cannot hand off a partial download. Keep the plan, including
+  // the metered download prompt, on screen until the payload is verified.
+  static func canDeferPayload(_ payload: PinnedInstallerArtifact?, inRecovery: Bool) -> Bool {
+    guard !inRecovery, let payload else { return false }
+    return VerifiedArtifactStager().requiresNetwork(for: payload)
+  }
+
   // MARK: Fail-closed gates
 
   var installationBlocked: Bool {
@@ -1155,6 +1176,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     await helperProbe()
   }
 
+  func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws {
+    try await InstallerHelperSetup.ensureWithSystemDialog(
+      reenablingSwitchedOff: reenablingSwitchedOff)
+  }
+
   func ensureHelper(
     _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
   ) async throws {
@@ -1283,9 +1309,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// This build profile's private Application Support folder.
   private static func pendingJobStoreDirectory() throws -> URL {
     guard
-      let support = FileManager.default.urls(
-        for: .applicationSupportDirectory, in: .userDomainMask
-      ).first
+      let support = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory, in: .userDomainMask
+        ).first
     else { throw InstallerAppError.workspaceUnavailable }
     let base = support.appendingPathComponent(
       InstallerBuildProfile.current.workspaceName, isDirectory: true)
@@ -1334,6 +1361,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       journalProgress: journal)
     // A helper the installer package just replaced may still be starting.
     try await client.waitForHelper()
+    // A relaunched app must take over the lease before observing a job.
+    try await InstallerHelperSetup.ensureSessionLease()
     // Observing is read-only, so a job an earlier build of this installer
     // started can be looked up as it is. Continuing it waits for the
     // machine-owner password; see retryPendingRecovery.
@@ -1513,9 +1542,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
     }
-    if operation == .startHelperToResume {
-      throw InstallerAppError.approvalUnavailable
-    }
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw NSError(
         domain: "AuroraPrivateTest", code: 1,
@@ -1573,7 +1599,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return "The installation service reported: \(error)"
     }
     let deferredStagingDirectory: URL?
-    if operation == .install,
+    if AuroraRecoveryInstall.isActive && operation == .install {
+      guard bootMode == .dualBoot else { throw AuroraRecoveryError.changed }
+      try await waitUntilPayloadVerified()
+      deferredStagingDirectory = nil
+    } else if operation == .install,
       ["free", "resize"].contains(prepared.review.plan.candidateKind),
       VerifiedArtifactStager().requiresNetwork(for: prepared.review.assets.payload.artifact)
     {
@@ -1607,7 +1637,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
-          case .updateBootLoader, .startHelperToResume:
+          case .updateBootLoader:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
             return try await coordinator.retryRecoveryAuthorization(
@@ -1723,9 +1753,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// is needed. Keeping them took several GB from every later installation.
   private func discardDownloadsIfFinished(_ next: InstallerNextAction) {
     guard Self.finishedOnMac(next),
-      let support = FileManager.default.urls(
-        for: .applicationSupportDirectory, in: .userDomainMask
-      ).first
+      let support = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory, in: .userDomainMask
+        ).first
     else { return }
     lock.withLock { reusableAssets = nil }
     StubPrefetchOrchestrator.shared.cancelAndDiscard()
@@ -2024,10 +2055,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     buildProfile: InstallerBuildProfile, selection: AuroraInstallationSelection
   ) throws -> (staging: URL, scratch: URL, state: URL, handoff: URL) {
     guard
-      let applicationSupport = FileManager.default.urls(
-        for: .applicationSupportDirectory,
-        in: .userDomainMask
-      ).first
+      let applicationSupport = AuroraRecoveryInstall.applicationSupport
+        ?? FileManager.default.urls(
+          for: .applicationSupportDirectory,
+          in: .userDomainMask
+        ).first
     else {
       throw InstallerAppError.workspaceUnavailable
     }

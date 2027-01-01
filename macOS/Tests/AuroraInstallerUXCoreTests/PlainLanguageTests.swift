@@ -6,6 +6,39 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testOwnerPasswordAndServiceApprovalHaveSeparateExplanations() {
+      for (kind, purpose) in [
+        (InstallOperationKind.install, "disk changes"),
+        (.updateBootLoader, "startup disk"),
+        (.retryRecoveryAuthorization, "Recovery step"),
+      ] {
+        let context = CredentialSheetContext(kind: kind, bindingDigest: "")
+        let text = PlainLanguage.authorizeDescription(context)
+        XCTAssertTrue(text.contains("administrator password"))
+        XCTAssertTrue(text.contains(purpose))
+        XCTAssertTrue(text.contains("macOS may ask separately"))
+        XCTAssertTrue(text.contains("start the installation service"))
+        let disabled = PlainLanguage.authorizeDescription(context.withHelperSwitchedOff())
+        XCTAssertTrue(disabled.contains(purpose))
+        XCTAssertFalse(disabled.contains("ask separately"))
+        XCTAssertTrue(PlainLanguage.authorizeHelperSwitchedOffNotice.contains("macOS will ask"))
+      }
+    }
+
+    func testEraseReviewAndServiceMessagesDoNotPromisePasswordPrompts() {
+      XCTAssertTrue(PlainLanguage.removalCredentialsFirst.contains("each erase separately"))
+      XCTAssertTrue(EraseSheetText.review.contains("partitions"))
+      XCTAssertTrue(EraseSheetText.review.contains("before you confirm"))
+      XCTAssertFalse(PlainLanguage.helperRetiringDetail.contains("Aurora was removed"))
+      for text in [
+        EraseSheetText.review, PlainLanguage.authorizeHelperCancelled,
+        PlainLanguage.removalHelperSetupMessage(for: InstallerHelperSetupError.cancelled),
+        PlainLanguage.helperRetiringDetail,
+      ] {
+        XCTAssertFalse(text.localizedCaseInsensitiveContains("password"), text)
+      }
+    }
+
     func testAMessageShowsOneSentencePerLineAndKeepsEveryWord() {
       let detail =
         "macOS stub 27.2 is not one this Mac’s policy knows. Choose one of: macOS 13.5 (22G74). The disk wasn’t changed."

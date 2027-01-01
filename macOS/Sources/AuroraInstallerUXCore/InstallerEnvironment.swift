@@ -260,8 +260,7 @@
     /// The privileged helper is in place.
     public var isCurrent: Bool { status == .current }
 
-    /// Installation may be authorized: the helper is in place, or it will be
-    /// installed with the credentials the person types.
+    /// The helper is ready or this build can request approval from macOS.
     public var isReady: Bool { isCurrent || canInstall }
 
     /// The person switched the helper off in Login Items, and this build can
@@ -548,9 +547,6 @@
     /// Stages this release's Stage 1 for an existing installation, which
     /// Recovery then enrolls. Linux and its partitions stay as they are.
     case updateBootLoader
-    /// Starts the in-memory session helper after a reboot so a saved
-    /// installation can be loaded and resumed.
-    case startHelperToResume
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {
@@ -570,9 +566,8 @@
     /// stays up (fields locked) so a rejection appears in place instead of the
     /// sheet closing, the screen flipping, and the sheet coming back.
     public let isVerifying: Bool
-    /// The helper is switched off in Login Items. The sheet says so, and
-    /// authorizing from it turns the helper back on with the typed password;
-    /// the person can open Login Items instead.
+    /// The helper is switched off. Offer macOS approval to turn it back on
+    /// or let the person open Login Items.
     public let helperSwitchedOff: Bool
 
     public init(
@@ -740,12 +735,10 @@
     /// as `.disabled`. Quick: a switched-off helper is not registered, so the
     /// connection fails at once.
     func probeHelperStatus() async -> HelperDisplay
-    /// Makes the privileged helper ready for the action just authorized,
-    /// installing or replacing it with these credentials when needed, and
-    /// turning a switched-off helper back on only when the person chose to.
-    /// Called before `execute`; it keeps no credential. Throws
-    /// `EngineXPCSubmissionError.machineOwnerCredentialsRejected` when the
-    /// credentials are wrong, and `InstallerHelperSetupError` otherwise.
+    /// Read a saved job after a restart with system approval only.
+    func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws
+    /// Validate the owner for the requested operation. Any helper launch
+    /// uses the system dialog independently of that credential.
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws

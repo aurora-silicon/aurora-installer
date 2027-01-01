@@ -904,6 +904,7 @@
     func discardApproval() { base.discardApproval() }
     func refreshHelperStatus() -> HelperDisplay { base.refreshHelperStatus() }
     func probeHelperStatus() async -> HelperDisplay { await base.probeHelperStatus() }
+    func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws {}
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws {}

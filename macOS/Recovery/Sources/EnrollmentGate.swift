@@ -44,6 +44,37 @@ enum EnrollmentGateIssue: String, Error, Identifiable, LocalizedError {
 }
 
 enum EnrollmentGate {
+  /// Require the selected group in both bputil's heading and the policy itself.
+  static func paired(policy: String, group: String) -> Bool {
+    guard EnrollmentGate.issue(isRecovery: true, isRoot: true, policy: policy) == nil,
+      let id = UUID(uuidString: group), id.uuidString == group
+    else { return false }
+    var headings = 0
+    var targets = 0
+    var pairs = 0
+    for line in policy.split(whereSeparator: { $0.isNewline }) {
+      let row = line.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").uppercased()
+      if row.hasPrefix("OPERATING ON VOLUME GROUP UUID") {
+        guard row == "OPERATING ON VOLUME GROUP UUID " + group else { return false }
+        headings += 1
+      } else if row.hasPrefix("VOLUME GROUP UUID") {
+        guard let colon = row.firstIndex(of: ":"),
+          row[..<colon].trimmingCharacters(in: .whitespaces) == "VOLUME GROUP UUID (VUID)",
+          row[row.index(after: colon)...].trimmingCharacters(in: .whitespaces) == group
+        else { return false }
+        targets += 1
+      } else if let colon = row.firstIndex(of: ":"),
+        ["OS PAIRING STATUS", "PAIRING"].contains(
+          row[..<colon].trimmingCharacters(in: .whitespaces))
+      {
+        guard row[row.index(after: colon)...].trimmingCharacters(in: .whitespaces) == "PAIRED"
+        else { return false }
+        pairs += 1
+      }
+    }
+    return headings == 1 && targets == 1 && pairs == 1
+  }
+
   static func issue(isRecovery: Bool, isRoot: Bool, policy: String?) -> EnrollmentGateIssue? {
     guard isRecovery else { return .notRecovery }
     guard isRoot else { return .rootRequired }

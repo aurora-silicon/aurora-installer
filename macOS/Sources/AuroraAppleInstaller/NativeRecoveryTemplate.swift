@@ -70,11 +70,16 @@
       return data
     }
 
+    static var storagePath: String {
+      AuroraRecoveryInstall.workingDirectory?.appendingPathComponent("RecoveryTemplate").path
+        ?? InstallerProductIdentity.installedRecoveryTemplateDirectory
+    }
+
     static func prepare(package: ImportedEngineHandoffPackage) throws
       -> PreparedNativeRecoveryTemplate
     {
       guard let archive = package.recoveryTemplateURL,
-        let requirement = requirement(environment: ProcessInfo.processInfo.environment)
+        let requirement = requirement(environment: AuroraRecoveryInstall.signingEnvironment)
       else { throw NativeRecoveryTemplateError.unavailable }
       let prepared = try prepare(
         archive: archive, in: package.packageURL.deletingLastPathComponent(),
@@ -106,13 +111,14 @@
     /// Refresh from the authenticated app at handoff, without starting or
     /// replaying an installation. The helper still chooses the signature policy.
     static func refresh(data: Data, in parent: URL) throws {
-      guard let requirement = requirement(environment: ProcessInfo.processInfo.environment) else {
+      guard let requirement = requirement(environment: AuroraRecoveryInstall.signingEnvironment)
+      else {
         throw NativeRecoveryTemplateError.unavailable
       }
       try refresh(
         data: data, in: parent,
         destination: URL(
-          fileURLWithPath: InstallerProductIdentity.installedRecoveryTemplateDirectory),
+          fileURLWithPath: NativeRecoveryTemplate.storagePath),
         owner: 0, requirement: requirement)
     }
 
@@ -202,7 +208,7 @@
     private static func publish(_ prepared: PreparedNativeRecoveryTemplate) throws {
       try publish(
         prepared,
-        to: URL(fileURLWithPath: InstallerProductIdentity.installedRecoveryTemplateDirectory),
+        to: URL(fileURLWithPath: NativeRecoveryTemplate.storagePath),
         owner: 0,
         verify: { try verify($0, requirement: prepared.requirement) })
     }

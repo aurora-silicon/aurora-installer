@@ -17,6 +17,7 @@
     welcome.recoveryInterface = true
     precondition(resolve(welcome) == .init(title: "Restore", isEnabled: false, wait: .verifying))
     precondition(RecoveryPrimaryAction.resolve(Inputs(stage: .installing)) == nil)
+    precondition(RecoveryPrimaryAction.resolve(Inputs(stage: .checking)) == nil)
     // Continue and Restore also wait while the Recovery tools are prepared.
     welcome = Inputs(stage: .welcome, preparingTools: true)
     precondition(resolve(welcome) == .init(title: "Continue", isEnabled: false, wait: .preparing))
@@ -47,6 +48,14 @@
     precondition(resolve(complete).title == "Create Recovery Account")
     complete = Inputs(stage: .complete, accountAlreadyStarted: true, offersAccount: true)
     precondition(resolve(complete).title == "Finish Recovery Account")
+    complete = Inputs(stage: .complete, accountNeedsAuthorization: true)
+    precondition(resolve(complete).title == "Open Startup Disk…")
+    complete.offersAccount = true
+    complete.accountAlreadyStarted = true
+    precondition(resolve(complete).title == "Finish Recovery Account")
+    complete.offersAccount = false
+    complete.accountNeedsAuthorization = false
+    precondition(resolve(complete).title == "Restart")
 
     // Every wait has something to tell VoiceOver.
     for wait in [RecoveryWait.verifying, .preparing, .creatingAccount, .restarting] {

@@ -285,26 +285,10 @@
       // one that can't be asked (older, or refusing this app) counts as idle
       // only while no engine process runs under it.
       let token = UUID().uuidString
-      let probe = probe
-      let clearance: Clearance
-      switch status {
-      case .outdated:
-        switch await probe.prepareForReplacement(token: token) {
-        case true?:
-          clearance = .held
-        case false?:
-          return .busy
-        case nil:
-          // The reply may have been lost after a hold was granted; release
-          // it, which only the holder's token can, so the helper doesn't
-          // refuse work until it lapses.
-          await probe.cancelReplacement(token: token)
-          guard await probe.observeWork() == .idle else { return .busy }
-          clearance = .unaskable
-        }
-      default:
-        clearance = .nothingInstalled
+      guard let clearance = await prepareClearance(status: status, token: token) else {
+        return .busy
       }
+      let probe = probe
       let confirm: @Sendable () async -> Bool = {
         await Self.stillClear(clearance, probe: probe, token: token)
       }
@@ -313,6 +297,72 @@
         await probe.cancelReplacement(token: token)
       }
       return outcome
+    }
+
+    /// Makes the helper current using macOS's own administrator dialog instead
+    /// of credentials typed into the app.
+    public func ensureCurrentWithDialog(
+      reenablingSwitchedOff: Bool = false
+    ) async -> InstallerHelperProvisioningOutcome {
+      let status = await probeStatus()
+      switch status {
+      case .current:
+        return .alreadyCurrent
+      case .disabled where !reenablingSwitchedOff:
+        return .disabled
+      case .busy:
+        return .busy
+      case .missing, .outdated, .disabled:
+        break
+      }
+      let token = UUID().uuidString
+      guard let clearance = await prepareClearance(status: status, token: token) else {
+        return .busy
+      }
+      let probe = probe
+      let confirm: @Sendable () async -> Bool = {
+        await Self.stillClear(clearance, probe: probe, token: token)
+      }
+      let outcome: InstallerHelperProvisioningOutcome
+      switch await blesser.blessWithDialog(confirm: confirm) {
+      case .blessed:
+        outcome = await confirmCurrent(.installedWithDialog)
+      case .refused, .cancelled:
+        outcome = .cancelled
+      case .unavailable:
+        outcome = .unavailable
+      case .declined:
+        outcome = .busy
+      case .failed(let message):
+        outcome = .failed(message)
+      }
+      if !outcome.installed {
+        await probe.cancelReplacement(token: token)
+      }
+      return outcome
+    }
+
+    private func prepareClearance(
+      status: InstallerHelperStatus, token: String
+    ) async -> Clearance? {
+      switch status {
+      case .outdated:
+        switch await probe.prepareForReplacement(token: token) {
+        case true?:
+          return .held
+        case false?:
+          return nil
+        case nil:
+          // The reply may have been lost after a hold was granted; release
+          // it, which only the holder's token can, so the helper doesn't
+          // refuse work until it lapses.
+          await probe.cancelReplacement(token: token)
+          guard await probe.observeWork() == .idle else { return nil }
+          return .unaskable
+        }
+      default:
+        return .nothingInstalled
+      }
     }
 
     private enum Clearance: Sendable, Equatable {

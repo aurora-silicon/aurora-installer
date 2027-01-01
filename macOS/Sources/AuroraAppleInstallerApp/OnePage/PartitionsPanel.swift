@@ -33,6 +33,7 @@ struct PartitionsPanel: View {
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onOpenStartupDisk: () -> Void = {}
+  var onReturnSpace: () -> Void = {}
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
@@ -53,8 +54,10 @@ struct PartitionsPanel: View {
               onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
             )
             .zIndex(row.id == menuPreviewRow ? 1 : 0)
-          case .free(_, let bytes, let installable):
-            FreeSpaceRowView(bytes: bytes, installable: installable)
+          case .free(let id, let bytes, let installable):
+            FreeSpaceRowView(
+              bytes: bytes, installable: installable, enabled: enabled,
+              onReturn: id == layout.returnableSpaceID ? onReturnSpace : nil)
           }
         }
       }
@@ -114,11 +117,13 @@ struct PartitionsPanel: View {
 
 // MARK: - Rows
 
-/// Free space in the list. It has no actions: installing into it is one of
-/// the choices below.
+/// Free space in the list. Installing into it is one of the choices below;
+/// directly after macOS it can also go back to macOS.
 struct FreeSpaceRowView: View {
   let bytes: UInt64
   let installable: Bool
+  var enabled = true
+  var onReturn: (() -> Void)?
 
   var body: some View {
     HStack(spacing: Space.m) {
@@ -137,11 +142,18 @@ struct FreeSpaceRowView: View {
         .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
         .monospacedDigit()
       }
+      .accessibilityElement(children: .combine)
       Spacer(minLength: 8)
+      if let onReturn {
+        Button(PlainLanguage.returnSpaceButton, action: onReturn)
+          .partitionRowButton()
+          .disabled(!enabled)
+          .help(PlainLanguage.returnSpaceHelp)
+      }
     }
     .padding(.horizontal, Space.m)
     .frame(minHeight: 44)
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
   }
 }
 
@@ -637,9 +649,7 @@ struct EraseInstallationSheet: View {
         if let keptText {
           Label(keptText, systemImage: "checkmark.circle")
         }
-        Label(
-          "Next, the removal service checks the disk again, shows exactly what it erases, and asks for your password.",
-          systemImage: "lock")
+        Label(EraseSheetText.review, systemImage: "lock")
       }
       .font(InstallerTheme.detail).foregroundStyle(flavour.palette.secondaryText.color)
       .fixedSize(horizontal: false, vertical: true)

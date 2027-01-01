@@ -328,6 +328,31 @@
       XCTAssertThrowsError(try choose("apple,j999", chip: 0x6050, boot: "mBoot-99999.1.1"))
     }
 
+    func testRecoveryUsesMeasuredFirmwareRegardlessOfTheBootedImage() throws {
+      let policy = try NativeInspectionPolicy.sealed()
+      let device = "apple,j700"
+      func select(boot: String?, main: String?, sfr: String?) throws -> String {
+        let hardware = NativeInspectionHardware(
+          chipID: 0x8140, bootVersion: boot, macOSVersion: nil,
+          recoveryVersion: sfr, mainFirmwareVersion: main)
+        return try NativeFirmwareSelection.chooseQualifiedDefault(
+          deviceIdentifier: device, facts: .init(deviceIdentifier: device, hardware: hardware),
+          policy: policy
+        ).version
+      }
+      let current = "mBoot-20457.41.3"
+      let sfr = "26.2.123.0.0,0"
+      // A 26.7.5 Recovery on an updated Mac has the same SFR as a 27.2
+      // Recovery on that Mac. Neither image supplies a firmware measurement.
+      XCTAssertEqual(try select(boot: current, main: "27.2", sfr: sfr), "27.2")
+      XCTAssertThrowsError(try select(boot: "mBoot-20457.41.2", main: "27.2", sfr: sfr))
+      XCTAssertThrowsError(try select(boot: current, main: "26.7.5", sfr: sfr))
+      XCTAssertThrowsError(try select(boot: current, main: "27.2", sfr: "25.7.83.0.0,0"))
+      XCTAssertThrowsError(try select(boot: nil, main: "27.2", sfr: sfr))
+      XCTAssertThrowsError(try select(boot: current, main: nil, sfr: sfr))
+      XCTAssertThrowsError(try select(boot: current, main: "27.2", sfr: nil))
+    }
+
     func testDTBackedT6050MacsUseThePinnedUniversalFirmware() throws {
       let policy = try NativeInspectionPolicy.sealed()
       let metadata = try NativeInstallationMetadata(
