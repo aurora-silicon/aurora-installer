@@ -1044,7 +1044,11 @@ def main():
             wanted = {'esp/aurora/stage1.bin', 'esp/aurora/stage1.macho', 'aurora-volume.icns'} | {
                 'esp/m1n1/boot-%s.bin' % b for b in boards} | {
                 name for name in members if CONFINED_MEMBER.fullmatch(name)}
-            archive = Path(args.cache) / (profile + '-' + model['payloadDigest'][7:19] + '-esp-v3.zip')
+            # Cached ZIPs contain real bytes only for the requested members;
+            # another machine selection must not reuse their placeholders.
+            member_key = hashlib.sha256(json.dumps(sorted(wanted)).encode()).hexdigest()
+            archive = Path(args.cache) / (profile + '-' + model['payloadDigest'][7:] +
+                                          '-esp-v4-' + member_key + '.zip')
             if not archive.exists():
                 esp_archive(remote, members, wanted, archive)
             with zipfile.ZipFile(archive) as z:
