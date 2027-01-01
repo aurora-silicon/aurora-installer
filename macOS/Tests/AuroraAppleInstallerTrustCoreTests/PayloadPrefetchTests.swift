@@ -446,7 +446,7 @@
         makeFreeSpace: { _ in freeSpace },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { item, work, progress in
+        stage: { item, work, _, progress in
           // Supply the missing part locally. Run the real checks and assembly.
           let kept = work.appendingPathComponent(item.parts[0].fileName)
           guard try Data(contentsOf: kept) == chunks[0] else {
