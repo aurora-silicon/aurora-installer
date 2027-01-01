@@ -521,7 +521,10 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     if reuse_payload:
         # Interrupted metadata assembly can reuse only a closed, fully verified ZIP.
         with zipfile.ZipFile(payload) as archive:
-            if set(archive.namelist()) != set(files) | {manifest_name}:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate member name in existing payload")
+            if set(names) != set(files) | {manifest_name}:
                 raise ValueError('existing payload member inventory differs')
             if archive.read(manifest_name) != manifest_data:
                 raise ValueError('existing Recovery manifest differs')
