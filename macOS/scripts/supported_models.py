@@ -71,7 +71,11 @@ def coverage_errors(identifiers: list[str]) -> list[str]:
             "every supported Mac must be enabled; missing "
             + ", ".join(missing)
         )
+    seen = set()
     for identifier in identifiers:
+        if identifier in seen:
+            errors.append(f"{identifier} is enabled more than once")
+        seen.add(identifier)
         if identifier in refused:
             errors.append(f"{identifier} is refused: {refused[identifier]}")
         elif identifier not in supported:
