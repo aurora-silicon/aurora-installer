@@ -42,6 +42,7 @@ import stat
 import struct
 import sys
 import uuid
+import weakref
 import zlib
 
 ROLE_SYSTEM, ROLE_DATA = 1, 0x40
@@ -90,6 +91,10 @@ MAX_WALK_BYTES = 1 << 30
 
 class ApfsError(Exception):
     pass
+
+
+class ApfsPathNotFound(ApfsError):
+    """A directory was read successfully and did not contain this entry."""
 
 
 # What parsing a damaged structure raises: a field that points outside its
@@ -267,6 +272,19 @@ def lzvn_decode(src, size):
     return out
 
 
+class _FileSource:
+    """Own the file backing a path reader for as long as it is referenced."""
+
+    def __init__(self, path):
+        # Accept paths only, not caller-owned descriptor integers. Python's
+        # binary files are read-only here and non-inheritable.
+        self.file = open(os.fspath(path), "rb", buffering=0)
+        weakref.finalize(self, self.file.close)
+
+    def pread(self, n, offset):
+        return os.pread(self.file.fileno(), n, offset)
+
+
 class Device:
     """A block device or image, opened O_RDONLY, or any object with
     pread(n, offset) (aea_ro.Archive: an IPSW's decoded root image)."""
@@ -275,8 +293,7 @@ class Device:
         if hasattr(path, "pread"):
             self.src = path
         else:
-            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-            self.src = type("_Fd", (), {"pread": staticmethod(lambda n, off: os.pread(fd, n, off))})
+            self.src = _FileSource(path)
         self.bs = 4096
 
     def read(self, paddr, n=1):
@@ -661,13 +678,15 @@ class Volume:
     def resolve(self, path):
         ino, kind = ROOT_DIR_INO, 4
         for part in [p for p in path.split("/") if p]:
+            if kind != 4:
+                raise ApfsError(f"{path}: parent of {part} is not a directory")
             kids = self.children(ino)
             hit = kids.get(part)
             if hit is None and self.incompat & 0x1:
                 low = {k.casefold(): v for k, v in kids.items()}
                 hit = low.get(part.casefold())
             if hit is None:
-                raise ApfsError(f"{path}: {part} not found")
+                raise ApfsPathNotFound(f"{path}: {part} not found")
             ino, kind = hit
         return ino, kind
 

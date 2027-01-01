@@ -22,7 +22,7 @@
     /// The package defines AURORA_ENABLE_OMARCHY for the library only, from
     /// the same environment variable.
     private static let omarchyAvailability: DistributionDescriptor.Availability =
-      ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] == "1" ? .everyone : .hidden
+      ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" ? .everyone : .hidden
 
     private static let expected = [
       Expected(
@@ -63,13 +63,13 @@
         notice:
           "Aurora, based on Ubuntu 26.04, is not provided or endorsed by Canonical. "
           + "Ubuntu is a registered trademark of Canonical Ltd.",
-        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .developerOnly),
+        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .everyone),
       Expected(
         id: "omarchy", title: "Omarchy Aurora", shortTitle: "Omarchy",
         desktops: ["hyprland"], defaultDesktop: "hyprland",
         notice:
           "Omarchy Aurora combines Omarchy with Aurora's Arch Linux ARM hardware stack and is "
-          + "not provided or endorsed by the Omarchy project.",
+          + "not provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
         legacyTitles: ["Omarchy"], layouts: ["alarm-btrfs-v1": "btrfs"],
         availability: omarchyAvailability),
     ]
@@ -110,7 +110,8 @@
           "Familiar and customizable", "Clean and focused", "Lightweight shell",
           "Omarchy\u{2019}s tiling desktop",
         ].map { Array($0.utf8) })
-      XCTAssertEqual(desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, nil])
+      XCTAssertEqual(
+        desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop"])
       XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling])
       XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland])
       for desktop in desktops {
@@ -161,11 +162,34 @@
       XCTAssertEqual(AuroraInstallationSelection().summary, "Aurora Fedora Remix · GNOME")
     }
 
+    func testStartupVolumesAreNamedAuroraAndTheDistribution() {
+      XCTAssertEqual(
+        DistributionRegistry.all.map(\.startupName),
+        [
+          "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
+          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+        ])
+      for entry in DistributionRegistry.all {
+        // A payload that names the entry by its full name gets the startup name.
+        XCTAssertEqual(
+          DistributionRegistry.startupVolumeName(forPayloadName: entry.title), entry.startupName)
+        // No desktop in the name.
+        for desktop in entry.desktops {
+          XCTAssertFalse(entry.startupName.contains(desktop.title), entry.id)
+        }
+      }
+      for earlier in DistributionRegistry.all.flatMap(\.legacyTitles) + ["Fixture"] {
+        XCTAssertEqual(DistributionRegistry.startupVolumeName(forPayloadName: earlier), earlier)
+      }
+    }
+
     func testRecognizedTitlesAndESPLabelsAreUnchanged() {
       let titles: Set<String> = [
         "Aurora Fedora Remix", "Aurora Alarm", "Aurora NixOS", "Omarchy Aurora",
         "Aurora, based on Debian testing", "Aurora, based on Ubuntu 26.04",
         "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
+        // Startup volume names.
+        "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
       ]
       XCTAssertEqual(NativeKnownInstallations.recognizedTitles, titles)
       // InstallConfESPLocator adds "EFI - OMARC" itself; "Omarchy" maps to it.
@@ -211,13 +235,14 @@
     func testLogosAreOnlyThoseTheProjectsTermsAllow() {
       // Fedora Remix, NixOS and Debian logos are licensed for identification;
       // Arch Linux ARM's logo is shown on the Arch Linux ARM choice only under
-      // written permission (2026-12-02). BrandSources/manifest.json records
-      // each asset's source, licence, and permission.
+      // written permission (2026-12-02). Ubuntu's is our own drawing, not
+      // Canonical's logo. BrandSources/manifest.json records each asset's
+      // source, licence, and permission.
       XCTAssertEqual(
         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
         [
           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
-          "debian": "debian", "ubuntu": nil,
+          "debian": "debian", "ubuntu": "ubuntu",
         ])
     }
 

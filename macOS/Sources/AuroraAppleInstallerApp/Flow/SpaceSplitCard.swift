@@ -3,7 +3,7 @@ import AuroraInstallerUXCore
 import SwiftUI
 
 /// The Space screen's one card: what macOS keeps and what the new system
-/// gets in two big numbers, the Light, Balanced and Half presets between
+/// gets in two big numbers, the Light, Balanced, Half and Max presets between
 /// them on the numbers' centre line (mockup Space), an exact-size edit pencil,
 /// and the disk as a compact bar whose boundary is the handle. Drag the
 /// boundary, click a preset, type an exact size, or focus the bar and press
@@ -11,19 +11,22 @@ import SwiftUI
 struct SpaceSplitCard: View {
   let plan: PlanDisplay
   let targetName: String
-  let isBusy: Bool
+  var planRevision = 0
   var pendingAllocationBytes: UInt64? = nil
   let onSizeChosen: (UInt64) -> Void
   var onEditingChange: (Bool) -> Void = { _ in }
   var opensSizePromptForPreview = false
 
   @Environment(\.installerFlavour) private var flavour
-  /// The size under the finger, before it is checked.
+  /// The size under the pointer while dragging or awaiting replan confirmation.
   @State private var draggedBytes: UInt64?
+  @State private var isDragging = false
   @State private var sizeInput = DiskSizeInput()
   @State private var showsSizePrompt = false
 
   private nonisolated static let gigabyte: Double = 1_000_000_000
+  /// Suggested minimum allocation when the person plans to install games.
+  nonisolated static let gamesRecommendedBytes: UInt64 = 100_000_000_000
 
   private var shownBytes: UInt64 { draggedBytes ?? pendingAllocationBytes ?? plan.auroraBytes }
   private var macOSBytes: UInt64 { plan.macOSBytes(for: shownBytes) }
@@ -53,7 +56,9 @@ struct SpaceSplitCard: View {
           macOSBytes: macOSBytes, macOSUsedBytes: macOSUsedBytes,
           otherBytes: otherBytes, unallocatedBytes: unallocatedBytes,
           newBytes: shownBytes, targetName: targetName, isResizable: plan.isResizable,
+          isDragging: isDragging,
           macOSSpaceCaution: plan.macOSSpaceCaution(for: shownBytes),
+          onDragStart: { beginDrag() },
           onDrag: { fraction in drag(to: fraction) },
           onDragEnd: { commit() },
           onStep: { direction in step(direction) }
@@ -67,13 +72,12 @@ struct SpaceSplitCard: View {
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("plan-fixed-extent")
         }
-        if isBusy {
-          HStack(spacing: Space.xs) {
-            NativeSpinner().controlSize(.small)
-            Text("Checking available space…")
-              .font(InstallerTheme.caption)
-              .foregroundStyle(flavour.palette.secondaryText.color)
-          }
+        if let guidance = Self.sizingGuidance(for: plan, targetName: targetName) {
+          Text(guidance)
+            .font(InstallerTheme.caption)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("plan-sizing-guidance")
         }
         ForEach(plan.spaceCautions(for: shownBytes), id: \.self) { caution in
           CautionCallout(text: caution)
@@ -92,6 +96,8 @@ struct SpaceSplitCard: View {
         onApply: applySizeEdit, onCancel: cancelSizeEdit)
     }
     .onChange(of: plan.auroraBytes) { _, _ in draggedBytes = nil }
+    // A fresh check can clamp the request back to the previous allocation.
+    .onChange(of: planRevision) { _, _ in draggedBytes = nil }
     .onAppear {
       #if DEBUG
         if opensSizePromptForPreview { beginSizeEdit() }
@@ -125,7 +131,6 @@ struct SpaceSplitCard: View {
         Text(PlainLanguage.bytes(bytes))
           .font(.system(.largeTitle, design: .rounded).weight(.bold))
           .monospacedDigit()
-          .contentTransition(.numericText())
           .foregroundStyle(accent ? flavour.palette.accent.color : flavour.palette.text.color)
           .lineLimit(1)
           .minimumScaleFactor(0.6)
@@ -162,43 +167,79 @@ struct SpaceSplitCard: View {
     case light = "Light"
     case balanced = "Balanced"
     case half = "Half"
+    case max = "Max"
     var id: String { rawValue }
   }
 
   private var presets: some View {
-    HStack(spacing: Space.xs) {
+    HStack(spacing: 2) {
       ForEach(Preset.allCases) { preset in
-        PresetChip(title: preset.rawValue, selected: activePreset == preset) {
+        let isSelected = activePreset == preset
+        Button {
           choose(bytes(for: preset))
+        } label: {
+          Text(preset.rawValue)
+            .font(Font.caption.weight(isSelected ? .semibold : .medium))
+            .foregroundStyle(
+              isSelected ? flavour.palette.text.color : flavour.palette.secondaryText.color
+            )
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background {
+              if isSelected {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                  .fill(flavour.palette.background.color)
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                      .strokeBorder(flavour.palette.border.color, lineWidth: 1)
+                  )
+              }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
       }
     }
+    .padding(3)
+    .background(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .fill(flavour.palette.raised.color)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(flavour.palette.border.color, lineWidth: 1)
+    )
     .disabled(!plan.isResizable)
   }
 
   /// Light: the least the system needs. Balanced: the installer's own
   /// recommendation, else a third of the disk. Half: half of the disk.
+  /// Max: the largest Linux allocation, shrinking macOS to its minimum size.
   func bytes(for preset: Preset) -> UInt64 {
     Self.bytes(for: preset, in: plan)
   }
 
   nonisolated static func bytes(for preset: Preset, in plan: PlanDisplay) -> UInt64 {
     let total = Double(plan.diskTotalBytes)
-    let wanted: Double =
-      switch preset {
-      case .light: Double(plan.minimumBytes)
-      case .balanced: plan.recommendedAuroraBytes.map { Double($0) } ?? total / 3
-      case .half: total / 2
-      }
-    return clamp(wanted, in: plan)
+    switch preset {
+    case .light: return clamp(Double(plan.minimumBytes), in: plan)
+    case .balanced:
+      return clamp(plan.recommendedAuroraBytes.map { Double($0) } ?? total / 3, in: plan)
+    case .half: return clamp(total / 2, in: plan)
+    case .max: return plan.maximumBytes
+    }
   }
 
   /// At most one preset matches the displayed whole-GB size, so tight disks
   /// never highlight two presets at once and aligned recommendations still
-  /// highlight Balanced.
+  /// highlight Balanced. When half of the disk exceeds `maximumBytes`, Max
+  /// takes precedence over Half so clicking Max highlights Max.
   nonisolated static func selectedPreset(for shownBytes: UInt64, in plan: PlanDisplay) -> Preset? {
     let shownGB = UInt64((Double(shownBytes) / gigabyte).rounded())
-    return Preset.allCases.first { preset in
+    let halfFits = Double(plan.diskTotalBytes) / 2 <= Double(plan.maximumBytes)
+    let order: [Preset] = halfFits ? Preset.allCases : [.light, .balanced, .max, .half]
+    return order.first { preset in
       let presetGB = UInt64((Double(bytes(for: preset, in: plan)) / gigabyte).rounded())
       return presetGB == shownGB
     }
@@ -228,17 +269,49 @@ struct SpaceSplitCard: View {
       + "macOS stays \(PlainLanguage.bytes(macOSBytes)) and isn’t changed."
   }
 
+  /// Permanent sizing guidance shown under the bar so people know before
+  /// installing that Linux cannot be grown into space freed from macOS later,
+  /// and how much space to leave for games.
+  nonisolated static func sizingGuidance(
+    for plan: PlanDisplay, targetName: String
+  ) -> String? {
+    guard plan.allocationSource != .freeExtent else { return nil }
+    guard plan.isResizable else {
+      return "You can’t make \(targetName) bigger later without reinstalling."
+    }
+    if plan.maximumBytes >= Self.gamesRecommendedBytes {
+      return
+        "You can’t make \(targetName) bigger later without reinstalling. "
+        + "Choose at least 100 GB if you want room for games."
+    }
+    return
+      "You can’t make \(targetName) bigger later without reinstalling. "
+      + "Games can take 100 GB or more, so give \(targetName) as much room as you can spare."
+  }
+
   // MARK: Changes
 
-  private func drag(to fraction: Double) {
+  private func beginDrag() {
+    isDragging = true
     onEditingChange(true)
-    draggedBytes = Self.draggedAllocationBytes(fraction: fraction, in: plan)
+  }
+
+  private func drag(to fraction: Double) {
+    let next = Self.draggedAllocationBytes(fraction: fraction, in: plan)
+    if draggedBytes != next { draggedBytes = next }
   }
 
   private func commit() {
+    isDragging = false
     onEditingChange(false)
     guard let chosen = draggedBytes else { return }
-    choose(chosen)
+    if chosen == plan.auroraBytes && pendingAllocationBytes == nil {
+      draggedBytes = nil
+    } else {
+      // Hold `draggedBytes` until the checked plan arrives so the bar never
+      // snaps back to the previous size while the replan task starts.
+      onSizeChosen(chosen)
+    }
   }
 
   private func step(_ direction: Int) {
@@ -250,16 +323,20 @@ struct SpaceSplitCard: View {
   }
 
   private func choose(_ bytes: UInt64) {
-    draggedBytes = nil
-    if bytes != plan.auroraBytes || pendingAllocationBytes != nil { onSizeChosen(bytes) }
+    if bytes == plan.auroraBytes && pendingAllocationBytes == nil {
+      draggedBytes = nil
+    } else {
+      draggedBytes = bytes
+      onSizeChosen(bytes)
+    }
   }
 }
 
 /// The disk bar: macOS (with used space drawn darker), optional Other/Free
 /// storage when present, and the new system (the brand gradient under a slowly
 /// moving hatch). When resizable, the boundary is a draggable handle with grip
-/// dots, resize cursor on hover, and arrow keys when focused; fixed free-space
-/// plans render read-only with no grip handle.
+/// dots and arrow keys when focused; fixed free-space plans render read-only
+/// with no grip handle.
 struct SpaceSplitBar: View {
   let macOSBytes: UInt64
   let macOSUsedBytes: UInt64
@@ -268,7 +345,10 @@ struct SpaceSplitBar: View {
   let newBytes: UInt64
   let targetName: String
   var isResizable: Bool = true
+  var isDragging: Bool = false
   var macOSSpaceCaution: String? = nil
+  /// Called once on pointer down before drags begin.
+  var onDragStart: () -> Void = {}
   /// The boundary's position, 0 at the left edge and 1 at the right.
   let onDrag: (Double) -> Void
   let onDragEnd: () -> Void
@@ -276,10 +356,8 @@ struct SpaceSplitBar: View {
   let onStep: (Int) -> Void
 
   @Environment(\.installerFlavour) private var flavour
-  @Environment(\.isEnabled) private var isEnabled
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var hovered = false
   @FocusState private var focused: Bool
 
   /// Compact split-bar height matching the signed-off Space mockup.
@@ -324,11 +402,13 @@ struct SpaceSplitBar: View {
         if isResizable {
           handle
             .offset(x: split - Self.handleWidth / 2)
-            .gesture(
-              DragGesture(minimumDistance: 0, coordinateSpace: .named("space-bar"))
-                .onChanged { value in onDrag(Double(value.location.x / max(1, width))) }
-                .onEnded { _ in onDragEnd() }
-            )
+            .allowsHitTesting(false)
+          SpaceDragOverlay(
+            splitFraction: width > 0 ? Double(split / width) : 0.5,
+            onDragStart: onDragStart,
+            onDrag: onDrag,
+            onDragEnd: onDragEnd
+          )
         } else {
           Rectangle()
             .fill(flavour.palette.background.color)
@@ -338,6 +418,7 @@ struct SpaceSplitBar: View {
             .accessibilityHidden(true)
         }
       }
+      .transaction { $0.animation = nil }
     }
     .coordinateSpace(.named("space-bar"))
     .frame(height: Self.height)
@@ -404,17 +485,17 @@ struct SpaceSplitBar: View {
   }
 
   private func newPart(width: CGFloat) -> some View {
-    let minLabelWidth = max(72, CGFloat(targetName.count) * 8 + Space.l + Space.m)
-    return ZStack(alignment: .trailing) {
+    return ZStack {
       LinearGradient(
         colors: flavour.palette.gradientColors, startPoint: .leading, endPoint: .trailing)
-      MovingHatch(animated: !reduceMotion)
+      MovingHatch(animated: !reduceMotion && !isDragging)
       Text(targetName)
         .font(Font.callout.weight(.semibold))
         .foregroundStyle(newPartTextColor)
         .lineLimit(1)
-        .padding(.trailing, Space.l)
-        .opacity(width > minLabelWidth ? 1 : 0)
+        .minimumScaleFactor(0.8)
+        .padding(.horizontal, Space.m)
+        .opacity(width > 84 ? 1 : 0)
     }
     .frame(width: width)
   }
@@ -424,9 +505,6 @@ struct SpaceSplitBar: View {
       Rectangle()
         .fill(flavour.palette.background.color)
         .frame(width: Self.handleWidth)
-        .shadow(
-          color: flavour.palette.accent.color.opacity(hovered || focused ? 0.8 : 0),
-          radius: 8)
       VStack(spacing: 3) {
         ForEach(0..<3, id: \.self) { _ in
           Circle().fill(flavour.palette.secondaryText.color).frame(width: 3, height: 3)
@@ -435,12 +513,70 @@ struct SpaceSplitBar: View {
     }
     .frame(width: Self.handleWidth)
     .frame(maxHeight: .infinity)
-    .contentShape(Rectangle().inset(by: -6))
-    .onHover { inside in
-      hovered = inside && isEnabled
-      if hovered { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+  }
+}
+
+/// Native AppKit pointer tracker for `SpaceSplitBar`. Tracks `mouseDown` /
+/// `mouseDragged` / `mouseUp` directly in the view's own coordinate space so
+/// SwiftUI re-renders during drag can never jitter or interrupt pointer capture,
+/// and preserves grab offset when starting on the handle so mouse-down never
+/// jumps.
+private struct SpaceDragOverlay: NSViewRepresentable {
+  let splitFraction: Double
+  let onDragStart: () -> Void
+  let onDrag: (Double) -> Void
+  let onDragEnd: () -> Void
+
+  func makeNSView(context: Context) -> DragTrackerView {
+    let view = DragTrackerView()
+    view.splitFraction = splitFraction
+    view.onDragStart = onDragStart
+    view.onDrag = onDrag
+    view.onDragEnd = onDragEnd
+    return view
+  }
+
+  func updateNSView(_ nsView: DragTrackerView, context: Context) {
+    nsView.splitFraction = splitFraction
+    nsView.onDragStart = onDragStart
+    nsView.onDrag = onDrag
+    nsView.onDragEnd = onDragEnd
+  }
+
+  final class DragTrackerView: NSView {
+    var splitFraction: Double = 0.5
+    var onDragStart: (() -> Void)?
+    var onDrag: ((Double) -> Void)?
+    var onDragEnd: (() -> Void)?
+    private var grabOffsetX: CGFloat = 0
+
+    override var isOpaque: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+      let width = max(1, bounds.width)
+      let x = convert(event.locationInWindow, from: nil).x
+      let handleX = width * CGFloat(splitFraction)
+      // Grabbing near the handle preserves pointer offset so mouse-down never jumps.
+      grabOffsetX = abs(x - handleX) <= 24 ? (x - handleX) : 0
+      onDragStart?()
+      if grabOffsetX == 0 {
+        let fraction = Double(min(width, max(0, x)) / width)
+        onDrag?(fraction)
+      }
     }
-    .animation(.easeOut(duration: InstallerMotion.fast), value: hovered)
+
+    override func mouseDragged(with event: NSEvent) {
+      let width = max(1, bounds.width)
+      let x = convert(event.locationInWindow, from: nil).x - grabOffsetX
+      let fraction = Double(min(width, max(0, x)) / width)
+      onDrag?(fraction)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+      grabOffsetX = 0
+      onDragEnd?()
+    }
   }
 }
 

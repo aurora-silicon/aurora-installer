@@ -8,7 +8,7 @@
 
     private func machine(
       device: String, chip: UInt64, macOS: String, boot: String,
-      recovery: String = "25.7.83.0.0,0"
+      recovery: String = "25.7.83.0.0,0", freeGiB: UInt64 = 100
     ) throws -> Data {
       let isc = "00000000-0000-4000-8000-000000000001"
       let store = "00000000-0000-4000-8000-000000000002"
@@ -52,7 +52,7 @@
         ],
         "containers": [
           [
-            "storeUUID": store, "capacity": macOSEnd - 524_312_576, "free": 100 * gib,
+            "storeUUID": store, "capacity": macOSEnd - 524_312_576, "free": freeGiB * gib,
             "preferredMinimum": 100 * gib,
             "systems": [
               ["group": group, "label": "Macintosh HD", "stub": false, "version": macOS]
@@ -88,6 +88,20 @@
         machine: machine, metadata: metadata(),
         payloadDigest: SHA256Digest(hashing: Data("payload".utf8)).rawValue, archive: nil)
       return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testExhaustedResizeReportsSpaceRefusalAlongsideValidFreePlan() async throws {
+      let result = try await run(
+        machine(
+          device: "apple,j414s", chip: 0x6020, macOS: "27.2", boot: "mBoot-20457.41.3",
+          recovery: "26.2.123.0.0,0", freeGiB: 10))
+      let candidates = try XCTUnwrap(result["candidates"] as? [[String: Any]])
+      let resize = try XCTUnwrap(candidates.first { $0["kind"] as? String == "resize" })
+      XCTAssertEqual(resize["insufficient_space"] as? Bool, true)
+      XCTAssertNil(resize["plan"])
+      let free = try XCTUnwrap(candidates.first { $0["kind"] as? String == "free" })
+      XCTAssertNotNil(free["plan"])
+      XCTAssertNil(free["insufficient_space"])
     }
 
     func testM2ProPlansFreeSpaceAfterMacOSWithThePinnedStub() async throws {

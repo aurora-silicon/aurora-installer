@@ -383,12 +383,13 @@
       let identifiers = records.compactMap { $0["DeviceIdentifier"] as? String }
       if identifiers.isEmpty { return [] }
       let results = LockedPartitionResults(count: identifiers.count)
+      let log = InstallerLog.carried()
       DispatchQueue.concurrentPerform(iterations: identifiers.count) { index in
         let identifier = identifiers[index]
         results.set(
           index,
           Result { () throws -> InstallConfESPPartition? in
-            let info = try self.plist(["info", "-plist", identifier])
+            let info = try log.run { try self.plist(["info", "-plist", identifier]) }
             guard info["ParentWholeDisk"] as? String == storeIdentifier else {
               return nil
             }
@@ -461,6 +462,8 @@
       process.standardOutput = pipe
       process.standardError = FileHandle.nullDevice
       process.standardInput = FileHandle.nullDevice
+      let change = DiskLayoutCache.shared.starting("/usr/sbin/diskutil", arguments)
+      defer { change?.finish() }
       let log = InstallerProcessLog.begin("/usr/sbin/diskutil", arguments)
       do { try process.run() } catch {
         log?.failed("Couldn't start")

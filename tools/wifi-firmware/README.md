@@ -47,11 +47,13 @@ sudo aurora-wifi-firmware update    # put the restore image's firmware on the ES
 sudo aurora-wifi-firmware revert    # put the files from before the last change back
 ```
 
+The dry run and the retry check at boot count the space that removing leftover staging files and directories would free. They count whole FAT clusters, even for a one-byte file. Both leave the staging files in place until an update starts.
+
 After a `revert` the boot service leaves that build alone; `update`, or a
 new stub firmware version, brings the firmware back.
 
 The `aurora-wifi-firmware` service runs `boot` at every start-up, so a Mac
-follows its stub firmware.
+follows its stub firmware. It starts after `multi-user.target` and checks local state first. Only a restore image read or a pending Wi-Fi association check asks systemd to start `network-online.target`. The normal network provider and its timeout still apply. If the image cannot be reached, the next boot tries again.
 
 ## What it does
 
@@ -71,7 +73,8 @@ follows its stub firmware.
    the native installer's `NeoFirmwareConversions`). The MT7932 Bluetooth
    images keep their macOS names; the newest of each kind is also at
    `mediatek/mt7932/bt-b0.bin`, `bt-b1.bin` and `bt-ptb.ptx`, which do not
-   change with macOS.
+   change with macOS. Broadcom Wi-Fi and Bluetooth are this Mac's board only,
+   as the installer writes them: macOS ships every board's files.
 3. **Check.** The new set must carry what this Mac loads today. Broadcom:
    this Mac's board (the device tree's `brcm,board-type`, which aura takes
    from the Apple device tree) for every chip revision the ESP has today:
@@ -83,20 +86,21 @@ follows its stub firmware.
    trees convert to it too, nothing
    happens. The raw trees are compared by what they convert to, not byte
    for byte: the installer took them from the Recovery image, which lacks
-   files no converter reads. A radio whose files this macOS does not ship
-   keeps its files.
+   files no converter reads. Other boards' Wi-Fi and Bluetooth files, from
+   earlier versions of the installer and this tool, are not a difference; the
+   next change leaves them out. A radio whose files this macOS does not ship keeps its files.
 4. **Space.** The ESP must hold the new `vendorfw/` (and `all_firmware`)
    beside the current one until the swap. `vendorfw.new` and
    `all_firmware.tar.gz.new` left by a run that did not finish are removed
-   first. Too little free space for the new `vendorfw/` is refused before
-   anything is built; the exact need, with the rebuilt `all_firmware`, is
-   checked once both are built.
+   first. A dry run counts that space as available and leaves the files in place.
+   Both `check` and `update` test the estimated size of the new `vendorfw/` before building it.
+   They then require room for the rebuilt `vendorfw/`, the new `all_firmware` if it changed, and a 4 MiB reserve.
 5. **Rebuild.** `vendorfw/` is rebuilt with the new files and every other
    file kept, by path, hash and mode (checked before anything is written).
    On Broadcom Macs `aurora/all_firmware.tar.gz` (or legacy
    `asahi/all_firmware.tar.gz`) gets the macOS trees under
-   `firmware/wifi/` and `firmware/bluetooth/`, so a later rebuild
-   (`asahi-fwupdate`) gives the same set.
+   `firmware/wifi/` and `firmware/bluetooth/` (this Mac's board), so a later
+   rebuild (`asahi-fwupdate`) gives the same set.
 6. **Swap.** Both are backed up to `/var/lib/aurora-rollback/wifi-firmware-*`
    (the last two backups are kept), copied to the ESP and swapped in. On any
    failure the ESP keeps its old files.
@@ -112,6 +116,10 @@ follows its stub firmware.
    `hci_bcm4377` or `mt7932_bt_pcie` that is powered). Otherwise it puts the
    previous files back (they load at the following boot) and does not try
    that macOS build again by itself; `aurora-wifi-firmware update` retries.
+   If everything else came up and only Wi-Fi has not connected, the Mac may
+   just be away from its networks: the files stay and the next boot checks
+   again. The third such boot puts them back. A connection `mt7932-fullmac`
+   itself reports as failed (`CONNECT_FAILED`) puts them back at once.
 
 Nothing from macOS leaves the Mac. Apple's firmware is never part of this
 repository or of a distribution package; it goes from the Mac's own macOS

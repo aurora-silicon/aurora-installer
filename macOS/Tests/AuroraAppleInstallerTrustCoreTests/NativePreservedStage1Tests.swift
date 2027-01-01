@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
   import RecoveryAccountCore
   import XCTest
@@ -117,6 +118,45 @@
           installed, espUUID: uuid, allowDifferentStage1Code: true))
     }
 
+    func testSameDistroResetWithEarlierValidStage1AsksForBootLoaderUpdate() async throws {
+      var plan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j700")
+      let uuid = UUID().uuidString.lowercased()
+      for (machO, path) in [
+        (false, AuraStage1Format.standardStage2Path),
+        (true, AuraStage1Format.confinedStage2Path),
+      ] {
+        plan.executeWindow = machO
+        var installed = try NativeBootChain.fillStage1(
+          plan.stage1, uuid: uuid, path: path, windowMilliseconds: plan.windowMilliseconds)
+        installed[0] ^= 1  // Intact Aurora Stage 1 from an earlier revision (e.g. b20 vs b23).
+        XCTAssertThrowsError(try plan.admitWithPaddedReceipt(installed, espUUID: uuid)) {
+          XCTAssertEqual($0 as? NativePreservedInstallError, .earlierStage1)
+        }
+        // Wrong ESP UUID or damaged config still fails closed as invalidStage1.
+        XCTAssertThrowsError(
+          try plan.admitWithPaddedReceipt(installed, espUUID: UUID().uuidString)
+        ) {
+          XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+        }
+        var tampered = installed
+        let magic = Data("AURORA-S1-CFG01\0".utf8)
+        let offset = try XCTUnwrap(tampered.range(of: magic)?.upperBound)
+        tampered[offset + 48] ^= 1
+        XCTAssertThrowsError(try plan.admitWithPaddedReceipt(tampered, espUUID: uuid)) {
+          XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+        }
+      }
+      // Legacy text Stage 1 with modified code still fails as invalidStage1.
+      let legacyPlan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j314s")
+      XCTAssertTrue(legacyPlan.usesLegacyStage1)
+      var legacy = try NativeLegacyStage1.fill(
+        legacyPlan.stage1, uuid: uuid, path: AuraStage1Format.standardStage2Path)
+      legacy[0] ^= 1
+      XCTAssertThrowsError(try legacyPlan.admitWithPaddedReceipt(legacy, espUUID: uuid)) {
+        XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+      }
+    }
+
     func testAResetRefusesAnEnrolledObjectWithoutTheFullExecuteWindow() async throws {
       var plan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j700")
       plan.executeWindow = true
@@ -203,6 +243,39 @@
         try NativePreservedEnrolledWindow.load(executeWindow: true) { padded },
         ExecuteWindow.size)
       XCTAssertNil(try NativePreservedEnrolledWindow.load(executeWindow: true) { nil })
+    }
+
+    func testResetRefusesOnlyASetupRecoveryNeverFinished() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "reset-unfinished-" + UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: root) }
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+      func write(_ path: String) throws {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(
+          at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o755])
+        try Data("{}".utf8).write(to: url)
+      }
+      func unfinished() throws -> Bool {
+        let tree = try NativeHandoffFileTree(root, protected: true, owner: geteuid())
+        return NativePreservedEnrolledWindow.setupUnfinished(isAbsent: tree.isAbsent)
+      }
+      XCTAssertFalse(try unfinished(), "a shell setup leaves neither file")
+      try write(NativePreservedEnrolledWindow.configurationPath)
+      XCTAssertTrue(try unfinished(), "Recovery never ran")
+      struct Unreadable: Error {}
+      XCTAssertFalse(
+        NativePreservedEnrolledWindow.setupUnfinished { path in
+          if path == NativePreservedEnrolledWindow.receiptPath { throw Unreadable() }
+          return false
+        })
+      try write(NativePreservedEnrolledWindow.receiptPath)
+      XCTAssertFalse(try unfinished(), "Recovery finished")
+      let summary = try XCTUnwrap(
+        NativeInstallerExecutor.preservedSummary(for: NativePreservedInstallError.setupUnfinished))
+      XCTAssertEqual(EngineFailureNotice.sanitizedSummary(summary), summary)
     }
   }
 #endif

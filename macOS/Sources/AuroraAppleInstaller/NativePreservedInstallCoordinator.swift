@@ -94,6 +94,11 @@
         return NativeStubFileIdentity(
           bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
       }
+      // Before the journal and any write: Linux could not start afterwards.
+      let stubTree = try systemTree()
+      if NativePreservedEnrolledWindow.setupUnfinished(isAbsent: stubTree.isAbsent) {
+        throw NativePreservedInstallError.setupUnfinished
+      }
       let installedStage1 = try readStage1()
       let archive = try await IPSWArchive.open(
         NativePayloadRangeReader(package.payloadURL, owner: owner))

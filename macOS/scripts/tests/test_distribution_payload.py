@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest.mock import patch
 import zipfile
 
@@ -107,6 +108,27 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assertEqual(metadata['partitions'][0]['volume_id'], '0xA1B2C3D4')
         with zipfile.ZipFile(output / metadata['package']) as archive:
             payload.aurora_recovery.validate_payload(archive)
+
+    def test_install_ids_are_offered_only_when_the_image_applies_them(self):
+        output = self.root / 'output'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertNotIn('aurora_install_ids', metadata)
+        self.image.update(install_ids=1, boot_uuid='B0000000-0000-4000-8000-00000000000B',
+                          root_uuid='a0000000-0000-4000-8000-00000000000a', efi_volume_id='B2C3D4')
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        output = self.root / 'output-ids'
+        payload.assemble(self.bundle, self.app, output, release_id="fixture")
+        metadata = json.loads((output / 'installer-data-fedora-kde.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['aurora_install_ids'], {
+            'kind': 'install-ids-v1', 'esp_serial': '00B2-C3D4',
+            'boot_uuid': 'b0000000-0000-4000-8000-00000000000b',
+            'root_uuid': 'a0000000-0000-4000-8000-00000000000a'})
+        self.assertEqual(metadata['partitions'][0]['volume_id'], '0xB2C3D4')
+        self.image['install_ids'] = 2
+        (self.bundle / 'image.json').write_text(json.dumps(self.image))
+        with self.assertRaisesRegex(ValueError, 'unknown install_ids'):
+            payload.assemble(self.bundle, self.app, self.root / 'output-bad', release_id="fixture")
 
     def uefi_boot_files(self):
         # Exercise both lookup paths. The Neo takes the fallback, while the
@@ -585,7 +607,8 @@ class DistributionPayloadTests(unittest.TestCase):
         t6050 = {'apple,' + board for board in payload.T6050_STAGE2_REQUIRED}
         firmware = json.loads((SCRIPT.parent / 'firmware-qualification.json').read_text())
         experimental = firmware['pins']['26B123']['experimental_boards']
-        self.assertEqual(set(caution), t6050 | {'apple,' + b for b in experimental}
+        # K114s is a lab Mac: Fedora, NixOS, Arch, Debian and Omarchy have started on it.
+        self.assertEqual(set(caution), (t6050 - {'apple,k114s'}) | {'apple,' + b for b in experimental}
                          | {'apple,j804', 'apple,j833ct', 'apple,j813'})
         for board, versions in qualified.items():
             self.assertIn('27.2', versions, board)
@@ -685,15 +708,25 @@ class DistributionPayloadTests(unittest.TestCase):
                     icon = archive.read(metadata['icon'])
                 self.assertEqual(icon[:4], b'icns')
                 self.assertEqual(int.from_bytes(icon[4:8], 'big'), len(icon))
-                self.assertIn(distribution, provenance['aurora']['used_by'])
-                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance['aurora']['sha256'])
-                self.assertEqual(icon, payload.DISTRIBUTION_ICONS[distribution].read_bytes())
+                name, = [key for key, record in provenance.items() if distribution in record['used_by']]
+                self.assertEqual(name, distribution)
+                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance[name]['sha256'])
+                self.assertEqual(len(icon), provenance[name]['bytes'])
+                self.assertEqual(icon, payload.distribution_icon_path(distribution).read_bytes())
                 if distribution in observed:
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
-        # Every system's startup volume shows the Aurora mark.
-        self.assertEqual(set(provenance), {'aurora'})
-        self.assertEqual(len(set(observed.values())), 1)
+        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu'})
+        self.assertEqual(len(set(observed.values())), 6)
+        self.assertNotIn(payload.AURORA_ICON.read_bytes(), observed.values())
+        for name, record in provenance.items():
+            data = (payload.ROOT / 'Packaging/DistributionIcons' / (name + '.icns')).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), record['sha256'], name)
+
+    def test_a_distribution_without_its_own_icon_shows_the_aurora_mark(self):
+        self.assertEqual(payload.distribution_icon_path('future'), payload.AURORA_ICON)
+        self.assertEqual(payload.distribution_icon_path('fedora'),
+                         payload.ROOT / 'Packaging/DistributionIcons/fedora.icns')
 
     def test_debian_profiles_require_the_debian_layout(self):
         for layout in ('alarm-btrfs-v1', 'fedora-btrfs-v1', 'debian-ext4-v1'):
@@ -749,6 +782,46 @@ class DistributionPayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'image identity mismatch'):
             payload.assemble(self.bundle, self.app, self.root / 'output')
         self.assertFalse((self.root / 'output').exists())
+
+    def test_resume_rejects_duplicate_members_even_when_content_matches(self):
+        # A portable icon fixture keeps this focused test independent of
+        # installed artwork, and all archive members are synthetic.
+        icon = self.root / 'fixture.icns'
+        icon.write_bytes(b'fixture-icon')
+        with patch.object(payload, 'distribution_icon_path', return_value=icon):
+            output = self.root / 'output'
+            payload.assemble(self.bundle, self.app, output, release_id='fixture')
+            path = output / 'fedora-kde-fixture.zip'
+            # A unique, unchanged archive remains a valid interrupted build.
+            payload.assemble(self.bundle, self.app, output, reuse_payload=True, release_id='fixture')
+            with zipfile.ZipFile(path, 'a') as archive, warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                archive.writestr('root.img', archive.read('root.img'))
+            with self.assertRaisesRegex(ValueError, 'duplicate member name'):
+                payload.assemble(self.bundle, self.app, output, reuse_payload=True, release_id='fixture')
+
+    def test_recovery_validation_rejects_duplicate_members(self):
+        prefix = 'esp/' + payload.aurora_recovery.PAYLOAD_DIRECTORY + '/'
+        manifest = payload.aurora_recovery.app_inventory(self.app)
+        app_prefix = prefix + payload.aurora_recovery.APP_NAME + '/'
+        manifest_name = prefix + payload.aurora_recovery.MANIFEST_NAME
+        members = {app_prefix + name: (self.app / name).read_bytes() for name in manifest['files']}
+        members[manifest_name] = json.dumps(manifest).encode()
+        path = self.root / 'fixture.zip'
+        for duplicate in (manifest_name, app_prefix + 'Contents/Info.plist', 'root.img'):
+            with self.subTest(duplicate=duplicate):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    for name, data in members.items():
+                        archive.writestr(name, data)
+                    archive.writestr('root.img', b'fixture-root')
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(payload.aurora_recovery.validate_payload(archive), manifest)
+                with zipfile.ZipFile(path, 'a') as archive, warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr(duplicate, archive.read(duplicate))
+                with zipfile.ZipFile(path) as archive:
+                    with self.assertRaisesRegex(payload.aurora_recovery.RecoveryError, 'duplicate member name'):
+                        payload.aurora_recovery.validate_payload(archive)
 
     def test_resume_verifies_every_existing_member_against_inputs(self):
         output = self.root / 'output'; payload.assemble(self.bundle, self.app, output, release_id="fixture")

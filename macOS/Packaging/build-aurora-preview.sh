@@ -49,7 +49,8 @@ if [[ "$flavour" == "omarchy" && -d "$root/Resources/Flavours/Omarchy" ]]; then
     if [[ -e $asset ]]; then cp "$asset" "$app/Contents/Resources/"; fi
   done
 fi
-cp "$root/Design/Assets/MacBookPowerButton.png" "$root/Design/Assets/MacDesktopPowerButton.png" \
+cp "$root/Design/Assets/MacBookPowerButton.png" "$root/Design/Assets/MacBookProPowerButton.png" \
+  "$root/Design/Assets/MacDesktopPowerButton.png" \
   "$app/Contents/Resources/"
 icon_name="$(basename "$icon" .icns)"
 cp "$icon" "$app/Contents/Resources/$icon_name.icns"

@@ -40,8 +40,9 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
 
   /// The stable id: persisted selections, profile ids and catalogs use it.
   public let distribution: AuroraDistribution
-  /// The installation's full name: plan, masthead, logs, volume names and
-  /// known-installation matching use it.
+  /// The installation's full name: plan, masthead, logs, payload names and
+  /// known-installation matching use it. New startup volumes are named
+  /// `startupName`.
   public let title: String
   /// The name on the chooser's tile, which names the base distribution.
   public let shortTitle: String
@@ -102,6 +103,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   }
 
   public var id: String { distribution.rawValue }
+  /// The new startup volume's name in Startup Options: Aurora, then the
+  /// distribution as the chooser names it ("Aurora Debian Testing"). No
+  /// desktop, so every flavour of one distribution reads the same.
+  public var startupName: String { "Aurora " + shortTitle }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
   /// The tile's lettermark, drawn when `logo` is nil.
   public var monogram: String { String(shortTitle.prefix(1)) }

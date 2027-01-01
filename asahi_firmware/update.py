@@ -3,8 +3,9 @@ import pathlib, sys, tarfile, tempfile, os.path
 
 from .archive import ArchiveError, extract_archive
 
-from .core import FWPackage, FWPackageBusy
+from .core import FWPackage, FWPackageBusy, FWPackageConflict
 from .img4 import IM4PError
+from .asmedia import ASMediaError
 from .wifi import WiFiFWCollection
 from .bluetooth import BluetoothFWCollection
 from .multitouch import MultitouchFWCollection
@@ -13,6 +14,7 @@ from .kernel import KernelFWCollection
 from .isp import ISPFWCollection
 from .als import AlsFWCollection
 from .bluetooth_cal import BluetoothCalFWCollection
+from .display_cal import DisplayCalFWCollection
 from .audio_tuning import AudioTuningFWCollection
 from .centauri import CentauriFWCollection
 
@@ -39,6 +41,9 @@ def collect_firmware(source, raw_fw, pkg):
         pkg.add_files(sorted(col.files()))
 
         col = BluetoothCalFWCollection(str(tmpdir.joinpath("com.apple.factorydata")))
+        pkg.add_files(sorted(col.files()))
+
+        col = DisplayCalFWCollection(str(tmpdir))
         pkg.add_files(sorted(col.files()))
 
         col = AudioTuningFWCollection(str(tmpdir))
@@ -76,7 +81,8 @@ def main():
 
     try:
         update_firmware(args.source, args.dest)
-    except (OSError, tarfile.TarError, ArchiveError, IM4PError, FWPackageBusy) as e:
+    except (OSError, tarfile.TarError, ArchiveError, IM4PError, ASMediaError,
+            FWPackageBusy, FWPackageConflict) as e:
         print(f"asahi-fwextract: {e}", file=sys.stderr)
         sys.exit(1)
 

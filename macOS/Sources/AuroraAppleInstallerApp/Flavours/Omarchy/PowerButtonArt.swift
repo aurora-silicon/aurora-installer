@@ -44,6 +44,12 @@ struct PowerButtonArt: View {
     key: CGRect(x: 872.0 / 1599, y: 414.0 / 984, width: 185.0 / 1599, height: 125.0 / 984),
     cornerFraction: 0.16)
 
+  /// The full-height Touch ID key's gold outline spans (913, 411) to (1064, 562).
+  static let proTouchID = Asset(
+    resource: "MacBookProPowerButton", pixelSize: CGSize(width: 1599, height: 984),
+    key: CGRect(x: 913.0 / 1599, y: 411.0 / 984, width: 151.0 / 1599, height: 151.0 / 984),
+    cornerFraction: 0.14)
+
   /// MacDesktopPowerButton.png, 1599 × 984: the round button's gold ring
   /// spans pixels (840, 453) to (964, 579).
   static let desktopRear = Asset(
@@ -55,6 +61,7 @@ struct PowerButtonArt: View {
   static func asset(for family: MacPowerButtonGuide) -> Asset? {
     switch family {
     case .notebook: notebook
+    case .proTouchID: proTouchID
     case .desktopRear: desktopRear
     case .desktopUnderside, .generic: nil
     }
@@ -67,7 +74,9 @@ struct PowerButtonArt: View {
     {
       Image(nsImage: image)
         .resizable().interpolation(.high)
-        .aspectRatio(asset.aspectRatio, contentMode: .fit)
+        // The Pro artwork is cropped at the left and bottom edges. Keep
+        // those edges against the card, even above the compact diagram.
+        .aspectRatio(asset.aspectRatio, contentMode: family == .proTouchID ? .fill : .fit)
         .overlay {
           GeometryReader { proxy in
             KeyHalo(

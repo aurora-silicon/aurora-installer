@@ -34,7 +34,8 @@
 
     static func make(
       metadata: Data, archive: IPSWArchive, device: String, firmware: String,
-      executeWindow: Bool = false, legacyStage1: (@Sendable () throws -> Data)? = nil
+      overrideVersion: String? = nil, executeWindow: Bool = false,
+      legacyStage1: (@Sendable () throws -> Data)? = nil
     )
       async throws -> Self?
     {
@@ -48,7 +49,8 @@
       }
       let boot = try await NativeBootChain.admit(
         metadata: metadata, archive: archive,
-        deviceIdentifier: device, firmware: firmware, executeWindow: executeWindow,
+        deviceIdentifier: device, firmware: firmware, overrideVersion: overrideVersion,
+        executeWindow: executeWindow,
         allowsLegacyStage1: legacyStage1 != nil)
       let bytes: Data
       var machO: Data?
@@ -197,11 +199,17 @@
         {
           throw NativePreservedInstallError.earlierStage1
         }
-        guard allowDifferentStage1Code, !usesLegacyStage1 else {
+        guard !usesLegacyStage1 else {
           throw NativeBootChainError.invalidStage1
         }
         try NativeBootChain.validateInstalledStage1(
           installed, uuid: espUUID.lowercased(), path: stage2Path)
+        guard allowDifferentStage1Code else {
+          // Intact Aurora Stage 1 for this ESP and mode, but from a different
+          // revision than the selected release: direct the user to Update Boot
+          // Loader instead of surfacing an unclassified invalidStage1 error.
+          throw NativePreservedInstallError.earlierStage1
+        }
       }
       return NativeStubFileIdentity(
         bytes: installed.count, sha256: NativeStubFileStore.hash(installed))
@@ -213,6 +221,14 @@
   /// enrollment records one; an unpadded or unfinished one reads as nil.
   enum NativePreservedEnrolledWindow {
     static let receiptPath = "Aurora/Recovery/State/installation.json"
+    static let configurationPath = "Aurora/Recovery/InstallData/install-config.json"
+
+    /// Recovery writes its receipt when it has set up the startup files this app
+    /// left for it. Older shell setups have neither, and a path that can't be
+    /// read proves nothing, so both are admitted.
+    static func setupUnfinished(isAbsent: (String) throws -> Bool) -> Bool {
+      (try? isAbsent(configurationPath)) == false && (try? isAbsent(receiptPath)) == true
+    }
 
     /// The enrolled window for an admission. Only execute-window chips read
     /// Recovery's receipt: M1 to M3 never open it, so a receipt the protected
@@ -286,6 +302,7 @@
           metadata: metadata, archive: archive,
           device: package.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0],
+          overrideVersion: package.freshStubVersion,
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
       if let customURL = package.customStage1URL {
@@ -391,15 +408,31 @@
       // The owner is resolved from this pass's layout, read again right after.
       try disks.verifySourceOwner(package, authorization, sourceBootstrap, snapshot)
       try disks.verifyPartition(esp, snapshot.disk)
+      // Read from diskutil: the ESP is mounted and written next.
       guard
         NativeESPLabelAdmission.matches(
-          try disks.snapshot(), recorded: snapshot, espUUID: esp.uuid,
-          label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
+          try DiskLayoutCache.fresh { try disks.snapshot() }, recorded: snapshot,
+          espUUID: esp.uuid, label: parts.layout.parts[0].fatLabel, stubStoreUUID: stub.uuid)
       else { throw NativeOSPartitionError.changedLayout }
       let mounts = NativeHandoffMounts(environment)
+      // Runs once `write` has returned, so every file and folder it opened
+      // on these volumes is closed and nothing of ours keeps them busy.
+      defer { mounts.unmountOwned() }
       let espURL = try mounts.mounted(
         esp.identifier, uuid: esp.uuid, key: "DiskUUID", writable: true, browsable: false)
       let systemURL = try mounts.mounted(system.identifier, uuid: system.uuid, writable: true)
+      try await write(
+        espURL: espURL, systemURL: systemURL, file: file, parts: parts, snapshot: snapshot,
+        esp: esp, stub: stub, system: system.identifier, group: group)
+    }
+
+    /// Writes the ESP and stub files and publishes their receipt. Every file
+    /// store, and the folder each holds open, ends when this returns.
+    private func write(
+      espURL: URL, systemURL: URL, file: NativeInstallJournalFile,
+      parts: NativeOSPartitionsExecution.Receipt, snapshot: RemovalSnapshot,
+      esp: RemovalPartition, stub: RemovalPartition, system: String, group: String
+    ) async throws {
       func store(_ root: URL, device: String) throws -> NativeStubFileStore {
         try NativeStubFileStore(
           tree: NativeHandoffFileTree(
@@ -411,7 +444,7 @@
         root: espURL, volumeDevice: esp.identifier,
         namespace: approved.planDigest, verifyMount: environment.verifyMount,
         admitFilesystem: admitESPFilesystem)
-      let systemStore = try store(systemURL, device: system.identifier)
+      let systemStore = try store(systemURL, device: system)
       // Keep the ESP layout written in every Developer boot mode (including
       // proxy-only) so NativeRecoveryInstallation and Recovery's manifest stay
       // consistent with Stage 1's stage2Path while aura-proxy opens the proxy.
@@ -498,6 +531,32 @@
           Entry(
             member: MachOBootObject.customStage2FileName, path: plan.stage2Path,
             identity: identity))
+      }
+      if let image = parts.layout.installIDs {
+        let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
+        let document = try own.document(
+          image: image, bootPartitionUUID: parts.partitions[1].uuid,
+          rootPartitionUUID: parts.partitions[2].uuid)
+        let identity: NativeStubFileIdentity
+        if try file.containsEvidence(NativeInstallIDs.receiptName) {
+          identity = try JSONDecoder().decode(
+            NativeStubFileIdentity.self, from: file.readEvidence(NativeInstallIDs.receiptName))
+          guard identity.bytes == document.count,
+            identity.sha256 == NativeStubFileStore.hash(document),
+            try espStore.identity(NativeInstallIDs.path, maximum: document.count) == identity
+          else { throw NativeHandoffValidationError.changedContent }
+        } else {
+          identity = try await espStore.data(document, at: NativeInstallIDs.path)
+          try file.publishEvidence(Self.encode(identity), identifier: NativeInstallIDs.receiptName)
+        }
+        entries.append(
+          Entry(member: NativeInstallIDs.member, path: NativeInstallIDs.path, identity: identity))
+      }
+      // Aura overwrites this fixed-size checkpoint in place without editing FAT metadata.
+      // Do not include the mutable log in the immutable installation receipt.
+      let bootLogPath = "headless/aura.log"
+      if !entries.contains(where: { $0.path.lowercased() == bootLogPath }) {
+        _ = try await espStore.data(Data(count: 64 << 10), at: bootLogPath)
       }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {

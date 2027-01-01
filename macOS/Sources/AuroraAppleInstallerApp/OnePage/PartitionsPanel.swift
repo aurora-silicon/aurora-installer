@@ -29,7 +29,6 @@ struct PartitionsPanel: View {
   let layout: DiskLayoutDisplay
   @Binding var selectedOption: String?
   var enabled = true
-  var onShrink: (InstallerPlanTarget) -> Void = { _ in }
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -37,7 +36,7 @@ struct PartitionsPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
-      Text(PlainLanguage.partitionsSubtitle)
+      Text(layout.subtitle)
         .font(InstallerTheme.body)
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
@@ -45,13 +44,18 @@ struct PartitionsPanel: View {
       PartitionSectionTitle(
         text: PlainLanguage.partitionsTitle, trailing: PlainLanguage.bytes(layout.totalBytes))
       VStack(spacing: 0) {
-        ForEach(Array(layout.rows.enumerated()), id: \.element.id) { index, row in
+        ForEach(Array(layout.entries.enumerated()), id: \.element.id) { index, entry in
           if index > 0 { Divider().padding(.leading, 52) }
-          PartitionRowView(
-            row: row, enabled: enabled, onShrink: onShrink, onErase: onErase, onReset: onReset,
-            onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
-          )
-          .zIndex(row.id == menuPreviewRow ? 1 : 0)
+          switch entry {
+          case .row(let row):
+            PartitionRowView(
+              row: row, enabled: enabled, onErase: onErase, onReset: onReset,
+              onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
+            )
+            .zIndex(row.id == menuPreviewRow ? 1 : 0)
+          case .free(_, let bytes, let installable):
+            FreeSpaceRowView(bytes: bytes, installable: installable)
+          }
         }
       }
       .partitionCard()
@@ -100,17 +104,51 @@ struct PartitionsPanel: View {
 
   /// One explanation under the list for every Erase that isn't available.
   private var eraseNote: String? {
-    layout.rows.compactMap { $0.erase?.reason }.first
+    let reasons = layout.rows.compactMap { $0.erase?.reason }
+    // Name a row that can be erased now before one that is held back itself.
+    let open = layout.rows.filter { $0.erase?.isAvailable == true }
+      .map { "Erase “\($0.leftoverVolumeName ?? $0.name)”" }
+    return reasons.first { reason in open.contains { reason.contains($0) } } ?? reasons.first
   }
 }
 
 // MARK: - Rows
 
+/// Free space in the list. It has no actions: installing into it is one of
+/// the choices below.
+struct FreeSpaceRowView: View {
+  let bytes: UInt64
+  let installable: Bool
+
+  var body: some View {
+    HStack(spacing: Space.m) {
+      Image(systemName: "square.dashed")
+        .font(InstallerTheme.body)
+        .foregroundStyle(InstallerTheme.secondaryText)
+        .frame(width: 28, height: 28)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: Space.xxs) {
+        Text(PlainLanguage.partitionsFreeSpace).font(InstallerTheme.label).lineLimit(1)
+        Text(
+          installable
+            ? PlainLanguage.bytes(bytes)
+            : "\(PlainLanguage.bytes(bytes)) · \(PlainLanguage.partitionsFreeSpaceTooSmall)"
+        )
+        .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
+        .monospacedDigit()
+      }
+      Spacer(minLength: 8)
+    }
+    .padding(.horizontal, Space.m)
+    .frame(minHeight: 44)
+    .accessibilityElement(children: .combine)
+  }
+}
+
 struct PartitionRowView: View {
   @Environment(\.partitionMenuPreviewRow) private var menuPreviewRow
   let row: DiskLayoutDisplay.Row
   var enabled = true
-  var onShrink: (InstallerPlanTarget) -> Void = { _ in }
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -121,6 +159,8 @@ struct PartitionRowView: View {
       InstallationIcon(icon: row.icon, size: 28)
       VStack(alignment: .leading, spacing: Space.xxs) {
         Text(row.name).font(InstallerTheme.label).lineLimit(1)
+          .foregroundStyle(
+            row.leftoverVolumeName == nil ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
         Text(row.detail).font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
           .monospacedDigit()
       }
@@ -143,11 +183,6 @@ struct PartitionRowView: View {
     switch row.kind {
     case .macOS:
       if row.erase != nil { eraseButton }
-      if let target = row.shrink {
-        Button("Shrink…") { onShrink(target) }
-          .partitionRowButton()
-          .disabled(!enabled)
-      }
     case .aurora:
       eraseButton
       Menu {
@@ -166,28 +201,30 @@ struct PartitionRowView: View {
           .help(item.help ?? "")
         }
       } label: {
-        Image(systemName: "ellipsis").font(InstallerTheme.detail.weight(.semibold))
+        Image(systemName: "ellipsis")
+          .font(InstallerTheme.detail.weight(.semibold))
+          .frame(width: 22, height: 18)
       }
-      .menuStyle(.button)
+      .menuStyle(.borderlessButton)
       .menuIndicator(.hidden)
-      .partitionRowButton()
+      .modifier(PartitionRowButtonContainer(horizontalPadding: 6))
       .fixedSize()
       .accessibilityLabel("More actions for \(row.name)")
     case .otherLinux, .other:
-      if row.kind == .otherLinux {
-        Text(PlainLanguage.partitionsNotByAurora)
-          .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
-      }
       eraseButton
     }
   }
 
   private var eraseButton: some View {
     let erase = row.erase ?? .unavailable(DiskLayoutDisplay.eraseUnavailableReason)
-    return Button("Erase…") { onErase(row) }
+    return Button(row.canReclaimSpace ? "Reclaim Space…" : "Erase…") { onErase(row) }
       .partitionRowButton()
       .disabled(!enabled || !erase.isAvailable)
-      .help(erase.reason ?? "Erase \(row.name) and leave its space free.")
+      .help(
+        erase.reason
+          ?? (!row.canReclaimSpace
+            ? "Erase \(row.name) and leave its space free."
+            : "Delete these partitions and leave their space free."))
   }
 }
 
@@ -250,24 +287,25 @@ struct PartitionOptionCard: View {
           .frame(width: 28, height: 28)
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          HStack(spacing: Space.xs) {
+          HStack(alignment: .center, spacing: Space.s) {
             Text(option.title).font(InstallerTheme.label)
               .foregroundStyle(flavour.palette.text.color)
             Spacer(minLength: 8)
             Text(option.sizeText).font(InstallerTheme.numeral)
               .foregroundStyle(flavour.palette.text.color)
+            if selected {
+              Image(systemName: "checkmark.circle.fill")
+                .imageScale(.large)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
+                .accessibilityHidden(true)
+            }
           }
           Text(option.detail).font(InstallerTheme.caption)
             .foregroundStyle(flavour.palette.secondaryText.color)
             .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(.leading)
         }
-        Image(systemName: "checkmark.circle.fill")
-          .imageScale(.large)
-          .symbolRenderingMode(.palette)
-          .foregroundStyle(flavour.palette.onAccent.color, flavour.palette.accent.color)
-          .opacity(selected ? 1 : 0)
-          .accessibilityHidden(true)
       }
       .padding(.horizontal, Space.l).padding(.vertical, Space.m)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -357,6 +395,53 @@ private struct PartitionCardModifier: ViewModifier {
   }
 }
 
+/// Shared visual container for compact row actions (`Erase…` and the
+/// `⋯` menu) so every button in a partition row has the exact same height,
+/// corner radius, fill, and border.
+private struct PartitionRowButtonContainer: ViewModifier {
+  var horizontalPadding: CGFloat = 12
+  @Environment(\.installerFlavour) private var flavour
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.colorSchemeContrast) private var contrast
+  @State private var hovered = false
+
+  private let shape = RoundedRectangle(
+    cornerRadius: InstallerTheme.controlRadius, style: .continuous)
+
+  func body(content: Content) -> some View {
+    content
+      .font(InstallerTheme.detail.weight(.medium))
+      .foregroundStyle(
+        isEnabled ? flavour.palette.text.color : flavour.palette.tertiaryText.color
+      )
+      .padding(.horizontal, horizontalPadding)
+      .frame(minHeight: 28)
+      .background(
+        shape.fill(
+          isEnabled
+            ? (hovered
+              ? flavour.palette.raised.color : flavour.palette.raised.color.opacity(0.85))
+            : flavour.palette.raised.color.opacity(0.45))
+      )
+      .overlay(
+        shape.strokeBorder(
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
+      )
+      .contentShape(shape)
+      .onHover { hovered = $0 }
+  }
+}
+
+private struct PartitionRowButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .modifier(PartitionRowButtonContainer())
+      .opacity(configuration.isPressed ? 0.75 : 1)
+  }
+}
+
 extension View {
   fileprivate func partitionCard() -> some View {
     modifier(PartitionCardModifier())
@@ -364,7 +449,7 @@ extension View {
 
   /// The compact buttons inside a row.
   func partitionRowButton() -> some View {
-    controlSize(.regular).font(InstallerTheme.detail).modifier(AuroraButtonChrome())
+    buttonStyle(PartitionRowButtonStyle())
   }
 }
 
@@ -529,7 +614,7 @@ struct EraseInstallationSheet: View {
       HStack(alignment: .top, spacing: Space.m) {
         InstallationIcon(icon: row.icon, size: 44)
         VStack(alignment: .leading, spacing: Space.xxs) {
-          Text("Erase \(row.name)?")
+          Text(row.canReclaimSpace ? "Delete the unused Linux partitions?" : "Erase \(row.name)?")
             .font(InstallerTheme.sheetTitle)
             .accessibilityAddTraits(.isHeader)
             .accessibilityFocused($titleFocused)

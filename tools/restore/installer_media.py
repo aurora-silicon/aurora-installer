@@ -21,6 +21,7 @@ Startup Options:
 
 Only a removable USB disk with nothing mounted is accepted; it is erased.
 """
+from collections import deque
 import fcntl
 import hashlib
 import lzma
@@ -34,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -187,6 +189,89 @@ def safe_path(name):
     return parts
 
 
+def validate_app_entries(app, entries):
+    """Validate the app tree before erasing a disk or following any links.
+
+    The media is a case-insensitive HFS+ volume. Conservatively compare
+    case-folded, canonically decomposed names as well as lexical components;
+    no_link_path() also checks the actual filesystem when writing.
+    An entry may be a relative symlink (framework aliases are common), but
+    no payload or generated write may use a symlink as a directory or
+    destination. Resolve links within the in-memory app tree to catch
+    chained targets that would escape it.
+    """
+    def key(parts):
+        return tuple(unicodedata.normalize("NFD", p).casefold() for p in parts)
+
+    def refuse(parts, why):
+        raise Refusal(f"The installer's Payload has an unsafe app path "
+                      f"{'/'.join(parts)!r}: {why}.")
+
+    if not re.fullmatch(r"Install macOS [\w .-]+\.app", app):
+        refuse([app], "not an Install macOS app")
+    nodes = {}
+    for parts, mode, _uid, _gid, _mtime, body in entries:
+        if (not parts or parts[0] != app or
+                any(p in ("", ".", "..") or "/" in p or "\0" in p for p in parts)):
+            refuse(parts, "not inside the installer app")
+        k = key(parts)
+        if k in nodes:
+            refuse(parts, "duplicate name")
+        kind = stat.S_IFMT(mode)
+        if kind not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+            raise Refusal(f"The installer's Payload has a special file {'/'.join(parts)!r}.")
+        nodes[k] = (kind, body)
+
+    def check_write(parts, leaf_kind):
+        k = key(parts)
+        for i in range(1, len(k)):
+            node = nodes.get(k[:i])
+            if node is not None and node[0] != stat.S_IFDIR:
+                refuse(parts, "a parent is not a directory")
+        node = nodes.get(k)
+        if node is not None and node[0] != leaf_kind:
+            refuse(parts, "the destination has the wrong file type")
+
+    for parts, mode, _uid, _gid, _mtime, _body in entries:
+        check_write(parts, stat.S_IFMT(mode))
+    check_write([app], stat.S_IFDIR)
+    # populate() writes this file after extracting the app.
+    check_write([app, "Contents", "SharedSupport", "SharedSupport.dmg"],
+                stat.S_IFREG)
+
+    def link_target(parts, body):
+        if len(body) > 4096:
+            refuse(parts, "link target is too long")
+        target = body.decode("utf-8", "surrogateescape")
+        if not target or target.startswith("/") or "\0" in target:
+            refuse(parts, "link target is not relative")
+        return target.split("/")
+
+    for parts, mode, _uid, _gid, _mtime, body in entries:
+        if stat.S_IFMT(mode) != stat.S_IFLNK:
+            continue
+        stack = list(parts[:-1])
+        pending = deque(link_target(parts, body))
+        hops = 1
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if len(stack) <= 1:
+                    refuse(parts, "link leaves the installer app")
+                stack.pop()
+                continue
+            stack.append(part)
+            node = nodes.get(key(stack))
+            if node is not None and node[0] == stat.S_IFLNK:
+                hops += 1
+                if hops > 40:
+                    refuse(parts, "link chain is too long or cyclic")
+                pending.extendleft(reversed(link_target(stack, node[1])))
+                stack.pop()
+
+
 def app_entries(entries):
     """The installer app's entries, re-rooted at the volume: Apple's Payload
     holds it under Applications/. Returns (app name, [(parts, ...)])."""
@@ -204,7 +289,28 @@ def app_entries(entries):
         parts = safe_path(name)
         if len(parts) >= 2 and parts[0] == "Applications" and parts[1] == app:
             out.append((parts[1:], mode, uid, gid, mtime, body))
+    validate_app_entries(app, out)
     return app, out
+
+
+def no_link_path(dest, parts):
+    """Check the actual filesystem before writing, too (HFS+ name folding
+    need not exactly match Python's). The fresh media has no external
+    writers; this is a containment check, not a concurrent-access lock.
+    """
+    path = dest
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\0" in part:
+            raise Refusal("The installer's Payload has an unsafe app path.")
+        path = os.path.join(path, part)
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
+            raise Refusal(f"The installer's Payload has an unsafe app path "
+                          f"{'/'.join(parts)!r}: a write would follow a link.")
+    return path
 
 
 def extract(entries, dest):
@@ -212,7 +318,7 @@ def extract(entries, dest):
     and times. Directories get their times after their contents."""
     dirs = []
     for parts, mode, uid, gid, mtime, body in entries:
-        path = os.path.join(dest, *parts)
+        path = no_link_path(dest, parts)
         kind = stat.S_IFMT(mode)
         if kind == stat.S_IFDIR:
             os.makedirs(path, exist_ok=True)
@@ -319,18 +425,6 @@ def disk_identity(node):
     info = lsblk(node, "SERIAL,WWN,MODEL")
     return {"dev": dev, "diskseq": seq, "serial": (info.get("SERIAL") or "").strip(),
             "wwn": (info.get("WWN") or "").strip(), "model": (info.get("MODEL") or "").strip()}
-
-
-def same_disk(desc, what="the disk"):
-    """Refuse unless desc['node'] is still the disk that was shown and
-    confirmed (same kernel identity)."""
-    try:
-        now = disk_identity(desc["node"])
-    except (OSError, Refusal) as e:
-        raise Refusal(f"{desc['node']} went away before {what}: {e}") from None
-    if now != desc["ident"]:
-        raise Refusal(f"{desc['node']} is not the disk that was confirmed any more (before "
-                      f"{what}); stopped. Run it again.")
 
 
 BLKGETDISKSEQ = 0x80081280  # _IOR(0x12, 128, __u64)
@@ -551,10 +645,11 @@ def populate(root, app, entries, boot, info, shared, f, progress=print):
     """Fill the mounted HFS+ volume. Returns (CNID to bless, full pkg SHA-1)."""
     progress(f"Writing {app} ...")
     extract(entries, root)
-    ss = os.path.join(root, app, "Contents", "SharedSupport")
-    os.makedirs(ss, exist_ok=True)
+    ss_parts = [app, "Contents", "SharedSupport"]
+    ss_file = no_link_path(root, ss_parts + ["SharedSupport.dmg"])
+    os.makedirs(os.path.dirname(ss_file), exist_ok=True)
     progress("Downloading SharedSupport.dmg into it (checked against the package's SHA-1) ...")
-    pkg_sha1 = stream(f, shared, os.path.join(ss, "SharedSupport.dmg"), progress)
+    pkg_sha1 = stream(f, shared, ss_file, progress)
     cookie = {"AppName": app, "ProductBuildVersion": info["build"],
               "ProductVersion": info["version"]}
     files = {".IAPhysicalMedia": plist_bytes(cookie), ".metadata_never_index": b""}
@@ -564,10 +659,13 @@ def populate(root, app, entries, boot, info, shared, f, progress=print):
         files[f"restore/{n}"] = boot[n]
     icon = os.path.join(root, app, "Contents", "Resources", "InstallAssistant.icns")
     if os.path.isfile(icon):
+        real_app = os.path.realpath(os.path.join(root, app))
+        if os.path.commonpath((real_app, os.path.realpath(icon))) != real_app:
+            raise Refusal("The installer's icon link leaves the installer app.")
         with open(icon, "rb") as fi:
             files[".VolumeIcon.icns"] = fi.read()
     for rel, data in files.items():
-        path = os.path.join(root, rel)
+        path = no_link_path(root, rel.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fo:
             fo.write(data)
@@ -580,6 +678,7 @@ def write_media(desc, f, toc, app, entries, boot, info, verify=True, progress=pr
     """Erase the disk check_device described and write the installer disk.
     Every destructive step first checks it is still that same disk (kernel
     identity), and goes through its by-diskseq path when udev has one."""
+    validate_app_entries(app, entries)
     vol_name = app[:-len(".app")]
     (es, el), (hs, hl) = layout(desc["size"])
     table = (f"label: gpt\nfirst-lba: 34\n"

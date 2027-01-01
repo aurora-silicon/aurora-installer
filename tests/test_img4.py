@@ -98,6 +98,51 @@ class Header(unittest.TestCase):
         self.refused(tlv(0x30, im4p()[2:] + tlv(0x30, der_int(1))))
         self.refused(tlv(0x30, im4p()[2:] + tlv(0x30, tlv(0x04, b"x") + der_int(4))))
 
+    def test_optional_payload_properties(self):
+        properties = tlv(0xa0, tlv(0x30, der_int(42)))
+        raw = tlv(0x30, im4p(payload=b"data")[2:] + properties)
+        self.assertEqual(img4.img4p_extract(raw), ("krnl", b"data"))
+        compressed = tlv(0x30, im4p(payload=b"c", raw_size=3)[2:] + properties)
+        decode = mock.Mock(return_value=b"raw")
+        with mock.patch.object(img4, "decode_lzfse", decode):
+            self.assertEqual(img4.img4p_extract(compressed), ("krnl", b"raw"))
+        decode.assert_called_once_with(b"c", 3)
+        long_properties = tlv(0xa0, bytes(256))
+        self.assertEqual(img4.img4p_extract(tlv(0x30, im4p(payload=b"data")[2:] +
+                                             long_properties)), ("krnl", b"data"))
+
+    def test_malformed_im4p_tails_are_refused_before_decode(self):
+        properties = tlv(0xa0, tlv(0x30, der_int(42)))
+        compression = tlv(0x30, der_int(1) + der_int(3))
+        raw_fields = im4p(payload=b"c")[2:]
+        compressed_fields = raw_fields + compression
+        tails = (
+            raw_fields + properties + properties,
+            raw_fields + properties + compression,
+            compressed_fields + properties + properties,
+            compressed_fields + tlv(0x04, b"extra"),
+            compressed_fields + b"\xa0",
+            compressed_fields + b"\xa0\x02\x01",
+            compressed_fields + b"\xa0\x80",
+            raw_fields + b"\xa0\x81\x00",
+            raw_fields + b"\xbf\x00\x00",
+            compressed_fields + b"\xa0\x82\x00\x80" + bytes(128),
+            raw_fields + tlv(0x30, der_int(1) + der_int(3) + der_int(4)),
+            raw_fields + tlv(0xb0, der_int(1) + der_int(3)),
+            compressed_fields + tlv(0x80, b"not constructed"),
+        )
+        invalid = [tlv(0x30, body) for body in tails] + [
+            im4p() + b"\x00", im4p(raw_size=3) + properties,
+            tlv(0xb0, raw_fields),
+        ]
+        for data in invalid:
+            with self.subTest(data=data.hex()):
+                decode = mock.Mock(return_value=b"raw")
+                with mock.patch.object(img4, "decode_lzfse", decode):
+                    with self.assertRaises(img4.IM4PError):
+                        img4.img4p_extract(data)
+                decode.assert_not_called()
+
     def test_header_checks_do_not_depend_on_assert(self):
         code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
                 "from asahi_firmware import img4\n"
@@ -148,6 +193,21 @@ class Decode(unittest.TestCase):
                 return getattr(img4, name)(b"compressed", raw_size), library, alloc
             except Exception as e:
                 return e, library, alloc
+
+    def test_explicit_lzfse_path_matches_firmware_readers(self):
+        path = "/build/liblzfse.so"
+        with mock.patch.dict(img4.os.environ, AURORA_LZFSE_LIB=path), \
+                mock.patch.object(img4.os, "geteuid", return_value=1000), \
+                mock.patch.object(img4, "CDLL", return_value=FakeLibrary(None, 3)) as load:
+            self.assertEqual(img4.decode_lzfse_liblzfse(b"compressed", 3), b"ZZZ")
+            load.assert_called_once_with(path)
+            load.side_effect = OSError("missing")
+            with self.assertRaises(OSError):
+                img4.decode_lzfse_liblzfse(b"compressed", 3)
+            self.assertEqual(load.call_count, 2)
+            img4.os.environ["AURORA_LZFSE_LIB"] = "untrusted/relative"
+            with self.assertRaises(img4.IM4PError):
+                img4.decode_lzfse_liblzfse(b"compressed", 3)
 
     def test_sizes_are_passed_as_size_t(self):
         for name in self.DECODERS:

@@ -41,9 +41,9 @@
       XCTAssertEqual(keepAwake.released, 1)
     }
 
-    func testWaitsForUnmeteredNetworkThenResumes() async throws {
+    func testWaitsForNetworkThenResumes() async throws {
       let network = MockNetworkPath(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+        InstallerNetworkPathSnapshot(isSatisfied: false, isExpensive: false, isConstrained: false)
       )
       let controller = PayloadPrefetchController(
         network: network,
@@ -54,7 +54,7 @@
       await controller.start(requiredBytes: 100, downloader: downloader)
       try await Task.sleep(for: .milliseconds(50))
       var state = await controller.currentState()
-      XCTAssertEqual(state, .waitingForUnmeteredNetwork)
+      XCTAssertEqual(state, .waitingForNetwork)
       XCTAssertEqual(downloader.starts, 0)
       network.publish(
         InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
@@ -64,7 +64,142 @@
       XCTAssertEqual(state, .verified)
     }
 
-    func testPausesWhenThePathBecomesExpensive() async throws {
+    func testAwaitsConfirmationThenDownloadsWithMeteredWarningOnHotspot() async throws {
+      let hotspotPaths = [
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false),
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: true),
+      ]
+      for path in hotspotPaths {
+        XCTAssertTrue(path.allowsPayloadDownload)
+        XCTAssertTrue(path.isMetered)
+        XCTAssertFalse(path.allowsPrefetch)
+
+        let states = RecordingBox<PayloadPrefetchState>()
+        let downloader = MockPrefetchDownloader()
+        let controller = PayloadPrefetchController(
+          network: MockNetworkPath(path),
+          freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+          keepAwake: MockKeepAwake(),
+          onState: { states.append($0) }
+        )
+        await controller.start(
+          requiredBytes: 200,
+          downloadBytes: 100,
+          downloader: downloader
+        )
+        try await Task.sleep(for: .milliseconds(50))
+        let waitingState = await controller.currentState()
+        XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+        XCTAssertEqual(downloader.starts, 0)
+
+        await controller.approveMeteredDownload()
+        try await controller.waitUntilVerified()
+        let finalState = await controller.currentState()
+        XCTAssertEqual(finalState, .verified)
+        XCTAssertEqual(downloader.starts, 1)
+        XCTAssertFalse(states.values.contains(.waitingForNetwork))
+        XCTAssertTrue(states.values.contains(.awaitingMeteredConfirmation(total: 100)))
+        XCTAssertTrue(
+          states.values.contains(.downloading(completed: 0, total: 100, metered: true)),
+          "Expected metered download state with exact downloadBytes, got \(states.values)"
+        )
+      }
+    }
+
+    func testStartsAutomaticallyWhenHotspotSwitchesToUnmeteredWhileAwaitingConfirmation()
+      async throws
+    {
+      let network = MockNetworkPath(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+      )
+      let states = RecordingBox<PayloadPrefetchState>()
+      let downloader = MockPrefetchDownloader()
+      let controller = PayloadPrefetchController(
+        network: network,
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake(),
+        onState: { states.append($0) }
+      )
+      await controller.start(requiredBytes: 200, downloadBytes: 100, downloader: downloader)
+      try await Task.sleep(for: .milliseconds(50))
+      let waitingState = await controller.currentState()
+      XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+      XCTAssertEqual(downloader.starts, 0)
+
+      network.publish(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
+      )
+      try await controller.waitUntilVerified()
+      let finalState = await controller.currentState()
+      XCTAssertEqual(finalState, .verified)
+      XCTAssertEqual(downloader.starts, 1)
+      XCTAssertTrue(states.values.contains(.downloading(completed: 0, total: 100, metered: false)))
+    }
+
+    func testCancellingWhileAwaitingMeteredConfirmationStopsCleanly() async throws {
+      let downloader = MockPrefetchDownloader()
+      let controller = PayloadPrefetchController(
+        network: MockNetworkPath(
+          InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+        ),
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake()
+      )
+      await controller.start(requiredBytes: 200, downloadBytes: 100, downloader: downloader)
+      try await Task.sleep(for: .milliseconds(50))
+      let waitingState = await controller.currentState()
+      XCTAssertEqual(waitingState, .awaitingMeteredConfirmation(total: 100))
+      await controller.cancel()
+      do {
+        try await controller.waitUntilVerified()
+        XCTFail("Expected cancellation")
+      } catch let error as PayloadPrefetchError {
+        XCTAssertEqual(error, .cancelled)
+      }
+      let finalState = await controller.currentState()
+      XCTAssertEqual(finalState, .cancelled)
+      XCTAssertEqual(downloader.starts, 0)
+    }
+
+    func testContinuesAndMarksMeteredWhenPathBecomesExpensive() async throws {
+      let network = MockNetworkPath(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
+      )
+      let states = RecordingBox<PayloadPrefetchState>()
+      let downloader = MockPrefetchDownloader(delayNanoseconds: 800_000_000)
+      let controller = PayloadPrefetchController(
+        network: network,
+        freeSpace: MockFreeSpace(bytes: 8_000_000_000),
+        keepAwake: MockKeepAwake(),
+        onState: { states.append($0) }
+      )
+      await controller.start(requiredBytes: 100, downloader: downloader)
+      try await Task.sleep(for: .milliseconds(40))
+      network.publish(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+      )
+      try await Task.sleep(for: .milliseconds(40))
+      let midState = await controller.currentState()
+      guard case .downloading(_, _, let metered) = midState else {
+        return XCTFail("Expected downloading, got \(midState)")
+      }
+      XCTAssertTrue(metered)
+      network.publish(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
+      )
+      try await controller.waitUntilVerified()
+      let finalState = await controller.currentState()
+      XCTAssertEqual(finalState, .verified)
+      XCTAssertEqual(downloader.starts, 1)
+      XCTAssertTrue(
+        states.values.contains { state in
+          if case .downloading(_, _, true) = state { return true }
+          return false
+        }
+      )
+    }
+
+    func testPausesWhenNetworkDropsAndResumesOnHotspot() async throws {
       let network = MockNetworkPath(
         InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: false, isConstrained: false)
       )
@@ -77,14 +212,19 @@
       await controller.start(requiredBytes: 100, downloader: downloader)
       try await Task.sleep(for: .milliseconds(40))
       network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+        InstallerNetworkPathSnapshot(isSatisfied: false, isExpensive: false, isConstrained: false)
       )
       try await Task.sleep(for: .milliseconds(80))
       let state = await controller.currentState()
       guard case .paused = state else {
         return XCTFail("Expected paused, got \(state)")
       }
-      await controller.cancel()
+      network.publish(
+        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+      )
+      try await controller.waitUntilVerified()
+      let resumedState = await controller.currentState()
+      XCTAssertEqual(resumedState, .verified)
     }
 
     private static let unmetered = InstallerNetworkPathSnapshot(
@@ -283,6 +423,68 @@
       XCTAssertEqual(attempts.values.count, 2)
       XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
       XCTAssertEqual(try Data(contentsOf: canonical), data)
+    }
+
+    func testReopeningCreditsTheCompletePartButKeepsRoomForAssembly() async throws {
+      let mib = 1 << 20
+      let payloadData = Data(repeating: 0x25, count: 2 * mib)
+      let (artifact, chunks) = try pinnedParts(payloadData)
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "prefetch-reopen-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let directory = root.appendingPathComponent(
+        PayloadPrefetchOrchestrator.workDirectoryName(for: artifact.expectedDigest))
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try chunks[0].write(to: directory.appendingPathComponent(artifact.parts[0].fileName))
+      let payload = StagedInstallerArtifact(
+        artifact: artifact, fileURL: root.appendingPathComponent(artifact.fileName),
+        reusedExistingFile: false)
+      let freeSpace = MutableFreeSpace(bytes: UInt64(3 * mib - 1))
+      let orchestrator = PayloadPrefetchOrchestrator(
+        makeNetwork: { MockNetworkPath(Self.unmetered) },
+        makeKeepAwake: { MockKeepAwake() },
+        makeFreeSpace: { _ in freeSpace },
+        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
+        stage: { item, work, progress in
+          // Supply the missing part locally. Run the real checks and assembly.
+          let kept = work.appendingPathComponent(item.parts[0].fileName)
+          guard try Data(contentsOf: kept) == chunks[0] else {
+            throw ArtifactStageError.destinationConflict(kept.lastPathComponent)
+          }
+          try chunks[1].write(to: work.appendingPathComponent(item.parts[1].fileName))
+          return try await VerifiedArtifactStager().stage(item, in: work, progress: progress)
+        })
+      orchestrator.begin(payload: payload)
+      do {
+        try await orchestrator.waitUntilVerified { _ in }
+        XCTFail("A byte short of room for assembly")
+      } catch let error as PayloadPrefetchError {
+        let expected = PayloadPrefetchError.insufficientSpace(
+          requiredBytes: UInt64(3 * mib), availableBytes: freeSpace.bytes)
+        XCTAssertEqual(error, .failed(PayloadPrefetchFailure.reason(for: expected)))
+      }
+      freeSpace.bytes += 1
+      orchestrator.begin(payload: payload)
+      try await orchestrator.waitUntilVerified { _ in }
+      XCTAssertEqual(try Data(contentsOf: payload.fileURL), payloadData)
+    }
+
+    func testSavedPartBytesIgnoreOtherFilesAndLinks() throws {
+      let (artifact, chunks) = try pinnedParts(Data("abcdefgh".utf8))
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "saved-parts-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let first = root.appendingPathComponent(artifact.parts[0].fileName)
+      let second = root.appendingPathComponent(artifact.parts[1].fileName)
+      let unrelated = root.appendingPathComponent(".pending-old")
+      try chunks[1].write(to: unrelated)
+      try FileManager.default.createSymbolicLink(at: second, withDestinationURL: unrelated)
+      try chunks[0].dropLast().write(to: first)
+      XCTAssertEqual(PayloadPrefetchOrchestrator.savedPartBytes(for: artifact, in: root), 0)
+      try chunks[0].write(to: first)
+      XCTAssertEqual(PayloadPrefetchOrchestrator.savedPartBytes(for: artifact, in: root), 4)
     }
 
     func testVerifiedPartsOutliveQuittingAndTheNextLaunchContinues() async throws {
@@ -538,7 +740,7 @@
       await controller.start(requiredBytes: required, downloader: downloader)
       try await Task.sleep(for: .milliseconds(40))
       network.publish(
-        InstallerNetworkPathSnapshot(isSatisfied: true, isExpensive: true, isConstrained: false)
+        InstallerNetworkPathSnapshot(isSatisfied: false, isExpensive: false, isConstrained: false)
       )
       try await Task.sleep(for: .milliseconds(80))
       let paused = await controller.currentState()

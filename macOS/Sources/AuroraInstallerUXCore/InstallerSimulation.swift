@@ -9,8 +9,9 @@
     case noMacRelease, modelNotOnChannel, channelUnreachable
     case allocationClamped, allocationAligned, approvalChanged, credentialsRejected, connectionLost
     case emptyReply, helperFailure, degradedProgress, recoveryRetry, manualRecovery
-    case shutdownFailure, completed, installationMedia, spaceChanged
+    case shutdownFailure, completed, installationMedia, spaceChanged, onBattery
     case partitions, partitionsFreeAfterMacOS, partitionsTwoMacOS, partitionsNoRoom
+    case partitionsMovedStartupVolume
 
     public var id: String { rawValue }
     public var title: String {
@@ -46,10 +47,13 @@
       case .completed: "Installation complete → first-boot check"
       case .installationMedia: "Installation media required"
       case .spaceChanged: "Space shrinks before install · engine refuses plan"
+      case .onBattery: "Running on battery · review asks for the charger"
       case .partitions: "Partitions · two Aurora installs, other Linux and free space"
       case .partitionsFreeAfterMacOS: "Partitions · free space right after macOS"
       case .partitionsTwoMacOS: "Partitions · two macOS installs"
       case .partitionsNoRoom: "Partitions · no room for another installation"
+      case .partitionsMovedStartupVolume:
+        "Partitions · free space, then Linux set up outside this app"
       }
     }
 
@@ -73,6 +77,8 @@
         "Request shutdown from Recovery. Confirm your Mac stays on and the steps remain visible."
       case .spaceChanged:
         "Install the 137 GB plan. The engine refuses it before changing the disk. Choose Check available space: the new plan offers 133 GB, the acknowledgement clears, and the next install succeeds."
+      case .onBattery:
+        "Ready to install asks you to plug in this Mac. Installing must stay available. A simulation never reads this Mac's real power source."
       case .unsupported:
         "The simulated Mac is a MacBook Pro 14-inch (M4 Pro). The message must name it and list the A18 Pro, M1, M2 and M3 families from the simulated signed catalog."
       case .noMacRelease:
@@ -89,6 +95,8 @@
         "Two macOS installations. Each with at least 50 GB free can shrink; it always keeps 38 GB free."
       case .partitionsNoRoom:
         "No free space, and macOS has less than 50 GB free: the screen explains there is no room. Reset still works in place."
+      case .partitionsMovedStartupVolume:
+        "102.5 GB is free right after macOS, then a Linux system whose startup volume comes after its Linux partitions. The list shows the free space and one row, with one Erase, for that system. The free space is the first choice and already selected."
       default:
         "Walk through the installer with test data. Check keyboard navigation, smaller windows, and activity details. Reset starts again."
       }
@@ -132,6 +140,12 @@
     }
 
     public var isSimulation: Bool { true }
+    /// Test data for the review's report. A simulation never sends one.
+    public func installStatsFacts() -> InstallStatsFacts? {
+      InstallStatsFacts(
+        installer: "0.0.0", channel: channel.rawValue, release: 1, profile: "fedora-gnome",
+        model: "Mac99,1", chip: "Apple M1", macOS: "27.2")
+    }
     public var installationBlocked: Bool { scenario == .unsupported }
     public var engineSupported: Bool { scenario != .unsupported && scenario != .engineUnavailable }
     public var hasApprovedPlan: Bool { lock.withLock { approved } }
@@ -139,6 +153,12 @@
       HelperDisplay(status: scenario == .missingHelper ? .missing : .current)
     }
     public func refreshHelperStatus() -> HelperDisplay { helperStatus }
+    public func powerSources() -> AsyncStream<MacPowerSource?> {
+      AsyncStream {
+        $0.yield(scenario == .onBattery ? .battery : .ac)
+        $0.finish()
+      }
+    }
     public func probeHelperStatus() async -> HelperDisplay { helperStatus }
     public func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
@@ -462,6 +482,10 @@
         add(.macOS, "Macintosh HD", 300 * gb, free: 41 * gb, running: true)
         add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
         add(.linux, "Aurora Alarm", 60 * gb, recognized: true)
+      case .partitionsMovedStartupVolume:
+        add(.macOS, "Macintosh HD", 266 * gb, free: 110 * gb, running: true)
+        add(.free, "Free", 102_500_000_000)
+        add(.linux, "Aurora", 126 * gb)
       default:
         return nil
       }
@@ -486,7 +510,9 @@
         freeSpaceOffsets: Set(regions.filter { $0.kind == .free }.map(\.offsetBytes)),
         shrinkableBytes: shrinkable,
         resettableSources: Set(linux.compactMap(\.identifier)),
-        icon: { $0.recognized ? .auroraVolume : .internalDrive })
+        icon: {
+          $0.recognized ? .auroraVolume : ($0.kind == .linux ? .linuxDrive : .internalDrive)
+        })
     }
 
     public func approve() throws {

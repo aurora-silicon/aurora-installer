@@ -44,7 +44,7 @@
     static let visualPreviewScreens = [
       "chooser", "recovery", "existing", "prefetch", "allocation", "allocation-free",
       "allocation-other", "allocation-checking", "allocation-editing", "allocation-ready",
-      "loading", "preparing", "download", "install",
+      "loading", "preparing", "download", "install", "install-resize",
     ]
 
     static var staticScreens: [Screen] {
@@ -196,7 +196,9 @@
           continue
         }
         var notes = [String]()
-        if ["loading", "install", "recovery"].contains(screen) { notes.append(nativeSpinner) }
+        if ["loading", "install", "install-resize", "recovery"].contains(screen) {
+          notes.append(nativeSpinner)
+        }
         screens.append(
           Screen(name: "preview-\(screen)", notes: notes) { _ in
             AnyView(Self.window(developerMode: false) { InstallerVisualPreview(screen: screen) })
@@ -208,6 +210,18 @@
           AnyView(
             Self.window(developerMode: false) {
               RecoveryHandoffView(volumeName: "Aurora Fedora Remix", device: .simulation)
+            })
+        })
+      screens.append(
+        Screen(name: "recovery-handoff-touch-id", notes: [nativeSpinner]) { _ in
+          let device = MacHeaderDisplay(
+            name: "MacBook Pro", chip: "Apple M5 Pro", symbol: "laptopcomputer",
+            powerButtonGuide: MacPowerButtonGuide(
+              deviceIdentifier: "apple,j716s", modelIdentifier: ""),
+            deviceIdentifier: "apple,j716s")
+          return AnyView(
+            Self.window(developerMode: false) {
+              RecoveryHandoffView(volumeName: "Aurora Fedora Remix", device: device)
             })
         })
       screens.append(
@@ -368,6 +382,7 @@
     /// The app's first steps for a new session: inspect this Mac, read the
     /// channels, prepare the plan and show it.
     private static func openPlan(_ session: InstallerSession) async {
+      await session.followPowerSource()
       await session.inspect()
       await session.refreshChannelAvailability()
       if case .welcome = session.phase { await session.continueToPlan() }

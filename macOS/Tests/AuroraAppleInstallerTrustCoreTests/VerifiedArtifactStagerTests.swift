@@ -43,9 +43,11 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let artifact = try descriptor(data: data)
 
-    let result = try await VerifiedArtifactStager(
-      downloader: downloader
-    ).stage(artifact, in: directory)
+    let stager = VerifiedArtifactStager { slot in
+      XCTAssertEqual(slot, 0)
+      return downloader
+    }
+    let result = try await stager.stage(artifact, in: directory)
 
     XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
     XCTAssertFalse(result.reusedExistingFile)
@@ -521,6 +523,167 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     )
   }
 
+  func testThreeShortPartsAreRetriedIndependently() async throws {
+    let data = Data("three truncated payload parts".utf8)
+    let fixture = try partsFixture(data: data, count: 3)
+    let downloader = RoutedFixtureDownloader(
+      responses: fixture.responses, firstResponses: fixture.responses.mapValues { $0.dropLast() })
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let recorder = ProgressRecorder()
+
+    let result = try await VerifiedArtifactStager(downloader: downloader).stage(
+      fixture.artifact, in: directory, progress: recorder.handler)
+
+    XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
+    let requests = await downloader.requestedURLs
+    for part in fixture.artifact.parts {
+      XCTAssertEqual(requests.filter { $0 == part.sourceURL }.count, 2)
+    }
+    let totals = recorder.events.map(\.bytesCompleted)
+    XCTAssertEqual(totals, totals.sorted())
+    XCTAssertEqual(recorder.events.last?.phase, .verified)
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path),
+      [fixture.artifact.fileName])
+  }
+
+  func testRepeatedTruncationStopsAfterOneRetryAndKeepsVerifiedSibling() async throws {
+    let fixture = try partsFixture(data: Data("payload parts".utf8))
+    let part = fixture.artifact.parts[1]
+    var responses = fixture.responses
+    responses[part.sourceURL] = Data()
+    let downloader = RoutedFixtureDownloader(responses: responses)
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: downloader).stage(
+        fixture.artifact, in: directory)
+    ) {
+      XCTAssertEqual(
+        $0 as? ArtifactStageError, .sizeMismatch(expected: part.expectedSizeBytes, actual: 0))
+    }
+    let requests = await downloader.requestedURLs
+    XCTAssertEqual(requests.filter { $0 == part.sourceURL }.count, 2)
+    XCTAssertEqual(requests.count, 3)
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path),
+      [fixture.artifact.parts[0].fileName])
+  }
+
+  func testCancellationPreventsRetryOfAShortPart() async throws {
+    let fixture = try partsFixture(data: Data("payload parts".utf8))
+    let part = fixture.artifact.parts[1]
+    let downloader = RoutedFixtureDownloader(
+      responses: fixture.responses, firstResponses: [part.sourceURL: Data()]
+    ) { url in
+      if url == part.sourceURL {
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: downloader).stage(
+        fixture.artifact, in: directory)
+    ) {
+      XCTAssertTrue($0 is CancellationError)
+    }
+    let requests = await downloader.requestedURLs
+    XCTAssertEqual(requests.filter { $0 == part.sourceURL }.count, 1)
+  }
+
+  func testOversizedPartIsNeverRetried() async throws {
+    let fixture = try partsFixture(data: Data("payload parts".utf8))
+    let part = fixture.artifact.parts[0]
+    let oversized = fixture.chunks[0] + Data([0])
+    let downloader = RoutedFixtureDownloader(
+      responses: fixture.responses, firstResponses: [part.sourceURL: oversized])
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: downloader).stage(
+        fixture.artifact, in: directory)
+    ) {
+      XCTAssertEqual(
+        $0 as? ArtifactStageError,
+        .sizeMismatch(expected: part.expectedSizeBytes, actual: UInt64(oversized.count)))
+    }
+    let requests = await downloader.requestedURLs
+    XCTAssertEqual(requests.filter { $0 == part.sourceURL }.count, 1)
+  }
+
+  func testPartSlotsHaveDistinctReusableSessions() {
+    let slots = 0..<VerifiedArtifactStager.partsInFlight
+    let sessions = slots.map { ProgressReportingArtifactDownloader(slot: $0).sharedSession }
+    XCTAssertEqual(Set(sessions.map(ObjectIdentifier.init)).count, slots.count)
+    for slot in slots {
+      XCTAssertIdentical(
+        ProgressReportingArtifactDownloader(slot: slot).sharedSession, sessions[slot])
+    }
+    XCTAssertIdentical(ProgressReportingArtifactDownloader().sharedSession, sessions[0])
+  }
+
+  func testCachedPartIsSkippedAndTheFirstSlotToFinishIsReused() async throws {
+    let data = Data("five payload parts with the second already cached".utf8)
+    let fixture = try partsFixture(data: data, count: 5)
+    let urls = fixture.artifact.parts.map(\.sourceURL)
+    let directory = temporaryDirectory()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try fixture.chunks[1].write(
+      to: directory.appendingPathComponent(fixture.artifact.parts[1].fileName))
+
+    // Hold slots 0 and 2 until the last part starts. Slot 1 has to retry
+    // its short response, then pick up the remaining part.
+    let middle = RoutedFixtureDownloader(
+      responses: fixture.responses, firstResponses: [urls[2]: fixture.chunks[2].dropLast()])
+    let slots = [0, 1, 2].map { index in
+      if index == 1 { return middle }
+      return RoutedFixtureDownloader(responses: fixture.responses) { _ in
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while await !middle.requestedURLs.contains(urls[4]) {
+          guard clock.now < deadline else { throw URLError(.timedOut) }
+          try await Task.sleep(for: .milliseconds(10))
+        }
+      }
+    }
+    let stager = VerifiedArtifactStager(downloaderForSlot: { slots[$0] })
+    let result = try await stager.stage(fixture.artifact, in: directory)
+    XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
+    let expected = [[urls[0]], [urls[2], urls[2], urls[4]], [urls[3]]]
+    for (slot, requests) in zip(slots, expected) {
+      let actual = await slot.requestedURLs
+      XCTAssertEqual(actual, requests)
+    }
+  }
+
+  func testSharedRouterDeliversConcurrentSessionsToTheirOwners() async throws {
+    let first = Data(repeating: 0x17, count: 256 * 1024)
+    let second = Data(repeating: 0x31, count: 256 * 1024)
+    let a = try ResumingHTTPServer(image: first, dropAfter: first.count)
+    let b = try ResumingHTTPServer(image: second, dropAfter: second.count)
+    defer {
+      a.stop()
+      b.stop()
+    }
+    let firstURL = try await a.start()
+    let secondURL = try await b.start()
+    async let left = ProgressReportingArtifactDownloader(slot: 0).download(from: firstURL)
+    async let right = ProgressReportingArtifactDownloader(slot: 1).download(from: secondURL)
+    let (firstFile, secondFile) = try await (left, right)
+    defer {
+      try? FileManager.default.removeItem(at: firstFile)
+      try? FileManager.default.removeItem(at: secondFile)
+    }
+    XCTAssertEqual(try Data(contentsOf: firstFile), first)
+    XCTAssertEqual(try Data(contentsOf: secondFile), second)
+  }
+
   func testPartsDownloadSeveralAtATime() async throws {
     let data = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 13) })
     let fixture = try partsFixture(data: data, count: 7)
@@ -555,13 +718,19 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       let clock = ContinuousClock()
       let deadline = clock.now + .seconds(5)
       while clock.now < deadline {
+        // The first part also uses a .pending- name until verification.
+        // Wait for its rename before inspecting the assembly file.
+        guard FileManager.default.fileExists(atPath: firstPart.path) else {
+          try await Task.sleep(for: .milliseconds(10))
+          continue
+        }
         let files = try FileManager.default.contentsOfDirectory(
           at: directory, includingPropertiesForKeys: [.fileSizeKey])
         let prefixExists = try files.contains {
           guard $0.lastPathComponent.hasPrefix(".pending-") else { return false }
           return try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize == data.count / 2
         }
-        if prefixExists && FileManager.default.fileExists(atPath: firstPart.path) {
+        if prefixExists {
           XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
           return
         }
@@ -633,6 +802,131 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     let ranged = try XCTUnwrap(requests.last).lowercased()
     XCTAssertTrue(ranged.contains("range: bytes="), ranged)
     XCTAssertFalse(ranged.contains("range: bytes=0-"), ranged)
+  }
+
+  func testStreamedDownloadResumesAndComputesExactFullDigest() async throws {
+    let image = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ $0 >> 11) })
+    let server = try ResumingHTTPServer(image: image, dropAfter: 1 << 20)
+    let url = try await server.start()
+    defer { server.stop() }
+    let directory = temporaryDirectory()
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let resumeData = directory.appendingPathComponent(
+      VerifiedArtifactStager.resumeDataName(for: "payload.bin"))
+    let downloader = ProgressReportingArtifactDownloader()
+
+    do {
+      _ = try await downloader.downloadVerifiedStream(
+        from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+      XCTFail("The dropped connection must fail the first transfer")
+    } catch {}
+    XCTAssertTrue(FileManager.default.fileExists(atPath: resumeData.path))
+
+    let result = try await downloader.downloadVerifiedStream(
+      from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+    defer { try? FileManager.default.removeItem(at: result.fileURL) }
+    XCTAssertEqual(try Data(contentsOf: result.fileURL), image)
+    XCTAssertEqual(result.streamedSizeBytes, UInt64(image.count))
+    XCTAssertEqual(result.streamedDigest, digest(image))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: resumeData.path))
+  }
+
+  func testStreamedResumeFallbackOn200ReplacesPartialFileAndVerifiesDigest() async throws {
+    let image = Data((0..<(2 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ $0 >> 9) })
+    let server = try ResumingHTTPServer(image: image, dropAfter: 512 << 10, ignoreRange: true)
+    let url = try await server.start()
+    defer { server.stop() }
+    let directory = temporaryDirectory()
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let resumeData = directory.appendingPathComponent(
+      VerifiedArtifactStager.resumeDataName(for: "payload.bin"))
+    let downloader = ProgressReportingArtifactDownloader()
+
+    do {
+      _ = try await downloader.downloadVerifiedStream(
+        from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+      XCTFail("The dropped connection must fail the first transfer")
+    } catch {}
+    XCTAssertTrue(FileManager.default.fileExists(atPath: resumeData.path))
+
+    let result = try await downloader.downloadVerifiedStream(
+      from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+    defer { try? FileManager.default.removeItem(at: result.fileURL) }
+    XCTAssertEqual(try Data(contentsOf: result.fileURL), image)
+    XCTAssertEqual(result.streamedSizeBytes, UInt64(image.count))
+    XCTAssertEqual(result.streamedDigest, digest(image))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: resumeData.path))
+  }
+
+  func testStreamedVerificationAcceptsExactMatchAndFailsClosedOnMismatch() async throws {
+    let payload = Data("stream-verified payload bytes".utf8)
+    let goodDownloader = StreamedFixtureDownloader(
+      data: payload, reportedDigest: digest(payload), reportedSize: UInt64(payload.count))
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let artifact = try descriptor(data: payload)
+
+    let staged = try await VerifiedArtifactStager(downloader: goodDownloader).stage(
+      artifact, in: directory)
+    XCTAssertEqual(try Data(contentsOf: staged.fileURL), payload)
+    XCTAssertEqual(staged.materialization, .atomicRename)
+
+    let badDigestDirectory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: badDigestDirectory) }
+    let badDigestDownloader = StreamedFixtureDownloader(
+      data: payload,
+      reportedDigest: digest(Data("different bytes".utf8)),
+      reportedSize: UInt64(payload.count))
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: badDigestDownloader).stage(
+        artifact, in: badDigestDirectory)
+    ) { error in
+      guard case .digestMismatch = error as? ArtifactStageError else {
+        return XCTFail("Expected digestMismatch, got \(error)")
+      }
+    }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: badDigestDirectory.path), [])
+
+    let badSizeDirectory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: badSizeDirectory) }
+    let badSizeDownloader = StreamedFixtureDownloader(
+      data: payload,
+      reportedDigest: digest(payload),
+      reportedSize: UInt64(payload.count - 1))
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: badSizeDownloader).stage(
+        artifact, in: badSizeDirectory)
+    ) { error in
+      guard case .sizeMismatch = error as? ArtifactStageError else {
+        return XCTFail("Expected sizeMismatch, got \(error)")
+      }
+    }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: badSizeDirectory.path), [])
+  }
+
+  func testValidPartialContentRangeHeaderChecksBounds() {
+    XCTAssertTrue(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        "bytes 100-199/200", expectedStart: 100, expectedTotal: 200))
+    XCTAssertTrue(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        "bytes 100-199/*", expectedStart: 100, expectedTotal: 200))
+    XCTAssertFalse(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        "bytes 0-199/200", expectedStart: 100, expectedTotal: 200))
+    XCTAssertFalse(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        "bytes 100-199/201", expectedStart: 100, expectedTotal: 200))
+    XCTAssertFalse(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        "bytes 100-200/200", expectedStart: 100, expectedTotal: 200))
+    XCTAssertFalse(
+      ProgressReportingArtifactDownloader.validPartialContentRange(
+        nil, expectedStart: 100, expectedTotal: 200))
   }
 
   func testPartDigestMismatchKeepsEarlierVerifiedPart() async throws {
@@ -852,6 +1146,124 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       200)
   }
 
+  func testCachedDigestChecksCancellationBetweenReads() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data([1, 2]).write(to: file)
+    let task = Task {
+      var reads = 0
+      defer { XCTAssertEqual(reads, 1) }
+      return try VerifiedArtifactStager.digest(of: file, expectedSizeBytes: 2) { fd, buffer, _ in
+        reads += 1
+        let count = Darwin.read(fd, buffer, 1)
+        withUnsafeCurrentTask { $0?.cancel() }
+        return count
+      }
+    }
+    await assertThrows(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+  }
+
+  func testCachedDigestRejectsWrongSizeBeforeReadingAndChecksStreamedLength() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data([1, 2]).write(to: file)
+    XCTAssertThrowsError(
+      try VerifiedArtifactStager.digest(of: file, expectedSizeBytes: 1) { _, _, _ in
+        XCTFail("A known size mismatch should not read the file")
+        return 0
+      }
+    ) { XCTAssertEqual($0 as? ArtifactStageError, .sizeMismatch(expected: 1, actual: 2)) }
+
+    for changedSize: UInt64 in [1, 3] {
+      try Data([1, 2]).write(to: file)
+      let writer = try FileHandle(forWritingTo: file)
+      defer { try? writer.close() }
+      XCTAssertThrowsError(
+        try VerifiedArtifactStager.digest(of: file, expectedSizeBytes: 2) { fd, buffer, limit in
+          XCTAssertEqual(ftruncate(writer.fileDescriptor, off_t(changedSize)), 0)
+          return Darwin.read(fd, buffer, limit)
+        }
+      ) {
+        XCTAssertEqual($0 as? ArtifactStageError, .sizeMismatch(expected: 2, actual: changedSize))
+      }
+    }
+  }
+
+  func testCancelledVerificationDoesNotReuseCachedPayloadOrRemoveParts() async throws {
+    let data = Data("cached payload".utf8)
+    let fixture = try partsFixture(data: data)
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let file = directory.appendingPathComponent(fixture.artifact.fileName)
+    let part = directory.appendingPathComponent(fixture.artifact.parts[0].fileName)
+    try data.write(to: file)
+    try fixture.chunks[0].write(to: part)
+    let stager = VerifiedArtifactStager(downloader: RoutedFixtureDownloader(responses: [:]))
+    let task = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      XCTAssertFalse(stager.matches(fixture.artifact, at: file))
+      return try await stager.stage(fixture.artifact, in: directory)
+    }
+    await assertThrows(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+    XCTAssertEqual(try Data(contentsOf: file), data)
+    XCTAssertEqual(try Data(contentsOf: part), fixture.chunks[0])
+    XCTAssertTrue(stager.matches(fixture.artifact, at: file))
+  }
+
+  func testCancellationBetweenCachedPartsStopsVerificationWithoutConflict() async throws {
+    let fixture = try partsFixture(data: Data("cached payload".utf8))
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    for (part, bytes) in zip(fixture.artifact.parts, fixture.chunks) {
+      try bytes.write(to: directory.appendingPathComponent(part.fileName))
+    }
+    let recorder = ProgressRecorder()
+    let downloader = RoutedFixtureDownloader(responses: fixture.responses)
+    let stager = VerifiedArtifactStager(downloader: downloader)
+    let task = Task {
+      try await stager.stage(fixture.artifact, in: directory) { event in
+        recorder.handler(event)
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    await assertThrows(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+    XCTAssertEqual(recorder.events.map(\.partIndex), [0])
+    let requests = await downloader.requestedURLs
+    XCTAssertTrue(requests.isEmpty)
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
+      fixture.artifact.parts.map(\.fileName).sorted())
+  }
+
+  func testCancelledVerificationOfPromotedPayloadPreservesStaging() async throws {
+    let data = Data("promoted payload".utf8)
+    let artifact = try descriptor(data: data)
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let staging = directory.appendingPathComponent(
+      ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName)
+    try FileManager.default.createDirectory(
+      at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let file = directory.appendingPathComponent(artifact.fileName)
+    try data.write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+    let package = ImportedEngineHandoffPackage(
+      packageURL: directory, manifestURL: directory, requestURL: directory, identityURL: directory,
+      metadataURL: directory, payloadURL: file, deferredPayload: artifact, bindingDigest: "",
+      planDigest: "", deviceIdentifier: "", storeIdentifier: "")
+    let stager = NativeDeferredPayloadStager()
+    let task = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try await stager.stage(artifact, in: package, owner: geteuid(), onProgress: nil)
+    }
+    await assertThrows(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: staging.path))
+    try await stager.stage(artifact, in: package, owner: geteuid(), onProgress: nil)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+  }
+
   func testMatchesHashesTheOnDiskFile() throws {
     let data = Data("pinned installer payload".utf8)
     let artifact = try descriptor(data: data)
@@ -990,14 +1402,17 @@ private actor FixtureArtifactDownloader: ArtifactDownloading {
 
 private actor RoutedFixtureDownloader: ArtifactDownloading {
   private let responses: [URL: Data]
+  private var firstResponses: [URL: Data]
   private let beforeDownload: (@Sendable (URL) async throws -> Void)?
   private(set) var downloadCount = 0
   private(set) var requestedURLs = [URL]()
 
   init(
-    responses: [URL: Data], beforeDownload: (@Sendable (URL) async throws -> Void)? = nil
+    responses: [URL: Data], firstResponses: [URL: Data] = [:],
+    beforeDownload: (@Sendable (URL) async throws -> Void)? = nil
   ) {
     self.responses = responses
+    self.firstResponses = firstResponses
     self.beforeDownload = beforeDownload
   }
 
@@ -1014,7 +1429,7 @@ private actor RoutedFixtureDownloader: ArtifactDownloading {
     expectedSizeBytes: UInt64,
     onBytes: ArtifactByteProgressHandler?
   ) async throws -> URL {
-    guard let data = responses[sourceURL] else {
+    guard let data = firstResponses.removeValue(forKey: sourceURL) ?? responses[sourceURL] else {
       throw URLError(.fileDoesNotExist)
     }
     try await beforeDownload?(sourceURL)
@@ -1069,21 +1484,58 @@ private actor ConcurrentFixtureDownloader: ArtifactDownloading {
   }
 }
 
+private actor StreamedFixtureDownloader: ArtifactDownloading {
+  let data: Data
+  let reportedDigest: String
+  let reportedSize: UInt64
+
+  init(data: Data, reportedDigest: String, reportedSize: UInt64) {
+    self.data = data
+    self.reportedDigest = reportedDigest
+    self.reportedSize = reportedSize
+  }
+
+  func download(from sourceURL: URL) async throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "streamed-fixture-\(UUID().uuidString.lowercased())")
+    try data.write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    return url
+  }
+
+  func downloadVerifiedStream(
+    from sourceURL: URL,
+    expectedSizeBytes: UInt64,
+    resumeData: URL,
+    onBytes: ArtifactByteProgressHandler?
+  ) async throws -> DownloadedArtifact {
+    let url = resumeData.deletingLastPathComponent().appendingPathComponent(
+      ".downloaded-\(UUID().uuidString.lowercased())")
+    try data.write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    onBytes?(UInt64(data.count))
+    return DownloadedArtifact(
+      fileURL: url, streamedDigest: reportedDigest, streamedSizeBytes: reportedSize)
+  }
+}
+
 /// Serves `image`, dropping the first connection after `dropAfter` body bytes,
-/// and answers a ranged request with the rest.
+/// and answers a ranged request with the rest unless `ignoreRange` is set.
 private final class ResumingHTTPServer: @unchecked Sendable {
   private let listener: NWListener
   private let image: Data
   private let dropAfter: Int
+  private let ignoreRange: Bool
   private let lock = NSLock()
   private var connections: [NWConnection] = []
   private var received: [String] = []
   private var startContinuation: CheckedContinuation<URL, any Error>?
 
-  init(image: Data, dropAfter: Int) throws {
+  init(image: Data, dropAfter: Int, ignoreRange: Bool = false) throws {
     listener = try NWListener(using: .tcp, on: .any)
     self.image = image
     self.dropAfter = dropAfter
+    self.ignoreRange = ignoreRange
   }
 
   func start() async throws -> URL {
@@ -1137,7 +1589,8 @@ private final class ResumingHTTPServer: @unchecked Sendable {
     let range = head.lowercased().components(separatedBy: "\r\n").first {
       $0.hasPrefix("range: bytes=")
     }
-    if let range, let start = Int(range.dropFirst("range: bytes=".count).prefix { $0 != "-" }),
+    if !ignoreRange, let range,
+      let start = Int(range.dropFirst("range: bytes=".count).prefix { $0 != "-" }),
       start < total
     {
       let header =

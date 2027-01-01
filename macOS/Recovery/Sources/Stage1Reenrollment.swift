@@ -1,7 +1,7 @@
 import Foundation
 
 /// A Stage 1 the macOS installer staged in this installation's Recovery
-/// payload that differs from the enrolled one. Recovery enrolls only it: the
+/// payload. Recovery enrolls it or finishes an interrupted update. The
 /// EFI partition, Stage 2 and Linux stay as they are.
 struct Stage1Reenrollment: Equatable {
   let mode: AuraBootMode
@@ -9,6 +9,8 @@ struct Stage1Reenrollment: Equatable {
   let stage1SHA256: String
   /// The ESP file it chainloads, from install-config.json.
   let stage2Path: String
+  /// Set only when the receipt matches this object, path, mode and window.
+  var finishOnly = false
 }
 
 enum Stage1ReenrollmentError: Error, Equatable, LocalizedError {
@@ -57,8 +59,9 @@ extension Stage1Reenrollment {
       receipt["stage1SHA256"] as? String == staged && receipt["stage2Path"] as? String == stage2Path
       && receipt["mode"] as? String == bootMode
       && receipt["executeWindowSize"] as? UInt64 == mode.executeWindowSize
-    return enrolled
-      ? nil : Stage1Reenrollment(mode: mode, stage1SHA256: staged, stage2Path: stage2Path)
+    if enrolled && receipt["stage1CleanupPending"] as? Bool != true { return nil }
+    return Stage1Reenrollment(
+      mode: mode, stage1SHA256: staged, stage2Path: stage2Path, finishOnly: enrolled)
   }
 
   /// Checks the staged bytes before any boot policy change, returning nil when
@@ -82,23 +85,24 @@ extension Stage1Reenrollment {
     else { throw Stage1ReenrollmentError.wrongTarget }
     let hash = RecoveryDigest.sha256(stage1)
     // A padded mode recorded without its window was enrolled before padding.
-    if receipt["stage1SHA256"] as? String == hash, receipt["stage2Path"] as? String == stage2Path,
-      receipt["mode"] as? String == mode.rawValue,
-      receipt["executeWindowSize"] as? UInt64 == mode.executeWindowSize
-    {
-      return nil
-    }
+    let enrolled =
+      receipt["stage1SHA256"] as? String == hash && receipt["stage2Path"] as? String == stage2Path
+      && receipt["mode"] as? String == mode.rawValue
+      && receipt["executeWindowSize"] as? UInt64 == mode.executeWindowSize
+    if enrolled && receipt["stage1CleanupPending"] as? Bool != true { return nil }
     let limit =
       mode == .macho ? Int(ExecuteWindow.auraSlot) : 64 << 20
     guard let stage2Bytes, stage2Bytes > 0, stage2Bytes <= limit else {
       throw Stage1ReenrollmentError.missingStage2(path: stage2Path)
     }
-    return Stage1Reenrollment(mode: mode, stage1SHA256: hash, stage2Path: stage2Path)
+    return Stage1Reenrollment(
+      mode: mode, stage1SHA256: hash, stage2Path: stage2Path, finishOnly: enrolled)
   }
 
   /// The receipt once this Stage 1 is enrolled; every other field is kept.
   func receipt(after receipt: [String: Any], stage2SHA256: String) -> [String: Any] {
     var updated = receipt
+    updated.removeValue(forKey: "stage1CleanupPending")
     updated["mode"] = mode.rawValue
     updated["stage1SHA256"] = stage1SHA256
     updated["stage2Path"] = stage2Path
@@ -118,12 +122,15 @@ extension Stage1Reenrollment {
 /// enrolls again.
 enum Stage1ReenrollmentRunner {
   static func run(
+    finishOnly: Bool = false,
     stage: () throws -> Void, authorizePolicy: () throws -> Void, enroll: () throws -> Void,
     record: () throws -> Void, finish: () throws -> Void
   ) throws {
-    try stage()
-    try authorizePolicy()
-    try enroll()
+    if !finishOnly {
+      try stage()
+      try authorizePolicy()
+      try enroll()
+    }
     try record()
     try finish()
   }

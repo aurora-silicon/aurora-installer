@@ -1,5 +1,5 @@
 extension DistributionDescriptor {
-  /// Built only with AURORA_ENABLE_OMARCHY=1. It reuses the ALARM btrfs
+  /// Enabled by default (opt out with AURORA_ENABLE_OMARCHY=0). It reuses the ALARM btrfs
   /// payload layout. "Omarchy" is what the earlier Omarchy installer named
   /// its installations.
   public static let omarchy = DistributionDescriptor(
@@ -7,7 +7,7 @@ extension DistributionDescriptor {
     desktops: [.hyprland],
     noticeMarkdown:
       "Omarchy Aurora combines Omarchy with Aurora's Arch Linux ARM hardware stack and is not "
-      + "provided or endorsed by the Omarchy project.",
+      + "provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
     legacyTitles: ["Omarchy"],
     payloadLayouts: [.init("alarm-btrfs-v1", filesystem: "btrfs")],
     availability: omarchyAvailability,
