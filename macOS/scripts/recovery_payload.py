@@ -46,13 +46,16 @@ def validate_payload(package):
     """Validate native app bytes in the authenticated OS ZIP before any erase."""
     prefix = "esp/" + PAYLOAD_DIRECTORY + "/"
     try:
+        names = package.namelist()
+        if len(names) != len(set(names)):
+            raise RecoveryError("duplicate member name in distribution payload")
         manifest = json.loads(package.read(prefix + MANIFEST_NAME))
         if (set(manifest) != {"schema", "buildMode", "files"}
                 or manifest["schema"] != 1 or manifest["buildMode"] != "recovery"
                 or not isinstance(manifest["files"], dict) or not manifest["files"]):
             raise RecoveryError("invalid native Recovery payload manifest")
         app_prefix = prefix + APP_NAME + "/"
-        actual = {n[len(app_prefix):] for n in package.namelist()
+        actual = {n[len(app_prefix):] for n in names
                   if n.startswith(app_prefix) and not n.endswith("/")}
         if actual != set(manifest["files"]):
             raise RecoveryError("native Recovery app files differ from the payload manifest")
