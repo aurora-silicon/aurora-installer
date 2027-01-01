@@ -137,8 +137,14 @@ class RadioImage(common.Image):
         return files
 
     def radio_recipe(self, board, identity):
-        self.recipe_files = lambda _aid: self.board_files(board)
-        return self.recipe(board, identity)
+        files = self.board_files(board)
+        if not files:
+            return None
+        self.recipe_files = lambda _aid: files
+        try:
+            return self.recipe(board, identity)
+        finally:
+            del self.recipe_files
 
 
 def main(argv=None):
@@ -177,12 +183,13 @@ def main(argv=None):
         boards = image.wifi_boards(adt, img4, None)
         recipes = {}
         for board in sorted(set(boards.values())):
-            if not image.board_files(board):
+            recipe = image.radio_recipe(board, identity)
+            if recipe is None:
                 # Not a Broadcom board (the Neo's MT7932 has its own recipe).
                 print(f"{build}: no Wi-Fi files for {board}, left out", file=sys.stderr)
                 boards = {k: v for k, v in boards.items() if v != board}
                 continue
-            doc = common.encode(image.radio_recipe(board, identity))
+            doc = common.encode(recipe)
             name = f"{build}-{board}.json"
             (out / name).write_bytes(doc)
             recipes[board] = common.sha(doc)
