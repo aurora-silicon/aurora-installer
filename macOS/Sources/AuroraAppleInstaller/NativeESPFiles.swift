@@ -221,6 +221,14 @@
   /// enrollment records one; an unpadded or unfinished one reads as nil.
   enum NativePreservedEnrolledWindow {
     static let receiptPath = "Aurora/Recovery/State/installation.json"
+    static let configurationPath = "Aurora/Recovery/InstallData/install-config.json"
+
+    /// Recovery writes its receipt when it has set up the startup files this app
+    /// left for it. Older shell setups have neither, and a path that can't be
+    /// read proves nothing, so both are admitted.
+    static func setupUnfinished(isAbsent: (String) throws -> Bool) -> Bool {
+      (try? isAbsent(configurationPath)) == false && (try? isAbsent(receiptPath)) == true
+    }
 
     /// The enrolled window for an admission. Only execute-window chips read
     /// Recovery's receipt: M1 to M3 never open it, so a receipt the protected
