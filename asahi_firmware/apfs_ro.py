@@ -276,8 +276,9 @@ class _FileSource:
     """Own the file backing a path reader for as long as it is referenced."""
 
     def __init__(self, path):
-        # Python's binary files are read-only here and non-inheritable.
-        self.file = open(path, "rb", buffering=0)
+        # Accept paths only, not caller-owned descriptor integers. Python's
+        # binary files are read-only here and non-inheritable.
+        self.file = open(os.fspath(path), "rb", buffering=0)
         weakref.finalize(self, self.file.close)
 
     def pread(self, n, offset):
