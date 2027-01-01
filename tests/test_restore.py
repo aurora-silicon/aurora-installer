@@ -1662,14 +1662,36 @@ class ServerErrors(unittest.TestCase):
         with self.assertRaisesRegex(ar.Refusal, "Couldn't check the installer.*RemoteError"):
             ar.check_manifest(SMALL, "J314sAP")
 
+    def test_cut_off_catalog_is_a_refusal(self):
+        import http.client
+        from unittest import mock
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"part", 10)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(ar.urllib.request, "urlopen", return_value=reply):
+            with self.assertRaisesRegex(ar.Refusal, r"(?s)Couldn't read Apple's Software Update catalog.*IncompleteRead"):
+                ar.load_catalog(refresh=True, cache=td)
+
 
 class Cli(unittest.TestCase):
     def test_dfu_help_and_size(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(ar.main(["dfu-help"]), 0)
-        self.assertIn("ERASES THE WHOLE DISK", out.getvalue())
-        self.assertIn("REVIVE keeps your data", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("ERASES THE WHOLE DISK", text)
+        self.assertIn("REVIVE keeps your data", text)
+        self.assertNotIn("not yet tried from Linux", text)
+        self.assertIn("proven 2026-12 on an M1 Pro", text)
+        self.assertIn("proven 2026-11", text)
+        cmds = [line.strip() for line in text.splitlines()
+                if line.strip().startswith("idevicerestore ")]
+        self.assertEqual(cmds, [
+            "idevicerestore --variant 'Customer Upgrade Install (IPSW)' "
+            "--restore-mode UniversalMac_<version>_<build>_Restore.ipsw",
+            "idevicerestore --erase --restore-mode UniversalMac_<version>_<build>_Restore.ipsw",
+        ])
         self.assertEqual(ar.size_arg("80G"), 80 * GIB)
         self.assertEqual(ar.size_arg("1T"), 1 << 40)
 

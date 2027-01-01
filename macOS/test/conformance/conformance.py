@@ -397,7 +397,7 @@ def stage2_contents(data):
             if blob[:4] == b'\xd0\x0d\xfe\xed':
                 trees.append(fdt_root(blob[:fdt_size(blob, 0)]))
             elif blob[0x38:0x3c] == b'ARM\x64':
-                found = re.search(rb'U-Boot (20[0-9.]+[-+a-z0-9]*)', blob)
+                found = re.search(rb'U-Boot (20[0-9.]+[-+A-Za-z0-9._]*)', blob)
                 uboot = found.group(1).decode() if found else 'unlabelled'
             position += used
         elif data[position:position + 4] == b'\xd0\x0d\xfe\xed':
@@ -958,6 +958,25 @@ def github_headers():
     return {'Authorization': 'Bearer ' + token} if token else {}
 
 
+def load_machine_profiles(directory):
+    """A conformance run must contain at least one uniquely named machine."""
+    directory = Path(directory)
+    machines = []
+    names = set()
+    for path in sorted(directory.glob('*.json')):
+        machine = json.loads(path.read_text())
+        name = machine.get('name') if isinstance(machine, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit(f'missing machine name in {path}')
+        if name in names:
+            raise SystemExit(f'duplicate machine name: {name}')
+        names.add(name)
+        machines.append(machine)
+    if not machines:
+        raise SystemExit(f'no machine profiles in {directory}')
+    return machines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dry-run', required=True, help='InstallerDryRun executable')
@@ -980,6 +999,7 @@ def main():
     parser.add_argument('--distributions', nargs='+', choices=tuple(ALL_DISTROS), default=tuple(DISTROS))
     args = parser.parse_args()
     distros = {name: ALL_DISTROS[name] for name in args.distributions}
+    machines = load_machine_profiles(args.machines)
     Path(args.cache).mkdir(parents=True, exist_ok=True)
     constraints = json.loads((HERE / 'fixtures/constraints.json').read_text())
     pins = installer_pins()
@@ -999,7 +1019,6 @@ def main():
     for item in args.distro:
         name, path = item.split('=', 1)
         branches[name] = distro_sources(path)
-    machines = [json.loads(p.read_text()) for p in sorted(Path(args.machines).glob('*.json'))]
     boards = {m['device_identifier'].removeprefix('apple,') for m in machines}
 
     profiles, built, kernels, dry = {}, {}, {}, {}

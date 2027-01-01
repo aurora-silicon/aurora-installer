@@ -142,6 +142,10 @@ struct OnePageInstallerView: View {
       onSessionAvailable(session)
       await recheck()
     }
+    .task {
+      guard !rendersExistingSession else { return }
+      await session.followPowerSource()
+    }
     .onChange(of: channel) { previous, current in
       // Settling this launch's default fills in the channel a preparation
       // already waited for, so it restarts nothing.
@@ -550,6 +554,7 @@ struct OnePageInstallerView: View {
       } else {
         SpaceSplitCard(
           plan: plan, targetName: targetName,
+          planRevision: session.planRevision,
           pendingAllocationBytes: session.draftAllocationBytes,
           onSizeChosen: { bytes in
             session.setAcknowledged(false)
@@ -604,6 +609,7 @@ struct OnePageInstallerView: View {
       }
 
     case .awaitingInstall(let plan, let helper, _):
+      batteryNotice
       DiskSplitPanel(plan: plan, editable: false, onSizeChosen: { _ in })
       PrefetchStrip(
         state: session.prefetchState,
@@ -887,6 +893,7 @@ struct OnePageInstallerView: View {
   /// A reset's or boot loader update's review, as before.
   @ViewBuilder
   private func legacyReview(_ plan: PlanDisplay, acknowledged: Bool) -> some View {
+    batteryNotice
     DiskSplitPanel(
       plan: plan,
       targetName: targetName,
@@ -950,6 +957,7 @@ struct OnePageInstallerView: View {
     -> some View
   {
     VStack(alignment: .leading, spacing: Space.m) {
+      batteryNotice
       if let descriptor = selection.distribution.descriptor {
         ReadyToInstallView(
           plan: plan, target: descriptor, selection: selection,
@@ -993,6 +1001,13 @@ struct OnePageInstallerView: View {
   }
 
   // MARK: Pieces
+
+  /// First on the page, so the smallest window shows it without scrolling.
+  @ViewBuilder private var batteryNotice: some View {
+    if session.isOnBattery {
+      CautionCallout(text: PlainLanguage.onBattery, systemImage: "powerplug")
+    }
+  }
 
   private func messagePanel(
     headline: String, detail: String, remedy: String?, technical: String?, isError: Bool,

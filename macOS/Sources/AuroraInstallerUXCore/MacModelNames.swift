@@ -11,6 +11,8 @@
       public let name: String
       public let family: String
       public let chipGeneration: String
+      /// Used only to choose the keyboard illustration on the Finish screen.
+      let hasTouchBar: Bool
     }
 
     public static func entry(for deviceIdentifier: String) -> Entry? {
@@ -46,14 +48,14 @@
     }
 
     private static func mac(
-      _ name: String, _ family: String, _ generation: String
+      _ name: String, _ family: String, _ generation: String, hasTouchBar: Bool = false
     ) -> Entry {
-      Entry(name: name, family: family, chipGeneration: generation)
+      Entry(name: name, family: family, chipGeneration: generation, hasTouchBar: hasTouchBar)
     }
 
     private static let table: [String: Entry] = [
       "apple,j274": mac("Mac mini (M1, 2020)", "Mac mini", "M1"),
-      "apple,j293": mac("MacBook Pro 13-inch (M1, 2020)", "MacBook Pro", "M1"),
+      "apple,j293": mac("MacBook Pro 13-inch (M1, 2020)", "MacBook Pro", "M1", hasTouchBar: true),
       "apple,j313": mac("MacBook Air (M1, 2020)", "MacBook Air", "M1"),
       "apple,j456": mac("iMac 24-inch (M1, 2021, four ports)", "iMac", "M1"),
       "apple,j457": mac("iMac 24-inch (M1, 2021, two ports)", "iMac", "M1"),
@@ -65,7 +67,7 @@
       "apple,j375d": mac("Mac Studio (M1 Ultra, 2022)", "Mac Studio", "M1"),
       "apple,j413": mac("MacBook Air 13-inch (M2, 2022)", "MacBook Air", "M2"),
       "apple,j415": mac("MacBook Air 15-inch (M2, 2023)", "MacBook Air", "M2"),
-      "apple,j493": mac("MacBook Pro 13-inch (M2, 2022)", "MacBook Pro", "M2"),
+      "apple,j493": mac("MacBook Pro 13-inch (M2, 2022)", "MacBook Pro", "M2", hasTouchBar: true),
       "apple,j473": mac("Mac mini (M2, 2023)", "Mac mini", "M2"),
       "apple,j474s": mac("Mac mini (M2 Pro, 2023)", "Mac mini", "M2"),
       "apple,j414s": mac("MacBook Pro 14-inch (M2 Pro, 2023)", "MacBook Pro", "M2"),

@@ -170,12 +170,11 @@
         bootSession: "boot-1")
       timing.step("source_owner", start: 10 * second, end: 13 * second, completed: true)
       timing.step("staging_space", start: 13 * second, end: 22 * second, completed: true)
-      // Overlapped payload download runs alongside apfs_preparation and stub_files.
-      timing.step("payload_download", start: 22 * second, end: 53 * second, completed: true)
+      timing.step("payload_download", start: 13 * second, end: 21 * second, completed: true)
+      timing.step("payload_preflight_full", start: 21 * second, end: 22 * second, completed: true)
       timing.step("apfs_preparation", start: 22 * second, end: 40 * second, completed: true)
       timing.step("stub_files", start: 40 * second, end: 50 * second, completed: true)
       timing.step("os_partitions", start: 50 * second, end: 55 * second, completed: true)
-      timing.step("payload_download_wait", start: 55 * second, end: 55 * second, completed: true)
       timing.step("payload_images", start: 55 * second, end: 87 * second, completed: true)
       timing.step("esp_files", start: 87 * second, end: 95 * second, completed: true)
       timing.step("finishing", start: 95 * second, end: 107 * second, completed: true)
@@ -185,8 +184,8 @@
       XCTAssertEqual(
         line,
         "Prepare: 102.0 s, disk changes: 90.0 s ("
-          + "preflight 12.0 s, payload_download 31.0 s, apfs_preparation 18.0 s, "
-          + "stub_files 10.0 s, os_partitions 5.0 s, payload_download_wait 0.0 s, "
+          + "preflight 12.0 s, payload_download 8.0 s, payload_preflight_full 1.0 s, "
+          + "apfs_preparation 18.0 s, stub_files 10.0 s, os_partitions 5.0 s, "
           + "payload_images 32.0 s, esp_files 8.0 s, finishing 12.0 s, recovery_handoff 5.0 s)")
     }
 

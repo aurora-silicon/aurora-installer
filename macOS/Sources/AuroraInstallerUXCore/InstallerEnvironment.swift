@@ -676,6 +676,8 @@
       -> RecoveryAccountReply
     func openStartupDisk() -> Bool
     func inspect() async throws -> HostDisplay
+    /// The power source this Mac runs on, then each change; nil when unknown.
+    func powerSources() -> AsyncStream<MacPowerSource?>
     /// A private lookup hint blocks fresh admission until the helper's job is
     /// observed. Neither method creates an execution approval or needs a password.
     func hasPendingInstallation() throws -> Bool
@@ -964,6 +966,8 @@
       ReleaseChannelReport(availability: await channelAvailability())
     }
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
+    /// Environments without a Mac to ask report no power source.
+    public func powerSources() -> AsyncStream<MacPowerSource?> { AsyncStream { $0.finish() } }
     public func installStatsFacts() -> InstallStatsFacts? { nil }
     public func handOverInstallStatsChoice(_ shares: Bool?) {}
     public func savedInstallStats() -> Data? { nil }

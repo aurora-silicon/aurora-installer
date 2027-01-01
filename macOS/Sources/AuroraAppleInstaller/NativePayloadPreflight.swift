@@ -47,13 +47,13 @@
       _ = try await NativeBootChain.admit(
         metadata: metadata, archive: archive, deviceIdentifier: package.deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],
+        overrideVersion: package.freshStubVersion,
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
     }
 
     /// Validates `metadata.json` and firmware selection without opening the
-    /// payload archive, so a deferred payload download can overlap disk
-    /// preparation while still rejecting invalid metadata or unqualified
-    /// firmware before the first disk change.
+    /// payload archive. Reject invalid metadata or unqualified firmware
+    /// before downloading a deferred payload.
     @discardableResult
     static func checkMetadataOnly(
       _ package: ImportedEngineHandoffPackage, owner: uid_t = 0,

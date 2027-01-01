@@ -102,10 +102,14 @@ struct RecoveryHandoffView: View {
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
     static let reinstallNote =
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
-    static func steps(pick name: String) -> [String] {
+    static let guideURL = RecoveryGuideQRCode.guideURL
+    static let qrPrompt = "Scan to keep these steps on your phone"
+    static func steps(pick name: String, guide: MacPowerButtonGuide = .generic) -> [String] {
       [
         "Shut down with the button below.",
-        "Hold the power button until you see “Loading startup options”.",
+        guide == .proTouchID
+          ? "Press and hold the Touch ID key at the top right until you see “Loading startup options”."
+          : "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
@@ -127,8 +131,10 @@ struct RecoveryHandoffView: View {
           "Use a macOS administrator account. Your password lets the installer choose \(name) as the startup disk. Then your Mac shuts down.",
         action: "Shut Down")
     }
+    /// The new system is already the startup disk, but can't start before its
+    /// step in Recovery: a short press ends on Apple's reinstall screen.
     static func dialogBody(pick name: String) -> String {
-      "Once it’s off, hold the power button, then pick \(name)."
+      "Once it’s off, hold the power button, then pick \(name). A short press shows “macOS needs to be reinstalled”. Don’t reinstall."
     }
   }
 
@@ -226,43 +232,57 @@ struct RecoveryHandoffView: View {
 
   // MARK: Pieces
 
-  /// The Mac's power button, drawn, with a soft pulse around the key.
+  /// The Mac's power button and a Startup Options / Recovery schematic so
+  /// people see both steps before shutting down.
   private var art: some View {
-    PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
-      // Capped inside the ratio, so a smaller picture leaves its room to
-      // the steps instead of sitting in a wide empty frame.
-      .frame(
-        maxWidth: Self.artWidth, maxHeight: Self.artWidth / PowerButtonArt.notebook.aspectRatio
-      )
-      .aspectRatio(PowerButtonArt.notebook.aspectRatio, contentMode: .fit)
-      .padding(.top, Space.m)
-      .background(flavour.palette.surface.color)
-      .clipShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
-          .strokeBorder(
-            contrast == .increased
-              ? flavour.palette.strongBorder.color : flavour.palette.border.color,
-            lineWidth: contrast == .increased ? 1.5 : 1)
-      )
+    VStack(spacing: 0) {
+      // Size this slot from the space left above the diagram. The cropped
+      // image must never push the diagram or the footer out of the window.
+      Color.clear
+        .overlay(alignment: guide == .proTouchID ? .top : .center) {
+          PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
+        }
+        .clipped()
+        .padding(.top, Space.s)
+      Divider()
+      RecoveryStepDiagram(targetName: startupDiskName)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.xs)
+    }
+    // Capped inside the ratio, so a smaller picture leaves its room to
+    // the steps instead of sitting in a wide empty frame.
+    .frame(
+      maxWidth: Self.artWidth, maxHeight: Self.artWidth / Self.artCardAspectRatio
+    )
+    .aspectRatio(Self.artCardAspectRatio, contentMode: .fit)
+    .background(flavour.palette.surface.color)
+    .clipShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
+        .strokeBorder(
+          contrast == .increased
+            ? flavour.palette.strongBorder.color : flavour.palette.border.color,
+          lineWidth: contrast == .increased ? 1.5 : 1)
+    )
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
+    VStack(alignment: .leading, spacing: 5) {
       Text(Copy.title)
-        .font(Font.largeTitle.weight(.bold))
+        .font(InstallerTheme.title)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
       if let warning = handoffWarning {
         CautionCallout(text: warning)
       }
-      ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
-        HStack(alignment: .top, spacing: Space.m) {
+      ForEach(Array(Copy.steps(pick: pickName, guide: guide).enumerated()), id: \.offset) {
+        index, step in
+        HStack(alignment: .top, spacing: Space.s) {
           Text("\(index + 1)")
-            .font(.system(size: 12, weight: .bold, design: .rounded))
+            .font(.system(size: 11, weight: .bold, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(flavour.palette.accent.color)
-            .frame(width: 22, height: 22)
+            .frame(width: 20, height: 20)
             .background(
               Circle().fill(flavour.palette.accent.color.opacity(0.16))
             )
@@ -270,35 +290,50 @@ struct RecoveryHandoffView: View {
           Text(step)
             .font(
               index == Copy.powerButtonStep
-                ? InstallerTheme.body.weight(.semibold) : InstallerTheme.body
+                ? InstallerTheme.detail.weight(.semibold) : InstallerTheme.detail
             )
             .foregroundStyle(
               index == Copy.powerButtonStep
                 ? flavour.palette.text.color : flavour.palette.secondaryText.color
             )
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 2)
+            .padding(.top, 1)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(index + 1): \(step)")
       }
-      Text(Copy.reinstallNote)
-        .font(InstallerTheme.caption)
-        .foregroundStyle(flavour.palette.secondaryText.color)
-        .fixedSize(horizontal: false, vertical: true)
+      HStack(alignment: .center, spacing: Space.m) {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+          Text(Copy.reinstallNote)
+            .font(.footnote)
+            .foregroundStyle(flavour.palette.secondaryText.color)
+            .fixedSize(horizontal: false, vertical: true)
+          Link(Copy.qrPrompt, destination: Copy.guideURL)
+            .font(.caption)
+            .accessibilityIdentifier("handoff-guide-link")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        RecoveryGuideQRCodeView(url: Copy.guideURL, size: 56)
+          .reportingFrame("handoff-qr", to: onLayoutFrame)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// The art's width on a window with room for it.
   static let artWidth: CGFloat = 470
+  /// Combined aspect ratio of the power-button art and the Startup Options
+  /// schematic underneath, keeping the card >= 400 pt wide on 840x680 windows
+  /// while leaving room for the steps on 800x580 windows.
+  static let artCardAspectRatio: CGFloat = 1.44
   /// From the dialog's bottom edge to the window's: above the footer.
   static let dialogBottom = Space.xxl * 3
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
   static let dialogRoom: CGFloat = 172
-  /// The dialog's width. The window is never narrower than 800.
-  static let dialogWidth: CGFloat = 460
+  /// The dialog's width: its text fits on two lines, also with the longest
+  /// name. The window is never narrower than 800.
+  static let dialogWidth: CGFloat = 700
   /// The room inside the dialog's edge, all round.
   static let dialogPadding = Space.xl
 

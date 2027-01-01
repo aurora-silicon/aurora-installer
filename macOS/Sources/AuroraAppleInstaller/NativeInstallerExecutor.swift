@@ -202,6 +202,30 @@
         }
     }
 
+    private func preflightStub(_ package: ImportedEngineHandoffPackage) async throws
+      -> any NativeStubFilesExecuting
+    {
+      guard
+        let stub = try await InstallerPerformance.measuring(
+          "stub_files_preflight", { try await stubFilesPreparer.preflight(package) })
+      else { throw NativePreflightRefusal.stageUnavailable }
+      return stub
+    }
+
+    private func stageDeferredPayload(_ package: ImportedEngineHandoffPackage) async throws {
+      guard let artifact = package.deferredPayload else { return }
+      try Task.checkCancellation()
+      try await InstallerPerformance.measuring("payload_download") {
+        let recorder = InstallerTimingRecorder.current
+        defer { recorder?.detail(nil) }
+        try await deferredPayloadStager.stage(
+          artifact, in: package, owner: expectedFileOwnerID()
+        ) { progress in
+          recorder?.detail(NativeDeferredPayloadStager.statusDetail(for: progress))
+        }
+      }
+    }
+
     public func execute(
       _ package: ImportedEngineHandoffPackage,
       authorization: MachineOwnerAuthorization,
@@ -285,7 +309,7 @@
       if operation == .retryRecoveryAuthorization {
         return try await finalizeNativeHandoff(
           package, journal: journal, authorization: authorization,
-          requirement: recovery.requirement, fullReadback: true)
+          requirement: recovery.requirement)
       }
       do {
         guard let restoreImageRequirement, let restoreImage = package.restoreImageURL else {
@@ -314,18 +338,13 @@
           package: package, password: authorization.password,
           summary: Self.sourceOwnerSummary(for: error))
       }
-      let deferredChipUsesExecuteWindow: Bool
       do {
         if package.deferredPayload != nil {
-          deferredChipUsesExecuteWindow = try await InstallerPerformance.measuring(
-            "payload_preflight"
-          ) {
-            let facts = try validateMetadataOnly(package)
+          try await InstallerPerformance.measuring("payload_preflight") {
+            _ = try validateMetadataOnly(package)
             try await refuseMetadataLeftovers(package)
-            return AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)
           }
         } else {
-          deferredChipUsesExecuteWindow = false
           try await InstallerPerformance.measuring("payload_preflight") {
             try await validatePayload(package)
             try await refuseLeftovers(package)
@@ -337,24 +356,63 @@
           error, reason: reason, operation: operation, journal: journal,
           package: package, password: authorization.password, summary: summary)
       }
-      let hadDiskWrites = !journalProvesNoMutation(
-        journal, identity: RecoveryRetryIdentity(package: package))
       var preparedPeripherals: PreparedNativePeripheralInputs?
       var peripheralStage = false
+      let deferredStub: (any NativeStubFilesExecuting)?
+      // Allow for download and assembly alongside the pending shrink and
+      // restore cache. A promoted image on retry only needs re-verification.
+      if let artifact = package.deferredPayload {
+        do {
+          let stub = try await preflightStub(package)
+          try InstallerPerformance.measure("staging_space") {
+            let additional = NativeDeferredPayloadStager.additionalBytes(for: artifact, in: package)
+            try stub.requireStagingSpace(journal: journal, additionalBytes: additional)
+          }
+          deferredStub = stub
+        } catch {
+          let (reason, summary) = Self.preflightFailure(
+            stage: .stubFiles, error: error,
+            diskUnchanged: journalProvesNoMutation(
+              journal, identity: RecoveryRetryIdentity(package: package)))
+          throw preparationFailure(
+            error, reason: reason, operation: operation, journal: journal,
+            package: package, password: authorization.password, summary: summary)
+        }
+      } else {
+        deferredStub = nil
+      }
       do {
-        if let raw = try await InstallerPerformance.measuring(
-          "firmware_preparation",
-          {
-            try await firmwarePreparer.prepare(
-              deviceIdentifier: package.deviceIdentifier,
-              in: package.packageURL.deletingLastPathComponent())
-          })
-        {
+        // Only independent firmware work may overlap the download. A firmware
+        // failure cancels and drains the child before the package can be removed.
+        async let download: Void = stageDeferredPayload(package)
+        let raw = try await InstallerPerformance.measuring("firmware_preparation") {
+          try await firmwarePreparer.prepare(
+            deviceIdentifier: package.deviceIdentifier,
+            in: package.packageURL.deletingLastPathComponent())
+        }
+        do {
+          try await download
+          try Task.checkCancellation()
+          if package.deferredPayload != nil {
+            try await InstallerPerformance.measuring("payload_preflight_full") {
+              try await validatePayload(package)
+              try await refuseLeftovers(package)
+            }
+          }
+        } catch {
+          let (reason, summary) = Self.payloadFailure(error)
+          throw preparationFailure(
+            error, reason: reason, operation: operation, journal: journal,
+            package: package, password: authorization.password, summary: summary)
+        }
+        if let raw {
           peripheralStage = true
           preparedPeripherals = try await InstallerPerformance.measuring("peripheral_inputs") {
             try await peripheralPreparer.prepare(package: package, rawDirectory: raw)
           }
         }
+      } catch let error as NativeInstallerExecutionError {
+        throw error
       } catch {
         let network = TransientTransport.isTransient(error)
         // Reading this Mac's own inputs is not a download: name it, so the
@@ -379,8 +437,8 @@
         let preparedAPFS: any NativeAPFSExecuting
         let preparedStubFiles: any NativeStubFilesExecuting
         let preparedOSPartitions: any NativeOSPartitionsExecuting
-        var preparedPayloadImages: (any NativePayloadImagesExecuting)?
-        var preparedESPFiles: (any NativeESPFilesExecuting)?
+        let preparedPayloadImages: any NativePayloadImagesExecuting
+        let preparedESPFiles: any NativeESPFilesExecuting
         let preparedFinishing: any NativeInstallationFinishing
         // Each preflight names its own stage, so a refusal reports the check
         // that made it and the cause, not one sentence for all six.
@@ -396,28 +454,28 @@
               "apfs_preflight", { try await apfsPreparer.preflight(package) })
           else { throw NativePreflightRefusal.stageUnavailable }
           stage = .stubFiles
-          guard
-            let stubFiles = try await InstallerPerformance.measuring(
-              "stub_files_preflight", { try await stubFilesPreparer.preflight(package) })
-          else { throw NativePreflightRefusal.stageUnavailable }
+          let stubFiles: any NativeStubFilesExecuting
+          if let deferredStub {
+            stubFiles = deferredStub
+          } else {
+            stubFiles = try await preflightStub(package)
+          }
           stage = .osPartitions
           let osPartitions = try InstallerPerformance.measure("os_partitions_preflight") {
             try osPartitionsPreparer.preflight(package)
           }
-          if package.deferredPayload == nil {
-            stage = .payloadImages
-            preparedPayloadImages = try await InstallerPerformance.measuring(
-              "payload_images_preflight"
-            ) {
-              try await payloadImagesPreparer.preflight(package)
-            }
-            stage = .espFiles
-            guard
-              let espFiles = try await InstallerPerformance.measuring(
-                "esp_files_preflight", { try await espFilesPreparer.preflight(package) })
-            else { throw NativePreflightRefusal.stageUnavailable }
-            preparedESPFiles = espFiles
+          stage = .payloadImages
+          preparedPayloadImages = try await InstallerPerformance.measuring(
+            "payload_images_preflight"
+          ) {
+            try await payloadImagesPreparer.preflight(package)
           }
+          stage = .espFiles
+          guard
+            let espFiles = try await InstallerPerformance.measuring(
+              "esp_files_preflight", { try await espFilesPreparer.preflight(package) })
+          else { throw NativePreflightRefusal.stageUnavailable }
+          preparedESPFiles = espFiles
           stage = .finishing
           guard
             let finishing = try InstallerPerformance.measure(
@@ -432,30 +490,21 @@
           // macOS lacks the free space for stops here, with the disk as is.
           stage = .stubFiles
           try InstallerPerformance.measure("staging_space") {
-            if let deferredPayload = package.deferredPayload {
-              let deferredAdditional = VerifiedArtifactStager.requiredFreeBytes(
-                forPayloadSize: deferredPayload.expectedSizeBytes,
-                alreadyOnDisk: NativeDeferredPayloadStager.stagedBytesOnDisk(in: package)
-              )
-              try stubFiles.requireStagingSpace(
-                journal: journal, additionalBytes: deferredAdditional)
-              if deferredChipUsesExecuteWindow {
-                try stubFiles.requireRoom(
-                  forExpandedStage1: ExecuteWindow.codeSize() + (16 << 20))
-              }
-            } else {
-              try stubFiles.requireStagingSpace(journal: journal)
-              if let expanded = preparedESPFiles?.expandedStage1Bytes {
-                try stubFiles.requireRoom(forExpandedStage1: expanded)
-              }
+            try stubFiles.requireStagingSpace(journal: journal)
+            if let expanded = espFiles.expandedStage1Bytes {
+              try stubFiles.requireRoom(forExpandedStage1: expanded)
             }
           }
+          try Task.checkCancellation()
           preparedAPFS = apfs
           preparedStubFiles = stubFiles
           preparedOSPartitions = osPartitions
           preparedFinishing = finishing
         } catch {
-          let (reason, summary) = Self.preflightFailure(stage: stage, error: error)
+          let (reason, summary) = Self.preflightFailure(
+            stage: stage, error: error,
+            diskUnchanged: journalProvesNoMutation(
+              journal, identity: RecoveryRetryIdentity(package: package)))
           throw preparationFailure(
             error, reason: reason, operation: operation,
             journal: journal, package: package, password: authorization.password,
@@ -464,119 +513,35 @@
         let stubWarm = StubCacheWarmSlot()
         var remoteFirmwarePrefetch: NativeVendorFirmware.RemotePrefetch?
 
-        // Overlap deferred OS payload download/assembly with APFS resize, stub
-        // restore-image staging, and OS partition creation. Every payload
-        // validation and disk write still happens only after the join barrier.
-        let payloadProgress = DeferredPayloadProgressBox()
-        let ownerID = expectedFileOwnerID()
-        let payloadTask: Task<Void, Error>? = package.deferredPayload.map { artifact in
-          Task {
-            try await InstallerPerformance.measuring("payload_download") {
-              try await deferredPayloadStager.stage(
-                artifact, in: package, owner: ownerID
-              ) { progress in
-                payloadProgress.update(progress)
-              }
-            }
-          }
-        }
-
         do {
-          do {
-            try InstallerPerformance.measure("apfs_preparation") {
-              let recorder = InstallerTimingRecorder.current
-              defer { recorder?.detail(nil) }
-              try preparedAPFS.prepareTarget(
-                journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
-                onProgress: { recorder?.detail($0) },
-                onResizeComplete: {
-                  stubWarm.start {
-                    await preparedStubFiles.warmCache(journal: journal)
-                  }
-                })
-            }
-            try await InstallerPerformance.measuring("stub_files") {
-              try await preparedStubFiles.prepare(
-                journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
-            }
-            await stubWarm.cancelAndDrain()
-            remoteFirmwarePrefetch = preparedFinishing.startRemotePrefetch(journal: journal)
-            try InstallerPerformance.measure("os_partitions") {
-              try preparedOSPartitions.prepare(
-                journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
-            }
-          } catch {
-            await stubWarm.cancelAndDrain()
-            await remoteFirmwarePrefetch?.cancelAndDrain()
-            if let payloadTask {
-              payloadTask.cancel()
-              _ = try? await payloadTask.value
-            }
-            throw error
+          try InstallerPerformance.measure("apfs_preparation") {
+            let recorder = InstallerTimingRecorder.current
+            defer { recorder?.detail(nil) }
+            try preparedAPFS.prepareTarget(
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
+              onProgress: { recorder?.detail($0) },
+              onResizeComplete: {
+                stubWarm.start {
+                  await preparedStubFiles.warmCache(journal: journal)
+                }
+              })
           }
-
-          if let payloadTask {
-            try await InstallerPerformance.measuring("payload_download_wait") {
-              let recorder = InstallerTimingRecorder.current
-              payloadProgress.setListener { detail in recorder?.detail(detail) }
-              defer {
-                payloadProgress.setListener(nil)
-                recorder?.detail(nil)
-              }
-              try await withTaskCancellationHandler {
-                try await payloadTask.value
-              } onCancel: {
-                payloadTask.cancel()
-              }
-            }
-            do {
-              try await InstallerPerformance.measuring("payload_preflight_full") {
-                try await validatePayload(package)
-                try await refuseLeftovers(package)
-              }
-            } catch {
-              let (reason, summary) = Self.payloadFailure(error)
-              throw preparationFailure(
-                error, reason: reason, operation: operation, journal: journal,
-                package: package, password: authorization.password, summary: summary)
-            }
-            var joinStage = NativePreflightStage.payloadImages
-            do {
-              preparedPayloadImages = try await InstallerPerformance.measuring(
-                "payload_images_preflight"
-              ) {
-                try await payloadImagesPreparer.preflight(package)
-              }
-              joinStage = .espFiles
-              guard
-                let espFiles = try await InstallerPerformance.measuring(
-                  "esp_files_preflight", { try await espFilesPreparer.preflight(package) })
-              else { throw NativePreflightRefusal.stageUnavailable }
-              preparedESPFiles = espFiles
-              joinStage = .stubFiles
-              if let expanded = espFiles.expandedStage1Bytes {
-                try preparedStubFiles.requireRoom(forExpandedStage1: expanded)
-              }
-            } catch {
-              let (reason, summary) = Self.preflightFailure(
-                stage: joinStage, error: error, diskUnchanged: false)
-              throw preparationFailure(
-                error, reason: reason, operation: operation, journal: journal,
-                package: package, password: authorization.password, summary: summary)
-            }
+          try await InstallerPerformance.measuring("stub_files") {
+            try await preparedStubFiles.prepare(
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
           }
-
-          guard let payloadImages = preparedPayloadImages,
-            let espFiles = preparedESPFiles
-          else {
-            throw NativePreflightRefusal.stageUnavailable
+          await stubWarm.cancelAndDrain()
+          remoteFirmwarePrefetch = preparedFinishing.startRemotePrefetch(journal: journal)
+          try InstallerPerformance.measure("os_partitions") {
+            try preparedOSPartitions.prepare(
+              journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
           }
           try await InstallerPerformance.measuring("payload_images") {
-            try await payloadImages.prepare(
+            try await preparedPayloadImages.prepare(
               journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
           }
           try await InstallerPerformance.measuring("esp_files") {
-            try await espFiles.prepare(
+            try await preparedESPFiles.prepare(
               journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
           }
         } catch let error as NativeInstallerExecutionError {
@@ -620,19 +585,19 @@
         }
         return try await finalizeNativeHandoff(
           package, journal: journal, authorization: authorization,
-          requirement: recovery.requirement, fullReadback: hadDiskWrites)
+          requirement: recovery.requirement)
       }
     }
 
     private func finalizeNativeHandoff(
       _ package: ImportedEngineHandoffPackage, journal: URL,
-      authorization: MachineOwnerAuthorization, requirement: String, fullReadback: Bool
+      authorization: MachineOwnerAuthorization, requirement: String
     ) async throws -> Data {
       do {
         return try await InstallerPerformance.measuring("recovery_handoff") {
           try await nativeHandoff.execute(
             package: package, journal: journal,
-            authorization: authorization, requirement: requirement, fullReadback: fullReadback)
+            authorization: authorization, requirement: requirement)
         }
       } catch let error as NativeInstallerExecutionError {
         throw error
@@ -661,6 +626,13 @@
     /// too old for every OS firmware the release allows is told which macOS
     /// version to install instead of getting a generic firmware failure.
     static func payloadFailure(_ error: any Error) -> (EngineFailureReason, String) {
+      if error is CancellationError {
+        return (.unclassified, "The installation was canceled while preparing the OS image.")
+      }
+      if PayloadPrefetchFailure.isTransient(error) { return (.networkUnavailable, networkSummary) }
+      if error is ArtifactStageError || error is MacOSFreeSpaceShortfall || isOutOfSpace(error) {
+        return executionFailure(error)
+      }
       if let copies = error as? NativeSharedImageIDRefusal {
         return (.earlierInstallationPresent, copies.summary)
       }
@@ -953,6 +925,10 @@
       if case NativePreservedInstallError.earlierStage1 = error {
         return "This installation's boot loader is from an earlier Aurora installer. "
           + "Update its boot loader first, then reset it."
+      }
+      if case NativePreservedInstallError.setupUnfinished = error {
+        return "Finish setting up this installation first: shut down, hold the power button until "
+          + "the startup options load, choose this installation, then Finish Installation."
       }
       if case NativePreservedInstallError.multiDeviceRoot(let root, let count, let peers) = error {
         let listed: String
@@ -1482,28 +1458,4 @@
     }
   }
 
-  private final class DeferredPayloadProgressBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var latest: String?
-    private var listener: (@Sendable (String) -> Void)?
-
-    func update(_ progress: ArtifactStagingProgress) {
-      let detail = NativeDeferredPayloadStager.statusDetail(for: progress)
-      let currentListener: (@Sendable (String) -> Void)? = lock.withLock {
-        latest = detail
-        return listener
-      }
-      currentListener?(detail)
-    }
-
-    func setListener(_ newListener: (@Sendable (String) -> Void)?) {
-      let currentLatest: String? = lock.withLock {
-        listener = newListener
-        return latest
-      }
-      if let newListener, let currentLatest {
-        newListener(currentLatest)
-      }
-    }
-  }
 #endif

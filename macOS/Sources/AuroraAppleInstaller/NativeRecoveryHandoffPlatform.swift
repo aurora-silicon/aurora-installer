@@ -382,7 +382,7 @@
   protocol NativeRecoveryHandoffOperating: Sendable {
     func prepare(
       package: ImportedEngineHandoffPackage, snapshot: NativeRecoveryJournalSnapshot,
-      authorization: MachineOwnerAuthorization, requirement: String, fullReadback: Bool
+      authorization: MachineOwnerAuthorization, requirement: String
     ) async throws
       -> NativePreparedRecoveryHandoff
     func select(_ target: NativePreparedRecoveryHandoff, authorization: MachineOwnerAuthorization)
@@ -406,7 +406,7 @@
 
     func prepare(
       package: ImportedEngineHandoffPackage, snapshot: NativeRecoveryJournalSnapshot,
-      authorization: MachineOwnerAuthorization, requirement: String, fullReadback: Bool
+      authorization: MachineOwnerAuthorization, requirement: String
     ) async throws
       -> NativePreparedRecoveryHandoff
     {
@@ -504,6 +504,7 @@
       // Only a padded configuration names the confined Stage 2 (checked above).
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
+        overrideVersion: package.freshStubVersion,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
       try await Self.verifyESP(
         archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
@@ -516,9 +517,10 @@
         else {
           throw NativeHandoffValidationError.changedContent
         }
-        // A fresh root write already has a flushed source-hash receipt. Retry
-        // always reads back all images, including that fast initial-write path.
-        if fullReadback || part.verification == "raw-prefix-sha256" {
+        // A flushed source hash does not verify the bytes on disk. Check only
+        // the installed prefix, including on the first handoff.
+        let phase = part.population == "root.img" ? "root_readback" : "boot_readback"
+        try InstallerPerformance.measure(phase, bytes: part.installedBytes) {
           guard
             try environment.rawDigest(livePart.identifier, part.installedBytes)
               == part.contentSha256

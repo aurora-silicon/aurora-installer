@@ -58,6 +58,9 @@
     }
 
     public static let replanning = "Checking the new size…"
+    /// On the review while the Mac runs on its battery. It never blocks.
+    public static let onBattery =
+      "Plug in this Mac before you continue. It’s running on battery."
     /// A free-space plan leaves macOS its current size, so only a plan that
     /// shrinks macOS asks to approve a resize.
     public static func planAcknowledgement(resizesMacOS: Bool) -> String {
@@ -244,7 +247,7 @@
     /// Replaces that note when making room on the disk has been running for
     /// over a minute.
     public static let installResizeSlowReassurance =
-      "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
+      "macOS can spend a long time moving data without reporting progress. Keep your Mac connected to power and wait for this step to finish."
     public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
     /// What the Install screen lists: a few plain steps, the same from the
     /// first moment to the last. The checks before any disk change are the
@@ -596,6 +599,7 @@
         case .noRelease: channel == .edge ? channelEdgeNotPublished : channelNoMacRelease
         case .notPublished: channelEdgeNotPublished
         case .modelUnavailable: channelModelUnavailable
+        case .modelPaused: "Paused for this Mac"
         case .checkFailed(.network): channelUnreachable
         case .checkFailed(.verification): channelUnverified
         }
@@ -603,19 +607,42 @@
       return "\(name) (\(state))"
     }
 
+    private static func pausedMac(_ identifier: String) -> String {
+      let board = identifier.split(separator: ",").last.map { $0.uppercased() } ?? identifier
+      guard let name = MacModelNames.name(for: identifier) else { return board }
+      return "\(name) · \(board)"
+    }
+
     /// The Choose page's line when the channel in use has nothing to install
     /// for the selection on this Mac. `nil` when it does, or when that isn't
     /// known: a failed check says nothing about the build.
     public static func channelHasNoBuild(
       _ channel: ReleaseChannel, of distribution: String, desktop: String?,
-      availability: ReleaseChannelAvailability?
+      availability: [ReleaseChannel: ReleaseChannelAvailability]
     ) -> String? {
       let system = desktop.map { "\(distribution) with \($0)" } ?? distribution
-      switch availability {
+      // A missing or failed check leaves a possible alternative. Only a
+      // complete report can rule out every channel in the menu.
+      if ReleaseChannel.allCases.allSatisfy({ availability[$0]?.isSelectable == false }) {
+        for option in ReleaseChannel.allCases {
+          if case .modelPaused(let identifier) = availability[option] {
+            return
+              "\(pausedMac(identifier)) — Installation of \(system) is paused. Use Release channel → \(channelMenuCheckAgain) later."
+          }
+        }
+        return "No release channel offers \(system) for this Mac yet. Check again later."
+      }
+      switch availability[channel] {
       case .none, .available, .checkFailed: return nil
       case .noRelease, .notPublished:
         return
           "\(badge(for: channel)) has no build of \(system) yet. Choose another channel from the Release channel menu."
+      case .modelPaused(let identifier):
+        let reason = "\(badge(for: channel)) is paused for \(pausedMac(identifier))."
+        if let other = ReleaseChannel.allCases.first(where: { availability[$0] == .available }) {
+          return "\(reason) Choose \(badge(for: other)) from the Release channel menu."
+        }
+        return "\(reason) Use Release channel → \(channelMenuCheckAgain)."
       case .modelUnavailable:
         return
           "\(badge(for: channel)) has no build of \(system) for this Mac yet. Choose another channel from the Release channel menu."
@@ -1454,10 +1481,10 @@
           )
         case .hostBlocked(let reason):
           return FailureDisplay(
-            headline: "This Mac isn’t supported yet",
+            headline: notReadyHeadline,
             plainDetail: reason,
             technicalDetail: technical,
-            isBlockedModel: true
+            isBlockedModel: false
           )
         case .unsupportedDevice(let identifier):
           return unsupportedModel(deviceIdentifier: identifier, technicalDetail: technical)

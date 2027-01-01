@@ -674,6 +674,36 @@
       XCTAssertEqual(failure.plainDetail, PlainLanguage.engineUnavailable)
     }
 
+    func testExternalStorageBlockShowsReasonWithoutClaimingUnsupportedModel() async {
+      let reason = "Start this installer from macOS on your Mac’s internal storage."
+      let environment = MockInstallerEnvironment()
+      environment.installationBlocked = true
+      environment.host = HostDisplay(
+        chipAndSpace: "Apple M4 · 464 GB free",
+        supported: false,
+        blockingReason: reason
+      )
+      let session = InstallerSession(environment: environment)
+
+      await session.inspect()
+
+      guard case .unsupported(let failure) = session.phase else {
+        return XCTFail("Expected unsupported, got \(session.phase)")
+      }
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertNil(session.modelSupported)
+      XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+      XCTAssertEqual(failure.plainDetail, reason)
+      XCTAssertNil(failure.remedy)
+      XCTAssertTrue(session.installationBlocked)
+      XCTAssertFalse(session.canStartInstallation)
+
+      await session.continueToPlan()
+      guard case .unsupported = session.phase else {
+        return XCTFail("Externally booted host must stay locked")
+      }
+    }
+
     func testSpaceShortfallStopsBeforeAnythingIsDownloaded() async {
       let environment = MockInstallerEnvironment()
       environment.host = HostDisplay(
@@ -1607,6 +1637,37 @@
       return session
     }
 
+    func testTheBatteryNoticeFollowsTheCableAndNeverBlocks() async throws {
+      let environment = MockInstallerEnvironment()
+      let (sources, cable) = AsyncStream<MacPowerSource?>.makeStream()
+      environment.powerStream = sources
+      let session = InstallerSession(environment: environment)
+      let following = Task { await session.followPowerSource() }
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      XCTAssertFalse(session.isOnBattery)
+
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+      cable.yield(.ac)
+      await waitUntil { !session.isOnBattery }
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+      // An unknown source makes no claim about the cable.
+      cable.yield(nil)
+      await waitUntil { !session.isOnBattery }
+      cable.yield(.battery)
+      await waitUntil { session.isOnBattery }
+
+      session.setAcknowledged(true)
+      session.approve()
+      XCTAssertTrue(session.canStartInstallation)
+
+      following.cancel()
+      await following.value
+    }
+
     func testJournalChunksDriveTheInstallingDisplay() async throws {
       let environment = MockInstallerEnvironment()
       environment.journalChunks = try JournalFixture.lines()
@@ -2441,6 +2502,8 @@
   }
 
   final class MockInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
+    var powerStream = AsyncStream<MacPowerSource?> { $0.finish() }
+    func powerSources() -> AsyncStream<MacPowerSource?> { powerStream }
     var statsFacts: InstallStatsFacts?
     private(set) var sentStats = [Data]()
     private(set) var statsChoices = [Bool?]()

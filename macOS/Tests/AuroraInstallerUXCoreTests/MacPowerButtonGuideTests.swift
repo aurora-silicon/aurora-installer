@@ -4,7 +4,7 @@
 
   final class MacPowerButtonGuideTests: XCTestCase {
     func testNotebookAndCompactDesktopSelection() {
-      for id in ["apple,j293", "apple,j413", "apple,j414s", "apple,j700"] {
+      for id in ["apple,j293", "apple,J493", "apple,j413", "apple,j700"] {
         XCTAssertEqual(MacPowerButtonGuide(deviceIdentifier: id, modelIdentifier: ""), .notebook)
       }
       for (device, model) in [
@@ -14,6 +14,16 @@
         XCTAssertEqual(
           MacPowerButtonGuide(deviceIdentifier: device, modelIdentifier: model), .desktopRear,
           "\(device) / \(model)")
+      }
+    }
+
+    func testFullHeightProKeyboardsUseTouchIDGuide() {
+      for id in ["apple,j314s", "apple,j414s", "apple,j704", "apple,j714s", "apple,J716S"] {
+        let guide = MacPowerButtonGuide(deviceIdentifier: id, modelIdentifier: "")
+        XCTAssertEqual(guide, .proTouchID, id)
+        XCTAssertEqual(guide.assetName, "MacBookProPowerButton")
+        XCTAssertTrue(guide.location.contains("Touch ID"))
+        XCTAssertTrue(guide.location.contains("top right"))
       }
     }
 

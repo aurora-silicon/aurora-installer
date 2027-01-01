@@ -789,7 +789,7 @@
       let snapshot: RemovalSnapshot
       let bootstrap: NativeSourceBootstrap
       let authorization: MachineOwnerAuthorization
-      init(deviceIdentifier: String = "apple,j700") throws {
+      init(deviceIdentifier: String = "apple,j700", prefetchedRecovery: URL? = nil) throws {
         let file = try XCTUnwrap(
           Bundle.module.url(
             forResource: "native-handoff-vectors", withExtension: "json", subdirectory: "Fixtures"))
@@ -868,7 +868,8 @@
           payloadURL: imported.appendingPathComponent("payload.zip"),
           restoreImageURL: imported.appendingPathComponent("decoder"),
           bindingDigest: binding, planDigest: approved.planDigest,
-          deviceIdentifier: approved.deviceIdentifier, storeIdentifier: approved.storeIdentifier)
+          deviceIdentifier: approved.deviceIdentifier, storeIdentifier: approved.storeIdentifier,
+          stubRecoveryPrefetchURL: prefetchedRecovery)
         let source = snapshot.containers[0].volumes.first { $0.roles == ["System"] }!
         bootstrap = try NativeSourceBootstrap(
           systemUUID: source.uuid, groupUUID: source.group!,

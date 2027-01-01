@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest.mock import patch
 import zipfile
 
@@ -781,6 +782,46 @@ class DistributionPayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'image identity mismatch'):
             payload.assemble(self.bundle, self.app, self.root / 'output')
         self.assertFalse((self.root / 'output').exists())
+
+    def test_resume_rejects_duplicate_members_even_when_content_matches(self):
+        # A portable icon fixture keeps this focused test independent of
+        # installed artwork, and all archive members are synthetic.
+        icon = self.root / 'fixture.icns'
+        icon.write_bytes(b'fixture-icon')
+        with patch.object(payload, 'distribution_icon_path', return_value=icon):
+            output = self.root / 'output'
+            payload.assemble(self.bundle, self.app, output, release_id='fixture')
+            path = output / 'fedora-kde-fixture.zip'
+            # A unique, unchanged archive remains a valid interrupted build.
+            payload.assemble(self.bundle, self.app, output, reuse_payload=True, release_id='fixture')
+            with zipfile.ZipFile(path, 'a') as archive, warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                archive.writestr('root.img', archive.read('root.img'))
+            with self.assertRaisesRegex(ValueError, 'duplicate member name'):
+                payload.assemble(self.bundle, self.app, output, reuse_payload=True, release_id='fixture')
+
+    def test_recovery_validation_rejects_duplicate_members(self):
+        prefix = 'esp/' + payload.aurora_recovery.PAYLOAD_DIRECTORY + '/'
+        manifest = payload.aurora_recovery.app_inventory(self.app)
+        app_prefix = prefix + payload.aurora_recovery.APP_NAME + '/'
+        manifest_name = prefix + payload.aurora_recovery.MANIFEST_NAME
+        members = {app_prefix + name: (self.app / name).read_bytes() for name in manifest['files']}
+        members[manifest_name] = json.dumps(manifest).encode()
+        path = self.root / 'fixture.zip'
+        for duplicate in (manifest_name, app_prefix + 'Contents/Info.plist', 'root.img'):
+            with self.subTest(duplicate=duplicate):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    for name, data in members.items():
+                        archive.writestr(name, data)
+                    archive.writestr('root.img', b'fixture-root')
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(payload.aurora_recovery.validate_payload(archive), manifest)
+                with zipfile.ZipFile(path, 'a') as archive, warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr(duplicate, archive.read(duplicate))
+                with zipfile.ZipFile(path) as archive:
+                    with self.assertRaisesRegex(payload.aurora_recovery.RecoveryError, 'duplicate member name'):
+                        payload.aurora_recovery.validate_payload(archive)
 
     def test_resume_verifies_every_existing_member_against_inputs(self):
         output = self.root / 'output'; payload.assemble(self.bundle, self.app, output, release_id="fixture")

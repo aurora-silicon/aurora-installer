@@ -28,8 +28,8 @@
     public let customStage1URL: URL?
     /// Verified custom Aura Stage 2 binary carried in Developer mode.
     public let customStage2URL: URL?
-    /// Non-nil when the helper downloads and verifies `payloadURL` in parallel
-    /// with disk preparation instead of importing it up front from the app.
+    /// Non-nil when the helper downloads and verifies `payloadURL` before
+    /// disk preparation instead of importing it up front from the app.
     public let deferredPayload: PinnedInstallerArtifact?
     public let bindingDigest: String
     public let planDigest: String
@@ -39,6 +39,9 @@
     /// A developer's macOS stub pick for a fresh installation, from
     /// request.json. Each stage checks it against the sealed policy itself.
     public let stubOverride: StubOverrideChoice?
+    var freshStubVersion: String? {
+      installationIntent == .fresh ? stubOverride?.version : nil
+    }
     /// Developer boot mode (`proxy-only`, `chainload`, `install-proxy-marker`).
     public let developerInstallMode: DeveloperInstallMode?
     /// Developer Startup Options stub volume name (`nil` for normal installs).
