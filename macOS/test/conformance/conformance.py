@@ -998,6 +998,8 @@ def main():
     parser.add_argument('--json')
     parser.add_argument('--distributions', nargs='+', choices=tuple(ALL_DISTROS), default=tuple(DISTROS))
     args = parser.parse_args()
+    if args.verify_digests and not args.digests:
+        parser.error('--verify-digests requires --digests')
     distros = {name: ALL_DISTROS[name] for name in args.distributions}
     machines = load_machine_profiles(args.machines)
     Path(args.cache).mkdir(parents=True, exist_ok=True)
