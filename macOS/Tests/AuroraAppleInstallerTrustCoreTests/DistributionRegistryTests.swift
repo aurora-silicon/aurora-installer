@@ -23,6 +23,8 @@
     /// the same environment variable.
     private static let omarchyAvailability: DistributionDescriptor.Availability =
       ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" ? .everyone : .hidden
+    private static let steamOSAvailability: DistributionDescriptor.Availability =
+      ProcessInfo.processInfo.environment["AURORA_ENABLE_STEAMOS"] == "1" ? .everyone : .hidden
 
     private static let expected = [
       Expected(
@@ -72,6 +74,14 @@
           + "not provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
         legacyTitles: ["Omarchy"], layouts: ["alarm-btrfs-v1": "btrfs"],
         availability: omarchyAvailability),
+      Expected(
+        id: "steamos", title: "Aurora SteamOS", shortTitle: "SteamOS",
+        desktops: ["gamemode"], defaultDesktop: "gamemode",
+        notice:
+          "Aurora SteamOS is unofficial: it downloads Valve's SteamOS for ARM from Valve on first "
+          + "boot and adds Aurora's hardware support. It is not provided, endorsed or supported "
+          + "by Valve. SteamOS and Steam are trademarks of Valve Corporation.",
+        legacyTitles: [], layouts: ["steamos-ab-v1": "ext4"], availability: steamOSAvailability),
     ]
 
     func testEveryDescriptorKeepsTheValuesTheSwitchesHeld() {
@@ -92,6 +102,8 @@
         XCTAssertEqual(descriptor.profileIDs, expected.desktops.map { id + "-" + $0 }, id)
         XCTAssertTrue(descriptor.supportsDesktop, id)
         XCTAssertEqual(descriptor.capabilities.contains(.requiresPortableGRUB), id == "nixos", id)
+        // SteamOS's own A/B system partitions are not encrypted.
+        XCTAssertEqual(descriptor.supportsEncryption, id != "steamos", id)
         // The id type's lookups give the same values.
         XCTAssertEqual(descriptor.distribution.title, expected.title)
         XCTAssertEqual(descriptor.distribution.shortTitle, expected.shortTitle)
@@ -102,18 +114,22 @@
 
     func testDesktopsKeepTheirTitlesBlurbsAndPreviews() {
       let desktops = DistributionRegistry.desktops
-      XCTAssertEqual(desktops.map(\.desktop.rawValue), ["kde", "gnome", "minimal", "hyprland"])
-      XCTAssertEqual(desktops.map(\.title), ["KDE Plasma", "GNOME", "Minimal (shell)", "Hyprland"])
+      XCTAssertEqual(
+        desktops.map(\.desktop.rawValue), ["kde", "gnome", "minimal", "hyprland", "gamemode"])
+      XCTAssertEqual(
+        desktops.map(\.title), ["KDE Plasma", "GNOME", "Minimal (shell)", "Hyprland", "Game Mode"])
       XCTAssertEqual(
         desktops.map { Array($0.blurb.utf8) },
         [
           "Familiar and customizable", "Clean and focused", "Lightweight shell",
-          "Omarchy\u{2019}s tiling desktop",
+          "Omarchy\u{2019}s tiling desktop", "Steam\u{2019}s full-screen interface",
         ].map { Array($0.utf8) })
       XCTAssertEqual(
-        desktops.map(\.screenshot), ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop"])
-      XCTAssertEqual(desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling])
-      XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland])
+        desktops.map(\.screenshot),
+        ["KDE-Desktop", "GNOME-Desktop", nil, "Omarchy-Desktop", nil])
+      XCTAssertEqual(
+        desktops.map(\.illustration), [.panel, .topBar, .shell, .tiling, .gameLibrary])
+      XCTAssertEqual(AuroraDesktop.allCases, [.kde, .gnome, .minimal, .hyprland, .gamemode])
       for desktop in desktops {
         XCTAssertEqual(desktop.desktop.title, desktop.title)
       }
@@ -128,11 +144,13 @@
     func testPersistedIdsAndProfileIdsAreUnchanged() throws {
       XCTAssertEqual(
         AuroraDistribution.allCases.map(\.rawValue),
-        ["fedora", "arch", "nixos", "debian", "ubuntu", "omarchy"])
+        ["fedora", "arch", "nixos", "debian", "ubuntu", "omarchy", "steamos"])
       let optedIn = Self.omarchyAvailability == .everyone
+      let steamOS = Self.steamOSAvailability == .everyone
       XCTAssertEqual(
         AuroraDistribution.installable,
-        [.fedora, .arch, .nixos, .debian, .ubuntu] + (optedIn ? [.omarchy] : []))
+        [.fedora, .arch, .nixos, .debian, .ubuntu] + (optedIn ? [.omarchy] : [])
+          + (steamOS ? [.steamos] : []))
       let encoder = JSONEncoder()
       encoder.outputFormatting = .sortedKeys
       let selection = AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)
@@ -145,11 +163,16 @@
         String(decoding: try encoder.encode([AuroraDistribution.nixos]), as: UTF8.self),
         #"["nixos"]"#)
       // Unknown ids are refused, as the enum's raw values were.
-      XCTAssertNil(AuroraDistribution(rawValue: "steamos"))
-      XCTAssertNil(AuroraDesktop(rawValue: "gamemode"))
+      XCTAssertNil(AuroraDistribution(rawValue: "plan9"))
+      XCTAssertNil(AuroraDesktop(rawValue: "cde"))
+      // Hidden entries keep their ids.
       XCTAssertEqual(AuroraDistribution(rawValue: "omarchy"), .omarchy)
+      XCTAssertEqual(AuroraDistribution(rawValue: "steamos"), .steamos)
       XCTAssertEqual(AuroraDesktop(rawValue: "hyprland"), .hyprland)
+      XCTAssertEqual(AuroraDesktop(rawValue: "gamemode"), .gamemode)
       for json in [
+        #"{"desktop":"gnome","distribution":"plan9"}"#,
+        #"{"desktop":"cde","distribution":"fedora"}"#,
         #"{"desktop":"gnome","distribution":"steamos"}"#,
         #"{"desktop":"gamemode","distribution":"fedora"}"#,
       ] {
@@ -167,7 +190,7 @@
         DistributionRegistry.all.map(\.startupName),
         [
           "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
-          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy", "Aurora SteamOS",
         ])
       for entry in DistributionRegistry.all {
         // A payload that names the entry by its full name gets the startup name.
@@ -186,7 +209,7 @@
     func testRecognizedTitlesAndESPLabelsAreUnchanged() {
       let titles: Set<String> = [
         "Aurora Fedora Remix", "Aurora Alarm", "Aurora NixOS", "Omarchy Aurora",
-        "Aurora, based on Debian testing", "Aurora, based on Ubuntu 26.04",
+        "Aurora, based on Debian testing", "Aurora, based on Ubuntu 26.04", "Aurora SteamOS",
         "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
         // Startup volume names.
         "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
@@ -209,21 +232,24 @@
         "fedora-btrfs-v1": ("fedora", "btrfs"), "alarm-ext4-v1": ("arch", "ext4"),
         "alarm-btrfs-v1": ("arch", "btrfs"), "nixos-ext4-v1": ("nixos", "ext4"),
         "nixos-btrfs-v1": ("nixos", "btrfs"), "debian-btrfs-v1": ("debian", "btrfs"),
-        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"),
+        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"), "steamos-ab-v1": ("steamos", "ext4"),
       ]
       let kinds = Set(DistributionRegistry.all.flatMap { $0.payloadLayouts.map(\.kind) })
       XCTAssertEqual(kinds, Set(table.keys))
       for (kind, contract) in table {
         let derived = DistributionRegistry.payloadLayout(kind)
         XCTAssertEqual(derived?.filesystem, contract.1, kind)
-        let desktops = contract.0 == "ubuntu" ? ["gnome", "minimal"] : ["kde", "gnome", "minimal"]
+        let desktops =
+          contract.0 == "ubuntu"
+          ? ["gnome", "minimal"]
+          : contract.0 == "steamos" ? ["gamemode"] : ["kde", "gnome", "minimal"]
         XCTAssertEqual(
           derived?.profileIDs,
           Set(
             desktops.map { contract.0 + "-" + $0 }
               + (kind == "alarm-btrfs-v1" ? ["omarchy-hyprland"] : [])), kind)
       }
-      XCTAssertNil(DistributionRegistry.payloadLayout("steamos-ab-v1"))
+      XCTAssertNil(DistributionRegistry.payloadLayout("plan9-ext4-v1"))
       for profile in ["nixos-kde", "nixos-gnome", "nixos-minimal", "nixos-other"] {
         XCTAssertTrue(DistributionRegistry.requiresPortableGRUB(profile), profile)
       }
@@ -242,7 +268,7 @@
         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
         [
           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
-          "debian": "debian", "ubuntu": "ubuntu",
+          "debian": "debian", "ubuntu": "ubuntu", "steamos": nil,
         ])
     }
 

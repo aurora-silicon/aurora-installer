@@ -127,7 +127,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       ?? NativeInstallerInspector(
         stubOverride: currentStubOverride,
         firstLookImageBytes: selection.distribution == .omarchy
-          ? nil : NativeInstallerInspector.smallestImageBytes)
+          ? nil : NativeInstallerInspector.smallestImageBytes,
+        helper: { try? InstallerHelperSetup.submitter() })
   }
 
   private func stagingEstimate(_ device: String, _ metadata: StagedInstallerArtifact) async throws

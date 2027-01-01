@@ -25,6 +25,9 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     /// Installation moves Boot to another GPT slot, so payload preflight
     /// requires a GRUB that finds Boot by filesystem UUID.
     public static let requiresPortableGRUB = Self(rawValue: 1 << 1)
+    /// The Encryption option is offered: first boot can encrypt the Linux
+    /// system.
+    public static let encryption = Self(rawValue: 1 << 2)
   }
 
   /// A signed payload layout this distribution's metadata may name, and
@@ -82,7 +85,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     desktops: [DesktopDescriptor],
     defaultDesktop: AuroraDesktop? = nil, noticeMarkdown: String,
     legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
-    capabilities: Capabilities = [.desktopChoice], availability: Availability,
+    capabilities: Capabilities = [.desktopChoice, .encryption], availability: Availability,
     summary: String? = nil, pitch: String? = nil, encryptsByDefault: Bool = false,
     logo: String? = nil
   ) {
@@ -108,6 +111,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   /// desktop, so every flavour of one distribution reads the same.
   public var startupName: String { "Aurora " + shortTitle }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
+  public var supportsEncryption: Bool { capabilities.contains(.encryption) }
   /// The tile's lettermark, drawn when `logo` is nil.
   public var monogram: String { String(shortTitle.prefix(1)) }
   /// One signed profile per desktop: `<distribution>-<desktop>`.
@@ -154,4 +158,6 @@ public enum DesktopIllustration: Hashable, Sendable {
   case shell
   /// Tiled windows under Omarchy's bar.
   case tiling
+  /// A full-screen game library.
+  case gameLibrary
 }

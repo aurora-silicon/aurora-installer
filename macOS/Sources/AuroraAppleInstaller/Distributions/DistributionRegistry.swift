@@ -2,7 +2,7 @@
 /// new distribution is one line here plus its descriptor file.
 public enum DistributionRegistry {
   public static let all: [DistributionDescriptor] = [
-    .fedora, .arch, .nixos, .debian, .ubuntu, .omarchy,
+    .fedora, .arch, .nixos, .debian, .ubuntu, .omarchy, .steamos,
   ]
 
   /// What this build can install: every entry that is not hidden.

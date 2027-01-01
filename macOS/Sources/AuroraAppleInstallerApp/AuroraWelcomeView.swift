@@ -345,6 +345,14 @@ struct AuroraWelcomeView: View {
         SectionLabel(text: "Desktop").padding(.top, Space.m)
         desktopChoice
       }
+      if let setupNote = Self.setupNote(for: selection.distribution) {
+        Text(setupNote)
+          .font(InstallerTheme.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, Space.xs)
+          .chooserFrame("setup-note", to: onLayoutFrame)
+      }
     }
   }
 
@@ -532,6 +540,14 @@ struct AuroraWelcomeView: View {
       .accessibilityElement(children: .contain)
       .accessibilityLabel("Desktop")
     }
+  }
+
+  /// Extra setup guidance shown under the choices when a distribution needs it.
+  nonisolated static func setupNote(for distribution: AuroraDistribution) -> String? {
+    guard distribution == .steamos else { return nil }
+    return "Only a Bluetooth keyboard? Connect it to the Mac by its cable, or use a USB "
+      + "keyboard, until you have signed in to Steam. Bluetooth doesn't work while SteamOS "
+      + "installs."
   }
 
   /// The distribution's trademark notice, with its markdown links live.

@@ -143,9 +143,13 @@
     /// Omarchy's tile is one of the grid's, with the same size, and its name
     /// and note stay inside it.
     func testTheLinkTileSitsInTheGrid() throws {
-      let list = DistributionRegistry.all
+      let list = DistributionRegistry.installable
       let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
-      XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+      var expected = ["fedora", "arch", "nixos", "debian", "ubuntu"]
+      if DistributionDescriptor.steamos.availability != .hidden {
+        expected.append("steamos")
+      }
+      XCTAssertEqual(listed.map(\.id), expected)
       for size in Self.sizes {
         for selection in [AuroraDistribution.fedora, .omarchy] {
           let hosted = host(
@@ -410,6 +414,8 @@
           tiles[3].minX, tiles[0].minX, accuracy: 1.0, "\(size): second row leading-aligned")
         XCTAssertNotNil(hosted.frames["desktop-only"], "\(size): Game Mode is one row")
         XCTAssertNil(hosted.frames["desktop-gamemode"], "\(size)")
+        XCTAssertNotNil(
+          hosted.frames["setup-note"], "\(size): SteamOS shows Bluetooth keyboard note")
         XCTAssertNotNil(hosted.frames["notice"], "\(size)")
 
         let next = host(size, list, selection: AuroraInstallationSelection(omarchyNext))
@@ -420,6 +426,7 @@
         XCTAssertEqual(cards[0].width, cards[1].width, accuracy: 0.5, "\(size)")
         XCTAssertEqual(cards[0].height, cards[1].height, accuracy: 0.5, "\(size)")
         XCTAssertNil(next.frames["desktop-only"], "\(size)")
+        XCTAssertNil(next.frames["setup-note"], "\(size)")
       }
       // The selection, profile ids, notice and VoiceOver come from the data.
       var selection = AuroraInstallationSelection(steamOS)
@@ -435,6 +442,8 @@
         [URL(string: "https://omarchy.org/")!])
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityLabel(for: steamOS), "SteamOS")
       XCTAssertEqual(AuroraWelcomeView.tileAccessibilityValue(for: steamOS), "SteamOS for Aurora")
+      XCTAssertTrue(AuroraWelcomeView.setupNote(for: .steamos)?.contains("Bluetooth") == true)
+      XCTAssertNil(AuroraWelcomeView.setupNote(for: .fedora))
       // Nothing leaks into what this build ships or installs.
       XCTAssertFalse(DistributionRegistry.all.contains(steamOS))
       XCTAssertFalse(AuroraInstallationSelection.allProfileIDs.contains("steamos-gamemode"))

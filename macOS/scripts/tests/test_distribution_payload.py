@@ -690,15 +690,57 @@ class DistributionPayloadTests(unittest.TestCase):
                          'allowed_device_classes', 'excluded_device_classes'):
             self.assertNotIn(fragment, source)
 
+    def test_steamos_requires_its_placeholder_root_layout(self):
+        cases = [('steamos-gamemode', 'alarm-btrfs-v1', None), ('steamos-gamemode', 'steamos-ab-v1', 'root'),
+                 ('arch-kde', 'steamos-ab-v1', None), ('arch-kde', 'alarm-btrfs-v1', None)]
+        for profile, layout, subvolume in cases:
+            with self.subTest(profile=profile, layout=layout, subvolume=subvolume):
+                image = dict(self.image, installation_profile=profile, layout_kind=layout)
+                image.pop('root_subvolume')
+                if subvolume:
+                    image['root_subvolume'] = subvolume
+                (self.bundle / 'image.json').write_text(json.dumps(image))
+                with self.assertRaisesRegex(ValueError, 'incompatible filesystem layout'):
+                    payload.assemble(self.bundle, self.app, self.root / ('out-' + profile + layout), release_id='fixture')
+
+    def test_root_may_be_declared_bigger_than_its_placeholder_image(self):
+        image = dict(self.image, installation_profile='steamos-gamemode', layout_kind='steamos-ab-v1')
+        image.pop('root_subvolume')
+        placeholder = image['images']['root.img']['bytes']
+        for root_bytes, accepted in [(35 << 30, True), (0, False), ((35 << 30) + 1, False),
+                                     (str(35 << 30), False), (True, False)]:
+            with self.subTest(root_bytes=root_bytes):
+                (self.bundle / 'image.json').write_text(json.dumps(dict(image, root_bytes=root_bytes)))
+                output = self.root / ('root-' + str(root_bytes))
+                if not accepted:
+                    with self.assertRaisesRegex(ValueError, 'root_bytes'):
+                        payload.assemble(self.bundle, self.app, output, release_id='fixture')
+                    continue
+                payload.assemble(self.bundle, self.app, output, release_id='fixture')
+                metadata = json.loads((output / 'installer-data-steamos-gamemode.json').read_text())['os_list'][0]
+                root = metadata['partitions'][2]
+                self.assertEqual((root['size'], root['image'], root['expand']), (str(root_bytes) + 'B', 'root.img', True))
+        # Without root_bytes, Root is declared at its image's size, as before.
+        (self.bundle / 'image.json').write_text(json.dumps(image))
+        payload.assemble(self.bundle, self.app, self.root / 'root-default', release_id='fixture')
+        metadata = json.loads((self.root / 'root-default/installer-data-steamos-gamemode.json').read_text())['os_list'][0]
+        self.assertEqual(metadata['partitions'][2]['size'], str(placeholder) + 'B')
+
     def test_all_profiles_use_the_selected_distribution_symbol(self):
         observed = {}
         provenance = json.loads((payload.ROOT / 'Packaging/DistributionIcons/provenance.json').read_text())['icons']
-        for distribution, layout in [('fedora', 'fedora'), ('arch', 'alarm'), ('nixos', 'nixos'), ('omarchy', 'alarm'),
-                                     ('debian', 'debian'), ('ubuntu', 'ubuntu')]:
-            desktops = ('hyprland',) if distribution == 'omarchy' else (('gnome', 'minimal') if distribution == 'ubuntu' else ('kde', 'gnome', 'minimal'))
+        for distribution, layout in [('fedora', 'fedora-btrfs-v1'), ('arch', 'alarm-btrfs-v1'), ('nixos', 'nixos-btrfs-v1'),
+                                     ('omarchy', 'alarm-btrfs-v1'), ('debian', 'debian-btrfs-v1'),
+                                     ('ubuntu', 'ubuntu-btrfs-v1'), ('steamos', 'steamos-ab-v1')]:
+            desktops = {'omarchy': ('hyprland',), 'ubuntu': ('gnome', 'minimal'),
+                        'steamos': ('gamemode',)}.get(distribution, ('kde', 'gnome', 'minimal'))
             for desktop in desktops:
                 profile = distribution + '-' + desktop
-                self.image.update(installation_profile=profile, layout_kind=layout + '-btrfs-v1')
+                self.image.update(installation_profile=profile, layout_kind=layout)
+                if distribution == 'steamos':
+                    self.image.pop('root_subvolume', None)
+                else:
+                    self.image['root_subvolume'] = 'root'
                 (self.bundle / 'image.json').write_text(json.dumps(self.image))
                 output = self.root / profile
                 payload.assemble(self.bundle, self.app, output, release_id="fixture")
@@ -708,7 +750,7 @@ class DistributionPayloadTests(unittest.TestCase):
                 self.assertEqual(icon[:4], b'icns')
                 self.assertEqual(int.from_bytes(icon[4:8], 'big'), len(icon))
                 name, = [key for key, record in provenance.items() if distribution in record['used_by']]
-                self.assertEqual(name, distribution)
+                self.assertEqual(name, 'aurora' if distribution == 'steamos' else distribution)
                 self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance[name]['sha256'])
                 self.assertEqual(len(icon), provenance[name]['bytes'])
                 self.assertEqual(icon, payload.distribution_icon_path(distribution).read_bytes())
@@ -716,8 +758,9 @@ class DistributionPayloadTests(unittest.TestCase):
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
         self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu'})
-        self.assertEqual(len(set(observed.values())), 6)
-        self.assertNotIn(payload.AURORA_ICON.read_bytes(), observed.values())
+        self.assertEqual(len(set(observed.values())), 7)
+        self.assertEqual(observed['steamos'], payload.AURORA_ICON.read_bytes())
+        self.assertNotIn(payload.AURORA_ICON.read_bytes(), [v for k, v in observed.items() if k != 'steamos'])
         for name, record in provenance.items():
             data = (payload.ROOT / 'Packaging/DistributionIcons' / (name + '.icns')).read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(), record['sha256'], name)
