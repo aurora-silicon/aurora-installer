@@ -1455,6 +1455,14 @@
             technicalDetail: technical,
             remedy: "Check for a newer \(windowTitle)."
           )
+        case .metadataChanged:
+          return FailureDisplay(
+            headline: "The installation files changed",
+            plainDetail:
+              "Installation has not started, and the disk wasn’t changed.",
+            technicalDetail: technical,
+            remedy: "Check again to make a new plan."
+          )
         default:
           return FailureDisplay(
             headline: "Couldn’t make an installation plan",

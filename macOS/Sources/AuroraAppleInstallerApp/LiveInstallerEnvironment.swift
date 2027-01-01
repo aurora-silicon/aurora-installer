@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import Darwin
 import Foundation
 
 /// The real installer environment.
@@ -1754,10 +1755,22 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// an earlier build's or channel's image only takes space Linux could have.
   static func discardStaleDownloads(in staging: URL, keeping current: URL?) {
     let fm = FileManager.default
-    let kept = current?.standardizedFileURL.path
+    var keptIdentity: (dev: dev_t, ino: ino_t)?
+    if let current {
+      var info = stat()
+      // If the active release folder cannot be identified, keep all staging
+      // entries rather than risking deleting the files being verified.
+      guard stat(current.path, &info) == 0 else { return }
+      keptIdentity = (info.st_dev, info.st_ino)
+    }
     guard let entries = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
     else { return }
-    for entry in entries where entry.standardizedFileURL.path != kept {
+    for entry in entries {
+      if let keptIdentity {
+        var info = stat()
+        guard lstat(entry.path, &info) == 0 else { continue }
+        if info.st_dev == keptIdentity.dev && info.st_ino == keptIdentity.ino { continue }
+      }
       try? fm.removeItem(at: entry)
     }
   }

@@ -81,16 +81,21 @@
             transcript: NativeDiskInventory.unsupported(device: device))
         }
         let imageBytes = metadata == nil ? self.firstLookImageBytes : nil
-        let metadata =
-          try metadata.map(NativeInstallationMetadata.authenticated) ?? policy.baselineMetadata
+        let resolvedMetadata: NativeInstallationMetadata
+        do {
+          resolvedMetadata =
+            try metadata.map(NativeInstallationMetadata.authenticated) ?? policy.baselineMetadata
+        } catch NativeInspectionError.metadataChanged {
+          throw InstallerPlanPreparationError.metadataChanged
+        }
         let stub = try policy.stubBytes(
-          device, hardware: hardware, metadata: metadata, stubOverride: self.stubOverride)
+          device, hardware: hardware, metadata: resolvedMetadata, stubOverride: self.stubOverride)
         let disk = try self.collect(host)
         try Task.checkCancellation()
         let result = try NativeInstallerInspection(
           transcript: NativeDiskInventory.transcript(
             device: device, snapshot: disk.snapshot, containers: disk.containers,
-            metadata: metadata, stubBytes: stub, imageBytes: imageBytes),
+            metadata: resolvedMetadata, stubBytes: stub, imageBytes: imageBytes),
           knownInstallations: NativeKnownInstallations.recognize(disk),
           displayGeometry: NativeDiskDisplayGeometry(snapshot: disk.snapshot),
           // Display only: a layout this cannot describe never blocks inspection.
