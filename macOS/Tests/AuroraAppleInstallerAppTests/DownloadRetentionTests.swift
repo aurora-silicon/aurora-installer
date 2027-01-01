@@ -130,6 +130,52 @@
       XCTAssertTrue(fm.fileExists(atPath: second.appendingPathComponent("payload.zip").path))
     }
 
+    func testDiscardStaleDownloadsKeepsAllWhenCurrentIsOutsideStaging() throws {
+      let fm = FileManager.default
+      let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? fm.removeItem(at: root) }
+      let staging = root.appendingPathComponent("staging", isDirectory: true)
+      let otherProfile = root.appendingPathComponent("other-staging", isDirectory: true)
+      let first = try makeRelease(staging, "image-build-1")
+      let second = try makeRelease(staging, "image-build-2")
+      let outsideCurrent = try makeRelease(otherProfile, "image-build-3")
+
+      LiveInstallerEnvironment.discardStaleDownloads(in: staging, keeping: outsideCurrent)
+
+      XCTAssertTrue(fm.fileExists(atPath: first.appendingPathComponent("payload.zip").path))
+      XCTAssertTrue(fm.fileExists(atPath: second.appendingPathComponent("payload.zip").path))
+      XCTAssertTrue(
+        fm.fileExists(atPath: outsideCurrent.appendingPathComponent("payload.zip").path))
+    }
+
+    func testDiscardStaleDownloadsKeepsEntriesWhenListingChanges() throws {
+      let fm = FileManager.default
+      let staging = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? fm.removeItem(at: staging) }
+      let old = try makeRelease(staging, "image-build-1")
+      let current = try makeRelease(staging, "image-build-2")
+
+      // If the listing omits `current`, Pass 1 refuses to delete anything.
+      LiveInstallerEnvironment.discardStaleDownloads(
+        in: staging, keeping: current, listEntries: { _ in [old] })
+      XCTAssertTrue(fm.fileExists(atPath: old.appendingPathComponent("payload.zip").path))
+      XCTAssertTrue(fm.fileExists(atPath: current.appendingPathComponent("payload.zip").path))
+
+      // If an entry is swapped to `current`'s inode before Pass 2 deletes it,
+      // Pass 2 re-stats and keeps it.
+      LiveInstallerEnvironment.discardStaleDownloads(
+        in: staging, keeping: current,
+        listEntries: {
+          try? fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)
+        },
+        beforeDelete: { candidate in
+          guard candidate.lastPathComponent == old.lastPathComponent else { return }
+          try? fm.removeItem(at: old)
+          try? fm.moveItem(at: current, to: old)
+        })
+      XCTAssertTrue(fm.fileExists(atPath: old.appendingPathComponent("payload.zip").path))
+    }
+
     func testAFinishedInstallationRemovesEverySystemsDownloads() throws {
       let fm = FileManager.default
       let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
