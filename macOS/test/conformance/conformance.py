@@ -180,7 +180,18 @@ def fetch(url, cache, headers=None):
     request = urllib.request.Request(url, headers=headers or {})
     with urlopen(request, timeout=120) as response:
         data = response.read()
-    path.write_bytes(data)
+    # A failed or interrupted write must never publish a cache hit.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.',
+                                         delete=False) as output:
+            temporary = Path(output.name)
+            if output.write(data) != len(data):
+                raise OSError("short cache write")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return data
 
 
