@@ -25,7 +25,8 @@ policy admits another image or Mac:
 
 `--manifest BUILD=PATH` uses a local BuildManifest.plist and
 `--members BUILD=PATH` a local member list (one archive member name per
-line) instead of the network, for offline runs.
+line) instead of the network, for offline runs. Use URL=PATH with both options
+for sources whose URL does not include a build number. Overrides must be paired.
 """
 import argparse
 import hashlib
@@ -108,18 +109,46 @@ def remote(url, prefix):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--manifest", action="append", default=[], metavar="BUILD=PATH")
-    ap.add_argument("--members", action="append", default=[], metavar="BUILD=PATH")
+    ap.add_argument("--manifest", action="append", default=[], metavar="BUILD_OR_URL=PATH")
+    ap.add_argument("--members", action="append", default=[], metavar="BUILD_OR_URL=PATH")
     args = ap.parse_args(argv)
-    local = dict(spec.split("=", 1) for spec in args.manifest)
-    lists = dict(spec.split("=", 1) for spec in args.members)
+    def overrides(specs, option):
+        values = {}
+        for spec in specs:
+            key, separator, path = spec.partition("=")
+            if not separator or not key or not path:
+                ap.error(option + " requires a nonempty BUILD_OR_URL=PATH")
+            if key in values:
+                ap.error(option + " repeats override key: " + key)
+            values[key] = path
+        return values
+
+    local = overrides(args.manifest, "--manifest")
+    lists = overrides(args.members, "--members")
+    if local.keys() != lists.keys():
+        ap.error("--manifest and --members must use the same override keys")
+    entries = sealed_policy()["firmware"]
+    # Validate before fetching anything: otherwise a typo or a URL-only
+    # source silently falls back to the network instead of using local data.
+    keys = []
+    known = set()
+    for entry in entries:
+        url = entry["sourceURL"]
+        match = BUILD.search(url)
+        candidates = [url] + ([match.group(1)] if match else [])
+        known.update(candidates)
+        choices = [key for key in candidates if key in local]
+        if len(choices) > 1:
+            ap.error("ambiguous local overrides for " + url)
+        keys.append(choices[0] if choices else None)
+    if local.keys() - known:
+        ap.error("unknown local override keys: " + ", ".join(sorted(local.keys() - known)))
+
     images = []
-    for entry in sealed_policy()["firmware"]:
+    for entry, key in zip(entries, keys):
         url = entry["sourceURL"]
         prefix = layout(url)[2]
-        match = BUILD.search(url)
-        key = match.group(1) if match else None
-        if key in local and key in lists:
+        if key is not None:
             data = pathlib.Path(local[key]).read_bytes()
             members = set(pathlib.Path(lists[key]).read_text().split("\n"))
         else:
