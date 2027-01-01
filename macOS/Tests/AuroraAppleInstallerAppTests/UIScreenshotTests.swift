@@ -213,6 +213,18 @@
             })
         })
       screens.append(
+        Screen(name: "recovery-handoff-touch-id", notes: [nativeSpinner]) { _ in
+          let device = MacHeaderDisplay(
+            name: "MacBook Pro", chip: "Apple M5 Pro", symbol: "laptopcomputer",
+            powerButtonGuide: MacPowerButtonGuide(
+              deviceIdentifier: "apple,j716s", modelIdentifier: ""),
+            deviceIdentifier: "apple,j716s")
+          return AnyView(
+            Self.window(developerMode: false) {
+              RecoveryHandoffView(volumeName: "Aurora Fedora Remix", device: device)
+            })
+        })
+      screens.append(
         Screen(name: "recovery-handoff-other-options", notes: [nativeSpinner]) { _ in
           AnyView(
             Self.window(developerMode: false) {

@@ -38,6 +38,26 @@
       XCTAssertTrue(note.contains("Startup Options"))
     }
 
+    func testTouchIDGuideUsesThePhysicalKeyInStepTwo() {
+      let steps = RecoveryHandoffView.Copy.steps(pick: "Aurora", guide: .proTouchID)
+      XCTAssertTrue(steps[1].contains("hold the Touch ID key"))
+      XCTAssertTrue(steps[1].contains("Loading startup options"))
+      XCTAssertEqual(PowerButtonArt.asset(for: .proTouchID)?.resource, "MacBookProPowerButton")
+      XCTAssertEqual(PowerButtonArt.asset(for: .notebook), PowerButtonArt.notebook)
+    }
+
+    func testTouchIDArtworkMatchesTheSizeUsedToPositionTheHalo() throws {
+      let asset = try XCTUnwrap(PowerButtonArt.asset(for: .proTouchID))
+      let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+      let data = try Data(
+        contentsOf: root.appendingPathComponent("Design/Assets/\(asset.resource).png"))
+      let bitmap = try XCTUnwrap(NSBitmapImageRep(data: data))
+      XCTAssertEqual(bitmap.pixelsWide, Int(asset.pixelSize.width))
+      XCTAssertEqual(bitmap.pixelsHigh, Int(asset.pixelSize.height))
+      XCTAssertTrue(bitmap.hasAlpha)
+    }
+
     func testTheDialogSaysWhatAShortPressDoes() {
       XCTAssertEqual(
         RecoveryHandoffView.Copy.dialogBody(pick: "Aurora"),

@@ -104,10 +104,12 @@ struct RecoveryHandoffView: View {
       "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
     static let guideURL = RecoveryGuideQRCode.guideURL
     static let qrPrompt = "Scan to keep these steps on your phone"
-    static func steps(pick name: String) -> [String] {
+    static func steps(pick name: String, guide: MacPowerButtonGuide = .generic) -> [String] {
       [
         "Shut down with the button below.",
-        "Hold the power button, don’t just press it, until you see “Loading startup options”.",
+        guide == .proTouchID
+          ? "Press and hold the Touch ID key at the top right until you see “Loading startup options”."
+          : "Hold the power button, don’t just press it, until you see “Loading startup options”.",
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
@@ -234,8 +236,13 @@ struct RecoveryHandoffView: View {
   /// people see both steps before shutting down.
   private var art: some View {
     VStack(spacing: 0) {
-      PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      // Size this slot from the space left above the diagram. The cropped
+      // image must never push the diagram or the footer out of the window.
+      Color.clear
+        .overlay(alignment: guide == .proTouchID ? .top : .center) {
+          PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
+        }
+        .clipped()
         .padding(.top, Space.s)
       Divider()
       RecoveryStepDiagram(targetName: startupDiskName)
@@ -268,7 +275,8 @@ struct RecoveryHandoffView: View {
       if let warning = handoffWarning {
         CautionCallout(text: warning)
       }
-      ForEach(Array(Copy.steps(pick: pickName).enumerated()), id: \.offset) { index, step in
+      ForEach(Array(Copy.steps(pick: pickName, guide: guide).enumerated()), id: \.offset) {
+        index, step in
         HStack(alignment: .top, spacing: Space.s) {
           Text("\(index + 1)")
             .font(.system(size: 11, weight: .bold, design: .rounded))
