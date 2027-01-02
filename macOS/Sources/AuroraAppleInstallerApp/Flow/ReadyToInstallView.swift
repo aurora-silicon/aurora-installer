@@ -74,7 +74,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
               .padding(.horizontal, Space.l)
               .padding(.vertical, Space.s)
             }
-            if (visibleEncryption != nil || experimentalAPFSRoot != nil), installStats != nil {
+            if visibleEncryption != nil || experimentalAPFSRoot != nil, installStats != nil {
               Divider().padding(.leading, Space.l)
             }
             if let installStats {

@@ -178,7 +178,7 @@
           recorded.name == "EFI"
           ? "EFI"
           : (recorded.name == "Root"
-              && recorded.verification == NativeAPFSStageWriter.verificationMethod
+            && recorded.verification == NativeAPFSStageWriter.verificationMethod
             ? "Apple_APFS" : "Linux Filesystem")
         guard part.uuid.lowercased() == recorded.partitionUuid.lowercased(),
           part.size == recorded.partitionSizeBytes, part.end <= end,

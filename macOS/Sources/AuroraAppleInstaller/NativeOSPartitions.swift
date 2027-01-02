@@ -164,7 +164,7 @@
         try Task.checkCancellation()
         let change = DiskLayoutCache.shared.starting(executable, arguments)
         defer { change?.finish() }
-        let log = InstallerProcessLog.begin(executable, arguments)
+        let log = InstallerProcessLog.begin(executable, arguments, secrets: secrets)
         do { try process.run() } catch {
           log?.failed("Couldn't start")
           throw error
@@ -184,25 +184,15 @@
         }
         let failed = process.terminationReason != .exit || process.terminationStatus != 0
         let captured = failed ? errors.finish() : (data: Data(), truncated: false)
-        let redactedErr =
-          secrets.isEmpty
-          ? captured.data
-          : EngineStandardErrorRedactor.redact(
-            captured.data, truncated: captured.truncated, secrets: secrets)
-        log?.end(process, standardError: redactedErr, truncated: captured.truncated)
+        log?.end(process, standardError: captured.data, truncated: captured.truncated)
         guard failed else { return }
         let formatting = executable.hasSuffix("/newfs_msdos")
-        let outData =
-          secrets.isEmpty
-          ? output.finish().data
-          : EngineStandardErrorRedactor.redact(
-            output.finish().data, truncated: false, secrets: secrets)
         throw NativeToolFailure(
           action: formatting
             ? "The new startup partition couldn't be formatted"
             : "A new partition couldn't be created",
-          executable: executable, process: process, standardError: redactedErr,
-          truncated: captured.truncated, standardOutput: outData)
+          executable: executable, process: process, standardError: captured.data,
+          truncated: captured.truncated, standardOutput: output.finish().data, secrets: secrets)
       }
       return Self(
         disks: .live,

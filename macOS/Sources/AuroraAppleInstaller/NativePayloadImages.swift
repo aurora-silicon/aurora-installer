@@ -30,7 +30,7 @@
         try FileManager.default.createDirectory(
           at: rootDir, withIntermediateDirectories: true,
           attributes: [.posixPermissions: 0o700])
-        func runDiskutil(_ args: [String], stdin: Data? = nil) throws {
+        @Sendable func runDiskutil(_ args: [String], stdin: Data? = nil) throws {
           let process = Process()
           process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
           process.arguments = args
@@ -53,7 +53,8 @@
           process.standardError = errPipe
           let change = DiskLayoutCache.shared.starting("/usr/sbin/diskutil", args)
           defer { change?.finish() }
-          let log = InstallerProcessLog.begin("/usr/sbin/diskutil", args)
+          let log = InstallerProcessLog.begin(
+            "/usr/sbin/diskutil", args, secrets: [authorization.password])
           do { try process.run() } catch {
             log?.failed("Couldn't start")
             throw error
@@ -61,9 +62,7 @@
           let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
           _ = outPipe.fileHandleForReading.readDataToEndOfFile()
           process.waitUntilExit()
-          let redacted = EngineStandardErrorRedactor.redact(
-            errData, truncated: false, secrets: [authorization.password])
-          log?.end(process, standardError: redacted, truncated: false)
+          log?.end(process, standardError: errData, truncated: false)
           guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw NativeRawImageError.writeFailed
           }
@@ -216,7 +215,8 @@
     }
 
     static func digestStaged(at mountPoint: URL, expectedBytes: UInt64) throws -> String {
-      let fileURL = mountPoint
+      let fileURL =
+        mountPoint
         .appendingPathComponent(stageDirName, isDirectory: true)
         .appendingPathComponent(stageFileName)
       let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -322,7 +322,9 @@
       var liveParts = [RemovalPartition]()
       for (index, saved) in receipt.partitions.enumerated() {
         let expectedType =
-          index == 0 ? "EFI" : (index == 2 && receipt.apfsRoot != nil ? "Apple_APFS" : "Linux Filesystem")
+          index == 0
+          ? "EFI"
+          : (index == 2 && receipt.apfsRoot != nil ? "Apple_APFS" : "Linux Filesystem")
         guard let live = baseline.partitions.first(where: { $0.uuid == saved.uuid }),
           NativeESPLabelAdmission.matches(
             live, saved: saved, label: receipt.layout.parts[index].fatLabel),

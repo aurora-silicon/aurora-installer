@@ -134,7 +134,7 @@
             volumes: [
               RemovalVolume(
                 uuid: rootVolume, name: "Aurora Linux",
-                roles: [], group: nil, identifier: "disk5s1"),
+                roles: [], group: nil, identifier: "disk5s1")
             ]),
         ])
 
@@ -194,7 +194,8 @@
       let stageDir = tempDir.appendingPathComponent(
         NativeAPFSStageWriter.stageDirName, isDirectory: true)
       try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-      let payload = Data(repeating: 0x5A, count: 4096) + Data(repeating: 0x00, count: 65_536)
+      let payload =
+        Data(repeating: 0x5A, count: 4096) + Data(repeating: 0x00, count: 65_536)
         + Data(repeating: 0xA5, count: 4096)
       try payload.write(to: stageDir.appendingPathComponent(NativeAPFSStageWriter.stageFileName))
 
