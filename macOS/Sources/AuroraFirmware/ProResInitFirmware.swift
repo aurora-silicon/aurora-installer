@@ -340,8 +340,7 @@ public enum ProResInitFirmware {
       let profile = standalone
         ? standaloneProfile(forChipID: chipID) : profile(forChipID: chipID)
     else { return nil }
-    let bytes = [UInt8](kernel)
-    guard let image = try appleProResHW(bytes) else { return nil }
+    guard let image = try appleProResHW(kernel) else { return nil }
     let figs = image.figs()
     var selected = [[Row]]()
     var selectors = 0
@@ -427,87 +426,158 @@ public enum ProResInitFirmware {
     let section: Int
   }
 
+  struct SectionAddress {
+    let section: Int
+    let value: UInt64
+  }
+
   struct Image {
-    let bytes: [UInt8]
+    let bytes: Data
     var filetype: UInt32 = 0
     var sections = [Section]()
     var symbols = [Symbol]()
     var filesetEntries = [(name: String, offset: Int)]()
+    let sortedSymbolValues: [SectionAddress]
+    let sortedSections: [Section]
+    let sectionsNonOverlapping: Bool
 
-    init(_ bytes: [UInt8], header: Int = 0, bias: Int = 0) throws {
+    init(_ bytes: Data, header: Int = 0, bias: Int = 0) throws {
       self.bytes = bytes
-      guard try u32(bytes, header) == 0xFEED_FACF else {
-        throw Failure.malformed("not a little-endian 64-bit Mach-O")
-      }
-      filetype = try u32(bytes, header + 12)
-      let ncmds = try u32(bytes, header + 16)
-      let commandsEnd = header + 32 + Int(try u32(bytes, header + 20))
-      guard commandsEnd <= bytes.count else { throw Failure.malformed("truncated load commands") }
-      var command = header + 32
-      var symtab: (Int, Int, Int, Int)?
-      for _ in 0..<ncmds {
-        guard command + 8 <= commandsEnd else { throw Failure.malformed("truncated load command") }
-        let cmd = try u32(bytes, command)
-        let size = Int(try u32(bytes, command + 4))
-        guard size >= 8, command + size <= commandsEnd else {
-          throw Failure.malformed("invalid load command size")
+      var filetype: UInt32 = 0
+      var sections = [Section]()
+      var symbols = [Symbol]()
+      var filesetEntries = [(name: String, offset: Int)]()
+      try bytes.withUnsafeBytes { raw in
+        guard header >= 0, try u32(raw, header) == 0xFEED_FACF else {
+          throw Failure.malformed("not a little-endian 64-bit Mach-O")
         }
-        switch cmd {
-        case 0x19:  // LC_SEGMENT_64
-          guard size >= 72 else { throw Failure.malformed("short segment command") }
-          let count = Int(try u32(bytes, command + 64))
-          guard 72 + count * 80 <= size else { throw Failure.malformed("short section table") }
-          for number in 0..<count {
-            let entry = command + 72 + number * 80
-            sections.append(
-              Section(
-                index: sections.count + 1, address: try u64(bytes, entry + 32),
-                size: try u64(bytes, entry + 40), offset: bias + Int(try u32(bytes, entry + 48))))
+        filetype = try u32(raw, header + 12)
+        let ncmds = try u32(raw, header + 16)
+        let commandsEnd = header + 32 + Int(try u32(raw, header + 20))
+        guard commandsEnd <= raw.count else { throw Failure.malformed("truncated load commands") }
+        var command = header + 32
+        var symtab: (Int, Int, Int, Int)?
+        for _ in 0..<ncmds {
+          guard command + 8 <= commandsEnd else {
+            throw Failure.malformed("truncated load command")
           }
-        case 0x2:  // LC_SYMTAB
-          guard size >= 24 else { throw Failure.malformed("short symbol table command") }
-          symtab = (
-            Int(try u32(bytes, command + 8)), Int(try u32(bytes, command + 12)),
-            Int(try u32(bytes, command + 16)), Int(try u32(bytes, command + 20))
-          )
-        case 0x8000_0035:  // LC_FILESET_ENTRY
-          guard size >= 32 else { throw Failure.malformed("short fileset entry") }
-          let offset = try u64(bytes, command + 16)
-          guard offset < UInt64(bytes.count) else {
-            throw Failure.malformed("fileset entry outside input")
+          let cmd = try u32(raw, command)
+          let size = Int(try u32(raw, command + 4))
+          guard size >= 8, command + size <= commandsEnd else {
+            throw Failure.malformed("invalid load command size")
           }
-          let name = try string(
-            bytes, command + Int(try u32(bytes, command + 24)), end: command + size)
-          filesetEntries.append((name, Int(offset)))
-        default: break
+          switch cmd {
+          case 0x19:  // LC_SEGMENT_64
+            guard size >= 72 else { throw Failure.malformed("short segment command") }
+            let count = Int(try u32(raw, command + 64))
+            guard 72 + count * 80 <= size else { throw Failure.malformed("short section table") }
+            for number in 0..<count {
+              let entry = command + 72 + number * 80
+              sections.append(
+                Section(
+                  index: sections.count + 1, address: try u64(raw, entry + 32),
+                  size: try u64(raw, entry + 40), offset: bias + Int(try u32(raw, entry + 48))))
+            }
+          case 0x2:  // LC_SYMTAB
+            guard size >= 24 else { throw Failure.malformed("short symbol table command") }
+            symtab = (
+              Int(try u32(raw, command + 8)), Int(try u32(raw, command + 12)),
+              Int(try u32(raw, command + 16)), Int(try u32(raw, command + 20))
+            )
+          case 0x8000_0035:  // LC_FILESET_ENTRY
+            guard size >= 32 else { throw Failure.malformed("short fileset entry") }
+            let offset = try u64(raw, command + 16)
+            guard offset < UInt64(raw.count) else {
+              throw Failure.malformed("fileset entry outside input")
+            }
+            let name = try string(
+              raw, command + Int(try u32(raw, command + 24)), end: command + size)
+            filesetEntries.append((name, Int(offset)))
+          default: break
+          }
+          command += size
         }
-        command += size
+        if let (symoff, nsyms, stroff, strsize) = symtab {
+          let symbolsStart = bias + symoff
+          let stringsStart = bias + stroff
+          let stringsEnd = stringsStart + strsize
+          guard symbolsStart >= 0, symbolsStart <= raw.count,
+            nsyms <= (raw.count - symbolsStart) / 16
+          else {
+            throw Failure.malformed("symbol table outside the input")
+          }
+          guard stringsStart >= 0, stringsEnd >= stringsStart, stringsEnd <= raw.count else {
+            throw Failure.malformed("string table outside the input")
+          }
+          for index in 0..<nsyms {
+            let entry = symbolsStart + index * 16
+            let strx = Int(try u32(raw, entry))
+            // Skip debugger (stab) entries and unnamed symbols.
+            if strx == 0 || strx >= strsize || raw[entry + 4] & 0xE0 != 0 { continue }
+            symbols.append(
+              Symbol(
+                name: try string(raw, stringsStart + strx, end: stringsEnd),
+                value: try u64(raw, entry + 8), section: Int(raw[entry + 5])))
+          }
+        }
       }
-      if let (symoff, nsyms, stroff, strsize) = symtab {
-        let symbolsStart = bias + symoff
-        let stringsStart = bias + stroff
-        let stringsEnd = stringsStart + strsize
-        guard symbolsStart >= 0, nsyms <= (bytes.count - symbolsStart) / 16 else {
-          throw Failure.malformed("symbol table outside the input")
+      self.filetype = filetype
+      self.sections = sections
+      self.symbols = symbols
+      self.filesetEntries = filesetEntries
+      var sortedSymbols = symbols.map { SectionAddress(section: $0.section, value: $0.value) }
+      sortedSymbols.sort {
+        $0.section < $1.section || ($0.section == $1.section && $0.value < $1.value)
+      }
+      self.sortedSymbolValues = sortedSymbols
+      let byAddress = sections.sorted { $0.address < $1.address }
+      var nonOverlapping = true
+      for index in byAddress.indices {
+        let section = byAddress[index]
+        let (end, overflow) = section.address.addingReportingOverflow(section.size)
+        if overflow {
+          nonOverlapping = false
+          break
         }
-        guard stringsStart >= 0, stringsEnd <= bytes.count else {
-          throw Failure.malformed("string table outside the input")
-        }
-        for index in 0..<nsyms {
-          let entry = symbolsStart + index * 16
-          let strx = Int(try u32(bytes, entry))
-          // Skip debugger (stab) entries and unnamed symbols.
-          if strx == 0 || strx >= strsize || bytes[entry + 4] & 0xE0 != 0 { continue }
-          symbols.append(
-            Symbol(
-              name: try string(bytes, stringsStart + strx, end: stringsEnd),
-              value: try u64(bytes, entry + 8), section: Int(bytes[entry + 5])))
+        if index + 1 < byAddress.count
+          && (end > byAddress[index + 1].address || section.address == byAddress[index + 1].address)
+        {
+          nonOverlapping = false
+          break
         }
       }
+      self.sortedSections = byAddress
+      self.sectionsNonOverlapping = nonOverlapping
+    }
+
+    func slice(_ offset: Int, count: Int) -> Data {
+      let base = bytes.startIndex + offset
+      return bytes[base..<(base + count)]
     }
 
     /// The file offset of `size` bytes at `address`, inside one section.
     func fileOffset(_ address: UInt64, _ size: Int) -> Int? {
+      guard size >= 0 else { return nil }
+      if sectionsNonOverlapping && size > 0 {
+        var lo = 0
+        var hi = sortedSections.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if sortedSections[mid].address <= address {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        guard lo > 0 else { return nil }
+        let section = sortedSections[lo - 1]
+        let distanceU64 = address - section.address
+        guard distanceU64 <= section.size, UInt64(size) <= section.size - distanceU64,
+          let distance = Int(exactly: distanceU64)
+        else { return nil }
+        let (offset, overflow) = section.offset.addingReportingOverflow(distance)
+        return !overflow && offset >= 0 && offset <= bytes.count - size ? offset : nil
+      }
       for section in sections
       where section.address <= address && address - section.address <= section.size
         && UInt64(size) <= section.size - (address - section.address)
@@ -525,10 +595,24 @@ public enum ProResInitFirmware {
     /// start. A section's end can lie past the address space, so the length
     /// is taken from the section's size and never from an end address.
     func length(of symbol: Symbol) -> UInt64? {
-      let later = symbols.lazy.filter { $0.section == symbol.section && $0.value > symbol.value }
-        .map(\.value).min()
-      if let later { return later - symbol.value }
-      guard let section = sections.first(where: { $0.index == symbol.section }) else { return nil }
+      var lo = 0
+      var hi = sortedSymbolValues.count
+      while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = sortedSymbolValues[mid]
+        if entry.section < symbol.section
+          || (entry.section == symbol.section && entry.value <= symbol.value)
+        {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      if lo < sortedSymbolValues.count && sortedSymbolValues[lo].section == symbol.section {
+        return sortedSymbolValues[lo].value - symbol.value
+      }
+      guard symbol.section >= 1, symbol.section <= sections.count else { return nil }
+      let section = sections[symbol.section - 1]
       if symbol.value >= section.address {
         let distance = symbol.value - section.address
         return distance < section.size ? section.size - distance : nil
@@ -586,7 +670,7 @@ public enum ProResInitFirmware {
     return !number.isEmpty && number.allSatisfy { $0.isASCII && $0.isNumber }
   }
 
-  static func appleProResHW(_ bytes: [UInt8]) throws -> Image? {
+  static func appleProResHW(_ bytes: Data) throws -> Image? {
     let root = try Image(bytes)
     let entries = root.filesetEntries.filter { $0.name == filesetEntry }.map(\.offset)
     if root.filetype != 0xC && entries.isEmpty {
@@ -612,12 +696,14 @@ public enum ProResInitFirmware {
   // MARK: - Selectors and tables
 
   /// Whether `code` holds a MOVZ of `immediate` (32- or 64-bit, any shift).
-  static func movz(_ code: ArraySlice<UInt8>, _ immediate: UInt32) -> Bool {
-    stride(from: code.startIndex, to: code.endIndex - 3, by: 4).contains { position in
-      let instruction = word(code, position)
-      guard instruction & 0x7F80_0000 == 0x5280_0000 else { return false }
-      let shift = (instruction >> 21) & 3
-      return UInt64((instruction >> 5) & 0xFFFF) << (shift * 16) == UInt64(immediate)
+  static func movz(_ code: Data, _ immediate: UInt32) -> Bool {
+    code.withUnsafeBytes { raw in
+      stride(from: 0, to: raw.count - 3, by: 4).contains { position in
+        let instruction = word(raw, position)
+        guard instruction & 0x7F80_0000 == 0x5280_0000 else { return false }
+        let shift = (instruction >> 21) & 3
+        return UInt64((instruction >> 5) & 0xFFFF) << (shift * 16) == UInt64(immediate)
+      }
     }
   }
 
@@ -629,95 +715,97 @@ public enum ProResInitFirmware {
   /// The addresses that ADRP + ADD (immediate) pairs form along paths
   /// reachable when the SoC matches `soc`.
   static func references(
-    _ code: ArraySlice<UInt8>, at address: UInt64, soc: UInt32
+    _ code: Data, at address: UInt64, soc: UInt32
   ) -> Set<UInt64> {
-    var result = Set<UInt64>()
-    var visited = Set<WalkState>()
-    var stack: [(pos: Int, regs: [UInt32: UInt64], cmpEq: Bool?)] = [(0, [:], nil)]
-    let limit = code.count
-    var steps = 0
-    while let (relPos, regs, cmpEq) = stack.popLast(), steps < limit * 4 {
-      steps += 1
-      guard relPos >= 0, relPos + 4 <= limit else { continue }
-      guard visited.insert(WalkState(pos: relPos, cmpEq: cmpEq)).inserted else { continue }
-      let ins = word(code, code.startIndex + relPos)
-      if relPos + 8 <= limit, ins & 0x9F00_0000 == 0x9000_0000 {
-        let second = word(code, code.startIndex + relPos + 4)
-        if second & 0x7F00_0000 == 0x1100_0000, (second >> 5) & 0x1F == ins & 0x1F {
-          let high: UInt32 = (ins >> 5) & 0x7FFFF
-          let low: UInt32 = (ins >> 29) & 3
-          let raw = Int64(high << 2 | low)
-          let pages = (raw ^ 0x10_0000) - 0x10_0000
-          let pc = address &+ UInt64(relPos)
-          var immediate = UInt64((second >> 10) & 0xFFF)
-          if second & (1 << 22) != 0 { immediate <<= 12 }
-          result.insert((pc & ~0xFFF) &+ UInt64(bitPattern: pages << 12) &+ immediate)
+    code.withUnsafeBytes { raw in
+      var result = Set<UInt64>()
+      var visited = Set<WalkState>()
+      var stack: [(pos: Int, regs: [UInt32: UInt64], cmpEq: Bool?)] = [(0, [:], nil)]
+      let limit = raw.count
+      var steps = 0
+      while let (relPos, regs, cmpEq) = stack.popLast(), steps < limit * 4 {
+        steps += 1
+        guard relPos >= 0, relPos + 4 <= limit else { continue }
+        guard visited.insert(WalkState(pos: relPos, cmpEq: cmpEq)).inserted else { continue }
+        let ins = word(raw, relPos)
+        if relPos + 8 <= limit, ins & 0x9F00_0000 == 0x9000_0000 {
+          let second = word(raw, relPos + 4)
+          if second & 0x7F00_0000 == 0x1100_0000, (second >> 5) & 0x1F == ins & 0x1F {
+            let high: UInt32 = (ins >> 5) & 0x7FFFF
+            let low: UInt32 = (ins >> 29) & 3
+            let rawPages = Int64(high << 2 | low)
+            let pages = (rawPages ^ 0x10_0000) - 0x10_0000
+            let pc = address &+ UInt64(relPos)
+            var immediate = UInt64((second >> 10) & 0xFFF)
+            if second & (1 << 22) != 0 { immediate <<= 12 }
+            result.insert((pc & ~0xFFF) &+ UInt64(bitPattern: pages << 12) &+ immediate)
+          }
         }
-      }
-      if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
-        let rd = ins & 0x1F
-        let shift = (ins >> 21) & 3
-        var nextRegs = regs
-        nextRegs[rd] = UInt64((ins >> 5) & 0xFFFF) << (shift * 16)
-        stack.append((relPos + 4, nextRegs, cmpEq))
-      } else if ins & 0x7F20_001F == 0x6B00_001F {  // CMP reg, reg (SUBS WZR/XZR)
-        let rn = (ins >> 5) & 0x1F
-        let rm = (ins >> 16) & 0x1F
-        let newEq: Bool?
-        if let value = regs[rn], regs[rm] == nil {
-          newEq = value == UInt64(soc)
-        } else if let value = regs[rm], regs[rn] == nil {
-          newEq = value == UInt64(soc)
-        } else {
-          newEq = nil
-        }
-        stack.append((relPos + 4, regs, newEq))
-      } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
-        let cond = ins & 0xF
-        let raw19 = Int((ins >> 5) & 0x7FFFF)
-        let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
-        let target = relPos + imm19 * 4
-        if cond == 0, let eq = cmpEq {
-          stack.append((eq ? target : relPos + 4, regs, nil))
-        } else if cond == 1, let eq = cmpEq {
-          stack.append((eq ? relPos + 4 : target, regs, nil))
-        } else {
+        if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+          let rd = ins & 0x1F
+          let shift = (ins >> 21) & 3
+          var nextRegs = regs
+          nextRegs[rd] = UInt64((ins >> 5) & 0xFFFF) << (shift * 16)
+          stack.append((relPos + 4, nextRegs, cmpEq))
+        } else if ins & 0x7F20_001F == 0x6B00_001F {  // CMP reg, reg (SUBS WZR/XZR)
+          let rn = (ins >> 5) & 0x1F
+          let rm = (ins >> 16) & 0x1F
+          let newEq: Bool?
+          if let value = regs[rn], regs[rm] == nil {
+            newEq = value == UInt64(soc)
+          } else if let value = regs[rm], regs[rn] == nil {
+            newEq = value == UInt64(soc)
+          } else {
+            newEq = nil
+          }
+          stack.append((relPos + 4, regs, newEq))
+        } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
+          let cond = ins & 0xF
+          let raw19 = Int((ins >> 5) & 0x7FFFF)
+          let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
+          let target = relPos + imm19 * 4
+          if cond == 0, let eq = cmpEq {
+            stack.append((eq ? target : relPos + 4, regs, nil))
+          } else if cond == 1, let eq = cmpEq {
+            stack.append((eq ? relPos + 4 : target, regs, nil))
+          } else {
+            stack.append((relPos + 4, regs, nil))
+            stack.append((target, regs, nil))
+          }
+        } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
+          let raw26 = Int(ins & 0x3FF_FFFF)
+          let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
+          let target = relPos + imm26 * 4
+          if target >= 0 && target < limit {
+            stack.append((target, regs, nil))
+          }
+        } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
+          || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
+        {
+          continue
+        } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
+          let raw19 = Int((ins >> 5) & 0x7FFFF)
+          let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
           stack.append((relPos + 4, regs, nil))
-          stack.append((target, regs, nil))
+          stack.append((relPos + imm19 * 4, regs, nil))
+        } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+          let raw14 = Int((ins >> 5) & 0x3FFF)
+          let imm14 = (raw14 & 0x2000) != 0 ? raw14 - 0x4000 : raw14
+          stack.append((relPos + 4, regs, nil))
+          stack.append((relPos + imm14 * 4, regs, nil))
+        } else {
+          // Any other flag-setting instruction (CMP imm, ADDS/SUBS/ANDS/TST)
+          // invalidates the previous chip comparison.
+          let top = ins & 0x3F00_0000
+          let top7 = ins & 0x7F00_0000
+          let nextEq: Bool? =
+            (top == 0x2B00_0000 || top == 0x3100_0000
+              || top7 == 0x6A00_0000 || top7 == 0x7200_0000) ? nil : cmpEq
+          stack.append((relPos + 4, regs, nextEq))
         }
-      } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
-        let raw26 = Int(ins & 0x3FF_FFFF)
-        let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
-        let target = relPos + imm26 * 4
-        if target >= 0 && target < limit {
-          stack.append((target, regs, nil))
-        }
-      } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
-        || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
-      {
-        continue
-      } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
-        let raw19 = Int((ins >> 5) & 0x7FFFF)
-        let imm19 = (raw19 & 0x40000) != 0 ? raw19 - 0x80000 : raw19
-        stack.append((relPos + 4, regs, nil))
-        stack.append((relPos + imm19 * 4, regs, nil))
-      } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
-        let raw14 = Int((ins >> 5) & 0x3FFF)
-        let imm14 = (raw14 & 0x2000) != 0 ? raw14 - 0x4000 : raw14
-        stack.append((relPos + 4, regs, nil))
-        stack.append((relPos + imm14 * 4, regs, nil))
-      } else {
-        // Any other flag-setting instruction (CMP imm, ADDS/SUBS/ANDS/TST)
-        // invalidates the previous chip comparison.
-        let top = ins & 0x3F00_0000
-        let top7 = ins & 0x7F00_0000
-        let nextEq: Bool? =
-          (top == 0x2B00_0000 || top == 0x3100_0000
-            || top7 == 0x6A00_0000 || top7 == 0x7200_0000) ? nil : cmpEq
-        stack.append((relPos + 4, regs, nextEq))
       }
+      return result
     }
-    return result
   }
 
   static func callerTargets(_ image: Image, suffix: String) -> Set<UInt64> {
@@ -729,13 +817,15 @@ public enum ProResInitFirmware {
         let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
         let start = image.fileOffset(function.value, Int(length))
       else { continue }
-      let code = image.bytes[start..<(start + Int(length))]
-      for relPos in stride(from: 0, to: Int(length) - 3, by: 4) {
-        let ins = word(code, start + relPos)
-        guard ins & 0x7C00_0000 == 0x1400_0000 else { continue }  // B / BL
-        let raw26 = Int64(ins & 0x3FF_FFFF)
-        let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
-        targets.insert(function.value &+ UInt64(relPos) &+ UInt64(bitPattern: imm26 << 2))
+      let code = image.slice(start, count: Int(length))
+      code.withUnsafeBytes { raw in
+        for relPos in stride(from: 0, to: raw.count - 3, by: 4) {
+          let ins = word(raw, relPos)
+          guard ins & 0x7C00_0000 == 0x1400_0000 else { continue }  // B / BL
+          let raw26 = Int64(ins & 0x3FF_FFFF)
+          let imm26 = (raw26 & 0x200_0000) != 0 ? raw26 - 0x400_0000 : raw26
+          targets.insert(function.value &+ UInt64(relPos) &+ UInt64(bitPattern: imm26 << 2))
+        }
       }
     }
     return targets
@@ -757,16 +847,18 @@ public enum ProResInitFirmware {
   }
 
   /// The code of a function, or nil when it is not a plausible one.
-  static func functionCode(_ image: Image, _ symbol: Symbol) -> ArraySlice<UInt8>? {
+  static func functionCode(_ image: Image, _ symbol: Symbol) -> Data? {
     guard let length = image.length(of: symbol), length > 0,
       length <= UInt64(maximumFunctionBytes),
       let start = image.fileOffset(symbol.value, Int(length))
     else { return nil }
-    return image.bytes[start..<(start + Int(length) / 4 * 4)]
+    return image.slice(start, count: Int(length) / 4 * 4)
   }
 
-  static func words(_ code: ArraySlice<UInt8>) -> [UInt32] {
-    stride(from: code.startIndex, to: code.endIndex - 3, by: 4).map { word(code, $0) }
+  static func words(_ code: Data) -> [UInt32] {
+    code.withUnsafeBytes { raw in
+      stride(from: 0, to: raw.count - 3, by: 4).map { word(raw, $0) }
+    }
   }
 
   /// The target of a direct branch at `pos` (B, BL, B.cond, CBZ/CBNZ,
@@ -954,150 +1046,153 @@ public enum ProResInitFirmware {
   /// that trap are dropped, and the paths left must agree. The same evaluation
   /// as asahi_firmware/prores.py `_evaluate`.
   static func evaluate(
-    _ code: ArraySlice<UInt8>, at address: UInt64, chipID: UInt64, context: Context
+    _ code: Data, at address: UInt64, chipID: UInt64, context: Context
   ) throws -> UInt64? {
-    let unresolved = Failure.malformed("unresolved die wrapper")
-    let limit = code.count
-    var outcomes = Set<UInt64?>()
-    var visited = Set<EvaluationState>()
-    var stack = [EvaluationState(pos: 0, regs: [:], flags: nil)]
-    var steps = 0
-    while let start = stack.popLast() {
-      var pos = start.pos
-      var regs = start.regs
-      var flags = start.flags
-      path: while true {
-        steps += 1
-        guard steps <= limit * 4, pos >= 0, pos + 4 <= limit else { throw unresolved }
-        guard visited.insert(EvaluationState(pos: pos, regs: regs, flags: flags)).inserted else {
-          break path
-        }
-        let ins = word(code, code.startIndex + pos)
-        let width: UInt64 = ins & 0x8000_0000 != 0 ? 64 : 32
-        let ones: UInt64 = width == 64 ? UInt64.max : 0xFFFF_FFFF
-        let rd = ins & 0x1F
-        let rn = (ins >> 5) & 0x1F
-        var next = pos + 4
-        if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
-          let shift = UInt64((ins >> 21) & 3) * 16
-          regs[rd] = .number((UInt64((ins >> 5) & 0xFFFF) << shift) & ones)
-        } else if ins & 0x7F80_0000 == 0x7280_0000 {  // MOVK
-          let shift = UInt64((ins >> 21) & 3) * 16
-          let old = number(regs, rd)
-          regs[rd] = nil
-          if let old {
-            let value = (old & ~(UInt64(0xFFFF) << shift)) | (UInt64((ins >> 5) & 0xFFFF) << shift)
-            regs[rd] = .number(value & ones)
-          }
-        } else if ins & 0x7FE0_FFE0 == 0x2A00_03E0 {  // MOV reg (ORR with XZR)
-          let value = regs[(ins >> 16) & 0x1F]
-          regs[rd] = nil
-          if value == .context && width == 64 {
-            regs[rd] = .context
-          } else if case .number(let bits)? = value {
-            regs[rd] = .number(bits & ones)
-          }
-        } else if ins & 0x9F00_0000 == 0x9000_0000 {  // ADRP
-          let raw = Int64(((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3)
-          let pages = (raw ^ 0x10_0000) - 0x10_0000
-          regs[rd] = .number(
-            ((address &+ UInt64(pos)) & ~0xFFF) &+ UInt64(bitPattern: pages << 12))
-        } else if ins & 0x7F80_0000 == 0x1100_0000 {  // ADD (immediate)
-          let value = rn != 31 ? number(regs, rn) : nil
-          var immediate = UInt64((ins >> 10) & 0xFFF)
-          if ins & (1 << 22) != 0 { immediate <<= 12 }
-          if rd != 31 {
-            regs[rd] = nil
-            if let value { regs[rd] = .number((value &+ immediate) & ones) }
-          }
-        } else if ins & 0xFFC0_0000 == 0xF940_0000 {  // LDR Xt, [Xn, #imm]
-          let base = rn != 31 ? regs[rn] : nil
-          regs[rd] = nil
-          if base == .context, let field = context.fields[UInt64((ins >> 10) & 0xFFF) * 8] {
-            regs[rd] = .number(field)
-          }
-        } else if ins & 0x7F20_FC1F == 0x6B00_001F {  // CMP reg, reg (no shift)
-          let rm = (ins >> 16) & 0x1F
-          let first = rn != 31 ? number(regs, rn) : 0
-          let second = rm != 31 ? number(regs, rm) : 0
-          flags = nil
-          if let first, let second {
-            flags = Flags(first: first & ones, second: second & ones, width: width)
-          }
-        } else if ins & 0x7F80_001F == 0x7100_001F {  // CMP imm
-          let first = rn != 31 ? number(regs, rn) : nil
-          var immediate = UInt64((ins >> 10) & 0xFFF)
-          if ins & (1 << 22) != 0 { immediate <<= 12 }
-          flags = nil
-          if let first { flags = Flags(first: first & ones, second: immediate, width: width) }
-        } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
-          guard let taken = condition(ins & 0xF, flags) else { throw unresolved }
-          if taken {
-            let raw19 = Int((ins >> 5) & 0x7FFFF)
-            next = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
-          }
-        } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
-          let raw19 = Int((ins >> 5) & 0x7FFFF)
-          let target = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
-          if let value = number(regs, rd) {
-            if (value & ones == 0) != (ins & (1 << 24) != 0) { next = target }
-          } else {
-            stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
-          }
-        } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
-          let raw14 = Int((ins >> 5) & 0x3FFF)
-          let target = pos + ((raw14 ^ 0x2000) - 0x2000) * 4
-          let bit = UInt64((ins >> 31) << 5 | (ins >> 19) & 0x1F)
-          if let value = number(regs, rd) {
-            if ((value >> bit) & 1 != 0) == (ins & (1 << 24) != 0) { next = target }
-          } else {
-            stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
-          }
-        } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
-          let raw26 = Int(ins & 0x3FF_FFFF)
-          let target = pos + ((raw26 ^ 0x200_0000) - 0x200_0000) * 4
-          if target < 0 || target >= limit {
-            // The tail call to the apply helper, with the table in x2.
-            guard let value = number(regs, 2) else { throw unresolved }
-            outcomes.insert(value)
+    try code.withUnsafeBytes { raw in
+      let unresolved = Failure.malformed("unresolved die wrapper")
+      let limit = raw.count
+      var outcomes = Set<UInt64?>()
+      var visited = Set<EvaluationState>()
+      var stack = [EvaluationState(pos: 0, regs: [:], flags: nil)]
+      var steps = 0
+      while let start = stack.popLast() {
+        var pos = start.pos
+        var regs = start.regs
+        var flags = start.flags
+        path: while true {
+          steps += 1
+          guard steps <= limit * 4, pos >= 0, pos + 4 <= limit else { throw unresolved }
+          guard visited.insert(EvaluationState(pos: pos, regs: regs, flags: flags)).inserted else {
             break path
           }
-          next = target
-        } else if ins & 0xFC00_0000 == 0x9400_0000 {  // BL: a device getter returns the context
-          // A table applied by a call: the wrapper picks more than one.
-          if number(regs, 2) != nil { throw unresolved }
-          regs = regs.filter { 19...29 ~= $0.key }
-          if let target = branchTarget(ins, pos),
-            context.getters.contains(address &+ UInt64(bitPattern: Int64(target)))
+          let ins = word(raw, pos)
+          let width: UInt64 = ins & 0x8000_0000 != 0 ? 64 : 32
+          let ones: UInt64 = width == 64 ? UInt64.max : 0xFFFF_FFFF
+          let rd = ins & 0x1F
+          let rn = (ins >> 5) & 0x1F
+          var next = pos + 4
+          if ins & 0x7F80_0000 == 0x5280_0000 {  // MOVZ
+            let shift = UInt64((ins >> 21) & 3) * 16
+            regs[rd] = .number((UInt64((ins >> 5) & 0xFFFF) << shift) & ones)
+          } else if ins & 0x7F80_0000 == 0x7280_0000 {  // MOVK
+            let shift = UInt64((ins >> 21) & 3) * 16
+            let old = number(regs, rd)
+            regs[rd] = nil
+            if let old {
+              let value =
+                (old & ~(UInt64(0xFFFF) << shift)) | (UInt64((ins >> 5) & 0xFFFF) << shift)
+              regs[rd] = .number(value & ones)
+            }
+          } else if ins & 0x7FE0_FFE0 == 0x2A00_03E0 {  // MOV reg (ORR with XZR)
+            let value = regs[(ins >> 16) & 0x1F]
+            regs[rd] = nil
+            if value == .context && width == 64 {
+              regs[rd] = .context
+            } else if case .number(let bits)? = value {
+              regs[rd] = .number(bits & ones)
+            }
+          } else if ins & 0x9F00_0000 == 0x9000_0000 {  // ADRP
+            let rawPages = Int64(((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3)
+            let pages = (rawPages ^ 0x10_0000) - 0x10_0000
+            regs[rd] = .number(
+              ((address &+ UInt64(pos)) & ~0xFFF) &+ UInt64(bitPattern: pages << 12))
+          } else if ins & 0x7F80_0000 == 0x1100_0000 {  // ADD (immediate)
+            let value = rn != 31 ? number(regs, rn) : nil
+            var immediate = UInt64((ins >> 10) & 0xFFF)
+            if ins & (1 << 22) != 0 { immediate <<= 12 }
+            if rd != 31 {
+              regs[rd] = nil
+              if let value { regs[rd] = .number((value &+ immediate) & ones) }
+            }
+          } else if ins & 0xFFC0_0000 == 0xF940_0000 {  // LDR Xt, [Xn, #imm]
+            let base = rn != 31 ? regs[rn] : nil
+            regs[rd] = nil
+            if base == .context, let field = context.fields[UInt64((ins >> 10) & 0xFFF) * 8] {
+              regs[rd] = .number(field)
+            }
+          } else if ins & 0x7F20_FC1F == 0x6B00_001F {  // CMP reg, reg (no shift)
+            let rm = (ins >> 16) & 0x1F
+            let first = rn != 31 ? number(regs, rn) : 0
+            let second = rm != 31 ? number(regs, rm) : 0
+            flags = nil
+            if let first, let second {
+              flags = Flags(first: first & ones, second: second & ones, width: width)
+            }
+          } else if ins & 0x7F80_001F == 0x7100_001F {  // CMP imm
+            let first = rn != 31 ? number(regs, rn) : nil
+            var immediate = UInt64((ins >> 10) & 0xFFF)
+            if ins & (1 << 22) != 0 { immediate <<= 12 }
+            flags = nil
+            if let first { flags = Flags(first: first & ones, second: immediate, width: width) }
+          } else if ins & 0xFF00_0010 == 0x5400_0000 {  // B.cond
+            guard let taken = condition(ins & 0xF, flags) else { throw unresolved }
+            if taken {
+              let raw19 = Int((ins >> 5) & 0x7FFFF)
+              next = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
+            }
+          } else if ins & 0x7E00_0000 == 0x3400_0000 {  // CBZ / CBNZ
+            let raw19 = Int((ins >> 5) & 0x7FFFF)
+            let target = pos + ((raw19 ^ 0x40000) - 0x40000) * 4
+            if let value = number(regs, rd) {
+              if (value & ones == 0) != (ins & (1 << 24) != 0) { next = target }
+            } else {
+              stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
+            }
+          } else if ins & 0x7E00_0000 == 0x3600_0000 {  // TBZ / TBNZ
+            let raw14 = Int((ins >> 5) & 0x3FFF)
+            let target = pos + ((raw14 ^ 0x2000) - 0x2000) * 4
+            let bit = UInt64((ins >> 31) << 5 | (ins >> 19) & 0x1F)
+            if let value = number(regs, rd) {
+              if ((value >> bit) & 1 != 0) == (ins & (1 << 24) != 0) { next = target }
+            } else {
+              stack.append(EvaluationState(pos: target, regs: regs, flags: flags))
+            }
+          } else if ins & 0xFC00_0000 == 0x1400_0000 {  // B
+            let raw26 = Int(ins & 0x3FF_FFFF)
+            let target = pos + ((raw26 ^ 0x200_0000) - 0x200_0000) * 4
+            if target < 0 || target >= limit {
+              // The tail call to the apply helper, with the table in x2.
+              guard let value = number(regs, 2) else { throw unresolved }
+              outcomes.insert(value)
+              break path
+            }
+            next = target
+          } else if ins & 0xFC00_0000 == 0x9400_0000 {  // BL: a device getter returns the context
+            // A table applied by a call: the wrapper picks more than one.
+            if number(regs, 2) != nil { throw unresolved }
+            regs = regs.filter { 19...29 ~= $0.key }
+            if let target = branchTarget(ins, pos),
+              context.getters.contains(address &+ UInt64(bitPattern: Int64(target)))
+            {
+              regs[0] = .context
+            }
+            flags = nil
+          } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
+            || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
           {
-            regs[0] = .context
+            outcomes.insert(nil)
+            break path
+          } else if ins & 0xFFE0_001F == 0xD420_0000 || ins & 0xFFFF_0000 == 0 {  // BRK / UDF
+            break path
+          } else if ins & 0xFE00_0000 == 0xD600_0000 {  // other branches to a register
+            throw unresolved
+          } else if ins & 0xFFFF_F01F == 0xD503_201F {
+            // Hints (BTI, PAC*SP, AUT*SP, NOP) change no register.
+          } else {
+            // Anything else may write its destination registers and the flags.
+            regs[rd] = nil
+            if ins & 0x0A00_0000 == 0x0800_0000 {  // loads and stores
+              regs[rn] = nil
+              regs[(ins >> 10) & 0x1F] = nil
+            }
+            flags = nil
           }
-          flags = nil
-        } else if ins & 0xFFFF_F000 == 0xD65F_0000  // RET / RETAA / RETAB
-          || ins & 0xFFE0_001F == 0x5520_001F  // RETAASPPC / RETABSPPC
-        {
-          outcomes.insert(nil)
-          break path
-        } else if ins & 0xFFE0_001F == 0xD420_0000 || ins & 0xFFFF_0000 == 0 {  // BRK / UDF
-          break path
-        } else if ins & 0xFE00_0000 == 0xD600_0000 {  // other branches to a register
-          throw unresolved
-        } else if ins & 0xFFFF_F01F == 0xD503_201F {
-          // Hints (BTI, PAC*SP, AUT*SP, NOP) change no register.
-        } else {
-          // Anything else may write its destination registers and the flags.
-          regs[rd] = nil
-          if ins & 0x0A00_0000 == 0x0800_0000 {  // loads and stores
-            regs[rn] = nil
-            regs[(ins >> 10) & 0x1F] = nil
-          }
-          flags = nil
+          pos = next
         }
-        pos = next
       }
+      guard outcomes.count == 1, let outcome = outcomes.first else { throw unresolved }
+      return outcome
     }
-    guard outcomes.count == 1, let outcome = outcomes.first else { throw unresolved }
-    return outcome
   }
 
   /// Whether B.cond is taken after CMP `flags`, or nil when unknown.
@@ -1141,7 +1236,7 @@ public enum ProResInitFirmware {
         let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
         let start = image.fileOffset(function.value, Int(length))
       else { continue }
-      let code = image.bytes[start..<(start + Int(length))]
+      let code = image.slice(start, count: Int(length))
       guard movz(code, chip),
         let target = try evaluate(code, at: function.value, chipID: chipID, context: context)
       else { continue }
@@ -1166,7 +1261,9 @@ public enum ProResInitFirmware {
   ) -> (base: UInt64, rows: [Row])? {
     guard let start = image.fileOffset(table.value, (part.count + 1) * 8) else { return nil }
     // Collection-relative pointers: the low 32 bits of each 64-bit slot.
-    let pointers = (0...part.count).map { UInt64(word(image.bytes[...], start + $0 * 8)) }
+    let pointers = image.bytes.withUnsafeBytes { raw in
+      (0...part.count).map { UInt64(word(raw, start + $0 * 8)) }
+    }
     let bases: [UInt64] = knownBase.map { [$0] } ?? figs.keys.map { $0 &- pointers[0] }
     var decoded = [[Row]: UInt64]()
     for base in bases {
@@ -1207,7 +1304,7 @@ public enum ProResInitFirmware {
       guard let length = image.length(of: function), length <= UInt64(maximumFunctionBytes),
         let start = image.fileOffset(function.value, Int(length))
       else { continue }
-      let code = image.bytes[start..<(start + Int(length))]
+      let code = image.slice(start, count: Int(length))
       guard movz(code, soc) else { continue }
       selectors += 1
       for address in references(code, at: function.value, soc: soc) {
@@ -1221,26 +1318,32 @@ public enum ProResInitFirmware {
   }
 }
 
-private func u32(_ bytes: [UInt8], _ offset: Int) throws -> UInt32 {
-  guard offset >= 0, offset <= bytes.count - 4 else {
+private func u32(_ raw: UnsafeRawBufferPointer, _ offset: Int) throws -> UInt32 {
+  guard offset >= 0, offset <= raw.count - 4 else {
     throw ProResInitFirmware.Failure.malformed("truncated structure")
   }
-  return word(bytes[...], offset)
+  return word(raw, offset)
 }
 
-private func u64(_ bytes: [UInt8], _ offset: Int) throws -> UInt64 {
-  UInt64(try u32(bytes, offset)) | UInt64(try u32(bytes, offset + 4)) << 32
+private func u64(_ raw: UnsafeRawBufferPointer, _ offset: Int) throws -> UInt64 {
+  guard offset >= 0, offset <= raw.count - 8 else {
+    throw ProResInitFirmware.Failure.malformed("truncated structure")
+  }
+  return raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self).littleEndian
 }
 
-private func word(_ bytes: ArraySlice<UInt8>, _ offset: Int) -> UInt32 {
-  UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8 | UInt32(bytes[offset + 2]) << 16
-    | UInt32(bytes[offset + 3]) << 24
+private func word(_ raw: UnsafeRawBufferPointer, _ offset: Int) -> UInt32 {
+  raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian
 }
 
-private func string(_ bytes: [UInt8], _ offset: Int, end: Int) throws -> String {
-  guard offset >= 0, offset < end, end <= bytes.count,
-    let stop = bytes[offset..<end].firstIndex(of: 0),
-    let text = String(validating: bytes[offset..<stop], as: UTF8.self)
+private func string(_ raw: UnsafeRawBufferPointer, _ offset: Int, end: Int) throws -> String {
+  guard offset >= 0, offset < end, end <= raw.count, let base = raw.baseAddress,
+    let nul = memchr(base + offset, 0, end - offset)
   else { throw ProResInitFirmware.Failure.malformed("invalid string") }
+  let length = (base + offset).distance(to: UnsafeRawPointer(nul))
+  let slice = UnsafeRawBufferPointer(start: base + offset, count: length)
+  guard let text = String(validating: slice, as: UTF8.self) else {
+    throw ProResInitFirmware.Failure.malformed("invalid string")
+  }
   return text
 }
