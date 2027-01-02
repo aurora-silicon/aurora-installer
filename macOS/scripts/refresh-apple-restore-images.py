@@ -103,6 +103,8 @@ def main(argv):
     parser.parse_args(argv)
     devices = fetch('/devices')
     images = collect(devices, lambda identifier: fetch(f'/device/{identifier}?type=ipsw')['firmwares'])
+    if not images:
+        raise SystemExit('No eligible restore images found; existing index unchanged')
     write(images)
     print(f'{len(images)} restore images written to {TARGET.relative_to(ROOT)}')
 
