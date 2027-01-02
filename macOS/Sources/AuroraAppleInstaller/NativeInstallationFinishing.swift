@@ -187,8 +187,10 @@
       for (index, name) in ["boot", "root"].enumerated() {
         let image = try JSONDecoder().decode(
           NativeRawImageReceipt.self, from: file.readEvidence("native-image-" + name))
-        let partition = target.partitions.partitions[index + 1]
-        guard image.partitionIdentifier == partition.identifier,
+        // The receipts keep the disk0sN names of the attempt that wrote them. A
+        // restart can number partitions anew, so read the live one, by UUID.
+        let recorded = target.partitions.partitions[index + 1]
+        guard let partition = target.snapshot.partitions.first(where: { $0 == recorded }),
           image.partitionUUID == partition.uuid.lowercased(),
           image.partitionSizeBytes == partition.size,
           image.installedBytes > 0, image.installedBytes <= partition.size,
