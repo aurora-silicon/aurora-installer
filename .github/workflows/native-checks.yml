@@ -91,9 +91,10 @@ jobs:
           (github.event_name != 'pull_request' && github.event_name != 'pull_request_target' ||
            github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) &&
           'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
-    # Sequential Recovery build/fixtures plus Debug and Release Swift suites take
-    # 23-27 min on macos-26 and hit 30 min during release tests under runner jitter.
-    timeout-minutes: 45
+    # Namespace runs finish in ~13.5 min, while fork PRs on GitHub-hosted
+    # macos-26 currently take 41-42 min on main and can exceed 45 min with
+    # runner jitter or extra packaging steps.
+    timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
