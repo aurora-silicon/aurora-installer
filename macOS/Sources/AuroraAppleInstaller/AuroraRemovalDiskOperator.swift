@@ -278,20 +278,22 @@
         let volumeUUID = try uuid(item, "APFSVolumeUUID", of: volume)
         return RemovalVolume(
           uuid: volumeUUID, name: try string(item, "Name", of: volume), roles: roles.sorted(),
-          group: groups.groupOfVolume[volumeUUID],
+          group: groups.groupOfVolumeByContainer[containerUUID]?[volumeUUID],
           identifier: try string(item, "DeviceIdentifier", of: volume))
       }.sorted { $0.uuid < $1.uuid }
       return RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed)
     }
 
-    /// Volume UUID → volume-group UUID, and why a container's groups can't be
-    /// used, by container UUID.
+    /// Volume UUID → volume-group UUID per container, and why a container's
+    /// groups can't be used, keyed by container UUID.
     private struct VolumeGroups {
-      var groupOfVolume = [String: String]()
+      var groupOfVolumeByContainer = [String: [String: String]]()
       var failures = [String: RemovalFailure]()
     }
 
-    /// A volume listed in two groups is invalid.
+    /// A volume listed in two groups within the same container is invalid.
+    /// Keep group maps per container so a cloned external APFS container
+    /// sharing a volume UUID cannot poison internal disk inspection.
     private func volumeGroups() throws -> VolumeGroups {
       let listing = try plist(["apfs", "listVolumeGroups", "-plist"])
       guard let containers = listing["Containers"] as? [[String: Any]] else {
@@ -300,6 +302,9 @@
       var result = VolumeGroups()
       for container in containers {
         do {
+          let containerUUID = try uuid(
+            container, "APFSContainerUUID", of: "a volume group list")
+          var containerGroups = result.groupOfVolumeByContainer[containerUUID] ?? [:]
           for group in container["VolumeGroups"] as? [[String: Any]] ?? [] {
             let groupUUID = try uuid(group, "APFSVolumeGroupUUID", of: "a volume group")
             guard let volumes = group["Volumes"] as? [[String: Any]] else {
@@ -307,12 +312,13 @@
             }
             for volume in volumes {
               let volumeUUID = try uuid(volume, "DiskUUID", of: "a volume in a group")
-              guard result.groupOfVolume[volumeUUID] == nil else {
+              guard containerGroups[volumeUUID] == nil else {
                 throw unreadable("D21", "an APFS volume is in two volume groups")
               }
-              result.groupOfVolume[volumeUUID] = groupUUID
+              containerGroups[volumeUUID] = groupUUID
             }
           }
+          result.groupOfVolumeByContainer[containerUUID] = containerGroups
         } catch let failure as RemovalFailure {
           // Without a container to pin it on, it could be the running macOS.
           result.failures[try uuid(container, "APFSContainerUUID", of: "a volume group list")] =

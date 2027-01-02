@@ -14,6 +14,13 @@
       }
     }
 
+    func testClonedExternalVolumeGroupContainerDoesNotPoisonInternalSnapshot() throws {
+      let model = F.fedora()
+      let fake = FakeDiskutil(model)
+      fake.externalClonedVolumeGroup = true
+      XCTAssertEqual(try fake.makeOperator().snapshot(), model)
+    }
+
     func testOlderInstallIsPlannedEndToEndFromDiskutilAndFilesReadInPlace() throws {
       let model = F.alarm()
       let fake = FakeDiskutil(model)
@@ -641,6 +648,9 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
+    /// Prepends an external APFS container in `listVolumeGroups` that reuses
+    /// the running macOS volume UUID (as after a block-level disk clone).
+    var externalClonedVolumeGroup = false
     /// Containers whose volumes `diskutil` lists without their roles.
     var volumesWithoutRoles = Set<String>()
     var nvram: String
@@ -791,32 +801,51 @@
           }
         ]
       case "apfs listVolumeGroups -plist":
-        return [
-          "Containers": model.containers.map { container -> [String: Any] in
-            let groups = Dictionary(grouping: container.volumes.filter { $0.group != nil }) {
-              $0.group!
-            }
-            var listed = groups.map { group, volumes -> [String: Any] in
-              [
-                "APFSVolumeGroupUUID": group,
-                "Volumes": volumes.map {
-                  [
-                    "DiskUUID": $0.uuid, "DeviceIdentifier": $0.identifier,
-                    "Role": $0.roles.first ?? "",
-                  ]
-                },
-              ]
-            }
-            if duplicateGroupMembership, let first = listed.first,
-              container.uuid != model.macOSContainerUUID
-            {
-              var copy = first
-              copy["APFSVolumeGroupUUID"] = RemovalFixtures.id(990)
-              listed.append(copy)
-            }
-            return ["APFSContainerUUID": container.uuid, "VolumeGroups": listed]
+        var listedContainers = model.containers.map { container -> [String: Any] in
+          let groups = Dictionary(grouping: container.volumes.filter { $0.group != nil }) {
+            $0.group!
           }
-        ]
+          var listed = groups.map { group, volumes -> [String: Any] in
+            [
+              "APFSVolumeGroupUUID": group,
+              "Volumes": volumes.map {
+                [
+                  "DiskUUID": $0.uuid, "DeviceIdentifier": $0.identifier,
+                  "Role": $0.roles.first ?? "",
+                ]
+              },
+            ]
+          }
+          if duplicateGroupMembership, let first = listed.first,
+            container.uuid != model.macOSContainerUUID
+          {
+            var copy = first
+            copy["APFSVolumeGroupUUID"] = RemovalFixtures.id(990)
+            listed.append(copy)
+          }
+          return ["APFSContainerUUID": container.uuid, "VolumeGroups": listed]
+        }
+        if externalClonedVolumeGroup,
+          let mac = model.containers.first(where: { $0.uuid == model.macOSContainerUUID }),
+          let firstVolume = mac.volumes.first(where: { $0.group != nil })
+        {
+          let external: [String: Any] = [
+            "APFSContainerUUID": RemovalFixtures.id(991),
+            "VolumeGroups": [
+              [
+                "APFSVolumeGroupUUID": RemovalFixtures.id(992),
+                "Volumes": [
+                  [
+                    "DiskUUID": firstVolume.uuid, "DeviceIdentifier": "disk9s1",
+                    "Role": firstVolume.roles.first ?? "",
+                  ]
+                ],
+              ]
+            ],
+          ]
+          listedContainers.insert(external, at: 0)
+        }
+        return ["Containers": listedContainers]
       default: break
       }
       if arguments.count == 5, arguments[1] == "resizeContainer", arguments[3] == "limits" {

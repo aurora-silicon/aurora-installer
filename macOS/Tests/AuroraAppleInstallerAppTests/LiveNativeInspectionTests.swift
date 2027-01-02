@@ -84,6 +84,8 @@ final class LiveNativeInspectionTests: XCTestCase {
     XCTAssertEqual(failure.plainDetail, reason)
     XCTAssertNil(failure.remedy)
     XCTAssertNil(failure.device?.unsupportedModel)
+    let calls = await service.calls()
+    XCTAssertTrue(calls.isEmpty, "Blocked external host must not run internal disk inspection")
   }
 
   func testLayoutDisplayUsesAllocationRecommendationAndReserveForShrinkOptions() throws {

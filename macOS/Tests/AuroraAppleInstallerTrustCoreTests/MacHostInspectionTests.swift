@@ -57,6 +57,51 @@
       XCTAssertEqual(result.eligibility, .requiresSignedCatalog)
     }
 
+    func testExternalStartupDiskBlocksBeforeLimitsQueryEvenWithoutSingleAPFSStore() throws {
+      struct RejectLimitsRunner: ReadOnlyMacCommandRunning {
+        let root: Data
+        let power: Data
+        func run(_ command: ReadOnlyMacCommand) throws -> Data {
+          switch command {
+          case .rootDiskInfo:
+            return root
+          case .apfsResizeLimits:
+            XCTFail("apfsResizeLimits must not run for an external startup disk")
+            throw AppleSiliconHostInspectionError.commandFailed(command.auditName, 1)
+          case .apfsVolumes, .apfsSnapshots:
+            throw AppleSiliconHostInspectionError.commandFailed(command.auditName, 1)
+          case .powerSource:
+            return power
+          }
+        }
+      }
+
+      let inspector = AppleSiliconHostInspector(
+        hardware: FixtureHardwarePropertyReader(values: [
+          "hw.model": "Mac16,10",
+          "machdep.cpu.brand_string": "Apple M4",
+          "hw.targettype": "J773g",
+        ]),
+        commands: RejectLimitsRunner(
+          root: propertyList([
+            "DeviceIdentifier": "disk5s1",
+            "Internal": false,
+          ]),
+          power: Data("Now drawing from 'AC Power'\n".utf8)
+        ),
+        operatingSystem: FixtureOperatingSystemVersionReader()
+      )
+
+      let result = try inspector.inspect()
+
+      XCTAssertEqual(result.identity.deviceIdentifier, "apple,j773g")
+      XCTAssertFalse(result.storage.isInternal)
+      XCTAssertEqual(
+        result.eligibility,
+        .blocked(reason: "Start this installer from macOS on your Mac’s internal storage.")
+      )
+    }
+
     func testUnsafeContainerIdentifierStopsBeforeLimitsQuery() {
       let commands = FixtureReadOnlyCommandRunner(
         root: propertyList([
