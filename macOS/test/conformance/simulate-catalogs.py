@@ -17,6 +17,7 @@ ahead of time, so the matrix can be run "at the pin" for the new list:
 Nothing is published or uploaded, and the app trust root is not touched.
 
     simulate-catalogs.py --cache DIR --output DIR [--add apple,jXXX ...]
+                         [--distributions fedora arch nixos debian ubuntu omarchy]
     conformance.py ... --catalogs DIR --trust-root DIR/trust-root.ed25519.pub
 """
 import argparse
@@ -45,6 +46,8 @@ def main():
     parser.add_argument('--cache', required=True)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--add', nargs='*', default=[], help='device identifiers to enable in every catalog')
+    parser.add_argument('--distributions', nargs='+', choices=tuple(conformance.ALL_DISTROS),
+                        default=tuple(conformance.DISTROS))
     args = parser.parse_args()
     Path(args.cache).mkdir(parents=True, exist_ok=True)
     out = args.output
@@ -56,8 +59,8 @@ def main():
                          capture_output=True, check=True).stdout
     (out / 'trust-root.ed25519.pub').write_bytes(der[-32:])
     qualified = distribution_payload.qualified_machines(supported_models.load()[0])
-    for distro in conformance.DISTROS:
-        for desktop in conformance.DESKTOPS:
+    for distro in dict.fromkeys(args.distributions):
+        for desktop in conformance.DESKTOPS_BY_DISTRO[distro]:
             profile = '%s-%s' % (distro, desktop)
             catalog, verified = conformance.load_catalog(args.catalogs, profile, args.cache)
             if not verified:
