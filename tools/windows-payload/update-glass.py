@@ -211,6 +211,7 @@ def emit_updater_bundle(
             "generation": resolved["generation"],
             "form_factor": resolved["form_factor"],
             "mu_target": resolved["mu_target"],
+            "aliases": list(resolved.get("aliases", [])),
             "traits": resolved["traits"],
             "live_only": live_only,
             "reboot_required_by_bundle": boot_count > 0 or firmware_info is not None,
@@ -434,6 +435,7 @@ def emit_updater_bundle(
             "generation": resolved["generation"],
             "form_factor": resolved["form_factor"],
             "mu_target": resolved["mu_target"],
+            "aliases": list(resolved.get("aliases", [])),
             "traits": resolved["traits"],
             "live_only": live_only,
             "reboot_required_by_bundle": boot_count > 0 or manifest_firmware is not None,
@@ -609,6 +611,9 @@ def _verify_bundle_dir(
         expected_devs = {manifest["sku"]}
         if manifest.get("mu_target"):
             expected_devs.add(manifest["mu_target"])
+        for alias in manifest.get("aliases", []):
+            if isinstance(alias, str) and alias.strip():
+                expected_devs.add(alias.strip().lower())
         validate_mu_firmware(
             fw_fd,
             manifest_path=fw_mf if fw_mf.is_file() else None,

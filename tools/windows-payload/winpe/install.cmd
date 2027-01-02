@@ -81,12 +81,16 @@ if exist X:\aurora\pep (
   call :step "Adding the CPU frequency PEP driver"
   Dism /English /Image:W:\ /Add-Driver /Driver:X:\aurora\pep /Recurse /ForceUnsigned >> %LOG% 2>&1
   if errorlevel 1 (call :stop "The CPU frequency PEP driver could not be added." & exit /b 1)
-  if exist X:\aurora\pep\AppleCpuFreqPep.sys (
-    copy /y X:\aurora\pep\AppleCpuFreqPep.sys W:\Windows\System32\drivers\ >> %LOG% 2>&1
-  ) else (
-    for /r X:\aurora\pep %%f in (AppleCpuFreqPep.sys) do copy /y "%%f" W:\Windows\System32\drivers\AppleCpuFreqPep.sys >> %LOG% 2>&1
+  rem Primitive INF with PnpLockdown=1 already locks W:\Windows\System32\drivers\AppleCpuFreqPep.sys
+  rem to TrustedInstaller when DISM copies it; only copy manually if DISM did not place the file.
+  if not exist W:\Windows\System32\drivers\AppleCpuFreqPep.sys (
+    if exist X:\aurora\pep\AppleCpuFreqPep.sys (
+      copy /y X:\aurora\pep\AppleCpuFreqPep.sys W:\Windows\System32\drivers\ >> %LOG% 2>&1
+    ) else (
+      for /r X:\aurora\pep %%f in (AppleCpuFreqPep.sys) do copy /y "%%f" W:\Windows\System32\drivers\AppleCpuFreqPep.sys >> %LOG% 2>&1
+    )
+    if errorlevel 1 (call :stop "The CPU frequency PEP driver could not be copied." & exit /b 1)
   )
-  if errorlevel 1 (call :stop "The CPU frequency PEP driver could not be copied." & exit /b 1)
   if not exist W:\Windows\System32\drivers\AppleCpuFreqPep.sys (call :stop "The CPU frequency PEP driver could not be copied." & exit /b 1)
 )
 

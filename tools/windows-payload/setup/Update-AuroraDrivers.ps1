@@ -21,13 +21,21 @@
         restart.
       - AppleCpuFreqPep: invokes Install-AppleCpuFreqPep.ps1 (Primitive INF,
         PnpLockdown=1 + exit 259 safe, migrates legacy overrides).
-      - AicHal: stages into DriverStore for next boot without live restart.
-      - PE-only kernel drivers (e.g. AppleTso): stages verified .sys for next
-        boot.
+      - AicHal: hashes System32\HalExtAppleInterruptController.dll and verifies
+        OSExtensionDatabase\VEN_APPL&DEV_0008\HALExtension; reports
+        already-current when up to date, or fails closed with
+        offline-winpe-required (exit 2) when offline WinPE replacement is
+        needed.
+      - PE-only kernel drivers (e.g. AppleTso): compares SHA-256 against
+        System32\drivers\<name>.sys (reporting already-current without forcing
+        a reboot when identical) and schedules atomic reboot-time replacement
+        via MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)
+        on sharing violation.
 
     Exit codes:
       0    - Verification or live zero-reboot update completed cleanly.
       3010 - Update completed cleanly; reboot required to activate changes.
+      2    - Offline WinPE action required (e.g. CSRT HAL extension update).
       1    - Fail-closed validation or installation error.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -123,6 +131,26 @@ function Assert-NvmeNoClobberInf {
     }
 }
 
+function Register-PendingFileReplacement {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    if (-not ('Aurora.NativeMethods' -as [type])) {
+        Add-Type -Namespace 'Aurora' -Name 'NativeMethods' -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+'@
+    }
+    # MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_DELAY_UNTIL_REBOOT (0x4)
+    $flags = [uint32]0x00000005
+    $ok = [Aurora.NativeMethods]::MoveFileExW($SourcePath, $DestinationPath, $flags)
+    if (-not $ok) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "MoveFileExW failed scheduling reboot-time replacement '$SourcePath' -> '$DestinationPath' (Win32 error $err)"
+    }
+}
+
 Write-Output "Aurora Silicon Windows Driver Updater ($($Manifest.sku) / $($Manifest.soc))"
 
 # 1. Always verify full bundle SHA-256 integrity before touching the OS.
@@ -161,15 +189,34 @@ if (-not $SkipCertImport -and (Test-Path -LiteralPath $certReg -PathType Leaf)) 
     }
 }
 
+$knownNames = @{}
+foreach ($drv in $Manifest.drivers) {
+    $knownNames[([string]$drv.package).ToLowerInvariant()] = $true
+    $knownNames[([string]$drv.profile_id).ToLowerInvariant()] = $true
+}
 $filterSet = @{}
+$unknownDrivers = New-Object System.Collections.Generic.List[string]
 foreach ($d in $Drivers) {
     if (-not [string]::IsNullOrWhiteSpace($d)) {
-        $filterSet[$d.Trim().ToLowerInvariant()] = $true
+        $trimmed = $d.Trim()
+        $key = $trimmed.ToLowerInvariant()
+        if (-not $knownNames.ContainsKey($key)) {
+            [void]$unknownDrivers.Add($trimmed)
+        } else {
+            $filterSet[$key] = $true
+        }
     }
+}
+if ($unknownDrivers.Count -gt 0) {
+    throw "Unknown driver(s) passed via -Drivers not present in bundle manifest ($($Manifest.sku)): $($unknownDrivers -join ', ')"
+}
+if ($Drivers.Count -gt 0 -and $filterSet.Count -eq 0) {
+    throw "No valid driver names supplied via -Drivers."
 }
 
 $results = New-Object System.Collections.Generic.List[object]
 $rebootRequired = $false
+$offlineActionRequired = $false
 
 foreach ($drv in $Manifest.drivers) {
     $pkgName = [string]$drv.package
@@ -244,43 +291,121 @@ foreach ($drv in $Manifest.drivers) {
         $prevCdd = if (Test-Path -LiteralPath $cddKey) { Get-ItemProperty -LiteralPath $cddKey -ErrorAction SilentlyContinue } else { $null }
 
         if ($PSCmdlet.ShouldProcess($infFull, "Stage boot-critical storage driver ($pkgName) with NOCLOBBER guard")) {
-            $out = & pnputil.exe /add-driver $infFull /install 2>&1
-            $rc = $LASTEXITCODE
-            if ($rc -ne 0 -and $rc -ne 259 -and $rc -ne 3010) {
-                throw "pnputil failed for boot storage $pkgName (exit $rc): $($out -join [Environment]::NewLine)"
-            }
-            # Post-flight NOCLOBBER & CriticalDeviceDatabase guard: never permit Start=0 regression.
-            if ($prevStart -eq 0 -and (Test-Path -LiteralPath $svcKey)) {
-                $curStart = [int](Get-ItemProperty -LiteralPath $svcKey -Name 'Start' -ErrorAction Stop).Start
-                if ($curStart -ne 0) {
-                    Set-ItemProperty -Path $svcKey -Name 'Start' -Value 0 -Type DWord
-                    throw "Guard restored $svcName Start=0 after unexpected change to $curStart"
+            $nvmeErr = $null
+            $rc = 0
+            try {
+                $out = & pnputil.exe /add-driver $infFull /install 2>&1
+                $rc = $LASTEXITCODE
+                if ($rc -ne 0 -and $rc -ne 259 -and $rc -ne 3010) {
+                    $nvmeErr = "pnputil failed for boot storage $pkgName (exit $rc): $($out -join [Environment]::NewLine)"
+                }
+            } catch {
+                $nvmeErr = "pnputil threw for boot storage ${pkgName}: $($_.Exception.Message)"
+            } finally {
+                # Unconditional post-flight NOCLOBBER & CriticalDeviceDatabase rollback guard:
+                # always restore both Start=0 and CriticalDeviceDatabase before rethrowing.
+                $guardErrors = New-Object System.Collections.Generic.List[string]
+                if ($prevStart -eq 0) {
+                    if (-not (Test-Path -LiteralPath $svcKey)) {
+                        New-Item -Path $svcKey -Force | Out-Null
+                        New-ItemProperty -Path $svcKey -Name 'Start' -Value 0 -PropertyType DWord -Force | Out-Null
+                        [void]$guardErrors.Add("Guard recreated missing $svcName service key with Start=0")
+                    } else {
+                        $curProps = Get-ItemProperty -LiteralPath $svcKey -ErrorAction SilentlyContinue
+                        $hasStart = ($null -ne $curProps) -and ($curProps.PSObject.Properties.Name -contains 'Start')
+                        $curStart = if ($hasStart) { [int]$curProps.Start } else { $null }
+                        if (-not $hasStart -or $curStart -ne 0) {
+                            New-ItemProperty -Path $svcKey -Name 'Start' -Value 0 -PropertyType DWord -Force | Out-Null
+                            [void]$guardErrors.Add("Guard restored $svcName Start=0 after unexpected change to '$curStart'")
+                        }
+                    }
+                }
+                if ($null -ne $prevCdd) {
+                    $cddRestored = $false
+                    if (-not (Test-Path -LiteralPath $cddKey)) {
+                        New-Item -Path $cddKey -Force | Out-Null
+                        $cddRestored = $true
+                    }
+                    $curCdd = Get-ItemProperty -LiteralPath $cddKey -ErrorAction SilentlyContinue
+                    foreach ($propName in @('Service', 'ClassGUID')) {
+                        if ($prevCdd.PSObject.Properties.Name -contains $propName) {
+                            $wantVal = [string]$prevCdd.$propName
+                            $haveVal = if ($null -ne $curCdd -and ($curCdd.PSObject.Properties.Name -contains $propName)) { [string]$curCdd.$propName } else { $null }
+                            if ($haveVal -ne $wantVal) {
+                                New-ItemProperty -Path $cddKey -Name $propName -Value $wantVal -PropertyType String -Force | Out-Null
+                                $cddRestored = $true
+                            }
+                        }
+                    }
+                    if ($cddRestored) {
+                        [void]$guardErrors.Add("Guard restored CriticalDeviceDatabase entry $cddKey")
+                    }
+                }
+                if ($guardErrors.Count -gt 0) {
+                    $guardMsg = $guardErrors -join '; '
+                    if ($null -ne $nvmeErr) {
+                        $nvmeErr = "$nvmeErr; $guardMsg"
+                    } else {
+                        $nvmeErr = $guardMsg
+                    }
                 }
             }
-            if ($null -ne $prevCdd -and -not (Test-Path -LiteralPath $cddKey)) {
-                New-Item -Path $cddKey -Force | Out-Null
-                if ($prevCdd.PSObject.Properties.Name -contains 'Service') {
-                    New-ItemProperty -Path $cddKey -Name 'Service' -Value $prevCdd.Service -PropertyType String -Force | Out-Null
-                }
-                if ($prevCdd.PSObject.Properties.Name -contains 'ClassGUID') {
-                    New-ItemProperty -Path $cddKey -Name 'ClassGUID' -Value $prevCdd.ClassGUID -PropertyType String -Force | Out-Null
-                }
+            if ($null -ne $nvmeErr) {
+                throw $nvmeErr
             }
             $rebootRequired = $true
             Write-Output "  PASS  $pkgName (boot storage staged with NOCLOBBER Start=$prevStart guard; reboot required)"
             $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'staged-reboot-required'; exit_code = $rc; reboot_required = $true })
         }
     } elseif ($method -eq 'halext-stage-reboot') {
-        $infFull = Join-Path $BundleRoot (([string]$drv.inf) -replace '/', '\')
-        if ($PSCmdlet.ShouldProcess($infFull, "Stage HAL extension ($pkgName) for next boot")) {
-            $out = & pnputil.exe /add-driver $infFull 2>&1
-            $rc = $LASTEXITCODE
-            if ($rc -ne 0 -and $rc -ne 259 -and $rc -ne 3010) {
-                throw "pnputil failed for HAL extension $pkgName (exit $rc): $($out -join [Environment]::NewLine)"
+        $dllEntry = $drv.files | Where-Object { ([string]$_.path).ToLowerInvariant().EndsWith('halextappleinterruptcontroller.dll') } | Select-Object -First 1
+        if ($null -eq $dllEntry) {
+            $dllEntry = $drv.files | Where-Object { ([string]$_.path).ToLowerInvariant().EndsWith('.dll') } | Select-Object -First 1
+        }
+        if ($null -eq $dllEntry) {
+            throw "HAL extension package $pkgName has no .dll binary"
+        }
+        $dstHal = Join-Path (Join-Path $env:SystemRoot 'System32') 'HalExtAppleInterruptController.dll'
+        $osedbKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\OSExtensionDatabase\VEN_APPL&DEV_0008'
+        $expectedHash = ([string]$dllEntry.sha256).ToLowerInvariant()
+        $dllMatches = $false
+        if (Test-Path -LiteralPath $dstHal -PathType Leaf) {
+            $actualHash = (Get-FileHash -LiteralPath $dstHal -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -eq $expectedHash) {
+                $dllMatches = $true
             }
-            $rebootRequired = $true
-            Write-Output "  PASS  $pkgName (HAL extension staged in DriverStore; reboot required)"
-            $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'staged-reboot-required'; exit_code = $rc; reboot_required = $true })
+        }
+        $osedbMatches = $false
+        if (Test-Path -LiteralPath $osedbKey) {
+            $osedbProps = Get-ItemProperty -LiteralPath $osedbKey -ErrorAction SilentlyContinue
+            if ($null -ne $osedbProps -and ($osedbProps.PSObject.Properties.Name -contains 'HALExtension')) {
+                if (([string]$osedbProps.HALExtension).Trim().ToLowerInvariant() -eq 'halextappleinterruptcontroller.dll') {
+                    $osedbMatches = $true
+                }
+            }
+        }
+        if ($dllMatches -and $osedbMatches) {
+            Write-Output "  PASS  $pkgName (already-current: System32 DLL and OSExtensionDatabase verified)"
+            $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'already-current'; exit_code = 0; reboot_required = $false })
+        } else {
+            $reasons = New-Object System.Collections.Generic.List[string]
+            if (-not $dllMatches) {
+                [void]$reasons.Add("System32\HalExtAppleInterruptController.dll missing or differs from bundle")
+            }
+            if (-not $osedbMatches) {
+                [void]$reasons.Add("OSExtensionDatabase\VEN_APPL&DEV_0008\HALExtension missing or mismatched")
+            }
+            $detail = ($reasons -join '; ') + '. Replace offline from WinPE per docs/native-aic-hal-deployment.md (pnputil cannot update CSRT-loaded System32 HAL extensions live).'
+            $offlineActionRequired = $true
+            Write-Output "  ACTION $pkgName (offline-winpe-required: $detail)"
+            $results.Add([ordered]@{
+                package = $pkgName
+                policy = 'reboot-required'
+                status = 'offline-winpe-required'
+                detail = $detail
+                exit_code = 2
+                reboot_required = $true
+            })
         }
     } elseif ($method -eq 'pnputil-stage-reboot') {
         $infFull = Join-Path $BundleRoot (([string]$drv.inf) -replace '/', '\')
@@ -301,6 +426,7 @@ foreach ($drv in $Manifest.drivers) {
         }
         $srcSys = Join-Path $BundleRoot (([string]$sysEntry.path) -replace '/', '\')
         $dstSys = Join-Path (Join-Path $env:SystemRoot 'System32\drivers') (Split-Path -Leaf $srcSys)
+        $pendingSys = "$dstSys.pending"
         if ($PSCmdlet.ShouldProcess($dstSys, "Stage PE-only driver $pkgName")) {
             $needCopy = $true
             if (Test-Path -LiteralPath $dstSys -PathType Leaf) {
@@ -309,12 +435,30 @@ foreach ($drv in $Manifest.drivers) {
                     $needCopy = $false
                 }
             }
-            if ($needCopy) {
-                Copy-Item -LiteralPath $srcSys -Destination $dstSys -Force
+            if (-not $needCopy) {
+                Write-Output "  PASS  $pkgName (already-current)"
+                $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'already-current'; exit_code = 0; reboot_required = $false })
+            } else {
+                $scheduledPending = $false
+                try {
+                    [System.IO.File]::Copy($srcSys, $dstSys, $true)
+                    if (Test-Path -LiteralPath $pendingSys -PathType Leaf) {
+                        Remove-Item -LiteralPath $pendingSys -Force -ErrorAction SilentlyContinue
+                    }
+                } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                    [System.IO.File]::Copy($srcSys, $pendingSys, $true)
+                    Register-PendingFileReplacement -SourcePath $pendingSys -DestinationPath $dstSys
+                    $scheduledPending = $true
+                }
+                $rebootRequired = $true
+                if ($scheduledPending) {
+                    Write-Output "  PASS  $pkgName (kernel-locked binary staged to .pending for atomic reboot replacement via MoveFileExW)"
+                    $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'pending-reboot-replacement'; exit_code = 0; reboot_required = $true })
+                } else {
+                    Write-Output "  PASS  $pkgName (PE-only binary staged; reboot required)"
+                    $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'staged-reboot-required'; exit_code = 0; reboot_required = $true })
+                }
             }
-            $rebootRequired = $true
-            Write-Output "  PASS  $pkgName (PE-only binary staged; reboot required)"
-            $results.Add([ordered]@{ package = $pkgName; policy = 'reboot-required'; status = 'staged-reboot-required'; exit_code = 0; reboot_required = $true })
         }
     } else {
         throw "Unsupported install_method '$method' for $pkgName"
@@ -328,12 +472,17 @@ $receipt = [ordered]@{
     mode = $Mode
     verified_files = $verifiedCount
     reboot_required = $rebootRequired
+    offline_action_required = $offlineActionRequired
     results = $results
 }
 if (-not $WhatIfPreference) {
     $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
 }
 
+if ($offlineActionRequired) {
+    Write-Output "Update requires offline WinPE action (see offline-winpe-required entries in receipt). Receipt: $ReceiptPath"
+    exit 2
+}
 if ($rebootRequired) {
     Write-Output "Update complete. REBOOT REQUIRED to activate boot-critical driver changes. Receipt: $ReceiptPath"
     exit 3010

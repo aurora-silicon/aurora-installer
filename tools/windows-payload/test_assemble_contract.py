@@ -805,10 +805,15 @@ class ScriptContractTests(unittest.TestCase):
         self.assertRegex(text, r"HALExtension\s+REG_SZ\s+HalExtAppleInterruptController\.dll")
         self.assertIn('call :stop "The HAL extension', text)
 
-        # Optional X:\aurora\pep offline DISM + System32\drivers copy + boot-start Services\AppleCpuFreqPep.
+        # Optional X:\aurora\pep offline DISM + guarded System32\drivers copy + boot-start Services\AppleCpuFreqPep.
         self.assertIn(r"if exist X:\aurora\pep", text)
         self.assertIn(r"/Add-Driver /Driver:X:\aurora\pep /Recurse /ForceUnsigned", text)
         self.assertIn(r"AppleCpuFreqPep.sys", text)
+        # Guard copy behind `if not exist` so PnpLockdown=1 from DISM never hits Access Denied.
+        pep_block = text[text.index(r"if exist X:\aurora\pep"):text.index("reg load HKLM\\NEWSYS")]
+        guard_pos = pep_block.index(r"if not exist W:\Windows\System32\drivers\AppleCpuFreqPep.sys (")
+        copy_pos = pep_block.index(r"copy /y X:\aurora\pep\AppleCpuFreqPep.sys")
+        self.assertLess(guard_pos, copy_pos)
         self.assertIn(r"HKLM\NEWSYS\%CS%\Services\AppleCpuFreqPep", text)
         self.assertIn("Group REG_SZ Base", text)
         self.assertIn("Start REG_DWORD 0", text)
@@ -863,6 +868,37 @@ class ScriptContractTests(unittest.TestCase):
         self.assertIn("exit 3010", ps1)
         # Verify integrity check runs before any pnputil / driver install.
         self.assertLess(ps1.index("Assert-BundleIntegrity -ManifestObj"), ps1.index("pnputil.exe"))
+
+        # Review fix #2: AicHal verifies System32 DLL SHA-256 + OSExtensionDatabase and never silently PASSes stale HALs.
+        hal_block = ps1[ps1.index("elseif ($method -eq 'halext-stage-reboot')"):ps1.index("elseif ($method -eq 'pnputil-stage-reboot')")]
+        self.assertIn(r"OSExtensionDatabase\VEN_APPL&DEV_0008", hal_block)
+        self.assertIn("HalExtAppleInterruptController.dll", hal_block)
+        self.assertIn("already-current", hal_block)
+        self.assertIn("offline-winpe-required", hal_block)
+        self.assertIn("native-aic-hal-deployment.md", hal_block)
+        self.assertNotIn("pnputil.exe", hal_block)
+        self.assertIn("exit 2", ps1)
+
+        # Review fix #3: PE-only AppleTso.sys uses MoveFileExW delayed replacement on sharing violation and skips reboot when already-current.
+        pe_block = ps1[ps1.index("elseif ($method -eq 'pe-only-stage-reboot')"):ps1.index("Unsupported install_method")]
+        self.assertIn("Register-PendingFileReplacement", pe_block)
+        self.assertIn("already-current", pe_block)
+        self.assertIn("pending-reboot-replacement", pe_block)
+        self.assertIn("[System.IO.File]::Copy", pe_block)
+        self.assertIn("MoveFileExW", ps1)
+        self.assertIn("0x00000005", ps1)
+
+        # Review fix #4: AppleNvme wraps pnputil in try/finally restoring both Start=0 (safely) and CriticalDeviceDatabase before rethrowing.
+        nvme_block = ps1[ps1.index("elseif ($method -eq 'pnputil-stage-boot-storage')"):ps1.index("elseif ($method -eq 'halext-stage-reboot')")]
+        self.assertIn("try {", nvme_block)
+        self.assertIn("finally {", nvme_block)
+        self.assertNotIn("-ErrorAction Stop", nvme_block)
+        self.assertIn("Guard restored CriticalDeviceDatabase", nvme_block)
+        self.assertIn("if ($null -ne $nvmeErr)", nvme_block)
+
+        # Review fix #6: -Drivers filter fails closed on unknown driver names.
+        self.assertIn("$unknownDrivers", ps1)
+        self.assertIn("Unknown driver(s) passed via -Drivers", ps1)
 
 
 class StageGlassAndUpdaterE2ETests(unittest.TestCase):
@@ -1308,6 +1344,57 @@ class StageGlassAndUpdaterE2ETests(unittest.TestCase):
             self.assertFalse(by_pkg["AppleUsb4"]["boot_critical"])
             self.assertFalse(by_pkg["AppleUsb4Net"]["boot_critical"])
             self.assertFalse(by_pkg["AppleSmcGpio"]["boot_critical"])
+
+    def test_updater_verify_accepts_sku_alias_mu_firmware_manifest(self) -> None:
+        """Review fix #5: manifest.json preserves aliases so --verify accepts e.g. j873g -> j873 Mu manifests."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = SyntheticWorkspace(root / "ws")
+            certs_dir = root / "certs"
+            certs_dir.mkdir()
+            for src in (ws.root_cert, ws.inter_cert, ws.pub_cert, ws.hal_cert):
+                (certs_dir / src.name).write_bytes(src.read_bytes())
+
+            # j873g has mu_target=null and aliases=["j873", "macmini-m6"], while Mu names the device "j873".
+            (ws.firmware.parent / "manifest.json").write_text(
+                json.dumps(
+                    make_mu_manifest(
+                        ws.firmware,
+                        device="j873",
+                        fd_name="J873MACMINI2026_EFI.fd",
+                        gpu_local_pool=False,
+                    ),
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            plan = self._run_dry("j873g")
+            drivers_root = root / "signed-drivers"
+            populate_signed_drivers_for_plan(drivers_root, plan)
+
+            out_dir = root / "out"
+            res = run_cmd(
+                [
+                    sys.executable,
+                    str(UPDATE_GLASS),
+                    "--sku", "j873g",
+                    "--glass-root", str(GLASS_ROOT),
+                    "--drivers-root", str(drivers_root),
+                    "--certs-dir", str(certs_dir),
+                    "--firmware", str(ws.firmware),
+                    "--output", str(out_dir),
+                    "--json",
+                ]
+            )
+            self.assertEqual(res.returncode, 0, f"update-glass j873g failed:\n{res.stderr}")
+            manifest = json.loads(res.stdout)["manifest"]
+            self.assertIn("j873", manifest["aliases"])
+
+            for target in (out_dir / "aurora-updater-j873g", out_dir / "aurora-updater-j873g.zip"):
+                vres = run_cmd([sys.executable, str(UPDATE_GLASS), "--verify", str(target), "--json"])
+                self.assertEqual(vres.returncode, 0, f"verify failed for {target}:\n{vres.stderr}")
+                self.assertTrue(json.loads(vres.stdout)["ok"])
 
 
 if __name__ == "__main__":
