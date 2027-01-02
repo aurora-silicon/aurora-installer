@@ -39,8 +39,7 @@ import Foundation
       ("unknown", "unused"), ("allowCustomBootArguments", 1),
       ("allowCustomBootArguments", "true"), ("secureBootKeys", "mine"),
       ("secureBootKeys", true), ("secureBootKeys", "Aurora"), ("secureBootLabKey", "true"),
-      ("secureBootLabKey", 1), ("measuredBoot", "on"), ("measuredBoot", 1),
-      ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
+      ("secureBootLabKey", 1), ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
       ("installBootMode", ""), ("installBootMode", "single_boot"), ("installBootMode", NSNull()),
     ] as [(String, Any)] {
       var changed = value
@@ -65,14 +64,23 @@ import Foundation
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: chosen))
       precondition(decoded.secureBootKeys == owner)
     }
-    // Measured boot and enforcing are optional booleans; absent is no policy.
-    precondition(config.measuredBoot == nil && config.secureBootEnforce == nil)
+    // Enforcing is an optional boolean; absent is no policy. Measured boot is
+    // always on: an earlier build's `measuredBoot` key, false included, is
+    // accepted and changes nothing.
+    precondition(config.secureBootEnforce == nil)
     for on in [false, true] {
       var scoped = value
-      scoped["measuredBoot"] = on
-      scoped["secureBootEnforce"] = !on
+      scoped["secureBootEnforce"] = on
       let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
-      precondition(decoded.measuredBoot == on && decoded.secureBootEnforce == !on)
+      precondition(decoded.secureBootEnforce == on)
+    }
+    let legacyValues: [Any] = [false, true, "off", 0]
+    for legacy in legacyValues {
+      var scoped = value
+      scoped["measuredBoot"] = legacy
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: scoped))
+      precondition(decoded.secureBootEnforce == nil)
+      precondition(StartupSecurityPolicy.configured(enforce: decoded.secureBootEnforce) == nil)
     }
     for allowed in [false, true] {
       var scoped = value

@@ -60,7 +60,7 @@ Setup's Startup Security Keys… choice decides which Ed25519 keys Stage 1 accep
 
 ## Startup security policy
 
-Setup writes `aurora/secboot/policy` on the startup partition when `install-config.json` sets `measuredBoot` or `secureBootEnforce` (both optional booleans): one line `MEASURED_BOOT=on|off` and one line `ENFORCE=on|off`. The setup receipt records the same choice as `measuredBoot` and `secureBootEnforce` (`on` or `off`). Linux's first boot reads the file in every distribution. A missing file means measured boot and enforcing are both off, so a setup that sets neither key removes any earlier file and behaves as before. Measured boot and attestation never stop a Mac from starting. Enforcing is an explicit opt-in that this build refuses before any startup change, because the Stage 1 key block is still written check-only.
+Measured boot and SEP attestation are always on in every installation. They only record and attest, never stop a Mac from starting, and have no setting. Setup writes `aurora/secboot/policy` on the startup partition only when `install-config.json` sets `secureBootEnforce` (an optional boolean): one line, `ENFORCE=on|off`. The setup receipt records the same choice as `secureBootEnforce`. A missing file means enforcing is off, so a setup without the key removes any earlier file. An earlier build's `measuredBoot` key is accepted and ignored. Enforcing is an explicit opt-in that this build refuses before any startup change, because the Stage 1 key block is still written check-only.
 
 ## Updating Stage 1
 
