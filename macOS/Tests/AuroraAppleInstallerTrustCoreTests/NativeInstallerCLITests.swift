@@ -46,7 +46,7 @@
       do {
         _ = try await NativeInstallerCLI.run(arguments: ["bogus"])
         XCTFail("Expected UsageError")
-      } catch is BootablesCLI.UsageError {
+      } catch is NativeInstallerCLI.UsageError {
       }
     }
 
