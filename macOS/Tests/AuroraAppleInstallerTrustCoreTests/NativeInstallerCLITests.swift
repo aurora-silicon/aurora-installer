@@ -634,9 +634,9 @@
       await assertBootablesUsageError(["--catalog", "http://bootables.org/v1/catalog.json"])
       await assertBootablesUsageError(["--catalog", "ftp://bootables.org/v1/catalog.json"])
       await assertBootablesUsageError(["--catalog", "https://example.com/v1/catalog.json"])
-      await assertBootablesUsageError([
-        "--catalog", "https://bootables.org/v1/catalog.json", "--arch", "arm64",
-      ])
+      await assertBootablesError(
+        .catalogPinRequired,
+        ["--catalog", "https://bootables.org/v1/catalog.json", "--arch", "arm64"])
 
       let auroraData = try await BootablesCLI.run(arguments: [
         "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
