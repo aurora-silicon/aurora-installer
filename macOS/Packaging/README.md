@@ -34,6 +34,14 @@ The helper and application use reciprocal code-signing requirements. The helper
 also authenticates each XPC client before accepting a request. A release
 descriptor whose helper identity does not match the compiled product is rejected.
 
+### Power button guides
+
+`GuideImages/` holds recompressed copies of the three power button guides in `Design/Assets`. `build-app.sh` installs these copies, because the best lossless compression is too slow to repeat in every build. They contain the same pixels as the originals, without the C2PA manifest, which covers only the original bytes. `scripts/tests/test_guide_images.py` compares every pixel. After changing an original, recreate its copy with oxipng 10.2.1:
+
+```sh
+oxipng -o max --strip all --out Packaging/GuideImages/NAME.png Design/Assets/NAME.png
+```
+
 ## Build
 
 The checked-in `Release/` directory alone produces a bundle for structural checks. Its missing distribution profiles leave every release channel disabled. An ad-hoc app also needs the developer package to install its privileged helper before it can install a system or update the bootloader.

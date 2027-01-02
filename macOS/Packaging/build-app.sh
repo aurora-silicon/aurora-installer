@@ -385,13 +385,12 @@ if [[ -d "$package_directory/Resources/OmarchyI18n" ]]; then
 fi
 # OmarchyResources.subdirectory: Contents/Resources/Flavours/Omarchy/.
 /usr/bin/ditto "$omarchy_flavour_resources" "$resources/Flavours/Omarchy"
-# Losslessly compress the guides for the 32 MiB download. The C2PA manifests
-# cover the original bytes in Design/Assets. Install from staging so APFS
-# doesn't count pngcrush's excess allocation against the download limit.
+# Install the recompressed guides, which hold the same pixels as the originals
+# in Design/Assets (see Packaging/README.md). The C2PA manifests cover the
+# original bytes, so only the originals carry them.
 for guide in MacBookPowerButton MacBookProPowerButton MacDesktopPowerButton; do
-  xcrun pngcrush -q -rem caBX -m 1 -f 5 -l 9 -z 1 \
-    "$package_directory/Design/Assets/$guide.png" "$assembly_root/$guide.png"
-  install -m 0444 "$assembly_root/$guide.png" "$resources/$guide.png"
+  install -m 0444 "$package_directory/Packaging/GuideImages/$guide.png" \
+    "$resources/$guide.png"
 done
 mkdir -p "$resources/RecoveryTemplate"
 /usr/bin/ditto "$recovery_template" "$resources/RecoveryTemplate/Aurora Installer.app"
