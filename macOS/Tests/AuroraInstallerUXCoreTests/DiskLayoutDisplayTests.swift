@@ -409,11 +409,38 @@
       XCTAssertEqual(target.anchorUUID, "uuid-\(aurora)")
       XCTAssertEqual(target.freedBytes, 208 * gb)
       XCTAssertEqual(
-        EraseSheetText.leaves(target.freedBytes),
+        EraseSheetText.leaves(afterErasing: aurora, in: layout),
         "Leaves 208 GB free to install into. The macOS you’re running isn’t resized, and its files stay as they are."
       )
       // macOS has no after view: Erase never applies to it.
       XCTAssertNil(layout.afterErasing("disk0s2"))
+    }
+
+    func testEraseWarnsWhenBootPartitionsSeparateTheSpaceFromMacOS() {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 180 * gb)
+      disk.add(.linux, "Aurora", 8 * gb, members: 3)
+      disk.add(.free, "Free", 2 * gb)
+      let root = disk.add(.linux, "Linux", 60 * gb, hasStartupVolume: false)
+      let layout = disk.display()
+      XCTAssertEqual(layout.freeBytesAfterErasing(root), 62 * gb)
+      XCTAssertEqual(
+        EraseSheetText.leaves(afterErasing: root, in: layout),
+        "Leaves 62 GB free. This space won’t be directly after Macintosh HD, so that volume can’t grow into it."
+      )
+    }
+
+    func testSpaceAfterAnotherMacOSIsNotAfterTheRunningOne() {
+      var disk = LayoutFixture()
+      let active = disk.add(.macOS, "Macintosh HD", 180 * gb)
+      disk.add(.macOS, "Test OS", 80 * gb)
+      let data = disk.add(.other, "Data", 40 * gb)
+      let layout = disk.display()
+      XCTAssertNil(EraseSheetText.leaves(afterErasing: active, in: layout))
+      XCTAssertEqual(
+        EraseSheetText.leaves(afterErasing: data, in: layout),
+        "Leaves 40 GB free. This space won’t be directly after Macintosh HD, so that volume can’t grow into it."
+      )
     }
 
     func testEraseIsOfferedForEveryPartitionTheRuleAdmitsAndExplainsTheRest() {

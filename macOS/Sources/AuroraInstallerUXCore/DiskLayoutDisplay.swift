@@ -329,7 +329,14 @@
 
     /// The free extent Erase leaves for this row, joined with its neighbours.
     public func freeBytesAfterErasing(_ rowID: String) -> UInt64? {
-      afterErasing(rowID)?.first { $0.id == "erased:\(rowID)" }?.bytes
+      gapAfterErasing(rowID)?.bytes
+    }
+
+    fileprivate func gapAfterErasing(_ rowID: String) -> (bytes: UInt64, previousID: String?)? {
+      guard let after = afterErasing(rowID),
+        let gap = after.firstIndex(where: { $0.id == "erased:\(rowID)" })
+      else { return nil }
+      return (after[gap].bytes, after[..<gap].last?.id)
     }
 
     public func freeBytes(of rowID: String) -> UInt64? {
@@ -576,8 +583,19 @@
         ? "Removes this partition (\(size))." : "Removes its \(count) partitions (\(size))."
     }
 
-    public static func leaves(_ freedBytes: UInt64) -> String {
-      "Leaves \(PlainLanguage.bytes(freedBytes)) free to install into. The macOS you’re running isn’t resized, and its files stay as they are."
+    public static func leaves(afterErasing rowID: String, in layout: DiskLayoutDisplay) -> String? {
+      guard let gap = layout.gapAfterErasing(rowID) else { return nil }
+      let size = PlainLanguage.bytes(gap.bytes)
+      // Only the running macOS has no Erase action. An existing free
+      // extent beside the row has already joined the gap in this preview.
+      if let running = layout.macOSRows.first(where: { $0.erase == nil }),
+        gap.previousID != running.id
+      {
+        return
+          "Leaves \(size) free. This space won’t be directly after \(running.name), so that volume can’t grow into it."
+      }
+      return
+        "Leaves \(size) free to install into. The macOS you’re running isn’t resized, and its files stay as they are."
     }
   }
 #endif
