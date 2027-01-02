@@ -32,6 +32,7 @@
         credits.contains(
           "Debian is a registered trademark owned by Software in the Public Interest, Inc."))
       XCTAssertTrue(credits.contains("Ubuntu is a registered trademark of Canonical Ltd."))
+      XCTAssertTrue(credits.contains("Gentoo is a trademark of the Gentoo Foundation, Inc."))
       XCTAssertTrue(credits.contains("not provided, supported or endorsed"))
     }
 
@@ -82,6 +83,7 @@
           "arch.png", "arch@2x.png", "arch-dark.png", "arch-dark@2x.png",
           "nixos.png", "nixos@2x.png", "debian.png", "debian@2x.png",
           "ubuntu.png", "ubuntu@2x.png", "ubuntu-dark.png", "ubuntu-dark@2x.png",
+          "gentoo.png", "gentoo@2x.png",
         ])
       let manifest = try Self.brandManifest()
       for file in files {
@@ -118,6 +120,7 @@
       XCTAssertTrue(credits.contains("NixOS Logo\u{201D} by Simon Frankau"))
       XCTAssertTrue(credits.contains("from github.com/NixOS/branding, CC BY 4.0"))
       XCTAssertTrue(credits.contains("Debian Open Use Logo, Copyright (c) 1999 Software in the"))
+      XCTAssertTrue(credits.contains("Gentoo Foundation and Lennart Andre Rolland, CC BY-SA 2.5"))
     }
 
     private static let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -154,13 +157,14 @@
 
     func testTheChooserNamesUpstreamsOnlyAsTheirTermsAllow() {
       // Fedora's Remix mark follows the brand ("<name> Fedora Remix"); the
-      // chooser names Arch as Asahi Alarm is and Debian and Ubuntu as Aurora
-      // with a factual description; the notices say "based on".
+      // chooser names Arch as Asahi Alarm is and Debian, Ubuntu and Gentoo as
+      // Aurora with a factual description; the notices say "based on".
       XCTAssertEqual(AuroraDistribution.fedora.title, "Aurora Fedora Remix")
       XCTAssertEqual(AuroraDistribution.arch.title, "Aurora Alarm")
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
       XCTAssertEqual(AuroraDistribution.debian.title, "Aurora, based on Debian testing")
       XCTAssertEqual(AuroraDistribution.ubuntu.title, "Aurora, based on Ubuntu 26.04")
+      XCTAssertEqual(AuroraDistribution.gentoo.title, "Aurora, based on Gentoo")
       XCTAssertEqual(
         DistributionRegistry.all.flatMap(\.legacyTitles),
         ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
@@ -175,7 +179,7 @@
       // which the tile's accessibility value, the notice and the masthead use.
       XCTAssertEqual(
         DistributionRegistry.installable.filter { $0.distribution != .omarchy }.map(\.shortTitle),
-        ["Fedora Remix", "Arch Linux ARM", "NixOS", "Debian Testing", "Ubuntu 26.04"])
+        ["Fedora Remix", "Arch Linux ARM", "NixOS", "Debian Testing", "Ubuntu 26.04", "Gentoo"])
       XCTAssertEqual(AuroraDistribution.omarchy.shortTitle, "Omarchy")
       for distribution in DistributionRegistry.all {
         XCTAssertFalse(distribution.shortTitle.contains("Aurora"), distribution.id)

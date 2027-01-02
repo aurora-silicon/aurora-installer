@@ -89,13 +89,16 @@ import sys
 release = Path(sys.argv[1])
 profiles = {distribution + "-" + desktop for distribution in ("fedora", "arch", "nixos")
             for desktop in ("kde", "gnome", "minimal")} | {"omarchy-hyprland"}
-# A developer build with Debian or Ubuntu catalogs carries all of that
+# A developer build with Debian, Ubuntu or Gentoo catalogs carries all of that
 # distribution's profiles too.
-debian = {"debian-" + desktop for desktop in ("kde", "gnome", "minimal")}
-ubuntu = {"ubuntu-" + desktop for desktop in ("gnome", "minimal")}
+optional = [{"debian-" + desktop for desktop in ("kde", "gnome", "minimal")},
+            {"ubuntu-" + desktop for desktop in ("gnome", "minimal")},
+            {"gentoo-" + desktop for desktop in ("kde", "gnome", "minimal")}]
 found = {path.name for path in (release / "Profiles").iterdir()}
-assert found in (profiles, profiles | debian, profiles | ubuntu, profiles | debian | ubuntu), sorted(found)
-profiles = found
+for group in optional:
+    if found & group:
+        profiles |= group
+assert found == profiles, sorted(found ^ profiles)
 for path in [release, *release.rglob("*")]:
     mode = path.stat().st_mode
     assert mode & 0o004, (path, "not readable by the installed desktop user")

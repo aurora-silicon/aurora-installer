@@ -171,7 +171,7 @@ jobs:
           import os,shutil,sys
           root=Path(sys.argv[1]);source=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/site/installer/Profiles'
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
-          opt_in={'omarchy-hyprland'} | {f'ubuntu-{s}' for s in ('gnome','minimal')}
+          opt_in={'omarchy-hyprland'} | {f'ubuntu-{s}' for s in ('gnome','minimal')} | {f'gentoo-{s}' for s in ('kde','gnome','minimal')}
           assert expected <= {p.name for p in source.iterdir()} <= expected | opt_in
           # Only the Omarchy flavour carries Omarchy, with the same checks as
           # every other profile. The Aurora Installer links to Omarchy's own

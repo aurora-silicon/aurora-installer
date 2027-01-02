@@ -8,7 +8,7 @@ against their recorded SHA-256; nothing else is fetched or drawn.
 
 Usage: render-distribution-volume-icons.py SOURCES_DIR [OUTPUT_DIR]
 
-SOURCES_DIR holds fedora-remix.svg, arch.svg, debian.svg and nixos.svg as
+SOURCES_DIR holds fedora-remix.svg, arch.svg, debian.svg, nixos.svg and gentoo.svg as
 downloaded from the manifest's source URLs. Ubuntu's is our own drawing, in
 Packaging/DistributionIcons. OUTPUT_DIR defaults to
 Packaging/DistributionIcons. Needs rsvg-convert and Pillow.
@@ -42,6 +42,7 @@ SOURCES = {
     'nixos': ('nixos.svg', 'DistributionLogos/nixos.png'),
     'omarchy': (None, 'DistributionLogos/omarchy.png'),
     # Our own artwork, kept beside the icons; not downloaded.
+    'gentoo': ('gentoo.svg', 'DistributionLogos/gentoo.png'),
     'ubuntu': (ROOT / 'Packaging/DistributionIcons/ubuntu.svg', 'DistributionLogos/ubuntu.png'),
 }
 

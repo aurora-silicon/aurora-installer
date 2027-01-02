@@ -65,6 +65,14 @@
           + "Ubuntu is a registered trademark of Canonical Ltd.",
         legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .everyone),
       Expected(
+        id: "gentoo", title: "Aurora, based on Gentoo", shortTitle: "Gentoo",
+        desktops: ["kde", "gnome", "minimal"], defaultDesktop: "kde",
+        notice:
+          "Aurora, based on Gentoo, is not provided or endorsed by the Gentoo project. "
+          + "Official Gentoo is available at [gentoo.org](https://www.gentoo.org/). "
+          + "Gentoo is a trademark of the Gentoo Foundation, Inc.",
+        legacyTitles: [], layouts: ["gentoo-btrfs-v1": "btrfs"], availability: .developerOnly),
+      Expected(
         id: "omarchy", title: "Omarchy Aurora", shortTitle: "Omarchy",
         desktops: ["hyprland"], defaultDesktop: "hyprland",
         notice:
@@ -128,11 +136,11 @@
     func testPersistedIdsAndProfileIdsAreUnchanged() throws {
       XCTAssertEqual(
         AuroraDistribution.allCases.map(\.rawValue),
-        ["fedora", "arch", "nixos", "debian", "ubuntu", "omarchy"])
+        ["fedora", "arch", "nixos", "debian", "ubuntu", "gentoo", "omarchy"])
       let optedIn = Self.omarchyAvailability == .everyone
       XCTAssertEqual(
         AuroraDistribution.installable,
-        [.fedora, .arch, .nixos, .debian, .ubuntu] + (optedIn ? [.omarchy] : []))
+        [.fedora, .arch, .nixos, .debian, .ubuntu, .gentoo] + (optedIn ? [.omarchy] : []))
       let encoder = JSONEncoder()
       encoder.outputFormatting = .sortedKeys
       let selection = AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)
@@ -167,7 +175,7 @@
         DistributionRegistry.all.map(\.startupName),
         [
           "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
-          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Gentoo", "Aurora Omarchy",
         ])
       for entry in DistributionRegistry.all {
         // A payload that names the entry by its full name gets the startup name.
@@ -187,9 +195,10 @@
       let titles: Set<String> = [
         "Aurora Fedora Remix", "Aurora Alarm", "Aurora NixOS", "Omarchy Aurora",
         "Aurora, based on Debian testing", "Aurora, based on Ubuntu 26.04",
-        "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
+        "Aurora, based on Gentoo", "Fedora Aurora Remix", "Aurora ALARM", "Omarchy",
         // Startup volume names.
-        "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+        "Aurora Arch Linux ARM", "Aurora Debian Testing", "Aurora Ubuntu 26.04",
+        "Aurora Gentoo", "Aurora Omarchy",
       ]
       XCTAssertEqual(NativeKnownInstallations.recognizedTitles, titles)
       // InstallConfESPLocator adds "EFI - OMARC" itself; "Omarchy" maps to it.
@@ -209,7 +218,7 @@
         "fedora-btrfs-v1": ("fedora", "btrfs"), "alarm-ext4-v1": ("arch", "ext4"),
         "alarm-btrfs-v1": ("arch", "btrfs"), "nixos-ext4-v1": ("nixos", "ext4"),
         "nixos-btrfs-v1": ("nixos", "btrfs"), "debian-btrfs-v1": ("debian", "btrfs"),
-        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"),
+        "ubuntu-btrfs-v1": ("ubuntu", "btrfs"), "gentoo-btrfs-v1": ("gentoo", "btrfs"),
       ]
       let kinds = Set(DistributionRegistry.all.flatMap { $0.payloadLayouts.map(\.kind) })
       XCTAssertEqual(kinds, Set(table.keys))
@@ -242,7 +251,7 @@
         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
         [
           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
-          "debian": "debian", "ubuntu": "ubuntu",
+          "debian": "debian", "ubuntu": "ubuntu", "gentoo": "gentoo",
         ])
     }
 

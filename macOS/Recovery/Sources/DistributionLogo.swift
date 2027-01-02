@@ -5,7 +5,7 @@ enum DistributionLogo {
     // Omarchy goes before Arch: its name contains "arch".
     let marks = [
       ("omarchy", "omarchy"), ("fedora", "fedora"), ("arch", "arch"), ("alarm", "arch"),
-      ("nix", "nixos"), ("debian", "debian"), ("ubuntu", "ubuntu"),
+      ("nix", "nixos"), ("debian", "debian"), ("ubuntu", "ubuntu"), ("gentoo", "gentoo"),
     ]
     return marks.first { lower.contains($0.0) }?.1
   }

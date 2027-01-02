@@ -212,6 +212,26 @@
     "transformation": "Rendered with rsvg-convert 2.62.3 at 128x128.",
     "sha256": "51f5504411b06929cf73691cb2c6577c834d22c8d0663fbfe8326746ae231fb6"
   },
+  "DistributionLogos/gentoo.png": {
+    "source": "https://www.gentoo.org/assets/img/logo/gentoo-signet.svg",
+    "source_sha256": "a6ee658fe701dc7efa42fc88644b02a9d188db49aded0784c4db1940583362f8",
+    "attribution": "Gentoo logo, vector version, copyright Gentoo Foundation and Lennart Andre Rolland",
+    "license": "https://creativecommons.org/licenses/by-sa/2.5/",
+    "license_basis": "https://www.gentoo.org/inside-gentoo/artwork/gentoo-logo.html (vector versions CC BY-SA 2.5); trademark use per https://www.gentoo.org/inside-gentoo/foundation/name-logo-guidelines.html, \"Service identification\"",
+    "condition": "Only to identify a Gentoo-based product, without implying that it is official or endorsed, with a link to https://www.gentoo.org/ where possible. No recolouring or distortion. Rendered versions stay CC BY-SA 2.5.",
+    "transformation": "Rendered with rsvg-convert 2.62.3: scaled to 64x64; no other change.",
+    "sha256": "2acd8c8829d8378868bf127d70d586b971f4c0a91397c2403ddc24c9d7a74cc2"
+  },
+  "DistributionLogos/gentoo@2x.png": {
+    "source": "https://www.gentoo.org/assets/img/logo/gentoo-signet.svg",
+    "source_sha256": "a6ee658fe701dc7efa42fc88644b02a9d188db49aded0784c4db1940583362f8",
+    "attribution": "Gentoo logo, vector version, copyright Gentoo Foundation and Lennart Andre Rolland",
+    "license": "https://creativecommons.org/licenses/by-sa/2.5/",
+    "license_basis": "https://www.gentoo.org/inside-gentoo/artwork/gentoo-logo.html (vector versions CC BY-SA 2.5); trademark use per https://www.gentoo.org/inside-gentoo/foundation/name-logo-guidelines.html, \"Service identification\"",
+    "condition": "Only to identify a Gentoo-based product, without implying that it is official or endorsed, with a link to https://www.gentoo.org/ where possible. No recolouring or distortion. Rendered versions stay CC BY-SA 2.5.",
+    "transformation": "Rendered with rsvg-convert 2.62.3: scaled to 128x128; no other change.",
+    "sha256": "a26c4fa149f52c8e7584391ee39dbb3a0193c5e39e622487b8ffa99d24306622"
+  },
   "DistributionLogos: not used": {
     "steamos": "No Valve or SteamOS marks until Valve allows them; text only (Ryan, 2026-12-01).",
     "canonical": "No Circle of Friends or Ubuntu wordmark until Canonical permits it in writing; our own U tile meanwhile (Ryan, 2026-12-21)."

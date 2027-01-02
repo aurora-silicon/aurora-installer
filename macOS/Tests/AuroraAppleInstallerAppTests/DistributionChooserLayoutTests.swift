@@ -1,6 +1,7 @@
 #if os(macOS)
   import AppKit
   import AuroraAppleInstallerTrustCore
+  import AuroraInstallerUXCore
   import SwiftUI
   import XCTest
   @testable import AuroraAppleInstallerApp
@@ -143,7 +144,7 @@
     /// Omarchy's tile is one of the grid's, with the same size, and its name
     /// and note stay inside it.
     func testTheLinkTileSitsInTheGrid() throws {
-      let list = DistributionRegistry.all
+      let list = DeveloperMode.distributions(isOn: false)
       let listed = AuroraWelcomeView.listDistributions(list, in: .aurora)
       XCTAssertEqual(listed.map(\.id), ["fedora", "arch", "nixos", "debian", "ubuntu"])
       for size in Self.sizes {

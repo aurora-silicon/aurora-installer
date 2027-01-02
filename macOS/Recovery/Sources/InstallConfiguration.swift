@@ -98,6 +98,7 @@ struct InstallConfiguration: Decodable {
     let startupNames = [
       "Aurora, based on Debian testing": "Aurora Debian Testing",
       "Aurora, based on Ubuntu 26.04": "Aurora Ubuntu 26.04",
+      "Aurora, based on Gentoo": "Aurora Gentoo",
     ]
     return startupNames[name] ?? name
   }

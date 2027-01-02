@@ -191,15 +191,18 @@
         for size in Self.sizes {
           let mustFitWithoutScroll = size.height >= 680
           for dark in [false, true] {
-            // 1. Welcome / Chooser
-            audit(
-              "welcome", size: size, flavour: flavour, dark: dark,
-              requireNoScrollOverflow: mustFitWithoutScroll
-            ) {
-              AuroraWelcomeView(
-                selection: .constant(selection), device: .simulation, channel: .testing,
-                distributions: flavour.offered(from: DistributionRegistry.installable),
-                onContinue: {})
+            // 1. Welcome / Chooser, as everyone sees it and in Developer mode. The
+            // longer list may take a second row of tiles, and then the page scrolls.
+            for dev in [false, true] {
+              audit(
+                dev ? "welcome-dev" : "welcome", size: size, flavour: flavour, dark: dark,
+                requireNoScrollOverflow: mustFitWithoutScroll && !dev
+              ) {
+                AuroraWelcomeView(
+                  selection: .constant(selection), device: .simulation, channel: .testing,
+                  distributions: flavour.offered(from: DeveloperMode.distributions(isOn: dev)),
+                  onContinue: {})
+              }
             }
 
             // 2. Space (macOS resize, other-container resize, and fixed free-space)

@@ -147,6 +147,27 @@
         "ubuntu"
       ],
       "reason": "Identifies the installed distribution in Startup Options until Canonical permits its own logo (Ryan, 2026-12-21)."
+    },
+    "gentoo": {
+      "source": "https://www.gentoo.org/assets/img/logo/gentoo-signet.svg",
+      "brand_manifest_entry": "DistributionLogos/gentoo.png",
+      "source_sha256": "a6ee658fe701dc7efa42fc88644b02a9d188db49aded0784c4db1940583362f8",
+      "transformation": "Gentoo signet, as gentoo.png. Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "d2cadf22a71efb8730bfc8340c4f58ee870ca0069152bb74b20051b3356d4501",
+      "bytes": 297674,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "used_by": [
+        "gentoo"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as for the other distributions."
     }
   },
   "reproduction": "aurora: for each recorded size, render the source with rsvg-convert -w SIZE -h SIZE SOURCE. Every other icon: python3 scripts/render-distribution-volume-icons.py SOURCES_DIR, with SOURCES_DIR holding the recorded sources (checked against source_sha256). Each ICNS holds PNG records icp4,icp5,icp6,ic07,ic08,ic09,ic10 (up to the largest recorded size) with big-endian 32-bit record and file lengths. No background is added."

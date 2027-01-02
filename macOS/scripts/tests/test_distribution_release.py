@@ -18,7 +18,8 @@ spec.loader.exec_module(module)
 def delivery_model(profile, run="41"):
     """A model of the published development delivery lineage."""
     repository = {"fedora": "fedora-aurora", "arch": "alarm-aurora", "nixos": "nixos-aurora",
-                  "omarchy": "omarchy-aurora", "debian": "debian-aurora", "ubuntu": "ubuntu-aurora"}[profile.split("-")[0]]
+                  "omarchy": "omarchy-aurora", "debian": "debian-aurora", "ubuntu": "ubuntu-aurora",
+                  "gentoo": "gentoo-aurora"}[profile.split("-")[0]]
     name = f"{profile}-build-{run}.zip"
     return {"status": "enabled", "installationProfile": profile, "evidenceRevision": f"image-build-{run}",
             "payloadArtifact": {"sourceURL": f"https://github.com/aurora-silicon/{repository}/releases/download/"
@@ -296,10 +297,10 @@ class DistributionReleaseTests(unittest.TestCase):
             module.prepare(self.profiles, output, sealed=True)
         self.assertEqual({entry.name for entry in (output / "Profiles").iterdir()}, set(module.PROFILES))
 
-    def test_ubuntu_profiles_are_included_when_present_and_require_both(self):
-        import hashlib, shutil
+    def add_optional_profiles(self, profiles):
+        import hashlib
         fingerprint = "sha256:" + hashlib.sha256(self.public).hexdigest()
-        for profile in module.UBUNTU_PROFILES:
+        for profile in profiles:
             directory = self.profiles / profile
             directory.mkdir(parents=True)
             descriptor = {"schema_version": 3, "default_channel": "testing", "trust_root_fingerprint": fingerprint,
@@ -313,6 +314,10 @@ class DistributionReleaseTests(unittest.TestCase):
             (directory / "catalog.json").write_text(json.dumps({
                 "schemaVersion": 5, "channel": "testing", "sequence": 1, "models": [delivery_model(profile)]}))
             self.sign(directory)
+
+    def test_ubuntu_profiles_are_included_when_present_and_require_both(self):
+        import shutil
+        self.add_optional_profiles(module.UBUNTU_PROFILES)
         output = self.root / "output"
         with patch.object(module, "ROOT", self.root):
             module.prepare(self.profiles, output, sealed=True)
@@ -323,6 +328,21 @@ class DistributionReleaseTests(unittest.TestCase):
         shutil.rmtree(self.profiles / "ubuntu-minimal")
         with patch.object(module, "ROOT", self.root):
             with self.assertRaisesRegex(ValueError, "missing ubuntu-minimal"):
+                module.prepare(self.profiles, output, sealed=True)
+        self.assertFalse(output.exists())
+
+    def test_gentoo_is_included_when_present_and_complete(self):
+        import shutil
+        self.add_optional_profiles(module.GENTOO_PROFILES)
+        output = self.root / "output"
+        with patch.object(module, "ROOT", self.root):
+            module.prepare(self.profiles, output, sealed=True)
+        self.assertEqual({entry.name for entry in (output / "Profiles").iterdir()},
+                         set(module.PROFILES) | set(module.DEBIAN_PROFILES) | set(module.GENTOO_PROFILES))
+        shutil.rmtree(output)
+        shutil.rmtree(self.profiles / "gentoo-minimal")
+        with patch.object(module, "ROOT", self.root):
+            with self.assertRaisesRegex(ValueError, "missing gentoo-minimal"):
                 module.prepare(self.profiles, output, sealed=True)
         self.assertFalse(output.exists())
 

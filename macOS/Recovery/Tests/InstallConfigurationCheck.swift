@@ -164,6 +164,8 @@ import Foundation
     precondition(
       InstallConfiguration.systemDisplayName("Aurora, based on Ubuntu 26.04")
         == "Aurora Ubuntu 26.04")
+    precondition(
+      InstallConfiguration.systemDisplayName("Aurora, based on Gentoo") == "Aurora Gentoo")
     for name in ["Aurora Debian Testing", "Aurora Fedora Remix", "My Linux", "Aurora"] {
       precondition(InstallConfiguration.systemDisplayName(name) == name)
     }
