@@ -417,14 +417,39 @@
     private static func runBootables(_ args: [String]) async throws -> Data {
       let options = try parseOptions(
         args,
-        allowed: ["catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref", "out"]
+        allowed: [
+          "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref", "out",
+        ]
       )
+      let planValue = options["plan"] ?? "0"
+      guard ["0", "1", "false", "true"].contains(planValue) else {
+        throw UsageError("--plan expects 0 or 1")
+      }
+      let wantPlan = planValue == "1" || planValue == "true"
+      let appleSiliconValue = options["apple-silicon"] ?? "1"
+      guard ["0", "1", "false", "true"].contains(appleSiliconValue) else {
+        throw UsageError("--apple-silicon expects 0 or 1")
+      }
+      let requireAppleSilicon = appleSiliconValue == "1" || appleSiliconValue == "true"
+      if wantPlan && (options["id"] ?? "").isEmpty {
+        throw UsageError("--plan 1 requires --id")
+      }
+      if !wantPlan && (options["filesystem"] != nil || options["image-ref"] != nil) {
+        throw UsageError("--filesystem and --image-ref require --plan 1")
+      }
+
       let catalog: BootablesCatalog
       if let source = options["catalog"], !source.isEmpty {
-        if source.hasPrefix("http://") || source.hasPrefix("https://"),
-          let url = URL(string: source)
-        {
+        if source.hasPrefix("http://") || source.hasPrefix("https://") {
+          guard let url = URL(string: source) else {
+            throw UsageError("invalid --catalog URL '\(source)'")
+          }
+          guard url.scheme == "https" else {
+            throw UsageError("--catalog URL must use https")
+          }
           catalog = try await BootablesCatalog.fetch(from: url)
+        } else if source.contains("://") {
+          throw UsageError("--catalog URL must use https")
         } else {
           let data = try Data(contentsOf: URL(fileURLWithPath: source))
           catalog = try BootablesCatalog.decode(from: data)
@@ -433,7 +458,6 @@
         catalog = try await BootablesCatalog.fetch()
       }
 
-      let wantPlan = options["plan"] == "1" || options["plan"] == "true"
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
 
@@ -452,7 +476,6 @@
         }
       } else {
         let arch = options["arch"] ?? "arm64"
-        let requireAppleSilicon = options["apple-silicon"] != "0" && options["apple-silicon"] != "false"
         let filtered = catalog.entries(
           forArchitecture: arch, requireAppleSilicon: requireAppleSilicon)
         outputData = try encoder.encode(filtered) + Data("\n".utf8)

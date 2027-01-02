@@ -150,5 +150,416 @@
         try NativeInstallerCLI.parseBasePackage(
           cpioData: plainArchives.cpio, manifestText: tampered))
     }
+
+    private func bootablesFixture() throws -> URL {
+      let json = #"""
+        {
+          "schemaVersion": 1,
+          "generatedAt": "2027-01-02T00:00:00Z",
+          "entries": [
+            {
+              "id": "aurora-demo",
+              "name": "Aurora Demo",
+              "image": "ghcr.io/tuna-os/aurora-demo",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/aurora-demo:stable",
+              "source": "tuna-os/aurora-demo",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/aurora-demo/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+              "escapeHatch": {
+                "available": true,
+                "imageRef": "ghcr.io/tuna-os/aurora-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "asahi-demo",
+              "name": "Asahi Demo",
+              "image": "ghcr.io/tuna-os/asahi-demo",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/asahi-demo:stable",
+              "source": "tuna-os/asahi-demo",
+              "backend": "ostree",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "asahi"],
+              "signature": {
+                "key": "https://raw.githubusercontent.com/tuna-os/asahi-demo/main/cosign.pub"
+              },
+              "check": {"ok": true, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "generic-arm",
+              "name": "Generic ARM",
+              "image": "ghcr.io/bootcrew/generic-arm",
+              "tag": "latest",
+              "ref": "ghcr.io/bootcrew/generic-arm:latest",
+              "source": "bootcrew/generic-arm",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/bootcrew/generic-arm/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "ohio",
+              "name": "Ohio",
+              "image": "ghcr.io/tuna-os/ohio",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/ohio:stable",
+              "source": "tuna-os/ohio",
+              "backend": "composefs",
+              "architectures": ["amd64"],
+              "keywords": ["tunaos"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/(ohio|bst-image-template)/\\.github/workflows/[^@]+@refs/heads/[a-z]+$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+              "escapeHatch": {
+                "available": true,
+                "imageRef": "ghcr.io/tuna-os/ohio@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              },
+              "hidden": false,
+              "stale": false,
+              "experimental": true
+            },
+            {
+              "id": "ublue-aurora",
+              "name": "Aurora",
+              "image": "ghcr.io/ublue-os/aurora",
+              "tag": "stable",
+              "ref": "ghcr.io/ublue-os/aurora:stable",
+              "source": "ublue-os/aurora",
+              "backend": "ostree",
+              "architectures": ["arm64"],
+              "keywords": ["aurora"],
+              "signature": {
+                "key": "https://raw.githubusercontent.com/ublue-os/aurora/main/cosign.pub"
+              },
+              "check": {"ok": true, "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "hidden-arm",
+              "name": "Hidden ARM",
+              "image": "ghcr.io/tuna-os/hidden-arm",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/hidden-arm:stable",
+              "source": "tuna-os/hidden-arm",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/hidden-arm/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+              "hidden": true,
+              "stale": false
+            },
+            {
+              "id": "stale-arm",
+              "name": "Stale ARM",
+              "image": "ghcr.io/tuna-os/stale-arm",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/stale-arm:stable",
+              "source": "tuna-os/stale-arm",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/stale-arm/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+              "hidden": false,
+              "stale": true
+            },
+            {
+              "id": "failed-check",
+              "name": "Failed Check",
+              "image": "ghcr.io/tuna-os/failed-check",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/failed-check:stable",
+              "source": "tuna-os/failed-check",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/failed-check/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": false, "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "bad-digest",
+              "name": "Bad Digest",
+              "image": "ghcr.io/tuna-os/bad-digest",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/bad-digest:stable",
+              "source": "tuna-os/bad-digest",
+              "backend": "composefs",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/bad-digest/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:nothex"},
+              "hidden": false,
+              "stale": false
+            },
+            {
+              "id": "no-backend",
+              "name": "No Backend",
+              "image": "ghcr.io/tuna-os/no-backend",
+              "tag": "stable",
+              "ref": "ghcr.io/tuna-os/no-backend:stable",
+              "source": "tuna-os/no-backend",
+              "architectures": ["arm64"],
+              "hardware": ["apple", "aurora"],
+              "signature": {
+                "keyless": {
+                  "issuer": "https://token.actions.githubusercontent.com",
+                  "identityRegexp": "^https://github\\.com/tuna-os/no-backend/\\.github/workflows/build\\.yml@refs/heads/main$"
+                }
+              },
+              "check": {"ok": true, "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+              "hidden": false,
+              "stale": false
+            }
+          ]
+        }
+        """#
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "bootables-\(UUID().uuidString).json")
+      try Data(json.utf8).write(to: url)
+      return url
+    }
+
+    private func assertBootablesUsageError(
+      _ args: [String],
+      file: StaticString = #filePath,
+      line: UInt = #line
+    ) async {
+      do {
+        _ = try await NativeInstallerCLI.run(arguments: ["bootables"] + args)
+        XCTFail("Expected UsageError for \(args)", file: file, line: line)
+      } catch is NativeInstallerCLI.UsageError {
+      } catch {
+        XCTFail("Unexpected error \(error) for \(args)", file: file, line: line)
+      }
+    }
+
+    private func assertBootablesError(
+      _ expected: BootablesError,
+      _ args: [String],
+      file: StaticString = #filePath,
+      line: UInt = #line
+    ) async {
+      do {
+        _ = try await NativeInstallerCLI.run(arguments: ["bootables"] + args)
+        XCTFail("Expected \(expected) for \(args)", file: file, line: line)
+      } catch let error as BootablesError {
+        XCTAssertEqual(error, expected, file: file, line: line)
+      } catch {
+        XCTFail("Unexpected error \(error) for \(args)", file: file, line: line)
+      }
+    }
+
+    func testBootablesDecodeValidatesSchemaAndSize() throws {
+      XCTAssertThrowsError(try BootablesCatalog.decode(from: Data())) { error in
+        XCTAssertEqual(error as? BootablesError, .invalidCatalog)
+      }
+      let unsupported = Data(#"{"schemaVersion":2,"entries":[]}"#.utf8)
+      XCTAssertThrowsError(try BootablesCatalog.decode(from: unsupported)) { error in
+        XCTAssertEqual(error as? BootablesError, .unsupportedSchemaVersion(2))
+      }
+      let oversized = Data(repeating: 0x20, count: BootablesCatalog.maximumBytes + 1)
+      XCTAssertThrowsError(try BootablesCatalog.decode(from: oversized)) { error in
+        XCTAssertEqual(
+          error as? BootablesError, .oversizedCatalog(BootablesCatalog.maximumBytes + 1))
+      }
+    }
+
+    func testBootablesFetchRejectsNonHTTPSURLs() async throws {
+      for string in [
+        "http://bootables.org/v1/catalog.json",
+        "file:///tmp/catalog.json",
+        "https://user:pass@bootables.org/v1/catalog.json",
+        "https://bootables.org/v1/catalog.json#fragment",
+      ] {
+        guard let url = URL(string: string) else {
+          XCTFail("bad fixture URL \(string)")
+          continue
+        }
+        do {
+          _ = try await BootablesCatalog.fetch(from: url)
+          XCTFail("Expected invalidCatalogURL for \(string)")
+        } catch let error as BootablesError {
+          XCTAssertEqual(error, .invalidCatalogURL)
+        }
+      }
+    }
+
+    func testBootablesCLIFiltersAppleSiliconCategories() async throws {
+      let fixture = try bootablesFixture()
+      defer { try? FileManager.default.removeItem(at: fixture) }
+
+      let appleSiliconData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--arch", "arm64",
+      ])
+      let appleSilicon = try JSONDecoder().decode([BootablesEntry].self, from: appleSiliconData)
+      let appleIDs = Set(appleSilicon.map(\.id))
+      XCTAssertTrue(appleIDs.contains("aurora-demo"))
+      XCTAssertTrue(appleIDs.contains("asahi-demo"))
+      XCTAssertFalse(appleIDs.contains("generic-arm"))
+      XCTAssertFalse(appleIDs.contains("ublue-aurora"))
+      XCTAssertFalse(appleIDs.contains("hidden-arm"))
+      XCTAssertFalse(appleIDs.contains("ohio"))
+
+      let allARMData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--arch", "arm64", "--apple-silicon", "0",
+      ])
+      let allARM = try JSONDecoder().decode([BootablesEntry].self, from: allARMData)
+      let allIDs = Set(allARM.map(\.id))
+      XCTAssertTrue(allIDs.contains("generic-arm"))
+      XCTAssertTrue(allIDs.contains("ublue-aurora"))
+      XCTAssertFalse(allIDs.contains("hidden-arm"))
+
+      let entryData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "aurora-demo",
+      ])
+      let entry = try JSONDecoder().decode(BootablesEntry.self, from: entryData)
+      XCTAssertEqual(entry.id, "aurora-demo")
+      XCTAssertEqual(entry.hardware, ["apple", "aurora"])
+    }
+
+    func testBootablesCLIPlanValidationAndOutputs() async throws {
+      let fixture = try bootablesFixture()
+      defer { try? FileManager.default.removeItem(at: fixture) }
+      let catalog = ["--catalog", fixture.path]
+      let digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      let digestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      let digestC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+      await assertBootablesUsageError(catalog + ["--id", "aurora-demo", "--plan", "banana"])
+      await assertBootablesUsageError(catalog + ["--plan", "1"])
+      await assertBootablesUsageError(catalog + ["--id", "aurora-demo", "--filesystem", "ext4"])
+      await assertBootablesUsageError(
+        catalog + ["--id", "aurora-demo", "--image-ref", "ghcr.io/tuna-os/aurora-demo:stable"])
+      await assertBootablesUsageError(catalog + ["--apple-silicon", "banana"])
+      await assertBootablesUsageError(["--catalog", "http://bootables.org/v1/catalog.json"])
+      await assertBootablesUsageError(["--catalog", "ftp://bootables.org/v1/catalog.json"])
+
+      let auroraData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+        "--filesystem", "ext4",
+      ])
+      let auroraPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: auroraData)
+      XCTAssertEqual(auroraPlan.entryId, "aurora-demo")
+      XCTAssertEqual(auroraPlan.appleSiliconSupport, .aurora)
+      XCTAssertEqual(auroraPlan.targetImageRef, "ghcr.io/tuna-os/aurora-demo@\(digestA)")
+      XCTAssertEqual(auroraPlan.targetDigest, digestA)
+      XCTAssertEqual(auroraPlan.backend, "composefs")
+      XCTAssertEqual(auroraPlan.rootFilesystem, "ext4")
+      XCTAssertTrue(auroraPlan.preserveAuroraESP)
+      XCTAssertTrue(auroraPlan.preserveVendorFirmware)
+      XCTAssertTrue(auroraPlan.updateBootBinOnBoot)
+      XCTAssertEqual(auroraPlan.cosignIssuer, "https://token.actions.githubusercontent.com")
+      XCTAssertNotNil(auroraPlan.cosignIdentityRegexp)
+      XCTAssertNil(auroraPlan.cosignPublicKey)
+
+      let asahiData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "asahi-demo", "--plan", "1",
+      ])
+      let asahiPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: asahiData)
+      XCTAssertEqual(asahiPlan.appleSiliconSupport, .asahi)
+      XCTAssertEqual(asahiPlan.backend, "ostree")
+      XCTAssertEqual(asahiPlan.targetImageRef, "ghcr.io/tuna-os/asahi-demo:stable")
+      XCTAssertEqual(asahiPlan.targetDigest, digestB)
+      XCTAssertNil(asahiPlan.cosignIssuer)
+      XCTAssertNil(asahiPlan.cosignIdentityRegexp)
+      XCTAssertEqual(
+        asahiPlan.cosignPublicKey,
+        "https://raw.githubusercontent.com/tuna-os/asahi-demo/main/cosign.pub")
+
+      let overrideData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "ohio", "--plan", "1",
+        "--filesystem", "btrfs", "--image-ref", "ghcr.io/tuna-os/ohio:aurora-experimental",
+      ])
+      let overridePlan = try JSONDecoder().decode(BootcInstallPlan.self, from: overrideData)
+      XCTAssertEqual(overridePlan.targetImageRef, "ghcr.io/tuna-os/ohio:aurora-experimental")
+      XCTAssertNil(overridePlan.targetDigest)
+      XCTAssertEqual(overridePlan.appleSiliconSupport, .aurora)
+      XCTAssertEqual(overridePlan.rootFilesystem, "btrfs")
+      XCTAssertEqual(overridePlan.cosignIssuer, "https://token.actions.githubusercontent.com")
+      XCTAssertTrue(overridePlan.experimental)
+
+      let pinnedData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+        "--image-ref", "ghcr.io/tuna-os/aurora-demo@\(digestC)",
+      ])
+      let pinnedPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: pinnedData)
+      XCTAssertEqual(pinnedPlan.targetDigest, digestC)
+      XCTAssertEqual(pinnedPlan.appleSiliconSupport, .aurora)
+
+      await assertBootablesError(
+        .missingAppleSiliconSupport("generic-arm"),
+        catalog + ["--id", "generic-arm", "--plan", "1"])
+      await assertBootablesError(
+        .unsupportedArchitecture("ohio"), catalog + ["--id", "ohio", "--plan", "1"])
+      await assertBootablesError(
+        .imageReferenceMismatch("ohio"),
+        catalog + ["--id", "ohio", "--plan", "1", "--image-ref", "ghcr.io/evil/ohio:aurora"])
+      await assertBootablesError(
+        .unsupportedFilesystem("xfs"),
+        catalog + ["--id", "aurora-demo", "--plan", "1", "--filesystem", "xfs"])
+      await assertBootablesError(
+        .invalidImageReference("ghcr.io/tuna-os/ohio:aurora bad"),
+        catalog + [
+          "--id", "ohio", "--plan", "1", "--image-ref", "ghcr.io/tuna-os/ohio:aurora bad",
+        ])
+      await assertBootablesError(
+        .entryUnavailable("hidden-arm"), catalog + ["--id", "hidden-arm", "--plan", "1"])
+      await assertBootablesError(
+        .entryUnavailable("stale-arm"), catalog + ["--id", "stale-arm", "--plan", "1"])
+      await assertBootablesError(
+        .failedCheck("failed-check"), catalog + ["--id", "failed-check", "--plan", "1"])
+      await assertBootablesError(
+        .invalidDigest("bad-digest"), catalog + ["--id", "bad-digest", "--plan", "1"])
+      await assertBootablesError(
+        .unsupportedBackend(""), catalog + ["--id", "no-backend", "--plan", "1"])
+    }
   }
 #endif
