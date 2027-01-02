@@ -660,6 +660,21 @@
       true
     }
 
+    /// Whether Erase Linux… can be chosen: on the first page too, where there
+    /// is no session yet, so nobody has to pick a system to install in order
+    /// to remove one. Never before the first page knows whether an earlier
+    /// installation is unfinished, and never while an installation or another
+    /// removal runs.
+    public static func eraseLinuxAvailable(
+      choosingSystem: Bool, pendingInstallationChecked: Bool, removalNeedsReview: Bool,
+      removalOpen: Bool, sessionCanChangeChannel: Bool?
+    ) -> Bool {
+      guard !removalNeedsReview, !removalOpen else { return false }
+      return choosingSystem
+        ? pendingInstallationChecked && sessionCanChangeChannel != false
+        : sessionCanChangeChannel == true
+    }
+
     /// Plain-English explanation shown at the top of the Release channel menu
     /// whenever changing channels is temporarily locked, so the menu is never
     /// silently greyed out. Returns `nil` when channels can be chosen.

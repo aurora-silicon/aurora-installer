@@ -448,13 +448,27 @@ struct AuroraAppleInstallerApp: App {
   /// The removal sheet, from Developer setup's tools, when the Installation
   /// menu's Erase Linux… could open it too.
   private var developerErase: (() -> Void)? {
-    guard !removalNeedsReview, !showsRemoval, liveSession?.canChangeChannel == true else {
-      return nil
-    }
+    guard canEraseLinux else { return nil }
     return {
+      if openedPendingInstallation() { return }
       removalTarget = nil
       showsRemoval = true
     }
+  }
+
+  /// Before a removal opens from the first page: an installation that isn't
+  /// finished, or whose record can't be read, goes first. Its page opens
+  /// instead, as it does at launch. Returns whether it did.
+  private func openedPendingInstallation() -> Bool {
+    guard choosingSystem, !isSimulation else { return false }
+    do {
+      guard let hint = try LiveInstallerEnvironment.pendingJobStore().load() else { return false }
+      selection = InstallerFlavour.current.clampSelection(hint.ticket.selection)
+    } catch {
+      // The live environment reports unsafe state before fresh admission.
+    }
+    choosingSystem = false
+    return true
   }
 
   @ViewBuilder
@@ -713,10 +727,11 @@ struct AuroraAppleInstallerApp: App {
         )
         Divider()
         Button("Erase Linux…") {
+          if openedPendingInstallation() { return }
           removalTarget = nil
           showsRemoval = true
         }
-        .disabled(removalNeedsReview || showsRemoval || liveSession?.canChangeChannel != true)
+        .disabled(!canEraseLinux)
         Divider()
         Toggle(PlainLanguage.developerModeMenuItem, isOn: developerModeBinding)
           .keyboardShortcut("d", modifiers: .command)
@@ -862,6 +877,14 @@ struct AuroraAppleInstallerApp: App {
       recoveryActive: liveSession?.recoveryAccount != nil,
       editingOrPromptActive: liveSession?.isEditingSize == true
         || liveSession?.credentialSheet.context != nil)
+  }
+
+  private var canEraseLinux: Bool {
+    PlainLanguage.eraseLinuxAvailable(
+      choosingSystem: choosingSystem,
+      pendingInstallationChecked: isSimulation || checkedPendingInstallation,
+      removalNeedsReview: removalNeedsReview, removalOpen: showsRemoval || removalBusy,
+      sessionCanChangeChannel: liveSession?.canChangeChannel)
   }
 
   /// Developer mode can be turned on or off while the user is choosing a
