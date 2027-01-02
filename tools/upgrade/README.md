@@ -43,6 +43,10 @@ Linux never collects, stores, or transmits any macOS password:
 
 ## How it works
 
+### Local restore files
+
+For an upgrade with a local `--ipsw` or `--basesystem`, the command checks and stages the same private copy even if the original file changes while you confirm. It uses a reflink when possible. Otherwise, allow enough free space in `/var/tmp` for the full files in addition to your backups. If a copy fails, the command stops before confirmation. Copies are released when the command and firmware helpers exit. A separate `--check` does not cache files for a later run. HTTPS downloads still use the helper’s remote reader.
+
 ### One upgrade at a time
 
 If an upgrade or cancellation is already running, wait for it to finish. The command takes a lock before inspecting the startup volumes and keeps it through backup, staging, preparation and any rollback. This applies even when the two commands use different backup directories. Read-only checks and owner discovery do not take this lock.
