@@ -55,8 +55,9 @@
       for entry in prepared.esp.entries {
         try Task.checkCancellation()
         try verify()
-        let bytes = try await prepared.esp.archive.read(
-          entry.member, maximumBytes: 64 << 20)
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: entry.path)
+        let bytes = try await NativeESPPayloadPlan.read(
+          entry.member, from: prepared.esp.archive, forESPPath: entry.path)
         let installed = NativeStubFileIdentity(
           bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
         let baselineEntry: NativePreservedESPBaseline
@@ -70,7 +71,7 @@
           if try store.tree.isAbsent(entry.path) {
             previous = nil
           } else {
-            previous = try store.identity(entry.path, maximum: 64 << 20)
+            previous = try store.identity(entry.path, maximum: limit)
           }
           baselineEntry = NativePreservedESPBaseline(
             member: entry.member.name, path: entry.path,
@@ -109,7 +110,7 @@
           guard try store.tree.isAbsent(store.replacementPaths(entry.path).backup) else {
             throw NativeHandoffValidationError.changedContent
           }
-          guard try await store.data(bytes, at: entry.path) == installed else {
+          guard try await store.data(bytes, at: entry.path, maximum: limit) == installed else {
             throw NativeStubFileError.changedFile
           }
           backup = nil
@@ -136,6 +137,9 @@
       let path = InstallConf.relativePath
       let member = "owner-install-conf"
       let bytes = configuration.serializedData
+      guard !bytes.isEmpty, bytes.count <= 65_536 else {
+        throw NativeHandoffValidationError.unsafePath
+      }
       let installed = NativeStubFileIdentity(
         bytes: bytes.count, sha256: NativeStubFileStore.hash(bytes))
       let baseline: NativePreservedESPBaseline
@@ -181,7 +185,7 @@
         backup = nil
       } else {
         guard try store.tree.isAbsent(store.replacementPaths(path).backup),
-          try await store.data(bytes, at: path) == installed
+          try await store.data(bytes, at: path, maximum: 65_536) == installed
         else { throw NativeHandoffValidationError.changedContent }
         backup = nil
       }

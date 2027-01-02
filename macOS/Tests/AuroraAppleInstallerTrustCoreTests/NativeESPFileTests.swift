@@ -157,6 +157,175 @@
       }
     }
 
+    func testHandoffReadsLargeUKIsOnlyFromTheMountedESP() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-readback-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let tree = try NativeHandoffFileTree(
+        root, protected: false, volumeRoot: true, volumeDevice: "fixture",
+        verifyMount: { _, _, _ in })
+      let ordinary = try NativeHandoffFileTree(root, protected: false)
+      try Data([2]).write(to: root.appendingPathComponent("other.efi"))
+      let size = (64 << 20) + 1
+      for path in [
+        "Aurora/limine/linux-aurora/linux.efi",
+        "EFI/Linux/omarchy_linux-aurora.efi",
+      ] {
+        let file = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(
+          at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
+        try Data([1]).write(to: file)
+        XCTAssertEqual(try tree.read(path, maximum: limit), Data([1]), path)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(size))
+        XCTAssertEqual(try tree.read(path, maximum: limit).count, size, path)
+        XCTAssertThrowsError(try tree.read(path, maximum: limit + 1), path)
+        XCTAssertThrowsError(try ordinary.read(path, maximum: limit), path)
+        XCTAssertThrowsError(try tree.read("other.efi", maximum: limit), path)
+        try handle.truncate(atOffset: UInt64(limit + 1))
+        XCTAssertThrowsError(try tree.read(path, maximum: limit), path)
+      }
+    }
+
+    func testOnlyALimineUnifiedKernelImageMayPassSixtyFourMiB() throws {
+      let uki = NativeESPPayloadPlan.maximumUnifiedKernelBytes
+      let other = NativeESPPayloadPlan.maximumFileBytes
+      XCTAssertEqual(other, 64 << 20)
+      XCTAssertEqual(uki, 128 << 20)
+      for path in [
+        "Aurora/limine/linux-aurora/linux.efi", "Aurora/limine/linux-edge/linux.efi",
+        "EFI/Linux/omarchy_linux-aurora.efi", "EFI/Linux/omarchy_linux-aurora-previous.efi",
+      ] {
+        XCTAssertEqual(NativeESPPayloadPlan.maximumBytes(forESPPath: path), uki, path)
+      }
+      for path in [
+        "EFI/BOOT/BOOTAA64.EFI", "m1n1/boot.bin", "aurora/stage1.macho",
+        "Aurora/limine/linux-aurora/initramfs.img", "Aurora/limine/linux.efi",
+        "Aurora/limine/a/b/linux.efi", "aurora/limine/linux-aurora/linux.efi",
+        "Aurora/Limine/linux-aurora/linux.efi", "Aurora/limine/linux-aurora/LINUX.EFI",
+        "Aurora/limine//linux.efi", "Aurora/limine/../linux.efi", "Aurora/limine/a:b/linux.efi",
+        "EFI/Linux/linux.efi", "EFI/Linux/omarchy_.efi", "EFI/Linux/omarchy_linux-aurora.EFI",
+        "EFI/Linux/OMARCHY_linux-aurora.efi", "efi/Linux/omarchy_linux-aurora.efi",
+        "EFI/linux/omarchy_linux-aurora.efi", "EFI/Linux/sub/omarchy_linux-aurora.efi",
+        "EFI/Linux/omarchy_a:b.efi",
+      ] {
+        XCTAssertEqual(NativeESPPayloadPlan.maximumBytes(forESPPath: path), other, path)
+      }
+
+      // A Reset records each ESP file in its journal; the same limit applies.
+      let digest = String(repeating: "a", count: 64)
+      let large = NativeStubFileIdentity(bytes: 100 << 20, sha256: digest)
+      let small = NativeStubFileIdentity(bytes: 1, sha256: digest)
+      for path in [
+        "Aurora/limine/linux-aurora/linux.efi",
+        "EFI/Linux/omarchy_linux-aurora.efi",
+      ] {
+        XCTAssertNoThrow(
+          try NativePreservedESPBaseline(
+            member: "esp/" + path, path: path, previous: large, installed: large
+          ).validate(), path)
+        XCTAssertThrowsError(
+          try NativePreservedESPBaseline(
+            member: "esp/" + path, path: path, previous: nil,
+            installed: NativeStubFileIdentity(bytes: uki + 1, sha256: digest)
+          ).validate(), path)
+      }
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/EFI/BOOT/BOOTAA64.EFI", path: "EFI/BOOT/BOOTAA64.EFI",
+          previous: nil, installed: large
+        ).validate())
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/EFI/Linux/linux.efi", path: "EFI/Linux/linux.efi",
+          previous: nil, installed: large
+        ).validate())
+      XCTAssertThrowsError(
+        try NativePreservedESPBaseline(
+          member: "esp/m1n1/boot.bin", path: "m1n1/boot.bin", previous: large, installed: small
+        ).validate())
+    }
+
+    func testLargeUKISucceedsThroughBothNewAndReplaceWritersAndRefusalPerformsZeroWrites()
+      async throws
+    {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-writers-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let store = try NativeESPFileStore(
+        root: root, volumeDevice: "fixture", namespace: "uki-writers-test",
+        verifyMount: { _, _, _ in }, admitFilesystem: { _ in })
+
+      let size = (64 << 20) + 1
+      var firstPayload = Data(count: size)
+      firstPayload[0] = 0x11
+      firstPayload[size - 1] = 0x22
+      var secondPayload = Data(count: size)
+      secondPayload[0] = 0x33
+      secondPayload[size - 1] = 0x44
+
+      for path in [
+        "Aurora/limine/linux-aurora/linux.efi",
+        "EFI/Linux/omarchy_linux-aurora.efi",
+      ] {
+        let limit = NativeESPPayloadPlan.maximumBytes(forESPPath: path)
+        let installed = try await store.data(firstPayload, at: path, maximum: limit)
+        XCTAssertEqual(installed.bytes, size, path)
+        XCTAssertEqual(try store.identity(path, maximum: limit), installed, path)
+
+        let receipt = try await store.replaceData(secondPayload, replacing: installed, at: path)
+        XCTAssertEqual(receipt.previous, installed, path)
+        XCTAssertEqual(receipt.installed.bytes, size, path)
+        XCTAssertEqual(try store.identity(path, maximum: limit), receipt.installed, path)
+        XCTAssertEqual(try store.identity(receipt.backupPath, maximum: limit), installed, path)
+      }
+
+      // Refusal on a non-UKI path (> 64 MiB) or install.conf (> 65_536) performs zero writes.
+      let refusalRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "uki-refusal-" + UUID().uuidString)
+      try FileManager.default.createDirectory(at: refusalRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: refusalRoot) }
+      let refusalStore = try NativeESPFileStore(
+        root: refusalRoot, volumeDevice: "fixture", namespace: "uki-refusal-test",
+        verifyMount: { _, _, _ in }, admitFilesystem: { _ in })
+
+      let nonUKI = "EFI/BOOT/BOOTAA64.EFI"
+      let nonUKILimit = NativeESPPayloadPlan.maximumBytes(forESPPath: nonUKI)
+      do {
+        _ = try await refusalStore.data(firstPayload, at: nonUKI, maximum: nonUKILimit)
+        XCTFail("Oversized non-UKI write must be refused")
+      } catch {}
+      XCTAssertTrue(
+        try FileManager.default.contentsOfDirectory(atPath: refusalRoot.path).isEmpty,
+        "Refused new write must leave zero files on disk")
+
+      // Refused replacement leaves existing file untouched with zero backup or staged files.
+      let original = Data([0xAA, 0xBB, 0xCC])
+      let previous = try await refusalStore.data(original, at: nonUKI, maximum: nonUKILimit)
+      do {
+        _ = try await refusalStore.replaceData(firstPayload, replacing: previous, at: nonUKI)
+        XCTFail("Oversized non-UKI replacement must be refused")
+      } catch {}
+      XCTAssertEqual(try refusalStore.identity(nonUKI, maximum: nonUKILimit), previous)
+      let names = refusalStore.replacementPaths(nonUKI)
+      XCTAssertTrue(try refusalStore.tree.isAbsent(names.staged))
+      XCTAssertTrue(try refusalStore.tree.isAbsent(names.backup))
+
+      // Oversized install.conf (> 65_536) is refused with zero writes.
+      let oversizedConf = Data(repeating: 0x41, count: 65_537)
+      do {
+        _ = try await refusalStore.data(
+          oversizedConf, at: InstallConf.relativePath, maximum: 65_536)
+        XCTFail("Oversized install.conf must be refused")
+      } catch {}
+      XCTAssertTrue(try refusalStore.tree.isAbsent(InstallConf.relativePath))
+    }
+
     func testLegacyBootDoesNotWidenModernQualificationOrReplaceItsSelection() async throws {
       let modern = try await Self.plan()
       XCTAssertFalse(modern.usesLegacyStage1)

@@ -92,8 +92,9 @@
       for (source, path) in boot.espLayout.sorted(by: {
         $0.key.utf8.lexicographicallyPrecedes($1.key.utf8)
       }) {
-        guard let member = members[source], !member.isDirectory, member.sizeBytes <= 64 << 20,
-          member.compressedSize <= 64 << 20,
+        let limit = maximumBytes(forESPPath: path)
+        guard let member = members[source], !member.isDirectory, member.sizeBytes <= limit,
+          member.compressedSize <= limit,
           safeFATPath(path)
         else { throw NativeHandoffValidationError.unsafePath }
         let canonical = path.precomposedStringWithCanonicalMapping.lowercased()
@@ -154,6 +155,46 @@
       let targetPath = stage2Path
       entries.removeAll { $0.path == targetPath }
       customStage2Data = data
+    }
+
+    /// Every ESP file is capped at 64 MiB, except a Limine unified kernel
+    /// image at `Aurora/limine/<entry>/linux.efi` or an Omarchy unified
+    /// kernel image at `EFI/Linux/omarchy_<entry>.efi`. It carries the
+    /// kernel and the whole initramfs, so desktop images already pass 64 MiB.
+    static let maximumFileBytes = 64 << 20
+    static let maximumUnifiedKernelBytes = 128 << 20
+
+    static func maximumBytes(forESPPath path: String) -> Int {
+      guard safeFATPath(path) else { return maximumFileBytes }
+      let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+      if parts.count == 4, parts[0] == "Aurora", parts[1] == "limine",
+        !parts[2].isEmpty, parts[2] != ".", parts[2] != "..", parts[3] == "linux.efi"
+      {
+        return maximumUnifiedKernelBytes
+      }
+      if parts.count == 3, parts[0] == "EFI", parts[1] == "Linux",
+        parts[2].hasPrefix("omarchy_"), parts[2].hasSuffix(".efi"),
+        parts[2].count > "omarchy_.efi".count
+      {
+        return maximumUnifiedKernelBytes
+      }
+      return maximumFileBytes
+    }
+
+    /// Read one ESP member within its destination's limit. `IPSWArchive.read`
+    /// keeps the firmware budget of 64 MiB, so this streams instead.
+    static func read(
+      _ member: IPSWArchiveMember, from archive: IPSWArchive, forESPPath path: String
+    ) async throws -> Data {
+      let limit = maximumBytes(forESPPath: path)
+      guard member.sizeBytes <= limit, member.compressedSize <= limit + 65536 else {
+        throw NativeHandoffValidationError.unsafePath
+      }
+      var bytes = Data()
+      _ = try await archive.stream(
+        member, maximumBytes: limit, maximumCompressedBytes: limit + 65536,
+        consume: { bytes.append($0) })
+      return bytes
     }
 
     static func safeFATPath(_ path: String) -> Bool {

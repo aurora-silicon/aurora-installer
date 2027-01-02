@@ -302,7 +302,11 @@
     }
 
     func read(_ path: String, maximum: Int) throws -> Data {
-      guard maximum >= 0, maximum <= 64 << 20 else { throw NativeHandoffValidationError.unsafePath }
+      guard maximum >= 0,
+        maximum <= NativeESPPayloadPlan.maximumFileBytes
+          || (!protected && verifiedVolumeRoot
+            && maximum <= NativeESPPayloadPlan.maximumBytes(forESPPath: path))
+      else { throw NativeHandoffValidationError.unsafePath }
       return try withParent(path) { parent, leaf in
         let fd = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw NativeHandoffValidationError.unsafePath }
