@@ -252,22 +252,26 @@ class DisplayCalFWCollection(object):
             board_tables = {}
             budget_exceeded = False
             dven_name = f"{board}-dven.im4p"
-            for entry in sorted(os.listdir(board_dir)):
+            entries = sorted(os.listdir(board_dir))
+            # The vendor calibration is independent of the System-volume
+            # tables; a rejected table set must not hide a valid DVEN input.
+            if dven_name in entries:
+                try:
+                    raw = _read_regular(os.path.join(board_dir, dven_name), MAX_RECORD_BYTES)
+                    payload = extract_dven(raw)
+                except (OSError, DisplayCalError) as e:
+                    log.warning("display-cal: Skipping %s/%s: %s", board, dven_name, e)
+                else:
+                    out_name = dven_filename(board)
+                    self._add(files, out_name, payload)
+                    log.info("  Collected %s (%d bytes)", out_name, len(payload))
+            for entry in entries:
+                if entry == dven_name:
+                    continue
                 if not FILE_NAME_RE.match(entry):
                     log.warning("display-cal: Skipping an invalid filename in %s.", board)
                     continue
                 src = os.path.join(board_dir, entry)
-                if entry == dven_name:
-                    try:
-                        raw = _read_regular(src, MAX_RECORD_BYTES)
-                        payload = extract_dven(raw)
-                    except (OSError, DisplayCalError) as e:
-                        log.warning("display-cal: Skipping %s/%s: %s", board, entry, e)
-                        continue
-                    out_name = dven_filename(board)
-                    self._add(files, out_name, payload)
-                    log.info("  Collected %s (%d bytes)", out_name, len(payload))
-                    continue
                 if entry == "dven.bin" or entry.endswith(".im4p"):
                     log.warning("display-cal: Skipping reserved filename in %s.", board)
                     continue

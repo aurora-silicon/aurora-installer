@@ -6,9 +6,11 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+from asahi_firmware import display_cal  # noqa: E402
 from asahi_firmware.display_cal import (  # noqa: E402
     ADCL_FILENAME,
     DCFG_FILENAME,
@@ -118,6 +120,30 @@ class DisplayCalibrationTest(unittest.TestCase):
         self.assertEqual(files[table_filename("j716c", "238-od.bin")].data, TABLE_PAYLOAD)
         self.assertEqual(files[dven_filename("j716c")].data, DVEN_PAYLOAD)
 
+    def test_over_budget_tables_do_not_hide_independent_dven(self):
+        for limit, value in (("MAX_BOARD_FILES", 1), ("MAX_BOARD_BYTES", len(TABLE_PAYLOAD))):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                board = root / "display" / "j716c"
+                board.mkdir(parents=True)
+                (board / "238-od.bin").write_bytes(TABLE_PAYLOAD)
+                (board / "239-od.bin").write_bytes(TABLE_PAYLOAD)
+                (board / "j716c-dven.im4p").write_bytes(im4p(b"dven", DVEN_PAYLOAD))
+                other = root / "display" / "j716s"
+                other.mkdir()
+                (other / "238-od.bin").write_bytes(TABLE_PAYLOAD)
+                (other / "j716s-dven.im4p").write_bytes(im4p(b"krnl", DVEN_PAYLOAD))
+                with mock.patch.object(display_cal, limit, value), self.assertLogs(
+                        "asahi_firmware.display_cal", "WARNING"):
+                    files = dict(DisplayCalFWCollection(str(root)).files())
+                # All over-budget tables are discarded, but valid DVEN and
+                # the other board's in-budget table survive unchanged.
+                self.assertEqual(set(files), {
+                    dven_filename("j716c"), table_filename("j716s", "238-od.bin"),
+                })
+                self.assertEqual(files[dven_filename("j716c")].data, DVEN_PAYLOAD)
+                self.assertEqual(files[table_filename("j716s", "238-od.bin")].data, TABLE_PAYLOAD)
+
     def test_ambiguous_factory_records_are_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -165,6 +191,20 @@ class DisplayCalibrationTest(unittest.TestCase):
                     for m in tf.getmembers()
                     if m.isfile()
                 }
+            # Rebuild the very same synthetic archive with an over-budget
+            # table set. DVEN and independent factory records must remain.
+            with mock.patch.object(display_cal, "MAX_BOARD_FILES", 0):
+                update_firmware(src, dst)
+            with tarfile.open(dst / "firmware.tar", "r") as tf:
+                budget_members = {
+                    m.name: tf.extractfile(m).read()
+                    for m in tf.getmembers()
+                    if m.isfile()
+                }
+        self.assertNotIn(table_filename("j716c", "238-od.bin"), budget_members)
+        self.assertEqual(budget_members[dven_filename("j716c")], DVEN_PAYLOAD)
+        self.assertEqual(budget_members[ADCL_FILENAME], ADCL_PAYLOAD)
+        self.assertEqual(budget_members[DCFG_FILENAME], DCFG_PAYLOAD)
         self.assertEqual(members[ADCL_FILENAME], ADCL_PAYLOAD)
         self.assertEqual(members[DCFG_FILENAME], DCFG_PAYLOAD)
         self.assertEqual(members[table_filename("j716c", "238-od.bin")], TABLE_PAYLOAD)
