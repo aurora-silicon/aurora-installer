@@ -30,6 +30,8 @@ struct AuroraRemovalSheet: View {
   /// The person switched the helper off; the account first turns it back on.
   @State private var reenablingHelper = false
   @State private var showsApproval = false
+  /// The review asks for the charger, as Ready to install does. Never blocks.
+  @State private var onBattery = false
   @State private var reviewHeight: CGFloat = 1
   @State private var footerHeight: CGFloat = 0
   @State private var measuredHeightCap: CGFloat?
@@ -65,7 +67,7 @@ struct AuroraRemovalSheet: View {
   #if DEBUG || AURORA_PLAYGROUND
     init(
       previewScenario: RemovalPreviewScenario, heightCap: CGFloat?,
-      showsAccountFields: Bool = false, showsApproval: Bool = false,
+      showsAccountFields: Bool = false, showsApproval: Bool = false, onBattery: Bool = false,
       onControlFrame: ((String, CGRect) -> Void)? = nil
     ) {
       self.init(
@@ -79,7 +81,7 @@ struct AuroraRemovalSheet: View {
       preloaded = true
       self.onControlFrame = onControlFrame
       _showsApproval = State(initialValue: showsApproval)
-
+      _onBattery = State(initialValue: onBattery)
     }
   #endif
 
@@ -122,6 +124,10 @@ struct AuroraRemovalSheet: View {
     }
     .interactiveDismissDisabled(busy)
     .task { if !preloaded { await prepare() } }
+    .task {
+      guard !preloaded, !isSimulation else { return }
+      for await source in MacPowerSourceMonitor.updates() { onBattery = source == .battery }
+    }
     .onDisappear { password = "" }
     .onChange(of: busy) { _, value in onBusyChanged(value) }
     .onChange(of: simulationScenario) { _, value in
@@ -146,6 +152,11 @@ struct AuroraRemovalSheet: View {
       Text(ticket != nil && !submitted && !showsApproval ? reviewSummary : message)
         .font(InstallerTheme.body).fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("removal-message")
+      // In the part that scrolls, so it never pushes the buttons off a low window.
+      if onBattery, ticket != nil, !submitted {
+        CautionCallout(text: PlainLanguage.onBattery, systemImage: "powerplug")
+          .reportsFrame("removal-on-battery", to: onControlFrame)
+      }
       if let ticket, !submitted, !showsApproval {
         VStack(spacing: Space.s) {
           if ticket.kind == .eraseToFreeSpace {
@@ -266,7 +277,7 @@ struct AuroraRemovalSheet: View {
             phrase = ""
             password = ""
           }.auroraSecondaryButton(size: .large).disabled(busy)
-          Button(ticket.kind == .freeSpace ? "Return Space" : "Erase Linux", role: .destructive) {
+          Button(Self.removeAction(for: ticket.kind), role: .destructive) {
             Task { await remove() }
           }
           .auroraDangerButton(size: .large)
@@ -281,6 +292,16 @@ struct AuroraRemovalSheet: View {
     .padding(.horizontal, Space.xl)
     .padding(.top, Space.l)
     .padding(.bottom, Space.xl)
+  }
+
+  /// Erase can also be for another macOS or a data partition, so only the
+  /// removal of a Linux installation says Linux.
+  static func removeAction(for kind: AuroraRemovalKind) -> String {
+    switch kind {
+    case .installation: "Erase Linux"
+    case .freeSpace: "Return Space"
+    case .eraseToFreeSpace: "Erase"
+    }
   }
 
   private var continueTitle: String {

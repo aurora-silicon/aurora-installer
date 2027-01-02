@@ -392,6 +392,8 @@
       }
       // One use only, including failures. A fresh review must obtain a new plan.
       removalPlan = nil
+      let keepAwake = HelperIdleSleepAssertion(reason: "Aurora installer running removal")
+      defer { keepAwake.release() }
       let validator = credentialValidator
       let workingDirectory = self.workingDirectory
       let journalURL = workingDirectory.appendingPathComponent(

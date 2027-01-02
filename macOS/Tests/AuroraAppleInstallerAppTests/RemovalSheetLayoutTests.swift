@@ -71,6 +71,12 @@
           parentFrame: tinyScreen, titleBarHeight: 28, visibleFrame: tinyScreen), 300)
     }
 
+    @MainActor func testOnlyRemovingAnInstallationSaysLinux() {
+      XCTAssertEqual(AuroraRemovalSheet.removeAction(for: .installation), "Erase Linux")
+      XCTAssertEqual(AuroraRemovalSheet.removeAction(for: .freeSpace), "Return Space")
+      XCTAssertEqual(AuroraRemovalSheet.removeAction(for: .eraseToFreeSpace), "Erase")
+    }
+
     func testBodyTakesItsContentHeightUntilTheFooterReachesTheCap() {
       XCTAssertEqual(RemovalSheetLayout.bodyHeight(content: 300, footer: 200, cap: 756), 300)
       XCTAssertEqual(RemovalSheetLayout.bodyHeight(content: 900, footer: 200, cap: 756), 556)
@@ -92,7 +98,7 @@
 
       private func host(
         _ scenario: RemovalPreviewScenario, cap: CGFloat, showsAccountFields: Bool = false,
-        showsApproval: Bool = true
+        showsApproval: Bool = true, onBattery: Bool = false
       ) -> Hosted {
         let hosted = Hosted()
         hosted.window.isReleasedWhenClosed = false
@@ -100,7 +106,7 @@
         let view = NSHostingView(
           rootView: AuroraRemovalSheet(
             previewScenario: scenario, heightCap: cap, showsAccountFields: showsAccountFields,
-            showsApproval: showsApproval,
+            showsApproval: showsApproval, onBattery: onBattery,
             onControlFrame: { [weak hosted] id, frame in hosted?.controls[id] = frame }
           )
           .environment(\.colorScheme, .light))
@@ -172,6 +178,38 @@
             }
           }
         }
+      }
+
+      func testBatteryNoticeShowsInTheReviewAndNeverPushesTheButtonsOut() throws {
+        // On the approval in the lowest window the notice can scroll out of view.
+        let shown = [
+          false: ["removal-on-battery", "removal-continue"],
+          true: ["removal-confirmation", "remove-aurora"],
+        ]
+        for scenario in [RemovalPreviewScenario.success, .asahi, .freeSpace, .startupDisk] {
+          for cap in [RemovalSheetLayout.minimumHeightCap, 580] {
+            for (showsApproval, identifiers) in shown {
+              let sheet = host(
+                scenario, cap: cap, showsAccountFields: true, showsApproval: showsApproval,
+                onBattery: true)
+              defer { sheet.window.close() }
+              let label = "\(scenario) cap=\(cap) approval=\(showsApproval)"
+              XCTAssertLessThanOrEqual(sheet.size.height, cap, label)
+              let bounds = CGRect(origin: .zero, size: sheet.size)
+              for identifier in identifiers {
+                let frame = try XCTUnwrap(sheet.controls[identifier], "\(label): \(identifier)")
+                XCTAssertTrue(
+                  bounds.contains(frame), "\(label): \(identifier) \(frame) outside \(bounds)")
+              }
+            }
+          }
+        }
+        let charger = host(.success, cap: 580, showsApproval: false)
+        defer { charger.window.close() }
+        XCTAssertNil(charger.controls["removal-on-battery"])
+        let review = host(.success, cap: 580, showsApproval: false, onBattery: true)
+        defer { review.window.close() }
+        try savePreview(review, name: "battery-review")
       }
 
       func testCompactReviewHasCompleteScopeBeforeSeparateApproval() throws {
