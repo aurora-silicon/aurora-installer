@@ -29,6 +29,8 @@
         sensor        (--records DIR | --calibration FILE --seal FILE --trust FILE) --out FILE
         vendorfw      --unit UNIT.json --base-cpio OLD.cpio --base-manifest OLD.txt
                       --machine MACHINE --board BOARD --stub-url URL --work DIR --out DIR
+        bootables     [--catalog URL|FILE] [--arch arm64] [--id ID] [--plan <0|1>]
+                      [--filesystem <ext4|btrfs>] [--image-ref REF] [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {
@@ -47,6 +49,8 @@
         return try runSensor(rest)
       case "vendorfw":
         return try await runVendorFW(rest)
+      case "bootables":
+        return try await runBootables(rest)
       default:
         throw UsageError("unknown subcommand '\(subcommand)'\n\n\(usageText)")
       }
@@ -405,6 +409,55 @@
       let reportBytes = try jsonLine(report)
       try writeFile(reportBytes, to: out.appendingPathComponent("report.json"))
       return reportBytes
+    }
+
+    // MARK: - bootables
+
+    private static func runBootables(_ args: [String]) async throws -> Data {
+      let options = try parseOptions(
+        args,
+        allowed: ["catalog", "arch", "id", "plan", "filesystem", "image-ref", "out"])
+      let catalog: BootablesCatalog
+      if let source = options["catalog"], !source.isEmpty {
+        if source.hasPrefix("http://") || source.hasPrefix("https://"),
+          let url = URL(string: source)
+        {
+          catalog = try await BootablesCatalog.fetch(from: url)
+        } else {
+          let data = try Data(contentsOf: URL(fileURLWithPath: source))
+          catalog = try BootablesCatalog.decode(from: data)
+        }
+      } else {
+        catalog = try await BootablesCatalog.fetch()
+      }
+
+      let wantPlan = options["plan"] == "1" || options["plan"] == "true"
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+
+      let outputData: Data
+      if let id = options["id"] {
+        guard let entry = catalog.entry(id: id) else {
+          throw ExecutionError(BootablesError.entryNotFound(id).description)
+        }
+        if wantPlan {
+          let fs = options["filesystem"] ?? "ext4"
+          let plan = try BootcInstallPlan.from(
+            entry: entry, rootFilesystem: fs, imageRefOverride: options["image-ref"])
+          outputData = try encoder.encode(plan) + Data("\n".utf8)
+        } else {
+          outputData = try encoder.encode(entry) + Data("\n".utf8)
+        }
+      } else {
+        let arch = options["arch"] ?? "arm64"
+        let filtered = catalog.entries(forArchitecture: arch)
+        outputData = try encoder.encode(filtered) + Data("\n".utf8)
+      }
+
+      if let outPath = options["out"] {
+        try writeFile(outputData, to: URL(fileURLWithPath: outPath))
+      }
+      return outputData
     }
   }
 
