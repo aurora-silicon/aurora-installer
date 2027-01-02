@@ -35,6 +35,10 @@
       "There’s free space to install into. You don’t need to erase anything or shrink macOS."
     public static let partitionsFreeSpace = "Free space"
     public static let partitionsFreeSpaceTooSmall = "too small to install into"
+    public static let returnSpaceButton = "Give to macOS…"
+    public static let returnSpaceHelp =
+      "Make macOS bigger by this free space. Nothing is deleted, and other systems stay as they are."
+    public static let returnSpaceChecking = "Checking the free space after macOS…"
     public static let partitionsAddHeading = "Where to install"
     public static let partitionsNoRoomTitle = "No room for another installation"
     /// Linux this app didn't install: by hand, with another installer, or
@@ -173,10 +177,10 @@
     public static let authorizeHelperCancelled =
       "The installation service wasn’t set up. The disk wasn’t changed. Try again and approve the macOS password prompt."
     public static let authorizeHelperSwitchedOff =
-      "The installation service is off in Login Items. Enter your password to turn it on, or turn it on in Login Items and try again."
+      "The installation service is off in Login Items. Approve the macOS dialog to turn it on, or turn it on in Login Items and try again."
     /// Shown on the sheet when the person switched the helper off.
     public static let authorizeHelperSwitchedOffNotice =
-      "The installation service is off in Login Items, and the installer needs it to change the disk. Your password turns it back on. It’s removed with Aurora."
+      "The installation service is off in Login Items, and the installer needs it to change the disk. macOS will ask for approval to turn it back on."
     public static let authorizeTurnOnAndInstall = "Turn on and install"
     public static let authorizeTurnOnAndRetry = "Turn on and continue"
     public static let openLoginItems = "Open Login Items"
@@ -1098,8 +1102,6 @@
     }
 
     public static let startHelperToResumeAction = "Start helper"
-    public static let authorizeStartHelperTitle = "Start the installer helper"
-    public static let authorizeTurnOnAndStartHelper = "Turn on and continue"
 
     /// Shown when a saved installation exists after a reboot (or after the
     /// helper was turned off in Login Items) and this build can start the
@@ -1114,7 +1116,7 @@
           : "Your saved installation is safe. After a restart, macOS stops the session helper until you start it again.",
         remedy: switchedOff
           ? "Choose \(startHelperToResumeAction) to turn the helper back on and check your saved installation."
-          : "Choose \(startHelperToResumeAction) and enter your macOS administrator password to check your saved installation."
+          : "Choose \(startHelperToResumeAction) and approve the macOS dialog to check your saved installation."
       )
     }
 

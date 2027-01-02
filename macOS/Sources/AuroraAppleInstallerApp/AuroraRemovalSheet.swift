@@ -13,21 +13,25 @@ struct AuroraRemovalSheet: View {
   /// service plans to erase that row and leave its space unallocated, and
   /// only a ticket for exactly its partitions is shown.
   let eraseTarget: DiskLayoutDisplay.EraseTarget?
+  /// Give to macOS on the Partitions screen: only the free space directly
+  /// after macOS, and only a ticket that deletes nothing is shown.
+  let returnsSpace: Bool
 
   @State private var ticket: AuroraRemovalTicket?
   @State private var phrase = ""
   @State private var username = NSUserName()
   @State private var password = ""
   @State private var busy = false
+  @State private var authorizing = false
   @State private var submitted = false
   @State private var completed = false
   @State private var message = "Looking for Aurora on this Mac…"
   @State private var actionError: String?
   @State private var client: AuthenticatedEngineXPCSubmitter?
-  /// No helper is installed yet: the account is asked for first, to set it
-  /// up, and the same password then approves the removal.
-  @State private var needsAccountFirst = false
-  /// The person switched the helper off; the account first turns it back on.
+  /// No helper is running yet: macOS's standard administrator dialog starts it
+  /// once for this installer session.
+  @State private var needsHelperStart = false
+  /// The person switched the helper off; approving turns it back on.
   @State private var reenablingHelper = false
   @State private var showsApproval = false
   @State private var reviewHeight: CGFloat = 1
@@ -36,6 +40,7 @@ struct AuroraRemovalSheet: View {
   @Environment(\.installerFlavour) private var flavour
   private var fixedHeightCap: CGFloat?
   private var preloaded = false
+  private var forceAccountFieldsForPreview = false
   private var onControlFrame: ((String, CGRect) -> Void)?
   #if DEBUG || AURORA_PLAYGROUND
     @State private var scenario = RemovalPreviewScenario.success
@@ -44,11 +49,13 @@ struct AuroraRemovalSheet: View {
   init(
     isSimulation: Bool, onBusyChanged: @escaping (Bool) -> Void,
     onClose: @escaping () -> Void, onRequiresReview: @escaping () -> Void,
-    simulationScenario: String? = nil, eraseTarget: DiskLayoutDisplay.EraseTarget? = nil
+    simulationScenario: String? = nil, eraseTarget: DiskLayoutDisplay.EraseTarget? = nil,
+    returnsSpace: Bool = false
   ) {
     self.isSimulation = isSimulation
     self.simulationScenario = simulationScenario
     self.eraseTarget = eraseTarget
+    self.returnsSpace = returnsSpace
     #if DEBUG || AURORA_PLAYGROUND
       if let simulationScenario, let selected = RemovalPreviewScenario(rawValue: simulationScenario)
       {
@@ -77,15 +84,23 @@ struct AuroraRemovalSheet: View {
       _message = State(initialValue: message)
       fixedHeightCap = heightCap
       preloaded = true
+      forceAccountFieldsForPreview = showsAccountFields
       self.onControlFrame = onControlFrame
       _showsApproval = State(initialValue: showsApproval)
 
     }
   #endif
 
+  /// Changing the startup disk (`bless --setBoot --stdinpass`) requires local
+  /// owner credentials; all other erases use macOS's session authorization.
+  private var requiresMachineOwnerCredentials: Bool {
+    guard !isSimulation else { return false }
+    return forceAccountFieldsForPreview || ticket?.startupDisk != nil
+  }
+
   private var canRemove: Bool {
     ticket != nil && showsApproval && !busy && !submitted && phrase == ticket?.confirmation
-      && (isSimulation || (!username.isEmpty && !password.isEmpty))
+      && (!requiresMachineOwnerCredentials || (!username.isEmpty && !password.isEmpty))
   }
 
   var body: some View {
@@ -182,9 +197,6 @@ struct AuroraRemovalSheet: View {
 
   private var footer: some View {
     VStack(alignment: .leading, spacing: Space.l) {
-      if needsAccountFirst && ticket == nil && !isSimulation {
-        accountFields
-      }
       if let ticket, !submitted, showsApproval {
         Text(
           ticket.kind == .freeSpace
@@ -220,7 +232,7 @@ struct AuroraRemovalSheet: View {
           .reportsFrame("removal-confirmation", to: onControlFrame)
         }
         .font(InstallerTheme.body)
-        if !isSimulation {
+        if requiresMachineOwnerCredentials {
           accountFields
         }
       }
@@ -243,7 +255,7 @@ struct AuroraRemovalSheet: View {
         .auroraSecondaryButton(size: .large)
         .keyboardShortcut(.cancelAction)
         .disabled(busy)
-        if needsAccountFirst && ticket == nil && !isSimulation {
+        if needsHelperStart && ticket == nil && !isSimulation {
           if reenablingHelper {
             Button(PlainLanguage.openLoginItems) {
               NSWorkspace.shared.open(PlainLanguage.loginItemsSettingsURL)
@@ -253,7 +265,7 @@ struct AuroraRemovalSheet: View {
           Button(continueTitle) { Task { await setUpHelperThenScan() } }
             .auroraPrimaryButton(size: .large)
             .keyboardShortcut(.defaultAction)
-            .disabled(busy || username.isEmpty || password.isEmpty)
+            .disabled(busy)
         }
         if ticket != nil, !submitted, !showsApproval {
           Button("Continue") { showsApproval = true }
@@ -288,8 +300,13 @@ struct AuroraRemovalSheet: View {
   }
 
   private var progressText: String {
-    if submitted { return "Keep your Mac on until removal finishes." }
-    return needsAccountFirst ? "Setting up the removal service…" : "Reading the disk layout…"
+    if submitted {
+      return ticket?.kind == .freeSpace
+        ? "Keep your Mac on until macOS has its space back."
+        : "Keep your Mac on until removal finishes."
+    }
+    if authorizing { return "Waiting for administrator approval…" }
+    return needsHelperStart ? "Setting up the removal service…" : "Reading the disk layout…"
   }
 
   private var accountFields: some View {
@@ -336,7 +353,9 @@ struct AuroraRemovalSheet: View {
     if showsApproval && !submitted {
       return ticket?.kind == .freeSpace ? "Return the space?" : "Erase for good?"
     }
-    if ticket?.kind == .freeSpace { return completed ? "Space returned" : "Return free space" }
+    if returnsSpace || ticket?.kind == .freeSpace {
+      return completed ? "Space returned" : "Return free space"
+    }
     if let eraseTarget { return completed ? "Erased" : "Erase \(eraseTarget.name)" }
     return completed ? "Linux removed" : "Erase Linux"
   }
@@ -370,26 +389,32 @@ struct AuroraRemovalSheet: View {
     .accessibilityElement(children: .combine)
   }
 
-  /// - Parameter keepingAccount: true right after the helper was set up with
-  ///   the typed account, which then also approves the removal.
-  @MainActor private func prepare(keepingAccount: Bool = false) async {
+  /// - Parameter helperJustStarted: true right after the helper was started
+  ///   for this session via macOS's standard administrator dialog.
+  @MainActor private func prepare(helperJustStarted: Bool = false) async {
     guard !busy else { return }
     busy = true
     defer { busy = false }
     ticket = nil
     showsApproval = false
     phrase = ""
-    if !keepingAccount { password = "" }
+    password = ""
     submitted = false
     completed = false
     message =
-      eraseTarget == nil
-      ? "Checking for an existing Aurora installation…" : "Checking the partitions to erase…"
+      returnsSpace
+      ? PlainLanguage.returnSpaceChecking
+      : (eraseTarget == nil
+        ? "Checking for an existing Aurora installation…" : "Checking the partitions to erase…")
     #if DEBUG || AURORA_PLAYGROUND
       if isSimulation {
         try? await Task.sleep(for: .milliseconds(350))
         if let eraseTarget {
           (ticket, message) = RemovalPreviewScenario.eraseTicket(eraseTarget)
+          return
+        }
+        if returnsSpace {
+          (ticket, message) = RemovalPreviewScenario.freeSpace.previewTicket
           return
         }
         if scenario == .none || scenario == .ambiguous || scenario == .helperUnavailable {
@@ -400,7 +425,7 @@ struct AuroraRemovalSheet: View {
         return
       }
     #endif
-    if !keepingAccount {
+    if !helperJustStarted {
       // An unreadable model counts as blocked: nothing privileged is set up
       // without knowing the Mac is one the installer allows.
       let blocked = (try? AppleSiliconHostInspector().isBlockedModel()) ?? true
@@ -414,13 +439,18 @@ struct AuroraRemovalSheet: View {
         message = PlainLanguage.removalServiceBusy
         return
       case .scan:
-        break
+        do {
+          try await InstallerHelperSetup.ensureSessionLease()
+        } catch {
+          message = PlainLanguage.removalServiceNotResponding
+          return
+        }
       case .credentialsFirst:
-        needsAccountFirst = true
+        needsHelperStart = true
         message = PlainLanguage.removalCredentialsFirst
         return
       case .switchedOff:
-        needsAccountFirst = true
+        needsHelperStart = true
         reenablingHelper = true
         message = PlainLanguage.removalSwitchedOff
         return
@@ -432,11 +462,17 @@ struct AuroraRemovalSheet: View {
     do {
       let submitter = try InstallerHelperSetup.submitter()
       client = submitter
-      let reply = try await submitter.removal(erasing: eraseTarget?.anchorUUID)
+      let reply = try await submitter.removal(
+        erasing: eraseTarget?.anchorUUID, returningSpace: returnsSpace)
       if let eraseTarget, let found = reply.ticket, !found.erases(exactly: eraseTarget.memberUUIDs)
       {
         // The scan would erase other partitions than the row shows, or can't
         // say which: never show a ticket for something the person didn't choose.
+        ticket = nil
+        message = PlainLanguage.removalTargetMismatch
+      } else if returnsSpace, let found = reply.ticket,
+        found.kind != .freeSpace || !found.deletions.isEmpty
+      {
         ticket = nil
         message = PlainLanguage.removalTargetMismatch
       } else {
@@ -448,54 +484,70 @@ struct AuroraRemovalSheet: View {
         InstallerHelperSetup.canInstall
         ? PlainLanguage.removalServiceNotResponding : PlainLanguage.removalServiceMissing
     }
-    // Nothing to confirm, so nothing for the typed password to approve.
     if ticket == nil {
       password = ""
     }
   }
 
-  /// Sets the helper up with the typed account, then scans as usual.
+  /// Starts the helper once for this session via macOS's standard administrator
+  /// dialog, then scans as usual.
   @MainActor private func setUpHelperThenScan() async {
-    guard needsAccountFirst, !busy else { return }
-    let authorization: MachineOwnerAuthorization
-    do {
-      authorization = try MachineOwnerAuthorization(
-        username: username, password: Data(password.utf8))
-    } catch {
-      message = "Enter a macOS administrator name and password."
-      return
-    }
+    guard needsHelperStart, !busy else { return }
     busy = true
     message = "Setting up the removal service…"
     do {
-      try await InstallerHelperSetup.ensure(
-        authorization, reenablingSwitchedOff: reenablingHelper)
+      try await InstallerHelperSetup.ensureWithSystemDialog(
+        reenablingSwitchedOff: reenablingHelper)
     } catch {
       busy = false
-      password = ""
       message = PlainLanguage.removalHelperSetupMessage(for: error)
       return
     }
     busy = false
-    needsAccountFirst = false
+    needsHelperStart = false
     reenablingHelper = false
-    await prepare(keepingAccount: true)
+    await prepare(helperJustStarted: true)
   }
 
   @MainActor private func remove() async {
     guard canRemove, let ticket else { return }
     actionError = nil
-    let authorization: MachineOwnerAuthorization?
-    do {
-      authorization =
-        isSimulation
-        ? nil : try MachineOwnerAuthorization(username: username, password: Data(password.utf8))
-    } catch {
-      message = "Enter a macOS administrator name and password."
-      actionError = message
-      return
+    let ownerAuthorization: MachineOwnerAuthorization?
+    let externalAuthorization: Data?
+    if isSimulation {
+      ownerAuthorization = nil
+      externalAuthorization = nil
+    } else if ticket.startupDisk != nil {
+      do {
+        ownerAuthorization = try MachineOwnerAuthorization(
+          username: username, password: Data(password.utf8))
+        externalAuthorization = nil
+      } catch {
+        message = "Enter a macOS administrator name and password."
+        actionError = message
+        return
+      }
+      password = ""
+    } else {
+      ownerAuthorization = nil
+      authorizing = true
+      busy = true
+      let authResult = await Task.detached {
+        SessionAuthorization.shared.authorizeAdminExternalForm(allowingDialog: true)
+      }.value
+      authorizing = false
+      busy = false
+      switch authResult {
+      case .authorized(let form):
+        externalAuthorization = form
+      case .cancelled:
+        actionError = PlainLanguage.removalAuthorizationCancelled
+        return
+      case .refused, .failed:
+        actionError = PlainLanguage.removalAuthorizationRefused
+        return
+      }
     }
-    password = ""
     busy = true
     submitted = true
     if ticket.kind == .eraseToFreeSpace {
@@ -503,6 +555,8 @@ struct AuroraRemovalSheet: View {
         ticket.startupDisk == nil
         ? "Erasing the partitions…"
         : "Setting macOS as the startup disk, then erasing the partitions…"
+    } else if ticket.kind == .freeSpace {
+      message = "Giving the free space back to macOS…"
     } else {
       message =
         ticket.startupDisk == nil
@@ -523,6 +577,11 @@ struct AuroraRemovalSheet: View {
             "“\(eraseTarget?.name ?? "The partitions")” was erased. Its space is now free to install into."
           return
         }
+        if ticket.kind == .freeSpace, returnsSpace {
+          completed = true
+          message = PlainLanguage.removalCompletedWithoutReply(freeSpace: true)
+          return
+        }
         completed = [.success, .asahi, .freeSpace, .startupDisk].contains(scenario)
         if [.interrupted, .reclaimFailed, .disconnected].contains(scenario) { onRequiresReview() }
         message = scenario.message
@@ -535,10 +594,18 @@ struct AuroraRemovalSheet: View {
       actionError = message
       return
     }
+    let erasing = ticket.kind == .eraseToFreeSpace ? eraseTarget?.anchorUUID : nil
     do {
-      let reply = try await client.removal(
-        ticket: ticket, confirmation: phrase, authorization: authorization,
-        erasing: ticket.kind == .eraseToFreeSpace ? eraseTarget?.anchorUUID : nil)
+      let reply: AuroraRemovalReply
+      if let externalAuthorization {
+        reply = try await client.removalAuthorized(
+          ticket: ticket, confirmation: phrase,
+          authorizationExternalForm: externalAuthorization, erasing: erasing)
+      } else {
+        reply = try await client.removal(
+          ticket: ticket, confirmation: phrase, authorization: ownerAuthorization,
+          erasing: erasing)
+      }
       completed = reply.completed
       if reply.requiresReview { onRequiresReview() }
       message = reply.message
@@ -548,6 +615,14 @@ struct AuroraRemovalSheet: View {
       message = PlainLanguage.removalNotStarted
       actionError = message
     } catch {
+      if await client.removalStatus(ticketID: ticket.id) == "complete" {
+        completed = true
+        message =
+          ticket.kind == .eraseToFreeSpace
+          ? "“\(eraseTarget?.name ?? "The partitions")” was erased. Its space is now free to install into."
+          : PlainLanguage.removalCompletedWithoutReply(freeSpace: ticket.kind == .freeSpace)
+        return
+      }
       let outcome = RemovalConnectionLoss(
         helperRetired: await RemovalOutcomeProbe.helperRetired(),
         macOSContainerBytes: RemovalOutcomeProbe.macOSContainerBytes(),

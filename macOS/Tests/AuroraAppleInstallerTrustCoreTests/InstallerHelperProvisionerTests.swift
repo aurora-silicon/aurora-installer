@@ -465,6 +465,44 @@
       XCTAssertNil(version)
     }
 
+    func testDialogProvisioningSkipsBlessWhenAlreadyCurrent() async {
+      let probe = FakeProbe(registered: true, version: "28")
+      let blesser = FakeBlesser(dialog: .blessed, installing: probe)
+      let outcome = await provisioner(probe, blesser: blesser).ensureCurrentWithDialog()
+      XCTAssertEqual(outcome, .alreadyCurrent)
+      XCTAssertTrue(blesser.calls.isEmpty)
+    }
+
+    func testDialogProvisioningStartsMissingHelperWithSystemDialog() async {
+      let probe = FakeProbe(registered: false, installsVersion: "28")
+      let blesser = FakeBlesser(dialog: .blessed, installing: probe)
+      let outcome = await provisioner(probe, blesser: blesser).ensureCurrentWithDialog()
+      XCTAssertEqual(outcome, .installedWithDialog)
+      XCTAssertEqual(blesser.calls, [.dialog])
+    }
+
+    func testDialogProvisioningRespectsDisabledUnlessReenabled() async {
+      let probe = FakeProbe(
+        registered: true, answering: false, loaded: false, installsVersion: "28")
+      let blesser = FakeBlesser(dialog: .blessed, installing: probe)
+      let leftOff = await provisioner(probe, blesser: blesser).ensureCurrentWithDialog()
+      XCTAssertEqual(leftOff, .disabled)
+      XCTAssertTrue(blesser.calls.isEmpty)
+      let reenabled = await provisioner(probe, blesser: blesser).ensureCurrentWithDialog(
+        reenablingSwitchedOff: true)
+      XCTAssertEqual(reenabled, .installedWithDialog)
+      XCTAssertEqual(blesser.calls, [.dialog])
+    }
+
+    func testDialogProvisioningRefusesToReplaceBusyOutdatedHelper() async {
+      let probe = FakeProbe(
+        registered: true, version: "27", installsVersion: "28", replacement: false)
+      let blesser = FakeBlesser(dialog: .blessed, installing: probe)
+      let outcome = await provisioner(probe, blesser: blesser).ensureCurrentWithDialog()
+      XCTAssertEqual(outcome, .busy)
+      XCTAssertTrue(blesser.calls.isEmpty)
+    }
+
     // MARK: Fixtures
 
     private let owner = try! MachineOwnerAuthorization(
