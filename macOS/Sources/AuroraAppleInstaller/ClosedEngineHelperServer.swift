@@ -305,7 +305,9 @@
         let record = try await Task.detached {
           try RecoveryAccountInstaller.inspect(completed.target)
         }.value
-        return RecoveryAccountReply(ticket: id, target: completed.target, record: record)
+        return RecoveryAccountReply(
+          ticket: id, target: completed.target, record: record,
+          vendorFirmware: completed.vendorFirmware)
       }
       guard let (approved, expiry) = recoveryAccountTargets[ticket], expiry > Date(),
         let observed = try await Task.detached(operation: {
@@ -346,7 +348,9 @@
         return try RecoveryAccountInstaller.finalize(observed.target, password: password)
       }.value
       recoveryAccountTargets[ticket] = (observed, Date().addingTimeInterval(1800))
-      return RecoveryAccountReply(ticket: ticket, target: observed.target, record: record)
+      return RecoveryAccountReply(
+        ticket: ticket, target: observed.target, record: record,
+        vendorFirmware: observed.vendorFirmware)
     }
 
     /// - Parameter erasing: Erase on the Partitions screen: the chosen row's

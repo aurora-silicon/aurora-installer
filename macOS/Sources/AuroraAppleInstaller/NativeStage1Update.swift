@@ -174,7 +174,9 @@
         "bootMode", "stage2Path", "bootstrap",
       ]
       guard let config = try? JSONSerialization.jsonObject(with: configuration) as? [String: Any],
-        Set(config.keys).subtracting(["allowCustomBootArguments", "installBootMode"]) == required,
+        Set(config.keys).subtracting([
+          "allowCustomBootArguments", "installBootMode", "vendorFirmwareCommitment",
+        ]) == required,
         config["installBootMode"].map({ ($0 as? String).flatMap(BootMode.init(rawValue:)) != nil })
           ?? true,
         config["schema"] as? Int == 2,
@@ -199,6 +201,27 @@
         let files = payloads["files"] as? [String: [String: Any]],
         files["raw/aura-raw.bin"] != nil, files["raw/boot.bin"] != nil
       else { throw NativeStage1UpdateError.changedInstallation }
+      do {
+        if let commitment = try VendorFirmwareProvenance.parseCommitment(
+          fromConfigData: configuration)
+        {
+          let provenance = try VendorFirmwareProvenance.parseManifestProvenance(
+            manifestData: manifest)
+          guard VendorFirmwareProvenance.sha256(manifest) == commitment.manifestSHA256,
+            provenance.origin == commitment.origin,
+            provenance.archiveSHA256 == commitment.archiveSHA256,
+            provenance.archiveBytes == commitment.archiveBytes,
+            provenance.planDigest == commitment.planDigest,
+            provenance.sourceBinding == commitment.sourceBinding,
+            provenance.systemUUID == binding.systemUUID,
+            provenance.groupUUID == binding.groupUUID,
+            provenance.prebootUUID == binding.prebootUUID,
+            provenance.espUUID.uppercased() == binding.espUUID.uppercased()
+          else { throw NativeStage1UpdateError.changedInstallation }
+        }
+      } catch {
+        throw NativeStage1UpdateError.changedInstallation
+      }
       guard !pending, let receipt,
         let record = try? JSONSerialization.jsonObject(with: receipt) as? [String: Any],
         record["status"] as? String == "installed",
@@ -356,8 +379,15 @@
       manifest["files"] = files
       manifest["defaultMode"] = candidate.mode.rawValue
       manifest["modes"] = [candidate.mode.rawValue: ["espPath": candidate.stage2Path]]
-      let configurationBytes = try json(configuration)
       let manifestBytes = try json(manifest)
+      // Preserve verified vendor firmware commitment across Stage 1 updates by
+      // rebinding manifestSHA256 to the rewritten manifest; never fabricate a
+      // commitment on a legacy installation that did not already have one.
+      if var commitment = configuration["vendorFirmwareCommitment"] as? [String: Any] {
+        commitment["manifestSHA256"] = NativeStubFileStore.hash(manifestBytes)
+        configuration["vendorFirmwareCommitment"] = commitment
+      }
+      let configurationBytes = try json(configuration)
 
       let old = try NativeHandoffFileTree(
         systemRoot.appendingPathComponent(NativeStage1Update.installData), protected: true,

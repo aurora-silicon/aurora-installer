@@ -47,18 +47,28 @@
         root: espRoot, volumeDevice: target.esp.identifier,
         namespace: approved.planDigest + "-recovery", verifyMount: environment.verifyMount,
         admitFilesystem: admitESPFilesystem)
-      let vendor = try JSONDecoder().decode(
-        NativeVendorFirmware.Receipt.self, from: file.readEvidence("native-vendor-firmware"))
+      let vendorBytes = try file.readEvidence("native-vendor-firmware")
+      let vendor = try JSONDecoder().decode(NativeVendorFirmware.Receipt.self, from: vendorBytes)
       let espReceipt = try JSONDecoder().decode(
         NativeESPFilesExecution.Receipt.self, from: file.readEvidence("native-esp-files"))
+      let expectedSourceBinding = NativeStubFileStore.hash(
+        try file.readEvidence("native-stub-file-binding"))
+      let approvedVendorFirmware: VendorFirmwareDigestSummary
+      do {
+        approvedVendorFirmware = try VendorFirmwareProvenance.approvedDigest(
+          fromReceiptData: vendorBytes, expectedPlan: approved.planDigest,
+          expectedGroupUUID: target.group, expectedESPUUID: target.esp.uuid,
+          expectedSourceBinding: expectedSourceBinding)
+      } catch {
+        throw NativeHandoffValidationError.invalidEvidence
+      }
       let required: Set<String> = [
         "vendorfw/firmware.tar", "vendorfw/firmware.cpio", "vendorfw/manifest.txt",
         "vendorfw/u-boot/asmedia/asm2214a-apple.bin",
       ]
       guard vendor.plan == approved.planDigest, vendor.groupUUID == target.group,
         vendor.espUUID == target.esp.uuid,
-        vendor.sourceBinding
-          == NativeStubFileStore.hash(try file.readEvidence("native-stub-file-binding")),
+        vendor.sourceBinding == expectedSourceBinding,
         Set(vendor.files.keys) == required,
         espReceipt.stage1.bytes > 0,
         try NativeStubFileStore(tree: system, owner: owner).identity(
@@ -92,18 +102,10 @@
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.group.uppercased(),
         info["MountPoint"] as? String == systemRoot.path
       else { throw NativeHandoffValidationError.invalidTarget }
-      var config: [String: Any] = [
-        "schema": 2, "volumeName": name,
-        "systemUUID": try NativeSourceBootstrap.uuid(target.system.uuid),
-        "groupUUID": try NativeSourceBootstrap.uuid(target.group),
-        "prebootUUID": try NativeSourceBootstrap.uuid(target.volume("Preboot").uuid),
-        "espUUID": try NativeSourceBootstrap.uuid(target.esp.uuid),
-        "bootMode": bootMode, "stage2Path": stage2Path,
-        "bootstrap": bootstrap.configuration,
-        "allowCustomBootArguments": RecoveryBootPolicyArguments.allowsCustomBootArguments(
-          deviceIdentifier: package.deviceIdentifier),
-      ]
-      if installBootMode != .dualBoot { config["installBootMode"] = installBootMode.rawValue }
+      let canonicalSystemUUID = try NativeSourceBootstrap.uuid(target.system.uuid)
+      let canonicalGroupUUID = try NativeSourceBootstrap.uuid(target.group)
+      let canonicalPrebootUUID = try NativeSourceBootstrap.uuid(target.volume("Preboot").uuid)
+      let canonicalESPUUID = try NativeSourceBootstrap.uuid(target.esp.uuid)
       var files = vendor.files
       files["raw/aura-raw.bin"] = espReceipt.stage1
       files["raw/boot.bin"] = stage2
@@ -118,20 +120,52 @@
         }
         files["macho/aura-secure-boot.macho"] = entry.identity
       }
+      let provenance = VendorFirmwareProvenanceRecord(
+        planDigest: approvedVendorFirmware.planDigest,
+        sourceBinding: approvedVendorFirmware.sourceBinding,
+        systemUUID: canonicalSystemUUID,
+        groupUUID: canonicalGroupUUID,
+        prebootUUID: canonicalPrebootUUID,
+        espUUID: canonicalESPUUID,
+        archiveSHA256: approvedVendorFirmware.sha256,
+        archiveBytes: approvedVendorFirmware.bytes)
       var manifest: [String: Any] = [
         "schema": 2, "defaultMode": bootMode,
         "modes": [bootMode: ["espPath": stage2Path]],
         "vendorFirmware": vendor.files.keys.sorted(),
+        "vendorFirmwareProvenance": provenance.jsonDictionary(),
         "files": files.mapValues { ["sha256": $0.sha256, "bytes": $0.bytes] as [String: Any] },
       ]
       // An unpadded installation's manifest keeps the shape a raw one had.
       if !mode.executeWindow { manifest["nestedVirtualization"] = false }
-      let configuration = try json(config)
       let payloadManifest = try json(manifest)
+      let commitment = VendorFirmwareCommitment(
+        planDigest: approvedVendorFirmware.planDigest,
+        sourceBinding: approvedVendorFirmware.sourceBinding,
+        archiveSHA256: approvedVendorFirmware.sha256,
+        archiveBytes: approvedVendorFirmware.bytes,
+        manifestSHA256: NativeStubFileStore.hash(payloadManifest))
+      var config: [String: Any] = [
+        "schema": 2, "volumeName": name,
+        "systemUUID": canonicalSystemUUID,
+        "groupUUID": canonicalGroupUUID,
+        "prebootUUID": canonicalPrebootUUID,
+        "espUUID": canonicalESPUUID,
+        "bootMode": bootMode, "stage2Path": stage2Path,
+        "bootstrap": bootstrap.configuration,
+        "allowCustomBootArguments": RecoveryBootPolicyArguments.allowsCustomBootArguments(
+          deviceIdentifier: package.deviceIdentifier),
+        "vendorFirmwareCommitment": commitment.jsonDictionary(),
+      ]
+      if installBootMode != .dualBoot { config["installBootMode"] = installBootMode.rawValue }
+      let configuration = try json(config)
       let templateIdentity = try NativeRecoveryTemplate.templateIdentity(template, owner: owner)
       let publication = try json([
         "plan_digest": approved.planDigest, "binding_digest": package.bindingDigest,
         "configuration": config, "manifest": manifest,
+        "vendor_firmware_sha256": approvedVendorFirmware.sha256,
+        "vendor_firmware_bytes": approvedVendorFirmware.bytes,
+        "vendor_firmware_manifest_sha256": commitment.manifestSHA256,
         "template_sha256": NativeStubFileStore.hash(templateIdentity),
       ])
       // This durable identity authorizes retry of either publication. An app

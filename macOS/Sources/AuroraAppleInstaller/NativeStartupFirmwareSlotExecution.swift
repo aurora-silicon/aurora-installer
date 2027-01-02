@@ -1,5 +1,6 @@
 #if os(macOS)
   import Foundation
+  import RecoveryAccountCore
 
   /// The parts of slot creation that don't touch a disk: the plan's identity,
   /// the slot's Recovery inputs and the operation's journal.
@@ -85,7 +86,9 @@
       ]
       guard configuration.count <= 65_536, manifest.count <= 1 << 20,
         var config = try? JSONSerialization.jsonObject(with: configuration) as? [String: Any],
-        Set(config.keys).subtracting(["allowCustomBootArguments", "installBootMode"]) == required,
+        Set(config.keys).subtracting([
+          "allowCustomBootArguments", "installBootMode", "vendorFirmwareCommitment",
+        ]) == required,
         config["installBootMode"].map({ ($0 as? String).flatMap(BootMode.init(rawValue:)) != nil })
           ?? true,
         config["schema"] as? Int == 2,
@@ -104,6 +107,23 @@
           files[$0]?["sha256"] is String
         })
       else { throw ExecutionError.changedInstallation }
+      do {
+        if let commitment = try VendorFirmwareProvenance.parseCommitment(
+          fromConfigData: configuration)
+        {
+          let provenance = try VendorFirmwareProvenance.parseManifestProvenance(
+            manifestData: manifest)
+          guard VendorFirmwareProvenance.sha256(manifest) == commitment.manifestSHA256,
+            provenance.origin == commitment.origin,
+            provenance.archiveSHA256 == commitment.archiveSHA256,
+            provenance.archiveBytes == commitment.archiveBytes,
+            provenance.planDigest == commitment.planDigest,
+            provenance.sourceBinding == commitment.sourceBinding
+          else { throw ExecutionError.changedInstallation }
+        }
+      } catch {
+        throw ExecutionError.changedInstallation
+      }
       let fresh = [slot.systemUUID, slot.groupUUID, slot.prebootUUID]
       guard slot.title == plan.title, (try? fresh.map(NativeSourceBootstrap.uuid)) != nil,
         Set(fresh).count == 3, Set(fresh).isDisjoint(with: installed)
@@ -112,6 +132,10 @@
       config["systemUUID"] = slot.systemUUID
       config["groupUUID"] = slot.groupUUID
       config["prebootUUID"] = slot.prebootUUID
+      // The cloned startup slot changes System/Group/Preboot UUIDs while keeping
+      // the installation's manifest verbatim, so do not re-attribute the
+      // original installation's commitment to the cloned slot's UUIDs.
+      config.removeValue(forKey: "vendorFirmwareCommitment")
       return RecoveryInputs(
         configuration: try JSONSerialization.data(
           withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]),

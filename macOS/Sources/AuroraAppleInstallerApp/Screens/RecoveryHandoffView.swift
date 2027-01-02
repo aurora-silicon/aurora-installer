@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import RecoveryAccountCore
 import SwiftUI
 
 struct RecoveryHandoffView: View {
@@ -22,6 +23,7 @@ struct RecoveryHandoffView: View {
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
+  @State private var showingVendorFirmware = false
   /// The password sheet that chooses the new system as the startup disk again.
   @State private var startupDiskSheet: CredentialSheetContext?
   @Environment(\.installerFlavour) private var flavour
@@ -171,6 +173,12 @@ struct RecoveryHandoffView: View {
           .auroraSecondaryButton()
           .disabled(busy)
       }
+      if session?.recoveryAccount?.vendorFirmware != nil {
+        Button("Vendor Firmware SHA-256…") { showingVendorFirmware = true }
+          .auroraSecondaryButton()
+          .disabled(busy)
+          .accessibilityIdentifier("handoff-vendorfw-digest")
+      }
       NativeSpinner().controlSize(.small)
         .frame(width: 16, height: 16).opacity(busy ? 1 : 0)
         .accessibilityHidden(!busy).accessibilityLabel("Preparing to shut down")
@@ -227,6 +235,14 @@ struct RecoveryHandoffView: View {
     }
     .sheet(isPresented: $showingDetails) {
       InstallerDetailsSheet(title: "Details", text: failure ?? "") { showingDetails = false }
+    }
+    .sheet(isPresented: $showingVendorFirmware) {
+      if let firmware = session?.recoveryAccount?.vendorFirmware {
+        InstallerDetailsSheet(
+          title: "Vendor Firmware SHA-256",
+          text: firmware.formattedOwnerReport
+        ) { showingVendorFirmware = false }
+      }
     }
   }
 

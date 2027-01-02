@@ -614,6 +614,24 @@ enum RecoveryActions {
     // A successful setup must retain a usable per-device repair baseline.
     _ = try RecoveryBaseline.firmware(
       manifest: m, root: payloadRoot())
+    // When the installer recorded a vendor firmware provenance commitment,
+    // verify the staged baseline before any mount, write, or kmutil
+    // enrollment, and retain only the verified receipt fields for finalize.
+    let verifiedVendorFirmwareReceiptFields: [String: Any]
+    if let commitment = config.vendorFirmwareCommitment {
+      let verified = try VendorFirmwareProvenance.verifyBaseline(
+        installDataRoot: try RecoveryInstallData.directory(system: volume),
+        expectedTarget: VendorFirmwareTargetBinding(
+          systemUUID: config.systemUUID, groupUUID: config.groupUUID,
+          prebootUUID: config.prebootUUID, espUUID: config.espUUID,
+          planDigest: commitment.planDigest, sourceBinding: commitment.sourceBinding))
+      verifiedVendorFirmwareReceiptFields = commitment.receiptFields()
+      InstallerLog.shared.append(
+        "Verified vendor firmware baseline before enrollment: sha256:\(verified.sha256) "
+          + "(\(verified.bytes) bytes, origin \(verified.origin)).")
+    } else {
+      verifiedVendorFirmwareReceiptFields = [:]
+    }
     let modes = m["modes"] as? [String: [String: Any]]
     guard let entry = modes?[selection.mode.rawValue],
       let destination = entry["espPath"] as? String, destination == config.stage2Path
@@ -821,6 +839,7 @@ enum RecoveryActions {
           // A later Stage 1 update fills the same keys; public keys only.
           for (key, value) in keys?.receiptFields ?? [:] { installation[key] = value }
           for (key, value) in policy?.receiptFields ?? [:] { installation[key] = value }
+          for (key, value) in verifiedVendorFirmwareReceiptFields { installation[key] = value }
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
               withJSONObject: installation, options: [.prettyPrinted, .sortedKeys]), to: receipt)
@@ -1204,6 +1223,117 @@ extension RecoveryActions {
       read: RecoveryAccountInstaller.readConfinedRecord)
   }
 
+  /// Read-only local password check for `owner` against the target Data volume
+  /// or, for source-volume-owner bootstrap installs, the recorded source macOS
+  /// Data volume. Never mounts read-write and never enrolls or modifies boot.
+  static func authenticateOwnerReadOnly(_ owner: RecoveryOwner, password: Data) throws -> Bool {
+    func mountReadOnlyIfNeeded(_ volumeUUID: String, expectedGroup: String) throws -> URL? {
+      var info = try disk(volumeUUID)
+      guard (info["VolumeUUID"] as? String)?.uppercased() == volumeUUID.uppercased(),
+        (info["APFSVolumeGroupID"] as? String)?.uppercased() == expectedGroup.uppercased()
+      else { return nil }
+      if (info["MountPoint"] as? String)?.isEmpty != false {
+        _ = try run("/usr/sbin/diskutil", ["mount", "readOnly", volumeUUID])
+        info = try disk(volumeUUID)
+      }
+      guard (info["VolumeUUID"] as? String)?.uppercased() == volumeUUID.uppercased(),
+        let mount = info["MountPoint"] as? String, mount.hasPrefix("/")
+      else { return nil }
+      return URL(fileURLWithPath: mount, isDirectory: true)
+    }
+
+    if let targetDataUUID = try? RecoveryAccountInstaller.pairedDataUUID(
+      systemUUID: systemUUID, groupUUID: groupUUID),
+      let targetMount = try mountReadOnlyIfNeeded(targetDataUUID, expectedGroup: groupUUID),
+      try RecoveryAccountInstaller.verifyReadOnlyLocalPassword(
+        dataVolumeMount: targetMount, username: owner.username,
+        expectedUserUUID: owner.uuid.uuidString, password: password)
+    {
+      return true
+    }
+
+    if let bootstrap = try configuration.get().bootstrap {
+      let bytes = try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+      guard
+        let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+          as? [String: Any]
+      else { return false }
+      for container in tree["Containers"] as? [[String: Any]] ?? [] {
+        for volume in container["Volumes"] as? [[String: Any]] ?? [] {
+          let roles = volume["Roles"] as? [String] ?? []
+          guard roles.contains("Data"), let id = volume["APFSVolumeUUID"] as? String else {
+            continue
+          }
+          guard
+            let sourceMount = try? mountReadOnlyIfNeeded(
+              id, expectedGroup: bootstrap.sourceGroupUUID)
+          else { continue }
+          if try RecoveryAccountInstaller.verifyReadOnlyLocalPassword(
+            dataVolumeMount: sourceMount, username: owner.username,
+            expectedUserUUID: owner.uuid.uuidString, password: password)
+          {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  /// Authenticated, strictly read-only `aura vendorfw-digest` action.
+  /// Verifies paired Recovery, target identity, and owner password before
+  /// exporting this Mac's trusted vendor firmware SHA-256 and exact byte size.
+  static func exportVendorFirmwareDigestCommand() throws -> VendorFirmwareDigestSummary {
+    let installData = try RecoveryInstallData.directory(system: volume)
+    return try RecoveryVendorFirmwareExport.export(
+      installDataRoot: installData,
+      requireEnvironment: { try requireEnrollmentEnvironment() },
+      resolveTarget: {
+        let config = try configuration.get()
+        return VendorFirmwareTargetBinding(
+          systemUUID: config.systemUUID, groupUUID: config.groupUUID,
+          prebootUUID: config.prebootUUID, espUUID: config.espUUID)
+      },
+      resolveOwner: { try resolveOwner() },
+      readPassword: { readSecret("Password for \($0.username): ") },
+      authenticateOwner: { try authenticateOwnerReadOnly($0, password: $1) },
+      readInstallationReceipt: {
+        try VendorFirmwareProvenance.readOptionalFile(
+          at: receipt, maximum: 65536, read: RecoveryAccountInstaller.protectedRead)
+      })
+  }
+
+  /// Owner-authenticated `aura vendorfw-restore` action. Verifies paired
+  /// Recovery, target binding, owner password, and `VendorFirmwareProvenance`
+  /// BEFORE mounting read-write or touching the ESP, then restores only the
+  /// verified `vendorfw/*` set with backup/rollback while leaving Stage 2
+  /// untouched.
+  static func restoreVendorFirmwareCommand() throws -> VendorFirmwareDigestSummary {
+    let installData = try RecoveryInstallData.directory(system: volume)
+    return try RecoveryVendorFirmwareExport.restore(
+      installDataRoot: installData,
+      requireEnvironment: { try requireEnrollmentEnvironment() },
+      resolveTarget: {
+        let config = try configuration.get()
+        return VendorFirmwareTargetBinding(
+          systemUUID: config.systemUUID, groupUUID: config.groupUUID,
+          prebootUUID: config.prebootUUID, espUUID: config.espUUID)
+      },
+      resolveOwner: { try resolveOwner() },
+      readPassword: { readSecret("Password for \($0.username): ") },
+      authenticateOwner: { try authenticateOwnerReadOnly($0, password: $1) },
+      readInstallationReceipt: {
+        try VendorFirmwareProvenance.readOptionalFile(
+          at: receipt, maximum: 65536, read: RecoveryAccountInstaller.protectedRead)
+      },
+      mountReadWrite: { try run("/sbin/mount", ["-u", "-w", volume.path]) },
+      resolveESP: { try esp() },
+      backupDirectory: {
+        state.appendingPathComponent("vendorfw-restore-" + UUID().uuidString + ".before")
+      },
+      write: { try atomic($0, to: $1) })
+  }
+
   static func cli(_ arguments: [String]) throws {
     if arguments.first == "recovery-status" {
       guard arguments == ["recovery-status"] else {
@@ -1215,6 +1345,22 @@ extension RecoveryActions {
         throw RecoveryFailure(
           message: "Could not verify the installed system and paired Recovery. Keep macOS.")
       }
+      return
+    }
+    if arguments.first == "vendorfw-digest" {
+      guard arguments == ["vendorfw-digest"] else {
+        throw RecoveryFailure(message: "Usage: aura vendorfw-digest")
+      }
+      let summary = try exportVendorFirmwareDigestCommand()
+      print(summary.formattedOwnerReport)
+      return
+    }
+    if arguments.first == "vendorfw-restore" {
+      guard arguments == ["vendorfw-restore"] else {
+        throw RecoveryFailure(message: "Usage: aura vendorfw-restore")
+      }
+      let summary = try restoreVendorFirmwareCommand()
+      print(RecoveryVendorFirmwareExport.formattedRestoreReport(summary))
       return
     }
     try recoveryOnly()
@@ -1269,7 +1415,9 @@ extension RecoveryActions {
     default:
       throw RecoveryFailure(
         message:
-          "Usage: aura [recover | finish-recovery-account | recovery-status | debug on/off | proxy on/off | remove-macos [--dry-run]]"
+          "Usage: aura [recover | finish-recovery-account | recovery-status | "
+          + "vendorfw-digest | vendorfw-restore | debug on/off | proxy on/off | "
+          + "remove-macos [--dry-run]]"
       )
     }
   }
