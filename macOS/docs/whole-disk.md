@@ -37,6 +37,32 @@ When the account is missing, removal stops before reading the disk and says why:
 
 Removal runs only in the installation's own paired Recovery (the same `bputil -d -v <group>` gate as enrollment), which proves that 1TR works before it becomes the Mac's only paired Recovery.
 
+### Hardware results for the recovery key and the first owner (2026-12-20 to 2026-12-24)
+
+These runs are why removal stays disabled. Apart from the owner-first install itself, they used development builds and manual steps that are not a supported flow.
+
+**Owner-first install, J700AP MacBook Neo, macOS 27.3.1 with a FileVault Personal Recovery Key, paired Recovery 27.2.** Aurora (Fedora, encrypted root) was installed beside macOS with `v0.2.0-beta.3.1`, which predates [#704](https://github.com/aurora-silicon/aurora-installer/pull/704) and [#724](https://github.com/aurora-silicon/aurora-installer/pull/724), and the recovery account was authorized in Startup Disk.
+
+- Authorization left the account at `awaiting-ownership` with no Preboot recovery metadata, and Aurora Installer did not open by itself in paired Recovery. Running `/Volumes/<name>/aura` in Terminal, entering the account's password and restarting finalized it, with the Preboot metadata complete.
+- The startup container still had no `PersonalRecovery` or `iCloudRecovery` entry. A recovery key on macOS and Startup Disk authorization do not enroll one for Aurora, so `MacOSRemoval.hasRecoveryKey` refuses removal, as intended.
+- With macOS present, `Options` → Utilities → Terminal worked. Nothing was removed in this run.
+
+**Recovery key enrollment, same Mac.** No supported way to add a Personal Recovery Key to the startup container's Data volume was found:
+
+- Paired Recovery has no `fdesetup`, and the copy on the macOS System volume does not load there.
+- In booted macOS, `fdesetup changerecovery -device <Data volume>` exits 12. `fdesetup enable -device <Data volume>` fails to start encryption and never prints a key. Running it in a chroot on another APFS volume does not work either.
+- `diskutil apfs` has no verb that adds a recovery key.
+- A native helper that used `APFS.framework` failed and left the volume without a recovery key: the credential context it needs is refused without an entitlement that Apple restricts, and a locally signed helper carrying that entitlement is killed at launch.
+
+**Removal with a finalized owner, J293AP MacBook Pro, paired Recovery 27.2.** Deleting macOS with `diskutil apfs deleteContainer`, without moving any partition, still led to *"Your Mac has no volumes to recover."* So a finalized owner without a recovery key is not enough, and the lockout does not depend on moving the startup container. Five attempts to enroll a recovery key failed on this Mac too, and metadata changes on the Preboot, System and Data volumes did not clear the lockout.
+
+**First owner created after macOS is gone, same J293AP.** An experimental recovery-first install ([#667](https://github.com/aurora-silicon/aurora-installer/pull/667), closed unmerged) deleted macOS before Aurora had an owner:
+
+- With a local account made by `dscl` as the only volume owner and no LocalPolicy, paired Recovery and System Recovery both stopped at *Activate Mac*, which failed with *"Failed to create activation request."* Neither gave a Terminal; only *Erase Mac* or a DFU restore was left. System Recovery is therefore not a fallback in this state.
+- Without that account, selecting the new system in Startup Options activated the Mac, wrote a valid LocalPolicy and kept Terminal available. Creating the first owner from there still failed: the Secure Enclave refused a new volume key with `0xe00002d8`, and `diskutil apfs encryptVolume` and `addVolume -passphrase` failed with the same error.
+- Both `diskutil` commands worked in paired Recovery once macOS setup had created an owner, and also after a clean DFU restore before any owner existed. Having no owner does not explain the refusal by itself; the cause is not known.
+
+
 ## Flow
 
 Post-install ("reclaim macOS space"), from Aurora:
