@@ -29,6 +29,13 @@ let playgroundSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_PLAYGROUND"] == "1"
   ? [.define("AURORA_PLAYGROUND")] : []
 
+/// The app's windows are built for size: the download app has a size limit,
+/// and this code waits on people, not on the processor. The privileged helper
+/// and the code it shares with the app keep the default, built for speed.
+let interfaceSizeSettings: [SwiftSetting] = [
+  .unsafeFlags(["-Osize"], .when(configuration: .release))
+]
+
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
   platforms: [
@@ -126,7 +133,7 @@ let package = Package(
       name: "AuroraInstallerUXCore",
       dependencies: ["AuroraAppleInstallerTrustCore", "RecoveryAccountCore"],
       path: "Sources/AuroraInstallerUXCore",
-      swiftSettings: playgroundSettings
+      swiftSettings: playgroundSettings + interfaceSizeSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerApp",
@@ -137,7 +144,7 @@ let package = Package(
         "RecoveryAccountCore",
       ],
       path: "Sources/AuroraAppleInstallerApp",
-      swiftSettings: flavourSettings + playgroundSettings
+      swiftSettings: flavourSettings + playgroundSettings + interfaceSizeSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerHelper",
