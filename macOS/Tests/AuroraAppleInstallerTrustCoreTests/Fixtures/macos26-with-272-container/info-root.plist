@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>APFSContainerFree</key>
+	<integer>64070000640</integer>
+	<key>APFSContainerReference</key>
+	<string>disk4</string>
+	<key>APFSContainerSize</key>
+	<integer>177509212160</integer>
+	<key>APFSPhysicalStores</key>
+	<array>
+		<dict>
+			<key>APFSPhysicalStore</key>
+			<string>disk0s2</string>
+		</dict>
+	</array>
+	<key>APFSSnapshot</key>
+	<true/>
+	<key>APFSVolumeGroupID</key>
+	<string>26270000-0000-4000-8000-000000000200</string>
+	<key>Content</key>
+	<string>41504653-0000-11AA-AA11-00306543ECAC</string>
+	<key>DeviceBlockSize</key>
+	<integer>4096</integer>
+	<key>DeviceIdentifier</key>
+	<string>disk4s1s1</string>
+	<key>DeviceNode</key>
+	<string>/dev/disk4s1s1</string>
+	<key>DeviceTreePath</key>
+	<string>IODeviceTree:/arm-io/ans@8F400000/iop-ans-nub/AppleANS3NVMeController</string>
+	<key>DiskUUID</key>
+	<string>26270000-0000-4000-8000-000000000299</string>
+	<key>Internal</key>
+	<true/>
+	<key>MountPoint</key>
+	<string>/</string>
+	<key>ParentWholeDisk</key>
+	<string>disk4</string>
+	<key>Size</key>
+	<integer>177509212160</integer>
+	<key>TotalSize</key>
+	<integer>177509212160</integer>
+	<key>VirtualOrPhysical</key>
+	<string>Virtual</string>
+	<key>VolumeName</key>
+	<string>Macintosh HD</string>
+	<key>WholeDisk</key>
+	<false/>
+	<key>WritableVolume</key>
+	<false/>
+</dict>
+</plist>

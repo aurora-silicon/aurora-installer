@@ -504,6 +504,10 @@
       let fake = FakeDiskutil(model)
       fake.volumesWithoutRoles = [model.macOSContainerUUID]
       XCTAssertThrowsError(try fake.makeOperator().snapshot())
+
+      let duplicate = FakeDiskutil(model)
+      duplicate.duplicateGroupOnMacOS = true
+      XCTAssertThrowsError(try duplicate.makeOperator().snapshot())
     }
 
     /// Each refusal says which check it was and on which partition, never a
@@ -534,6 +538,9 @@
       XCTAssertEqual(
         refusal { $0.override["info -plist disk0s2"] = ["DiskUUID": ""] },
         says("D23: disk0s2 has no DiskUUID"))
+      XCTAssertEqual(
+        refusal { $0.duplicateGroupOnMacOS = true },
+        says("D21: an APFS volume is in two volume groups"))
       XCTAssertEqual(
         refusal {
           $0.override["info -plist disk0s2"] = [
@@ -612,6 +619,44 @@
       }
     }
 
+    func testPlistGuardMapsBrokenTruncatedAndNonDictionaryToD22WhilePreservingCommandErrors()
+      throws
+    {
+      let validData = try PropertyListSerialization.data(
+        fromPropertyList: ["DeviceIdentifier": "disk0"], format: .xml, options: 0)
+      let arrayData = try PropertyListSerialization.data(
+        fromPropertyList: ["disk0", "disk1"], format: .xml, options: 0)
+      let truncatedData = validData.prefix(validData.count / 2)
+      let brokenData = Data("not a valid property list <<<".utf8)
+
+      // 1. Broken, truncated, and list-instead-of-table outputs all map to D22.
+      for (label, payload) in [
+        ("broken", brokenData),
+        ("truncated", Data(truncatedData)),
+        ("array", arrayData),
+      ] {
+        let disks = MacRemovalDiskOperator(commands: { _ in payload })
+        XCTAssertThrowsError(try disks.plist(["list", "-plist"]), label) { error in
+          guard let failure = error as? RemovalFailure else {
+            return XCTFail("\(label): expected RemovalFailure, got \(error)")
+          }
+          XCTAssertTrue(failure.message.contains("D22"), "\(label): \(failure.message)")
+        }
+      }
+
+      // 2. Valid dictionary plist parses normally.
+      let validDisks = MacRemovalDiskOperator(commands: { _ in validData })
+      let parsed = try validDisks.plist(["list", "-plist"])
+      XCTAssertEqual(parsed["DeviceIdentifier"] as? String, "disk0")
+
+      // 3. A failed command preserves its own error without rewriting to D22.
+      struct CommandFailure: Error, Equatable {}
+      let failingDisks = MacRemovalDiskOperator(commands: { _ in throw CommandFailure() })
+      XCTAssertThrowsError(try failingDisks.plist(["list", "-plist"])) { error in
+        XCTAssertEqual(error as? CommandFailure, CommandFailure())
+      }
+    }
+
     private func temporaryDirectory() throws -> URL {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "removal-operator-\(UUID())")
@@ -641,6 +686,7 @@
     /// Points m1n1/boot.bin's cluster chain back at itself.
     var corruptESP = false
     var duplicateGroupMembership = false
+    var duplicateGroupOnMacOS = false
     /// Containers whose volumes `diskutil` lists without their roles.
     var volumesWithoutRoles = Set<String>()
     var nvram: String
@@ -807,9 +853,10 @@
                 },
               ]
             }
-            if duplicateGroupMembership, let first = listed.first,
-              container.uuid != model.macOSContainerUUID
-            {
+            let injectDuplicate =
+              (duplicateGroupMembership && container.uuid != model.macOSContainerUUID)
+              || (duplicateGroupOnMacOS && container.uuid == model.macOSContainerUUID)
+            if injectDuplicate, let first = listed.first {
               var copy = first
               copy["APFSVolumeGroupUUID"] = RemovalFixtures.id(990)
               listed.append(copy)

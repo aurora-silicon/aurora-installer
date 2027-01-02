@@ -11,6 +11,32 @@
     let journal: String
   }
 
+  /// An installation whose APFS startup container couldn't be listed by the
+  /// running macOS (for example a newer macOS 27.2 stub on macOS 26), proved
+  /// by the installer's own digest-bound execution journal.
+  struct RemovalUnlistedInstallation: Codable, Equatable, Sendable {
+    let name: String
+    let stub: RemovalPartition
+    let esp: RemovalPartition
+    let linux: [RemovalPartition]
+    /// The binding of the installer journal that installed these partitions.
+    let journal: String
+    var members: [RemovalPartition] { [stub, esp] + linux }
+
+    func live(in snapshot: RemovalSnapshot) -> RemovalUnlistedInstallation? {
+      func current(_ part: RemovalPartition) -> RemovalPartition? {
+        snapshot.partitions.first { $0 == part }
+      }
+      guard let stub = current(stub), let esp = current(esp),
+        !snapshot.containers.contains(where: { $0.storeUUID == stub.uuid })
+      else { return nil }
+      let linux = self.linux.compactMap(current)
+      guard linux.count == self.linux.count else { return nil }
+      return RemovalUnlistedInstallation(
+        name: name, stub: stub, esp: esp, linux: linux, journal: journal)
+    }
+  }
+
   /// The installer's own journals. A partial install never got as far as the
   /// files removal otherwise checks, so only its journal can prove it is ours.
   protocol RemovalInstallJournals: Sendable {
@@ -23,12 +49,23 @@
     /// of the asahi installer's `asahi/installer.log` and m1n1 step-2 object.
     func installer(of installation: RemovalInstallation, in snapshot: RemovalSnapshot) throws
       -> String?
+    /// The one fresh-install journal that created and installed this startup
+    /// container, EFI partition and Linux partitions when the running macOS
+    /// couldn't list the startup container's APFS volumes; nil when none did.
+    func unlistedInstaller(
+      stub: RemovalPartition, esp: RemovalPartition, linux: [RemovalPartition],
+      in snapshot: RemovalSnapshot
+    ) throws -> (journal: String, name: String)?
   }
 
   extension RemovalInstallJournals {
     func installer(of installation: RemovalInstallation, in snapshot: RemovalSnapshot) throws
       -> String?
     { nil }
+    func unlistedInstaller(
+      stub: RemovalPartition, esp: RemovalPartition, linux: [RemovalPartition],
+      in snapshot: RemovalSnapshot
+    ) throws -> (journal: String, name: String)? { nil }
   }
 
   struct NativeRemovalInstallJournals: RemovalInstallJournals {
@@ -38,7 +75,8 @@
     func creator(of stub: RemovalPartition, in snapshot: RemovalSnapshot) throws -> String? {
       try journal(naming: stub.identifier) { transcript, evidence in
         Self.created(stub, transcript: transcript, snapshot: snapshot, evidence: evidence)
-      }
+          ? () : nil
+      }?.binding
     }
 
     func installer(of installation: RemovalInstallation, in snapshot: RemovalSnapshot) throws
@@ -47,14 +85,31 @@
       try journal(naming: installation.stub.identifier) { transcript, evidence in
         Self.installed(
           installation, transcript: transcript, snapshot: snapshot, evidence: evidence)
-      }
+          ? () : nil
+      }?.binding
     }
 
-    /// The binding of the one released journal `proves` accepts.
-    private func journal(
+    func unlistedInstaller(
+      stub: RemovalPartition, esp: RemovalPartition, linux: [RemovalPartition],
+      in snapshot: RemovalSnapshot
+    ) throws -> (journal: String, name: String)? {
+      guard
+        let match = try journal(
+          naming: stub.identifier,
+          where: { transcript, evidence in
+            Self.installedUnlisted(
+              stub: stub, esp: esp, linux: linux, transcript: transcript, snapshot: snapshot,
+              evidence: evidence)
+          })
+      else { return nil }
+      return (match.binding, match.value)
+    }
+
+    /// The binding and matched payload of the one released journal `proves` accepts.
+    private func journal<T>(
       naming identifier: String,
-      where proves: (Data, (String) throws -> Data) -> Bool
-    ) throws -> String? {
+      where proves: (Data, (String) throws -> Data) -> T?
+    ) throws -> (binding: String, value: T)? {
       let directory = workingDirectory.appendingPathComponent(
         "execution-journals", isDirectory: true)
       guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
@@ -66,14 +121,15 @@
           message: "Too many installation records need review. Nothing was changed.")
       }
       let tree = try NativeHandoffFileTree(directory, protected: true, owner: owner)
-      var found = [String]()
+      var found = [(binding: String, value: T)]()
       for name in names {
         let transcript = try tree.read(name, maximum: 4 << 20)
         guard
-          proves(transcript, { try tree.read(name + "." + $0 + ".evidence", maximum: 1 << 20) }),
+          let value = proves(
+            transcript, { try tree.read(name + "." + $0 + ".evidence", maximum: 1 << 20) }),
           Self.released(directory.appendingPathComponent(name), owner: owner)
         else { continue }
-        found.append(String(name.dropLast(".jsonl".count)))
+        found.append((String(name.dropLast(".jsonl".count)), value))
       }
       guard found.count <= 1 else {
         throw RemovalFailure(
@@ -145,6 +201,51 @@
         recorded.partitionUUID.uppercased() == live.uuid.uppercased()
           && recorded.partitionSizeBytes == live.size
       }
+    }
+
+    /// Same digest-bound journal proof as `installed`, used when the running
+    /// macOS couldn't list the startup container's APFS volumes (for example a
+    /// macOS 27.2 stub on macOS 26). Returns the installation's recorded title.
+    static func installedUnlisted(
+      stub: RemovalPartition, esp: RemovalPartition, linux rawLinux: [RemovalPartition],
+      transcript: Data, snapshot: RemovalSnapshot, evidence: (String) throws -> Data
+    ) -> String? {
+      func checked(_ identifier: String, in checkpoints: [ValidatedEngineCheckpoint]) -> Data? {
+        guard let checkpoint = checkpoints.first(where: { $0.identifier == identifier }),
+          let bytes = try? evidence(identifier),
+          SHA256Digest(hashing: bytes).rawValue == checkpoint.evidenceDigest
+        else { return nil }
+        return bytes
+      }
+      let linux = rawLinux.sorted { $0.offset < $1.offset }
+      guard stub.uuid != snapshot.macOSStoreUUID, stub.type == "Apple_APFS",
+        !snapshot.containers.contains(where: { $0.storeUUID == stub.uuid }),
+        let validated = try? AppleInstallerTrustCore().validateEngineTranscript(transcript),
+        let plan = validated.plan, ["free", "resize"].contains(plan.candidateKind),
+        plan.storeIdentifier == snapshot.disk,
+        validated.checkpoints.first?.identifier == "apfs-target-prepared",
+        let targetBytes = checked("apfs-target-prepared", in: validated.checkpoints),
+        let target = try? NativeAPFSTargetEvidence.read(targetBytes),
+        target.planDigest == plan.planDigest, target.uuid == stub.uuid,
+        target.offsetBytes == stub.offset, target.sizeBytes == stub.size,
+        let installedBytes = checked("stub-and-esp-installed", in: validated.checkpoints),
+        let record = try? JSONDecoder().decode(InstalledRecord.self, from: installedBytes),
+        record.planDigest == plan.planDigest,
+        record.efiPartition.uppercased() == esp.uuid.uppercased(),
+        linux.count == 2, record.parts.map(\.name) == ["EFI", "Boot", "Root"],
+        zip(record.parts, [esp] + linux).allSatisfy({ recorded, live in
+          recorded.partitionUUID.uppercased() == live.uuid.uppercased()
+            && recorded.partitionSizeBytes == live.size
+        })
+      else { return nil }
+      if let volumesBytes = try? evidence(NativeStubVolumes.evidenceIdentifier),
+        let volumes = try? NativeStubVolumes.read(volumesBytes),
+        volumes.planDigest == plan.planDigest, volumes.partitionUUID == stub.uuid,
+        !volumes.label.isEmpty
+      {
+        return volumes.label
+      }
+      return stub.name.isEmpty ? "Aurora" : stub.name
     }
 
     /// The journal is a fresh install whose only checkpoint prepared exactly

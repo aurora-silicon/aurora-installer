@@ -221,31 +221,51 @@
         throw unreadable(
           "D13", "partitions of \(disk) overlap, share an ID or end behind the disk")
       }
+      let macOSStoreUUID = try uuid(physical, "DiskUUID", of: store)
       guard let groups = try initial.value(2) as? VolumeGroups,
         let apfs = try initial.value(3) as? [String: Any],
         let rawContainers = apfs["Containers"] as? [[String: Any]]
       else { throw unreadable("D14", "the list of APFS containers is missing") }
       var containers = [RemovalContainer]()
       var rootUUID: String?
+      var rootVolumeUUIDs = Set<String>()
       for raw in rawContainers {
-        let container = raw["ContainerReference"] as? String ?? "an APFS container"
+        let reference = raw["ContainerReference"] as? String
+        let container = reference ?? "an APFS container"
         guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
-          throw unreadable("D15", "\(container) has no list of stores")
+          let failure = unreadable("D15", "\(container) has no list of stores")
+          if reference == rootReference { throw failure }
+          InstallerLog.record(
+            .error, source: "diskutil", "\(container) is left out. \(failure.message)")
+          continue
         }
         let matching = physicalStores.compactMap { item in
           parts.first { $0.identifier == item["DeviceIdentifier"] as? String }
         }
         if matching.isEmpty { continue }
+        let isRunningMacOS =
+          reference == rootReference || matching.contains { $0.uuid == macOSStoreUUID }
         do {
-          let parsed = try parse(raw, reference: container, matching: matching, groups: groups)
-          if raw["ContainerReference"] as? String == rootReference { rootUUID = parsed.uuid }
+          let parsed = try parseContainer(
+            raw, reference: reference, container: container, matching: matching, groups: groups)
+          if isRunningMacOS {
+            guard reference == rootReference, parsed.storeUUID == macOSStoreUUID else {
+              throw unreadable("D18", "the running macOS isn’t in an APFS container of \(disk)")
+            }
+            if let failure = groups.unpinnedFailure,
+              !groups.seenUUIDs.contains(parsed.uuid),
+              !groups.seenReferences.contains(rootReference)
+            {
+              throw failure
+            }
+            rootUUID = parsed.uuid
+            rootVolumeUUIDs = Set(parsed.volumes.map(\.uuid))
+          }
           containers.append(parsed)
-        } catch let failure as RemovalFailure
-          where raw["ContainerReference"] as? String != rootReference
-        {
-          // Only the running macOS has to be readable to go on. Without its
-          // container, a partition is still listed and still in the way, and
-          // Erase refuses it because its contents can't be reviewed.
+        } catch let failure as RemovalFailure where !isRunningMacOS {
+          // Only the running macOS container has to be readable to go on.
+          // Keeping the physical store in `partitions` prevents its space from
+          // being mistaken for free space while Erase refuses unreviewed stores.
           InstallerLog.record(
             .error, source: "diskutil", "\(container) is left out. \(failure.message)")
         }
@@ -253,45 +273,75 @@
       guard let rootUUID else {
         throw unreadable("D18", "the running macOS isn’t in an APFS container of \(disk)")
       }
+      // Never let a sibling container spoof the running macOS container UUID
+      // or claim a volume UUID belonging to running macOS.
+      containers.removeAll { container in
+        container.storeUUID != macOSStoreUUID
+          && (container.uuid == rootUUID
+            || container.volumes.contains { rootVolumeUUIDs.contains($0.uuid) })
+      }
       return RemovalSnapshot(
         disk: disk, devicePath: try string(diskInfo, "DeviceTreePath"),
-        diskSize: try number(diskInfo, "Size"), macOSStoreUUID: try uuid(physical, "DiskUUID"),
+        diskSize: try number(diskInfo, "Size"), macOSStoreUUID: macOSStoreUUID,
         macOSContainerUUID: rootUUID, partitions: parts,
         containers: containers.sorted { $0.uuid < $1.uuid })
     }
 
-    private func parse(
-      _ raw: [String: Any], reference: String, matching: [RemovalPartition], groups: VolumeGroups
+    private func parseContainer(
+      _ raw: [String: Any], reference: String?, container: String, matching: [RemovalPartition],
+      groups: VolumeGroups
     ) throws -> RemovalContainer {
-      guard matching.count == 1, let volumes = raw["Volumes"] as? [[String: Any]],
-        (raw["PhysicalStores"] as? [[String: Any]])?.count == 1
+      guard matching.count == 1,
+        let physicalStores = raw["PhysicalStores"] as? [[String: Any]],
+        physicalStores.count == 1,
+        let volumes = raw["Volumes"] as? [[String: Any]]
       else {
-        throw unreadable("D16", "\(reference) has several stores or no list of volumes")
+        throw unreadable("D16", "\(container) has several stores or no list of volumes")
       }
-      let containerUUID = try uuid(raw, "APFSContainerUUID", of: reference)
-      if let failure = groups.failures[containerUUID] { throw failure }
+      let containerUUID = try uuid(raw, "APFSContainerUUID", of: container)
+      if let failure = groups.failuresByUUID[containerUUID] { throw failure }
+      if let reference, let failure = groups.failuresByReference[reference] { throw failure }
+      // An APFS container reporting zero volumes while holding more than
+      // container metadata overhead (> 64 MiB) is unreadable (for example an
+      // older macOS unable to enumerate a newer macOS container's volumes).
+      if volumes.isEmpty,
+        let ceiling = raw["CapacityCeiling"] as? NSNumber,
+        let free = raw["CapacityFree"] as? NSNumber
+      {
+        guard ceiling.int64Value >= 0, free.int64Value >= 0,
+          ceiling.uint64Value >= free.uint64Value,
+          ceiling.uint64Value - free.uint64Value <= 64 << 20
+        else {
+          throw unreadable("D16", "\(container) reports no volumes while holding data")
+        }
+      }
+      let volumeGroups = groups.groupsByContainer[containerUUID] ?? [:]
       let parsed = try volumes.map { item -> RemovalVolume in
-        let volume = "a volume of \(reference)"
+        let volume = "a volume of \(container)"
         guard let roles = item["Roles"] as? [String] else {
           throw unreadable("D17", "\(volume) has no roles")
         }
         let volumeUUID = try uuid(item, "APFSVolumeUUID", of: volume)
         return RemovalVolume(
-          uuid: volumeUUID, name: try string(item, "Name", of: volume), roles: roles.sorted(),
-          group: groups.groupOfVolume[volumeUUID],
+          uuid: volumeUUID, name: item["Name"] as? String ?? "", roles: roles.sorted(),
+          group: volumeGroups[volumeUUID],
           identifier: try string(item, "DeviceIdentifier", of: volume))
       }.sorted { $0.uuid < $1.uuid }
       return RemovalContainer(uuid: containerUUID, storeUUID: matching[0].uuid, volumes: parsed)
     }
 
-    /// Volume UUID → volume-group UUID, and why a container's groups can't be
-    /// used, by container UUID.
-    private struct VolumeGroups {
-      var groupOfVolume = [String: String]()
-      var failures = [String: RemovalFailure]()
+    /// Volume UUID → volume-group UUID, scoped per container so one unreadable
+    /// or malformed sibling container cannot poison another container.
+    private struct VolumeGroups: Sendable {
+      var groupsByContainer = [String: [String: String]]()
+      var failuresByUUID = [String: RemovalFailure]()
+      var failuresByReference = [String: RemovalFailure]()
+      var seenUUIDs = Set<String>()
+      var seenReferences = Set<String>()
+      var unpinnedFailure: RemovalFailure?
     }
 
-    /// A volume listed in two groups is invalid.
+    /// Volume UUID → volume-group UUID. A volume listed in two groups is invalid.
     private func volumeGroups() throws -> VolumeGroups {
       let listing = try plist(["apfs", "listVolumeGroups", "-plist"])
       guard let containers = listing["Containers"] as? [[String: Any]] else {
@@ -299,7 +349,12 @@
       }
       var result = VolumeGroups()
       for container in containers {
+        let containerUUID = (container["APFSContainerUUID"] as? String).flatMap(
+          UUID.init(uuidString:)
+        )?.uuidString
+        let reference = container["ContainerReference"] as? String
         do {
+          var perContainer = [String: String]()
           for group in container["VolumeGroups"] as? [[String: Any]] ?? [] {
             let groupUUID = try uuid(group, "APFSVolumeGroupUUID", of: "a volume group")
             guard let volumes = group["Volumes"] as? [[String: Any]] else {
@@ -307,16 +362,27 @@
             }
             for volume in volumes {
               let volumeUUID = try uuid(volume, "DiskUUID", of: "a volume in a group")
-              guard result.groupOfVolume[volumeUUID] == nil else {
+              guard perContainer.updateValue(groupUUID, forKey: volumeUUID) == nil else {
                 throw unreadable("D21", "an APFS volume is in two volume groups")
               }
-              result.groupOfVolume[volumeUUID] = groupUUID
             }
           }
+          if let containerUUID {
+            guard result.groupsByContainer.updateValue(perContainer, forKey: containerUUID) == nil
+            else {
+              throw unreadable("D21", "an APFS container is listed twice in volume groups")
+            }
+            result.seenUUIDs.insert(containerUUID)
+          }
+          if let reference { result.seenReferences.insert(reference) }
         } catch let failure as RemovalFailure {
-          // Without a container to pin it on, it could be the running macOS.
-          result.failures[try uuid(container, "APFSContainerUUID", of: "a volume group list")] =
-            failure
+          if let containerUUID {
+            result.failuresByUUID[containerUUID] = failure
+          } else if let reference {
+            result.failuresByReference[reference] = failure
+          } else {
+            result.unpinnedFailure = failure
+          }
         }
       }
       return result
@@ -506,7 +572,7 @@
         partition.type == "Apple_APFS"
         ? (snapshot.containers.first { $0.storeUUID == partition.uuid }?.volumes ?? []).filter {
           !$0.identifier.isEmpty
-        }.map { ($0.identifier, $0.name) }
+        }.map { ($0.identifier, $0.name.isEmpty ? $0.identifier : $0.name) }
         : [(partition.identifier, partition.name.isEmpty ? partition.identifier : partition.name)]
       var unmounted = [String]()
       for target in targets {
@@ -638,9 +704,10 @@
       try Task.checkCancellation()
       _ = try run(arguments)
     }
-    private func plist(_ arguments: [String]) throws -> [String: Any] {
+    func plist(_ arguments: [String]) throws -> [String: Any] {
+      let data = try run(arguments)
       guard
-        let value = try PropertyListSerialization.propertyList(from: run(arguments), format: nil)
+        let value = try? PropertyListSerialization.propertyList(from: data, format: nil)
           as? [String: Any]
       else {
         throw unreadable("D22", "diskutil \(arguments.first ?? "") gave an unexpected answer")
