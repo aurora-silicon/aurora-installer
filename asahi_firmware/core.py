@@ -125,7 +125,8 @@ class FWPackage(object):
 
     def _write_staged(self, final, data):
         with open(self._stage(final), "wb") as fd:
-            fd.write(data)
+            if fd.write(data) != len(data):
+                raise OSError("Short write while staging firmware package")
 
     @staticmethod
     def _fsync(path, directory=False):
