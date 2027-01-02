@@ -9,15 +9,21 @@
     public let target: RecoveryAccountTarget?
     public let record: RecoveryAccountRecord?
     public let message: String?
+    /// Verified pre-ESP `vendorfw/firmware.cpio` digest summary sourced
+    /// strictly from the protected `native-vendor-firmware` journal receipt
+    /// (never by hashing the mutable ESP). Absent on legacy installations.
+    public let vendorFirmware: VendorFirmwareDigestSummary?
 
     public init(
       ticket: String? = nil, target: RecoveryAccountTarget? = nil,
-      record: RecoveryAccountRecord? = nil, message: String? = nil
+      record: RecoveryAccountRecord? = nil, message: String? = nil,
+      vendorFirmware: VendorFirmwareDigestSummary? = nil
     ) {
       self.ticket = ticket
       self.target = target
       self.record = record
       self.message = message
+      self.vendorFirmware = vendorFirmware
     }
   }
 
@@ -25,6 +31,17 @@
     let binding: String
     let target: RecoveryAccountTarget
     let espUUID: String
+    let vendorFirmware: VendorFirmwareDigestSummary?
+
+    init(
+      binding: String, target: RecoveryAccountTarget, espUUID: String,
+      vendorFirmware: VendorFirmwareDigestSummary? = nil
+    ) {
+      self.binding = binding
+      self.target = target
+      self.espUUID = espUUID
+      self.vendorFirmware = vendorFirmware
+    }
   }
 
   /// The refusal of the shutdown that a password clears. Startup Disk in
@@ -444,10 +461,13 @@
           } catch { continue }
           // Leave completed and deferred installs to the existing-install options.
           if binding == nil, finished(current) { continue }
+          let vendorFirmware = verifiedVendorFirmwareFromJournal(
+            journalFile: file, transcript: bytes, groupUUID: identity.group,
+            espUUID: identity.esp, read: read)
           found.append(
             CompletedRecoveryInstallation(
               binding: file.deletingPathExtension().lastPathComponent, target: current,
-              espUUID: identity.esp))
+              espUUID: identity.esp, vendorFirmware: vendorFirmware))
         }
       }
       // Historical completed journals may name the same still-live target.
@@ -457,6 +477,52 @@
           "Choose which completed installation should receive a recovery account.")
       }
       return found.first
+    }
+
+    /// Extracts the approved pre-ESP `vendorfw/firmware.cpio` digest summary
+    /// strictly from the protected `native-vendor-firmware` journal receipt
+    /// and its `native-stub-file-binding` companion. Never reads or hashes the
+    /// mutable ESP. Returns `nil` for legacy journals that predate native
+    /// vendor firmware evidence or fail strict binding validation.
+    static func verifiedVendorFirmwareFromJournal(
+      journalFile: URL,
+      transcript: Data,
+      groupUUID: String,
+      espUUID: String,
+      read: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
+    ) -> VendorFirmwareDigestSummary? {
+      let vendorURL = URL(fileURLWithPath: journalFile.path + ".native-vendor-firmware.evidence")
+      let bindingURL = URL(fileURLWithPath: journalFile.path + ".native-stub-file-binding.evidence")
+      let vendorBytes: Data
+      let bindingBytes: Data
+      do {
+        guard
+          let v = try VendorFirmwareProvenance.readOptionalFile(
+            at: vendorURL, maximum: VendorFirmwareProvenance.maxManifestBytes, read: read),
+          let b = try VendorFirmwareProvenance.readOptionalFile(
+            at: bindingURL, maximum: VendorFirmwareProvenance.maxManifestBytes, read: read)
+        else {
+          return nil
+        }
+        vendorBytes = v
+        bindingBytes = b
+      } catch {
+        return nil
+      }
+      let lines = transcript.split(separator: 10)
+      guard lines.count >= 3,
+        let planRow = try? JSONSerialization.jsonObject(with: Data(lines[2])) as? [String: Any],
+        planRow["type"] as? String == "plan",
+        let planPayload = planRow["payload"] as? [String: Any],
+        let planDigest = planPayload["plan_digest"] as? String
+      else { return nil }
+      let expectedSourceBinding = VendorFirmwareProvenance.sha256(bindingBytes)
+      return try? VendorFirmwareProvenance.approvedDigest(
+        fromReceiptData: vendorBytes,
+        expectedPlan: planDigest,
+        expectedGroupUUID: groupUUID,
+        expectedESPUUID: espUUID,
+        expectedSourceBinding: expectedSourceBinding)
     }
 
     /// An installed receipt can precede account finalization in paired Recovery.

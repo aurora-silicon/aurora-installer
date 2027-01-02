@@ -28,6 +28,9 @@ struct InstallConfiguration: Decodable {
   let measuredBoot: Bool?
   /// Enforcing startup security; only ever an explicit opt-in.
   let secureBootEnforce: Bool?
+  /// Commitment binding `AuraPayloads/manifest.json` and `vendorfw/firmware.cpio`
+  /// to verified pre-ESP extraction provenance. Absent on legacy installs.
+  let vendorFirmwareCommitment: VendorFirmwareCommitment?
   // Presentation only, from Stage 1. Each is optional and must be a string; a
   // value Recovery doesn't know is ignored, so a cosmetic hint never stops
   // setup. Absent keeps today's look.
@@ -53,7 +56,7 @@ struct InstallConfiguration: Decodable {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       Set(object.keys).subtracting([
         "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey", "measuredBoot",
-        "secureBootEnforce", "installBootMode",
+        "secureBootEnforce", "installBootMode", "vendorFirmwareCommitment",
       ]).subtracting(presentationKeys) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
@@ -61,8 +64,15 @@ struct InstallConfiguration: Decodable {
         && (object["measuredBoot"] == nil || object["measuredBoot"] is Bool)
         && (object["secureBootEnforce"] == nil || object["secureBootEnforce"] is Bool)
         && (object["installBootMode"] == nil || object["installBootMode"] is String)
+        && (object["vendorFirmwareCommitment"] == nil
+          || object["vendorFirmwareCommitment"] is [String: Any])
         && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
+    do {
+      try VendorFirmwareProvenance.validateConfigCommitment(in: data)
+    } catch {
+      throw InstallConfigurationError.invalid
+    }
     let config = try JSONDecoder().decode(Self.self, from: data)
     // An unpadded Stage 1 loads the standard Stage 2, and a padded one the confined one.
     guard config.schema == 2, let mode = AuraBootMode(recorded: config.bootMode),

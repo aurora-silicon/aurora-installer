@@ -2,6 +2,7 @@
   import AuroraFirmware
   import Darwin
   import Foundation
+  import RecoveryAccountCore
 
   struct NativeVendorFirmware: Sendable {
     struct Receipt: Codable, Equatable, Sendable {
@@ -11,6 +12,10 @@
       let sourceBinding: String
       let files: [String: NativeStubFileIdentity]
       let installerData: [String: NativeStubFileIdentity]
+      /// Pre-ESP identity of `vendorfw/firmware.cpio` hashed directly from the
+      /// freshly constructed in-memory archive before writing to the mutable
+      /// ESP. Optional so receipts written by earlier versions still decode.
+      let extractedFirmware: NativeStubFileIdentity?
       /// User-visible warning when speaker tuning was not packaged. Optional
       /// so existing receipts without it decode cleanly.
       let audioTuningWarning: String?
@@ -22,6 +27,7 @@
         sourceBinding: String,
         files: [String: NativeStubFileIdentity],
         installerData: [String: NativeStubFileIdentity],
+        extractedFirmware: NativeStubFileIdentity? = nil,
         audioTuningWarning: String? = nil
       ) {
         self.plan = plan
@@ -30,6 +36,7 @@
         self.sourceBinding = sourceBinding
         self.files = files
         self.installerData = installerData
+        self.extractedFirmware = extractedFirmware
         self.audioTuningWarning = audioTuningWarning
       }
     }
@@ -114,6 +121,7 @@
       let published: [String: Data]
       let fallback: [String: Data]
       let radioLinks: [String: String]
+      let extractedFirmware: NativeStubFileIdentity
       let audioTuningWarning: String?
       let calibration: CalibrationDigests
     }
@@ -607,6 +615,10 @@
             FirmwarePackageInput(name: $0, bytes: outputs[$0]!, source: sources[$0])
           })
       }
+      // Compute the trusted firmware.cpio identity directly from the
+      // in-memory archive BEFORE anything touches the mutable ESP.
+      let extractedFirmware = NativeStubFileIdentity(
+        bytes: archives.cpio.count, sha256: NativeStubFileStore.hash(archives.cpio))
       var published: [String: Data] = [
         "vendorfw/firmware.tar": archives.tar, "vendorfw/firmware.cpio": archives.cpio,
         "vendorfw/manifest.txt": archives.manifest,
@@ -622,7 +634,7 @@
         audioSkippedReason: tuning.skippedReason)
       return Assembly(
         archives: archives, published: published, fallback: fallback, radioLinks: radioLinks,
-        audioTuningWarning: audioTuningWarning,
+        extractedFirmware: extractedFirmware, audioTuningWarning: audioTuningWarning,
         calibration: calibration)
     }
 
@@ -795,6 +807,7 @@
                   recoveryMountParent)
               },
               activePrefetch: activePrefetch))
+          let extractedFirmware = assembly.extractedFirmware
           let published = assembly.published
           guard published["vendorfw/u-boot/asmedia/asm2214a-apple.bin"] != nil else {
             throw NativeFirmwareInputFailure.invalidSource
@@ -850,13 +863,22 @@
             }
           }
           try InstallerPerformance.measure("vendor_verify") { try target.verifyUnchanged() }
+          guard files[VendorFirmwareProvenance.archivePath] == extractedFirmware else {
+            throw NativeStubFileError.changedFile
+          }
           let receipt = Receipt(
             plan: approved.planDigest, groupUUID: target.group, espUUID: target.esp.uuid,
             sourceBinding: NativeStubFileStore.hash(binding), files: files,
-            installerData: installerData, audioTuningWarning: audioTuningWarning)
+            installerData: installerData, extractedFirmware: extractedFirmware,
+            audioTuningWarning: audioTuningWarning)
           let encoder = JSONEncoder()
           encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
           try file.publishEvidence(encoder.encode(receipt), identifier: "native-vendor-firmware")
+          InstallerLog.progress(
+            "Vendor firmware extracted (before ESP write): sha256:\(extractedFirmware.sha256) "
+              + "(\(extractedFirmware.bytes) bytes, "
+              + "origin \(VendorFirmwareProvenance.trustedOrigin))."
+          )
           return receipt
         } catch {
           await activePrefetch.cancelAndDrain()

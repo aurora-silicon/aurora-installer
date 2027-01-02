@@ -413,11 +413,45 @@ public enum RecoveryAccountInstaller {
   }
 
   static func authenticate(_ ctx: Context, _ username: String, _ password: Data) throws -> Bool {
+    try authenticateLocalDatabase(ctx.database, username: username, password: password)
+  }
+
+  /// Strictly read-only password verification against an offline macOS Data
+  /// volume's OpenDirectory local database. Verifies that `username` belongs to
+  /// `expectedUserUUID` via `protectedRead` before running `dscl localonly`
+  /// `authonly`. Never mounts read-write, never enrolls, and never alters boot
+  /// state.
+  public static func verifyReadOnlyLocalPassword(
+    dataVolumeMount: URL, username: String, expectedUserUUID: String, password: Data
+  ) throws -> Bool {
+    guard !username.isEmpty, username.utf8.count <= 255,
+      !username.contains("/"), username != ".", username != "..",
+      !username.utf8.contains(0), !username.utf8.contains(10), !username.utf8.contains(13),
+      let parsedUUID = UUID(uuidString: expectedUserUUID),
+      expectedUserUUID.uppercased() != "00000000-0000-0000-0000-000000000000"
+    else { return false }
+    try validatePassword(password)
+    let database = dataVolumeMount.appendingPathComponent(
+      "private/var/db/dslocal/nodes/Default", isDirectory: true)
+    let plistURL = database.appendingPathComponent("users/\(username).plist")
+    guard let plistBytes = try? protectedRead(plistURL, limit: 4 << 20),
+      let record = try? PropertyListSerialization.propertyList(from: plistBytes, format: nil)
+        as? [String: Any],
+      let guids = record["generateduid"] as? [String],
+      guids.count == 1,
+      guids[0].uppercased() == parsedUUID.uuidString
+    else { return false }
+    return try authenticateLocalDatabase(database, username: username, password: password)
+  }
+
+  private static func authenticateLocalDatabase(
+    _ database: URL, username: String, password: Data
+  ) throws -> Bool {
     var input = Data("cd /Local/Target\nauthonly \(username)\n".utf8)
     input.append(password)
     input.append(Data("\nquit\n".utf8))
     let result = try AccountNativeCommand.run(
-      "/usr/bin/dscl", ["-f", ctx.database.path, "localonly"], input: input, timeout: 30)
+      "/usr/bin/dscl", ["-f", database.path, "localonly"], input: input, timeout: 30)
     let output = String(decoding: result.output, as: UTF8.self)
     guard output.contains("Password:"), output.contains("Goodbye") else {
       throw AccountSetupFailure("Native password verification did not complete.")
