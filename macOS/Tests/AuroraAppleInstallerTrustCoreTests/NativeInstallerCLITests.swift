@@ -422,6 +422,8 @@
         "https://bootables.org:444/v1/catalog.json",
         "https://127.0.0.1/v1/catalog.json",
         "https://localhost/v1/catalog.json",
+        "https://example.com/v1/catalog.json",
+        "https://bootables.org.evil.example/v1/catalog.json",
       ] {
         guard let url = URL(string: string) else {
           XCTFail("bad fixture URL \(string)")
@@ -631,6 +633,10 @@
       await assertBootablesUsageError(catalog + ["--apple-silicon", "banana"])
       await assertBootablesUsageError(["--catalog", "http://bootables.org/v1/catalog.json"])
       await assertBootablesUsageError(["--catalog", "ftp://bootables.org/v1/catalog.json"])
+      await assertBootablesUsageError(["--catalog", "https://example.com/v1/catalog.json"])
+      await assertBootablesUsageError([
+        "--catalog", "https://bootables.org/v1/catalog.json", "--arch", "arm64",
+      ])
 
       let auroraData = try await BootablesCLI.run(arguments: [
         "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",

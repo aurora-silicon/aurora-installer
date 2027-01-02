@@ -24,6 +24,8 @@ public enum BootcOCIError: Error, CustomStringConvertible, Equatable, Sendable {
   case unsupportedLayout(String)
   case invalidURL(String)
   case hostNotPublic(String)
+  case verificationUnavailable
+  case registryNotAllowed(String)
 
   public var description: String {
     switch self {
@@ -40,6 +42,10 @@ public enum BootcOCIError: Error, CustomStringConvertible, Equatable, Sendable {
     case .unsupportedLayout(let what): return "unsupported bootc image layout: \(what)"
     case .invalidURL(let what): return "invalid or insecure OCI URL: \(what)"
     case .hostNotPublic(let host): return "OCI host resolves to a non-public address: \(host)"
+    case .verificationUnavailable:
+      return
+        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
+    case .registryNotAllowed(let host): return "OCI registry is not allowed: \(host)"
     }
   }
 }
@@ -110,79 +116,6 @@ private func isValidSHA256Digest(_ value: String) -> Bool {
   BootablesCatalog.isValidDigest(value)
 }
 
-private func isPrivateIPv4(_ bytes: [UInt8]) -> Bool {
-  guard bytes.count == 4 else { return true }
-  switch bytes[0] {
-  case 0, 10, 127: return true
-  case 100: return bytes[1] >= 64 && bytes[1] <= 127
-  case 169: return bytes[1] == 254
-  case 172: return bytes[1] >= 16 && bytes[1] <= 31
-  case 192: return bytes[1] == 168
-  case 224...255: return true
-  default: return false
-  }
-}
-
-private func isPrivateIPv6(_ bytes: [UInt8]) -> Bool {
-  guard bytes.count == 16 else { return true }
-  if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
-    return isPrivateIPv4(Array(bytes[12..<16]))
-  }
-  if bytes[0..<15].allSatisfy({ $0 == 0 }) { return true }
-  if bytes[0] == 0xFC || bytes[0] == 0xFD { return true }
-  if bytes[0] == 0xFE, (bytes[1] & 0xC0) == 0x80 { return true }
-  if bytes[0] == 0xFF { return true }
-  return false
-}
-
-private func validatePublicHost(_ host: String) throws {
-  guard BootablesCatalog.isValidHost(host) else {
-    throw BootcOCIError.invalidURL(host)
-  }
-  let lowered = host.lowercased()
-  for suffix in [
-    ".local", ".localhost", ".internal", ".lan", ".home.arpa", ".test", ".invalid", ".example",
-    ".onion",
-  ] where lowered.hasSuffix(suffix) {
-    throw BootcOCIError.hostNotPublic(host)
-  }
-  var hints = addrinfo()
-  hints.ai_family = AF_UNSPEC
-  #if os(Linux)
-    hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
-  #else
-    hints.ai_socktype = SOCK_STREAM
-  #endif
-  var result: UnsafeMutablePointer<addrinfo>?
-  let status = getaddrinfo(host, "443", &hints, &result)
-  guard status == 0, let first = result else {
-    throw BootcOCIError.hostNotPublic(host)
-  }
-  defer { freeaddrinfo(result) }
-  var sawAddress = false
-  var current: UnsafeMutablePointer<addrinfo>? = first
-  while let info = current {
-    if let address = info.pointee.ai_addr {
-      sawAddress = true
-      if Int32(info.pointee.ai_family) == AF_INET {
-        let parsed = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
-          var addr = pointer.pointee.sin_addr
-          return withUnsafeBytes(of: &addr) { Array($0) }
-        }
-        if isPrivateIPv4(parsed) { throw BootcOCIError.hostNotPublic(host) }
-      } else if Int32(info.pointee.ai_family) == AF_INET6 {
-        let parsed = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { pointer in
-          var addr = pointer.pointee.sin6_addr
-          return withUnsafeBytes(of: &addr) { Array($0) }
-        }
-        if isPrivateIPv6(parsed) { throw BootcOCIError.hostNotPublic(host) }
-      }
-    }
-    current = info.pointee.ai_next
-  }
-  guard sawAddress else { throw BootcOCIError.hostNotPublic(host) }
-}
-
 private func validateSecureURL(_ url: URL) throws -> URL {
   guard url.scheme == "https", let host = url.host, !host.isEmpty,
     url.user == nil, url.password == nil, url.fragment == nil,
@@ -222,27 +155,224 @@ private final class RegistryRedirectDelegate: NSObject, URLSessionTaskDelegate, 
   }
 }
 
+private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate,
+  @unchecked Sendable
+{
+  private let handle: FileHandle
+  private let maxBytes: UInt64
+  private let expectedBytes: UInt64?
+  private let originalHost: String?
+  private var session: URLSession?
+  private var task: URLSessionDataTask?
+  private var continuation: CheckedContinuation<Void, Error>?
+  private var total: UInt64 = 0
+  private var failure: Error?
+  private var finished = false
+  private let lock = NSLock()
+
+  init(handle: FileHandle, maxBytes: UInt64, expectedBytes: UInt64?, originalHost: String?) {
+    self.handle = handle
+    self.maxBytes = maxBytes
+    self.expectedBytes = expectedBytes
+    self.originalHost = originalHost?.lowercased()
+  }
+
+  func attach(continuation: CheckedContinuation<Void, Error>, session: URLSession) {
+    lock.lock()
+    self.continuation = continuation
+    self.session = session
+    lock.unlock()
+  }
+
+  func start(request: URLRequest) {
+    lock.lock()
+    if let failure {
+      let continuation = self.continuation
+      let session = self.session
+      self.continuation = nil
+      self.session = nil
+      finished = true
+      lock.unlock()
+      session?.finishTasksAndInvalidate()
+      continuation?.resume(throwing: failure)
+      return
+    }
+    let dataTask = session?.dataTask(with: request)
+    task = dataTask
+    lock.unlock()
+    dataTask?.resume()
+  }
+
+  func cancel() {
+    fail(BootcOCIError.invalidLayer("layer download cancelled"))
+  }
+
+  private func fail(_ error: Error) {
+    lock.lock()
+    if failure == nil { failure = error }
+    let task = self.task
+    let alreadyFinished = finished
+    lock.unlock()
+    task?.cancel()
+    if alreadyFinished { finishIfNeeded() }
+  }
+
+  private func finishIfNeeded() {
+    lock.lock()
+    guard !finished else {
+      lock.unlock()
+      return
+    }
+    finished = true
+    let continuation = self.continuation
+    let failure = self.failure
+    let session = self.session
+    self.continuation = nil
+    self.session = nil
+    lock.unlock()
+    session?.finishTasksAndInvalidate()
+    if let failure {
+      continuation?.resume(throwing: failure)
+    } else {
+      continuation?.resume()
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession, dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    guard let http = response as? HTTPURLResponse else {
+      fail(BootcOCIError.registryHTTP(0, dataTask.originalRequest?.url?.absoluteString ?? ""))
+      completionHandler(.cancel)
+      return
+    }
+    guard http.statusCode == 200 else {
+      fail(
+        BootcOCIError.registryHTTP(
+          http.statusCode, dataTask.originalRequest?.url?.absoluteString ?? ""))
+      completionHandler(.cancel)
+      return
+    }
+    if http.expectedContentLength > 0, UInt64(http.expectedContentLength) > maxBytes {
+      fail(BootcOCIError.invalidLayer("layer download exceeds limit"))
+      completionHandler(.cancel)
+      return
+    }
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    lock.lock()
+    total += UInt64(data.count)
+    let overLimit = total > maxBytes
+    let target = expectedBytes.map { total > $0 } ?? false
+    lock.unlock()
+    if overLimit {
+      fail(BootcOCIError.invalidLayer("layer download exceeds limit"))
+      return
+    }
+    if target {
+      fail(BootcOCIError.digestMismatch("layer size"))
+      return
+    }
+    do {
+      try handle.write(contentsOf: data)
+    } catch {
+      fail(error)
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics
+  ) {
+    let addresses = metrics.transactionMetrics.compactMap(\.remoteAddress)
+    guard !addresses.isEmpty,
+      addresses.contains(where: { isPrivateIPAddressString($0) })
+    else { return }
+    lock.lock()
+    if failure == nil, !finished {
+      failure = BootcOCIError.hostNotPublic(task.originalRequest?.url?.host ?? "peer")
+    }
+    let task = self.task
+    lock.unlock()
+    task?.cancel()
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    if let error, failure == nil {
+      failure = error
+    } else if let expectedBytes, failure == nil, total != expectedBytes {
+      failure = BootcOCIError.digestMismatch("layer size")
+    }
+    lock.unlock()
+    finishIfNeeded()
+  }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    guard let url = request.url, let validated = try? validateSecureURL(url) else {
+      completionHandler(nil)
+      return
+    }
+    var redirected = request
+    let newHost = validated.host?.lowercased() ?? ""
+    if let originalHost, newHost != originalHost {
+      redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+    }
+    completionHandler(redirected)
+  }
+}
+
 public final class BootcOCIClient: @unchecked Sendable {
   private let session: URLSession
   private let verifyDigests: Bool
+  private let allowUnverifiedImage: Bool
+  private let allowedRegistries: Set<String>?
   private let tokenLock = NSLock()
   private var tokens: [String: String] = [:]
 
-  public init(session: URLSession = .shared, verifyDigests: Bool = true) {
+  public init(
+    session: URLSession = .shared,
+    verifyDigests: Bool = true,
+    allowUnverifiedImage: Bool = false,
+    allowedRegistries: Set<String>? = nil
+  ) {
     self.session = session
     self.verifyDigests = verifyDigests
+    self.allowUnverifiedImage = allowUnverifiedImage
+    self.allowedRegistries = allowedRegistries.map { Set($0.map { $0.lowercased() }) }
   }
 
-  private func token(for repo: String) -> String? {
+  private func tokenKey(registry: String, repo: String) -> String {
+    registry.lowercased() + "|" + repo.lowercased()
+  }
+
+  private func token(for registry: String, repo: String) -> String? {
     tokenLock.lock()
     defer { tokenLock.unlock() }
-    return tokens[repo]
+    return tokens[tokenKey(registry: registry, repo: repo)]
   }
 
-  private func setToken(_ value: String, for repo: String) {
+  private func setToken(_ value: String, for registry: String, repo: String) {
     tokenLock.lock()
-    tokens[repo] = value
+    tokens[tokenKey(registry: registry, repo: repo)] = value
     tokenLock.unlock()
+  }
+
+  static func isAllowedRealmHost(_ realmHost: String, registryHost: String) -> Bool {
+    let realm = realmHost.lowercased()
+    let registry = registryHost.lowercased()
+    if realm == registry { return true }
+    let labels = registry.split(separator: ".").map(String.init)
+    guard labels.count >= 2 else { return false }
+    let base = labels.suffix(2).joined(separator: ".")
+    return realm == base || realm.hasSuffix("." + base)
   }
 
   public func fetchRootfs(
@@ -251,8 +381,12 @@ public final class BootcOCIClient: @unchecked Sendable {
     workingDirectory: URL,
     log: @escaping @Sendable (String) -> Void = { _ in }
   ) async throws -> BootcExtractedRootfs {
+    guard allowUnverifiedImage else { throw BootcOCIError.verificationUnavailable }
     guard let parsed = BootcImageReference(reference) else {
       throw BootcOCIError.invalidReference(reference)
+    }
+    if let allowedRegistries, !allowedRegistries.contains(parsed.registry.lowercased()) {
+      throw BootcOCIError.registryNotAllowed(parsed.registry)
     }
     try validatePublicHost(parsed.registry)
     if let pinned = parsed.digest {
@@ -347,16 +481,16 @@ public final class BootcOCIClient: @unchecked Sendable {
       "bootc-oci-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
     let blobURL = temp.appendingPathComponent("blobs.bin")
-    guard FileManager.default.createFile(atPath: blobURL.path, contents: nil),
-      let blobHandle = try? FileHandle(forWritingTo: blobURL)
-    else {
+    let blobFD = open(blobURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard blobFD >= 0 else {
       try? FileManager.default.removeItem(at: temp)
       throw BootcOCIError.extractionFailed("cannot create blob store")
     }
+    let blobHandle = FileHandle(fileDescriptor: blobFD, closeOnDealloc: false)
     var blobOffset: UInt64 = 0
     let root = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
     do {
-      let token = self.token(for: parsed.repository)
+      let token = self.token(for: parsed.registry, repo: parsed.repository)
       let maxConcurrent = 4
       var downloaded = [URL?](repeating: nil, count: layers.count)
       try await withThrowingTaskGroup(of: (Int, URL).self) { group in
@@ -474,36 +608,51 @@ public final class BootcOCIClient: @unchecked Sendable {
       realm: values["realm"] ?? "", service: values["service"], scope: values["scope"])
   }
 
-  private func authorize(_ request: inout URLRequest, response: HTTPURLResponse, repo: String)
-    async throws
-  {
+  private func authorize(
+    _ request: inout URLRequest, response: HTTPURLResponse, repo: String, registryHost: String
+  ) async throws {
     guard let header = response.value(forHTTPHeaderField: "WWW-Authenticate"),
       header.lowercased().hasPrefix("bearer ")
     else {
       throw BootcOCIError.registryHTTP(response.statusCode, request.url?.absoluteString ?? "")
     }
     let challenge = parseChallenge(String(header.dropFirst(7)))
-    let authorization = try await fetchBearerToken(challenge: challenge, repo: repo)
-    setToken(authorization, for: repo)
+    let authorization = try await fetchBearerToken(
+      challenge: challenge, repo: repo, registryHost: registryHost)
+    setToken(authorization, for: registryHost, repo: repo)
     request.setValue(authorization, forHTTPHeaderField: "Authorization")
   }
 
-  private func fetchBearerToken(challenge: OCIAuthChallenge, repo: String) async throws -> String {
+  private func fetchBearerToken(
+    challenge: OCIAuthChallenge, repo: String, registryHost: String
+  ) async throws -> String {
     guard !challenge.realm.isEmpty, let url = URL(string: challenge.realm) else {
       throw BootcOCIError.registryHTTP(401, "unsupported auth challenge")
     }
     let validated = try validateSecureURL(url)
+    guard let realmHost = validated.host?.lowercased(),
+      Self.isAllowedRealmHost(realmHost, registryHost: registryHost)
+    else {
+      throw BootcOCIError.registryHTTP(401, "auth realm is not related to the registry")
+    }
     guard var components = URLComponents(url: validated, resolvingAgainstBaseURL: false) else {
       throw BootcOCIError.registryHTTP(401, "unsupported auth challenge")
     }
     var items = (components.queryItems ?? []).filter {
       $0.name != "service" && $0.name != "scope"
     }
-    if let service = challenge.service, service.utf8.count <= 512 {
+    if let service = challenge.service, service.utf8.count <= 200,
+      !service.contains(where: { $0.isNewline || $0.asciiValue.map({ $0 < 0x20 }) == true })
+    {
       items.append(URLQueryItem(name: "service", value: service))
     }
-    let scope = challenge.scope ?? "repository:\(repo):pull"
-    items.append(URLQueryItem(name: "scope", value: scope))
+    let challengeScope = challenge.scope ?? "repository:\(repo):pull"
+    guard challengeScope.utf8.count <= 512,
+      !challengeScope.contains(where: { $0.isNewline || $0.asciiValue.map({ $0 < 0x20 }) == true })
+    else {
+      throw BootcOCIError.registryHTTP(401, "invalid auth scope")
+    }
+    items.append(URLQueryItem(name: "scope", value: challengeScope))
     components.queryItems = items
     guard let tokenURL = components.url else {
       throw BootcOCIError.registryHTTP(401, "invalid token URL")
@@ -571,13 +720,15 @@ public final class BootcOCIClient: @unchecked Sendable {
     if let accepted {
       request.setValue(accepted.joined(separator: ", "), forHTTPHeaderField: "Accept")
     }
-    if let token = token(for: repo) {
+    let registryHost = url.host ?? ""
+    if let token = token(for: registryHost, repo: repo) {
       request.setValue(token, forHTTPHeaderField: "Authorization")
     }
     var (data, http) = try await sendBounded(
       request, maxBytes: maxBytes, originalHost: url.host)
     if http.statusCode == 401 {
-      try await authorize(&request, response: http, repo: repo)
+      try await authorize(
+        &request, response: http, repo: repo, registryHost: registryHost)
       (data, http) = try await sendBounded(
         request, maxBytes: maxBytes, originalHost: url.host)
     }
@@ -591,39 +742,36 @@ public final class BootcOCIClient: @unchecked Sendable {
     url: URL, repo: String, token: String?, to destination: URL, expectedBytes: UInt64?,
     maxBytes: UInt64
   ) async throws {
+    _ = repo
     var request = URLRequest(url: url)
     request.timeoutInterval = 600
     if let token { request.setValue(token, forHTTPHeaderField: "Authorization") }
-    let delegate = RegistryRedirectDelegate(originalHost: url.host)
-    let tempSession = URLSession(
-      configuration: session.configuration, delegate: nil, delegateQueue: nil)
-    defer { tempSession.finishTasksAndInvalidate() }
-    let (fileURL, response) = try await tempSession.download(for: request, delegate: delegate)
-    guard let http = response as? HTTPURLResponse else {
-      try? FileManager.default.removeItem(at: fileURL)
-      throw BootcOCIError.registryHTTP(0, url.absoluteString)
+    let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else {
+      throw BootcOCIError.invalidLayer("cannot create layer destination")
     }
-    guard http.statusCode == 200 else {
-      try? FileManager.default.removeItem(at: fileURL)
-      throw BootcOCIError.registryHTTP(http.statusCode, url.absoluteString)
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+    do {
+      let delegate = BoundedDownloadDelegate(
+        handle: handle, maxBytes: maxBytes, expectedBytes: expectedBytes,
+        originalHost: url.host)
+      let tempSession = URLSession(
+        configuration: session.configuration, delegate: delegate, delegateQueue: nil)
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, Error>) in
+          delegate.attach(continuation: continuation, session: tempSession)
+          delegate.start(request: request)
+        }
+      } onCancel: {
+        delegate.cancel()
+      }
+      try handle.close()
+    } catch {
+      try? handle.close()
+      try? FileManager.default.removeItem(at: destination)
+      throw error
     }
-    if http.expectedContentLength > 0, UInt64(http.expectedContentLength) > maxBytes {
-      try? FileManager.default.removeItem(at: fileURL)
-      throw BootcOCIError.invalidLayer("layer download exceeds limit")
-    }
-    let actual = try Self.fileSize(fileURL)
-    guard actual <= maxBytes else {
-      try? FileManager.default.removeItem(at: fileURL)
-      throw BootcOCIError.invalidLayer("layer download exceeds limit")
-    }
-    if let expectedBytes, actual != expectedBytes {
-      try? FileManager.default.removeItem(at: fileURL)
-      throw BootcOCIError.digestMismatch("layer size")
-    }
-    let size = actual
-    try? FileManager.default.removeItem(at: destination)
-    try FileManager.default.moveItem(at: fileURL, to: destination)
-    _ = size
   }
 
   private static func fileSize(_ url: URL) throws -> UInt64 {
@@ -912,6 +1060,13 @@ private struct TarHeader {
       }
       return value
     }
+    func numeric32(_ start: Int, _ length: Int) throws -> UInt32 {
+      let value = try numeric(start, length)
+      guard value <= UInt64(UInt32.max) else {
+        throw BootcOCIError.invalidLayer("tar numeric field exceeds UInt32")
+      }
+      return UInt32(value)
+    }
     func string(_ start: Int, _ length: Int) -> String {
       let raw = bytes[start..<(start + length)].prefix { $0 != 0 }
       return String(decoding: raw, as: UTF8.self)
@@ -924,21 +1079,32 @@ private struct TarHeader {
       unsignedSum += (index >= 148 && index < 156) ? 32 : Int(byte)
       signedSum += (index >= 148 && index < 156) ? 32 : Int(Int8(bitPattern: UInt8(value)))
     }
-    guard storedChecksum == UInt64(unsignedSum) || storedChecksum == UInt64(signedSum) else {
+    let matchesUnsigned = storedChecksum == UInt64(unsignedSum)
+    let matchesSigned = signedSum >= 0 && storedChecksum == UInt64(signedSum)
+    guard matchesUnsigned || matchesSigned else {
       throw BootcOCIError.invalidLayer("tar header checksum mismatch")
     }
     let namePart = string(0, 100)
     let prefix = string(345, 155)
     name = prefix.isEmpty ? namePart : prefix + "/" + namePart
-    mode = UInt32(try numeric(100, 8))
-    uid = UInt32(try numeric(108, 8))
-    gid = UInt32(try numeric(116, 8))
+    mode = try numeric32(100, 8)
+    uid = try numeric32(108, 8)
+    gid = try numeric32(116, 8)
     size = try numeric(124, 12)
-    mtime = UInt32(truncatingIfNeeded: try numeric(136, 12))
+    let mtimeValue = try numeric(136, 12)
+    guard mtimeValue <= UInt64(UInt32.max) else {
+      throw BootcOCIError.invalidLayer("tar mtime exceeds UInt32")
+    }
+    mtime = UInt32(mtimeValue)
     typeflag = bytes[156]
     linkname = string(157, 100)
-    devMajor = Int(try numeric(329, 8))
-    devMinor = Int(try numeric(337, 8))
+    let major = try numeric(329, 8)
+    let minor = try numeric(337, 8)
+    guard major <= 0xFFFF, minor <= 0xFFFF else {
+      throw BootcOCIError.invalidLayer("tar device number out of range")
+    }
+    devMajor = Int(major)
+    devMinor = Int(minor)
   }
 }
 
@@ -987,11 +1153,17 @@ private func parsePax(_ data: Data) throws -> [String: Data] {
       if let decodedName = Data(base64Encoded: encodedName).flatMap({
         String(data: $0, encoding: .utf8)
       }) {
+        guard result.count < 4096 else {
+          throw BootcOCIError.invalidLayer("too many PAX records")
+        }
         if let decodedValue = Data(base64Encoded: value) { value = decodedValue }
         result["SCHILY.xattr." + decodedName] = value
         index = recordEnd
         continue
       }
+    }
+    guard result.count < 4096 else {
+      throw BootcOCIError.invalidLayer("too many PAX records")
     }
     result[key] = value
     index = recordEnd
@@ -1020,12 +1192,18 @@ final class TarLayerExtractor {
     var pendingLongName: Data?
     var pendingLongLink: Data?
     var pendingHardlinks: [(parent: Ext4Node, name: String, target: [String])] = []
+    var entryCount = 0
+    var nodeCount = 0
     while true {
       guard let headerData = try handle.read(upToCount: 512), !headerData.isEmpty else { break }
       if headerData.count < 512 {
         throw BootcOCIError.invalidLayer("truncated tar header")
       }
       if headerData.allSatisfy({ $0 == 0 }) { break }
+      entryCount += 1
+      guard entryCount <= 2_000_000 else {
+        throw BootcOCIError.invalidLayer("tar archive has too many entries")
+      }
       let header = try TarHeader(headerData)
       let dataOffset = handle.offsetInFile
       let headerPadded = try padded(header.size)
@@ -1038,7 +1216,14 @@ final class TarLayerExtractor {
           throw BootcOCIError.invalidLayer("PAX header too large")
         }
         let body = try readExactly(handle, count: Int(header.size))
-        for (k, v) in try parsePax(body) { pendingPax[k] = v }
+        let parsed = try parsePax(body)
+        let totalBytes =
+          pendingPax.values.reduce(0) { $0 + $1.count }
+          + parsed.values.reduce(0) { $0 + $1.count }
+        guard pendingPax.count + parsed.count <= 4096, totalBytes <= 4 << 20 else {
+          throw BootcOCIError.invalidLayer("PAX metadata exceeds limits")
+        }
+        for (k, v) in parsed { pendingPax[k] = v }
         try handle.seek(toOffset: dataOffset + headerPadded)
         continue
       case UInt8(ascii: "g"):
@@ -1117,11 +1302,15 @@ final class TarLayerExtractor {
         mtime = v > 0 && v < Double(UInt32.max) ? UInt32(v) : 0
       }
       var xattrs: [String: Data] = [:]
+      var xattrBytes = 0
       for (key, value) in pax where key.hasPrefix("SCHILY.xattr.") {
         let name = String(key.dropFirst("SCHILY.xattr.".count))
-        guard !name.isEmpty, !name.utf8.contains(0), value.count <= 65_536 else {
+        guard !name.isEmpty, !name.utf8.contains(0), value.count <= 65_536,
+          xattrs.count < 64, xattrBytes + value.count <= 1 << 20
+        else {
           throw BootcOCIError.invalidLayer("invalid xattr")
         }
+        xattrBytes += value.count
         xattrs[name] = value
       }
 
@@ -1155,6 +1344,10 @@ final class TarLayerExtractor {
       }
       switch header.typeflag {
       case 0, UInt8(ascii: "0"), UInt8(ascii: "7"):
+        nodeCount += 1
+        guard nodeCount <= 2_000_000 else {
+          throw BootcOCIError.invalidLayer("tar archive creates too many nodes")
+        }
         let node = Ext4Node(
           kind: .regular, permissions: UInt16(mode), uid: uid, gid: gid, mtime: mtime,
           xattrs: xattrs)
@@ -1165,12 +1358,22 @@ final class TarLayerExtractor {
       case UInt8(ascii: "1"):
         let target = try normalizePath(linkData)
         if let existing = lookup(target) {
+          guard existing.kind != .directory else {
+            throw BootcOCIError.invalidLayer("hard link target is a directory")
+          }
           parent.setChild(name, existing)
         } else {
+          guard pendingHardlinks.count < 100_000 else {
+            throw BootcOCIError.invalidLayer("too many pending hard links")
+          }
           pendingHardlinks.append((parent, name, target))
         }
         try handle.seek(toOffset: dataOffset + entryPadded)
       case UInt8(ascii: "2"):
+        nodeCount += 1
+        guard nodeCount <= 2_000_000 else {
+          throw BootcOCIError.invalidLayer("tar archive creates too many nodes")
+        }
         guard let target = String(data: linkData, encoding: .utf8), !target.utf8.contains(0),
           target.utf8.count <= maximumTarPathBytes
         else {
@@ -1197,6 +1400,10 @@ final class TarLayerExtractor {
           existing.mtime = mtime
           existing.xattrs = xattrs
         } else {
+          nodeCount += 1
+          guard nodeCount <= 2_000_000 else {
+            throw BootcOCIError.invalidLayer("tar archive creates too many nodes")
+          }
           let node = Ext4Node(
             kind: .directory, permissions: UInt16(mode), uid: uid, gid: gid, mtime: mtime,
             xattrs: xattrs)
@@ -1208,8 +1415,10 @@ final class TarLayerExtractor {
       }
     }
     for pending in pendingHardlinks {
-      if let node = lookup(pending.target) {
+      if let node = lookup(pending.target), node.kind != .directory {
         pending.parent.setChild(pending.name, node)
+      } else if lookup(pending.target)?.kind == .directory {
+        throw BootcOCIError.invalidLayer("hard link target is a directory")
       } else {
         throw BootcOCIError.invalidLayer(
           "hardlink target missing \(pending.target.joined(separator: "/"))")
@@ -1265,6 +1474,9 @@ final class TarLayerExtractor {
       if part == "." { continue }
       if part == ".." { throw BootcOCIError.invalidLayer("path escapes root: \(raw)") }
       if part.utf8.count > 255 { throw BootcOCIError.invalidLayer("name too long: \(raw)") }
+      guard components.count < 128 else {
+        throw BootcOCIError.invalidLayer("path has too many components: \(raw)")
+      }
       components.append(String(part))
     }
     return components

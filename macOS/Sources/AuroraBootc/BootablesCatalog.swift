@@ -55,6 +55,11 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
     guard let expectedDigest else {
       throw BootablesError.catalogPinRequired
     }
+    do {
+      try validatePublicHost(host)
+    } catch {
+      throw BootablesError.invalidCatalogURL
+    }
     var request = URLRequest(url: url)
     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     request.timeoutInterval = 30
@@ -121,9 +126,13 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
   }
 
   static func isAllowedCatalogURL(_ url: URL) -> Bool {
-    guard url.scheme == "https", let host = url.host, Self.isValidHost(host),
+    guard url.scheme == "https", let rawHost = url.host,
       url.user == nil, url.password == nil, url.fragment == nil,
       url.port == nil || url.port == 443
+    else { return false }
+    let host = rawHost.lowercased()
+    guard Self.isValidHost(host),
+      host == "bootables.org" || host.hasSuffix(".bootables.org")
     else { return false }
     return true
   }

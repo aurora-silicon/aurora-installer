@@ -99,17 +99,21 @@ build directly as an Aurora flavour (see
      reference has no Apple Silicon marker; `--backend` accepts `composefs`
      (default) or `ostree`. `--allow-unpinned-oci 1` is the explicit opt-in for
      tag-only custom references; otherwise `@sha256:` is required.
-   - Remote catalogs (the default `https://bootables.org/v1/catalog.json` or an
-     explicit `--catalog https://...`) **require** `--catalog-sha256 HEX`
-     pinning the exact reviewed catalog bytes. Local `--catalog FILE` inputs are
-     also checked against `--catalog-sha256` when supplied and must be regular
-     non-symlink files within the 8 MiB limit.
+   - Remote catalogs are restricted to `https://bootables.org/...` (including
+     its subdomains) and **require** `--catalog-sha256 HEX` pinning the exact
+     reviewed catalog bytes. Local `--catalog FILE` inputs are also checked
+     against `--catalog-sha256` when supplied and must be regular non-symlink
+     files within the 8 MiB limit.
    - `--prepare DIR` is required before `--disk-image` or `--native-payload`;
      there is no implicit sibling-directory default. `--prepare`, `--disk-image`
      and `--native-payload` additionally require `--allow-unverified-image 1`
      because image cosign signature verification is not implemented yet; the
      opt-in acknowledges that only the pinned catalog bytes and OCI manifest /
-     layer digests are enforced.
+     layer digests are enforced. The supporting library entrypoints
+     (`BootcOCIClient.fetchRootfs`, `BootcImageBuilder.prepare` and
+     `BootcNativePayloadBuilder.build`) also fail closed by default unless the
+     caller passes `allowUnverifiedImage: true`; the CLI only passes it after
+     checking the flag.
    - `--selinux enforcing` is the default and fails if the rootfs has no
      `security.selinux` xattrs. Pass `--selinux disabled` to explicitly add
      `selinux=0` for unlabeled images; this is never done silently.
@@ -127,22 +131,30 @@ build directly as an Aurora flavour (see
        "schemaVersion": 1,
        "stage1Sha256": "sha256:<64-hex>",
        "machoBootSha256": "sha256:<64-hex>",
+       "secureMachoSha256": "sha256:<64-hex>",
        "qualifiedMachines": {"j274ap": ["27.2", "13.5"]}
      }
      ```
      The builder verifies both digests against `esp/aurora/stage1.bin` and
      `esp/aurora/stage1.macho` (and that the Mach-O has a valid Mach-O/fat
-     magic) before writing `aurora_stage1.qualified_machines`. It never
-     fabricates board/firmware qualification from the host policy.
+     magic) before writing `aurora_stage1.qualified_machines`. If the image
+     also carries `esp/aurora/stage1-secure.macho`, `secureMachoSha256` is
+     mandatory and verified too. Qualification decoding runs the same
+     schema/digest/board checks; on macOS board ids and firmware versions must
+     match the sealed inspection policy. It never fabricates board/firmware
+     qualification from the host policy.
 
 3. **`BootcOCI`, `Ext4ImageWriter`, `BootcImageBuilder` and `BootcDiskImageBuilder`**
    (`macOS/Sources/AuroraBootc/`):
-   - Pulls OCI manifests/layers over HTTPS with public-host checks, HTTPS-only
-     redirects (stripping Authorization on cross-host hops), bounded
-     manifest/config/token reads, strict `sha256:<64-hex>` descriptor
-     validation, and layer digest + size verification. Layers download in
-     parallel but are applied strictly in manifest order so whiteouts stay
-     correct.
+   - Pulls OCI manifests/layers over HTTPS with public-host checks (including
+     NAT64/6to4/Teredo/private IPv6 and IPv4 ranges), HTTPS-only redirects
+     (stripping Authorization on cross-host hops), auth realms restricted to
+     the registry's own DNS domain, bearer tokens keyed by `(registry, repo)`,
+     bounded manifest/config/token reads, strict `sha256:<64-hex>` descriptor
+     validation, and layer digest + size verification. Layers stream to disk
+     through a capped URLSession data delegate so oversized responses are
+     aborted before exhausting disk; they download in parallel but are applied
+     strictly in manifest order so whiteouts stay correct.
    - Decompresses gzip via the system `/usr/bin/gzip` with output size limits
      and zstd only via root-owned absolute `dlopen` paths (no relative
      `libzstd.1.dylib`, no Homebrew/user-writable paths or executables).

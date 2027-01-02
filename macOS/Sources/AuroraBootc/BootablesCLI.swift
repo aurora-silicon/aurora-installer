@@ -36,11 +36,37 @@
     }
 
     static func writeFile(_ data: Data, to url: URL, mode: mode_t = 0o644) throws {
-      try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try data.write(to: url, options: .atomic)
-      guard chmod(url.path, mode) == 0 else {
-        throw ExecutionError("chmod failed for \(url.path)")
+      let directory = url.deletingLastPathComponent()
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let temporary = directory.appendingPathComponent(
+        ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+      let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+      guard fd >= 0 else {
+        throw ExecutionError("cannot create \(temporary.path)")
+      }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      do {
+        try handle.write(contentsOf: data)
+        guard fchmod(fd, mode) == 0 else {
+          throw ExecutionError("fchmod failed for \(url.path)")
+        }
+        try handle.close()
+        guard rename(temporary.path, url.path) == 0 else {
+          throw ExecutionError("cannot rename \(url.path)")
+        }
+      } catch {
+        try? handle.close()
+        try? FileManager.default.removeItem(at: temporary)
+        throw error
+      }
+    }
+
+    static func isSafeRelativePath(_ name: String) -> Bool {
+      guard !name.isEmpty, name.utf8.count <= 512, !name.hasPrefix("/"),
+        !name.contains("\\"), !name.utf8.contains(0)
+      else { return false }
+      return name.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+        !$0.isEmpty && $0 != "." && $0 != ".."
       }
     }
 
@@ -256,11 +282,10 @@
       let catalog: BootablesCatalog
       if let source = catalogSource {
         if source.hasPrefix("http://") || source.hasPrefix("https://") {
-          guard let url = URL(string: source) else {
-            throw UsageError("invalid --catalog URL '\(source)'")
-          }
-          guard url.scheme == "https" else {
-            throw UsageError("--catalog URL must use https")
+          guard let url = URL(string: source), BootablesCatalog.isAllowedCatalogURL(url) else {
+            throw UsageError(
+              "--catalog URL must be https://bootables.org/... without credentials, fragments or non-443 ports"
+            )
           }
           catalog = try await BootablesCatalog.fetch(
             from: url, expectedDigest: catalogDigest)
@@ -324,7 +349,12 @@
       {
         fetchReference += "@" + digest
       }
-      let client = BootcOCIClient(verifyDigests: true)
+      let allowedRegistries: Set<String>? = BootcImageReference(plan.targetImageRef).map {
+        [$0.registry]
+      }
+      let client = BootcOCIClient(
+        verifyDigests: true, allowUnverifiedImage: true,
+        allowedRegistries: allowedRegistries)
       let rootfs = try await client.fetchRootfs(
         reference: fetchReference,
         expectedDigest: plan.targetDigest,
@@ -333,20 +363,22 @@
       let builder = BootcImageBuilder()
       let images = try builder.prepare(
         plan: plan, rootfs: rootfs, outputDirectory: directory, selinuxMode: selinuxMode,
+        allowUnverifiedImage: true,
         log: { message in FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8)) })
       let espDirectory = directory.appendingPathComponent("esp", isDirectory: true)
       for (name, data) in images.espFiles {
+        guard isSafeRelativePath(name) else {
+          throw ExecutionError("invalid ESP member name '\(name)'")
+        }
         let destination = espDirectory.appendingPathComponent(name)
-        try FileManager.default.createDirectory(
-          at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: destination, options: .atomic)
+        try writeFile(data, to: destination)
       }
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
       let metadata = try encoder.encode(images)
-      try metadata.write(to: directory.appendingPathComponent("images.json"), options: .atomic)
+      try writeFile(metadata, to: directory.appendingPathComponent("images.json"))
       let planData = try encoder.encode(plan)
-      try planData.write(to: directory.appendingPathComponent("plan.json"), options: .atomic)
+      try writeFile(planData, to: directory.appendingPathComponent("plan.json"))
       if let diskImageURL {
         let log: @Sendable (String) -> Void = { message in
           FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8))
@@ -354,8 +386,7 @@
         let disk = try BootcDiskImageBuilder().build(
           images: images, outputURL: diskImageURL, log: log)
         let diskData = try encoder.encode(disk)
-        try diskData.write(
-          to: directory.appendingPathComponent("disk.json"), options: .atomic)
+        try writeFile(diskData, to: directory.appendingPathComponent("disk.json"))
       }
       if let nativePayloadURL {
         let log: @Sendable (String) -> Void = { message in
@@ -379,10 +410,11 @@
             schemaVersion: qualification.schemaVersion,
             stage1Sha256: qualification.stage1Sha256,
             machoBootSha256: qualification.machoBootSha256,
-            qualifiedMachines: qualification.qualifiedMachines), log: log)
+            secureMachoSha256: qualification.secureMachoSha256,
+            qualifiedMachines: qualification.qualifiedMachines),
+          allowUnverifiedImage: true, log: log)
         let payloadData = try encoder.encode(payload)
-        try payloadData.write(
-          to: directory.appendingPathComponent("native-payload.json"), options: .atomic)
+        try writeFile(payloadData, to: directory.appendingPathComponent("native-payload.json"))
       }
     }
 

@@ -31,6 +31,7 @@ public enum BootcImageBuildError: Error, CustomStringConvertible, Equatable, Sen
   case missingFile(String)
   case unsupportedFilesystem(String)
   case invalidImage(String)
+  case unverifiedImageNotAllowed
   case failed(String)
 
   public var description: String {
@@ -39,6 +40,9 @@ public enum BootcImageBuildError: Error, CustomStringConvertible, Equatable, Sen
     case .unsupportedFilesystem(let filesystem):
       return "bootc install only supports ext4 root filesystems for now (got \(filesystem))"
     case .invalidImage(let reason): return "invalid bootc image: \(reason)"
+    case .unverifiedImageNotAllowed:
+      return
+        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
     case .failed(let reason): return "bootc image preparation failed: \(reason)"
     }
   }
@@ -54,8 +58,10 @@ public final class BootcImageBuilder {
     outputDirectory: URL,
     additionalRootFreeBytes: UInt64 = 512 << 20,
     selinuxMode: BootcSELinuxMode = .enforcing,
+    allowUnverifiedImage: Bool = false,
     log: @Sendable (String) -> Void = { _ in }
   ) throws -> BootcPreparedImages {
+    guard allowUnverifiedImage else { throw BootcImageBuildError.unverifiedImageNotAllowed }
     guard plan.rootFilesystem == "ext4" else {
       throw BootcImageBuildError.unsupportedFilesystem(plan.rootFilesystem)
     }
@@ -111,10 +117,7 @@ public final class BootcImageBuilder {
     stage2.append(try gzipData(try readNodeData(uBoot.node)))
     for path in [["etc", "aura.conf"], ["etc", "m1n1.conf"]] {
       if let config = lookupPath(root, path) {
-        let data = try readNodeData(config)
-        guard data.count <= 65_536 else {
-          throw BootcImageBuildError.invalidImage("Stage 2 config is too large")
-        }
+        let data = try readNodeData(config, maximumBytes: 65_536)
         for line in data.split(separator: 10) {
           let text = String(decoding: line, as: UTF8.self)
           if text.isEmpty || text.hasPrefix("#") { continue }
@@ -261,8 +264,6 @@ public final class BootcImageBuilder {
 
     let rootURL = outputDirectory.appendingPathComponent("root.img")
     let bootURL = outputDirectory.appendingPathComponent("boot.img")
-    try? FileManager.default.removeItem(at: rootURL)
-    try? FileManager.default.removeItem(at: bootURL)
     log("writing root image")
     let rootWriter = Ext4ImageWriter(
       uuid: rootUUID, volumeName: "AURORA_ROOT", timestamp: UInt32(Date().timeIntervalSince1970))
@@ -377,8 +378,11 @@ public final class BootcImageBuilder {
       return direct
     }
     var matches: [String] = []
+    var visited = Set<ObjectIdentifier>()
     func walk(_ node: Ext4Node, _ path: [String]) {
+      guard path.count <= 64 else { return }
       if node.kind == .directory {
+        guard visited.insert(ObjectIdentifier(node)).inserted else { return }
         for name in node.childOrder.sorted() {
           if let child = node.children[name] { walk(child, path + [name]) }
         }
@@ -440,7 +444,11 @@ public final class BootcImageBuilder {
     return value.utf8.allSatisfy({ valueAllowed.contains($0) })
   }
 
-  private func readNodeData(_ node: Ext4Node) throws -> Data {
+  private func readNodeData(_ node: Ext4Node, maximumBytes: UInt64 = 256 << 20) throws -> Data {
+    guard node.dataLength <= maximumBytes else {
+      throw BootcImageBuildError.invalidImage(
+        "file is too large (\(node.dataLength) bytes, limit \(maximumBytes))")
+    }
     if let inline = node.inlineData { return inline }
     guard let source = node.source else { return Data() }
     let handle = try FileHandle(forReadingFrom: source.url)
@@ -464,7 +472,16 @@ public final class BootcImageBuilder {
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
     let inputURL = tempDir.appendingPathComponent("in")
-    try input.write(to: inputURL)
+    let inputFD = open(inputURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard inputFD >= 0 else { throw BootcImageBuildError.failed("cannot create gzip input") }
+    let inputHandle = FileHandle(fileDescriptor: inputFD, closeOnDealloc: false)
+    do {
+      try inputHandle.write(contentsOf: input)
+      try inputHandle.close()
+    } catch {
+      try? inputHandle.close()
+      throw BootcImageBuildError.failed("cannot write gzip input")
+    }
     let candidates = ["/usr/bin/gzip", "/bin/gzip"]
     guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
     else {

@@ -64,7 +64,8 @@
       defer { try? FileManager.default.removeItem(at: output) }
       let builder = BootcImageBuilder()
       let images = try builder.prepare(
-        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0)
+        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0,
+        allowUnverifiedImage: true)
       XCTAssertTrue(FileManager.default.fileExists(atPath: images.rootImageURL.path))
       XCTAssertTrue(FileManager.default.fileExists(atPath: images.bootImageURL.path))
       XCTAssertEqual(images.kernelVersion, "7.0-test")
@@ -131,11 +132,15 @@
       }
       let stage1Data = Data("RAW".utf8)
       let machoData = Data([0xCF, 0xFA, 0xED, 0xFE]) + Data("MACHO".utf8)
+      let secureMachoData = Data([0xCF, 0xFA, 0xED, 0xFE]) + Data("SECURE".utf8)
       try addFile(["usr", "share", "aura", "stage1", "aura-raw.bin"], stage1Data)
       try addFile(["usr", "share", "aura", "stage1", "aura-boot.macho"], machoData)
+      try addFile(
+        ["usr", "share", "aura", "stage1", "aura-secure-boot.macho"], secureMachoData)
       let qualification = try BootcStage1Qualification(
         stage1Sha256: BootablesCatalog.digest(of: stage1Data),
         machoBootSha256: BootablesCatalog.digest(of: machoData),
+        secureMachoSha256: BootablesCatalog.digest(of: secureMachoData),
         qualifiedMachines: ["j274ap": ["27.2", "13.5"]])
       let digest = "sha256:" + String(repeating: "a", count: 64)
       let identity =
@@ -155,11 +160,27 @@
         "bootc-native-test-\(UUID().uuidString)", isDirectory: true)
       defer { try? FileManager.default.removeItem(at: output) }
       let images = try BootcImageBuilder().prepare(
-        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0)
+        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0,
+        allowUnverifiedImage: true)
       let nativeDirectory = output.appendingPathComponent("native", isDirectory: true)
+      XCTAssertThrowsError(
+        try BootcNativePayloadBuilder().build(
+          plan: plan, images: images, outputDirectory: nativeDirectory,
+          qualification: qualification, displayName: "Test Aurora")
+      ) { error in
+        XCTAssertEqual(error as? BootcNativePayloadError, .unverifiedImageNotAllowed)
+      }
+      let missingSecure = try BootcStage1Qualification(
+        stage1Sha256: BootablesCatalog.digest(of: stage1Data),
+        machoBootSha256: BootablesCatalog.digest(of: machoData),
+        qualifiedMachines: ["j274ap": ["27.2", "13.5"]])
+      XCTAssertThrowsError(
+        try BootcNativePayloadBuilder().build(
+          plan: plan, images: images, outputDirectory: nativeDirectory,
+          qualification: missingSecure, allowUnverifiedImage: true, displayName: "Test Aurora"))
       let payload = try BootcNativePayloadBuilder().build(
         plan: plan, images: images, outputDirectory: nativeDirectory,
-        qualification: qualification, displayName: "Test Aurora")
+        qualification: qualification, allowUnverifiedImage: true, displayName: "Test Aurora")
       let metadata = try Data(contentsOf: payload.metadataURL)
       let document = try XCTUnwrap(
         JSONSerialization.jsonObject(with: metadata) as? [String: Any])
@@ -182,13 +203,15 @@
       XCTAssertTrue(names.contains("root.img"))
       XCTAssertTrue(names.contains("esp/aurora/stage1.bin"))
       XCTAssertTrue(names.contains("esp/aurora/stage1.macho"))
+      XCTAssertTrue(names.contains("esp/aurora/stage1-secure.macho"))
       try await NativePayloadPreflight.validate(
         metadata: metadata, payloadName: "payload.zip", archive: archive)
 
       let zip64Directory = output.appendingPathComponent("native64", isDirectory: true)
       let zip64 = try BootcNativePayloadBuilder().build(
         plan: plan, images: images, outputDirectory: zip64Directory,
-        qualification: qualification, displayName: "Test Aurora", forceZIP64: true)
+        qualification: qualification, allowUnverifiedImage: true, displayName: "Test Aurora",
+        forceZIP64: true)
       let zip64Reader = BootcPayloadTestReader(data: try Data(contentsOf: zip64.payloadURL))
       let zip64Archive = try await IPSWArchive.open(zip64Reader)
       try await zip64Archive.validateEntries()
@@ -233,8 +256,17 @@
         "bootc-native-reject-\(UUID().uuidString)", isDirectory: true)
       defer { try? FileManager.default.removeItem(at: output) }
       let images = try BootcImageBuilder().prepare(
-        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0)
+        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0,
+        allowUnverifiedImage: true)
       let wrongDigest = "sha256:" + String(repeating: "0", count: 64)
+      let badJSON = Data(
+        "{\"schemaVersion\":1,\"stage1Sha256\":\"bad\",\"machoBootSha256\":\"bad\",\"qualifiedMachines\":{\"j274ap\":[\"27.2\"]}}"
+          .utf8)
+      XCTAssertThrowsError(try JSONDecoder().decode(BootcStage1Qualification.self, from: badJSON))
+      XCTAssertThrowsError(
+        try BootcStage1Qualification(
+          stage1Sha256: wrongDigest, machoBootSha256: wrongDigest,
+          qualifiedMachines: ["not-a-board": ["27.2"]]))
       let qualification = try BootcStage1Qualification(
         stage1Sha256: wrongDigest,
         machoBootSha256: wrongDigest,
@@ -243,7 +275,7 @@
         try BootcNativePayloadBuilder().build(
           plan: plan, images: images,
           outputDirectory: output.appendingPathComponent("native"),
-          qualification: qualification))
+          qualification: qualification, allowUnverifiedImage: true))
     }
 
     func testImageBuilderRequiresExplicitSELinuxOptInForUnlabeledRoot() throws {
@@ -288,10 +320,17 @@
         root: root, blobURL: blob, temporaryDirectory: temp)
       XCTAssertThrowsError(
         try BootcImageBuilder().prepare(
-          plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out")))
+          plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out"))
+      ) { error in
+        XCTAssertEqual(error as? BootcImageBuildError, .unverifiedImageNotAllowed)
+      }
+      XCTAssertThrowsError(
+        try BootcImageBuilder().prepare(
+          plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out"),
+          allowUnverifiedImage: true))
       let images = try BootcImageBuilder().prepare(
         plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out"),
-        selinuxMode: .disabled)
+        selinuxMode: .disabled, allowUnverifiedImage: true)
       XCTAssertTrue(FileManager.default.fileExists(atPath: images.rootImageURL.path))
     }
 
@@ -353,7 +392,15 @@
         "bootc-oci-host-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: temp) }
-      let client = BootcOCIClient(verifyDigests: true)
+      let unverified = BootcOCIClient(verifyDigests: true)
+      do {
+        _ = try await unverified.fetchRootfs(
+          reference: "registry.invalid/tuna-os/bonito:asahi", workingDirectory: temp)
+        XCTFail("Expected verificationUnavailable")
+      } catch let error as BootcOCIError {
+        XCTAssertEqual(error, .verificationUnavailable)
+      }
+      let client = BootcOCIClient(verifyDigests: true, allowUnverifiedImage: true)
       do {
         _ = try await client.fetchRootfs(
           reference: "registry.invalid/tuna-os/bonito:asahi", workingDirectory: temp)
@@ -366,6 +413,15 @@
       XCTAssertEqual(
         try BootcOCIClient.fileSHA256(blob),
         "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+      XCTAssertTrue(
+        BootcOCIClient.isAllowedRealmHost("auth.docker.io", registryHost: "registry-1.docker.io"))
+      XCTAssertFalse(
+        BootcOCIClient.isAllowedRealmHost("auth.evil.example", registryHost: "registry-1.docker.io")
+      )
+      XCTAssertTrue(isPrivateIPv6([0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]))
+      XCTAssertTrue(isPrivateIPv6([0x20, 0x02, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+      XCTAssertFalse(
+        isPrivateIPv6([0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
     }
 
     func testTarLayerExtractorHonorsUSTARPrefixAndChecksum() throws {

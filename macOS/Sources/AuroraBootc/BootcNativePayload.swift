@@ -6,6 +6,9 @@ import Foundation
 #elseif canImport(Glibc)
   import Glibc
 #endif
+#if os(macOS)
+  import AuroraAppleInstallerTrustCore
+#endif
 
 public struct BootcNativePayload: Codable, Sendable, Equatable {
   public let metadataURL: URL
@@ -25,12 +28,14 @@ public struct BootcStage1Qualification: Codable, Sendable, Equatable {
   public let schemaVersion: Int
   public let stage1Sha256: String
   public let machoBootSha256: String
+  public let secureMachoSha256: String?
   public let qualifiedMachines: [String: [String]]
 
   public init(
     schemaVersion: Int = 1,
     stage1Sha256: String,
     machoBootSha256: String,
+    secureMachoSha256: String? = nil,
     qualifiedMachines: [String: [String]]
   ) throws {
     guard schemaVersion == Self.supportedSchemaVersion else {
@@ -43,17 +48,87 @@ public struct BootcStage1Qualification: Codable, Sendable, Equatable {
       throw BootcNativePayloadError.invalidQualification(
         "stage1Sha256 and machoBootSha256 must be sha256:<64 lowercase hex>")
     }
-    guard !qualifiedMachines.isEmpty,
-      qualifiedMachines.allSatisfy({ key, value in
-        !key.isEmpty && !value.isEmpty && value.allSatisfy({ !$0.isEmpty })
-      })
-    else {
+    if let secureMachoSha256 {
+      guard BootablesCatalog.normalizedDigest(secureMachoSha256) == secureMachoSha256 else {
+        throw BootcNativePayloadError.invalidQualification(
+          "secureMachoSha256 must be sha256:<64 lowercase hex>")
+      }
+    }
+    guard !qualifiedMachines.isEmpty else {
       throw BootcNativePayloadError.invalidQualification("qualifiedMachines is empty")
     }
+    for (board, versions) in qualifiedMachines {
+      guard Self.isValidBoardKey(board) else {
+        throw BootcNativePayloadError.invalidQualification(
+          "qualifiedMachines board key '\(board)' is not an Apple board id ending in ap")
+      }
+      guard !versions.isEmpty, versions.allSatisfy(Self.isValidFirmwareVersion) else {
+        throw BootcNativePayloadError.invalidQualification(
+          "qualifiedMachines versions for '\(board)' are not Apple firmware version strings")
+      }
+    }
+    #if os(macOS)
+      guard let boards = try? NativeBootcQualificationEvidence.boardKeys(),
+        let firmware = try? NativeBootcQualificationEvidence.firmwareVersions()
+      else {
+        throw BootcNativePayloadError.invalidQualification("sealed inspection policy unavailable")
+      }
+      for (board, versions) in qualifiedMachines {
+        guard boards.contains(board) else {
+          throw BootcNativePayloadError.invalidQualification(
+            "board '\(board)' is not in the sealed inspection policy")
+        }
+        guard versions.allSatisfy({ firmware.contains($0) }) else {
+          throw BootcNativePayloadError.invalidQualification(
+            "firmware version for '\(board)' is not qualified by the sealed policy")
+        }
+      }
+    #endif
     self.schemaVersion = schemaVersion
     self.stage1Sha256 = stage1Sha256
     self.machoBootSha256 = machoBootSha256
+    self.secureMachoSha256 = secureMachoSha256
     self.qualifiedMachines = qualifiedMachines
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case schemaVersion, stage1Sha256, machoBootSha256, secureMachoSha256, qualifiedMachines
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      schemaVersion: try c.decode(Int.self, forKey: .schemaVersion),
+      stage1Sha256: try c.decode(String.self, forKey: .stage1Sha256),
+      machoBootSha256: try c.decode(String.self, forKey: .machoBootSha256),
+      secureMachoSha256: try c.decodeIfPresent(String.self, forKey: .secureMachoSha256),
+      qualifiedMachines: try c.decode([String: [String]].self, forKey: .qualifiedMachines))
+  }
+
+  private static func isValidBoardKey(_ value: String) -> Bool {
+    guard value.count >= 6, value.hasSuffix("ap") else { return false }
+    let board = Array(value.dropLast(2))
+    guard let first = board.first, first >= "a", first <= "z", board.count == 4 || board.count == 5
+    else { return false }
+    let digits = board[1...3]
+    guard digits.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+    if board.count == 5 {
+      let suffix = board[4]
+      guard suffix >= "a", suffix <= "z" else { return false }
+    }
+    return true
+  }
+
+  private static func isValidFirmwareVersion(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 16 else { return false }
+    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+    guard (2...4).contains(parts.count) else { return false }
+    return parts.allSatisfy { part in
+      guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+        let number = Int(part), number <= 999
+      else { return false }
+      return true
+    }
   }
 }
 
@@ -62,6 +137,7 @@ public enum BootcNativePayloadError: Error, CustomStringConvertible, Equatable, 
   case missingStage2
   case invalidName(String)
   case invalidQualification(String)
+  case unverifiedImageNotAllowed
   case tooLarge(String)
   case writeFailed(String)
 
@@ -75,6 +151,9 @@ public enum BootcNativePayloadError: Error, CustomStringConvertible, Equatable, 
     case .invalidName(let name): return "invalid native payload name '\(name)'"
     case .invalidQualification(let reason):
       return "invalid Stage 1 qualification: \(reason)"
+    case .unverifiedImageNotAllowed:
+      return
+        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
     case .tooLarge(let what): return "native payload input is too large: \(what)"
     case .writeFailed(let reason): return "native payload write failed: \(reason)"
     }
@@ -106,12 +185,14 @@ public final class BootcNativePayloadBuilder {
     images: BootcPreparedImages,
     outputDirectory: URL,
     qualification: BootcStage1Qualification,
+    allowUnverifiedImage: Bool = false,
     payloadName: String = BootcNativePayloadBuilder.defaultPayloadName,
     metadataName: String = BootcNativePayloadBuilder.defaultMetadataName,
     displayName: String = "Aurora Bootc",
     forceZIP64: Bool = false,
     log: @Sendable (String) -> Void = { _ in }
   ) throws -> BootcNativePayload {
+    guard allowUnverifiedImage else { throw BootcNativePayloadError.unverifiedImageNotAllowed }
     guard Self.isSafeControlName(payloadName) else {
       throw BootcNativePayloadError.invalidName(payloadName)
     }
@@ -145,6 +226,22 @@ public final class BootcNativePayloadBuilder {
     guard Self.looksLikeMachO(macho) else {
       throw BootcNativePayloadError.invalidQualification(
         "esp/aurora/stage1.macho is not a Mach-O or fat Mach-O binary")
+    }
+    if let secure = images.espFiles["aurora/stage1-secure.macho"] {
+      guard !secure.isEmpty, secure.count <= Self.maximumESPMemberBytes,
+        let expectedSecure = qualification.secureMachoSha256
+      else {
+        throw BootcNativePayloadError.invalidQualification(
+          "secureMachoSha256 is required for esp/aurora/stage1-secure.macho")
+      }
+      guard Self.sha256(secure) == expectedSecure else {
+        throw BootcNativePayloadError.invalidQualification(
+          "secureMachoSha256 does not match esp/aurora/stage1-secure.macho")
+      }
+      guard Self.looksLikeMachO(secure) else {
+        throw BootcNativePayloadError.invalidQualification(
+          "esp/aurora/stage1-secure.macho is not a Mach-O or fat Mach-O binary")
+      }
     }
     for name in images.espFiles.keys where !Self.isSafeESPMemberName(name) {
       throw BootcNativePayloadError.invalidName(name)
@@ -203,6 +300,7 @@ public final class BootcNativePayloadBuilder {
           name: "root.img", data: nil, fileURL: images.rootImageURL, size: rootBytes, crc: 0))
       log("writing native payload \(payloadName) with \(entries.count) members")
       try writeZIP(entries: entries, to: handle, forceZIP64: forceZIP64)
+      _ = fchmod(payloadFD, 0o644)
       try handle.synchronize()
       try handle.close()
       guard rename(temporaryPayload.path, payloadURL.path) == 0 else {
@@ -215,12 +313,23 @@ public final class BootcNativePayloadBuilder {
     }
     let metadataTemporary = outputDirectory.appendingPathComponent(
       ".\(metadataName).\(UUID().uuidString).tmp")
+    let metadataFD = open(
+      metadataTemporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard metadataFD >= 0 else {
+      throw BootcNativePayloadError.writeFailed("cannot create \(metadataName)")
+    }
+    let metadataHandle = FileHandle(fileDescriptor: metadataFD, closeOnDealloc: false)
     do {
-      try metadata.write(to: metadataTemporary, options: .atomic)
+      try metadataHandle.write(contentsOf: metadata)
+      guard fchmod(metadataFD, 0o644) == 0 else {
+        throw BootcNativePayloadError.writeFailed("cannot chmod \(metadataName)")
+      }
+      try metadataHandle.close()
       guard rename(metadataTemporary.path, metadataURL.path) == 0 else {
         throw BootcNativePayloadError.writeFailed("cannot rename \(metadataURL.path)")
       }
     } catch {
+      try? metadataHandle.close()
       try? FileManager.default.removeItem(at: metadataTemporary)
       throw BootcNativePayloadError.writeFailed("cannot write \(metadataName)")
     }
