@@ -60,6 +60,10 @@
     /// same release, with the filesystem IDs this one would get. The summary
     /// names them. Older apps show this as unclassified.
     case earlierInstallationPresent = 16
+    /// macOS's disk service (storagekitd) exited during APFS container resize
+    /// and diskutil stopped responding, so the installer terminated it and
+    /// re-inspected the disk. Older apps show this as unclassified.
+    case apfsResizeHelperStalled = 17
 
     private static let macOSUpdatePrefix = "This Mac needs macOS "
     private static let macOSUpdateSuffix = " or later."

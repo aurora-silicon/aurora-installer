@@ -292,6 +292,269 @@
     }
   }
 
+  /// macOS's disk service (`storagekitd`) exited while `diskutil apfs
+  /// resizeContainer` was running and `diskutil` stayed silent past the stall
+  /// grace window, so the installer stopped `diskutil` and re-inspected the
+  /// container.
+  public struct APFSResizeHelperStalledFailure: Error, Equatable, Sendable {
+    /// Post-stall inspection found the APFS container already smaller than its
+    /// GPT partition (the interrupted-resize state from issue #781).
+    public struct TrappedSpace: Equatable, Sendable {
+      public let partition: String
+      public let partitionBytes: UInt64
+      public let containerBytes: UInt64
+      public let freeBytes: UInt64
+
+      public init(
+        partition: String, partitionBytes: UInt64, containerBytes: UInt64, freeBytes: UInt64
+      ) {
+        self.partition = partition
+        self.partitionBytes = partitionBytes
+        self.containerBytes = containerBytes
+        self.freeBytes = freeBytes
+      }
+
+      /// The `#790` repair size (1 GiB above the container) when macOS accepts
+      /// it without hitting error -69605 (`target < partitionBytes` and the
+      /// partition loses at most `freeBytes`).
+      public var repairTargetBytes: UInt64? {
+        let sum = containerBytes.addingReportingOverflow(1 << 30)
+        guard !sum.overflow else { return nil }
+        let target = sum.partialValue
+        guard target < partitionBytes, partitionBytes - target <= freeBytes else { return nil }
+        return target
+      }
+    }
+
+    /// Validated fields recovered from `summary` on the app side of XPC.
+    public struct ParsedTrappedSpaceSummary: Equatable, Sendable {
+      public let partition: String
+      public let containerBytes: UInt64
+      public let partitionBytes: UInt64
+      public let repairTargetBytes: UInt64?
+
+      public init(
+        partition: String, containerBytes: UInt64, partitionBytes: UInt64,
+        repairTargetBytes: UInt64?
+      ) {
+        self.partition = partition
+        self.containerBytes = containerBytes
+        self.partitionBytes = partitionBytes
+        self.repairTargetBytes = repairTargetBytes
+      }
+    }
+
+    public let containerSmallerThanPartition: TrappedSpace?
+    /// True only when post-stall inspection confirmed both the partition map
+    /// and the APFS container capacity still match the pre-resize snapshot.
+    public let layoutUnchanged: Bool
+
+    public init(
+      containerSmallerThanPartition: TrappedSpace? = nil,
+      layoutUnchanged: Bool = false
+    ) {
+      self.containerSmallerThanPartition = containerSmallerThanPartition
+      self.layoutUnchanged = layoutUnchanged
+    }
+
+    private static let summaryPrefix = "storagekitd restarted during resize; "
+    private static let unchangedSummarySuffix =
+      "diskutil stalled and was stopped. Partition and container sizes still match the "
+      + "pre-resize layout."
+
+    /// Printable ASCII, single line, bounded within
+    /// `EngineFailureNotice.maximumSummaryCharacters`.
+    public var summary: String {
+      if let trapped = containerSmallerThanPartition {
+        let base =
+          "\(Self.summaryPrefix)\(trapped.partition) container \(trapped.containerBytes) B < "
+          + "partition \(trapped.partitionBytes) B."
+        if let target = trapped.repairTargetBytes {
+          return "\(base) sudo diskutil apfs resizeContainer \(trapped.partition) \(target)"
+        }
+        return base
+      }
+      if layoutUnchanged {
+        return Self.summaryPrefix + Self.unchangedSummarySuffix
+      }
+      return "\(Self.summaryPrefix)diskutil stalled and was stopped."
+    }
+
+    /// Parses a trapped-space summary produced by `summary`, validating both
+    /// the BSD partition identifier and byte sizes so callers never interpolate
+    /// untrusted text into a Terminal command.
+    public static func parsedTrappedSpace(inSummary summary: String) -> ParsedTrappedSpaceSummary? {
+      guard summary.hasPrefix(summaryPrefix) else { return nil }
+      let remainder = summary.dropFirst(summaryPrefix.count)
+      let body: Substring
+      let commandTail: Substring?
+      if let separator = remainder.range(of: ". ") {
+        body = remainder[..<separator.lowerBound]
+        commandTail = remainder[separator.upperBound...]
+      } else if remainder.hasSuffix(".") {
+        body = remainder.dropLast()
+        commandTail = nil
+      } else {
+        return nil
+      }
+      let bodyParts = body.split(separator: " ", omittingEmptySubsequences: false)
+      guard bodyParts.count == 8,
+        bodyParts[1] == "container",
+        bodyParts[3] == "B",
+        bodyParts[4] == "<",
+        bodyParts[5] == "partition",
+        bodyParts[7] == "B"
+      else { return nil }
+      let partition = String(bodyParts[0])
+      guard isPartitionIdentifier(partition),
+        let containerBytes = parseUnsigned(bodyParts[2]),
+        let partitionBytes = parseUnsigned(bodyParts[6]),
+        containerBytes < partitionBytes
+      else { return nil }
+      var repairTargetBytes: UInt64?
+      if let commandTail {
+        let commandParts = commandTail.split(separator: " ", omittingEmptySubsequences: false)
+        guard commandParts.count == 6,
+          commandParts[0] == "sudo",
+          commandParts[1] == "diskutil",
+          commandParts[2] == "apfs",
+          commandParts[3] == "resizeContainer",
+          commandParts[4] == bodyParts[0],
+          let target = parseUnsigned(commandParts[5]),
+          target > containerBytes,
+          target < partitionBytes
+        else { return nil }
+        repairTargetBytes = target
+      }
+      return ParsedTrappedSpaceSummary(
+        partition: partition,
+        containerBytes: containerBytes,
+        partitionBytes: partitionBytes,
+        repairTargetBytes: repairTargetBytes)
+    }
+
+    public static func isLayoutUnchangedSummary(_ summary: String) -> Bool {
+      summary == summaryPrefix + unchangedSummarySuffix
+    }
+
+    private static func parseUnsigned(_ token: Substring) -> UInt64? {
+      guard !token.isEmpty,
+        token.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) })
+      else { return nil }
+      return UInt64(token)
+    }
+
+    private static func isPartitionIdentifier(_ value: String) -> Bool {
+      guard value.hasPrefix("disk") else { return false }
+      let rest = value.dropFirst(4)
+      let parts = rest.split(separator: "s", omittingEmptySubsequences: false)
+      guard (2...3).contains(parts.count) else { return false }
+      return parts.allSatisfy { part in
+        !part.isEmpty && part.count <= 4
+          && part.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) })
+      }
+    }
+  }
+
+  /// Measured size of an APFS container against its physical store partition,
+  /// using the same `CapacityCeiling` / `CapacityFree` check as
+  /// `NativeDiskCollector`.
+  struct APFSContainerSizeCheck: Equatable, Sendable {
+    let partitionIdentifier: String
+    let partitionBytes: UInt64
+    let containerBytes: UInt64
+    let freeBytes: UInt64
+
+    var isContainerSmallerThanPartition: Bool {
+      containerBytes < partitionBytes && freeBytes <= containerBytes
+    }
+  }
+
+  struct APFSResizeWatchdogConfig: Sendable {
+    var pollInterval: TimeInterval
+    var gracePeriod: TimeInterval
+    var now: @Sendable () -> TimeInterval
+
+    static let live = Self(
+      pollInterval: 10,
+      gracePeriod: 30,
+      now: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+    )
+  }
+
+  /// Monitors `storagekitd` liveness while `diskutil apfs resizeContainer`
+  /// runs, with no fixed wall-clock timeout.
+  ///
+  /// The baseline `storagekitd` PID set is captured on the first poll after
+  /// `diskutil` emits its first stdout/stderr line, so an idle daemon exiting
+  /// before `diskutil` connects can never cause a false abort and a daemon
+  /// started on demand is still monitored. As long as at least one baseline
+  /// PID remains alive, `poll()` always returns `false`. Only after all
+  /// baseline PIDs have exited and `diskutil` has emitted no stdout/stderr
+  /// lines for at least `gracePeriod` seconds does `poll()` return `true`.
+  final class APFSResizeWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let probePIDs: @Sendable () -> [Int32]?
+    private let gracePeriod: TimeInterval
+    private let now: @Sendable () -> TimeInterval
+    private var sawOutput = false
+    private var baselinePIDs: Set<Int32>?
+    private var lastOutputAt: TimeInterval?
+    private var daemonMissingSince: TimeInterval?
+
+    init(
+      probePIDs: @escaping @Sendable () -> [Int32]?,
+      config: APFSResizeWatchdogConfig = .live
+    ) {
+      self.probePIDs = probePIDs
+      self.gracePeriod = max(0, config.gracePeriod)
+      self.now = config.now
+    }
+
+    func recordOutput() {
+      let timestamp = now()
+      lock.withLock {
+        sawOutput = true
+        if let existing = lastOutputAt {
+          lastOutputAt = max(existing, timestamp)
+        } else {
+          lastOutputAt = timestamp
+        }
+      }
+    }
+
+    func poll() -> Bool {
+      let ready = lock.withLock { sawOutput }
+      guard ready else {
+        return false
+      }
+      let sampled = probePIDs()
+      let currentTime = now()
+      return lock.withLock {
+        guard let baseline = baselinePIDs else {
+          if let sampled, !sampled.isEmpty {
+            baselinePIDs = Set(sampled)
+            daemonMissingSince = nil
+          }
+          return false
+        }
+        guard let current = sampled else {
+          return false
+        }
+        if !baseline.isDisjoint(with: current) {
+          daemonMissingSince = nil
+          return false
+        }
+        guard let missingSince = daemonMissingSince else {
+          daemonMissingSince = currentTime
+          return false
+        }
+        let reference = max(missingSince, lastOutputAt ?? missingSince)
+        return currentTime - reference >= gracePeriod
+      }
+    }
+  }
+
   struct NativeAPFSFacts: Sendable {
     let deviceIdentifier: String
     let hardware: NativeInspectionHardware
@@ -313,6 +576,19 @@
     var containerReference: @Sendable (RemovalPartition, RemovalContainer) throws -> String
     var streamingCommand:
       (@Sendable ([String], @escaping @Sendable (String) -> Void) throws -> Void)? = nil
+    var monitoredResizeCommand:
+      (
+        @Sendable (
+          [String],
+          @escaping @Sendable (String) -> Void,
+          @escaping @Sendable (String) -> Void,
+          TimeInterval,
+          @escaping @Sendable () -> Bool
+        ) throws -> Void
+      )? = nil
+    var storageKitDaemonPIDs: @Sendable () -> [Int32]? = { nil }
+    var resizeWatchdog: APFSResizeWatchdogConfig = .live
+    var inspectContainerSize: (@Sendable (RemovalPartition) -> APFSContainerSizeCheck?)? = nil
 
     static var live: Self {
       let disks = NativeDiskCollector().disks
@@ -368,6 +644,48 @@
         streamingCommand: { arguments, onLine in
           _ = try MacRemovalDiskOperator.systemRun(
             "/usr/sbin/diskutil", arguments, onOutputLine: onLine)
+        },
+        monitoredResizeCommand: { arguments, onLine, onErrorLine, pollInterval, shouldAbort in
+          _ = try MacRemovalDiskOperator.systemRun(
+            "/usr/sbin/diskutil", arguments,
+            onOutputLine: onLine,
+            onStandardErrorLine: onErrorLine,
+            pollInterval: pollInterval,
+            shouldAbort: shouldAbort)
+        },
+        storageKitDaemonPIDs: {
+          MacRemovalDiskOperator.storageKitDaemonPIDs()
+        },
+        resizeWatchdog: .live,
+        inspectContainerSize: { source in
+          do {
+            return try DiskLayoutCache.fresh { () throws -> APFSContainerSizeCheck? in
+              let current = try disks.snapshot(maximumPartitions: 4096)
+              guard let part = current.partitions.first(where: { $0.uuid == source.uuid }),
+                let container = current.containers.first(where: { $0.storeUUID == part.uuid }),
+                let listing = try PropertyListSerialization.propertyList(
+                  from: disks.commands(["apfs", "list", "-plist"]), format: nil)
+                  as? [String: Any],
+                let rawContainers = listing["Containers"] as? [[String: Any]]
+              else { return nil }
+              let matching = rawContainers.filter {
+                ($0["APFSContainerUUID"] as? String).flatMap(UUID.init(uuidString:))?.uuidString
+                  == container.uuid
+              }
+              guard matching.count == 1, let raw = matching.first,
+                let capacity = try? number(raw, "CapacityCeiling"),
+                let free = try? number(raw, "CapacityFree"),
+                free <= capacity, capacity <= part.size
+              else { return nil }
+              return APFSContainerSizeCheck(
+                partitionIdentifier: part.identifier,
+                partitionBytes: part.size,
+                containerBytes: capacity,
+                freeBytes: free)
+            }
+          } catch {
+            return nil
+          }
         })
     }
 
@@ -671,7 +989,32 @@
           let size = source.size - approved.lengthBytes
           let arguments = ["apfs", "resizeContainer", source.identifier, String(size)]
           do {
-            if let streamingCommand = platform.streamingCommand {
+            if let monitoredResizeCommand = platform.monitoredResizeCommand {
+              let parser = LockedAPFSResizeProgressParser()
+              let watchdog = APFSResizeWatchdog(
+                probePIDs: platform.storageKitDaemonPIDs,
+                config: platform.resizeWatchdog)
+              // Capture the task-local log buffer before entering the pipe's GCD callback.
+              let logBuffer = InstallerLog.current
+              let logSecrets = InstallerLog.secrets
+              try monitoredResizeCommand(
+                arguments,
+                { line in
+                  watchdog.recordOutput()
+                  guard let status = parser.parse(line) else { return }
+                  if let logBuffer {
+                    logBuffer.append(.progress, source: "diskutil", status, secrets: logSecrets)
+                  } else {
+                    InstallerLog.progress(status, source: "diskutil")
+                  }
+                  onProgress?(status)
+                },
+                { _ in
+                  watchdog.recordOutput()
+                },
+                platform.resizeWatchdog.pollInterval,
+                { watchdog.poll() })
+            } else if let streamingCommand = platform.streamingCommand {
               let parser = LockedAPFSResizeProgressParser()
               // Capture the task-local log buffer before entering the pipe's GCD callback.
               let logBuffer = InstallerLog.current
@@ -688,6 +1031,8 @@
             } else {
               try platform.command(arguments)
             }
+          } catch is MacRemovalDiskOperator.ProcessStalled {
+            throw postStallResizeFailure(source: source, before: before)
           } catch let failure as RemovalFailure
             where APFSResizeVerificationFailure.matches(failure)
           {
@@ -742,6 +1087,39 @@
             "evidence_digest": SHA256Digest(hashing: evidence).rawValue,
           ], before: file.readJournal())
       }
+    }
+
+    private func postStallResizeFailure(
+      source: RemovalPartition, before: RemovalSnapshot
+    ) -> APFSResizeHelperStalledFailure {
+      let sizeCheck = platform.inspectContainerSize?(source)
+      if let sizeCheck, sizeCheck.isContainerSmallerThanPartition {
+        let trapped = APFSResizeHelperStalledFailure.TrappedSpace(
+          partition: sizeCheck.partitionIdentifier,
+          partitionBytes: sizeCheck.partitionBytes,
+          containerBytes: sizeCheck.containerBytes,
+          freeBytes: sizeCheck.freeBytes)
+        InstallerLog.record(
+          .error, source: "diskutil",
+          "APFS resize stalled after storagekitd exited; \(trapped.partition) container "
+            + "(\(trapped.containerBytes) B) is smaller than partition "
+            + "(\(trapped.partitionBytes) B)")
+        return APFSResizeHelperStalledFailure(
+          containerSmallerThanPartition: trapped,
+          layoutUnchanged: false)
+      }
+      let snapshotUnchanged =
+        (try? DiskLayoutCache.fresh { try platform.snapshot() }) == before
+      let containerMatchesPartition =
+        sizeCheck.map { $0.containerBytes == $0.partitionBytes } ?? false
+      let layoutUnchanged = snapshotUnchanged && containerMatchesPartition
+      InstallerLog.record(
+        .error, source: "diskutil",
+        "APFS resize stalled after storagekitd exited and diskutil was stopped"
+          + (layoutUnchanged ? " (partition and container sizes match pre-resize layout)" : ""))
+      return APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: nil,
+        layoutUnchanged: layoutUnchanged)
     }
 
     private func requireSourceOwner(

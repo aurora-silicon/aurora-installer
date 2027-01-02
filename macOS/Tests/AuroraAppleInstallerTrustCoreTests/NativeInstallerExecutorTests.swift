@@ -705,6 +705,39 @@
       }
     }
 
+    func testAPFSResizeHelperStalledFailurePreservesJournalBackedDiskState() async throws {
+      let trapped = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: .init(
+          partition: "disk0s2",
+          partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560,
+          freeBytes: 200_000_000_000),
+        layoutUnchanged: false)
+      let unchanged = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: nil, layoutUnchanged: true)
+      let unknown = APFSResizeHelperStalledFailure(
+        containerSmallerThanPartition: nil, layoutUnchanged: false)
+      for failure in [trapped, unchanged, unknown] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let executor = closureExecutor(
+          fixture,
+          files: ShortOfSpaceFilesFixture(prepareError: failure),
+          recordMutation: true)
+        await assertThrowsErrorAsync(
+          try await executor.execute(
+            fixture.package, authorization: try machineOwnerAuthorization())
+        ) {
+          guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+            return XCTFail("Expected a typed APFS resize helper stalled failure")
+          }
+          XCTAssertEqual(report.notice.reason, .apfsResizeHelperStalled)
+          XCTAssertFalse(report.notice.diskUnchanged)
+          XCTAssertEqual(report.notice.summary, failure.summary)
+        }
+      }
+    }
+
     func testExecutorInvokesAbandonedAPFSStartRetirementOnlyOnFreshInstall() async throws {
       final class CallRecorder: @unchecked Sendable {
         private let lock = NSLock()

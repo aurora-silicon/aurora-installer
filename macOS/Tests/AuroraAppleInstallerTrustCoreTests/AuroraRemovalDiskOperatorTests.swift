@@ -289,6 +289,83 @@
       XCTAssertTrue(String(decoding: output, as: UTF8.self).contains("partial tail"))
     }
 
+    func testParseProcessIDsAndProbeProcessIDsHandleMatchesEmptyAndErrors() throws {
+      XCTAssertEqual(MacRemovalDiskOperator.parseProcessIDs(Data("123\n456\n".utf8)), [123, 456])
+      XCTAssertEqual(MacRemovalDiskOperator.parseProcessIDs(Data("  789 \r\n\n".utf8)), [789])
+      XCTAssertEqual(MacRemovalDiskOperator.parseProcessIDs(Data()), [])
+      XCTAssertNil(MacRemovalDiskOperator.parseProcessIDs(Data("0\n".utf8)))
+      XCTAssertNil(MacRemovalDiskOperator.parseProcessIDs(Data("-12\n".utf8)))
+      XCTAssertNil(MacRemovalDiskOperator.parseProcessIDs(Data("123\nnot-a-pid\n".utf8)))
+
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-pgrep-test-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: directory) }
+
+      func makeFakePgrep(_ name: String, body: String) throws -> String {
+        let url = directory.appendingPathComponent(name)
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        return url.path
+      }
+
+      let found = try makeFakePgrep("found.sh", body: "printf '42\\n99\\n'")
+      XCTAssertEqual(
+        MacRemovalDiskOperator.probeProcessIDs(named: "storagekitd", executable: found),
+        [42, 99])
+
+      let empty = try makeFakePgrep("empty.sh", body: "exit 1")
+      XCTAssertEqual(
+        MacRemovalDiskOperator.probeProcessIDs(named: "storagekitd", executable: empty),
+        [])
+
+      let failed = try makeFakePgrep("failed.sh", body: "exit 2")
+      XCTAssertNil(
+        MacRemovalDiskOperator.probeProcessIDs(named: "storagekitd", executable: failed))
+
+      let malformed = try makeFakePgrep("malformed.sh", body: "printf 'garbage\\n'")
+      XCTAssertNil(
+        MacRemovalDiskOperator.probeProcessIDs(named: "storagekitd", executable: malformed))
+
+      XCTAssertNil(
+        MacRemovalDiskOperator.probeProcessIDs(
+          named: "storagekitd", executable: directory.appendingPathComponent("missing").path))
+    }
+
+    func testSystemRunWatchdogAbortsHungProcessAndStreamsStandardErrorLines() throws {
+      let stdoutLines = StreamedLineRecorder()
+      let stderrLines = StreamedLineRecorder()
+      let normalPolls = AtomicPollCounter()
+      let output = try MacRemovalDiskOperator.systemRun(
+        "/bin/sh", ["-c", "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'done'"],
+        onOutputLine: { stdoutLines.append($0) },
+        onStandardErrorLine: { stderrLines.append($0) },
+        pollInterval: 0.01,
+        shouldAbort: {
+          normalPolls.increment()
+          return false
+        })
+      XCTAssertEqual(String(decoding: output, as: UTF8.self), "out1\ndone")
+      XCTAssertEqual(stdoutLines.lines, ["out1", "done"])
+      XCTAssertEqual(stderrLines.lines, ["err1"])
+      XCTAssertGreaterThanOrEqual(normalPolls.value, 1)
+
+      let abortPolls = AtomicPollCounter()
+      let started = Date()
+      XCTAssertThrowsError(
+        try MacRemovalDiskOperator.systemRun(
+          "/bin/sleep", ["30"],
+          pollInterval: 0.01,
+          shouldAbort: {
+            abortPolls.increment() >= 3
+          })
+      ) { error in
+        XCTAssertTrue(error is MacRemovalDiskOperator.ProcessStalled, "got \(error)")
+      }
+      XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+      XCTAssertGreaterThanOrEqual(abortPolls.value, 3)
+    }
+
     func testOnlyReadsAndTheStubMountMayTimeOut() {
       let queries = [
         ["info", "-plist", "disk0s4"], ["list", "-plist", "internal", "physical"],
@@ -869,5 +946,18 @@
     private var items: [String] = []
     var lines: [String] { lock.withLock { items } }
     func append(_ line: String) { lock.withLock { items.append(line) } }
+  }
+
+  private final class AtomicPollCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    @discardableResult
+    func increment() -> Int {
+      lock.withLock {
+        count += 1
+        return count
+      }
+    }
   }
 #endif

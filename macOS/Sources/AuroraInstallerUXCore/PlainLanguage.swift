@@ -955,6 +955,48 @@
               + "the container, and the internal disk. Copy the details and check Completed steps "
               + "before you try again. \(engineDiagnosticsLocation)"
         )
+      case .apfsResizeHelperStalled:
+        if let trapped = APFSResizeHelperStalledFailure.parsedTrappedSpace(
+          inSummary: notice.summary)
+        {
+          let restart = "Restart this Mac and open \(windowTitle) again."
+          let command = trapped.repairTargetBytes.map { target in
+            "If the installer still reports an unfinished resize, end it in Terminal: "
+              + "run sudo diskutil apfs resizeContainer \(trapped.partition) \(target) "
+              + "and enter your password. You can select and copy the command in Details. "
+              + "When it finishes, choose Check again."
+          }
+          let log =
+            "If the installer still stops, save the Installer Log (Command-L) "
+            + "and share it on GitHub Issues. \(engineDiagnosticsLocation)"
+          let remedy = [restart, command, log].compactMap { $0 }.joined(separator: " ")
+          return FailureDisplay(
+            headline: "macOS’s disk service restarted during the resize",
+            plainDetail:
+              "macOS’s disk service (storagekitd) restarted while shrinking the macOS container, "
+              + "leaving the container smaller than its partition. Nothing is lost: macOS and "
+              + "your files are intact. \(diskState)",
+            technicalDetail: technicalDetail,
+            remedy: remedy
+          )
+        }
+        let unchangedLayout = APFSResizeHelperStalledFailure.isLayoutUnchangedSummary(
+          notice.summary)
+        return FailureDisplay(
+          headline: "macOS’s disk service restarted during the resize",
+          plainDetail: unchangedLayout
+            ? "macOS’s disk service (storagekitd) restarted while resizing the disk, so the "
+              + "installer stopped the stalled resize. macOS and your files are intact, and "
+              + "partition and container sizes still match the pre-resize layout. \(diskState)"
+            : "macOS’s disk service (storagekitd) restarted while resizing the disk, so the "
+              + "installer stopped the stalled resize. macOS and your files are intact. "
+              + diskState,
+          technicalDetail: technicalDetail,
+          remedy: unchangedLayout
+            ? "It’s safe to restart this Mac and try installing again. \(engineDiagnosticsLocation)"
+            : "Restart this Mac and open \(windowTitle) again to check the disk and try again. "
+              + engineDiagnosticsLocation
+        )
       case .macOSUpdateRequired:
         let required = EngineFailureReason.requiredMacOSVersion(inSummary: notice.summary)
         let needed =

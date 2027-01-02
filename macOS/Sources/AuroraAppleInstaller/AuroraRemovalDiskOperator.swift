@@ -665,15 +665,25 @@
       }
     }
 
+    /// Thrown by `systemRun` when a caller-supplied liveness watchdog declares
+    /// the running tool stalled and terminates it.
+    struct ProcessStalled: Error, Equatable, Sendable {}
+
     /// Runs a fixed tool. With `timeout`, a tool that hasn't finished in that
     /// many seconds is stopped and removal refuses, rather than waiting on a
     /// disk service that stopped answering. A failure quotes the tool's last
-    /// line of standard error. When `onOutputLine` is provided, each non-empty
-    /// trimmed line of standard output (split on `\n` and `\r`) is delivered
-    /// incrementally while the tool runs.
+    /// line of standard error. When `onOutputLine` or `onStandardErrorLine` is
+    /// provided, each non-empty trimmed line (split on `\n` and `\r`) is
+    /// delivered incrementally while the tool runs. When `shouldAbort` is
+    /// provided, it is polled immediately after launch and then every
+    /// `pollInterval` seconds; returning `true` terminates the tool (`SIGTERM`,
+    /// waiting up to 5 s, then `SIGKILL`) and throws `ProcessStalled`.
     static func systemRun(
       _ executable: String, _ arguments: [String], timeout: Int? = nil,
-      onOutputLine: (@Sendable (String) -> Void)? = nil
+      onOutputLine: (@Sendable (String) -> Void)? = nil,
+      onStandardErrorLine: (@Sendable (String) -> Void)? = nil,
+      pollInterval: TimeInterval? = nil,
+      shouldAbort: (@Sendable () -> Bool)? = nil
     )
       throws -> Data
     {
@@ -688,7 +698,7 @@
       process.standardError = errorPipe
       process.standardInput = FileHandle.nullDevice
       let output = BoundedStandardErrorCollector(limit: limit, onLine: onOutputLine)
-      let errors = BoundedStandardErrorCollector(limit: 16_384)
+      let errors = BoundedStandardErrorCollector(limit: 16_384, onLine: onStandardErrorLine)
       do {
         try output.start(reading: outputPipe.fileHandleForReading)
         try errors.start(reading: errorPipe.fileHandleForReading)
@@ -708,7 +718,39 @@
         log?.failed("Couldn't start")
         throw error
       }
-      if let timeout {
+      if let shouldAbort {
+        let rawInterval = pollInterval ?? 10
+        let clampedSeconds = rawInterval.isFinite ? min(max(rawInterval, 0.001), 60) : 10
+        let step = DispatchTimeInterval.nanoseconds(Int(clampedSeconds * 1_000_000_000))
+        let deadline = timeout.map { DispatchTime.now() + .seconds($0) }
+        // Poll once right after launch so the watchdog captures the live helper
+        // PID set before waiting a full poll interval.
+        var abortNow = shouldAbort()
+        while !abortNow {
+          let waitUntil: DispatchTime
+          if let deadline {
+            let nextPoll = DispatchTime.now() + step
+            waitUntil = nextPoll < deadline ? nextPoll : deadline
+          } else {
+            waitUntil = DispatchTime.now() + step
+          }
+          if exited.wait(timeout: waitUntil) == .success {
+            break
+          }
+          if let timeout, let deadline, DispatchTime.now() >= deadline {
+            terminateProcess(process, exited: exited)
+            log?.failed("Stopped: no answer within \(timeout) s")
+            throw RemovalFailure(
+              message: "macOS didn’t finish the disk operation within \(timeout) seconds.")
+          }
+          abortNow = shouldAbort()
+        }
+        if abortNow, exited.wait(timeout: .now()) == .timedOut {
+          terminateProcess(process, exited: exited)
+          log?.failed("Stopped: resize helper stalled")
+          throw ProcessStalled()
+        }
+      } else if let timeout {
         if exited.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
           process.terminate()
           _ = exited.wait(timeout: .now() + 5)
@@ -722,8 +764,13 @@
       let result = output.finish()
       // Standard error is read only when it is quoted: after a failure.
       let failed = process.terminationReason != .exit || process.terminationStatus != 0
-      let standardError = failed ? errors.finish() : (data: Data(), truncated: false)
-      log?.end(process, standardError: standardError.data, truncated: standardError.truncated)
+      let standardError =
+        (failed || onStandardErrorLine != nil)
+        ? errors.finish() : (data: Data(), truncated: false)
+      log?.end(
+        process,
+        standardError: failed ? standardError.data : Data(),
+        truncated: failed && standardError.truncated)
       guard process.terminationReason == .exit, process.terminationStatus == 0 else {
         let said = String(decoding: standardError.data, as: UTF8.self)
           .split(whereSeparator: \.isNewline)
@@ -736,6 +783,80 @@
         throw RemovalFailure(message: "The disk response was too large.")
       }
       return result.data
+    }
+
+    private static func terminateProcess(_ process: Process, exited: DispatchSemaphore) {
+      if process.isRunning { process.terminate() }
+      if exited.wait(timeout: .now() + .seconds(5)) == .timedOut, process.isRunning {
+        kill(process.processIdentifier, SIGKILL)
+        _ = exited.wait(timeout: .now() + .seconds(2))
+      }
+    }
+
+    /// Returns the running PIDs matching `name` via `/usr/bin/pgrep -x`, an
+    /// empty array when `pgrep` confirms no matching process exists (exit 1),
+    /// or `nil` if the probe could not run or returned unreadable output.
+    static func probeProcessIDs(
+      named name: String,
+      executable: String = "/usr/bin/pgrep",
+      timeout: Int = 5
+    ) -> [Int32]? {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: executable)
+      process.arguments = ["-x", name]
+      process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
+      let outputPipe = Pipe()
+      process.standardOutput = outputPipe
+      process.standardError = FileHandle.nullDevice
+      process.standardInput = FileHandle.nullDevice
+      let output = BoundedStandardErrorCollector(limit: 4_096)
+      do {
+        try output.start(reading: outputPipe.fileHandleForReading)
+      } catch {
+        return nil
+      }
+      defer { output.cancel() }
+      let exited = DispatchSemaphore(value: 0)
+      process.terminationHandler = { _ in exited.signal() }
+      do { try process.run() } catch {
+        return nil
+      }
+      if exited.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
+        if process.isRunning { process.terminate() }
+        if exited.wait(timeout: .now() + .seconds(2)) == .timedOut, process.isRunning {
+          kill(process.processIdentifier, SIGKILL)
+          _ = exited.wait(timeout: .now() + .seconds(1))
+        }
+        return nil
+      }
+      let result = output.finish()
+      guard !result.truncated, process.terminationReason == .exit else {
+        return nil
+      }
+      if process.terminationStatus == 1 {
+        return []
+      }
+      guard process.terminationStatus == 0 else {
+        return nil
+      }
+      return parseProcessIDs(result.data)
+    }
+
+    /// Parses newline-delimited positive process IDs from `pgrep` output.
+    /// Returns `nil` if any non-empty line is not a valid positive `Int32`.
+    static func parseProcessIDs(_ data: Data) -> [Int32]? {
+      var pids = [Int32]()
+      for rawLine in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { continue }
+        guard let pid = Int32(trimmed), pid > 0 else { return nil }
+        pids.append(pid)
+      }
+      return pids
+    }
+
+    static func storageKitDaemonPIDs() -> [Int32]? {
+      probeProcessIDs(named: "storagekitd")
     }
     static func privateMountPoint() throws -> URL {
       var template = Array(
