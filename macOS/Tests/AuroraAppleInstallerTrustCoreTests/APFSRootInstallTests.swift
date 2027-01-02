@@ -208,22 +208,25 @@
       // Even if a user volume shares the name "Aurora Linux", a 3-partition
       // Linux install whose slot 2 root exceeds the boot partition bound must
       // not promote the following APFS container.
-      var bigSlot2 = disk.snapshot
       let extra: UInt64 = 10_000_000_000
-      bigSlot2.diskSize += extra
-      bigSlot2.partitions = bigSlot2.partitions.map { part in
+      let base = disk.snapshot
+      let shifted = base.partitions.map { part in
         if part.identifier == "disk0s6" {
           return RemovalPartition(
             identifier: part.identifier, uuid: part.uuid, type: part.type,
-            name: part.name, offset: part.offset, size: part.size + extra)
+            offset: part.offset, size: part.size + extra, name: part.name)
         }
         if part.offset > 304_000_000_000 {
           return RemovalPartition(
             identifier: part.identifier, uuid: part.uuid, type: part.type,
-            name: part.name, offset: part.offset + extra, size: part.size)
+            offset: part.offset + extra, size: part.size, name: part.name)
         }
         return part
       }
+      let bigSlot2 = RemovalSnapshot(
+        disk: base.disk, devicePath: base.devicePath, diskSize: base.diskSize + extra,
+        macOSStoreUUID: base.macOSStoreUUID, macOSContainerUUID: base.macOSContainerUUID,
+        partitions: shifted, containers: base.containers)
       XCTAssertThrowsError(try RemovalLayout.recognize(bigSlot2))
     }
 
