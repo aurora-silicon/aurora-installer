@@ -513,28 +513,17 @@ public struct VerifiedArtifactStager: Sendable {
           return report
         }
         group.addTask {
-          func stagePart() async throws -> URL {
-            try Task.checkCancellation()
-            return try await self.stageSingle(
-              slot: slot,
-              url: part.sourceURL,
-              fileName: part.fileName,
-              expectedDigest: part.expectedDigest,
-              expectedSizeBytes: part.expectedSizeBytes,
-              in: stagingDirectory,
-              onBytes: onBytes
-            ).fileURL
-          }
-
-          do {
-            return (index, try await stagePart(), slot)
-          } catch ArtifactStageError.sizeMismatch(let expected, let actual)
-            where expected == part.expectedSizeBytes && actual < expected
-          {
-            // A transfer can finish early without a network error. Give just
-            // this part one more attempt in the same download slot.
-            return (index, try await stagePart(), slot)
-          }
+          try Task.checkCancellation()
+          let staged = try await self.stageSingle(
+            slot: slot,
+            url: part.sourceURL,
+            fileName: part.fileName,
+            expectedDigest: part.expectedDigest,
+            expectedSizeBytes: part.expectedSizeBytes,
+            in: stagingDirectory,
+            onBytes: onBytes
+          )
+          return (index, staged.fileURL, slot)
         }
       }
       for slot in 0..<min(Self.partsInFlight, missing.count) { start(slot: slot) }
@@ -645,16 +634,31 @@ public struct VerifiedArtifactStager: Sendable {
       return (destination, .reusedExistingFile, true)
     }
 
+    let resumeData = stagingDirectory.appendingPathComponent(
+      Self.resumeDataName(for: fileName), isDirectory: false)
     let downloaded = try await InstallerPerformance.measuring(
       "artifact_transfer", bytes: expectedSizeBytes
     ) {
-      try await downloaderForSlot(slot).downloadVerifiedStream(
-        from: url,
-        expectedSizeBytes: expectedSizeBytes,
-        resumeData: stagingDirectory.appendingPathComponent(
-          Self.resumeDataName(for: fileName), isDirectory: false),
-        onBytes: onBytes
-      )
+      do {
+        return try await downloaderForSlot(slot).downloadVerifiedStream(
+          from: url,
+          expectedSizeBytes: expectedSizeBytes,
+          resumeData: resumeData,
+          onBytes: onBytes
+        )
+      } catch let error as URLError where error.code == .networkConnectionLost {
+        try Task.checkCancellation()
+        // A transfer can close early without an error or drop the connection,
+        // leaving its partial bytes at `resumeData`. Give it one immediate
+        // resume attempt in the same download slot before surfacing the lost
+        // connection to the outer retry backoff.
+        return try await downloaderForSlot(slot).downloadVerifiedStream(
+          from: url,
+          expectedSizeBytes: expectedSizeBytes,
+          resumeData: resumeData,
+          onBytes: onBytes
+        )
+      }
     }
     defer { try? fileManager.removeItem(at: downloaded.fileURL) }
 
@@ -935,18 +939,21 @@ public struct VerifiedArtifactStager: Sendable {
     let fileName = artifact.fileName
     let partCount = artifact.parts.isEmpty ? nil : artifact.parts.count
     let totalBytes = artifact.expectedSizeBytes
+    let progress = PartProgress(sizes: [partSizeBytes])
     return { bytesReceived in
-      handler(
-        ArtifactStagingProgress(
-          role: role,
-          fileName: fileName,
-          phase: .downloading,
-          partIndex: partIndex,
-          partCount: partCount,
-          bytesCompleted: completedBytes + min(bytesReceived, partSizeBytes),
-          totalBytes: totalBytes
+      progress.update(0, bytesReceived) { clamped in
+        handler(
+          ArtifactStagingProgress(
+            role: role,
+            fileName: fileName,
+            phase: .downloading,
+            partIndex: partIndex,
+            partCount: partCount,
+            bytesCompleted: completedBytes + clamped,
+            totalBytes: totalBytes
+          )
         )
-      )
+      }
     }
   }
 
@@ -1607,6 +1614,32 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     return expectedTotal == UInt64.max || total == expectedTotal
   }
 
+  /// Rejects a full response whose declared length cannot match the pinned
+  /// artifact size. A response without `Content-Length` (or with a non-identity
+  /// `Content-Encoding` whose wire length can differ from the decoded body) is
+  /// accepted and checked as bytes arrive.
+  private static func responseSizeMismatch(
+    for http: HTTPURLResponse, expectedSizeBytes: UInt64
+  ) -> ArtifactStageError? {
+    guard expectedSizeBytes != UInt64.max, http.expectedContentLength >= 0 else {
+      return nil
+    }
+    let declared = UInt64(http.expectedContentLength)
+    if declared > expectedSizeBytes {
+      return .sizeMismatch(expected: expectedSizeBytes, actual: declared)
+    }
+    let encoding =
+      http.value(forHTTPHeaderField: "Content-Encoding")?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased() ?? ""
+    if http.statusCode == 200, encoding.isEmpty || encoding == "identity",
+      declared < expectedSizeBytes
+    {
+      return .sizeMismatch(expected: expectedSizeBytes, actual: declared)
+    }
+    return nil
+  }
+
   private static func writeAll(_ bytes: Data, to fd: Int32) throws {
     guard !bytes.isEmpty else { return }
     try bytes.withUnsafeBytes { buffer in
@@ -1753,13 +1786,10 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
         state.onBytes?(state.received)
         completionHandler(.allow)
       case 200:
-        if http.expectedContentLength > 0,
-          UInt64(http.expectedContentLength) > state.expectedSizeBytes
+        if let mismatch = Self.responseSizeMismatch(
+          for: http, expectedSizeBytes: state.expectedSizeBytes)
         {
-          state.failure = ArtifactStageError.sizeMismatch(
-            expected: state.expectedSizeBytes,
-            actual: UInt64(http.expectedContentLength)
-          )
+          state.failure = mismatch
           state.discardPartial = true
           completionHandler(.cancel)
           return
@@ -1795,13 +1825,10 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
       completionHandler(.cancel)
       return
     }
-    if http.expectedContentLength > 0,
-      UInt64(http.expectedContentLength) > state.expectedSizeBytes
+    if let mismatch = Self.responseSizeMismatch(
+      for: http, expectedSizeBytes: state.expectedSizeBytes)
     {
-      state.failure = ArtifactStageError.sizeMismatch(
-        expected: state.expectedSizeBytes,
-        actual: UInt64(http.expectedContentLength)
-      )
+      state.failure = mismatch
       state.discardPartial = true
       completionHandler(.cancel)
       return
@@ -1908,6 +1935,9 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     if let error {
       if state.discardPartial || !state.isResumePath || state.received == 0 {
         _ = unlink(state.fileURL.path)
+      } else if state.received > state.lastReportedBytes {
+        state.lastReportedBytes = state.received
+        state.onBytes?(state.received)
       }
       state.continuation.resume(throwing: error)
       return
@@ -1920,6 +1950,19 @@ final class ProgressReportingArtifactDownloader: NSObject, ArtifactDownloading,
     }
 
     if state.expectedSizeBytes != UInt64.max, state.received != state.expectedSizeBytes {
+      if state.received < state.expectedSizeBytes {
+        // A connection that closed early without an error is a lost connection.
+        // Keep any received partial bytes on the resume path so the next attempt
+        // continues with a Range request.
+        if state.discardPartial || !state.isResumePath || state.received == 0 {
+          _ = unlink(state.fileURL.path)
+        } else if state.received > state.lastReportedBytes {
+          state.lastReportedBytes = state.received
+          state.onBytes?(state.received)
+        }
+        state.continuation.resume(throwing: URLError(.networkConnectionLost))
+        return
+      }
       _ = unlink(state.fileURL.path)
       state.continuation.resume(
         throwing: ArtifactStageError.sizeMismatch(

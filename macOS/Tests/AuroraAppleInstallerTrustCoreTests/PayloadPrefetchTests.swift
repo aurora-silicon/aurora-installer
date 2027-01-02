@@ -572,6 +572,47 @@
         "A failed digest starts the next attempt from nothing")
     }
 
+    func testLostConnectionKeepsVerifiedPartsAndResumeDataAcrossRetries() async throws {
+      let (artifact, chunks) = try pinnedParts(Data("two-part payload bytes".utf8))
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "prefetch-keep-on-cut-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let payload = StagedInstallerArtifact(
+        artifact: artifact, fileURL: root.appendingPathComponent(artifact.fileName),
+        reusedExistingFile: false)
+      let found = RecordingBox<[String]>()
+      let resumeName = VerifiedArtifactStager.resumeDataName(for: artifact.parts[1].fileName)
+      let orchestrator = PayloadPrefetchOrchestrator(
+        makeNetwork: { MockNetworkPath(Self.unmetered) },
+        makeKeepAwake: { MockKeepAwake() },
+        makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
+        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
+        stage: { artifact, directory, _ in
+          found.append(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+          if found.values.count == 1 {
+            try chunks[0].write(to: directory.appendingPathComponent(artifact.parts[0].fileName))
+            try chunks[1].prefix(3).write(to: directory.appendingPathComponent(resumeName))
+            throw URLError(.networkConnectionLost)
+          }
+          let file = directory.appendingPathComponent(artifact.fileName)
+          try (chunks[0] + chunks[1]).write(to: file)
+          return StagedInstallerArtifact(
+            artifact: artifact, fileURL: file, reusedExistingFile: false)
+        }
+      )
+      orchestrator.begin(payload: payload)
+      try await orchestrator.waitUntilVerified { _ in }
+      let secondAttemptFiles = try XCTUnwrap(found.values.last)
+      XCTAssertTrue(
+        secondAttemptFiles.contains(artifact.parts[0].fileName),
+        "A lost connection keeps verified parts for the retry")
+      XCTAssertTrue(
+        secondAttemptFiles.contains(resumeName),
+        "A lost connection keeps partial resume data for the retry")
+    }
+
     func testANewWindowLeavesAnotherWindowsDownloadAlone() async throws {
       let data = Data("shared-payload".utf8)
       let artifact = try pinnedPayload(data)

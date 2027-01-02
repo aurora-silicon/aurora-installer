@@ -340,6 +340,8 @@
         }
         do {
           let available = try freeSpace.availableBytes()
+          // Only files the stager kept (verified parts and partial resume data)
+          // already occupy their share.
           var credited = retainedBytes.map { min(completed, $0()) } ?? completed
           // On relaunch, progress starts at zero even when whole parts remain.
           // Count them only for space, never as progress or metered approval.
@@ -419,6 +421,10 @@
             total = knownTotal
           }
           if PayloadPrefetchFailure.isTransient(error) {
+            if let retained = retainedBytes?() {
+              let capped = total > 0 ? min(retained, total) : retained
+              completed = max(completed, capped)
+            }
             if completed > furthestFailure {
               transientFailures = 0
               furthestFailure = completed
