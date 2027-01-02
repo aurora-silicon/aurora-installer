@@ -77,6 +77,23 @@ class BluetoothNamesTest(unittest.TestCase):
             self.assertIn(reason, output)
         self.assertIn("requirements for this Mac", output)
 
+    def test_macos_appledouble_and_ds_store_are_ignored_silently(self):
+        good_ptb = self.GOOD.replace(".bin", ".ptb")
+        sidecars = [
+            ".DS_Store",
+            "._" + self.GOOD,
+            "._" + good_ptb,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in [self.GOOD, good_ptb] + sidecars:
+                (pathlib.Path(tmp) / name).write_bytes(b"synthetic " + name.encode())
+            with self.assertNoLogs("asahi_firmware.bluetooth", "WARNING"):
+                files = dict(BluetoothFWCollection(tmp).files())
+        self.assertEqual(sorted(files), [
+            "brcm/brcmbt4387c2-apple,maui-u.bin",
+            "brcm/brcmbt4387c2-apple,maui-u.ptb",
+        ])
+
 
 class BluetoothBoardSuffixTest(unittest.TestCase):
     """The ES2 suffix of a board name is dropped; its letters are not."""

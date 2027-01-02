@@ -58,7 +58,7 @@
         return
       }
       switch error as? InstallerReleaseConfigurationError {
-      case .unexpectedHTTPStatus, .catalogUnreachable:
+      case .unexpectedHTTPStatus, .catalogUnreachable, .catalogCertificateDateInvalid:
         self = .network
       default:
         self = .verification

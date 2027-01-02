@@ -1,7 +1,9 @@
 /// The single list of distributions. Array order is chooser order; a
 /// new distribution is one line here plus its descriptor file.
 public enum DistributionRegistry {
-  public static let all: [DistributionDescriptor] = [.fedora, .arch, .nixos, .debian, .omarchy]
+  public static let all: [DistributionDescriptor] = [
+    .fedora, .arch, .nixos, .debian, .ubuntu, .omarchy,
+  ]
 
   /// What this build can install: every entry that is not hidden.
   public static var installable: [DistributionDescriptor] {
@@ -15,7 +17,16 @@ public enum DistributionRegistry {
   /// Every full and earlier name, hidden entries included, for recognizing
   /// existing installations.
   public static var recognizedTitles: [String] {
-    all.flatMap { [$0.title] + $0.legacyTitles }
+    all.flatMap { [$0.title, $0.startupName] + $0.legacyTitles }
+  }
+
+  /// The name a new startup volume gets for a payload's `default_os_name`:
+  /// the entry's startup name when the payload names the entry by its full
+  /// name, and the payload's own name otherwise (earlier and unknown names
+  /// stay as published).
+  public static func startupVolumeName(forPayloadName name: String) -> String {
+    guard let entry = all.first(where: { $0.title == name }) else { return name }
+    return entry.startupName
   }
 
   /// A signed payload layout's filesystem and the profiles that may name

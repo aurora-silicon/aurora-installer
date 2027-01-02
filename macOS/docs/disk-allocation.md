@@ -12,11 +12,15 @@ A chosen free extent is fixed: the recommendation's minimum, maximum and request
 
 Every row except macOS offers Erase: Aurora installations, other installers' Linux, lone startup containers and EFI or Linux partitions, partitions with other file systems, and APFS containers without a system. Erase deletes exactly the row's partitions and leaves their extent unallocated. macOS is never resized, so the freed extent, joined with the free space on either side, is offered next as a free-space target.
 
+A startup volume directly behind the EFI and Linux partitions it starts (growing it can move it there) is one row with them, so Erase takes the whole system. They are joined only when its bootloader names that EFI partition, it is the only EFI partition there, and no other startup volume uses it. If only root can read the bootloader, the screen joins them by position and the helper's own scan decides: an erase whose partitions differ is refused.
+
+The list also shows free space of 1 GB or more, in disk order. Free space to install into comes before shrinking macOS, the largest first and already selected.
+
 `NativePartitionErase` is the one rule for what may go, applied by the screen and again by the helper to its own scan:
 
 - Never Apple's system container or Recovery partition, nor the running macOS. Apple's partitions are recognized by position too: the first partition, the last, and anything before the running macOS.
 - Never a container with a full system: a system volume with a `Library` folder, or an Update volume, as every macOS has. A VM volume says nothing, since a startup container may keep one. A container `diskutil apfs list` doesn't list is refused too. Another macOS is never offered.
-- Never an EFI partition that the bootloader of a startup container that stays still names. Inspection records each startup container's chainloaded EFI partitions from its `boot.bin`; a boot object that can't be read is unknown, not an inspection failure, and while any kept startup container's is unknown no EFI partition is erased. The row says which container to erase first or with it.
+- Never an EFI partition that the bootloader of a startup container that stays still names. Inspection records each startup container's chainloaded EFI partitions from its `boot.bin` (up to 256 MiB, covering execute-window-padded Stage 1 objects); a boot object that can't be read is unknown, not an inspection failure, and while any kept startup container's is unknown no EFI partition is erased. If the unprivileged Partitions scan gets `EACCES` on a root-only `boot.bin`, the screen leaves Erase available for the privileged helper to decide on its own root scan, where unreadable boot objects are still refused. The row says which container to erase first or with it.
 
 The helper's erase review (`AuroraRemovalPlan(erasing:)`) lists every partition it deletes, with type and volumes, and the merged free extent it leaves. The app shows the ticket only when it names exactly the row's partitions. Execution keeps the removal journal model:
 

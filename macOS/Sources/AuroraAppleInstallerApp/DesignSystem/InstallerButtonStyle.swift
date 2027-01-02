@@ -27,6 +27,7 @@ private struct InstallerButtonBody: View {
   let role: InstallerButtonStyle.Role
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.controlSize) private var controlSize
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.installerFlavour) private var flavour
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorSchemeContrast) private var contrast
@@ -34,23 +35,35 @@ private struct InstallerButtonBody: View {
 
   private var palette: InstallerPalette { flavour.palette }
   private var isLarge: Bool { controlSize == .large || controlSize == .extraLarge }
-  private var radius: CGFloat { isLarge ? 10 : 8 }
-  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+  private var isDark: Bool { colorScheme == .dark }
+  private var shape: Capsule { Capsule(style: .continuous) }
 
   var body: some View {
     configuration.label
       .font(isLarge ? Font.body.weight(.semibold) : Font.callout.weight(.semibold))
       .lineLimit(1)
       .padding(.horizontal, isLarge ? (role == .primary ? 22 : 18) : 14)
-      .frame(minHeight: isLarge ? 36 : 28)
+      .frame(minWidth: isLarge ? 92 : nil, minHeight: isLarge ? 36 : 28)
       .foregroundStyle(foreground)
-      .background(shape.fill(fill))
-      .overlay(shape.strokeBorder(stroke, lineWidth: contrast == .increased ? 1.5 : 1))
-      .shadow(
-        color: role == .primary && isEnabled ? palette.primary.color.opacity(0.35) : .clear,
-        radius: 10, y: 4
-      )
-      .brightness(hovered && isEnabled && !configuration.isPressed ? 0.06 : 0)
+      .background {
+        ZStack {
+          shape.fill(fill)
+          if isEnabled && role == .primary {
+            shape.fill(
+              LinearGradient(
+                colors: [
+                  Color.white.opacity(0.18),
+                  Color.clear,
+                  Color.black.opacity(0.08),
+                ],
+                startPoint: .top, endPoint: .bottom))
+          }
+        }
+      }
+      .overlay {
+        shape.strokeBorder(borderGradient, lineWidth: contrast == .increased ? 1.5 : 1)
+      }
+      .brightness(hovered && isEnabled && !configuration.isPressed ? 0.05 : 0)
       .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
       .contentShape(shape)
       .contentShape(.focusEffect, shape)
@@ -60,13 +73,18 @@ private struct InstallerButtonBody: View {
   }
 
   private var fill: Color {
-    guard isEnabled else { return palette.raised.color.opacity(0.6) }
+    guard isEnabled else {
+      return isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
+    }
     switch role {
     case .primary:
       return configuration.isPressed
-        ? palette.primary.color.opacity(0.85) : palette.primary.color
+        ? palette.primary.color.opacity(0.86) : palette.primary.color
     case .secondary, .destructive:
-      return palette.raised.color
+      if configuration.isPressed {
+        return isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.09)
+      }
+      return isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045)
     }
   }
 
@@ -79,10 +97,31 @@ private struct InstallerButtonBody: View {
     }
   }
 
-  private var stroke: Color {
+  private var borderGradient: LinearGradient {
+    guard isEnabled else {
+      return LinearGradient(
+        colors: [palette.border.color, palette.border.color], startPoint: .top, endPoint: .bottom)
+    }
     switch role {
-    case .primary: return isEnabled ? .clear : palette.border.color
-    case .secondary, .destructive: return palette.strongBorder.color
+    case .primary:
+      return LinearGradient(
+        colors: [
+          Color.white.opacity(0.36),
+          Color.white.opacity(isDark ? 0.10 : 0.06),
+        ],
+        startPoint: .top, endPoint: .bottom)
+    case .secondary, .destructive:
+      if contrast == .increased {
+        return LinearGradient(
+          colors: [palette.strongBorder.color, palette.strongBorder.color],
+          startPoint: .top, endPoint: .bottom)
+      }
+      return LinearGradient(
+        colors: [
+          isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.10),
+          isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.14),
+        ],
+        startPoint: .top, endPoint: .bottom)
     }
   }
 }
