@@ -568,6 +568,9 @@
         catalog + ["--id", "aurora-demo", "--disk-image", "/tmp/disk.img"])
       await assertBootablesUsageError(["--disk-image", "/tmp/disk.img"])
       await assertBootablesUsageError(
+        catalog + ["--id", "aurora-demo", "--native-payload", "/tmp/payload"])
+      await assertBootablesUsageError(["--native-payload", "/tmp/payload"])
+      await assertBootablesUsageError(
         catalog + ["--id", "aurora-demo", "--image-ref", "ghcr.io/tuna-os/aurora-demo:stable"])
       await assertBootablesUsageError(catalog + ["--apple-silicon", "banana"])
       await assertBootablesUsageError(["--catalog", "http://bootables.org/v1/catalog.json"])

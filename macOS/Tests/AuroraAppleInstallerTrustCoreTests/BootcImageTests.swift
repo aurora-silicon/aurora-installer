@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraFirmware
   import XCTest
 
   @testable import AuroraAppleInstallerTrustCore
@@ -104,6 +105,84 @@
       XCTAssertLessThanOrEqual(disk.rootOffsetBytes + disk.rootBytes, disk.bytes)
     }
 
+    func testNativePayloadBuilderProducesValidatedArchiveAndMetadata() async throws {
+      let (root, blob) = try syntheticRootfs()
+      defer { try? FileManager.default.removeItem(at: blob.deletingLastPathComponent()) }
+      func addFile(_ components: [String], _ data: Data) throws {
+        var node = root
+        for dir in components.dropLast() {
+          if let existing = node.children[dir] {
+            node = existing
+          } else {
+            let created = Ext4Node(
+              kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+            node.setChild(dir, created)
+            node = created
+          }
+        }
+        node.setChild(
+          components.last!,
+          Ext4Node(
+            kind: .regular, permissions: 0o644, uid: 0, gid: 0, mtime: 0, inlineData: data))
+      }
+      try addFile(["usr", "share", "aura", "stage1", "aura-raw.bin"], Data("RAW".utf8))
+      try addFile(["usr", "share", "aura", "stage1", "aura-boot.macho"], Data("MACHO".utf8))
+      let digest = "sha256:" + String(repeating: "a", count: 64)
+      let identity =
+        "^https://github\\.com/example/test/\\.github/workflows/build\\.yml@refs/heads/main$"
+      let plan = try BootcInstallPlan(
+        entryId: "test",
+        targetImageRef: "ghcr.io/example/test:aurora@\(digest)",
+        targetDigest: digest,
+        backend: "composefs",
+        appleSiliconSupport: .aurora,
+        cosignIssuer: "https://token.actions.githubusercontent.com",
+        cosignIdentityRegexp: identity)
+      let rootfs = BootcExtractedRootfs(
+        root: root, blobURL: blob, temporaryDirectory: blob.deletingLastPathComponent())
+      let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "bootc-native-test-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: output) }
+      let images = try BootcImageBuilder().prepare(
+        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0)
+      let nativeDirectory = output.appendingPathComponent("native", isDirectory: true)
+      let payload = try BootcNativePayloadBuilder().build(
+        plan: plan, images: images, outputDirectory: nativeDirectory,
+        qualifiedMachines: ["j274ap": ["27.2", "13.5"]], displayName: "Test Aurora")
+      let metadata = try Data(contentsOf: payload.metadataURL)
+      let document = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: metadata) as? [String: Any])
+      XCTAssertEqual(Set(document.keys), ["os_list"])
+      let templates = try XCTUnwrap(document["os_list"] as? [[String: Any]])
+      XCTAssertEqual(templates.count, 1)
+      let template = templates[0]
+      XCTAssertEqual(template["omarchy_target"] as? String, "apple-silicon-full-os")
+      XCTAssertEqual(template["package"] as? String, "payload.zip")
+      XCTAssertEqual(template["icon"] as? String, "omarchy-volume.icns")
+      let stage1 = try XCTUnwrap(template["aurora_stage1"] as? [String: Any])
+      XCTAssertEqual(stage1["kind"] as? String, "common-raw-v1")
+      let acab = try XCTUnwrap(template["aurora_macho_boot"] as? [String: Any])
+      XCTAssertEqual(acab["stage1_member"] as? String, "esp/aurora/stage1.macho")
+      let reader = BootcPayloadTestReader(data: try Data(contentsOf: payload.payloadURL))
+      let archive = try await IPSWArchive.open(reader)
+      try await archive.validateEntries()
+      let names = Set(archive.members.map(\.name))
+      XCTAssertTrue(names.contains("boot.img"))
+      XCTAssertTrue(names.contains("root.img"))
+      XCTAssertTrue(names.contains("esp/aurora/stage1.bin"))
+      XCTAssertTrue(names.contains("esp/aurora/stage1.macho"))
+      try await NativePayloadPreflight.validate(
+        metadata: metadata, payloadName: "payload.zip", archive: archive)
+
+      let zip64Directory = output.appendingPathComponent("native64", isDirectory: true)
+      let zip64 = try BootcNativePayloadBuilder().build(
+        plan: plan, images: images, outputDirectory: zip64Directory,
+        qualifiedMachines: ["j274ap": ["27.2"]], displayName: "Test Aurora", forceZIP64: true)
+      let zip64Reader = BootcPayloadTestReader(data: try Data(contentsOf: zip64.payloadURL))
+      let zip64Archive = try await IPSWArchive.open(zip64Reader)
+      try await zip64Archive.validateEntries()
+    }
+
     func testPlanDecodeRejectsInvariantViolations() throws {
       let digest = "sha256:" + String(repeating: "a", count: 64)
       let identity =
@@ -142,6 +221,17 @@
         "https://raw.githubusercontent.com/example/test/0123456789abcdef0123456789abcdef01234567/cosign.pub"
       let tampered5 = try JSONSerialization.data(withJSONObject: object5)
       XCTAssertThrowsError(try JSONDecoder().decode(BootcInstallPlan.self, from: tampered5))
+    }
+  }
+
+  private struct BootcPayloadTestReader: FirmwareRangeReading {
+    let data: Data
+    var sizeBytes: Int { data.count }
+    func read(offset: Int, count: Int) async throws -> Data {
+      guard offset >= 0, count >= 0, offset <= data.count - count else {
+        throw BootcImageBuildError.failed("payload read out of range")
+      }
+      return data.subdata(in: offset..<(offset + count))
     }
   }
 #endif

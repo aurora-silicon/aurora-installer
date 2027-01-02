@@ -32,11 +32,11 @@
         bootables     [--catalog URL|FILE] [--arch arm64] [--apple-silicon <0|1>]
                       [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
                       [--image-ref REF] [--out FILE] [--prepare DIR]
-                      [--disk-image FILE]
+                      [--disk-image FILE] [--native-payload DIR]
                       or: bootables --oci-uri REF --plan 1 [--support <aurora|asahi>]
                           [--filesystem <ext4|btrfs>] [--backend <composefs|ostree>]
                           [--allow-unpinned-oci <0|1>] [--prepare DIR]
-                          [--disk-image FILE] [--out FILE]
+                          [--disk-image FILE] [--native-payload DIR] [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {
@@ -476,7 +476,7 @@
         allowed: [
           "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref",
           "oci-uri", "support", "backend", "allow-unpinned-oci", "prepare", "disk-image",
-          "out",
+          "native-payload", "out",
         ]
       )
       let planValue = options["plan"] ?? "0"
@@ -496,9 +496,11 @@
       let outPath = try nonEmptyOption(options, "out")
       let prepareDirOption = try nonEmptyOption(options, "prepare")
       let diskImagePath = try nonEmptyOption(options, "disk-image")
+      let nativePayloadPath = try nonEmptyOption(options, "native-payload")
       let prepareDir =
         prepareDirOption
         ?? diskImagePath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
+        ?? nativePayloadPath.map { URL(fileURLWithPath: $0).path }
       _ = try nonEmptyOption(options, "filesystem")
       _ = try nonEmptyOption(options, "backend")
       let allowUnpinned = try boolOption(options, "allow-unpinned-oci", default: false)
@@ -538,10 +540,10 @@
       } else if options["filesystem"] != nil || imageRef != nil
         || ociURI != nil || selectedSupport != nil || options["backend"] != nil
         || options["allow-unpinned-oci"] != nil || prepareDirOption != nil
-        || diskImagePath != nil
+        || diskImagePath != nil || nativePayloadPath != nil
       {
         throw UsageError(
-          "--filesystem, --image-ref, --oci-uri, --support, --backend, --allow-unpinned-oci, --prepare and --disk-image require --plan 1"
+          "--filesystem, --image-ref, --oci-uri, --support, --backend, --allow-unpinned-oci, --prepare, --disk-image and --native-payload require --plan 1"
         )
       }
       if hasCatalogID && (options["arch"] != nil || options["apple-silicon"] != nil) {
@@ -563,7 +565,8 @@
         if let prepareDir {
           try await prepareBootcImages(
             plan: plan, directory: URL(fileURLWithPath: prepareDir),
-            diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) })
+            diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) },
+            nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) })
         }
         let outputData = try encoder.encode(plan) + Data("\n".utf8)
         if let outPath {
@@ -605,7 +608,8 @@
           if let prepareDir {
             try await prepareBootcImages(
               plan: plan, directory: URL(fileURLWithPath: prepareDir),
-              diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) })
+              diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) },
+              nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) })
           }
           outputData = try encoder.encode(plan) + Data("\n".utf8)
         } else {
@@ -625,7 +629,8 @@
     }
 
     private static func prepareBootcImages(
-      plan: BootcInstallPlan, directory: URL, diskImageURL: URL? = nil
+      plan: BootcInstallPlan, directory: URL, diskImageURL: URL? = nil,
+      nativePayloadURL: URL? = nil
     ) async throws {
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       let client = BootcOCIClient(verifyDigests: true)
@@ -660,6 +665,31 @@
         try diskData.write(
           to: directory.appendingPathComponent("disk.json"), options: .atomic)
       }
+      if let nativePayloadURL {
+        let log: @Sendable (String) -> Void = { message in
+          FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8))
+        }
+        let payload = try BootcNativePayloadBuilder().build(
+          plan: plan, images: images, outputDirectory: nativePayloadURL,
+          qualifiedMachines: try nativeQualifiedMachines(), log: log)
+        let payloadData = try encoder.encode(payload)
+        try payloadData.write(
+          to: directory.appendingPathComponent("native-payload.json"), options: .atomic)
+      }
+    }
+
+    static func nativeQualifiedMachines() throws -> [String: [String]] {
+      let policy = try NativeInspectionPolicy.sealed()
+      let t6050Boards: Set<String> = [
+        "j714c", "j714s", "j716c", "j716s", "j775c", "j775d", "j873s",
+        "k114c", "k114s", "k116c", "k116s",
+      ]
+      let ordinary = ["13.5", "14.8.3", "26.6", "26.6.2", "27.0", "27.2"]
+      var machines: [String: [String]] = [:]
+      for model in policy.devices.keys.sorted() {
+        machines[model + "ap"] = t6050Boards.contains(model) ? ["27.2"] : ordinary
+      }
+      return machines
     }
   }
 

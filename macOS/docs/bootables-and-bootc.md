@@ -74,6 +74,10 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    AuroraInstallerCLI bootables --id bonito-gnome --plan 1 --prepare /path/to/output \
      --disk-image /path/to/output/disk.img
 
+   # Also package a native Aurora installer payload (metadata + stored ZIP)
+   AuroraInstallerCLI bootables --id aurora-demo --plan 1 --prepare /path/to/output \
+     --native-payload /path/to/output/native
+
    # Plan and prepare images for a custom pinned OCI image
    AuroraInstallerCLI bootables --plan 1 --oci-uri \
      ghcr.io/tuna-os/aurora-demo@sha256:<64-hex> --support aurora \
@@ -82,7 +86,7 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    `--plan` and `--apple-silicon` accept only `0`, `1`, `false` or `true`.
    `--plan 1` requires either `--id` or `--oci-uri` (not both); `--filesystem`,
    `--image-ref`, `--oci-uri`, `--support`, `--backend`, `--prepare` and
-   `--disk-image` require `--plan 1`.
+   `--disk-image` and `--native-payload` require `--plan 1`.
    `--support` accepts `aurora` or `asahi` and is needed when a custom OCI
    reference has no Apple Silicon marker; `--backend` accepts `composefs`
    (default) or `ostree`. `--allow-unpinned-oci 1` is the explicit opt-in for
@@ -96,8 +100,10 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    chain assembly. `--disk-image FILE` additionally writes a complete bootable
    GPT disk with a FAT32 ESP, boot image and root image (`disk.json` records
    the layout); it can be booted directly under QEMU or copied to a disk with
-   `dd`. This currently supports `ext4` root filesystems; btrfs still needs a
-   Swift or Linux-side filesystem builder.
+   `dd`. `--native-payload DIR` writes the native Aurora installer format
+   (`installer_data.json` plus a stored ZIP `payload.zip`) for `aurora` bootc
+   images that carry Aurora Stage 1 files. This currently supports `ext4` root
+   filesystems; btrfs still needs a Swift or Linux-side filesystem builder.
 
 3. **`BootcOCI`, `Ext4ImageWriter`, `BootcImageBuilder` and `BootcDiskImageBuilder`**
    (`macOS/Sources/AuroraAppleInstaller/Bootc/`):
@@ -110,6 +116,10 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    - Writes a GPT disk image with a Swift FAT32 ESP writer and embeds the ext4
      images. Layer decompression uses libzstd via `dlopen` or a zstd/gzip
      fallback.
+   - `BootcNativePayload.swift` writes the native Aurora installer
+     `installer_data.json` and stored ZIP payload, including Aurora Stage 1
+     qualification from the sealed policy, `aurora_macho_boot` metadata and the
+     volume icon member.
 
 ## Installation model
 
