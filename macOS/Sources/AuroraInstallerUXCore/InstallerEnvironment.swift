@@ -134,6 +134,9 @@
     public let maximumBytes: UInt64
     public let releaseDescription: String
     public let targetDescription: String
+    /// The existing installation's full startup volume name (including any copy
+    /// number) for a Reset or boot loader update; `nil` for a new installation.
+    public let targetInstallationName: String?
     public let fixedMacOSBytes: UInt64?
     public let allocationSource: PlanAllocationSource
     public let baselineMacOSBytes: UInt64
@@ -176,7 +179,8 @@
       recommendedAuroraBytes: UInt64? = nil,
       allocationSource: PlanAllocationSource? = nil,
       baselineMacOSBytes: UInt64? = nil,
-      otherAllocatedBytes: UInt64 = 0
+      otherAllocatedBytes: UInt64 = 0,
+      targetInstallationName: String? = nil
     ) {
       self.diskTotalBytes = diskTotalBytes
       self.auroraBytes = auroraBytes
@@ -185,6 +189,7 @@
       self.maximumBytes = maximumBytes ?? auroraBytes
       self.releaseDescription = releaseDescription
       self.targetDescription = targetDescription
+      self.targetInstallationName = targetInstallationName
       self.fixedMacOSBytes = fixedMacOSBytes
       self.allocationSource =
         allocationSource ?? (fixedMacOSBytes == nil ? .macOSResize : .freeExtent)
@@ -565,6 +570,12 @@
   public struct CredentialSheetContext: Equatable, Sendable {
     public let kind: InstallOperationKind
     public let bindingDigest: String
+    /// True when `.install` is a Reset of an existing installation rather than
+    /// a new installation.
+    public let isReset: Bool
+    /// The existing installation's full name (including any copy number) for a
+    /// Reset or boot loader update; `nil` for a new installation or when unknown.
+    public let installationName: String?
     public let error: CredentialSheetError?
     /// True while the helper is checking the submitted credentials. The sheet
     /// stays up (fields locked) so a rejection appears in place instead of the
@@ -578,12 +589,16 @@
     public init(
       kind: InstallOperationKind,
       bindingDigest: String,
+      isReset: Bool = false,
+      installationName: String? = nil,
       error: CredentialSheetError? = nil,
       isVerifying: Bool = false,
       helperSwitchedOff: Bool = false
     ) {
       self.kind = kind
       self.bindingDigest = bindingDigest
+      self.isReset = isReset
+      self.installationName = installationName
       self.error = error
       self.isVerifying = isVerifying
       self.helperSwitchedOff = helperSwitchedOff
@@ -591,21 +606,24 @@
 
     public func verifying() -> CredentialSheetContext {
       CredentialSheetContext(
-        kind: kind, bindingDigest: bindingDigest, error: nil, isVerifying: true,
+        kind: kind, bindingDigest: bindingDigest, isReset: isReset,
+        installationName: installationName, error: nil, isVerifying: true,
         helperSwitchedOff: helperSwitchedOff)
     }
 
     /// The same sheet, reopened with an error.
     public func failed(_ error: CredentialSheetError) -> CredentialSheetContext {
       CredentialSheetContext(
-        kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: false,
+        kind: kind, bindingDigest: bindingDigest, isReset: isReset,
+        installationName: installationName, error: error, isVerifying: false,
         helperSwitchedOff: helperSwitchedOff || error == .helperSwitchedOff)
     }
 
     /// The same sheet, now knowing the helper is switched off.
     public func withHelperSwitchedOff() -> CredentialSheetContext {
       CredentialSheetContext(
-        kind: kind, bindingDigest: bindingDigest, error: error, isVerifying: isVerifying,
+        kind: kind, bindingDigest: bindingDigest, isReset: isReset,
+        installationName: installationName, error: error, isVerifying: isVerifying,
         helperSwitchedOff: true)
     }
   }

@@ -259,6 +259,92 @@
       XCTAssertNil(label(nil, existing: true))
     }
 
+    func testResetReviewAndPasswordSheetNameTheActionAndInstallation() {
+      XCTAssertEqual(
+        PlainLanguage.resetReviewTitle(installationName: "Aurora Debian Testing"),
+        "Review the reset of Aurora Debian Testing")
+      XCTAssertEqual(
+        PlainLanguage.resetReviewTitle(installationName: "Aurora Fedora Remix 3"),
+        "Review the reset of Aurora Fedora Remix 3")
+      XCTAssertEqual(PlainLanguage.resetReviewTitle(installationName: nil), "Review the reset")
+      XCTAssertEqual(PlainLanguage.resetReviewTitle(installationName: "   "), "Review the reset")
+
+      let resetContext = CredentialSheetContext(
+        kind: .install, bindingDigest: "digest", isReset: true,
+        installationName: "Aurora Debian Testing")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: resetContext), "Reset Aurora Debian Testing")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetDescription(
+          for: resetContext, systemName: "Debian Testing"),
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation and installing Debian Testing."
+      )
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetDescription(for: resetContext, systemName: nil),
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation."
+      )
+      XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: resetContext), "Reset")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetAction(for: resetContext.withHelperSwitchedOff()),
+        PlainLanguage.authorizeTurnOnAndReset)
+
+      // Numbered copies keep their number through verifying and failed retries.
+      let numberedReset = CredentialSheetContext(
+        kind: .install, bindingDigest: "digest", isReset: true,
+        installationName: "Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: numberedReset), "Reset Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: numberedReset.verifying()),
+        "Reset Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: numberedReset.failed(.credentialsRejected)),
+        "Reset Aurora Fedora Remix 3")
+      XCTAssertTrue(numberedReset.failed(.credentialsRejected).isReset)
+
+      // Defensive fallback when an installation name wasn't provided.
+      let unnamedReset = CredentialSheetContext(
+        kind: .install, bindingDigest: "digest", isReset: true)
+      XCTAssertEqual(PlainLanguage.authorizeSheetTitle(for: unnamedReset), "Reset Linux")
+
+      // A new installation keeps "Approve installation" and names the new system.
+      let freshInstall = CredentialSheetContext(kind: .install, bindingDigest: "digest")
+      XCTAssertEqual(PlainLanguage.authorizeSheetTitle(for: freshInstall), "Approve installation")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetDescription(
+          for: freshInstall, systemName: "Debian Testing"),
+        "Use a macOS administrator account. Your password approves installing Debian Testing and the disk changes you reviewed."
+      )
+      XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: freshInstall), "Install")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetAction(for: freshInstall.withHelperSwitchedOff()),
+        PlainLanguage.authorizeTurnOnAndInstall)
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetDescription(for: freshInstall, systemName: nil),
+        "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+      )
+
+      // Update Boot Loader, Recovery retry and helper resume keep their wording.
+      let updateBoot = CredentialSheetContext(
+        kind: .updateBootLoader, bindingDigest: "digest",
+        installationName: "Aurora Fedora Remix 3")
+      XCTAssertEqual(PlainLanguage.authorizeSheetTitle(for: updateBoot), "Approve installation")
+      XCTAssertTrue(
+        PlainLanguage.authorizeSheetDescription(for: updateBoot).contains(
+          "prepare the boot loader"))
+      XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: updateBoot), "Update")
+
+      let retry = CredentialSheetContext(kind: .retryRecoveryAuthorization, bindingDigest: "")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: retry), PlainLanguage.authorizeRetryTitle)
+      XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: retry), "Continue")
+
+      let resume = CredentialSheetContext(kind: .startHelperToResume, bindingDigest: "")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: resume), PlainLanguage.authorizeStartHelperTitle)
+      XCTAssertEqual(PlainLanguage.authorizeSheetAction(for: resume), "Continue")
+    }
+
     func testAnUnreachableReleaseListPointsToTheChannelMenu() {
       // Offline, Edge stays chosen where it was the default; the failure says
       // how to reach another channel, while a failed download stays generic.

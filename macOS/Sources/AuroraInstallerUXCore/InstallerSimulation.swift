@@ -417,10 +417,11 @@
           diskTotalBytes: layout.totalBytes, auroraBytes: row.bytes,
           bindingDigest: "simulation-reset-\(sourceIdentifier)", isResizable: false,
           releaseDescription: "SIMULATION · \(channel.rawValue.uppercased()) · Aurora test release",
-          targetDescription: "Existing Aurora installation · Reset without resizing",
+          targetDescription: "\(row.name) · Reset without resizing",
           fixedMacOSBytes: running.bytes, allocationSource: .preservedInstall,
           baselineMacOSBytes: running.bytes,
-          otherAllocatedBytes: layout.totalBytes - running.bytes - row.bytes))
+          otherAllocatedBytes: layout.totalBytes - running.bytes - row.bytes,
+          targetInstallationName: row.name))
     }
 
     /// Recorded-looking layouts for the Partitions screen, on a 500 GB Mac.

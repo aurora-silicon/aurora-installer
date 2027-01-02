@@ -175,7 +175,105 @@
     public static let authorizeHelperSwitchedOffNotice =
       "The installation service is off in Login Items, and the installer needs it to change the disk. Your password turns it back on. It’s removed with Aurora."
     public static let authorizeTurnOnAndInstall = "Turn on and install"
+    public static let authorizeTurnOnAndReset = "Turn on and reset"
     public static let authorizeTurnOnAndRetry = "Turn on and continue"
+
+    /// Title for the "Review the reset" page, naming the installation when known.
+    public static func resetReviewTitle(installationName: String?) -> String {
+      guard let name = trimmedNonEmpty(installationName) else {
+        return "Review the reset"
+      }
+      return "Review the reset of \(name)"
+    }
+
+    /// Title for the administrator password sheet.
+    public static func authorizeSheetTitle(
+      for context: CredentialSheetContext
+    ) -> String {
+      switch context.kind {
+      case .retryRecoveryAuthorization:
+        return authorizeRetryTitle
+      case .startHelperToResume:
+        return authorizeStartHelperTitle
+      case .updateBootLoader:
+        return authorizeTitle
+      case .install:
+        if context.isReset {
+          if let name = trimmedNonEmpty(context.installationName) {
+            return "Reset \(name)"
+          }
+          return "Reset Linux"
+        }
+        return authorizeTitle
+      }
+    }
+
+    /// Body text for the administrator password sheet (non-simulation).
+    public static func authorizeSheetDescription(
+      for context: CredentialSheetContext,
+      systemName: String? = nil
+    ) -> String {
+      switch context.kind {
+      case .updateBootLoader:
+        return
+          "Use a macOS administrator account. Your password lets the installer prepare the boot loader and set this installation as the startup disk."
+      case .startHelperToResume:
+        return
+          "Use a macOS administrator account. Your password starts the installer helper so Aurora Installer can check your saved installation."
+      case .retryRecoveryAuthorization:
+        return
+          "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+      case .install:
+        if context.isReset {
+          if let name = trimmedNonEmpty(systemName) {
+            return
+              "Use a macOS administrator account. Your password approves erasing Linux on this installation and installing \(name)."
+          }
+          return
+            "Use a macOS administrator account. Your password approves erasing Linux on this installation."
+        }
+        if let name = trimmedNonEmpty(systemName) {
+          return
+            "Use a macOS administrator account. Your password approves installing \(name) and the disk changes you reviewed."
+        }
+        return
+          "Use a macOS administrator account. Your password approves the disk changes you reviewed and the final setup."
+      }
+    }
+
+    /// Primary button label for the administrator password sheet.
+    public static func authorizeSheetAction(
+      for context: CredentialSheetContext,
+      isSimulation: Bool = false
+    ) -> String {
+      if context.helperSwitchedOff && !isSimulation {
+        switch context.kind {
+        case .retryRecoveryAuthorization:
+          return authorizeTurnOnAndRetry
+        case .startHelperToResume:
+          return authorizeTurnOnAndStartHelper
+        case .updateBootLoader:
+          return authorizeTurnOnAndInstall
+        case .install:
+          return context.isReset ? authorizeTurnOnAndReset : authorizeTurnOnAndInstall
+        }
+      }
+      switch context.kind {
+      case .updateBootLoader:
+        return "Update"
+      case .retryRecoveryAuthorization, .startHelperToResume:
+        return "Continue"
+      case .install:
+        return context.isReset ? "Reset" : "Install"
+      }
+    }
+
+    private static func trimmedNonEmpty(_ text: String?) -> String? {
+      guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !trimmed.isEmpty
+      else { return nil }
+      return trimmed
+    }
     public static let openLoginItems = "Open Login Items"
     /// System Settings → General → Login Items & Extensions.
     public static let loginItemsSettingsURL = URL(

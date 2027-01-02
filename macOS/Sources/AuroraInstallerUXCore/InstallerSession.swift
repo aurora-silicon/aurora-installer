@@ -1070,6 +1070,26 @@
 
     // MARK: Credential sheet
 
+    /// The full startup volume name of the existing installation a Reset or
+    /// boot loader update acts on (including any copy number), or `nil` for a
+    /// new installation.
+    public func targetInstallationName(for plan: PlanDisplay) -> String? {
+      if let name = plan.targetInstallationName?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !name.isEmpty
+      {
+        return name
+      }
+      guard plan.preservesStage1 || plan.updatesBootLoader else { return nil }
+      if let source = preservedSource,
+        let name = lastHost?.diskLayout?.row(source)?.name.trimmingCharacters(
+          in: .whitespacesAndNewlines),
+        !name.isEmpty
+      {
+        return name
+      }
+      return nil
+    }
+
     /// Called only after the start-installation confirmation dialog.
     public func presentInstallCredentials() {
       guard case .awaitingInstall(let plan, let helper, _) = phase,
@@ -1077,13 +1097,17 @@
       else {
         return
       }
+      let isReset = plan.preservesStage1 && !plan.updatesBootLoader
+      let installationName = targetInstallationName(for: plan)
       phase = .awaitingInstall(
         plan,
         helper: helper,
         sheet: .presented(
           CredentialSheetContext(
             kind: plan.updatesBootLoader ? .updateBootLoader : .install,
-            bindingDigest: plan.bindingDigest
+            bindingDigest: plan.bindingDigest,
+            isReset: isReset,
+            installationName: installationName
           )
         )
       )

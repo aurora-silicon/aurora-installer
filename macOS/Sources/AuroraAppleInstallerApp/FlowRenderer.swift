@@ -83,7 +83,9 @@
           let sheet = CredentialSheet(
             context: CredentialSheetContext(
               kind: .install, bindingDigest: plan.bindingDigest),
-            isSimulation: false, onCancel: {}, onSubmit: { _ in })
+            isSimulation: false, onCancel: {}, onSubmit: { _ in },
+            systemName: selection.distribution.descriptor?.shortTitle
+              ?? selection.distribution.title)
           save(
             await composite(page: page(session, selection), sheet: render(sheet, size: nil)),
             "password")

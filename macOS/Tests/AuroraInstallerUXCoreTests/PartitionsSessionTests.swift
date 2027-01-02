@@ -188,6 +188,63 @@
       XCTAssertTrue(plan.preservesStage1)
     }
 
+    func testResetReviewAndPasswordSheetCarryTheFullInstallationNameIncludingNumber() async throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * LayoutFixture.gb, free: 110 * LayoutFixture.gb)
+      disk.add(.linux, "Aurora Fedora Remix", 60 * LayoutFixture.gb, recognized: true)
+      let numbered = disk.add(
+        .linux, "Aurora Fedora Remix 3", 60 * LayoutFixture.gb, recognized: true)
+      let environment = environment(disk.display())
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.machineOwnerCredentialsRejected)
+      ]
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.reset(numbered)
+      session.continueToPlanReview()
+      guard case .planReview(let plan, _) = session.phase else {
+        return XCTFail("Expected the reset review, got \(session.phase)")
+      }
+      XCTAssertEqual(session.targetInstallationName(for: plan), "Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        PlainLanguage.resetReviewTitle(installationName: session.targetInstallationName(for: plan)),
+        "Review the reset of Aurora Fedora Remix 3")
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      let context = try XCTUnwrap(session.credentialSheet.context)
+      XCTAssertEqual(context.kind, .install)
+      XCTAssertTrue(context.isReset)
+      XCTAssertEqual(context.installationName, "Aurora Fedora Remix 3")
+      XCTAssertEqual(
+        PlainLanguage.authorizeSheetTitle(for: context), "Reset Aurora Fedora Remix 3")
+      // A rejected password keeps the Reset title and installation name.
+      await session.submit(
+        try MachineOwnerAuthorization(username: "owner", password: Data("wrong".utf8)))
+      let reopened = try XCTUnwrap(session.credentialSheet.context)
+      XCTAssertTrue(reopened.isReset)
+      XCTAssertEqual(reopened.installationName, "Aurora Fedora Remix 3")
+      XCTAssertEqual(reopened.error, .credentialsRejected)
+    }
+
+    func testFreshInstallPasswordSheetIsNotMarkedAsReset() async throws {
+      let layout = LayoutFixture.mixed().display()
+      let environment = environment(layout)
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      let option = try XCTUnwrap(layout.options.first { $0.kind == .freeSpace })
+      await session.install(into: option.target)
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      let context = try XCTUnwrap(session.credentialSheet.context)
+      XCTAssertEqual(context.kind, .install)
+      XCTAssertFalse(context.isReset)
+      XCTAssertNil(context.installationName)
+      XCTAssertEqual(PlainLanguage.authorizeSheetTitle(for: context), "Approve installation")
+    }
+
     func testThePlanScreenCanGoBackToPartitionsBeforeAnythingRuns() async throws {
       let layout = LayoutFixture.mixed().display()
       let environment = environment(layout)
