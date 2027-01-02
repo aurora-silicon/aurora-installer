@@ -460,6 +460,21 @@
       XCTAssertTrue(allIDs.contains("ublue-aurora"))
       XCTAssertFalse(allIDs.contains("hidden-arm"))
 
+      let digest = SHA256Digest(hashing: try Data(contentsOf: fixture))
+      let pinned = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--catalog-sha256", digest.hexadecimal,
+        "--arch", "arm64",
+      ])
+      XCTAssertEqual(
+        Set(try JSONDecoder().decode([BootablesEntry].self, from: pinned).map(\.id)), appleIDs)
+      await assertBootablesError(
+        .catalogDigestMismatch("sha256:" + String(repeating: "0", count: 64)),
+        [
+          "--catalog", fixture.path, "--catalog-sha256", String(repeating: "0", count: 64),
+          "--arch", "arm64",
+        ])
+      await assertBootablesUsageError(["--catalog-sha256", "not-a-digest", "--arch", "arm64"])
+
       let entryData = try await NativeInstallerCLI.run(arguments: [
         "bootables", "--catalog", fixture.path, "--id", "aurora-demo",
       ])

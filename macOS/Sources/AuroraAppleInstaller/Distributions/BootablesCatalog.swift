@@ -45,7 +45,8 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
   /// Fetches and decodes the live Bootables catalog over HTTPS only.
   public static func fetch(
     from url: URL = defaultURL,
-    session: URLSession = .shared
+    session: URLSession = .shared,
+    expectedDigest: SHA256Digest? = nil
   ) async throws -> BootablesCatalog {
     guard Self.isAllowedCatalogURL(url), let host = url.host?.lowercased() else {
       throw BootablesError.invalidCatalogURL
@@ -78,7 +79,19 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
       }
       data.append(byte)
     }
+    if let expectedDigest {
+      try verify(data, expectedDigest: expectedDigest)
+    }
     return try decode(from: data)
+  }
+
+  /// Verifies a catalog payload against an explicitly pinned SHA-256 digest
+  /// before decoding it. A pin lets a caller or maintainer bind the catalog
+  /// to an exact reviewed revision.
+  public static func verify(_ data: Data, expectedDigest: SHA256Digest) throws {
+    guard SHA256Digest(hashing: data) == expectedDigest else {
+      throw BootablesError.catalogDigestMismatch(expectedDigest.rawValue)
+    }
   }
 
   static func isAllowedCatalogURL(_ url: URL) -> Bool {
@@ -891,6 +904,7 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
   case missingAppleSiliconSupport(String)
   case missingCosignMetadata(String)
   case invalidCosignMetadata(String)
+  case catalogDigestMismatch(String)
 
   public var description: String {
     switch self {
@@ -933,6 +947,8 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
       return "bootables entry '\(id)' has no cosign signature metadata"
     case .invalidCosignMetadata(let id):
       return "bootables entry '\(id)' has invalid cosign signature metadata"
+    case .catalogDigestMismatch(let expected):
+      return "bootables catalog does not match pinned digest \(expected)"
     }
   }
 }

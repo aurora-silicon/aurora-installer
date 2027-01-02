@@ -29,7 +29,8 @@
         sensor        (--records DIR | --calibration FILE --seal FILE --trust FILE) --out FILE
         vendorfw      --unit UNIT.json --base-cpio OLD.cpio --base-manifest OLD.txt
                       --machine MACHINE --board BOARD --stub-url URL --work DIR --out DIR
-        bootables     [--catalog URL|FILE] [--arch arm64] [--apple-silicon <0|1>]
+        bootables     [--catalog URL|FILE] [--catalog-sha256 HEX] [--arch arm64]
+                      [--apple-silicon <0|1>]
                       [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
                       [--image-ref REF] [--out FILE] [--prepare DIR]
                       [--disk-image FILE] [--native-payload DIR]
@@ -474,9 +475,9 @@
       let options = try parseOptions(
         args,
         allowed: [
-          "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref",
-          "oci-uri", "support", "backend", "allow-unpinned-oci", "prepare", "disk-image",
-          "native-payload", "out",
+          "catalog", "catalog-sha256", "arch", "apple-silicon", "id", "plan", "filesystem",
+          "image-ref", "oci-uri", "support", "backend", "allow-unpinned-oci", "prepare",
+          "disk-image", "native-payload", "out",
         ]
       )
       let planValue = options["plan"] ?? "0"
@@ -490,6 +491,16 @@
       }
       let requireAppleSilicon = appleSiliconValue == "1" || appleSiliconValue == "true"
       let catalogSource = try nonEmptyOption(options, "catalog")
+      let catalogDigest: SHA256Digest?
+      if let raw = try nonEmptyOption(options, "catalog-sha256") {
+        let text = raw.hasPrefix("sha256:") ? raw : "sha256:" + raw
+        guard let parsed = SHA256Digest(rawValue: text) else {
+          throw UsageError("--catalog-sha256 expects 64 lowercase hex characters")
+        }
+        catalogDigest = parsed
+      } else {
+        catalogDigest = nil
+      }
       let ociURI = try nonEmptyOption(options, "oci-uri")
       let idValue = try nonEmptyOption(options, "id")
       let imageRef = try nonEmptyOption(options, "image-ref")
@@ -584,16 +595,20 @@
           guard url.scheme == "https" else {
             throw UsageError("--catalog URL must use https")
           }
-          catalog = try await BootablesCatalog.fetch(from: url)
+          catalog = try await BootablesCatalog.fetch(
+            from: url, expectedDigest: catalogDigest)
         } else if source.contains("://") {
           throw UsageError("--catalog URL must use https")
         } else {
           let data = try readBoundedRegularFile(
             path: source, maximum: BootablesCatalog.maximumBytes)
+          if let catalogDigest {
+            try BootablesCatalog.verify(data, expectedDigest: catalogDigest)
+          }
           catalog = try BootablesCatalog.decode(from: data)
         }
       } else {
-        catalog = try await BootablesCatalog.fetch()
+        catalog = try await BootablesCatalog.fetch(expectedDigest: catalogDigest)
       }
 
       let outputData: Data

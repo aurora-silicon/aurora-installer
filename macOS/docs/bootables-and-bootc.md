@@ -85,7 +85,7 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    ```
    `--plan` and `--apple-silicon` accept only `0`, `1`, `false` or `true`.
    `--plan 1` requires either `--id` or `--oci-uri` (not both); `--filesystem`,
-   `--image-ref`, `--oci-uri`, `--support`, `--backend`, `--prepare` and
+   `--image-ref`, `--oci-uri`, `--support`, `--backend`, `--prepare`,
    `--disk-image` and `--native-payload` require `--plan 1`.
    `--support` accepts `aurora` or `asahi` and is needed when a custom OCI
    reference has no Apple Silicon marker; `--backend` accepts `composefs`
@@ -94,7 +94,9 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    references skip catalog loading and never inherit catalog digests or cosign
    metadata. Remote `--catalog` URLs must use `https://`, only standard ports,
    and same-host HTTPS-only redirects; local catalog files must be regular
-   non-symlink files within the size limit. `--prepare DIR` fetches the OCI
+   non-symlink files within the size limit. `--catalog-sha256 HEX` pins the exact
+   catalog bytes (64 lowercase hex, with or without `sha256:`) before decoding,
+   for remote or local catalogs. `--prepare DIR` fetches the OCI
    image, extracts its rootfs and writes `root.img`, `boot.img`, `esp/`,
    `plan.json` and `images.json` using the built-in Swift ext4 writer and boot
    chain assembly. `--disk-image FILE` additionally writes a complete bootable
