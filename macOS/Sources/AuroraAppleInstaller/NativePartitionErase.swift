@@ -24,8 +24,17 @@
       "af9b60a0-1431-4f62-bc68-3311714a69ad",
     ]
 
+    private static let basicDataPartitionTypes: Set<String> = [
+      "microsoft basic data",
+      "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+    ]
+
     static func isWindowsPartitionType(_ type: String) -> Bool {
       windowsPartitionTypes.contains(type.lowercased())
+    }
+
+    static func isBasicDataPartitionType(_ type: String) -> Bool {
+      basicDataPartitionTypes.contains(type.lowercased())
     }
 
     /// Windows may put a reserved or recovery partition between its EFI and

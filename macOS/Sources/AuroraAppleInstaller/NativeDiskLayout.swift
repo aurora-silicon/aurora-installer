@@ -206,8 +206,14 @@
               name: part.name.isEmpty ? "Linux" : part.name, hasStartupVolume: false,
               startsWithEFI: part.type == "EFI"))
         default:
-          let fallback =
-            NativePartitionErase.isWindowsPartitionType(part.type) ? "Windows" : "Other"
+          let fallback: String
+          if NativePartitionErase.isBasicDataPartitionType(part.type) {
+            fallback = "Windows-compatible data"
+          } else if NativePartitionErase.isWindowsPartitionType(part.type) {
+            fallback = "Windows"
+          } else {
+            fallback = "Other"
+          }
           regions.append(
             Region(
               kind: .other, identifier: part.identifier, uuid: part.uuid,
