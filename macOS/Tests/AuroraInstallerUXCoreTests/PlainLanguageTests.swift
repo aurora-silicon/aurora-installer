@@ -76,6 +76,16 @@
         "The disk compatibility check failed. Installation is unavailable. Details: invalidLayout")
     }
 
+    func testMetadataChangedSaysInstallationHasNotStarted() {
+      let display = PlainLanguage.failure(for: InstallerPlanPreparationError.metadataChanged)
+      XCTAssertEqual(display.headline, "The installation files changed")
+      XCTAssertTrue(display.plainDetail.contains("Installation has not started"))
+      XCTAssertTrue(display.plainDetail.contains("disk wasn’t changed"))
+      XCTAssertFalse(display.plainDetail.contains("Completed steps"))
+      XCTAssertEqual(display.technicalDetail, "metadataChanged")
+      XCTAssertEqual(display.remedy, "Check again to make a new plan.")
+    }
+
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
       let billion: UInt64 = 1_000_000_000
       for (source, macOS, other, free) in [

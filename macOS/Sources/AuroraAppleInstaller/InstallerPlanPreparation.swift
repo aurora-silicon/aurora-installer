@@ -30,6 +30,9 @@
     case releaseLacksMachOStartup
     /// A developer's macOS stub override can't be used on this Mac.
     case stubOverrideRefused(String)
+    /// The verified release metadata file disappeared or changed on disk
+    /// before plan preparation finished.
+    case metadataChanged
   }
 
   public protocol InstallerPlanExecuting: Sendable {

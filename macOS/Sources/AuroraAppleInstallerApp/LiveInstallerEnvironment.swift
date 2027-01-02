@@ -1,6 +1,7 @@
 import AppKit
 import AuroraAppleInstallerTrustCore
 import AuroraInstallerUXCore
+import Darwin
 import Foundation
 
 /// The real installer environment.
@@ -1750,14 +1751,67 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
+  private static func deviceAndInode(
+    of url: URL, followSymlinks: Bool
+  ) -> (dev: dev_t, ino: ino_t)? {
+    url.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return nil }
+      var info = stat()
+      let result = followSymlinks ? stat(path, &info) : lstat(path, &info)
+      guard result == 0 else { return nil }
+      return (info.st_dev, info.st_ino)
+    }
+  }
+
   /// Removes a system's downloaded releases other than the one being prepared:
   /// an earlier build's or channel's image only takes space Linux could have.
   static func discardStaleDownloads(in staging: URL, keeping current: URL?) {
+    discardStaleDownloads(
+      in: staging, keeping: current,
+      listEntries: {
+        try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)
+      })
+  }
+
+  static func discardStaleDownloads(
+    in staging: URL,
+    keeping current: URL?,
+    listEntries: (URL) -> [URL]?,
+    beforeDelete: ((URL) -> Void)? = nil
+  ) {
     let fm = FileManager.default
-    let kept = current?.standardizedFileURL.path
-    guard let entries = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
-    else { return }
-    for entry in entries where entry.standardizedFileURL.path != kept {
+    guard let entries = listEntries(staging) else { return }
+    guard let current else {
+      for entry in entries {
+        try? fm.removeItem(at: entry)
+      }
+      return
+    }
+    // If the active release folder cannot be identified, keep all staging
+    // entries rather than risking deleting the files being verified.
+    guard let keptIdentity = deviceAndInode(of: current, followSymlinks: true) else { return }
+
+    // Pass 1: require at least one listed entry to match `current` by
+    // (st_dev, st_ino) before removing anything.
+    var matchedCurrent = false
+    var candidates = [URL]()
+    for entry in entries {
+      guard let identity = deviceAndInode(of: entry, followSymlinks: false) else { continue }
+      if identity == keptIdentity {
+        matchedCurrent = true
+      } else {
+        candidates.append(entry)
+      }
+    }
+    guard matchedCurrent else { return }
+
+    // Pass 2: re-check each candidate before deleting in case the directory
+    // changed after listing.
+    for entry in candidates {
+      beforeDelete?(entry)
+      guard let identity = deviceAndInode(of: entry, followSymlinks: false),
+        identity != keptIdentity
+      else { continue }
       try? fm.removeItem(at: entry)
     }
   }
