@@ -630,9 +630,11 @@
       let conf = try InstallConf.parse(context.installConf)
       try jobs.admitted(identifier, package: package)
       // A failure keeps this canonical snapshot as retry input or evidence.
-      return try await executeImportedPackage(
-        package, authorization: authorization, operation: .retryRecoveryAuthorization,
-        progress: nil, installConf: conf)
+      return try await NativeStubProgress.$retryJob.withValue(context.identity) {
+        try await executeImportedPackage(
+          package, authorization: authorization, operation: .retryRecoveryAuthorization,
+          progress: nil, installConf: conf)
+      }
     }
 
     nonisolated func finishRegisteredJob(

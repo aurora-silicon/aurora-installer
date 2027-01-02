@@ -840,6 +840,27 @@
 
     deinit { close(root) }
 
+    /// A volume awaiting startup setup must still be empty. Even an
+    /// unexpected hidden entry or an unreadable directory blocks retry.
+    func requireEmptyRoot() throws {
+      let fd = openat(root, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else { throw NativeStubVolumeError.changedVolumes }
+      guard let directory = fdopendir(fd) else {
+        close(fd)
+        throw NativeStubVolumeError.changedVolumes
+      }
+      defer { closedir(directory) }
+      while true {
+        errno = 0
+        guard let entry = readdir(directory) else {
+          guard errno == 0 else { throw NativeStubVolumeError.changedVolumes }
+          return
+        }
+        let name = Self.text(&entry.pointee.d_name)
+        guard name == "." || name == ".." else { throw NativeStubVolumeError.changedVolumes }
+      }
+    }
+
     func exists(_ name: String) throws -> Bool {
       var info = stat()
       if fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }

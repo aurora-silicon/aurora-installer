@@ -219,6 +219,51 @@
       }
     }
 
+    func testRegisteredVolumeRetryRunsPreflightsAndContinuesIntoStubFiles() async throws {
+      let fixture = try NativeAPFSPreparationTests.InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      fixture.stopAtCommand = 5
+      XCTAssertThrowsError(try fixture.prepare())
+      fixture.stopAtCommand = nil
+      let facts = NativeFirmwareSelection.Facts(
+        deviceIdentifier: fixture.original.deviceIdentifier, hardware: fixture.original.hardware)
+      let apfs = NativeAPFSPreparer(
+        owner: geteuid(), platform: fixture.platform,
+        firmwareFacts: { facts }, admitRestore: { _ in })
+      let files = fixture.root.appendingPathComponent("files")
+      let partitions = fixture.root.appendingPathComponent("partitions")
+      let images = fixture.root.appendingPathComponent("images")
+      let esp = fixture.root.appendingPathComponent("esp")
+      let finished = fixture.root.appendingPathComponent("finished")
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, apfsPreparer: apfs,
+        stubFilesPreparer: NativeFilesFixture(marker: files, apfs: fixture.evidence),
+        osPartitionsPreparer: NativePartitionsFixture(marker: partitions, files: files),
+        payloadImagesPreparer: NativeImagesFixture(marker: images, partitions: partitions),
+        espFilesPreparer: NativeESPFixture(marker: esp, images: images),
+        installationFinisher: NativeFinishingFixture(esp: esp, marker: finished))
+      let operation = EngineHandoffOperation.retryRecoveryAuthorization
+      do {
+        _ = try await executor.execute(
+          fixture.package, authorization: fixture.authorization, operation: operation)
+        XCTFail("An operation name cannot authorize volume retry")
+      } catch {}
+      XCTAssertEqual(fixture.commands.count, 5)
+      try fixture.transcript.write(
+        to: fixture.root.appendingPathComponent("native-transcript.jsonl"))
+      _ = try await NativeStubProgress.$retryJob.withValue(
+        InstallerJobPlanIdentity(package: fixture.package)
+      ) {
+        try await executor.execute(
+          fixture.package, authorization: fixture.authorization, operation: operation)
+      }
+      XCTAssertEqual(fixture.commands.count, 8)
+      XCTAssertEqual(fixture.commands.filter { $0.first == "addPartition" }.count, 1)
+      XCTAssertEqual(
+        fixture.commands.filter { $0.prefix(2) == ["apfs", "resizeContainer"] }.count, 1)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: finished.path))
+    }
+
     func testCompleteNativeClosureRunsEveryStageAndTheNativeHandoff() async throws {
       let fixture = try makeFixture(
         transcript: NativeAdmissionTestData.journal(stages: 2))

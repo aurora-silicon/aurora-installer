@@ -314,6 +314,10 @@
     var streamingCommand:
       (@Sendable ([String], @escaping @Sendable (String) -> Void) throws -> Void)? = nil
 
+    var verifyEmptyVolume: @Sendable (RemovalPartition, RemovalVolume) throws -> Void = { _, _ in
+      throw NativeStubVolumeError.changedVolumes
+    }
+
     static var live: Self {
       let disks = NativeDiskCollector().disks
       return Self(
@@ -368,6 +372,15 @@
         streamingCommand: { arguments, onLine in
           _ = try MacRemovalDiskOperator.systemRun(
             "/usr/sbin/diskutil", arguments, onOutputLine: onLine)
+        },
+        verifyEmptyVolume: { target, volume in
+          try disks.withVolume(volume.identifier, uuid: volume.uuid) { info in
+            guard let stores = info["APFSPhysicalStores"] as? [[String: Any]], stores.count == 1
+            else { return false }
+            return stores[0]["APFSPhysicalStore"] as? String == target.identifier
+          } read: {
+            try $0.requireEmptyRoot()
+          }
         })
     }
 
@@ -382,6 +395,10 @@
   }
 
   protocol NativeAPFSExecuting: Sendable {
+    func retryVolumePreparation(
+      journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
+    ) throws
+
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
     ) throws
@@ -399,6 +416,10 @@
   }
 
   extension NativeAPFSExecuting {
+    func retryVolumePreparation(
+      journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
+    ) throws { throw NativeAPFSError.ambiguousMutation }
+
     func prepareTarget(
       journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, onProgress _: (@Sendable (String) -> Void)?
@@ -727,21 +748,67 @@
         let after = try platform.snapshot()
         let target = try createdTarget(before: available, after: after, label: label)
         try platform.verifyPartition(target, after.disk)
-        let volumes = try NativeStubVolumes.prepare(
-          plan: approved.planDigest, target: target, label: label, snapshot: after,
-          platform: platform)
-        try file.publishEvidence(volumes.bytes, identifier: NativeStubVolumes.evidenceIdentifier)
-        let evidence = try NativeAPFSTargetEvidence(plan: approved.planDigest, partition: target)
-          .bytes
-        try file.publishEvidence(evidence, identifier: "apfs-target-prepared")
-        try file.append(
-          type: "checkpoint",
-          payload: [
-            "plan_digest": approved.planDigest, "identifier": "apfs-target-prepared",
-            "phase": "apfs_preparation",
-            "evidence_digest": SHA256Digest(hashing: evidence).rawValue,
-          ], before: file.readJournal())
+        try finishVolumes(file: file, target: target, label: label, snapshot: after)
       }
+    }
+
+    /// Only the retained job's authenticated retry reaches this path. A
+    /// missing receipt must never fall back to resize or partition creation.
+    func retryVolumePreparation(
+      journal: URL, authorization: MachineOwnerAuthorization, sourceBootstrap: NativeSourceBootstrap
+    ) throws {
+      guard NativeStubProgress.retryJob == InstallerJobPlanIdentity(package: package) else {
+        throw NativeAPFSError.ambiguousMutation
+      }
+      let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
+      try file.transaction {
+        let progress = try NativeStubProgress.read(
+          file: file, identity: InstallerJobPlanIdentity(package: package))
+        guard package.installationIntent == .fresh,
+          try AppleInstallerTrustCore().validateEngineTranscript(file.readJournal()).plan
+            == approved
+        else { throw NativeAPFSError.invalidPlan }
+        try requireSourceOwner(
+          file: file, authorization: authorization, bootstrap: sourceBootstrap,
+          existing: true, layout: nil)
+        let snapshot = try DiskLayoutCache.fresh { try platform.snapshot() }
+        try progress.verify(file: file, snapshot: snapshot, binding: package.bindingDigest)
+        let targets = snapshot.partitions.filter { $0.offset == approved.offsetBytes }
+        guard snapshot.disk == approved.storeIdentifier,
+          targets.count == 1, let target = targets.first, target.type == "Apple_APFS",
+          target.size == firmware.stubBytes, target.size < approved.lengthBytes,
+          target.uuid != snapshot.macOSStoreUUID,
+          let container = snapshot.containers.first(where: { $0.storeUUID == target.uuid }),
+          container.uuid != snapshot.macOSContainerUUID
+        else { throw NativeAPFSError.changedTarget }
+        try platform.verifyPartition(target, snapshot.disk)
+        for volume in container.volumes {
+          try platform.verifyEmptyVolume(target, volume)
+        }
+        try finishVolumes(
+          file: file, target: target, label: progress.label, snapshot: snapshot,
+          progress: progress)
+      }
+    }
+
+    private func finishVolumes(
+      file: NativeInstallJournalFile, target: RemovalPartition, label: String,
+      snapshot: RemovalSnapshot, progress: NativeStubProgress? = nil
+    ) throws {
+      let volumes = try NativeStubVolumes.prepare(
+        plan: approved.planDigest, target: target, label: label, snapshot: snapshot,
+        platform: platform, file: file, binding: package.bindingDigest, progress: progress)
+      try file.publishEvidence(volumes.bytes, identifier: NativeStubVolumes.evidenceIdentifier)
+      let evidence = try NativeAPFSTargetEvidence(plan: approved.planDigest, partition: target)
+        .bytes
+      try file.publishEvidence(evidence, identifier: "apfs-target-prepared")
+      try file.append(
+        type: "checkpoint",
+        payload: [
+          "plan_digest": approved.planDigest, "identifier": "apfs-target-prepared",
+          "phase": "apfs_preparation",
+          "evidence_digest": SHA256Digest(hashing: evidence).rawValue,
+        ], before: file.readJournal())
     }
 
     private func requireSourceOwner(

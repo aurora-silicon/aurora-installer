@@ -42,24 +42,36 @@
 
     static func prepare(
       plan: String, target: RemovalPartition, label: String, snapshot: RemovalSnapshot,
-      platform: NativeAPFSPlatform
+      platform: NativeAPFSPlatform, file: NativeInstallJournalFile, binding: String,
+      progress: NativeStubProgress? = nil
     ) throws -> Self {
       let matches = snapshot.containers.filter { $0.storeUUID == target.uuid }
-      guard matches.count == 1, let initial = matches.first,
-        initial.volumes.filter({ $0.roles.isEmpty && $0.name == label }).count == 1,
-        // macOS 27.2 can give the new container an Update volume.
-        initial.volumes.allSatisfy({
-          $0.group == nil
-            && [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]].contains($0.roles)
-        }),
-        Set(initial.volumes.map(\.uuid)).count == initial.volumes.count
-      else { throw NativeStubVolumeError.changedContainer }
-      for role in [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]] {
-        guard initial.volumes.filter({ $0.roles == role }).count <= 1 else {
-          throw NativeStubVolumeError.changedVolumes
-        }
+      guard matches.count == 1, let initial = matches.first else {
+        throw NativeStubVolumeError.changedContainer
       }
-      let dataUUID = initial.volumes.first(where: { $0.roles.isEmpty })!.uuid
+      let dataUUID: String
+      if let progress {
+        // The digest binds the exact graph, including auxiliary volumes.
+        // Also require the role transition to start where the receipt says.
+        try progress.checkNextStep(in: initial)
+        dataUUID = progress.dataUUID
+      } else {
+        guard initial.volumes.filter({ $0.roles.isEmpty && $0.name == label }).count == 1,
+          // macOS 27.2 can give the new container an Update volume.
+          initial.volumes.allSatisfy({
+            $0.group == nil
+              && [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]].contains($0.roles)
+          }),
+          Set(initial.volumes.map(\.uuid)).count == initial.volumes.count
+        else { throw NativeStubVolumeError.changedContainer }
+        for role in [[], ["Preboot"], ["Recovery"], ["VM"], ["Update"]] {
+          guard initial.volumes.filter({ $0.roles == role }).count <= 1 else {
+            throw NativeStubVolumeError.changedVolumes
+          }
+        }
+        dataUUID = initial.volumes.first(where: { $0.roles.isEmpty })!.uuid
+      }
+      var step = progress?.step ?? .assignData
       var current = snapshot
 
       func container(_ state: RemovalSnapshot) throws -> RemovalContainer {
@@ -79,9 +91,14 @@
         return result
       }
       func mutate(
+        _ stage: NativeStubProgress.Step,
         _ buildArguments: (RemovalContainer) throws -> [String],
         admit: (RemovalContainer, RemovalContainer) throws -> Void
       ) throws {
+        let boundary = try NativeStubProgress.boundary(
+          step: stage, label: label, dataUUID: dataUUID, snapshot: current, binding: binding,
+          file: file)
+        try file.publishEvidence(boundary, identifier: NativeStubProgress.identifier)
         try Task.checkCancellation()
         // Read from diskutil: the volume change is made from this layout.
         let fresh = try DiskLayoutCache.fresh { try platform.snapshot() }
@@ -99,9 +116,16 @@
         try platform.verifyPartition(target, current.disk)
         let arguments = try buildArguments(before)
         try Task.checkCancellation()
+        try file.consumeVolumeBoundary(boundary)
         var commandError: (any Error)?
         do { try platform.command(arguments) } catch { commandError = error }
-        let after = try platform.snapshot()
+        let after = try DiskLayoutCache.fresh { try platform.snapshot() }
+        // A command which exited with an error and provably changed nothing
+        // can be requested again. Missing or ambiguous readback stays blocked.
+        if let commandError, after == fresh, after == current {
+          try file.publishEvidence(boundary, identifier: NativeStubProgress.identifier)
+          throw commandError
+        }
         let observed = try container(after)
         var outside = after
         outside.containers.removeAll { $0.uuid == initial.uuid }
@@ -129,45 +153,54 @@
         guard after.volumes == expected else { throw NativeStubVolumeError.changedVolumes }
       }
 
-      let data = try volume(dataUUID)
-      try mutate { _ in
-        ["apfs", "changeVolumeRole", data.identifier, "D"]
-      } admit: { before, after in
-        try replacing(before, after, uuid: dataUUID, name: label, roles: ["Data"])
-      }
-      try mutate { _ in
-        ["rename", try volume(dataUUID).identifier, label + " - Data"]
-      } admit: { before, after in
-        try replacing(before, after, uuid: dataUUID, name: label + " - Data", roles: ["Data"])
-      }
-      try mutate { before in
-        let reference = try platform.containerReference(target, before)
-        return [
-          "apfs", "addVolume", reference, "apfs", label, "-role", "S", "-groupWith",
-          try volume(dataUUID).identifier,
-        ]
-      } admit: { before, after in
-        let added = after.volumes.filter { item in !before.volumes.contains { $0.uuid == item.uuid }
+      if step == .assignData {
+        let data = try volume(dataUUID)
+        try mutate(.assignData) { _ in
+          ["apfs", "changeVolumeRole", data.identifier, "D"]
+        } admit: { before, after in
+          try replacing(before, after, uuid: dataUUID, name: label, roles: ["Data"])
         }
-        guard added.count == 1, let system = added.first, system.roles == ["System"],
-          system.name == label, let group = system.group, validUUID(group),
-          group != "00000000-0000-0000-0000-000000000000",
-          let data = after.volumes.first(where: { $0.uuid == dataUUID }), data.group == group,
-          after.volumes.count == before.volumes.count + 1
-        else { throw NativeStubVolumeError.changedVolumes }
-        let expected = before.volumes.map { item in
-          item.uuid == dataUUID
-            ? RemovalVolume(
-              uuid: item.uuid, name: item.name, roles: item.roles, group: group,
-              identifier: item.identifier) : item
+        step = .renameData
+      }
+      if step == .renameData {
+        try mutate(.renameData) { _ in
+          ["rename", try volume(dataUUID).identifier, label + " - Data"]
+        } admit: { before, after in
+          try replacing(before, after, uuid: dataUUID, name: label + " - Data", roles: ["Data"])
         }
-        guard after.volumes.filter({ $0.uuid != system.uuid }) == expected else {
-          throw NativeStubVolumeError.changedVolumes
+        step = .addSystem
+      }
+      if step == .addSystem {
+        try mutate(.addSystem) { before in
+          let reference = try platform.containerReference(target, before)
+          return [
+            "apfs", "addVolume", reference, "apfs", label, "-role", "S", "-groupWith",
+            try volume(dataUUID).identifier,
+          ]
+        } admit: { before, after in
+          let added = after.volumes.filter { item in
+            !before.volumes.contains { $0.uuid == item.uuid }
+          }
+          guard added.count == 1, let system = added.first, system.roles == ["System"],
+            system.name == label, let group = system.group, validUUID(group),
+            group != "00000000-0000-0000-0000-000000000000",
+            let data = after.volumes.first(where: { $0.uuid == dataUUID }), data.group == group,
+            after.volumes.count == before.volumes.count + 1
+          else { throw NativeStubVolumeError.changedVolumes }
+          let expected = before.volumes.map { item in
+            item.uuid == dataUUID
+              ? RemovalVolume(
+                uuid: item.uuid, name: item.name, roles: item.roles, group: group,
+                identifier: item.identifier) : item
+          }
+          guard after.volumes.filter({ $0.uuid != system.uuid }) == expected else {
+            throw NativeStubVolumeError.changedVolumes
+          }
         }
       }
       for (role, short) in [("Preboot", "B"), ("Recovery", "R")] {
         if try container(current).volumes.contains(where: { $0.roles == [role] }) { continue }
-        try mutate { before in
+        try mutate(.addAuxiliary) { before in
           let reference = try platform.containerReference(target, before)
           return ["apfs", "addVolume", reference, "apfs", role, "-role", short]
         } admit: { before, after in

@@ -681,6 +681,210 @@
       }
     }
 
+    func testVerifiedVolumeBoundariesOfferRetryButNeverAuthorizeRemoval() throws {
+      for kind in ["free", "resize"] {
+        let reference = try InputFixture(kind: kind)
+        defer { reference.remove() }
+        try reference.prepare()
+        for index in (kind == "resize" ? 2 : 1)..<reference.commands.count {
+          let fixture = try InputFixture(kind: kind)
+          defer { fixture.remove() }
+          fixture.stopAtCommand = index + 1
+          XCTAssertThrowsError(try fixture.prepare())
+          let stub = try XCTUnwrap(fixture.snapshot.partitions.first { $0.identifier == "disk0s9" })
+          let journals = NativeRemovalInstallJournals(
+            workingDirectory: fixture.root, owner: geteuid())
+          XCTAssertNil(try journals.creator(of: stub, in: fixture.snapshot))
+          let executor = NativeInstallerExecutor(restoreImageRequirement: nil)
+          let job = InstallerJobPlanIdentity(package: fixture.package)
+          XCTAssertTrue(executor.canRetryRecoveryAuthorization(job, in: fixture.root))
+          XCTAssertTrue(executor.canResumeInterruptedRecoveryAuthorization(job, in: fixture.root))
+          fixture.stopAtCommand = nil
+          XCTAssertThrowsError(try fixture.prepare())
+          XCTAssertEqual(fixture.commands.count, index + 1)
+          try fixture.retryVolumes()
+          XCTAssertEqual(
+            Array(fixture.commands.dropFirst(index + 1)), Array(reference.commands.dropFirst(index))
+          )
+          XCTAssertNotNil(try journals.creator(of: stub, in: fixture.snapshot))
+          let result = try AppleInstallerTrustCore().validateEngineTranscript(
+            Data(contentsOf: fixture.journal))
+          XCTAssertEqual(result.checkpoints.map(\.identifier), ["apfs-target-prepared"])
+          XCTAssertThrowsError(try fixture.retryVolumes())
+        }
+      }
+    }
+
+    func testInterruptionBetweenCommandsKeepsAReceiptAndUsesTheCurrentVolumeNumber() throws {
+      let fixture = try InputFixture(kind: "resize")
+      defer { fixture.remove() }
+      let timing = InstallerTimingRecorder(operation: "install")
+      timing.attach(journal: fixture.journal)
+      fixture.fault = "between-commands"
+      XCTAssertThrowsError(
+        try InstallerTimingRecorder.$current.withValue(timing) { try fixture.prepare() })
+      XCTAssertEqual(fixture.commands.count, 2)
+      fixture.fault = nil
+      let index = try XCTUnwrap(
+        fixture.snapshot.containers.firstIndex { $0.storeUUID.hasSuffix("000009") })
+      let container = fixture.snapshot.containers[index]
+      let data = try XCTUnwrap(container.volumes.first)
+      fixture.snapshot.containers[index] = RemovalContainer(
+        uuid: container.uuid, storeUUID: container.storeUUID,
+        volumes: [
+          RemovalVolume(uuid: data.uuid, name: data.name, roles: [], identifier: "disk99s1")
+        ])
+      XCTAssertThrowsError(
+        try fixture.execution.retryVolumePreparation(
+          journal: fixture.journal,
+          authorization: fixture.authorization, sourceBootstrap: fixture.sourceBootstrap))
+      XCTAssertEqual(fixture.commands.count, 2)
+      try fixture.retryVolumes()
+      XCTAssertEqual(fixture.commands.count, 7)
+      XCTAssertEqual(fixture.commands[2], ["apfs", "changeVolumeRole", "disk99s1", "D"])
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: fixture.journal.path + ".native-stub-progress.evidence"))
+    }
+
+    func testInterruptedJobRetainsVolumeRetryOnlyForTheOriginalTicket() throws {
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      let ticket = try InstallerJobTicket(
+        bindingDigest: fixture.package.bindingDigest,
+        selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome))
+      let request = InstallerJobStartRequest(
+        ticket: ticket, operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: .dualBoot)
+          .serializedData)
+      let jobs = InstallerJobRegistry(workingDirectory: fixture.root, work: HelperWorkState())
+      XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      try jobs.admitted(ticket.identifier, package: fixture.package)
+      fixture.stopAtCommand = 3
+      XCTAssertThrowsError(try fixture.prepare())
+      let restarted = InstallerJobRegistry(workingDirectory: fixture.root, work: HelperWorkState())
+      let status = try restarted.status(
+        InstallerJobStatusRequest(ticket: ticket, journalOffset: 0),
+        initiatingUID: 501)
+      XCTAssertEqual(status.phase, .interrupted)
+      XCTAssertTrue(status.recoveryRetryAvailable)
+      let retry = InstallerJobRecoveryRequest(ticket: ticket, attempt: UUID())
+      XCTAssertThrowsError(try restarted.beginRecoveryRetry(retry, initiatingUID: 502))
+      XCTAssertTrue(try restarted.beginRecoveryRetry(retry, initiatingUID: 501))
+      XCTAssertFalse(try restarted.beginRecoveryRetry(retry, initiatingUID: 501))
+      XCTAssertEqual(
+        try restarted.recoveryContext(ticket.identifier).identity,
+        InstallerJobPlanIdentity(package: fixture.package))
+      XCTAssertEqual(fixture.commands.count, 3)
+    }
+
+    func testVolumeRetryRejectsUnverifiedStateBeforeAnyCommand() throws {
+      for change in [
+        "owner", "target", "other", "container", "extra-volume", "user-files",
+        "tamper", "mixed", "missing", "unsafe", "journal", "role", "lock", "source-proof",
+      ] {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        fixture.stopAtCommand = 6
+        XCTAssertThrowsError(try fixture.prepare())
+        fixture.stopAtCommand = nil
+        let saved = try Data(contentsOf: fixture.journal)
+        let proof = URL(fileURLWithPath: fixture.journal.path + ".native-stub-progress.evidence")
+        let executor = NativeInstallerExecutor(restoreImageRequirement: nil)
+        let job = InstallerJobPlanIdentity(package: fixture.package)
+        XCTAssertTrue(executor.canRetryRecoveryAuthorization(job, in: fixture.root))
+        let index = try XCTUnwrap(
+          fixture.snapshot.containers.firstIndex { $0.storeUUID.hasSuffix("000009") })
+        let container = fixture.snapshot.containers[index]
+        var lease: NativeInstallJournalFile?
+        switch change {
+        case "owner": fixture.fault = "source-owner"
+        case "user-files": fixture.fault = change
+        case "other": fixture.snapshot.partitions[0].size -= 4096
+        case "target": fixture.snapshot.partitions[2].size -= 4096
+        case "container":
+          fixture.snapshot.containers[index] = RemovalContainer(
+            uuid: UUID().uuidString,
+            storeUUID: container.storeUUID, volumes: container.volumes)
+        case "role", "extra-volume":
+          var volumes = container.volumes
+          let extra = RemovalVolume(
+            uuid: UUID().uuidString, name: "Other", roles: [], identifier: "disk8s9")
+          if change == "role" {
+            let data = volumes[0]
+            volumes[0] = RemovalVolume(
+              uuid: data.uuid, name: data.name, roles: [], group: data.group,
+              identifier: data.identifier)
+          } else {
+            volumes.append(extra)
+          }
+          fixture.snapshot.containers[index] = RemovalContainer(
+            uuid: container.uuid,
+            storeUUID: container.storeUUID, volumes: volumes)
+        case "tamper":
+          var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: proof)) as? [String: Any])
+          object["step"] = "assignData"
+          try JSONSerialization.data(
+            withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]
+          ).write(to: proof)
+        case "source-proof":
+          try Data("{}".utf8).write(
+            to: URL(fileURLWithPath: fixture.journal.path + ".native-source-owner.evidence"))
+        case "journal": try saved.dropLast().write(to: fixture.journal)
+        case "mixed": try Data("untrusted".utf8).write(to: fixture.evidence)
+        case "missing": try FileManager.default.removeItem(at: proof)
+        case "unsafe":
+          try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644], ofItemAtPath: proof.path)
+        case "lock":
+          lease = try NativeInstallJournalFile(
+            url: fixture.journal, package: fixture.package, owner: geteuid())
+        default: XCTFail(change)
+        }
+        try withExtendedLifetime(lease) {
+          if ["source-proof", "mixed", "journal", "missing", "unsafe", "lock"].contains(change) {
+            XCTAssertFalse(
+              executor.canResumeInterruptedRecoveryAuthorization(job, in: fixture.root), change)
+          }
+          XCTAssertThrowsError(try fixture.retryVolumes(), change)
+        }
+        XCTAssertEqual(fixture.commands.count, 6, change)
+      }
+    }
+
+    func testNoRetryDuringAnUnconfirmedCommandOrBeforeTheVerifiedPartition() throws {
+      for stop in 1...3 {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        fixture.stopAtCommand = stop
+        fixture.fault = "missing-readback"
+        XCTAssertThrowsError(try fixture.prepare())
+        fixture.stopAtCommand = nil
+        fixture.fault = nil
+        XCTAssertFalse(
+          NativeInstallerExecutor().canRetryRecoveryAuthorization(
+            InstallerJobPlanIdentity(package: fixture.package), in: fixture.root))
+        XCTAssertThrowsError(try fixture.retryVolumes())
+        XCTAssertEqual(fixture.commands.count, stop)
+      }
+    }
+
+    func testVolumeRetryRejectsHiddenFilesAndLinks() throws {
+      let fixture = try InputFixture(kind: "free")
+      defer { fixture.remove() }
+      let empty = fixture.root.appendingPathComponent("empty")
+      try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: false)
+      let tree = try RemovalFileTree(descriptor: open(empty.path, O_RDONLY | O_DIRECTORY))
+      try tree.requireEmptyRoot()
+      let item = empty.appendingPathComponent(".hidden")
+      try Data().write(to: item)
+      XCTAssertThrowsError(try tree.requireEmptyRoot())
+      try FileManager.default.removeItem(at: item)
+      try FileManager.default.createSymbolicLink(at: item, withDestinationURL: fixture.root)
+      XCTAssertThrowsError(try tree.requireEmptyRoot())
+    }
+
     func testVolumePreparationPreservesAutomaticVolumesAndReconcilesAMountFailure() throws {
       for fault in ["automatic-volumes", "system-mount-error"] {
         let fixture = try InputFixture(kind: "free")
@@ -1165,7 +1369,7 @@
       }
     }
 
-    private final class InputFixture: @unchecked Sendable {
+    final class InputFixture: @unchecked Sendable {
       let root: URL, journal: URL, evidence: URL
       let package: ImportedEngineHandoffPackage
       let original: NativeAPFSFacts
@@ -1364,6 +1568,13 @@
           },
           snapshot: {
             self.snapshotReads += 1
+            if self.fault == "between-commands" && self.commands.count == 2 {
+              self.targetReadbacks += 1
+              if self.targetReadbacks == 2 { throw NativeAPFSError.changedLayout }
+            }
+            if self.fault == "missing-readback", self.stopAtCommand == self.commands.count {
+              throw NativeAPFSError.changedLayout
+            }
             if let added = self.macOSVolumesBeforeRead, added.read == self.snapshotReads {
               let index = try XCTUnwrap(
                 self.snapshot.containers.firstIndex {
@@ -1428,6 +1639,9 @@
               String(decoding: try Data(contentsOf: self.journal), as: UTF8.self).contains(
                 "apfs_preparation_started"))
             self.intentChecks += 1
+            XCTAssertFalse(
+              FileManager.default.fileExists(
+                atPath: self.journal.path + ".native-stub-progress.evidence"))
             self.commands.append(arguments)
             if self.commands.count == self.stopAtCommand {
               throw NativeStubVolumeError.changedVolumes
@@ -1551,7 +1765,10 @@
                 }
               }
             }
-          }, containerReference: { _, _ in "disk8" })
+          }, containerReference: { _, _ in "disk8" },
+          verifyEmptyVolume: { _, _ in
+            if self.fault == "user-files" { throw NativeStubVolumeError.changedVolumes }
+          })
       }
 
       private func mutateVolume(_ arguments: [String]) throws {
@@ -1641,6 +1858,13 @@
         }
         try metadataBytes.write(to: package.metadataURL)
       }
+      func retryVolumes() throws {
+        try NativeStubProgress.$retryJob.withValue(InstallerJobPlanIdentity(package: package)) {
+          try execution.retryVolumePreparation(
+            journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)
+        }
+      }
+
       func prepare() throws {
         try execution.prepareTarget(
           journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap)

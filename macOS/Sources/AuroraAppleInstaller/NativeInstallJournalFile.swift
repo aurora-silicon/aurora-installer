@@ -21,8 +21,12 @@
     private let owner: uid_t
     private let lock = NSLock()
 
-    init(url: URL, package: ImportedEngineHandoffPackage, owner: uid_t = 0) throws {
-      guard let binding = SHA256Digest(rawValue: package.bindingDigest),
+    convenience init(url: URL, package: ImportedEngineHandoffPackage, owner: uid_t = 0) throws {
+      try self.init(url: url, bindingDigest: package.bindingDigest, owner: owner)
+    }
+
+    init(url: URL, bindingDigest: String, owner: uid_t) throws {
+      guard let binding = SHA256Digest(rawValue: bindingDigest),
         url.lastPathComponent == binding.hexadecimal + ".jsonl"
       else {
         throw NativeRecoveryJournalError.unsafeJournal
@@ -180,6 +184,28 @@
       let sequence = before.split(separator: 10).count + 1
       InstallerTimingRecorder.current?.record(sequence: sequence, type: type, name: recordName)
       InstallerJournalLog.record(sequence: sequence, type: type, name: recordName)
+    }
+
+    /// Only an active volume boundary is consumable. Invalidate it durably
+    /// before launching diskutil so a surviving child cannot race a retry.
+    func consumeVolumeBoundary(_ expected: Data) throws {
+      let identifier = NativeStubProgress.identifier
+      guard try readEvidence(identifier) == expected,
+        unlinkat(directory, name + "." + identifier + ".evidence", 0) == 0,
+        fsync(directory) == 0
+      else { throw NativeRecoveryJournalError.evidenceChanged }
+    }
+
+    func requireOnlyVolumeBoundary() throws {
+      let allowed = Set(
+        ["native-source-owner", NativeStubProgress.identifier].map {
+          name + "." + $0 + ".evidence"
+        })
+      let entries = try FileManager.default.contentsOfDirectory(atPath: directoryURL.path)
+      guard Set(entries.filter { $0.hasPrefix(name + ".") && $0.hasSuffix(".evidence") }) == allowed
+      else {
+        throw NativeRecoveryJournalError.evidenceChanged
+      }
     }
 
     func publishEvidence(_ bytes: Data, identifier: String) throws {

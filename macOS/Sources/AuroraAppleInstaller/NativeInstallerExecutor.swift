@@ -290,10 +290,17 @@
       if operation == .install, package.installationIntent == .fresh {
         _ = apfsPreparer.retireCompletedJournalIfRemoved(package, journal: journal)
       }
-      let resumesNativePreparation =
+      let retriesVolumes =
         operation == .retryRecoveryAuthorization
-        && nativeDiskPreparationRetryEligible(
-          journal: journal, identity: RecoveryRetryIdentity(package: package))
+        && package.installationIntent == .fresh
+        && NativeStubProgress.retryJob == InstallerJobPlanIdentity(package: package)
+        && volumeRetryEligible(
+          journal: journal, identity: InstallerJobPlanIdentity(package: package))
+      let resumesNativePreparation =
+        retriesVolumes
+        || (operation == .retryRecoveryAuthorization
+          && nativeDiskPreparationRetryEligible(
+            journal: journal, identity: RecoveryRetryIdentity(package: package)))
       let operation: EngineHandoffOperation = resumesNativePreparation ? .install : operation
       let recovery: PreparedNativeRecoveryTemplate
       do {
@@ -517,6 +524,12 @@
           try InstallerPerformance.measure("apfs_preparation") {
             let recorder = InstallerTimingRecorder.current
             defer { recorder?.detail(nil) }
+            if retriesVolumes {
+              try preparedAPFS.retryVolumePreparation(
+                journal: journal, authorization: authorization,
+                sourceBootstrap: sourceBootstrap)
+              return
+            }
             try preparedAPFS.prepareTarget(
               journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
               onProgress: { recorder?.detail($0) },
@@ -1076,6 +1089,7 @@
       else { return false }
       let retryIdentity = RecoveryRetryIdentity(identity: identity)
       return preservedRetryEligible(journal: journal, identity: identity)
+        || volumeRetryEligible(journal: journal, identity: identity)
         || nativeDiskPreparationRetryEligible(journal: journal, identity: retryIdentity)
         || isRecoveryAuthorizationRetryEligible(journal: journal, identity: retryIdentity)
     }
@@ -1136,6 +1150,15 @@
       return true
     }
 
+    private func volumeRetryEligible(journal: URL, identity: InstallerJobPlanIdentity) -> Bool {
+      guard
+        let file = try? NativeInstallJournalFile(
+          url: journal, bindingDigest: identity.bindingDigest, owner: expectedFileOwnerID()),
+        (try? NativeStubProgress.read(file: file, identity: identity)) != nil
+      else { return false }
+      return true
+    }
+
     /// A helper lost during Recovery can resume only after both disk stages
     /// have durable checkpoints and no prior child retains the journal lease.
     func canResumeInterruptedRecoveryAuthorization(
@@ -1144,6 +1167,7 @@
       if let journal = EngineJournalLocator.journalURL(
         workingDirectory: directory, bindingDigest: identity.bindingDigest),
         preservedRetryEligible(journal: journal, identity: identity)
+          || volumeRetryEligible(journal: journal, identity: identity)
       {
         return true
       }
