@@ -185,6 +185,48 @@
       XCTAssertThrowsError(try RemovalLayout.recognize(snap))
     }
 
+    func testUserAPFSDataContainerAfterThreePartLinuxIsRefusedAsForeign() throws {
+      let disk = makeAPFSRootFixture()
+      var renamed = disk.snapshot
+      renamed.containers = renamed.containers.map { container in
+        guard container.storeUUID == "30000000-0000-4000-8000-000000000001" else {
+          return container
+        }
+        return RemovalContainer(
+          uuid: container.uuid, storeUUID: container.storeUUID,
+          volumes: [
+            RemovalVolume(
+              uuid: container.volumes[0].uuid, name: "Photos",
+              roles: [], group: nil, identifier: "disk5s1")
+          ])
+      }
+      XCTAssertThrowsError(try RemovalLayout.recognize(renamed))
+      let knownRenamed = try NativeKnownInstallations.recognize(
+        NativeCollectedDisk(snapshot: renamed, containers: disk.containers))
+      XCTAssertTrue(knownRenamed.isEmpty)
+
+      // Even if a user volume shares the name "Aurora Linux", a 3-partition
+      // Linux install whose slot 2 root exceeds the boot partition bound must
+      // not promote the following APFS container.
+      var bigSlot2 = disk.snapshot
+      let extra: UInt64 = 10_000_000_000
+      bigSlot2.diskSize += extra
+      bigSlot2.partitions = bigSlot2.partitions.map { part in
+        if part.identifier == "disk0s6" {
+          return RemovalPartition(
+            identifier: part.identifier, uuid: part.uuid, type: part.type,
+            name: part.name, offset: part.offset, size: part.size + extra)
+        }
+        if part.offset > 304_000_000_000 {
+          return RemovalPartition(
+            identifier: part.identifier, uuid: part.uuid, type: part.type,
+            name: part.name, offset: part.offset + extra, size: part.size)
+        }
+        return part
+      }
+      XCTAssertThrowsError(try RemovalLayout.recognize(bigSlot2))
+    }
+
     func testStagedAPFSDigestVerifiesContentsAndRejectsTruncation() throws {
       let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
         "aurora-apfs-stage-test-\(UUID().uuidString)", isDirectory: true)

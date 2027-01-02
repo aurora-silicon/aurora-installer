@@ -57,7 +57,9 @@
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].type == "EFI",
           members[2].type == "Linux Filesystem",
-          members[3].type == "Linux Filesystem" || isLinuxAPFSRoot(members[3], in: disk),
+          members[3].type == "Linux Filesystem"
+            || (members[2].size <= RemovalLayout.maximumBoot
+              && isLinuxAPFSRoot(members[3], in: disk)),
           systems.contains(where: { members[1].name == espLabel(for: $0.label) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }
@@ -104,7 +106,8 @@
         facts.systems.isEmpty,
         let container = disk.snapshot.containers.first(where: { $0.storeUUID == partition.uuid }),
         container.volumes.count == 1,
-        container.volumes[0].roles.isEmpty
+        container.volumes[0].roles.isEmpty,
+        container.volumes[0].name == NativeOSPartitionsExecution.apfsRootVolumeName
       else { return false }
       return true
     }

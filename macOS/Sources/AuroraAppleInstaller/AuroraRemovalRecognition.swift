@@ -21,6 +21,7 @@
       2_300_000_000...2_700_000_000, 5_800_000_000...6_200_000_000,
     ]
     static let maximumESP: UInt64 = 1 << 30
+    static let maximumBoot: UInt64 = 4 << 30
 
     static func recognize(_ snapshot: RemovalSnapshot) throws -> RemovalLayout {
       let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
@@ -59,9 +60,11 @@
       }
       var kinds = middle.map { classify($0, snapshot) }
       // An experimental APFS Linux root container occupies slot 3 directly
-      // after [stub, esp, boot] as a single-volume unroled APFS container.
-      // Standalone APFS data containers remain `.foreign` and are refused.
+      // after [stub, esp, boot] as a single-volume unroled APFS container
+      // named "Aurora Linux". Standalone or user APFS data containers remain
+      // `.foreign` and are refused.
       if kinds.count >= 4, kinds[0] == .stub, kinds[1] == .esp, kinds[2] == .linux,
+        middle[2].size <= maximumBoot,
         kinds[3] == .foreign, isLinuxAPFSRoot(middle[3], snapshot)
       {
         kinds[3] = .linuxAPFS
@@ -119,7 +122,8 @@
       guard part.type == "Apple_APFS", part.uuid != snapshot.macOSStoreUUID else { return false }
       let containers = snapshot.containers.filter { $0.storeUUID == part.uuid }
       guard containers.count == 1, containers[0].volumes.count == 1,
-        containers[0].volumes[0].roles.isEmpty
+        containers[0].volumes[0].roles.isEmpty,
+        containers[0].volumes[0].name == NativeOSPartitionsExecution.apfsRootVolumeName
       else { return false }
       return true
     }

@@ -51,6 +51,15 @@
           let errPipe = Pipe()
           process.standardOutput = outPipe
           process.standardError = errPipe
+          let output = BoundedStandardErrorCollector(limit: 4_096)
+          let errors = BoundedStandardErrorCollector(limit: 16_384)
+          try output.start(reading: outPipe.fileHandleForReading)
+          defer { output.cancel() }
+          try errors.start(reading: errPipe.fileHandleForReading)
+          defer { errors.cancel() }
+          let exited = DispatchSemaphore(value: 0)
+          process.terminationHandler = { _ in exited.signal() }
+          try Task.checkCancellation()
           let change = DiskLayoutCache.shared.starting("/usr/sbin/diskutil", args)
           defer { change?.finish() }
           let log = InstallerProcessLog.begin(
@@ -59,13 +68,23 @@
             log?.failed("Couldn't start")
             throw error
           }
-          let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-          _ = outPipe.fileHandleForReading.readDataToEndOfFile()
-          process.waitUntilExit()
-          log?.end(process, standardError: errData, truncated: false)
-          guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw NativeRawImageError.writeFailed
+          let deadline = DispatchTime.now() + .seconds(300)
+          while exited.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            if Task.isCancelled || DispatchTime.now() >= deadline {
+              if process.isRunning { process.terminate() }
+              if exited.wait(timeout: .now() + .seconds(5)) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + .seconds(2))
+              }
+              log?.failed(Task.isCancelled ? "Stopped when the task was cancelled" : "Stopped")
+              try Task.checkCancellation()
+              throw NativeRawImageError.writeFailed
+            }
           }
+          let failed = process.terminationReason != .exit || process.terminationStatus != 0
+          let captured = failed ? errors.finish() : (data: Data(), truncated: false)
+          log?.end(process, standardError: captured.data, truncated: captured.truncated)
+          guard !failed else { throw NativeRawImageError.writeFailed }
         }
         do {
           do {
