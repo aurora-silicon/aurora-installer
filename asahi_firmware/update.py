@@ -26,8 +26,28 @@ def collect_firmware(source, raw_fw, pkg):
         col = WiFiFWCollection(str(tmpdir.joinpath("firmware", "wifi")))
         pkg.add_files(sorted(col.files()))
 
-        col = BluetoothFWCollection(str(tmpdir.joinpath("firmware", "bluetooth")))
-        pkg.add_files(sorted(col.files()))
+        bluetooth = tmpdir.joinpath("firmware", "bluetooth")
+        centauri_files = None
+        try:
+            col = BluetoothFWCollection(str(bluetooth))
+        except FileNotFoundError as error:
+            if error.filename != str(bluetooth):
+                raise
+            # N1's personalized FTAB serves both radios. Native fallback
+            # archives need not contain an empty Broadcom Bluetooth directory.
+            # Do not relax the existing failure for a present name or an
+            # archive without a usable N1 image and ticket.
+            try:
+                bluetooth.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise
+            centauri_files = CentauriFWCollection(str(tmpdir.joinpath("centauri"))).files()
+            if not centauri_files:
+                raise
+        else:
+            pkg.add_files(sorted(col.files()))
 
         col = MultitouchFWCollection(str(tmpdir.joinpath("fud_firmware")))
         pkg.add_files(sorted(col.files()))
@@ -49,8 +69,9 @@ def collect_firmware(source, raw_fw, pkg):
         col = AudioTuningFWCollection(str(tmpdir))
         pkg.add_files(sorted(col.files()))
 
-        col = CentauriFWCollection(str(tmpdir.joinpath("centauri")))
-        pkg.add_files(sorted(col.files()))
+        if centauri_files is None:
+            centauri_files = CentauriFWCollection(str(tmpdir.joinpath("centauri"))).files()
+        pkg.add_files(sorted(centauri_files))
 
     col = KernelFWCollection(str(source))
     pkg.add_files(sorted(col.files()))

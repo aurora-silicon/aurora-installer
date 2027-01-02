@@ -6,7 +6,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from asahi_firmware import centauri, update  # noqa: E402
-from asahi_firmware.core import FWFile  # noqa: E402
+from asahi_firmware.core import FWFile, FWPackage  # noqa: E402
 
 # An FTAB-shaped header (magic at 0x20, no ticket) and a few payload bytes.
 IMAGE = bytes(0x20) + b"rkosftab" + (1).to_bytes(4, "little") + bytes(4) + b"synthetic N1 image"
@@ -178,7 +178,7 @@ def stand_in(collection):
 
 
 class UpdateTest(unittest.TestCase):
-    def rebuild(self, members):
+    def rebuild(self, members, real_bluetooth=False, expected_error=None):
         """update_firmware's manifest for an all_firmware with members, every
         other collection standing in with one file of its own."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,11 +188,25 @@ class UpdateTest(unittest.TestCase):
             with tarfile.open(source / "all_firmware.tar.gz", "w:gz") as tar:
                 for name, data in members:
                     ti = tarfile.TarInfo(name)
-                    ti.size = len(data)
-                    tar.addfile(ti, io.BytesIO(data))
+                    if data is None:
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = "missing"
+                        tar.addfile(ti)
+                    else:
+                        ti.size = len(data)
+                        tar.addfile(ti, io.BytesIO(data))
             with contextlib.ExitStack() as stack:
                 for name in OTHERS:
-                    stack.enter_context(mock.patch.object(update, name, stand_in(name)))
+                    if not (real_bluetooth and name == "BluetoothFWCollection"):
+                        stack.enter_context(mock.patch.object(update, name, stand_in(name)))
+                if expected_error is not None:
+                    with FWPackage(dest) as pkg:
+                        pkg.add_file("synthetic/previous.bin", FWFile("previous", b"previous"))
+                    before = {p.name: p.read_bytes() for p in dest.iterdir() if p.is_file()}
+                    with self.assertRaises(expected_error):
+                        update.update_firmware(source, dest)
+                    self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir() if p.is_file()}, before)
+                    return []
                 update.update_firmware(source, dest)
             return (dest / "manifest.txt").read_text().splitlines()
 
@@ -205,6 +219,45 @@ class UpdateTest(unittest.TestCase):
         self.assertIn(f"FILE apple/centauri/j714s-ftab.bin SHA256 {PERSONALIZED_SHA256}",
                       manifest)
         self.assertEqual(self.others(manifest), sorted(f"synthetic/{x}.bin" for x in OTHERS))
+
+    def test_n1_only_fallback_rebuilds_with_the_actual_bluetooth_collector(self):
+        manifest = self.rebuild([
+            ("centauri/j714s/" + centauri.IMAGE, IMAGE),
+            ("centauri/j714s/" + centauri.ticket_name("j714s"), TICKET),
+        ], real_bluetooth=True)
+        self.assertIn(f"FILE apple/centauri/j714s-ftab.bin SHA256 {PERSONALIZED_SHA256}", manifest)
+        self.assertEqual(self.others(manifest), sorted(
+            f"synthetic/{x}.bin" for x in OTHERS if x != "BluetoothFWCollection"))
+
+    def test_missing_bluetooth_without_usable_n1_still_refuses_the_update(self):
+        for members in ([], [("centauri/j714s/" + centauri.IMAGE, IMAGE)],
+                        [("centauri/j714s/" + centauri.IMAGE, IMAGE),
+                         ("centauri/j714s/" + centauri.ticket_name("j714s"), b"damaged")]):
+            with self.subTest(members=members):
+                self.rebuild(members, real_bluetooth=True, expected_error=FileNotFoundError)
+
+    def test_present_non_directory_bluetooth_still_refuses_the_update(self):
+        self.rebuild([
+            ("centauri/j714s/" + centauri.IMAGE, IMAGE),
+            ("centauri/j714s/" + centauri.ticket_name("j714s"), TICKET),
+            ("firmware/bluetooth", b"not a directory"),
+        ], real_bluetooth=True, expected_error=NotADirectoryError)
+
+    def test_dangling_bluetooth_directory_name_is_not_treated_as_absent(self):
+        self.rebuild([
+            ("centauri/j714s/" + centauri.IMAGE, IMAGE),
+            ("centauri/j714s/" + centauri.ticket_name("j714s"), TICKET),
+            ("firmware/bluetooth", None),
+        ], real_bluetooth=True, expected_error=FileNotFoundError)
+
+    def test_broadcom_and_n1_files_are_both_kept_when_present(self):
+        manifest = self.rebuild([
+            ("centauri/j714s/" + centauri.IMAGE, IMAGE),
+            ("centauri/j714s/" + centauri.ticket_name("j714s"), TICKET),
+            ("firmware/bluetooth/BCM4388C2_PCIE_macOS_Willamette_Hostomel_USI.bin", b"synthetic"),
+        ], real_bluetooth=True)
+        self.assertIn(f"FILE apple/centauri/j714s-ftab.bin SHA256 {PERSONALIZED_SHA256}", manifest)
+        self.assertTrue(any(x.startswith("FILE brcm/brcmbt4388c2-apple,hostomel-u.bin ") for x in manifest))
 
     def test_a_bad_n1_directory_still_rebuilds_everything_else(self):
         with self.assertLogs("asahi_firmware.centauri", "WARNING"):
