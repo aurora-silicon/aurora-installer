@@ -527,7 +527,11 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     let data = Data("three truncated payload parts".utf8)
     let fixture = try partsFixture(data: data, count: 3)
     let downloader = RoutedFixtureDownloader(
-      responses: fixture.responses, firstResponses: fixture.responses.mapValues { $0.dropLast() })
+      responses: fixture.responses,
+      firstErrors: Dictionary(
+        uniqueKeysWithValues: fixture.artifact.parts.map {
+          ($0.sourceURL, URLError(.networkConnectionLost))
+        }))
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let recorder = ProgressRecorder()
@@ -551,9 +555,9 @@ final class VerifiedArtifactStagerTests: XCTestCase {
   func testRepeatedTruncationStopsAfterOneRetryAndKeepsVerifiedSibling() async throws {
     let fixture = try partsFixture(data: Data("payload parts".utf8))
     let part = fixture.artifact.parts[1]
-    var responses = fixture.responses
-    responses[part.sourceURL] = Data()
-    let downloader = RoutedFixtureDownloader(responses: responses)
+    let downloader = RoutedFixtureDownloader(
+      responses: fixture.responses,
+      persistentErrors: [part.sourceURL: URLError(.networkConnectionLost)])
     let directory = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -561,8 +565,7 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       try await VerifiedArtifactStager(downloader: downloader).stage(
         fixture.artifact, in: directory)
     ) {
-      XCTAssertEqual(
-        $0 as? ArtifactStageError, .sizeMismatch(expected: part.expectedSizeBytes, actual: 0))
+      XCTAssertEqual(($0 as? URLError)?.code, .networkConnectionLost)
     }
     let requests = await downloader.requestedURLs
     XCTAssertEqual(requests.filter { $0 == part.sourceURL }.count, 2)
@@ -576,7 +579,8 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     let fixture = try partsFixture(data: Data("payload parts".utf8))
     let part = fixture.artifact.parts[1]
     let downloader = RoutedFixtureDownloader(
-      responses: fixture.responses, firstResponses: [part.sourceURL: Data()]
+      responses: fixture.responses,
+      firstErrors: [part.sourceURL: URLError(.networkConnectionLost)]
     ) { url in
       if url == part.sourceURL {
         withUnsafeCurrentTask { $0?.cancel() }
@@ -638,9 +642,10 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       to: directory.appendingPathComponent(fixture.artifact.parts[1].fileName))
 
     // Hold slots 0 and 2 until the last part starts. Slot 1 has to retry
-    // its short response, then pick up the remaining part.
+    // its dropped transfer, then pick up the remaining part.
     let middle = RoutedFixtureDownloader(
-      responses: fixture.responses, firstResponses: [urls[2]: fixture.chunks[2].dropLast()])
+      responses: fixture.responses,
+      firstErrors: [urls[2]: URLError(.networkConnectionLost)])
     let slots = [0, 1, 2].map { index in
       if index == 1 { return middle }
       return RoutedFixtureDownloader(responses: fixture.responses) { _ in
@@ -860,6 +865,220 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     XCTAssertEqual(result.streamedSizeBytes, UInt64(image.count))
     XCTAssertEqual(result.streamedDigest, digest(image))
     XCTAssertFalse(FileManager.default.fileExists(atPath: resumeData.path))
+  }
+
+  func testTruncatedBodyWithoutErrorKeepsPartialAndResumesWithRange() async throws {
+    let image = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ $0 >> 10) })
+    let firstCut = image.count / 3
+    let server = try TruncatingHTTPServer(
+      routes: ["/payload.bin": image],
+      cutAfterByPath: ["/payload.bin": [firstCut]]
+    )
+    let baseURL = try await server.start()
+    defer { server.stop() }
+    let url = baseURL.appendingPathComponent("payload.bin")
+
+    let directory = temporaryDirectory()
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let resumeData = directory.appendingPathComponent(
+      VerifiedArtifactStager.resumeDataName(for: "payload.bin"))
+    let downloader = ProgressReportingArtifactDownloader()
+
+    await assertThrows(
+      try await downloader.downloadVerifiedStream(
+        from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+    ) { error in
+      XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+    }
+    let saved = try Data(contentsOf: resumeData)
+    XCTAssertEqual(saved, image.prefix(firstCut))
+
+    let completed = try await downloader.downloadVerifiedStream(
+      from: url, expectedSizeBytes: UInt64(image.count), resumeData: resumeData, onBytes: nil)
+    defer { try? FileManager.default.removeItem(at: completed.fileURL) }
+    XCTAssertEqual(try Data(contentsOf: completed.fileURL), image)
+    XCTAssertEqual(completed.streamedSizeBytes, UInt64(image.count))
+    XCTAssertEqual(completed.streamedDigest, digest(image))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: resumeData.path))
+
+    let requests = server.requests(forPath: "/payload.bin")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertTrue(requests[1].lowercased().contains("range: bytes=\(firstCut)-"), requests[1])
+  }
+
+  func testSingleFileImageResumesAcrossTruncatedBodyWithoutError() async throws {
+    let image = Data((0..<(1536 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 23 &+ $0 >> 8) })
+    let cut = image.count / 3
+    let server = try TruncatingHTTPServer(
+      routes: ["/fedora-minimal.tar.zst": image],
+      cutAfterByPath: ["/fedora-minimal.tar.zst": [cut]]
+    )
+    let baseURL = try await server.start()
+    defer { server.stop() }
+    let artifact = try descriptor(
+      source: "https://example.com/fedora-minimal.tar.zst",
+      fileName: "fedora-minimal.tar.zst",
+      data: image
+    )
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let recorder = ProgressRecorder()
+
+    let staged = try await VerifiedArtifactStager(
+      downloader: LocalRedirectingDownloader(baseURL: baseURL)
+    ).stage(artifact, in: directory, progress: recorder.handler)
+
+    XCTAssertEqual(try Data(contentsOf: staged.fileURL), image)
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: directory.path),
+      [artifact.fileName])
+    let requests = server.requests(forPath: "/fedora-minimal.tar.zst")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertTrue(requests[1].lowercased().contains("range: bytes=\(cut)-"), requests[1])
+    let totals = recorder.events.map(\.bytesCompleted)
+    XCTAssertEqual(totals, totals.sorted())
+    XCTAssertEqual(recorder.events.last?.phase, .verified)
+  }
+
+  func testMultipleTruncatedCutsResumeWithRangeAndKeepFinishedParts() async throws {
+    let image = Data((0..<(1536 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 41 &+ $0 >> 7) })
+    let chunks = partition(image, into: 2)
+    let cut1 = chunks[1].count / 3
+    let cut2 = chunks[1].count / 3
+    let server = try TruncatingHTTPServer(
+      routes: ["/part0": chunks[0], "/part1": chunks[1]],
+      cutAfterByPath: ["/part1": [cut1, cut2]]
+    )
+    let baseURL = try await server.start()
+    defer { server.stop() }
+    let part0 = try part(
+      chunks[0], index: 0, fileName: "installer.tar.zst.part00",
+      source: "https://example.com/part0")
+    let part1 = try part(
+      chunks[1], index: 1, fileName: "installer.tar.zst.part01",
+      source: "https://example.com/part1")
+    let artifact = try descriptor(
+      source: "https://example.com/installer.tar.zst",
+      fileName: "installer.tar.zst",
+      data: image,
+      parts: [part0, part1]
+    )
+    let stager = VerifiedArtifactStager(downloader: LocalRedirectingDownloader(baseURL: baseURL))
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await assertThrows(try await stager.stage(artifact, in: directory)) { error in
+      XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+    }
+
+    // Finished part 0 and partial bytes for part 1 stay on disk after two cuts.
+    let contentsAfterCuts = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    XCTAssertTrue(contentsAfterCuts.contains(part0.fileName))
+    let resumeURL = directory.appendingPathComponent(
+      VerifiedArtifactStager.resumeDataName(for: part1.fileName))
+    XCTAssertEqual(try Data(contentsOf: resumeURL), chunks[1].prefix(cut1 + cut2))
+
+    // The next retry reuses finished part 0 and resumes part 1 from cut1 + cut2.
+    let staged = try await stager.stage(artifact, in: directory)
+    XCTAssertEqual(try Data(contentsOf: staged.fileURL), image)
+    XCTAssertEqual(server.requests(forPath: "/part0").count, 1)
+    let part1Requests = server.requests(forPath: "/part1")
+    XCTAssertEqual(part1Requests.count, 3)
+    XCTAssertTrue(
+      part1Requests[1].lowercased().contains("range: bytes=\(cut1)-"), part1Requests[1])
+    XCTAssertTrue(
+      part1Requests[2].lowercased().contains("range: bytes=\(cut1 + cut2)-"), part1Requests[2])
+  }
+
+  func testDeclaredShorterContentLengthIsRefusedAsSizeMismatchWithoutRetry() async throws {
+    let image = Data((0..<(256 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 19) })
+    let declaredShort = image.count / 2
+    let server = try TruncatingHTTPServer(
+      routes: ["/short.bin": image],
+      declaredShortLengthByPath: ["/short.bin": declaredShort]
+    )
+    let baseURL = try await server.start()
+    defer { server.stop() }
+    let artifact = try descriptor(
+      source: "https://example.com/short.bin",
+      fileName: "short.bin",
+      data: image
+    )
+    let directory = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    await assertThrows(
+      try await VerifiedArtifactStager(downloader: LocalRedirectingDownloader(baseURL: baseURL))
+        .stage(artifact, in: directory)
+    ) { error in
+      XCTAssertEqual(
+        error as? ArtifactStageError,
+        .sizeMismatch(expected: UInt64(image.count), actual: UInt64(declaredShort)))
+    }
+    XCTAssertEqual(server.requests(forPath: "/short.bin").count, 1)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+  }
+
+  func testDeferredPayloadStagerResumesAcrossMultipleTruncatedCutsWithoutDiscardingParts()
+    async throws
+  {
+    let image = Data((0..<(768 << 10)).map { UInt8(truncatingIfNeeded: $0 &* 43 &+ $0 >> 6) })
+    let chunks = partition(image, into: 2)
+    let cut1 = chunks[1].count / 3
+    let cut2 = chunks[1].count / 3
+    let server = try TruncatingHTTPServer(
+      routes: ["/part0": chunks[0], "/part1": chunks[1]],
+      cutAfterByPath: ["/part1": [cut1, cut2]]
+    )
+    let baseURL = try await server.start()
+    defer { server.stop() }
+    let part0 = try part(
+      chunks[0], index: 0, fileName: "deferred.tar.zst.part00",
+      source: "https://example.com/part0")
+    let part1 = try part(
+      chunks[1], index: 1, fileName: "deferred.tar.zst.part01",
+      source: "https://example.com/part1")
+    let artifact = try descriptor(
+      source: "https://example.com/deferred.tar.zst",
+      fileName: "deferred.tar.zst",
+      data: image,
+      parts: [part0, part1]
+    )
+
+    let packageRoot = temporaryDirectory()
+    try FileManager.default.createDirectory(
+      at: packageRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: packageRoot) }
+    let payloadURL = packageRoot.appendingPathComponent(artifact.fileName, isDirectory: false)
+    let package = ImportedEngineHandoffPackage(
+      packageURL: packageRoot,
+      manifestURL: packageRoot.appendingPathComponent("manifest.json"),
+      requestURL: packageRoot.appendingPathComponent("request.json"),
+      identityURL: packageRoot.appendingPathComponent("identity.json"),
+      metadataURL: packageRoot.appendingPathComponent("metadata.json"),
+      payloadURL: payloadURL,
+      deferredPayload: artifact,
+      bindingDigest: digest(Data("binding".utf8)),
+      planDigest: digest(Data("plan".utf8)),
+      deviceIdentifier: "disk0",
+      storeIdentifier: "disk0s2"
+    )
+
+    let deferred = NativeDeferredPayloadStager(
+      stager: VerifiedArtifactStager(downloader: LocalRedirectingDownloader(baseURL: baseURL)),
+      retryDelays: [.zero, .zero],
+      sleep: { _ in }
+    )
+    try await deferred.stage(artifact, in: package, owner: geteuid(), onProgress: nil)
+
+    XCTAssertEqual(try Data(contentsOf: payloadURL), image)
+    XCTAssertEqual(server.requests(forPath: "/part0").count, 1)
+    let part1Requests = server.requests(forPath: "/part1")
+    XCTAssertEqual(part1Requests.count, 3)
+    XCTAssertTrue(
+      part1Requests[2].lowercased().contains("range: bytes=\(cut1 + cut2)-"), part1Requests[2])
   }
 
   func testStreamedVerificationAcceptsExactMatchAndFailsClosedOnMismatch() async throws {
@@ -1403,16 +1622,22 @@ private actor FixtureArtifactDownloader: ArtifactDownloading {
 private actor RoutedFixtureDownloader: ArtifactDownloading {
   private let responses: [URL: Data]
   private var firstResponses: [URL: Data]
+  private var firstErrors: [URL: any Error]
+  private let persistentErrors: [URL: any Error]
   private let beforeDownload: (@Sendable (URL) async throws -> Void)?
   private(set) var downloadCount = 0
   private(set) var requestedURLs = [URL]()
 
   init(
     responses: [URL: Data], firstResponses: [URL: Data] = [:],
+    firstErrors: [URL: any Error] = [:],
+    persistentErrors: [URL: any Error] = [:],
     beforeDownload: (@Sendable (URL) async throws -> Void)? = nil
   ) {
     self.responses = responses
     self.firstResponses = firstResponses
+    self.firstErrors = firstErrors
+    self.persistentErrors = persistentErrors
     self.beforeDownload = beforeDownload
   }
 
@@ -1429,6 +1654,12 @@ private actor RoutedFixtureDownloader: ArtifactDownloading {
     expectedSizeBytes: UInt64,
     onBytes: ArtifactByteProgressHandler?
   ) async throws -> URL {
+    if let error = firstErrors.removeValue(forKey: sourceURL) ?? persistentErrors[sourceURL] {
+      try await beforeDownload?(sourceURL)
+      downloadCount += 1
+      requestedURLs.append(sourceURL)
+      throw error
+    }
     guard let data = firstResponses.removeValue(forKey: sourceURL) ?? responses[sourceURL] else {
       throw URLError(.fileDoesNotExist)
     }
@@ -1615,6 +1846,213 @@ private final class ResumingHTTPServer: @unchecked Sendable {
   }
 
   func requests() -> [String] { lock.withLock { received } }
+
+  func stop() {
+    let pending = lock.withLock { () -> [NWConnection] in
+      let current = connections
+      connections.removeAll()
+      return current
+    }
+    for connection in pending { connection.cancel() }
+    listener.cancel()
+  }
+
+  private func resumeStart(_ result: Result<URL, any Error>) {
+    let pending = lock.withLock { () -> CheckedContinuation<URL, any Error>? in
+      let value = startContinuation
+      startContinuation = nil
+      return value
+    }
+    pending?.resume(with: result)
+  }
+}
+
+/// Rewrites `https://example.com/<path>` catalog URLs to a local loopback
+/// HTTP test server while running the real `ProgressReportingArtifactDownloader`
+/// unchanged.
+private struct LocalRedirectingDownloader: ArtifactDownloading {
+  let baseURL: URL
+  let inner = ProgressReportingArtifactDownloader()
+
+  private func redirect(_ url: URL) -> URL {
+    let trimmed = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
+    return baseURL.appendingPathComponent(trimmed)
+  }
+
+  func download(from sourceURL: URL) async throws -> URL {
+    try await inner.download(from: redirect(sourceURL))
+  }
+
+  func download(
+    from sourceURL: URL, expectedSizeBytes: UInt64, onBytes: ArtifactByteProgressHandler?
+  ) async throws -> URL {
+    try await inner.download(
+      from: redirect(sourceURL), expectedSizeBytes: expectedSizeBytes, onBytes: onBytes)
+  }
+
+  func download(
+    from sourceURL: URL, expectedSizeBytes: UInt64, resumeData: URL,
+    onBytes: ArtifactByteProgressHandler?
+  ) async throws -> URL {
+    try await inner.download(
+      from: redirect(sourceURL), expectedSizeBytes: expectedSizeBytes, resumeData: resumeData,
+      onBytes: onBytes)
+  }
+
+  func downloadVerifiedStream(
+    from sourceURL: URL, expectedSizeBytes: UInt64, resumeData: URL,
+    onBytes: ArtifactByteProgressHandler?
+  ) async throws -> DownloadedArtifact {
+    try await inner.downloadVerifiedStream(
+      from: redirect(sourceURL), expectedSizeBytes: expectedSizeBytes, resumeData: resumeData,
+      onBytes: onBytes)
+  }
+}
+
+/// Serves one or more paths, closing early without a `Content-Length` header
+/// (so the client receives a clean EOF without a transport error) according to
+/// `cutAfterByPath`, or explicitly declaring a shorter complete `Content-Length`
+/// according to `declaredShortLengthByPath`.
+private final class TruncatingHTTPServer: @unchecked Sendable {
+  private let listener: NWListener
+  private let routes: [String: Data]
+  private let declaredShortLengthByPath: [String: Int]
+  private let lock = NSLock()
+  private var remainingCutsByPath: [String: [Int]]
+  private var connections: [NWConnection] = []
+  private var receivedByPath: [String: [String]] = [:]
+  private var startContinuation: CheckedContinuation<URL, any Error>?
+
+  init(
+    routes: [String: Data],
+    cutAfterByPath: [String: [Int]] = [:],
+    declaredShortLengthByPath: [String: Int] = [:]
+  ) throws {
+    listener = try NWListener(using: .tcp, on: .any)
+    self.routes = routes
+    self.remainingCutsByPath = cutAfterByPath
+    self.declaredShortLengthByPath = declaredShortLengthByPath
+  }
+
+  func start() async throws -> URL {
+    try await withCheckedThrowingContinuation { continuation in
+      lock.withLock { startContinuation = continuation }
+      listener.stateUpdateHandler = { [weak self] state in
+        guard let self else { return }
+        switch state {
+        case .ready:
+          guard let port = self.listener.port else { return }
+          self.resumeStart(.success(URL(string: "http://127.0.0.1:\(port.rawValue)")!))
+        case .failed(let error):
+          self.resumeStart(.failure(error))
+        default:
+          break
+        }
+      }
+      listener.newConnectionHandler = { [weak self] connection in
+        guard let self else { return }
+        self.lock.withLock { self.connections.append(connection) }
+        connection.start(queue: .global())
+        self.readRequest(connection, buffered: Data())
+      }
+      listener.start(queue: .global())
+    }
+  }
+
+  private func readRequest(_ connection: NWConnection, buffered: Data) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+      [weak self] data, _, _, error in
+      guard let self, error == nil, let data else { return }
+      let request = buffered + data
+      guard let end = request.range(of: Data("\r\n\r\n".utf8)) else {
+        self.readRequest(connection, buffered: request)
+        return
+      }
+      let head = String(decoding: request[..<end.lowerBound], as: UTF8.self)
+      let requestLine = head.components(separatedBy: "\r\n").first ?? ""
+      let parts = requestLine.split(separator: " ")
+      let path = parts.count >= 2 ? String(parts[1]) : "/"
+      let nextCut: Int? = self.lock.withLock {
+        self.receivedByPath[path, default: []].append(head)
+        guard var cuts = self.remainingCutsByPath[path], !cuts.isEmpty else { return nil }
+        let cut = cuts.removeFirst()
+        self.remainingCutsByPath[path] = cuts
+        return cut
+      }
+      self.respond(head, path: path, cutAfter: nextCut, on: connection)
+    }
+  }
+
+  private func respond(
+    _ head: String, path: String, cutAfter: Int?, on connection: NWConnection
+  ) {
+    guard let image = routes[path] else {
+      let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      sendAndClose(Data(header.utf8), on: connection)
+      return
+    }
+    let total = image.count
+    let validators =
+      "Accept-Ranges: bytes\r\nETag: \"fixture\"\r\n"
+      + "Last-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\n"
+
+    if let shortLength = declaredShortLengthByPath[path] {
+      let header =
+        "HTTP/1.1 200 OK\r\nContent-Length: \(shortLength)\r\n\(validators)Connection: close\r\n\r\n"
+      sendAndClose(Data(header.utf8) + image.prefix(shortLength), on: connection)
+      return
+    }
+
+    let range = head.lowercased().components(separatedBy: "\r\n").first {
+      $0.hasPrefix("range: bytes=")
+    }
+    if let range,
+      let start = Int(range.dropFirst("range: bytes=".count).prefix { $0 != "-" }),
+      start < total
+    {
+      if let cutAfter {
+        let stop = min(total, start + cutAfter)
+        let header =
+          "HTTP/1.1 206 Partial Content\r\n"
+          + "Content-Range: bytes \(start)-\(stop - 1)/\(total)\r\n"
+          + "Content-Length: \(stop - start)\r\n"
+          + "\(validators)Connection: close\r\n\r\n"
+        sendAndClose(Data(header.utf8) + image[start..<stop], on: connection)
+      } else {
+        let header =
+          "HTTP/1.1 206 Partial Content\r\n"
+          + "Content-Range: bytes \(start)-\(total - 1)/\(total)\r\n"
+          + "Content-Length: \(total - start)\r\n\(validators)Connection: close\r\n\r\n"
+        sendAndClose(Data(header.utf8) + image[start...], on: connection)
+      }
+      return
+    }
+
+    if let cutAfter {
+      let header = "HTTP/1.1 200 OK\r\n\(validators)Connection: close\r\n\r\n"
+      sendAndClose(Data(header.utf8) + image.prefix(cutAfter), on: connection)
+    } else {
+      let header =
+        "HTTP/1.1 200 OK\r\nContent-Length: \(total)\r\n\(validators)Connection: close\r\n\r\n"
+      sendAndClose(Data(header.utf8) + image, on: connection)
+    }
+  }
+
+  private func sendAndClose(_ payload: Data, on connection: NWConnection) {
+    connection.send(
+      content: payload,
+      contentContext: .finalMessage,
+      isComplete: true,
+      completion: .contentProcessed { _ in
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+          connection.cancel()
+        }
+      })
+  }
+
+  func requests(forPath path: String) -> [String] {
+    lock.withLock { receivedByPath[path] ?? [] }
+  }
 
   func stop() {
     let pending = lock.withLock { () -> [NWConnection] in

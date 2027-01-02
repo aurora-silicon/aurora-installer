@@ -242,14 +242,15 @@
         && ["free", "resize"].contains(invocation.plan.candidateKind)
         && !FileManager.default.fileExists(atPath: assets.payload.fileURL.path)
       if canDeferPayload, let stagingDirectory = deferredPayloadStagingDirectory {
-        let stagedPartNames = try copyStagedPayloadParts(
+        let staged = try copyStagedPayloadParts(
           for: assets.payload.artifact,
           from: stagingDirectory,
           to: pending.appendingPathComponent("parts", isDirectory: true)
         )
         payloadSource = EngineHandoffPayloadSource(
           artifact: assets.payload.artifact,
-          stagedParts: stagedPartNames
+          stagedParts: staged.parts,
+          stagedPartials: staged.partials
         )
       } else {
         try copyVerified(assets.payload, role: "payload", to: payloadURL)
@@ -562,77 +563,244 @@
       for artifact: PinnedInstallerArtifact,
       from stagingDirectory: URL,
       to partsDirectory: URL
-    ) throws -> [String] {
-      guard !artifact.parts.isEmpty else { return [] }
-      var stagedNames: [String] = []
+    ) throws -> (parts: [String], partials: [String]) {
+      let stagingFD = Darwin.open(
+        stagingDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+      guard stagingFD >= 0 else { return ([], []) }
+      defer { Darwin.close(stagingFD) }
+
+      var stagedParts: [String] = []
+      var stagedPartials: [String] = []
       var createdDirectory = false
-      for part in artifact.parts {
-        let source = stagingDirectory.appendingPathComponent(part.fileName, isDirectory: false)
-        let sourceFD = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        guard sourceFD >= 0 else { continue }
-        defer { Darwin.close(sourceFD) }
-        var status = stat()
-        guard fstat(sourceFD, &status) == 0,
-          (status.st_mode & S_IFMT) == S_IFREG,
-          status.st_mode & 0o022 == 0,
-          status.st_size > 0,
-          UInt64(status.st_size) == part.expectedSizeBytes
-        else { continue }
-        if !createdDirectory {
-          try FileManager.default.createDirectory(
-            at: partsDirectory,
-            withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700]
-          )
-          createdDirectory = true
-        }
-        let destination = partsDirectory.appendingPathComponent(part.fileName, isDirectory: false)
-        if fclonefileat(sourceFD, AT_FDCWD, destination.path, 0) == 0 {
-          guard chmod(destination.path, S_IRUSR) == 0 else {
-            unlink(destination.path)
+      func ensurePartsDirectory() throws {
+        guard !createdDirectory else { return }
+        try FileManager.default.createDirectory(
+          at: partsDirectory,
+          withIntermediateDirectories: false,
+          attributes: [.posixPermissions: 0o700]
+        )
+        createdDirectory = true
+      }
+
+      if !artifact.parts.isEmpty {
+        let partNames = Set(artifact.parts.map(\.fileName))
+        for part in artifact.parts {
+          if try copyStagedCompletedPart(
+            named: part.fileName,
+            expectedSizeBytes: part.expectedSizeBytes,
+            from: stagingFD,
+            into: partsDirectory,
+            ensureDirectory: ensurePartsDirectory
+          ) {
+            stagedParts.append(part.fileName)
             continue
           }
-          stagedNames.append(part.fileName)
-          continue
+          let resumeName = VerifiedArtifactStager.resumeDataName(for: part.fileName)
+          guard PinnedInstallerArtifact.isSafeFileName(resumeName),
+            !partNames.contains(resumeName),
+            resumeName != artifact.fileName
+          else { continue }
+          if try copyStagedPartialFile(
+            named: resumeName,
+            expectedSizeBytes: part.expectedSizeBytes,
+            from: stagingFD,
+            into: partsDirectory,
+            ensureDirectory: ensurePartsDirectory
+          ) {
+            stagedPartials.append(resumeName)
+          }
         }
-        let destinationFD = Darwin.open(
-          destination.path,
-          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-          S_IRUSR
-        )
-        guard destinationFD >= 0 else { continue }
-        var destinationOpen = true
-        defer {
-          if destinationOpen { Darwin.close(destinationFD) }
+      } else {
+        let resumeName = VerifiedArtifactStager.resumeDataName(for: artifact.fileName)
+        if PinnedInstallerArtifact.isSafeFileName(resumeName),
+          resumeName != artifact.fileName,
+          try copyStagedPartialFile(
+            named: resumeName,
+            expectedSizeBytes: artifact.expectedSizeBytes,
+            from: stagingFD,
+            into: partsDirectory,
+            ensureDirectory: ensurePartsDirectory
+          )
+        {
+          stagedPartials.append(resumeName)
         }
-        let sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: false)
-        let destinationHandle = FileHandle(fileDescriptor: destinationFD, closeOnDealloc: false)
-        var copied: UInt64 = 0
-        var copyFailed = false
-        while true {
-          do {
-            guard let chunk = try sourceHandle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty
-            else { break }
-            try destinationHandle.write(contentsOf: chunk)
-            copied &+= UInt64(chunk.count)
-          } catch {
+      }
+
+      if createdDirectory, stagedParts.isEmpty, stagedPartials.isEmpty {
+        try? FileManager.default.removeItem(at: partsDirectory)
+      }
+      return (stagedParts, stagedPartials)
+    }
+
+    private func copyStagedCompletedPart(
+      named fileName: String,
+      expectedSizeBytes: UInt64,
+      from stagingFD: Int32,
+      into partsDirectory: URL,
+      ensureDirectory: () throws -> Void
+    ) throws -> Bool {
+      let sourceFD = openat(
+        stagingFD, fileName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard sourceFD >= 0 else { return false }
+      defer { Darwin.close(sourceFD) }
+      var status = stat()
+      guard fstat(sourceFD, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o022 == 0,
+        status.st_size > 0,
+        UInt64(status.st_size) == expectedSizeBytes
+      else { return false }
+      try ensureDirectory()
+      let destination = partsDirectory.appendingPathComponent(fileName, isDirectory: false)
+      if fclonefileat(sourceFD, AT_FDCWD, destination.path, 0) == 0 {
+        let cloneFD = Darwin.open(
+          destination.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard cloneFD >= 0 else {
+          unlink(destination.path)
+          return false
+        }
+        defer { Darwin.close(cloneFD) }
+        var cloneStatus = stat()
+        guard fstat(cloneFD, &cloneStatus) == 0,
+          (cloneStatus.st_mode & S_IFMT) == S_IFREG,
+          UInt64(cloneStatus.st_size) == expectedSizeBytes,
+          fchmod(cloneFD, S_IRUSR) == 0
+        else {
+          unlink(destination.path)
+          return false
+        }
+        return true
+      }
+      let destinationFD = Darwin.open(
+        destination.path,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+        S_IRUSR
+      )
+      guard destinationFD >= 0 else { return false }
+      var destinationOpen = true
+      defer {
+        if destinationOpen { Darwin.close(destinationFD) }
+      }
+      let sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: false)
+      let destinationHandle = FileHandle(fileDescriptor: destinationFD, closeOnDealloc: false)
+      var copied: UInt64 = 0
+      var copyFailed = false
+      while true {
+        do {
+          guard let chunk = try sourceHandle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty
+          else { break }
+          let (updated, overflow) = copied.addingReportingOverflow(UInt64(chunk.count))
+          guard !overflow, updated <= expectedSizeBytes else {
             copyFailed = true
             break
           }
+          try destinationHandle.write(contentsOf: chunk)
+          copied = updated
+        } catch {
+          copyFailed = true
+          break
         }
-        if !copyFailed, copied == part.expectedSizeBytes,
+      }
+      if !copyFailed, copied == expectedSizeBytes,
+        (try? destinationHandle.synchronize()) != nil
+      {
+        try? destinationHandle.close()
+        destinationOpen = false
+        return true
+      }
+      try? destinationHandle.close()
+      destinationOpen = false
+      unlink(destination.path)
+      return false
+    }
+
+    private func copyStagedPartialFile(
+      named fileName: String,
+      expectedSizeBytes: UInt64,
+      from stagingFD: Int32,
+      into partsDirectory: URL,
+      ensureDirectory: () throws -> Void
+    ) throws -> Bool {
+      let sourceFD = openat(
+        stagingFD, fileName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard sourceFD >= 0 else { return false }
+      defer { Darwin.close(sourceFD) }
+      var status = stat()
+      guard fstat(sourceFD, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o022 == 0,
+        status.st_size > 0,
+        UInt64(status.st_size) < expectedSizeBytes,
+        let validator = ProgressReportingArtifactDownloader.readSanitizedPartialValidator(
+          from: sourceFD)
+      else { return false }
+      try ensureDirectory()
+      let destination = partsDirectory.appendingPathComponent(fileName, isDirectory: false)
+      if fclonefileat(sourceFD, AT_FDCWD, destination.path, 0) == 0 {
+        let cloneFD = Darwin.open(
+          destination.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard cloneFD >= 0 else {
+          unlink(destination.path)
+          return false
+        }
+        defer { Darwin.close(cloneFD) }
+        var cloneStatus = stat()
+        guard fstat(cloneFD, &cloneStatus) == 0,
+          (cloneStatus.st_mode & S_IFMT) == S_IFREG,
+          cloneStatus.st_size > 0,
+          UInt64(cloneStatus.st_size) < expectedSizeBytes,
+          ProgressReportingArtifactDownloader.readSanitizedPartialValidator(from: cloneFD) != nil,
+          fchmod(cloneFD, S_IRUSR) == 0
+        else {
+          unlink(destination.path)
+          return false
+        }
+        return true
+      }
+      let destinationFD = Darwin.open(
+        destination.path,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+        S_IRUSR | S_IWUSR
+      )
+      guard destinationFD >= 0 else { return false }
+      var destinationOpen = true
+      defer {
+        if destinationOpen { Darwin.close(destinationFD) }
+      }
+      let sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: false)
+      let destinationHandle = FileHandle(fileDescriptor: destinationFD, closeOnDealloc: false)
+      var copied: UInt64 = 0
+      var copyFailed = false
+      while true {
+        do {
+          guard let chunk = try sourceHandle.read(upToCount: 4 * 1_048_576), !chunk.isEmpty
+          else { break }
+          let (updated, overflow) = copied.addingReportingOverflow(UInt64(chunk.count))
+          guard !overflow, updated < expectedSizeBytes else {
+            copyFailed = true
+            break
+          }
+          try destinationHandle.write(contentsOf: chunk)
+          copied = updated
+        } catch {
+          copyFailed = true
+          break
+        }
+      }
+      if !copyFailed, copied > 0, copied < expectedSizeBytes {
+        ProgressReportingArtifactDownloader.setPartialValidator(validator, on: destinationFD)
+        if fchmod(destinationFD, S_IRUSR) == 0,
           (try? destinationHandle.synchronize()) != nil
         {
           try? destinationHandle.close()
           destinationOpen = false
-          stagedNames.append(part.fileName)
-        } else {
-          try? destinationHandle.close()
-          destinationOpen = false
-          unlink(destination.path)
+          return true
         }
       }
-      return stagedNames
+      try? destinationHandle.close()
+      destinationOpen = false
+      unlink(destination.path)
+      return false
     }
 
     private func writePrivateJSON<T: Encodable>(
@@ -806,17 +974,24 @@
     let sourceURL: String
     let parts: [EngineHandoffPayloadPart]
     let stagedParts: [String]
+    let stagedPartials: [String]?
 
-    init(artifact: PinnedInstallerArtifact, stagedParts: [String]) {
+    init(
+      artifact: PinnedInstallerArtifact,
+      stagedParts: [String],
+      stagedPartials: [String] = []
+    ) {
       sourceURL = artifact.sourceURL.absoluteString
       parts = artifact.parts.map(EngineHandoffPayloadPart.init)
       self.stagedParts = stagedParts
+      self.stagedPartials = stagedPartials.isEmpty ? nil : stagedPartials
     }
 
     enum CodingKeys: String, CodingKey {
       case sourceURL = "source_url"
       case parts
       case stagedParts = "staged_parts"
+      case stagedPartials = "staged_partials"
     }
   }
 

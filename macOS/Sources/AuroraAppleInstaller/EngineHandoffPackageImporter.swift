@@ -288,9 +288,12 @@
         else {
           throw EngineHandoffImportError.invalidManifest
         }
-        if let stagedParts = manifest.payloadSource?.stagedParts, !stagedParts.isEmpty {
-          try importStagedPayloadParts(
-            stagedParts,
+        let stagedParts = manifest.payloadSource?.stagedParts ?? []
+        let stagedPartials = manifest.payloadSource?.stagedPartials ?? []
+        if !stagedParts.isEmpty || !stagedPartials.isEmpty {
+          try importStagedPayloadFiles(
+            stagedParts: stagedParts,
+            stagedPartials: stagedPartials,
             for: deferredPayload,
             from: sourceDescriptor,
             into: package.appendingPathComponent(
@@ -705,8 +708,9 @@
       }
     }
 
-    private func importStagedPayloadParts(
-      _ stagedParts: [String],
+    private func importStagedPayloadFiles(
+      stagedParts: [String],
+      stagedPartials: [String],
       for artifact: PinnedInstallerArtifact,
       from sourceDirectory: Int32,
       into stagingDirectory: URL
@@ -744,6 +748,172 @@
           from: partsFD,
           to: stagingDirectory.appendingPathComponent(part.fileName, isDirectory: false)
         )
+      }
+      let stagedPartSet = Set(stagedParts)
+      var partialExpectedSizes = [String: UInt64]()
+      if artifact.parts.isEmpty {
+        partialExpectedSizes[VerifiedArtifactStager.resumeDataName(for: artifact.fileName)] =
+          artifact.expectedSizeBytes
+      } else {
+        for part in artifact.parts where !stagedPartSet.contains(part.fileName) {
+          partialExpectedSizes[VerifiedArtifactStager.resumeDataName(for: part.fileName)] =
+            part.expectedSizeBytes
+        }
+      }
+      for name in stagedPartials {
+        guard let expectedSizeBytes = partialExpectedSizes[name] else {
+          throw EngineHandoffImportError.invalidManifest
+        }
+        try copyPartialArtifact(
+          fileName: name,
+          expectedSizeBytes: expectedSizeBytes,
+          role: "payload-partial",
+          from: partsFD,
+          to: stagingDirectory.appendingPathComponent(name, isDirectory: false)
+        )
+      }
+    }
+
+    private func copyPartialArtifact(
+      fileName: String,
+      expectedSizeBytes: UInt64,
+      role: String,
+      from directoryDescriptor: Int32,
+      to destination: URL
+    ) throws {
+      let source = openat(
+        directoryDescriptor,
+        fileName,
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+      )
+      guard source >= 0 else {
+        throw EngineHandoffImportError.unsafeFile(role)
+      }
+      defer { Darwin.close(source) }
+
+      var status = stat()
+      guard fstat(source, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o022 == 0
+      else {
+        throw EngineHandoffImportError.unsafeFile(role)
+      }
+      guard status.st_size > 0, UInt64(status.st_size) < expectedSizeBytes else {
+        throw EngineHandoffImportError.sizeMismatch(role)
+      }
+
+      if fclonefileat(
+        source, AT_FDCWD, destination.path, UInt32(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) == 0
+      {
+        do {
+          try sanitizeClonedPartial(
+            expectedSizeBytes: expectedSizeBytes, role: role, at: destination)
+        } catch {
+          unlink(destination.path)
+          throw error
+        }
+        return
+      }
+
+      let validator = ProgressReportingArtifactDownloader.readSanitizedPartialValidator(
+        from: source)
+      let target = Darwin.open(
+        destination.path,
+        O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+        S_IRUSR | S_IWUSR
+      )
+      guard target >= 0 else {
+        throw EngineHandoffImportError.unsafeFile(role)
+      }
+      var targetOpen = true
+      defer {
+        if targetOpen {
+          Darwin.close(target)
+        }
+      }
+
+      let sourceHandle = FileHandle(fileDescriptor: source, closeOnDealloc: false)
+      let targetHandle = FileHandle(fileDescriptor: target, closeOnDealloc: false)
+      var size: UInt64 = 0
+      while let chunk = try readArtifactChunk(role, sourceHandle, 1_048_576),
+        !chunk.isEmpty
+      {
+        let (updatedSize, overflow) = size.addingReportingOverflow(UInt64(chunk.count))
+        guard !overflow, updatedSize < expectedSizeBytes else {
+          throw EngineHandoffImportError.sizeMismatch(role)
+        }
+        try targetHandle.write(contentsOf: chunk)
+        size = updatedSize
+      }
+      guard size > 0, size < expectedSizeBytes else {
+        throw EngineHandoffImportError.sizeMismatch(role)
+      }
+      ProgressReportingArtifactDownloader.setPartialValidator(validator ?? "-", on: target)
+      try targetHandle.synchronize()
+      try targetHandle.close()
+      targetOpen = false
+    }
+
+    private func sanitizeClonedPartial(
+      expectedSizeBytes: UInt64, role: String, at url: URL
+    ) throws {
+      let probeFD = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard probeFD >= 0 else { throw EngineHandoffImportError.unsafeFile(role) }
+      var probeStatus = stat()
+      guard fchflags(probeFD, 0) == 0,
+        fchmod(probeFD, S_IRUSR | S_IWUSR) == 0,
+        fstat(probeFD, &probeStatus) == 0,
+        (probeStatus.st_mode & S_IFMT) == S_IFREG,
+        probeStatus.st_uid == geteuid(),
+        probeStatus.st_nlink == 1
+      else {
+        Darwin.close(probeFD)
+        throw EngineHandoffImportError.unsafeFile(role)
+      }
+      Darwin.close(probeFD)
+
+      let rwFD = Darwin.open(url.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard rwFD >= 0 else { throw EngineHandoffImportError.unsafeFile(role) }
+      defer { Darwin.close(rwFD) }
+      var status = stat()
+      guard fstat(rwFD, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_dev == probeStatus.st_dev,
+        status.st_ino == probeStatus.st_ino,
+        status.st_uid == geteuid(),
+        status.st_nlink == 1,
+        (status.st_mode & 0o777) == (S_IRUSR | S_IWUSR)
+      else {
+        throw EngineHandoffImportError.unsafeFile(role)
+      }
+      guard status.st_size > 0, UInt64(status.st_size) < expectedSizeBytes else {
+        throw EngineHandoffImportError.sizeMismatch(role)
+      }
+      let validator = ProgressReportingArtifactDownloader.readSanitizedPartialValidator(from: rwFD)
+      Self.stripExtendedAttributes(on: rwFD)
+      ProgressReportingArtifactDownloader.setPartialValidator(validator ?? "-", on: rwFD)
+    }
+
+    private static func stripExtendedAttributes(on fd: Int32) {
+      let length = flistxattr(fd, nil, 0, 0)
+      guard length > 0 else { return }
+      var buffer = [CChar](repeating: 0, count: length + 1)
+      let written = flistxattr(fd, &buffer, length, 0)
+      guard written > 0 else { return }
+      buffer[written] = 0
+      buffer.withUnsafeBufferPointer { pointer in
+        guard let base = pointer.baseAddress else { return }
+        var start = 0
+        while start < written {
+          var end = start
+          while end < written && base[end] != 0 {
+            end += 1
+          }
+          if end > start {
+            _ = fremovexattr(fd, base.advanced(by: start), 0)
+          }
+          start = end + 1
+        }
       }
     }
 
@@ -795,10 +965,17 @@
           }
         }
         if let rawSource = object["payload_source"] {
-          guard let source = rawSource as? [String: Any],
-            Set(source.keys) == ["source_url", "parts", "staged_parts"],
+          guard let source = rawSource as? [String: Any] else {
+            throw EngineHandoffImportError.invalidManifest
+          }
+          var allowedSourceKeys: Set<String> = ["source_url", "parts", "staged_parts"]
+          if source["staged_partials"] != nil {
+            allowedSourceKeys.insert("staged_partials")
+          }
+          guard Set(source.keys) == allowedSourceKeys,
             let rawParts = source["parts"] as? [[String: Any]],
-            source["staged_parts"] is [String]
+            source["staged_parts"] is [String],
+            source["staged_partials"] == nil || source["staged_partials"] is [String]
           else {
             throw EngineHandoffImportError.invalidManifest
           }
@@ -1134,10 +1311,36 @@
         }
       }
       let partNames = Set(parts.map(\.fileName))
-      guard Set(source.stagedParts).count == source.stagedParts.count,
-        Set(source.stagedParts).isSubset(of: partNames)
+      let stagedPartSet = Set(source.stagedParts)
+      guard stagedPartSet.count == source.stagedParts.count,
+        stagedPartSet.isSubset(of: partNames)
       else {
         throw EngineHandoffImportError.invalidManifest
+      }
+      if let stagedPartials = source.stagedPartials {
+        let allowedPartialNames: Set<String>
+        if parts.isEmpty {
+          let resumeName = VerifiedArtifactStager.resumeDataName(for: payload.fileName)
+          allowedPartialNames =
+            PinnedInstallerArtifact.isSafeFileName(resumeName) && resumeName != payload.fileName
+            ? [resumeName] : []
+        } else {
+          allowedPartialNames = Set(
+            parts.compactMap { part -> String? in
+              guard !stagedPartSet.contains(part.fileName) else { return nil }
+              let resumeName = VerifiedArtifactStager.resumeDataName(for: part.fileName)
+              guard PinnedInstallerArtifact.isSafeFileName(resumeName),
+                !partNames.contains(resumeName),
+                resumeName != payload.fileName
+              else { return nil }
+              return resumeName
+            })
+        }
+        guard Set(stagedPartials).count == stagedPartials.count,
+          Set(stagedPartials).isSubset(of: allowedPartialNames)
+        else {
+          throw EngineHandoffImportError.invalidManifest
+        }
       }
       do {
         return try PinnedInstallerArtifact(
@@ -1175,11 +1378,13 @@
     let sourceURL: String
     let parts: [ImportedPayloadPart]
     let stagedParts: [String]
+    let stagedPartials: [String]?
 
     enum CodingKeys: String, CodingKey {
       case sourceURL = "source_url"
       case parts
       case stagedParts = "staged_parts"
+      case stagedPartials = "staged_partials"
     }
   }
 
