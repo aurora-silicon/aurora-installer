@@ -86,9 +86,10 @@
     }
 
     func testADeveloperStage1TravelsAsAPrivateArtifactNamedInTheManifest() async throws {
-      let fixture = try makeFixture()
-      defer { try? FileManager.default.removeItem(at: fixture.root) }
       let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      let fixture = try makeFixture(
+        developerInputs: DeveloperInputsBinding(customStage1Digest: digest(object)))
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
       let source = fixture.root.appendingPathComponent("my-stage1.macho")
       try object.write(to: source)
       let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
@@ -120,6 +121,44 @@
           "digest": SHA256Digest.prefixedHex(SHA256.hash(data: object)),
           "size_bytes": object.count,
         ])
+    }
+
+    func testDeveloperInputsOtherThanTheApprovedOnesStopBeforeSubmission() async throws {
+      let object = NativeMachOStage1Tests.object(wrapping: NativeMachOStage1Tests.customRaw())
+      let approvals: [DeveloperInputsBinding] = [
+        // No developer input was approved; another Stage 1 was.
+        DeveloperInputsBinding(),
+        DeveloperInputsBinding(customStage1Digest: digest(Data("another stage 1".utf8))),
+      ]
+      for approved in approvals {
+        let fixture = try makeFixture(developerInputs: approved)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let source = fixture.root.appendingPathComponent("my-stage1.macho")
+        try object.write(to: source)
+        let submitter = RecordingHandoffSubmitter(transcript: fixture.executionTranscript)
+        await assertThrows(
+          try await ClosedEngineProcessAdapter().execute(
+            fixture.request,
+            approval: fixture.approval,
+            authorization: GrantedEngineAuthorization(),
+            process: ClosedEngineHandoffProcess(
+              assets: fixture.assets,
+              handoffDirectory: fixture.handoffDirectory,
+              submitter: submitter,
+              authorization: try machineOwnerAuthorization(),
+              restoreImage: fixture.restoreImage,
+              recoveryTemplate: nil,
+              developerStage1URL: source
+            )
+          )
+        ) {
+          XCTAssertEqual(
+            ($0 as? InstallerPreSubmissionFailure)?.underlying as? ClosedEngineHandoffError,
+            .assetBindingMismatch)
+        }
+        let submissionCount = await submitter.submissionCount
+        XCTAssertEqual(submissionCount, 0)
+      }
     }
 
     func testADeveloperStage1ThatIsNotAStage1ObjectStopsBeforeSubmission() async throws {
@@ -355,7 +394,8 @@
       corruptPayload: Bool = false,
       symlinkPayload: Bool = false,
       replace: Bool = false,
-      reinstall: Bool = false
+      reinstall: Bool = false,
+      developerInputs: DeveloperInputsBinding = DeveloperInputsBinding()
     ) throws -> HandoffFixture {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "aurora-handoff-tests-\(UUID().uuidString.lowercased())",
@@ -452,7 +492,8 @@
         catalogPayload: catalog,
         catalogSignature: signature,
         trustRoot: trustRoot,
-        validationTime: now
+        validationTime: now,
+        developerInputs: developerInputs
       )
       let identity = try ClosedEngineProcessAdapter().candidateIdentity(
         for: request

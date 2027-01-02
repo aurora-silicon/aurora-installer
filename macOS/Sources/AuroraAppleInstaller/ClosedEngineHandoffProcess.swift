@@ -12,6 +12,9 @@
     public let metadataURL: URL
     public let payloadURL: URL
     public let restoreImageURL: URL
+    /// The binding digest of the plan this package was written for. It
+    /// travels to the helper beside the package, never from its files.
+    public let bindingDigest: String
   }
 
   public protocol EngineHandoffSubmitting: Sendable {
@@ -20,6 +23,21 @@
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation
     ) async throws -> Data
+  }
+
+  extension DeveloperInputsBinding {
+    /// The inputs as the request and the manifest carry them. The app and the
+    /// helper both build theirs here.
+    init(
+      installMode: DeveloperInstallMode?, stubName: String?, stubOverride: StubOverrideChoice?,
+      customStage1Digest: String?, customStage2Digest: String?
+    ) {
+      self.init(
+        installMode: installMode?.rawValue, stubName: stubName,
+        stubVersion: stubOverride?.version, stubBuild: stubOverride?.build,
+        stubSourceURL: stubOverride?.sourceURL,
+        customStage1Digest: customStage1Digest, customStage2Digest: customStage2Digest)
+    }
   }
 
   public enum ClosedEngineHandoffError: Error, Equatable, Sendable {
@@ -259,12 +277,22 @@
       let requestURL = pending.appendingPathComponent("request.json")
       let identityURL = pending.appendingPathComponent("identity.json")
       let manifestURL = pending.appendingPathComponent("manifest.json")
-      try writePrivateJSON(
-        EngineExecutionRequest(
-          invocation: invocation, stubOverride: stubOverride,
-          developerInstallMode: developerInstallMode, developerStubName: developerStubName),
-        to: requestURL
-      )
+      let request = EngineExecutionRequest(
+        invocation: invocation, stubOverride: stubOverride,
+        developerInstallMode: developerInstallMode, developerStubName: developerStubName)
+      // The package must carry what was approved: a developer file that
+      // changed since the plan was made stops here, before the helper.
+      guard
+        invocation.candidateIdentity.developerInputs
+          == DeveloperInputsBinding(
+            installMode: request.developerInstallMode, stubName: request.developerStubName,
+            stubOverride: request.stubOverride,
+            customStage1Digest: customStage1Artifact?.digest,
+            customStage2Digest: customStage2Artifact?.digest)
+      else {
+        throw ClosedEngineHandoffError.assetBindingMismatch
+      }
+      try writePrivateJSON(request, to: requestURL)
       try writePrivateJSON(
         EngineExecutionIdentity(invocation: invocation),
         to: identityURL
@@ -296,7 +324,8 @@
         payloadURL: package.appendingPathComponent(
           assets.payload.artifact.fileName
         ),
-        restoreImageURL: package.appendingPathComponent(RestoreImageHelper.fileName)
+        restoreImageURL: package.appendingPathComponent(RestoreImageHelper.fileName),
+        bindingDigest: invocation.candidateIdentity.bindingDigest
       )
     }
 

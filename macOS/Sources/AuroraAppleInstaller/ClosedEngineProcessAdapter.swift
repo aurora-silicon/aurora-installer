@@ -10,6 +10,8 @@ public struct ClosedEngineCandidateRequest: Sendable {
   /// The build's own floor for the catalog's channel; see
   /// `InstallerReleaseConfiguration.minimumCatalogSequence`.
   public let minimumCatalogSequence: UInt64?
+  /// The developer inputs the handoff will carry; the approval covers them.
+  public let developerInputs: DeveloperInputsBinding
 
   public init(
     planningTranscript: Data,
@@ -18,8 +20,10 @@ public struct ClosedEngineCandidateRequest: Sendable {
     trustRoot: AppOwnedTrustRoot,
     validationTime: Date,
     previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
-    minimumCatalogSequence: UInt64? = nil
+    minimumCatalogSequence: UInt64? = nil,
+    developerInputs: DeveloperInputsBinding = DeveloperInputsBinding()
   ) {
+    self.developerInputs = developerInputs
     self.planningTranscript = planningTranscript
     self.catalogPayload = catalogPayload
     self.catalogSignature = catalogSignature
@@ -167,7 +171,8 @@ public struct ClosedEngineProcessAdapter: Sendable {
     let candidateIdentity = CandidateBoundPlanIdentity(
       plan: plan,
       catalogIdentity: catalog.acceptedIdentity,
-      trustRootFingerprint: request.trustRoot.fingerprint
+      trustRootFingerprint: request.trustRoot.fingerprint,
+      developerInputs: request.developerInputs
     )
     return ClosedEngineInvocation(
       candidateIdentity: candidateIdentity,
