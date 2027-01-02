@@ -29,15 +29,19 @@
         sensor        (--records DIR | --calibration FILE --seal FILE --trust FILE) --out FILE
         vendorfw      --unit UNIT.json --base-cpio OLD.cpio --base-manifest OLD.txt
                       --machine MACHINE --board BOARD --stub-url URL --work DIR --out DIR
-        bootables     [--catalog URL|FILE] [--catalog-sha256 HEX] [--arch arm64]
+        bootables     [--catalog URL|FILE --catalog-sha256 HEX] [--arch arm64]
                       [--apple-silicon <0|1>]
                       [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
-                      [--image-ref REF] [--out FILE] [--prepare DIR]
-                      [--disk-image FILE] [--native-payload DIR]
+                      [--image-ref REF] [--out FILE]
+                      [--allow-unverified-image <0|1>] [--selinux <enforcing|disabled>]
+                      [--prepare DIR] [--disk-image FILE]
+                      [--stage1-qualification FILE] [--native-payload DIR]
                       or: bootables --oci-uri REF --plan 1 [--support <aurora|asahi>]
                           [--filesystem <ext4|btrfs>] [--backend <composefs|ostree>]
-                          [--allow-unpinned-oci <0|1>] [--prepare DIR]
-                          [--disk-image FILE] [--native-payload DIR] [--out FILE]
+                          [--allow-unpinned-oci <0|1>] [--allow-unverified-image <0|1>]
+                          [--selinux <enforcing|disabled>] [--prepare DIR]
+                          [--disk-image FILE] [--native-payload DIR]
+                          [--stage1-qualification FILE] [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {

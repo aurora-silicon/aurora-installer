@@ -97,12 +97,27 @@
       }
     }
 
+    public static let usageText = """
+      usage: AuroraInstallerCLI bootables [options]
+
+      Remote catalogs require --catalog-sha256 HEX. Image preparation
+      (--prepare/--disk-image/--native-payload) requires --allow-unverified-image 1
+      because cosign image signature verification is not implemented.
+      --native-payload also requires --stage1-qualification FILE bound to the
+      exact Stage 1 binary digests. --selinux defaults to enforcing; pass
+      --selinux disabled explicitly for unlabeled images.
+      """
+
     public static func run(arguments args: [String]) async throws -> Data {
+      if args.isEmpty || args.first == "--help" || args.first == "-h" {
+        return Data((usageText + "\n").utf8)
+      }
       let options = try parseOptions(
         args,
         allowed: [
           "catalog", "catalog-sha256", "arch", "apple-silicon", "id", "plan", "filesystem",
-          "image-ref", "oci-uri", "support", "backend", "allow-unpinned-oci", "prepare",
+          "image-ref", "oci-uri", "support", "backend", "allow-unpinned-oci",
+          "allow-unverified-image", "stage1-qualification", "selinux", "prepare",
           "disk-image", "native-payload", "out",
         ]
       )
@@ -133,13 +148,37 @@
       let prepareDirOption = try nonEmptyOption(options, "prepare")
       let diskImagePath = try nonEmptyOption(options, "disk-image")
       let nativePayloadPath = try nonEmptyOption(options, "native-payload")
-      let prepareDir =
-        prepareDirOption
-        ?? diskImagePath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
-        ?? nativePayloadPath.map { URL(fileURLWithPath: $0).path }
+      let qualificationPath = try nonEmptyOption(options, "stage1-qualification")
+      if (diskImagePath != nil || nativePayloadPath != nil) && prepareDirOption == nil {
+        throw UsageError("--disk-image and --native-payload require an explicit --prepare DIR")
+      }
+      let prepareDir = prepareDirOption
       _ = try nonEmptyOption(options, "filesystem")
       _ = try nonEmptyOption(options, "backend")
       let allowUnpinned = try boolOption(options, "allow-unpinned-oci", default: false)
+      let allowUnverifiedImage = try boolOption(options, "allow-unverified-image", default: false)
+      let selinuxMode: BootcSELinuxMode
+      if let value = try nonEmptyOption(options, "selinux") {
+        guard let parsed = BootcSELinuxMode(rawValue: value.lowercased()) else {
+          throw UsageError("--selinux expects enforcing or disabled")
+        }
+        selinuxMode = parsed
+      } else {
+        selinuxMode = .enforcing
+      }
+      if nativePayloadPath != nil && qualificationPath == nil {
+        throw UsageError(
+          "--native-payload requires --stage1-qualification FILE binding board enrollment to the exact Stage 1 digests"
+        )
+      }
+      if nativePayloadPath == nil && qualificationPath != nil {
+        throw UsageError("--stage1-qualification requires --native-payload")
+      }
+      if prepareDir != nil && !allowUnverifiedImage {
+        throw UsageError(
+          "--prepare/--disk-image/--native-payload require --allow-unverified-image 1: image cosign signature verification is not implemented, only pinned catalog + OCI digest integrity"
+        )
+      }
       let selectedSupport: AppleSiliconSupport?
       if let supportValue = try nonEmptyOption(options, "support") {
         switch supportValue.lowercased() {
@@ -167,19 +206,20 @@
         {
           throw UsageError("--support, --backend and --allow-unpinned-oci require --oci-uri")
         }
-        if ociURI != nil && catalogSource != nil {
-          throw UsageError("--catalog cannot be combined with --oci-uri")
+        if ociURI != nil && (catalogSource != nil || catalogDigest != nil) {
+          throw UsageError("--catalog and --catalog-sha256 cannot be combined with --oci-uri")
         }
         if ociURI != nil && options["allow-unpinned-oci"] != nil && !allowUnpinned {
           // boolean false is still valid but only allowed alongside --oci-uri
         }
       } else if options["filesystem"] != nil || imageRef != nil
         || ociURI != nil || selectedSupport != nil || options["backend"] != nil
-        || options["allow-unpinned-oci"] != nil || prepareDirOption != nil
-        || diskImagePath != nil || nativePayloadPath != nil
+        || options["allow-unpinned-oci"] != nil || options["allow-unverified-image"] != nil
+        || options["stage1-qualification"] != nil || options["selinux"] != nil
+        || prepareDirOption != nil || diskImagePath != nil || nativePayloadPath != nil
       {
         throw UsageError(
-          "--filesystem, --image-ref, --oci-uri, --support, --backend, --allow-unpinned-oci, --prepare, --disk-image and --native-payload require --plan 1"
+          "--filesystem, --image-ref, --oci-uri, --support, --backend, --allow-unpinned-oci, --allow-unverified-image, --stage1-qualification, --selinux, --prepare, --disk-image and --native-payload require --plan 1"
         )
       }
       if hasCatalogID && (options["arch"] != nil || options["apple-silicon"] != nil) {
@@ -202,7 +242,9 @@
           try await prepareBootcImages(
             plan: plan, directory: URL(fileURLWithPath: prepareDir),
             diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) },
-            nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) })
+            nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) },
+            qualificationURL: qualificationPath.map { URL(fileURLWithPath: $0) },
+            selinuxMode: selinuxMode)
         }
         let outputData = try encoder.encode(plan) + Data("\n".utf8)
         if let outPath {
@@ -249,7 +291,9 @@
             try await prepareBootcImages(
               plan: plan, directory: URL(fileURLWithPath: prepareDir),
               diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) },
-              nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) })
+              nativePayloadURL: nativePayloadPath.map { URL(fileURLWithPath: $0) },
+              qualificationURL: qualificationPath.map { URL(fileURLWithPath: $0) },
+              selinuxMode: selinuxMode)
           }
           outputData = try encoder.encode(plan) + Data("\n".utf8)
         } else {
@@ -270,17 +314,25 @@
 
     static func prepareBootcImages(
       plan: BootcInstallPlan, directory: URL, diskImageURL: URL? = nil,
-      nativePayloadURL: URL? = nil
+      nativePayloadURL: URL? = nil, qualificationURL: URL? = nil,
+      selinuxMode: BootcSELinuxMode = .enforcing
     ) async throws {
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      var fetchReference = plan.targetImageRef
+      if let digest = plan.targetDigest, let parsed = BootcImageReference(fetchReference),
+        parsed.digest == nil
+      {
+        fetchReference += "@" + digest
+      }
       let client = BootcOCIClient(verifyDigests: true)
       let rootfs = try await client.fetchRootfs(
-        reference: plan.targetImageRef,
+        reference: fetchReference,
+        expectedDigest: plan.targetDigest,
         workingDirectory: directory)
       defer { rootfs.cleanup() }
       let builder = BootcImageBuilder()
       let images = try builder.prepare(
-        plan: plan, rootfs: rootfs, outputDirectory: directory,
+        plan: plan, rootfs: rootfs, outputDirectory: directory, selinuxMode: selinuxMode,
         log: { message in FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8)) })
       let espDirectory = directory.appendingPathComponent("esp", isDirectory: true)
       for (name, data) in images.espFiles {
@@ -309,17 +361,30 @@
         let log: @Sendable (String) -> Void = { message in
           FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8))
         }
+        guard let qualificationURL else {
+          throw ExecutionError("--native-payload requires --stage1-qualification FILE")
+        }
+        let qualificationData = try readBoundedRegularFile(
+          path: qualificationURL.path, maximum: 1 << 20)
+        let qualification: BootcStage1Qualification
+        do {
+          qualification = try JSONDecoder().decode(
+            BootcStage1Qualification.self, from: qualificationData)
+        } catch {
+          throw ExecutionError("invalid --stage1-qualification file")
+        }
         let payload = try BootcNativePayloadBuilder().build(
           plan: plan, images: images, outputDirectory: nativePayloadURL,
-          qualifiedMachines: try nativeQualifiedMachines(), log: log)
+          qualification: try BootcStage1Qualification(
+            schemaVersion: qualification.schemaVersion,
+            stage1Sha256: qualification.stage1Sha256,
+            machoBootSha256: qualification.machoBootSha256,
+            qualifiedMachines: qualification.qualifiedMachines), log: log)
         let payloadData = try encoder.encode(payload)
         try payloadData.write(
           to: directory.appendingPathComponent("native-payload.json"), options: .atomic)
       }
     }
 
-    static func nativeQualifiedMachines() throws -> [String: [String]] {
-      try NativeBootcQualification.qualifiedMachines()
-    }
   }
 #endif

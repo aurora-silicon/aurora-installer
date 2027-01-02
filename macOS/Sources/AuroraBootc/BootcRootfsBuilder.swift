@@ -6,6 +6,15 @@ import Foundation
   import Glibc
 #endif
 
+/// Kernel SELinux mode for the generated boot entry. Container layers normally
+/// carry no `security.selinux` xattrs; booting them with SELinux enforcing
+/// breaks early userspace, so disabling it is an explicit operator choice and
+/// never silent.
+public enum BootcSELinuxMode: String, Sendable, Equatable {
+  case enforcing
+  case disabled
+}
+
 public struct BootcPreparedImages: Codable, Sendable {
   public let rootImageURL: URL
   public let bootImageURL: URL
@@ -44,6 +53,7 @@ public final class BootcImageBuilder {
     rootfs: BootcExtractedRootfs,
     outputDirectory: URL,
     additionalRootFreeBytes: UInt64 = 512 << 20,
+    selinuxMode: BootcSELinuxMode = .enforcing,
     log: @Sendable (String) -> Void = { _ in }
   ) throws -> BootcPreparedImages {
     guard plan.rootFilesystem == "ext4" else {
@@ -55,6 +65,10 @@ public final class BootcImageBuilder {
       throw BootcImageBuildError.missingFile("/usr/lib/modules/<kver>/vmlinuz + initramfs.img")
     }
     let kernelVersion = kernel.version
+    guard Self.isValidKernelVersion(kernelVersion) else {
+      throw BootcImageBuildError.invalidImage(
+        "kernel version contains unsafe characters: \(kernelVersion)")
+    }
     log("kernel \(kernelVersion)")
     let dtbDir = lookupPath(root, ["usr", "lib", "modules", kernelVersion, "dtb", "apple"])
     let dtbNodes = dtbDir?.children.keys.sorted() ?? []
@@ -98,11 +112,19 @@ public final class BootcImageBuilder {
     for path in [["etc", "aura.conf"], ["etc", "m1n1.conf"]] {
       if let config = lookupPath(root, path) {
         let data = try readNodeData(config)
+        guard data.count <= 65_536 else {
+          throw BootcImageBuildError.invalidImage("Stage 2 config is too large")
+        }
         for line in data.split(separator: 10) {
           let text = String(decoding: line, as: UTF8.self)
+          if text.isEmpty || text.hasPrefix("#") { continue }
+          guard Self.isSafeStage2ConfigLine(text) else {
+            throw BootcImageBuildError.invalidImage(
+              "Stage 2 config contains an unsafe line: \(text.prefix(80))")
+          }
           let key = text.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
           if key.hasPrefix("chosen.") || key == "display" || key == "mitigations" {
-            stage2.append(line)
+            stage2.append(Data(text.utf8))
             stage2.append(10)
           }
         }
@@ -179,12 +201,16 @@ public final class BootcImageBuilder {
     let entries = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
     loaderDir.setChild("entries", entries)
     bootRoot.setChild("loader", loaderDir)
-    // Container image layers do not carry SELinux xattrs; booting such an
-    // unlabeled tree with SELinux enforcing stops systemd before it can run.
-    // Images that do carry labels keep enforcing mode.
+    // Container image layers often carry no SELinux xattrs. Never disable
+    // SELinux silently: require explicit operator opt-in for an unlabeled tree.
     let hasSELinuxLabels = rootHasSELinuxLabels(root)
     if !hasSELinuxLabels {
-      log("rootfs has no SELinux labels; booting with selinux=0")
+      guard selinuxMode == .disabled else {
+        throw BootcImageBuildError.invalidImage(
+          "rootfs has no security.selinux labels; refusing to silently disable SELinux (pass --selinux disabled to opt in)"
+        )
+      }
+      log("rootfs has no SELinux labels; selinux=0 explicitly requested by operator")
     }
     let rootCmdline =
       "root=UUID=\(rootUUIDString) rw rootfstype=ext4 rootwait"
@@ -384,6 +410,36 @@ public final class BootcImageBuilder {
     return false
   }
 
+  private static func isValidKernelVersion(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128, value != ".", value != ".." else { return false }
+    return value.allSatisfy { ch in
+      (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")
+        || ch == "." || ch == "_" || ch == "+" || ch == "-"
+    }
+  }
+
+  private static func isSafeStage2ConfigLine(_ line: String) -> Bool {
+    guard !line.isEmpty, line.utf8.count <= 256,
+      !line.contains(where: {
+        $0.isNewline || $0.asciiValue.map({ $0 < 0x20 || $0 == 0x7F }) == true
+      })
+    else { return false }
+    let chars = Array(line)
+    guard let equals = chars.firstIndex(of: "="), equals > 0, equals < chars.count - 1 else {
+      return false
+    }
+    let key = String(chars[..<equals])
+    let value = String(chars[(equals + 1)...])
+    let keyAllowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-".utf8)
+    guard key.utf8.allSatisfy({ keyAllowed.contains($0) }) else { return false }
+    guard key.hasPrefix("chosen.") || key == "display" || key == "mitigations" else {
+      return false
+    }
+    let valueAllowed = Set(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._=,:+-/".utf8)
+    return value.utf8.allSatisfy({ valueAllowed.contains($0) })
+  }
+
   private func readNodeData(_ node: Ext4Node) throws -> Data {
     if let inline = node.inlineData { return inline }
     guard let source = node.source else { return Data() }
@@ -419,7 +475,7 @@ public final class BootcImageBuilder {
     process.arguments = ["-n", "-c", inputURL.path]
     let pipe = Pipe()
     process.standardOutput = pipe
-    process.standardError = Pipe()
+    process.standardError = FileHandle.nullDevice
     try process.run()
     let output = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()

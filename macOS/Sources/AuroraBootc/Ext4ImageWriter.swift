@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
 /// A file payload for an ext4 image. Large payloads can live in a shared blob
 /// file and be referenced by offset and length.
 public struct Ext4FileSource: Equatable, Sendable {
@@ -85,6 +91,7 @@ public enum Ext4ImageError: Error, CustomStringConvertible, Equatable, Sendable 
   case xattrTooLarge(String)
   case fileTooLarge(String)
   case writeFailed
+  case noSpace
 
   public var description: String {
     switch self {
@@ -93,6 +100,7 @@ public enum Ext4ImageError: Error, CustomStringConvertible, Equatable, Sendable 
     case .xattrTooLarge(let name): return "ext4 xattrs too large for \(name)"
     case .fileTooLarge(let name): return "ext4 file too large: \(name)"
     case .writeFailed: return "ext4 image write failed"
+    case .noSpace: return "ext4 image ran out of free blocks"
     }
   }
 }
@@ -111,6 +119,9 @@ public final class Ext4ImageWriter {
   public let uuid: UUID
   public let volumeName: String
   public let timestamp: UInt32
+  /// Maximum blocks per allocated extent run. Production keeps contiguous
+  /// runs up to 32768 blocks; tests lower it to exercise depth-1 extent trees.
+  var maxExtentRunLength: UInt64 = 32768
 
   private var file: FileHandle!
   private var totalGroups = 0
@@ -144,18 +155,30 @@ public final class Ext4ImageWriter {
   public func write(_ root: Ext4Node, to url: URL, additionalFreeBytes: UInt64 = 64 << 20) throws {
     try prepareTree(root)
     try layoutFilesystem(additionalFreeBytes: additionalFreeBytes)
-    _ = FileManager.default.createFile(atPath: url.path, contents: nil)
-    guard let handle = try? FileHandle(forWritingTo: url) else {
-      throw Ext4ImageError.writeFailed
-    }
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let temporaryURL = directory.appendingPathComponent(
+      ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { throw Ext4ImageError.writeFailed }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     file = handle
-    defer { try? handle.close() }
-    try allocateAndWriteData()
-    try writeSuperblockAndDescriptors()
-    try writeBitmaps()
-    try writeInodes()
-    try writeXattrs()
-    try handle.truncate(atOffset: UInt64(totalBlocks) * UInt64(Ext4ImageWriter.blockSize))
+    do {
+      try allocateAndWriteData()
+      try writeSuperblockAndDescriptors()
+      try writeBitmaps()
+      try writeInodes()
+      try writeXattrs()
+      try handle.truncate(atOffset: UInt64(totalBlocks) * UInt64(Ext4ImageWriter.blockSize))
+      try handle.close()
+      guard rename(temporaryURL.path, url.path) == 0 else {
+        throw Ext4ImageError.writeFailed
+      }
+    } catch {
+      try? handle.close()
+      try? FileManager.default.removeItem(at: temporaryURL)
+      throw error
+    }
   }
 
   // MARK: - Tree preparation
@@ -233,7 +256,7 @@ public final class Ext4ImageWriter {
           / UInt64(Ext4ImageWriter.blockSize)
       }
       if !node.xattrs.isEmpty { dataBlocks += 1 }
-      if blocks > 4 * 32768 { dataBlocks += 4 }
+      if blocks > 4 { dataBlocks += (blocks / 340) + 1 }
     }
     let extraBlocks =
       (additionalFreeBytes + UInt64(Ext4ImageWriter.blockSize) - 1)
@@ -344,9 +367,10 @@ public final class Ext4ImageWriter {
 
   /// Allocates `count` contiguous blocks if possible, splitting only at group
   /// boundaries. Returns persistent extents in allocation order.
-  private func allocateBlocks(_ count: UInt64) -> [(
+  private func allocateBlocks(_ count: UInt64) throws -> [(
     logical: UInt32, length: UInt32, physical: UInt32
   )] {
+    if count == 0 { return [] }
     var remaining = count
     var extents: [(logical: UInt32, length: UInt32, physical: UInt32)] = []
     var logical: UInt32 = 0
@@ -376,7 +400,7 @@ public final class Ext4ImageWriter {
         }
         continue
       }
-      let take = min(remaining, runLength, 32768)
+      let take = min(min(remaining, runLength), maxExtentRunLength)
       let length = UInt32(take)
       for i in 0..<Int(take) {
         let b = Int(cursor) + i
@@ -391,6 +415,7 @@ public final class Ext4ImageWriter {
       cursor = cursor &+ length
     }
     nextDataBlock = cursor
+    if remaining != 0 { throw Ext4ImageError.noSpace }
     return extents
   }
 
@@ -509,7 +534,7 @@ public final class Ext4ImageWriter {
       guard ino != 0 else { continue }
       if node.kind == .directory {
         let blocks = try buildDirectoryBlocks(node)
-        let extents = allocateBlocks(UInt64(blocks.count))
+        let extents = try allocateBlocks(UInt64(blocks.count))
         guard !extents.isEmpty || blocks.isEmpty else { throw Ext4ImageError.writeFailed }
         var blockIndex = 0
         var data = Data()
@@ -528,11 +553,12 @@ public final class Ext4ImageWriter {
         inode.size = byteSize
         inode.extents = extents.map { ($0.logical, $0.length, $0.physical) }
         inode.dataBlockCount = UInt64(blocks.count)
+        try buildExtentTreeIfNeeded(&inode)
         inode.links = directoryLinkCount(node)
         inodeBlocks[ino] = inode
         _ = blockIndex
       } else if node.kind == .regular {
-        let extents = allocateBlocks(
+        let extents = try allocateBlocks(
           (node.dataLength + UInt64(Ext4ImageWriter.blockSize) - 1)
             / UInt64(Ext4ImageWriter.blockSize))
         if let source = node.source {
@@ -544,6 +570,7 @@ public final class Ext4ImageWriter {
         inode.size = node.dataLength
         inode.extents = extents.map { ($0.logical, $0.length, $0.physical) }
         inode.dataBlockCount = extents.reduce(UInt64(0)) { $0 + UInt64($1.length) }
+        try buildExtentTreeIfNeeded(&inode)
         inode.links = linkCounts[ObjectIdentifier(node)] ?? 1
         inodeBlocks[ino] = inode
       } else if node.kind == .symlink {
@@ -561,12 +588,13 @@ public final class Ext4ImageWriter {
           inodeBlocks[ino] = inode
         } else {
           let blocks = (target.count + Ext4ImageWriter.blockSize - 1) / Ext4ImageWriter.blockSize
-          let extents = allocateBlocks(UInt64(blocks))
+          let extents = try allocateBlocks(UInt64(blocks))
           try writeInlineData(target, extents: extents)
           var inode = makeExtentInodeBase(ino: ino, node: node)
           inode.size = UInt64(target.count)
           inode.extents = extents.map { ($0.logical, $0.length, $0.physical) }
           inode.dataBlockCount = extents.reduce(UInt64(0)) { $0 + UInt64($1.length) }
+          try buildExtentTreeIfNeeded(&inode)
           inode.links = linkCounts[ObjectIdentifier(node)] ?? 1
           inodeBlocks[ino] = inode
         }
@@ -589,7 +617,7 @@ public final class Ext4ImageWriter {
       }
       // Allocate xattr block if needed.
       if !node.xattrs.isEmpty {
-        let block = allocateBlocks(1)
+        let block = try allocateBlocks(1)
         guard let b = block.first else { throw Ext4ImageError.writeFailed }
         let bytes = try buildXattrBlock(node)
         try writeData(bytes, at: UInt64(b.physical) * UInt64(Ext4ImageWriter.blockSize))
@@ -615,12 +643,50 @@ public final class Ext4ImageWriter {
     var size: UInt64 = 0
     var links: UInt16 = 1
     var extents: [(logical: UInt32, length: UInt32, physical: UInt32)] = []
+    var extentLeaves: [(firstLogical: UInt32, physical: UInt32)] = []
     var dataBlockCount: UInt64 = 0
     var extraBlockCount: UInt64 = 0
     var xattrBlock: UInt32 = 0
     var device: UInt32 = 0
     var isDevice: Bool = false
     var fastSymlinkData: Data?
+  }
+
+  /// Builds a depth-1 extent tree when a file has more than four extents:
+  /// the inode root holds up to four index entries pointing at leaf blocks,
+  /// each leaf holding up to 340 extents. Leaf blocks are allocated and
+  /// written immediately so the inode writer only has to encode the root.
+  private func buildExtentTreeIfNeeded(_ inode: inout InodeData) throws {
+    guard inode.extents.count > 4 else { return }
+    let maxPerLeaf = (Ext4ImageWriter.blockSize - 12) / 12
+    var leaves: [(firstLogical: UInt32, physical: UInt32)] = []
+    var cursor = 0
+    while cursor < inode.extents.count {
+      let end = min(cursor + maxPerLeaf, inode.extents.count)
+      let chunk = Array(inode.extents[cursor..<end])
+      let allocation = try allocateBlocks(1)
+      guard let block = allocation.first, block.length >= 1 else {
+        throw Ext4ImageError.noSpace
+      }
+      var bytes = [UInt8](repeating: 0, count: Ext4ImageWriter.blockSize)
+      let header = makeExtentHeader(entries: UInt16(chunk.count), max: UInt16(maxPerLeaf), depth: 0)
+      for i in 0..<header.count { bytes[i] = header[i] }
+      for (index, extent) in chunk.enumerated() {
+        let offset = 12 + index * 12
+        putLE32(&bytes, offset, extent.logical)
+        putLE16(&bytes, offset + 4, UInt16(extent.length))
+        putLE16(&bytes, offset + 6, UInt16((extent.physical >> 32) & 0xFFFF))
+        putLE32(&bytes, offset + 8, extent.physical)
+      }
+      try writeData(Data(bytes), at: UInt64(block.physical) * UInt64(Ext4ImageWriter.blockSize))
+      leaves.append((firstLogical: chunk[0].logical, physical: block.physical))
+      cursor = end
+    }
+    guard leaves.count <= 4 else {
+      throw Ext4ImageError.fileTooLarge("extent tree too fragmented (more than 1360 extents)")
+    }
+    inode.extentLeaves = leaves
+    inode.dataBlockCount += UInt64(leaves.count)
   }
 
   private func makeExtentInodeBase(ino: UInt32, node: Ext4Node) -> InodeData {
@@ -763,11 +829,21 @@ public final class Ext4ImageWriter {
       let parts = key.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
       guard parts.count == 2 else { throw Ext4ImageError.xattrTooLarge(key) }
       let prefix = String(parts[0])
-      let suffix = Array(String(parts[1]).utf8)
+      var suffix = Array(String(parts[1]).utf8)
       let index: UInt8
       switch prefix {
       case "user": index = 1
-      case "system": index = 2
+      case "system":
+        switch String(parts[1]) {
+        case "posix_acl_access":
+          index = 2
+          suffix = []
+        case "posix_acl_default":
+          index = 3
+          suffix = []
+        default:
+          throw Ext4ImageError.xattrTooLarge(key)
+        }
       case "trusted": index = 4
       case "security": index = 6
       default: index = 7
@@ -878,7 +954,7 @@ public final class Ext4ImageWriter {
       for idx in 0..<Ext4ImageWriter.inodesPerGroup {
         let ino = firstIno + UInt32(idx)
         guard let inode = inodeBlocks[ino] else { continue }
-        let bytes = encodeInode(ino: ino, inode)
+        let bytes = try encodeInode(ino: ino, inode)
         let offset = idx * Ext4ImageWriter.inodeSize
         for i in 0..<bytes.count { table[offset + i] = bytes[i] }
       }
@@ -887,7 +963,7 @@ public final class Ext4ImageWriter {
     }
   }
 
-  private func encodeInode(ino: UInt32, _ inode: InodeData) -> [UInt8] {
+  private func encodeInode(ino: UInt32, _ inode: InodeData) throws -> [UInt8] {
     var b = [UInt8](repeating: 0, count: Ext4ImageWriter.inodeSize)
     putLE16(&b, 0, inode.mode)
     putLE16(&b, 2, UInt16(truncatingIfNeeded: inode.uid))
@@ -902,19 +978,15 @@ public final class Ext4ImageWriter {
     let sectors = blocks * 8
     putLE32(&b, 28, UInt32(truncatingIfNeeded: sectors & 0xFFFF_FFFF))
     if inode.isDevice {
-      // Old ext2 encoding for major/minor, stored in i_block[0]/[1].
-      let dev = inode.device
-      let minor = dev & 0xFF
-      let major = (dev >> 8) & 0xFF
-      let encoded = (major << 8) | minor
-      putLE32(&b, 40, encoded)
+      // `encodedDevice` already uses Linux new_encode_dev encoding.
+      putLE32(&b, 40, inode.device)
       putLE32(&b, 44, 0)
     } else if let fast = inode.fastSymlinkData {
       for (i, byte) in fast.enumerated() { b[40 + i] = byte }
     } else {
       putLE32(&b, 32, 0x80000)  // EXT4_EXTENTS_FL
-      var extents = inode.extents
-      if extents.count <= 4 {
+      let extents = inode.extents
+      if inode.extentLeaves.isEmpty {
         let header = makeExtentHeader(entries: UInt16(extents.count), max: 4, depth: 0)
         for i in 0..<header.count { b[40 + i] = header[i] }
         for (i, e) in extents.enumerated() {
@@ -925,13 +997,19 @@ public final class Ext4ImageWriter {
           putLE32(&b, off + 8, e.physical)
         }
       } else {
-        // Depth 1: allocate a leaf block lazily. This rare path is handled by
-        // a second pass in writeInodes via leafExtents.
-        let header = makeExtentHeader(entries: 1, max: 4, depth: 1)
+        guard inode.extentLeaves.count <= 4 else {
+          throw Ext4ImageError.fileTooLarge("extent root has too many leaves")
+        }
+        let header = makeExtentHeader(
+          entries: UInt16(inode.extentLeaves.count), max: 4, depth: 1)
         for i in 0..<header.count { b[40 + i] = header[i] }
-        // Placeholder marker; fixed in finalizeLargeExtents.
-        largeExtentNodes[ino] = extents
-        extents.removeAll()
+        for (i, leaf) in inode.extentLeaves.enumerated() {
+          let off = 40 + 12 + i * 12
+          putLE32(&b, off, leaf.firstLogical)
+          putLE32(&b, off + 4, leaf.physical)
+          putLE16(&b, off + 8, UInt16((UInt64(leaf.physical) >> 32) & 0xFFFF))
+          putLE16(&b, off + 10, 0)
+        }
       }
     }
     putLE32(&b, 100, 0)
@@ -946,9 +1024,6 @@ public final class Ext4ImageWriter {
     putLE32(&b, 144, inode.mtime)  // crtime
     return b
   }
-
-  private var largeExtentNodes: [UInt32: [(logical: UInt32, length: UInt32, physical: UInt32)]] =
-    [:]
 
   private func makeExtentHeader(entries: UInt16, max: UInt16, depth: UInt16) -> [UInt8] {
     var h = [UInt8](repeating: 0, count: 12)

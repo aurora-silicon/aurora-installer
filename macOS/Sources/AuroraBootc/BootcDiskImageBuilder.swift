@@ -71,53 +71,74 @@ public final class BootcDiskImageBuilder {
     let totalSectors = rootEndSector + 1 + Self.alignmentSectors
     let totalBytes = totalSectors * Self.sectorBytes
 
+    for name in images.espFiles.keys where !Self.isSafeMemberName(name) {
+      throw BootcDiskImageError.invalidESP("unsafe ESP member name '\(name)'")
+    }
     log("writing disk image \(totalBytes) bytes")
-    try? FileManager.default.removeItem(at: outputURL)
     try FileManager.default.createDirectory(
       at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    guard FileManager.default.createFile(atPath: outputURL.path, contents: nil) else {
-      throw BootcDiskImageError.writeFailed("cannot create \(outputURL.path)")
+    let temporaryURL = outputURL.deletingLastPathComponent().appendingPathComponent(
+      ".\(outputURL.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else {
+      throw BootcDiskImageError.writeFailed("cannot create \(temporaryURL.path)")
     }
-    guard let handle = try? FileHandle(forWritingTo: outputURL) else {
-      throw BootcDiskImageError.writeFailed("cannot open \(outputURL.path)")
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+    do {
+      try handle.truncate(atOffset: totalBytes)
+
+      let diskGUID = UUID()
+      let partitions = [
+        GPTPartition(
+          type: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", unique: UUID(),
+          firstLBA: espOffset / Self.sectorBytes,
+          lastLBA: (espOffset + espBytes) / Self.sectorBytes - 1, name: "EFI"),
+        GPTPartition(
+          type: "0FC63DAF-8483-4772-8E79-3D69D8477DE4", unique: UUID(),
+          firstLBA: bootOffset / Self.sectorBytes,
+          lastLBA: (bootOffset + bootBytes) / Self.sectorBytes - 1, name: "Boot"),
+        GPTPartition(
+          type: "0FC63DAF-8483-4772-8E79-3D69D8477DE4", unique: UUID(),
+          firstLBA: rootStartSector, lastLBA: rootEndSector, name: "Root"),
+      ]
+      try writeGPT(
+        handle: handle, totalSectors: totalSectors, diskGUID: diskGUID, partitions: partitions)
+
+      log("writing FAT32 ESP")
+      try writeFAT32(
+        handle: handle, partitionOffset: espOffset, totalSectors: Self.defaultESPSectors,
+        serial: espSerial, files: images.espFiles)
+      log("copying boot.img")
+      try copyFile(images.bootImageURL, expected: bootSize, to: handle, at: bootOffset)
+      log("copying root.img")
+      try copyFile(images.rootImageURL, expected: rootSize, to: handle, at: rootOffset)
+      try handle.synchronize()
+      try handle.close()
+      guard rename(temporaryURL.path, outputURL.path) == 0 else {
+        throw BootcDiskImageError.writeFailed("cannot rename \(outputURL.path)")
+      }
+      return BootcDiskImage(
+        url: outputURL, bytes: totalBytes,
+        espOffsetBytes: espOffset, espBytes: espBytes,
+        bootOffsetBytes: bootOffset, bootBytes: bootBytes,
+        rootOffsetBytes: rootOffset, rootBytes: rootBytes)
+    } catch {
+      try? handle.close()
+      try? FileManager.default.removeItem(at: temporaryURL)
+      throw error
     }
-    defer { try? handle.close() }
-    try handle.truncate(atOffset: totalBytes)
-
-    let diskGUID = UUID()
-    let partitions = [
-      GPTPartition(
-        type: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", unique: UUID(),
-        firstLBA: espOffset / Self.sectorBytes,
-        lastLBA: (espOffset + espBytes) / Self.sectorBytes - 1, name: "EFI"),
-      GPTPartition(
-        type: "0FC63DAF-8483-4772-8E79-3D69D8477DE4", unique: UUID(),
-        firstLBA: bootOffset / Self.sectorBytes,
-        lastLBA: (bootOffset + bootBytes) / Self.sectorBytes - 1, name: "Boot"),
-      GPTPartition(
-        type: "0FC63DAF-8483-4772-8E79-3D69D8477DE4", unique: UUID(),
-        firstLBA: rootStartSector, lastLBA: rootEndSector, name: "Root"),
-    ]
-    try writeGPT(
-      handle: handle, totalSectors: totalSectors, diskGUID: diskGUID, partitions: partitions)
-
-    log("writing FAT32 ESP")
-    try writeFAT32(
-      handle: handle, partitionOffset: espOffset, totalSectors: Self.defaultESPSectors,
-      serial: espSerial, files: images.espFiles)
-    log("copying boot.img")
-    try copyFile(images.bootImageURL, expected: bootSize, to: handle, at: bootOffset)
-    log("copying root.img")
-    try copyFile(images.rootImageURL, expected: rootSize, to: handle, at: rootOffset)
-    try handle.synchronize()
-    return BootcDiskImage(
-      url: outputURL, bytes: totalBytes,
-      espOffsetBytes: espOffset, espBytes: espBytes,
-      bootOffsetBytes: bootOffset, bootBytes: bootBytes,
-      rootOffsetBytes: rootOffset, rootBytes: rootBytes)
   }
 
   // MARK: - Helpers
+
+  private static func isSafeMemberName(_ name: String) -> Bool {
+    guard !name.isEmpty, name.utf8.count <= 512, !name.hasPrefix("/"),
+      !name.contains("\\"), !name.utf8.contains(0)
+    else { return false }
+    return name.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+      !$0.isEmpty && $0 != "." && $0 != ".."
+    }
+  }
 
   private func imageSize(_ url: URL, name: String) throws -> UInt64 {
     guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),

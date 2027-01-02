@@ -472,6 +472,25 @@
         BootcInstallPlan.isValidCosignIdentity(
           #"^https://github\.com/tuna-os/tunaOS/\.github/workflows/[^@]+@refs/heads/main$"#,
           source: "tuna-os/tunaOS"))
+      XCTAssertFalse(
+        BootcInstallPlan.isValidCosignIdentity(
+          #"^https://github\.com/tuna-os/(aurora-demo|evil-repo)/\.github/workflows/build\.yml@refs/heads/main$"#,
+          source: "tuna-os/aurora-demo"))
+      XCTAssertFalse(
+        BootcInstallPlan.isValidCosignIdentity(
+          #"^https://github\.com/tuna-os/aurora.demo/\.github/workflows/build\.yml@refs/heads/main$"#,
+          source: "tuna-os/aurora-demo"))
+      XCTAssertFalse(
+        BootcInstallPlan.isValidCosignIdentity(
+          #"^https://github\.com/tuna-os/aurora-demo/\.github/workflows/build\.yml@refs/heads/[a-z]+$"#,
+          source: "tuna-os/aurora-demo"))
+      do {
+        _ = try await BootablesCatalog.fetch(
+          from: URL(string: "https://bootables.org/v1/catalog.json")!)
+        XCTFail("Expected catalogPinRequired")
+      } catch let error as BootablesError {
+        XCTAssertEqual(error, .catalogPinRequired)
+      }
       await assertBootablesError(
         .catalogDigestMismatch("sha256:" + String(repeating: "0", count: 64)),
         [
@@ -559,6 +578,23 @@
         "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--catalog",
         "catalog.json",
       ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1",
+        "--catalog-sha256", String(repeating: "a", count: 64),
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito@sha256:\(String(repeating: "a", count: 64))",
+        "--plan", "1", "--prepare", "/tmp/out",
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito@sha256:\(String(repeating: "a", count: 64))",
+        "--plan", "1", "--allow-unverified-image", "1", "--disk-image", "/tmp/disk.img",
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito@sha256:\(String(repeating: "a", count: 64))",
+        "--plan", "1", "--allow-unverified-image", "1", "--prepare", "/tmp/out",
+        "--native-payload", "/tmp/native",
+      ])
       await assertBootablesUsageError(["--oci-uri", "", "--plan", "1"])
       await assertBootablesUsageError(["--catalog", ""])
       await assertBootablesUsageError([
@@ -602,6 +638,7 @@
       ])
       let auroraPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: auroraData)
       XCTAssertEqual(auroraPlan.entryId, "aurora-demo")
+      XCTAssertEqual(auroraPlan.sourceRepository, "tuna-os/aurora-demo")
       XCTAssertEqual(auroraPlan.appleSiliconSupport, .aurora)
       XCTAssertEqual(auroraPlan.targetImageRef, "ghcr.io/tuna-os/aurora-demo@\(digestA)")
       XCTAssertEqual(auroraPlan.targetDigest, digestA)

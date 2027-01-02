@@ -1,4 +1,11 @@
+import CryptoKit
 import Foundation
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
 
 public struct BootcNativePayload: Codable, Sendable, Equatable {
   public let metadataURL: URL
@@ -8,10 +15,53 @@ public struct BootcNativePayload: Codable, Sendable, Equatable {
   public let qualifiedMachineCount: Int
 }
 
+/// Explicit, digest-bound Stage 1 hardware qualification supplied by the
+/// caller. Aurora Bootc never synthesizes board/firmware enrollment from the
+/// host policy; the qualification must name the exact Stage 1 raw/Mach-O
+/// payload hashes it applies to.
+public struct BootcStage1Qualification: Codable, Sendable, Equatable {
+  public static let supportedSchemaVersion = 1
+
+  public let schemaVersion: Int
+  public let stage1Sha256: String
+  public let machoBootSha256: String
+  public let qualifiedMachines: [String: [String]]
+
+  public init(
+    schemaVersion: Int = 1,
+    stage1Sha256: String,
+    machoBootSha256: String,
+    qualifiedMachines: [String: [String]]
+  ) throws {
+    guard schemaVersion == Self.supportedSchemaVersion else {
+      throw BootcNativePayloadError.invalidQualification(
+        "unsupported schemaVersion \(schemaVersion)")
+    }
+    guard BootablesCatalog.normalizedDigest(stage1Sha256) == stage1Sha256,
+      BootablesCatalog.normalizedDigest(machoBootSha256) == machoBootSha256
+    else {
+      throw BootcNativePayloadError.invalidQualification(
+        "stage1Sha256 and machoBootSha256 must be sha256:<64 lowercase hex>")
+    }
+    guard !qualifiedMachines.isEmpty,
+      qualifiedMachines.allSatisfy({ key, value in
+        !key.isEmpty && !value.isEmpty && value.allSatisfy({ !$0.isEmpty })
+      })
+    else {
+      throw BootcNativePayloadError.invalidQualification("qualifiedMachines is empty")
+    }
+    self.schemaVersion = schemaVersion
+    self.stage1Sha256 = stage1Sha256
+    self.machoBootSha256 = machoBootSha256
+    self.qualifiedMachines = qualifiedMachines
+  }
+}
+
 public enum BootcNativePayloadError: Error, CustomStringConvertible, Equatable, Sendable {
   case missingAuroraStage1
   case missingStage2
   case invalidName(String)
+  case invalidQualification(String)
   case tooLarge(String)
   case writeFailed(String)
 
@@ -23,6 +73,8 @@ public enum BootcNativePayloadError: Error, CustomStringConvertible, Equatable, 
     case .missingStage2:
       return "native Aurora install requires esp/m1n1/boot.bin in the bootc image"
     case .invalidName(let name): return "invalid native payload name '\(name)'"
+    case .invalidQualification(let reason):
+      return "invalid Stage 1 qualification: \(reason)"
     case .tooLarge(let what): return "native payload input is too large: \(what)"
     case .writeFailed(let reason): return "native payload write failed: \(reason)"
     }
@@ -53,7 +105,7 @@ public final class BootcNativePayloadBuilder {
     plan: BootcInstallPlan,
     images: BootcPreparedImages,
     outputDirectory: URL,
-    qualifiedMachines: [String: [String]],
+    qualification: BootcStage1Qualification,
     payloadName: String = BootcNativePayloadBuilder.defaultPayloadName,
     metadataName: String = BootcNativePayloadBuilder.defaultMetadataName,
     displayName: String = "Aurora Bootc",
@@ -82,10 +134,20 @@ public final class BootcNativePayloadBuilder {
     else {
       throw BootcNativePayloadError.missingStage2
     }
-    guard !qualifiedMachines.isEmpty,
-      qualifiedMachines.values.allSatisfy({ !$0.isEmpty })
-    else {
-      throw BootcNativePayloadError.writeFailed("Stage 1 qualification is empty")
+    guard Self.sha256(stage1) == qualification.stage1Sha256 else {
+      throw BootcNativePayloadError.invalidQualification(
+        "stage1Sha256 does not match esp/aurora/stage1.bin")
+    }
+    guard Self.sha256(macho) == qualification.machoBootSha256 else {
+      throw BootcNativePayloadError.invalidQualification(
+        "machoBootSha256 does not match esp/aurora/stage1.macho")
+    }
+    guard Self.looksLikeMachO(macho) else {
+      throw BootcNativePayloadError.invalidQualification(
+        "esp/aurora/stage1.macho is not a Mach-O or fat Mach-O binary")
+    }
+    for name in images.espFiles.keys where !Self.isSafeESPMemberName(name) {
+      throw BootcNativePayloadError.invalidName(name)
     }
     guard let iconData = Data(base64Encoded: Self.defaultIconBase64) else {
       throw BootcNativePayloadError.writeFailed("default volume icon is invalid")
@@ -106,7 +168,8 @@ public final class BootcNativePayloadBuilder {
 
     let metadata = try metadataData(
       images: images, plan: plan, payloadName: payloadName, displayName: displayName,
-      bootBytes: bootBytes, rootBytes: rootBytes, qualifiedMachines: qualifiedMachines)
+      bootBytes: bootBytes, rootBytes: rootBytes,
+      qualifiedMachines: qualification.qualifiedMachines)
     guard metadata.count <= Self.maximumControlBytes else {
       throw BootcNativePayloadError.tooLarge("installer_data.json")
     }
@@ -115,13 +178,12 @@ public final class BootcNativePayloadBuilder {
     let metadataURL = outputDirectory.appendingPathComponent(metadataName)
     let temporaryPayload = outputDirectory.appendingPathComponent(
       ".\(payloadName).\(UUID().uuidString).tmp")
-    try? FileManager.default.removeItem(at: temporaryPayload)
-    guard FileManager.default.createFile(atPath: temporaryPayload.path, contents: nil) else {
+    let payloadFD = open(
+      temporaryPayload.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard payloadFD >= 0 else {
       throw BootcNativePayloadError.writeFailed("cannot create \(temporaryPayload.path)")
     }
-    guard let handle = try? FileHandle(forWritingTo: temporaryPayload) else {
-      throw BootcNativePayloadError.writeFailed("cannot open \(temporaryPayload.path)")
-    }
+    let handle = FileHandle(fileDescriptor: payloadFD, closeOnDealloc: false)
     do {
       var entries: [ZIPEntry] = []
       entries.append(
@@ -143,8 +205,9 @@ public final class BootcNativePayloadBuilder {
       try writeZIP(entries: entries, to: handle, forceZIP64: forceZIP64)
       try handle.synchronize()
       try handle.close()
-      try? FileManager.default.removeItem(at: payloadURL)
-      try FileManager.default.moveItem(at: temporaryPayload, to: payloadURL)
+      guard rename(temporaryPayload.path, payloadURL.path) == 0 else {
+        throw BootcNativePayloadError.writeFailed("cannot rename \(payloadURL.path)")
+      }
     } catch {
       try? handle.close()
       try? FileManager.default.removeItem(at: temporaryPayload)
@@ -154,8 +217,9 @@ public final class BootcNativePayloadBuilder {
       ".\(metadataName).\(UUID().uuidString).tmp")
     do {
       try metadata.write(to: metadataTemporary, options: .atomic)
-      try? FileManager.default.removeItem(at: metadataURL)
-      try FileManager.default.moveItem(at: metadataTemporary, to: metadataURL)
+      guard rename(metadataTemporary.path, metadataURL.path) == 0 else {
+        throw BootcNativePayloadError.writeFailed("cannot rename \(metadataURL.path)")
+      }
     } catch {
       try? FileManager.default.removeItem(at: metadataTemporary)
       throw BootcNativePayloadError.writeFailed("cannot write \(metadataName)")
@@ -163,7 +227,7 @@ public final class BootcNativePayloadBuilder {
     let payloadBytes = try fileSize(payloadURL)
     return BootcNativePayload(
       metadataURL: metadataURL, payloadURL: payloadURL, metadataBytes: metadata.count,
-      payloadBytes: payloadBytes, qualifiedMachineCount: qualifiedMachines.count)
+      payloadBytes: payloadBytes, qualifiedMachineCount: qualification.qualifiedMachines.count)
   }
 
   private func metadataData(
@@ -228,6 +292,28 @@ public final class BootcNativePayloadBuilder {
   private static func isSafeControlName(_ name: String) -> Bool {
     !name.isEmpty && name.utf8.count <= 128 && name != "." && name != ".."
       && !name.contains("/") && !name.contains("\\") && !name.utf8.contains(0)
+  }
+
+  private static func sha256(_ data: Data) -> String {
+    "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func looksLikeMachO(_ data: Data) -> Bool {
+    guard data.count >= 4 else { return false }
+    let magic = Array(data.prefix(4))
+    // 64-bit little-endian Mach-O, 32-bit little-endian Mach-O, fat Mach-O.
+    return magic == [0xCF, 0xFA, 0xED, 0xFE] || magic == [0xCE, 0xFA, 0xED, 0xFE]
+      || magic == [0xCA, 0xFE, 0xBA, 0xBE] || magic == [0xCA, 0xFE, 0xBA, 0xBF]
+      || magic == [0xFE, 0xED, 0xFA, 0xCF] || magic == [0xFE, 0xED, 0xFA, 0xCE]
+      || magic == [0xBE, 0xBA, 0xFE, 0xCA] || magic == [0xBF, 0xBA, 0xFE, 0xCA]
+  }
+
+  private static func isSafeESPMemberName(_ name: String) -> Bool {
+    guard !name.isEmpty, name.utf8.count <= 512, !name.hasPrefix("/"),
+      !name.contains("\\"), !name.utf8.contains(0)
+    else { return false }
+    let components = name.split(separator: "/", omittingEmptySubsequences: false)
+    return components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
   }
 
   // MARK: - Stored ZIP writer (ZIP64 when needed)

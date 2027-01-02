@@ -7,7 +7,9 @@
 
   final class BootcImageTests: XCTestCase {
     private func syntheticRootfs() throws -> (Ext4Node, URL) {
-      let root = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+      let root = Ext4Node(
+        kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0,
+        xattrs: ["security.selinux": Data("system_u:object_r:root_t:s0\0".utf8)])
       func addFile(_ components: [String], _ data: Data) throws {
         var node = root
         for dir in components.dropLast() {
@@ -48,6 +50,7 @@
         "^https://github\\.com/example/test/\\.github/workflows/build\\.yml@refs/heads/main$"
       let plan = try BootcInstallPlan(
         entryId: "test",
+        sourceRepository: "example/test",
         targetImageRef: "ghcr.io/example/test:asahi@\(digest)",
         targetDigest: digest,
         backend: "composefs",
@@ -126,13 +129,20 @@
           Ext4Node(
             kind: .regular, permissions: 0o644, uid: 0, gid: 0, mtime: 0, inlineData: data))
       }
-      try addFile(["usr", "share", "aura", "stage1", "aura-raw.bin"], Data("RAW".utf8))
-      try addFile(["usr", "share", "aura", "stage1", "aura-boot.macho"], Data("MACHO".utf8))
+      let stage1Data = Data("RAW".utf8)
+      let machoData = Data([0xCF, 0xFA, 0xED, 0xFE]) + Data("MACHO".utf8)
+      try addFile(["usr", "share", "aura", "stage1", "aura-raw.bin"], stage1Data)
+      try addFile(["usr", "share", "aura", "stage1", "aura-boot.macho"], machoData)
+      let qualification = try BootcStage1Qualification(
+        stage1Sha256: BootablesCatalog.digest(of: stage1Data),
+        machoBootSha256: BootablesCatalog.digest(of: machoData),
+        qualifiedMachines: ["j274ap": ["27.2", "13.5"]])
       let digest = "sha256:" + String(repeating: "a", count: 64)
       let identity =
         "^https://github\\.com/example/test/\\.github/workflows/build\\.yml@refs/heads/main$"
       let plan = try BootcInstallPlan(
         entryId: "test",
+        sourceRepository: "example/test",
         targetImageRef: "ghcr.io/example/test:aurora@\(digest)",
         targetDigest: digest,
         backend: "composefs",
@@ -149,7 +159,7 @@
       let nativeDirectory = output.appendingPathComponent("native", isDirectory: true)
       let payload = try BootcNativePayloadBuilder().build(
         plan: plan, images: images, outputDirectory: nativeDirectory,
-        qualifiedMachines: ["j274ap": ["27.2", "13.5"]], displayName: "Test Aurora")
+        qualification: qualification, displayName: "Test Aurora")
       let metadata = try Data(contentsOf: payload.metadataURL)
       let document = try XCTUnwrap(
         JSONSerialization.jsonObject(with: metadata) as? [String: Any])
@@ -178,10 +188,286 @@
       let zip64Directory = output.appendingPathComponent("native64", isDirectory: true)
       let zip64 = try BootcNativePayloadBuilder().build(
         plan: plan, images: images, outputDirectory: zip64Directory,
-        qualifiedMachines: ["j274ap": ["27.2"]], displayName: "Test Aurora", forceZIP64: true)
+        qualification: qualification, displayName: "Test Aurora", forceZIP64: true)
       let zip64Reader = BootcPayloadTestReader(data: try Data(contentsOf: zip64.payloadURL))
       let zip64Archive = try await IPSWArchive.open(zip64Reader)
       try await zip64Archive.validateEntries()
+    }
+
+    func testNativePayloadRejectsUnboundQualification() throws {
+      let (root, blob) = try syntheticRootfs()
+      defer { try? FileManager.default.removeItem(at: blob.deletingLastPathComponent()) }
+      func addFile(_ components: [String], _ data: Data) throws {
+        var node = root
+        for dir in components.dropLast() {
+          if let existing = node.children[dir] {
+            node = existing
+          } else {
+            let created = Ext4Node(
+              kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+            node.setChild(dir, created)
+            node = created
+          }
+        }
+        node.setChild(
+          components.last!,
+          Ext4Node(
+            kind: .regular, permissions: 0o644, uid: 0, gid: 0, mtime: 0, inlineData: data))
+      }
+      try addFile(["usr", "share", "aura", "stage1", "aura-raw.bin"], Data("RAW".utf8))
+      try addFile(
+        ["usr", "share", "aura", "stage1", "aura-boot.macho"],
+        Data([0xCF, 0xFA, 0xED, 0xFE]) + Data("MACHO".utf8))
+      let digest = "sha256:" + String(repeating: "a", count: 64)
+      let identity =
+        "^https://github\\.com/example/test/\\.github/workflows/build\\.yml@refs/heads/main$"
+      let plan = try BootcInstallPlan(
+        entryId: "test", sourceRepository: "example/test",
+        targetImageRef: "ghcr.io/example/test:aurora@\(digest)", targetDigest: digest,
+        backend: "composefs", appleSiliconSupport: .aurora,
+        cosignIssuer: "https://token.actions.githubusercontent.com",
+        cosignIdentityRegexp: identity)
+      let rootfs = BootcExtractedRootfs(
+        root: root, blobURL: blob, temporaryDirectory: blob.deletingLastPathComponent())
+      let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "bootc-native-reject-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: output) }
+      let images = try BootcImageBuilder().prepare(
+        plan: plan, rootfs: rootfs, outputDirectory: output, additionalRootFreeBytes: 0)
+      let wrongDigest = "sha256:" + String(repeating: "0", count: 64)
+      let qualification = try BootcStage1Qualification(
+        stage1Sha256: wrongDigest,
+        machoBootSha256: wrongDigest,
+        qualifiedMachines: ["j274ap": ["27.2"]])
+      XCTAssertThrowsError(
+        try BootcNativePayloadBuilder().build(
+          plan: plan, images: images,
+          outputDirectory: output.appendingPathComponent("native"),
+          qualification: qualification))
+    }
+
+    func testImageBuilderRequiresExplicitSELinuxOptInForUnlabeledRoot() throws {
+      let root = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+      func addFile(_ components: [String], _ data: Data) {
+        var node = root
+        for dir in components.dropLast() {
+          if let existing = node.children[dir] {
+            node = existing
+          } else {
+            let created = Ext4Node(
+              kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+            node.setChild(dir, created)
+            node = created
+          }
+        }
+        node.setChild(
+          components.last!,
+          Ext4Node(
+            kind: .regular, permissions: 0o644, uid: 0, gid: 0, mtime: 0, inlineData: data))
+      }
+      addFile(["usr", "lib", "modules", "7.0-test", "vmlinuz"], Data("KERNEL".utf8))
+      addFile(["usr", "lib", "modules", "7.0-test", "initramfs.img"], Data("INITRAMFS".utf8))
+      addFile(
+        ["usr", "lib", "modules", "7.0-test", "dtb", "apple", "t8103-j313.dtb"], Data("DTB".utf8))
+      addFile(["usr", "lib", "m1n1", "m1n1.bin"], Data("M1N1".utf8))
+      addFile(["usr", "share", "uboot", "apple_m1", "u-boot-nodtb.bin"], Data("UBOOT".utf8))
+      addFile(
+        ["usr", "lib", "efi", "grub2", "1", "EFI", "test", "grubaa64.efi"], Data("GRUB".utf8))
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "bootc-unlabeled-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: temp) }
+      let blob = temp.appendingPathComponent("blobs.bin")
+      FileManager.default.createFile(atPath: blob.path, contents: nil)
+      let digest = "sha256:" + String(repeating: "a", count: 64)
+      let plan = try BootcInstallPlan(
+        entryId: "test", sourceRepository: "example/test",
+        targetImageRef: "ghcr.io/example/test:asahi@\(digest)", targetDigest: digest,
+        backend: "composefs", appleSiliconSupport: .asahi, experimental: true)
+      let rootfs = BootcExtractedRootfs(
+        root: root, blobURL: blob, temporaryDirectory: temp)
+      XCTAssertThrowsError(
+        try BootcImageBuilder().prepare(
+          plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out")))
+      let images = try BootcImageBuilder().prepare(
+        plan: plan, rootfs: rootfs, outputDirectory: temp.appendingPathComponent("out"),
+        selinuxMode: .disabled)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: images.rootImageURL.path))
+    }
+
+    func testExt4WriterSupportsDepthOneExtentTree() throws {
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "ext4-extent-test-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: temp) }
+      let blob = temp.appendingPathComponent("blob.bin")
+      let blockCount = 200
+      let payload = Data(repeating: 0x5A, count: blockCount * Ext4ImageWriter.blockSize)
+      try payload.write(to: blob)
+      let root = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
+      let node = Ext4Node(
+        kind: .regular, permissions: 0o644, uid: 0, gid: 0, mtime: 0,
+        source: Ext4FileSource(url: blob, offset: 0, length: UInt64(payload.count)))
+      root.setChild("fragmented", node)
+      let writer = Ext4ImageWriter(
+        uuid: UUID(), volumeName: "EXTENT", timestamp: 1_700_000_000)
+      writer.maxExtentRunLength = 16
+      let image = temp.appendingPathComponent("extent.img")
+      try writer.write(root, to: image, additionalFreeBytes: 0)
+      let data = try Data(contentsOf: image)
+      func le16(_ offset: Int) -> UInt16 {
+        UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
+      }
+      func le32(_ offset: Int) -> UInt32 {
+        UInt32(data[offset]) | UInt32(data[offset + 1]) << 8 | UInt32(data[offset + 2]) << 16
+          | UInt32(data[offset + 3]) << 24
+      }
+      let inodeSize = Int(le16(1024 + 88))
+      let inodeTableBlock = Int(le32(4096 + 8))
+      let inodeOffset = inodeTableBlock * 4096 + 11 * inodeSize
+      let extentHeader = inodeOffset + 40
+      XCTAssertEqual(le16(extentHeader), 0xF30A)
+      XCTAssertEqual(le16(extentHeader + 2), 1)
+      XCTAssertEqual(le16(extentHeader + 6), 1)
+      let leafLogical = Int(le32(extentHeader + 12))
+      let leafBlock = Int(le32(extentHeader + 16))
+      let leafOffset = leafBlock * 4096
+      XCTAssertEqual(leafLogical, 0)
+      XCTAssertEqual(le16(leafOffset), 0xF30A)
+      let leafEntries = Int(le16(leafOffset + 2))
+      XCTAssertEqual(leafEntries, 13)
+      XCTAssertEqual(le16(leafOffset + 6), 0)
+      var totalBlocks: UInt32 = 0
+      for index in 0..<leafEntries {
+        let entry = leafOffset + 12 + index * 12
+        let length = UInt32(le16(entry + 4))
+        XCTAssertEqual(le32(entry), totalBlocks)
+        XCTAssertGreaterThan(length, 0)
+        totalBlocks += length
+      }
+      XCTAssertEqual(totalBlocks, UInt32(blockCount))
+    }
+
+    func testOCIClientRejectsUnsafeHostBeforeNetwork() async throws {
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "bootc-oci-host-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: temp) }
+      let client = BootcOCIClient(verifyDigests: true)
+      do {
+        _ = try await client.fetchRootfs(
+          reference: "registry.invalid/tuna-os/bonito:asahi", workingDirectory: temp)
+        XCTFail("Expected hostNotPublic")
+      } catch let error as BootcOCIError {
+        XCTAssertEqual(error, .hostNotPublic("registry.invalid"))
+      }
+      let blob = temp.appendingPathComponent("blob.bin")
+      try Data("abc".utf8).write(to: blob)
+      XCTAssertEqual(
+        try BootcOCIClient.fileSHA256(blob),
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+
+    func testTarLayerExtractorHonorsUSTARPrefixAndChecksum() throws {
+      func header(
+        name: String, prefix: String, data: Data, typeflag: UInt8 = UInt8(ascii: "0")
+      ) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 512)
+        func put(_ value: String, at offset: Int, length: Int) {
+          let encoded = Array(value.utf8.prefix(length))
+          for (index, byte) in encoded.enumerated() { bytes[offset + index] = byte }
+        }
+        func octal(_ value: UInt64, at offset: Int, length: Int) {
+          let text = String(value, radix: 8)
+          let padded = String(repeating: "0", count: max(0, length - 1 - text.count)) + text
+          put(padded, at: offset, length: length - 1)
+          bytes[offset + length - 1] = 0
+        }
+        put(name, at: 0, length: 100)
+        octal(0o644, at: 100, length: 8)
+        octal(0, at: 108, length: 8)
+        octal(0, at: 116, length: 8)
+        octal(UInt64(data.count), at: 124, length: 12)
+        octal(0, at: 136, length: 12)
+        bytes[156] = typeflag
+        put("ustar", at: 257, length: 5)
+        bytes[262] = 0
+        put("00", at: 263, length: 2)
+        put(prefix, at: 345, length: 155)
+        for i in 148..<156 { bytes[i] = 32 }
+        let checksum = bytes.reduce(0) { $0 + Int($1) }
+        let text = String(checksum, radix: 8)
+        let padded = String(repeating: "0", count: max(0, 6 - text.count)) + text
+        put(padded, at: 148, length: 6)
+        bytes[154] = 0
+        bytes[155] = 32
+        return Data(bytes)
+      }
+      func paddedData(_ data: Data) -> Data {
+        let remainder = data.count % 512
+        return data + Data(repeating: 0, count: remainder == 0 ? 0 : 512 - remainder)
+      }
+      let entries: [(String, String, String)] = [
+        ("same", "one", "ONE"), ("same", "two", "TWO"), ("same", "", "ROOT"),
+      ]
+      var tar = Data()
+      for (name, prefix, body) in entries {
+        let payload = Data(body.utf8)
+        let headerData = header(name: name, prefix: prefix, data: payload)
+        if prefix == "one" {
+          // Also verify the extraction rejects a corrupted checksummed header.
+          var bad = Array(headerData)
+          bad[0] = UInt8(ascii: "X")
+          let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "bad-tar-\(UUID().uuidString).tar")
+          defer { try? FileManager.default.removeItem(at: temp) }
+          var badTar = Data(bad) + paddedData(payload)
+          badTar.append(Data(repeating: 0, count: 1024))
+          try badTar.write(to: temp)
+          let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "bad-tar-root-\(UUID().uuidString)", isDirectory: true)
+          try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+          defer { try? FileManager.default.removeItem(at: tempDir) }
+          let blobURL = tempDir.appendingPathComponent("blob.bin")
+          FileManager.default.createFile(atPath: blobURL.path, contents: nil)
+          let handle = try FileHandle(forWritingTo: blobURL)
+          let extractor = try TarLayerExtractor(
+            root: Ext4Node(kind: .directory, permissions: 0o755, mtime: 0),
+            blobURL: blobURL, blobHandle: handle, startOffset: 0)
+          XCTAssertThrowsError(try extractor.extract(temp))
+          try? handle.close()
+        }
+        tar.append(headerData)
+        tar.append(paddedData(payload))
+      }
+      tar.append(Data(repeating: 0, count: 1024))
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "ustar-test-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: temp) }
+      let tarURL = temp.appendingPathComponent("layer.tar")
+      try tar.write(to: tarURL)
+      let blobURL = temp.appendingPathComponent("blob.bin")
+      FileManager.default.createFile(atPath: blobURL.path, contents: nil)
+      let handle = try FileHandle(forWritingTo: blobURL)
+      let root = Ext4Node(kind: .directory, permissions: 0o755, mtime: 0)
+      let extractor = try TarLayerExtractor(
+        root: root, blobURL: blobURL, blobHandle: handle, startOffset: 0)
+      try extractor.extract(tarURL)
+      try handle.close()
+      let blob = try Data(contentsOf: blobURL)
+      func contents(_ components: [String]) throws -> String {
+        var node = root
+        for name in components {
+          node = try XCTUnwrap(node.children[name])
+        }
+        let source = try XCTUnwrap(node.source)
+        return String(
+          decoding: blob[Int(source.offset)..<Int(source.offset + source.length)], as: UTF8.self)
+      }
+      XCTAssertEqual(try contents(["one", "same"]), "ONE")
+      XCTAssertEqual(try contents(["two", "same"]), "TWO")
+      XCTAssertEqual(try contents(["same"]), "ROOT")
     }
 
     func testPlanDecodeRejectsInvariantViolations() throws {
@@ -190,6 +476,7 @@
         "^https://github\\.com/example/test/\\.github/workflows/build\\.yml@refs/heads/main$"
       let plan = try BootcInstallPlan(
         entryId: "test",
+        sourceRepository: "example/test",
         targetImageRef: "ghcr.io/example/test:asahi@\(digest)",
         targetDigest: digest,
         backend: "composefs",

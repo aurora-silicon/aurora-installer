@@ -1,11 +1,11 @@
 # Bootables.org Catalog & `bootc` Target Support
 
 This document describes how Aurora Installer supports `bootc` OCI images
-published via the [Bootables](https://bootables.org/) catalog (`https://bootables.org/v1/catalog.json`)
-alongside Aurora Silicon's native Stage 1 provisioning. The CLI can plan and
-prepare installable raw images and a complete GPT disk image without running
-`bootc install` on the Mac. The shipping GUI does not yet read the external
-catalog automatically.
+published via the [Bootables](https://bootables.org/) catalog
+(`https://bootables.org/v1/catalog.json`) alongside Aurora Silicon's native
+Stage 1 provisioning. The CLI can plan and prepare installable raw images and a
+complete GPT disk image without running `bootc install` on the Mac. The shipping
+GUI does not yet read the external catalog automatically.
 
 ## Why
 
@@ -14,13 +14,14 @@ Projects such as **Escape Hatch** (`tuna-os/escape-hatch`) and **TunaOS**
 `composefs`/`ostree` `bootc` images onto Apple Silicon Macs. Instead of
 maintaining a separate APFS resizer, firmware extractor, and `recoveryOS`
 handoff, those front ends can share Aurora Installer's native Swift engine
-(`AuroraAppleInstallerTrustCore` / `AuroraInstallerCLI`) or build directly as an
-Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
+(`AuroraAppleInstallerTrustCore` / `AuroraBootc` / `AuroraInstallerCLI`) or
+build directly as an Aurora flavour (see
+[`making-a-flavour.md`](making-a-flavour.md)).
 
 ## What Was Added
 
 1. **`BootablesCatalog` & `BootcInstallPlan`**
-   (`macOS/Sources/AuroraAppleInstaller/Distributions/BootablesCatalog.swift`):
+   (`macOS/Sources/AuroraBootc/BootablesCatalog.swift`):
    - `Codable` / `Sendable` schema matching `https://bootables.org/v1/catalog.json`,
      requiring `schemaVersion == 1` and bounding catalog size at 8 MiB.
    - `entries(forArchitecture:includeHidden:requirePassingCheck:requireAppleSilicon:)`
@@ -38,12 +39,15 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
      and images outside the entry's repository. It generates a first-boot
      `bootc` plan with:
      - `appleSiliconSupport`: `"aurora"` or `"asahi"`
+     - `sourceRepository`: the GitHub owner/repo the catalog entry names
      - `preserveAuroraESP: true`
      - `preserveVendorFirmware: true`
      - `updateBootBinOnBoot: true`
-     - Apple Silicon filesystem enforcement (`ext4` or `btrfs`; rejects `xfs`).
-     - Cosign verification metadata (keyless issuer and identity regexp, or a
-       public-key URL) from the catalog entry.
+     - Apple Silicon filesystem enforcement (`ext4` or `btrfs` in the plan;
+       image creation currently implements `ext4` and rejects `btrfs`).
+     - Structurally validated cosign metadata (keyless issuer and identity
+       regexp, or a pinned public-key URL) copied from the catalog entry. This
+       metadata is **not** a signature verification result; see Security notes.
    - With `--image-ref`, a pinned `@sha256:...` is required, `targetDigest` is
      taken only from that reference (never inherited from another tag's catalog
      digest), the override must stay on the catalog entry's repository, and a
@@ -54,73 +58,109 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
      registry/repository:tag or @sha256 digest) without requiring a catalog
      entry. Custom plans require a pinned `@sha256:` digest unless
      `--allow-unpinned-oci 1` is passed explicitly; they always have
-     `entryId: "custom"` and `experimental: true`, with no cosign metadata, so
-     the caller must verify the image digest/signature before installing.
+     `entryId: "custom"`, `experimental: true`, and no cosign metadata.
 
 2. **`AuroraInstallerCLI bootables`**
-   (`macOS/Sources/AuroraAppleInstaller/NativeInstallerCLI.swift`):
+   (`macOS/Sources/AuroraBootc/BootablesCLI.swift`):
    ```sh
-   # List only Apple Silicon (Aurora/Asahi) bootc images from Bootables (default)
-   AuroraInstallerCLI bootables --arch arm64
-
-   # List all generic arm64 images (for inspection only — cannot boot on Macs)
-   AuroraInstallerCLI bootables --arch arm64 --apple-silicon 0
+   # List only Apple Silicon (Aurora/Asahi) bootc images from a pinned catalog
+   AuroraInstallerCLI bootables --catalog https://bootables.org/v1/catalog.json \
+     --catalog-sha256 <64-hex> --arch arm64
 
    # Generate a bootc first-boot plan for an Aurora image
-   AuroraInstallerCLI bootables --id aurora-demo --plan 1 --filesystem ext4 \
-     --image-ref ghcr.io/tuna-os/aurora-demo:aurora-silicon@sha256:<64-hex>
+   AuroraInstallerCLI bootables --catalog catalog.json --id aurora-demo --plan 1 \
+     --filesystem ext4
 
-   # Plan, prepare raw root/boot/ESP images and write a bootable GPT disk image
-   AuroraInstallerCLI bootables --id bonito-gnome --plan 1 --prepare /path/to/output \
+   # Plan and prepare raw root/boot/ESP images and a bootable GPT disk image
+   AuroraInstallerCLI bootables --catalog catalog.json --id bonito-gnome --plan 1 \
+     --allow-unverified-image 1 --prepare /path/to/output \
      --disk-image /path/to/output/disk.img
 
    # Also package a native Aurora installer payload (metadata + stored ZIP)
-   AuroraInstallerCLI bootables --id aurora-demo --plan 1 --prepare /path/to/output \
+   AuroraInstallerCLI bootables --catalog catalog.json --id aurora-demo --plan 1 \
+     --allow-unverified-image 1 --prepare /path/to/output \
+     --stage1-qualification qualification.json \
      --native-payload /path/to/output/native
 
    # Plan and prepare images for a custom pinned OCI image
    AuroraInstallerCLI bootables --plan 1 --oci-uri \
      ghcr.io/tuna-os/aurora-demo@sha256:<64-hex> --support aurora \
-     --filesystem ext4 --backend ostree --prepare /path/to/output
+     --filesystem ext4 --backend ostree --allow-unverified-image 1 \
+     --prepare /path/to/output
    ```
-   `--plan` and `--apple-silicon` accept only `0`, `1`, `false` or `true`.
-   `--plan 1` requires either `--id` or `--oci-uri` (not both); `--filesystem`,
-   `--image-ref`, `--oci-uri`, `--support`, `--backend`, `--prepare`,
-   `--disk-image` and `--native-payload` require `--plan 1`.
-   `--support` accepts `aurora` or `asahi` and is needed when a custom OCI
-   reference has no Apple Silicon marker; `--backend` accepts `composefs`
-   (default) or `ostree`. `--allow-unpinned-oci 1` is the explicit opt-in for
-   tag-only custom references; otherwise `@sha256:` is required. Custom
-   references skip catalog loading and never inherit catalog digests or cosign
-   metadata. Remote `--catalog` URLs must use `https://`, only standard ports,
-   and same-host HTTPS-only redirects; local catalog files must be regular
-   non-symlink files within the size limit. `--catalog-sha256 HEX` pins the exact
-   catalog bytes (64 lowercase hex, with or without `sha256:`) before decoding,
-   for remote or local catalogs. `--prepare DIR` fetches the OCI
-   image, extracts its rootfs and writes `root.img`, `boot.img`, `esp/`,
-   `plan.json` and `images.json` using the built-in Swift ext4 writer and boot
-   chain assembly. `--disk-image FILE` additionally writes a complete bootable
-   GPT disk with a FAT32 ESP, boot image and root image (`disk.json` records
-   the layout); it can be booted directly under QEMU or copied to a disk with
-   `dd`. `--native-payload DIR` writes the native Aurora installer format
-   (`installer_data.json` plus a stored ZIP `payload.zip`) for `aurora` bootc
-   images that carry Aurora Stage 1 files. This currently supports `ext4` root
-   filesystems; btrfs still needs a Swift or Linux-side filesystem builder.
+   - `--plan` and `--apple-silicon` accept only `0`, `1`, `false` or `true`.
+   - `--plan 1` requires either `--id` or `--oci-uri` (not both); `--filesystem`,
+     `--image-ref`, `--oci-uri`, `--support`, `--backend`,
+     `--allow-unpinned-oci`, `--allow-unverified-image`,
+     `--stage1-qualification`, `--selinux`, `--prepare`, `--disk-image` and
+     `--native-payload` require `--plan 1`.
+   - `--oci-uri` cannot be combined with `--catalog` or `--catalog-sha256`.
+   - `--support` accepts `aurora` or `asahi` and is needed when a custom OCI
+     reference has no Apple Silicon marker; `--backend` accepts `composefs`
+     (default) or `ostree`. `--allow-unpinned-oci 1` is the explicit opt-in for
+     tag-only custom references; otherwise `@sha256:` is required.
+   - Remote catalogs (the default `https://bootables.org/v1/catalog.json` or an
+     explicit `--catalog https://...`) **require** `--catalog-sha256 HEX`
+     pinning the exact reviewed catalog bytes. Local `--catalog FILE` inputs are
+     also checked against `--catalog-sha256` when supplied and must be regular
+     non-symlink files within the 8 MiB limit.
+   - `--prepare DIR` is required before `--disk-image` or `--native-payload`;
+     there is no implicit sibling-directory default. `--prepare`, `--disk-image`
+     and `--native-payload` additionally require `--allow-unverified-image 1`
+     because image cosign signature verification is not implemented yet; the
+     opt-in acknowledges that only the pinned catalog bytes and OCI manifest /
+     layer digests are enforced.
+   - `--selinux enforcing` is the default and fails if the rootfs has no
+     `security.selinux` xattrs. Pass `--selinux disabled` to explicitly add
+     `selinux=0` for unlabeled images; this is never done silently.
+   - `--prepare DIR` fetches the pinned OCI image, extracts its rootfs and
+     writes `root.img`, `boot.img`, `esp/`, `plan.json` and `images.json` using
+     the built-in Swift ext4 writer and boot chain assembly. `--disk-image FILE`
+     additionally writes a complete bootable GPT disk with a FAT32 ESP, boot
+     image and root image (`disk.json` records the layout); it can be booted
+     directly under QEMU or copied to a disk with `dd`. `--native-payload DIR`
+     writes the native Aurora installer format (`installer_data.json` plus a
+     stored ZIP `payload.zip`) for `aurora` bootc images that carry Aurora
+     Stage 1 files. It requires `--stage1-qualification FILE` containing:
+     ```json
+     {
+       "schemaVersion": 1,
+       "stage1Sha256": "sha256:<64-hex>",
+       "machoBootSha256": "sha256:<64-hex>",
+       "qualifiedMachines": {"j274ap": ["27.2", "13.5"]}
+     }
+     ```
+     The builder verifies both digests against `esp/aurora/stage1.bin` and
+     `esp/aurora/stage1.macho` (and that the Mach-O has a valid Mach-O/fat
+     magic) before writing `aurora_stage1.qualified_machines`. It never
+     fabricates board/firmware qualification from the host policy.
 
 3. **`BootcOCI`, `Ext4ImageWriter`, `BootcImageBuilder` and `BootcDiskImageBuilder`**
-   (`macOS/Sources/AuroraAppleInstaller/Bootc/`):
-   - Pulls OCI manifests/layers with digest verification, bearer auth and
-     bounded-parallel layer downloads/decompression, then applies layers in
-     manifest order with whiteouts, hardlinks and xattrs.
+   (`macOS/Sources/AuroraBootc/`):
+   - Pulls OCI manifests/layers over HTTPS with public-host checks, HTTPS-only
+     redirects (stripping Authorization on cross-host hops), bounded
+     manifest/config/token reads, strict `sha256:<64-hex>` descriptor
+     validation, and layer digest + size verification. Layers download in
+     parallel but are applied strictly in manifest order so whiteouts stay
+     correct.
+   - Decompresses gzip via the system `/usr/bin/gzip` with output size limits
+     and zstd only via root-owned absolute `dlopen` paths (no relative
+     `libzstd.1.dylib`, no Homebrew/user-writable paths or executables).
+   - Tar extraction validates header checksums, GNU base-256 fields, USTAR
+     `prefix`, bounded PAX metadata, paths (no traversal), symlink resolution
+     with cycle limits (preserving merged-`/usr` links), strips setuid/setgid
+     from non-root entries, and skips device/FIFO/socket nodes from layers.
    - Writes ext4 `root.img` and `boot.img` directly in Swift (no `mkfs` on the
-     Mac), assembles the m1n1/U-Boot stage 2 ESP payload, GRUB configuration and
-     kernel/initramfs/DTB boot tree.
+     Mac), including depth-1 extent trees for files with more than four extents,
+     failing closed on block exhaustion. It assembles the m1n1/U-Boot stage 2
+     ESP payload, GRUB configuration and kernel/initramfs/DTB boot tree, and
+     validates kernel versions and Stage 2 config lines.
    - Writes a GPT disk image with a Swift FAT32 ESP writer and embeds the ext4
-     images. Layer decompression uses libzstd via `dlopen` or a zstd/gzip
-     fallback.
+     images. Root/boot/disk/payload outputs use exclusive temporary files with
+     `O_NOFOLLOW` and atomic rename; ESP member names are path-validated.
    - `BootcNativePayload.swift` writes the native Aurora installer
-     `installer_data.json` and stored ZIP payload, including Aurora Stage 1
-     qualification from the sealed policy, `aurora_macho_boot` metadata and the
+     `installer_data.json` and stored ZIP payload, including explicit
+     digest-bound Stage 1 qualification, `aurora_macho_boot` metadata and the
      volume icon member.
 
 ## Installation model
@@ -131,26 +171,35 @@ layers directly, applies them to a rootfs tree, builds ext4 `root.img` and
 `Ext4ImageWriter`, `BootcImageBuilder`), then writes a complete GPT disk image
 (`BootcDiskImageBuilder`) or leaves the raw partition images for deployment.
 The boot chain is assembled from the image's m1n1/Aura payload, Apple DTBs,
-the kernel, initramfs and GRUB EFI binary. Container image layers do not carry
-SELinux xattrs; when none are present the generated kernel command line adds
-`selinux=0` so the unlabeled tree can boot, while labeled images keep enforcing
-mode. For btrfs, the filesystem layout is accepted by the plan but image
-creation currently rejects it until a btrfs writer is added.
+the kernel, initramfs and GRUB EFI binary. Container image layers normally carry
+no SELinux xattrs; the default `--selinux enforcing` fails closed for an
+unlabeled tree, and `--selinux disabled` is the explicit opt-in that adds
+`selinux=0`. For btrfs, the plan model accepts it but image creation currently
+rejects it until a btrfs writer is added.
 
 ## Security & Signing Notes
 
-- Remote catalog fetches require HTTPS (including the final response URL after
-  redirects), reject credentials and fragments, enforce a 200 status, cap the
-  response at 8 MiB, require `schemaVersion == 1`, and decode into the typed
-  schema.
+- Remote catalog fetches require HTTPS (including every redirect hop), reject
+  credentials, fragments, non-443 ports, IP literals/`localhost`/private DNS
+  names, enforce a 200 status, cap the response at 8 MiB, require
+  `schemaVersion == 1`, and decode into the typed schema. Remote catalogs must
+  also be pinned with `--catalog-sha256`.
 - `BootcInstallPlan` carries the entry's validated cosign `issuer` and
-  `identityRegexp` (GitHub Actions keyless only, anchored and bound to the
-  entry's source owner/repo) or `cosignPublicKey` (`raw.githubusercontent.com`
-  `.pub` only, pinned to a 40-hex commit in the same source repo), plus the
-  pinned `targetDigest` when present in the catalog. Plan decoding revalidates
-  all invariants.
-- Catalog entries are still an external trust input. A production installer
-  needs a maintainer-approved catalog signing/pinning policy (for example
-  verifying the `publish.yml` cosign bundle) before consuming it automatically.
-- Unsigned or experimental images are not offered by default in the shipping
-  Aurora Installer UI.
+  `identityRegexp` (GitHub Actions keyless only, anchored to one literal
+  `sourceRepository` owner/repo, no alternation/grouping/wildcards, and a
+  literal workflow/branch pattern) or `cosignPublicKey`
+  (`raw.githubusercontent.com/<source-owner>/<source-repo>/<40-hex-commit>/cosign.pub`),
+  plus the pinned `targetDigest`. Plan decoding revalidates all invariants,
+  including that `sourceRepository` is present for any cosign metadata.
+- **Cosign signature verification is not implemented.** The metadata above is
+  validated structurally but is not treated as proof of publisher authenticity.
+  Image preparation requires the explicit `--allow-unverified-image 1` opt-in
+  and enforces only the pinned catalog bytes and OCI digest integrity.
+- Catalog entries remain an external trust input. Automatic consumption by the
+  shipping GUI still requires a maintainer-approved catalog signing/pinning
+  policy (for example verifying the `publish.yml` cosign bundle) before being
+  wired into the app.
+- Synthetic bootc images are never given fabricated Stage 1 board/firmware
+  qualification; the native payload builder requires explicit digest-bound
+  `--stage1-qualification` metadata and still requires human owner sign-off
+  before being treated as a hardware trust boundary in the shipping installer.
