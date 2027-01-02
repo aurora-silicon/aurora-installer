@@ -206,11 +206,13 @@
               name: part.name.isEmpty ? "Linux" : part.name, hasStartupVolume: false,
               startsWithEFI: part.type == "EFI"))
         default:
+          let fallback =
+            NativePartitionErase.isWindowsPartitionType(part.type) ? "Windows" : "Other"
           regions.append(
             Region(
               kind: .other, identifier: part.identifier, uuid: part.uuid,
               offsetBytes: part.offset, lengthBytes: part.size,
-              name: part.name.isEmpty ? "Other" : part.name))
+              name: part.name.isEmpty ? fallback : part.name))
         }
       }
       regions = Self.joiningStartupVolumes(
