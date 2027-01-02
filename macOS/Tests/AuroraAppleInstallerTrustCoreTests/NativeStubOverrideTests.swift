@@ -14,13 +14,11 @@
         let developer = false
       #endif
       let compact = developer && environment["AURORA_COMPACT_STUB"] == "1"
-      let capacity = developer && environment["AURORA_CUSTOM_CAPACITY_POLICY"] == "1"
       XCTAssertEqual(
         NativeInspectionPolicy.modernStubBytes, compact ? 4_499_439_616 : 5_999_951_872)
-      XCTAssertEqual(NativeDiskInventory.macOSReserveBytes, capacity ? 0 : 38_000_000_000)
+      XCTAssertEqual(NativeDiskInventory.macOSReserveBytes, 38_000_000_000)
       XCTAssertEqual(
-        InstallerAllocationRecommendation.maximumResizeDriftMarginBytes,
-        capacity ? 0 : 8_589_934_592)
+        InstallerAllocationRecommendation.maximumResizeDriftMarginBytes, 8_589_934_592)
       let modern = try XCTUnwrap(
         NativeStubOverride.boardPolicy(for: "apple,j700", hardware: nil))
       XCTAssertEqual(modern.defaultStubBytes, compact ? 4_499_439_616 : 5_999_951_872)

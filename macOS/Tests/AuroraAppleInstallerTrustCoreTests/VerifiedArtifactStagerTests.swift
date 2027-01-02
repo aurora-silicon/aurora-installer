@@ -89,174 +89,51 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     }
   }
 
-  func testRetainedImageIsUsedOnlyInAnOptedInDeveloperBuild() async throws {
+  func testPublicOptionalSourceIsDisabledInRelease() throws {
     let data = Data("verified retained payload".utf8)
     let artifact = try descriptor(data: data)
     let root = temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
-    let archive = root.appendingPathComponent("archive", isDirectory: true)
-    let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
-      .appendingPathComponent(artifact.fileName)
-    try FileManager.default.createDirectory(
-      at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
-    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
-    try data.write(to: saved)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
-    let downloader = FixtureArtifactDownloader(data: data)
-    let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let source = root.appendingPathComponent("source")
+    try data.write(to: source)
+    let stager = VerifiedArtifactStager(verifiedLocalSource: { _ in source })
     #if DEBUG
-      let expected = ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
-        && ProcessInfo.processInfo.environment["AURORA_KEEP_IMAGES"] == "1"
+      XCTAssertEqual(stager.requiresNetwork(for: artifact), geteuid() == 0)
     #else
-      let expected = false
-    #endif
-    #if AURORA_KEEP_IMAGES
-      XCTAssertTrue(expected)
-      XCTAssertFalse(stager.requiresNetwork(for: artifact))
-      let result = try await stager.stage(
-        artifact, in: root.appendingPathComponent("staging"), allowNetworkDownload: false)
-      XCTAssertEqual(result.materialization, .verifiedCopyFallback)
-      let downloads = await downloader.downloadCount
-      XCTAssertEqual(downloads, 0)
-    #else
-      XCTAssertFalse(expected)
       XCTAssertTrue(stager.requiresNetwork(for: artifact))
-      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
-      let downloads = await downloader.downloadCount
-      XCTAssertEqual(downloads, 1)
     #endif
-    XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
-    XCTAssertEqual(try Data(contentsOf: saved), data)
   }
 
-  #if AURORA_KEEP_IMAGES
-    func testRetainedImageCorruptionRequiresFreshNetworkAdmissionAndRepairsCache() async throws {
-      let data = Data("verified retained payload".utf8)
-      let artifact = try descriptor(data: data)
-      let root = temporaryDirectory()
-      defer { try? FileManager.default.removeItem(at: root) }
-      let archive = root.appendingPathComponent("archive", isDirectory: true)
-      let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
-        .appendingPathComponent(artifact.fileName)
-      try FileManager.default.createDirectory(
-        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
-      try data.write(to: saved)
-      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
-      let downloader = FixtureArtifactDownloader(data: data)
-      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-      XCTAssertFalse(stager.requiresNetwork(for: artifact))
-
-      // Same size, different digest: the cache changed after local-only admission.
-      let damaged = Data(repeating: 0, count: data.count)
-      try damaged.write(to: saved)
-      XCTAssertTrue(stager.requiresNetwork(for: artifact))
-      await assertThrows(
-        try await stager.stage(
-          artifact, in: root.appendingPathComponent("local-only"), allowNetworkDownload: false)
-      ) {
-        XCTAssertEqual(
-          $0 as? ArtifactStageError, .networkDownloadNotAdmitted(artifact.fileName))
-      }
-      let unadmittedDownloads = await downloader.downloadCount
-      XCTAssertEqual(unadmittedDownloads, 0)
-      XCTAssertEqual(try Data(contentsOf: saved), damaged)
-
-      let result = try await stager.stage(artifact, in: root.appendingPathComponent("download"))
-      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
-      XCTAssertEqual(try Data(contentsOf: saved), data)
-      XCTAssertFalse(stager.requiresNetwork(for: artifact))
-      _ = try await stager.stage(
-        artifact, in: root.appendingPathComponent("reuse"), allowNetworkDownload: false)
-      let downloads = await downloader.downloadCount
-      XCTAssertEqual(downloads, 1)
+  func testOptionalVerifiedSourceRequiresFreshAdmissionAfterCorruption() async throws {
+    let data = Data("verified retained payload".utf8)
+    let artifact = try descriptor(data: data)
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let file = root.appendingPathComponent("saved")
+    try data.write(to: file)
+    let downloader = FixtureArtifactDownloader(data: data)
+    let stager = VerifiedArtifactStager(downloader: downloader, verifiedLocalSource: { _ in file })
+    XCTAssertFalse(stager.requiresNetwork(for: artifact))
+    let reused = try await stager.stage(
+      artifact, in: root.appendingPathComponent("reuse"), allowNetworkDownload: false)
+    XCTAssertEqual(try Data(contentsOf: reused.fileURL), data)
+    try Data(repeating: 0, count: data.count).write(to: file)
+    XCTAssertTrue(stager.requiresNetwork(for: artifact))
+    await assertThrows(
+      try await stager.stage(
+        artifact, in: root.appendingPathComponent("local"), allowNetworkDownload: false)
+    ) {
+      XCTAssertEqual($0 as? ArtifactStageError, .networkDownloadNotAdmitted(artifact.fileName))
     }
-
-    func testRetainedImageIsNotReplacedByAnUnverifiedDownload() async throws {
-      let data = Data("verified retained payload".utf8)
-      let artifact = try descriptor(data: data)
-      let root = temporaryDirectory()
-      defer { try? FileManager.default.removeItem(at: root) }
-      let archive = root.appendingPathComponent("archive", isDirectory: true)
-      let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
-        .appendingPathComponent(artifact.fileName)
-      try FileManager.default.createDirectory(
-        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
-      let damaged = Data(repeating: 0, count: data.count)
-      try damaged.write(to: saved)
-      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
-      let downloader = FixtureArtifactDownloader(data: Data(repeating: 1, count: data.count))
-      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-      let staging = root.appendingPathComponent("staging")
-      await assertThrows(try await stager.stage(artifact, in: staging)) { error in
-        guard case .digestMismatch = error as? ArtifactStageError else {
-          return XCTFail("Expected digest mismatch, got \(error)")
-        }
-      }
-      XCTAssertEqual(try Data(contentsOf: saved), damaged)
-      let destination = staging.appendingPathComponent(artifact.fileName)
-      XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
-    }
-
-    func testRetainedImageArchiveFailureDoesNotRejectVerifiedStaging() async throws {
-      let data = Data("verified retained payload".utf8)
-      let artifact = try descriptor(data: data)
-      let root = temporaryDirectory()
-      defer { try? FileManager.default.removeItem(at: root) }
-      let archive = root.appendingPathComponent("archive", isDirectory: true)
-      let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
-        .appendingPathComponent(artifact.fileName)
-      // A directory at the digest-addressed filename cannot be replaced with a file.
-      try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      let downloader = FixtureArtifactDownloader(data: data)
-      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
-      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
-      XCTAssertEqual(try saved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, true)
-      let downloads = await downloader.downloadCount
-      XCTAssertEqual(downloads, 1)
-    }
-
-    func testRetainedImageRejectsNonPrivateArchiveDirectory() async throws {
-      let data = Data("verified retained payload".utf8)
-      let artifact = try descriptor(data: data)
-      let root = temporaryDirectory()
-      defer { try? FileManager.default.removeItem(at: root) }
-      let archive = root.appendingPathComponent("archive", isDirectory: true)
-      try FileManager.default.createDirectory(
-        at: archive, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: archive.path)
-      let downloader = FixtureArtifactDownloader(data: data)
-      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-      XCTAssertTrue(stager.requiresNetwork(for: artifact))
-      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
-      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
-      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: archive.path), [])
-    }
-
-    func testRetainedImageRejectsNonPrivateAncestor() async throws {
-      let data = Data("verified retained payload".utf8)
-      let artifact = try descriptor(data: data)
-      let root = temporaryDirectory()
-      defer { try? FileManager.default.removeItem(at: root) }
-      let parent = root.appendingPathComponent("parent", isDirectory: true)
-      let archive = parent.appendingPathComponent("archive", isDirectory: true)
-      try FileManager.default.createDirectory(
-        at: archive, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      try FileManager.default.setAttributes([.posixPermissions: 0o770], ofItemAtPath: parent.path)
-      let downloader = FixtureArtifactDownloader(data: data)
-      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
-      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
-      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
-      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: archive.path), [])
-    }
-  #endif
+    let before = await downloader.downloadCount
+    XCTAssertEqual(before, 0)
+    let fetched = try await stager.stage(artifact, in: root.appendingPathComponent("download"))
+    XCTAssertEqual(try Data(contentsOf: fetched.fileURL), data)
+    let after = await downloader.downloadCount
+    XCTAssertEqual(after, 1)
+  }
 
   func testLocalPayloadBuildPolicy() {
     let requested = temporaryDirectory()

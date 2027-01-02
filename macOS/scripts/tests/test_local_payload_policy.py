@@ -43,6 +43,29 @@ class LocalPayloadPackagingPolicyTests(unittest.TestCase):
                 (release / name).write_bytes(b"sealed fixture")
             POLICY.check(app, "enabled")
 
+    def test_retention_is_app_only_and_requires_developer_seal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app, binary, helper = self.application(Path(temporary))
+            binary.write_bytes(POLICY.RETAINED_MARKER)
+            with self.assertRaisesRegex(ValueError, "non-opted-in"):
+                POLICY.check(app, "disabled")
+            with self.assertRaisesRegex(ValueError, "developer identity"):
+                POLICY.check(app, "disabled", retained="enabled")
+            info = app / "Contents/Info.plist"
+            value = plistlib.loads(info.read_bytes())
+            value["AuroraDeveloperBuild"] = True
+            info.write_bytes(plistlib.dumps(value))
+            with self.assertRaisesRegex(ValueError, "seal"):
+                POLICY.check(app, "disabled", retained="enabled")
+            release = app / "Contents/Resources/Release"
+            release.mkdir(parents=True)
+            for name in ("catalog.json", "catalog.json.sig"):
+                (release / name).write_bytes(b"sealed fixture")
+            POLICY.check(app, "disabled", retained="enabled")
+            helper.write_bytes(POLICY.RETAINED_MARKER)
+            with self.assertRaisesRegex(ValueError, "privileged helper"):
+                POLICY.check(app, "disabled", retained="enabled")
+
     @staticmethod
     def application(root):
         app = root / "Fixture.app"

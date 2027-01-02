@@ -48,7 +48,7 @@ pass "source builds explain missing profiles and ad-hoc helper requirements inde
 # The experimental switches must never reach a distribution build. Stop before
 # any compilation, signing or output creation, including sealed developer builds
 # paired with a distribution identity.
-for flag in AURORA_CUSTOM_CAPACITY_POLICY AURORA_COMPACT_STUB AURORA_KEEP_IMAGES; do
+for flag in AURORA_COMPACT_STUB AURORA_KEEP_IMAGES; do
   for mode in stock distribution; do
     args=("$flag=1")
     if [[ $mode == distribution ]]; then
@@ -68,3 +68,10 @@ for flag in AURORA_CUSTOM_CAPACITY_POLICY AURORA_COMPACT_STUB AURORA_KEEP_IMAGES
   check_guidance AURORA_DEVELOPER_BUILD=1 "$flag=1"
 done
 pass "experimental installer policies require an ad-hoc developer build"
+
+if env -i PATH="$work/bin:$PATH" AURORA_DEVELOPER_BUILD=1 AURORA_CUSTOM_CAPACITY_POLICY=1 \
+  bash "$ROOT/Packaging/build-app.sh" "$release" "$work/output" > "$work/out" 2> "$work/err"; then
+  fail "retired unsafe capacity switch accepted"
+fi
+grep -Fq "the macOS reserve is required" "$work/err" || fail "missing reserve guard"
+pass "retired capacity switch fails closed"

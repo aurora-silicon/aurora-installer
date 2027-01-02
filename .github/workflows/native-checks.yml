@@ -243,17 +243,19 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'VerifiedArtifactStagerTests.testRetained' \
+            --filter 'RetainedImageCacheTests|testOptionalVerifiedSource' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-retained-images.log"
-      - name: Verify developer capacity policy
+      - name: Verify private retained-image app and helper boundary
         env:
           AURORA_DEVELOPER_BUILD: '1'
-          AURORA_CUSTOM_CAPACITY_POLICY: '1'
+          AURORA_KEEP_IMAGES: '1'
+          AURORA_RECOVERY_TEMPLATE: ${{ runner.temp }}/installer-ci/recovery-template/Aurora Installer.app
         run: |
           set -euo pipefail
-          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'testDeveloperBuildPolicy|testCustomCapacityPolicy' \
-            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-custom-capacity.log"
+          bash Packaging/build-app.sh "$RUNNER_TEMP/packaging-release" "$RUNNER_TEMP/retained-app" \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-retained-packaging.log"
+          python3 Packaging/check-local-payload-policy.py --expected disabled --retained enabled \
+            "$RUNNER_TEMP/retained-app/Aurora Installer.app"
       - name: Verify the compact firmware stub policy
         env:
           AURORA_DEVELOPER_BUILD: '1'
@@ -261,7 +263,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
-            --filter 'NativeStubOverrideTests.testDeveloperBuildPolicy' \
+            --filter 'NativeStubOverrideTests.testDeveloperBuildPolicy|testCompactStubRequiresTheSameInstallationEvidence' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-compact-stub.log"
       - name: Verify developer switches require explicit developer opt-in
         env:

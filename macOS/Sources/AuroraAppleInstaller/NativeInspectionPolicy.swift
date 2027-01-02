@@ -258,8 +258,10 @@
   }
 
   struct NativeInspectionPolicy: Decodable, Sendable {
-    #if AURORA_COMPACT_STUB
-      static let modernStubBytes: UInt64 = 4_499_439_616
+    static let compactStubBytes: UInt64 = 4_499_439_616
+
+    #if DEBUG && AURORA_COMPACT_STUB
+      static let modernStubBytes: UInt64 = compactStubBytes
     #else
       static let modernStubBytes: UInt64 = 5_999_951_872
     #endif

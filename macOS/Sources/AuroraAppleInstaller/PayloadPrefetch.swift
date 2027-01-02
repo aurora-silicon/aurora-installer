@@ -831,17 +831,22 @@
     /// these are ever reclaimed.
     private var ownedWorkDirectories: [PrefetchWork] = []
 
-    public convenience init() {
+    public convenience init(
+      stager: VerifiedArtifactStager = VerifiedArtifactStager(),
+      didStage: @escaping @Sendable (StagedInstallerArtifact) throws -> Void = { _ in }
+    ) {
       self.init(
         makeNetwork: { NWInstallerNetworkPathObserver() },
         makeKeepAwake: { IOPMInstallerKeepAwake() },
         makeFreeSpace: { StagingVolumeFreeSpace(directory: $0) },
-        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        matchesPinned: { stager.matches($0, at: $1) },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        requiresNetwork: { VerifiedArtifactStager().requiresNetwork(for: $0) },
+        requiresNetwork: { stager.requiresNetwork(for: $0) },
         stage: { artifact, directory, allowNetworkDownload, progress in
-          try await InstallerAssetPreparer().stagePayload(
+          let staged = try await stager.stage(
             artifact, in: directory, allowNetworkDownload: allowNetworkDownload, progress: progress)
+          try didStage(staged)
+          return staged
         }
       )
     }

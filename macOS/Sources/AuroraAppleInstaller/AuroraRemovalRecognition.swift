@@ -17,8 +17,11 @@
     static let memberGap: UInt64 = 16 << 20
     // asahi-installer's STUB_SIZE is 2,499,805,184 bytes; a stub on macOS 26
     // firmware (the MacBook Neo) is 5,999,951,872.
+    // Also recognize the exact compact developer stub after reinstalling with a stock build.
     static let stubSizes: [ClosedRange<UInt64>] = [
-      2_300_000_000...2_700_000_000, 5_800_000_000...6_200_000_000,
+      2_300_000_000...2_700_000_000,
+      NativeInspectionPolicy.compactStubBytes...NativeInspectionPolicy.compactStubBytes,
+      5_800_000_000...6_200_000_000,
     ]
     static let maximumESP: UInt64 = 1 << 30
 

@@ -178,13 +178,7 @@
     }
 
     /// Space macOS keeps free after a resize, on top of what it uses.
-    #if AURORA_CUSTOM_CAPACITY_POLICY
-      // Owner-selected local developer policy; diskutil's preferred minimum
-      // and current used blocks still bound the container in transcript().
-      static let macOSReserveBytes: UInt64 = 0
-    #else
-      static let macOSReserveBytes: UInt64 = 38_000_000_000
-    #endif
+    static let macOSReserveBytes: UInt64 = 38_000_000_000
 
     /// The smallest container macOS's used space and the reserve allow.
     static func usedMinimum(_ facts: NativeContainerFacts) throws -> UInt64 {
