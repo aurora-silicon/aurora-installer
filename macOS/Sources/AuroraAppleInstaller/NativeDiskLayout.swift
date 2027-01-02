@@ -137,7 +137,10 @@
               name: part.type == "Apple_APFS_ISC" ? "Apple system" : "Recovery"))
         case "Apple_APFS":
           if let installation = known.first(where: { $0.sourceIdentifier == part.identifier }) {
-            let label = facts?.systems.first { $0.stub }?.label ?? part.name
+            let label =
+              facts?.systems.first {
+                $0.stub && NativeKnownInstallations.isRecognizedTitle($0.label)
+              }?.label ?? facts?.systems.first { $0.stub }?.label ?? part.name
             let end = installation.offsetBytes &+ installation.lengthBytes
             while index < rows.count, let next = rows[index].partition, next.offset < end {
               index += 1

@@ -202,6 +202,47 @@
             + ["EFI - OMARC"]))
     }
 
+    func testRecognizedTitlesAcceptNumberedCopiesAndRejectInvalidSuffixes() {
+      for (title, expectedBase) in [
+        ("Aurora Fedora Remix", "Aurora Fedora Remix"),
+        ("Aurora Fedora Remix 2", "Aurora Fedora Remix"),
+        ("Aurora Fedora Remix 3", "Aurora Fedora Remix"),
+        ("Aurora Fedora Remix 10", "Aurora Fedora Remix"),
+        ("Aurora Debian Testing 2", "Aurora Debian Testing"),
+        ("Aurora Ubuntu 26.04", "Aurora Ubuntu 26.04"),
+        ("Aurora Ubuntu 26.04 2", "Aurora Ubuntu 26.04"),
+        ("Omarchy 2", "Omarchy"),
+        ("Fedora Aurora Remix 2", "Fedora Aurora Remix"),
+      ] {
+        XCTAssertEqual(DistributionRegistry.recognizedBaseTitle(for: title), expectedBase, title)
+        XCTAssertTrue(DistributionRegistry.isRecognizedTitle(title), title)
+        XCTAssertTrue(NativeKnownInstallations.isRecognizedTitle(title), title)
+      }
+      XCTAssertEqual(
+        NativeKnownInstallations.espLabel(for: "Aurora Fedora Remix 3"), "EFI - AUROR")
+      XCTAssertEqual(NativeKnownInstallations.espLabel(for: "Omarchy 2"), "EFI - OMARC")
+      for invalid in [
+        "",
+        "Aurora Fedora Remix ",
+        "Aurora Fedora Remix 0",
+        "Aurora Fedora Remix 1",
+        "Aurora Fedora Remix 02",
+        "Aurora Fedora Remix +2",
+        "Aurora Fedora Remix -2",
+        "Aurora Fedora Remix  2",
+        "Aurora Fedora Remix 2 ",
+        "Aurora Fedora Remix 2a",
+        "Aurora Fedora Remix Old",
+        "Aurora Fedora Remix \u{0662}",
+        "Aurora Fedora Remix 99999999999999999999999",
+        "Fedora Linux 2",
+      ] {
+        XCTAssertNil(DistributionRegistry.recognizedBaseTitle(for: invalid), invalid)
+        XCTAssertFalse(DistributionRegistry.isRecognizedTitle(invalid), invalid)
+        XCTAssertFalse(NativeKnownInstallations.isRecognizedTitle(invalid), invalid)
+      }
+    }
+
     func testPayloadLayoutsBindTheProfilesThePreflightTableDid() {
       // The table NativePayloadPreflight held: layout -> (distribution, filesystem),
       // each distribution's three desktops, and omarchy-hyprland on ALARM btrfs.

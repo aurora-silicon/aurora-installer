@@ -164,6 +164,53 @@
       XCTAssertEqual(result.map(\.sourceIdentifier), ["disk0s4", "disk0s8"])
     }
 
+    func testNumberedInstallationsOfTheSameDistributionAreRecognized() throws {
+      let disk = try fixture("Aurora Fedora Remix")
+      var snapshot = disk.snapshot
+      let original = disk.snapshot.partitions.filter {
+        ["disk0s4", "disk0s5", "disk0s6", "disk0s7"].contains($0.identifier)
+      }
+      var cursor = try XCTUnwrap(original.last).end
+      var facts = disk.containers
+      for (copyIndex, label) in [
+        (0, "Aurora Fedora Remix 2"),
+        (1, "Aurora Fedora Remix 3"),
+      ] {
+        var added = [RemovalPartition]()
+        for (partIndex, part) in original.enumerated() {
+          let size: UInt64 = partIndex == 3 ? 4 << 30 : part.size
+          added.append(
+            RemovalPartition(
+              identifier: "disk0s\(8 + copyIndex * 4 + partIndex)",
+              uuid: UUID().uuidString, type: part.type, offset: cursor, size: size,
+              name: partIndex == 1 ? NativeKnownInstallations.espLabel(for: label) : part.name))
+          cursor += size
+        }
+        snapshot.partitions += added
+        let template = disk.containers[1]
+        facts.append(
+          NativeContainerFacts(
+            storeUUID: added[0].uuid, capacity: added[0].size, free: template.free,
+            preferredMinimum: template.preferredMinimum,
+            systems: [
+              NativeSystemVolumeFacts(
+                group: UUID().uuidString, label: label, stub: true, version: "26.6.2")
+            ]))
+      }
+      let result = try NativeKnownInstallations.recognize(
+        NativeCollectedDisk(snapshot: snapshot, containers: facts))
+      XCTAssertEqual(result.map(\.sourceIdentifier), ["disk0s4", "disk0s8", "disk0s12"])
+      XCTAssertEqual(
+        try NativeKnownInstallations.recognize(try partial("Aurora Fedora Remix 2")).count, 1)
+      for rejected in [
+        "Aurora Fedora Remix Old", "Aurora Fedora Remix 0", "Aurora Fedora Remix 1",
+        "Aurora Fedora Remix ",
+      ] {
+        XCTAssertTrue(
+          try NativeKnownInstallations.recognize(try fixture(rejected)).isEmpty, rejected)
+      }
+    }
+
     func testInvalidGeometryAndAmbiguousContainerFactsFailClosed() throws {
       let disk = try fixture()
       XCTAssertThrowsError(

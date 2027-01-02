@@ -70,7 +70,7 @@
         matchingFacts[0].systems.count == 1,
         let system = matchingFacts[0].systems.first,
         system.stub,
-        NativeKnownInstallations.recognizedTitles.contains(system.label),
+        NativeKnownInstallations.isRecognizedTitle(system.label),
         title.map({ $0 == system.label }) ?? true,
         parts[1].name == NativeKnownInstallations.espLabel(for: system.label),
         UUID(uuidString: system.group) != nil,

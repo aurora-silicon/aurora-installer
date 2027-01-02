@@ -35,6 +35,11 @@
     /// remove them.
     static let recognizedTitles = Set(DistributionRegistry.recognizedTitles)
 
+    /// Matches any recognized title or numbered copy (`"<title> N"`, `N >= 2`).
+    static func isRecognizedTitle(_ title: String) -> Bool {
+      DistributionRegistry.isRecognizedTitle(title)
+    }
+
     static func recognize(_ disk: NativeCollectedDisk) throws -> [NativeKnownInstallation] {
       let rows = try NativeDiskInventory.extents(disk.snapshot)
       guard Set(disk.containers.map(\.storeUUID)).count == disk.containers.count else {
@@ -52,7 +57,7 @@
         guard container.capacity == stub.size, container.free <= container.capacity else {
           throw NativeInspectionError.invalidLayout
         }
-        let systems = container.systems.filter { $0.stub && recognizedTitles.contains($0.label) }
+        let systems = container.systems.filter { $0.stub && Self.isRecognizedTitle($0.label) }
         guard !systems.isEmpty else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].type == "EFI",
@@ -84,7 +89,7 @@
         let container = disk.containers.first(where: { $0.storeUUID == stub.uuid }),
         container.capacity == stub.size, container.systems.count == 1,
         let system = container.systems.first, system.stub,
-        recognizedTitles.contains(system.label),
+        Self.isRecognizedTitle(system.label),
         rows[(index + 1)...].first(where: { $0.partition != nil })?.partition?.type != "EFI"
       else { return nil }
       return NativeKnownInstallation(
@@ -95,7 +100,8 @@
     // These source-defined titles are ASCII. Match the existing FAT formatter's
     // eleven-character label, rather than the old fixed label for one distro.
     static func espLabel(for title: String) -> String {
-      String(("EFI - " + title).prefix(11)).uppercased()
+      let base = DistributionRegistry.recognizedBaseTitle(for: title) ?? title
+      return String(("EFI - " + base).prefix(11)).uppercased()
     }
   }
 #endif

@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraInstallerUXCore
   import XCTest
   @testable import AuroraAppleInstallerApp
 
@@ -15,6 +16,18 @@
       // Larger parts stay in proportion to each other.
       XCTAssertEqual(widths[1] / widths[2], 260 / 80, accuracy: 0.001)
       XCTAssertTrue(PartitionStrip.widths([], width: 640).isEmpty)
+    }
+
+    @MainActor
+    func testResetConfirmationTitleIncludesCopyNumber() {
+      let first = DiskLayoutDisplay.Row(
+        id: "disk0s4", kind: .aurora, name: "Aurora Fedora Remix",
+        bytes: 80_000_000_000, icon: .auroraVolume, reset: .available)
+      let third = DiskLayoutDisplay.Row(
+        id: "disk0s12", kind: .aurora, name: "Aurora Fedora Remix 3",
+        bytes: 80_000_000_000, icon: .auroraVolume, reset: .available)
+      XCTAssertEqual(ResetInstallationSheet.title(for: first), "Reset Aurora Fedora Remix?")
+      XCTAssertEqual(ResetInstallationSheet.title(for: third), "Reset Aurora Fedora Remix 3?")
     }
   }
 #endif
