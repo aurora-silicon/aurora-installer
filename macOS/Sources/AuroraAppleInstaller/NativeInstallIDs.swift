@@ -2,6 +2,14 @@
   import CryptoKit
   import Foundation
 
+  /// Root filesystem choice for a fresh installation. Default is Btrfs;
+  /// APFS is an opt-in super-experimental option using a separate APFS
+  /// container and optional native APFS FileVault encryption.
+  public enum RootFilesystemChoice: String, Codable, Equatable, Sendable {
+    case btrfs
+    case apfs
+  }
+
   /// This installation's own filesystem IDs.
   ///
   /// Every copy of a payload's images carries the IDs they were built with:
@@ -90,6 +98,36 @@
         "root_partuuid=" + root,
         "boot_uuid=" + bootUUID,
         "root_uuid=" + rootUUID,
+      ]
+      return Data((lines.joined(separator: "\n") + "\n").utf8)
+    }
+
+    /// The `format=2` `aurora/install-ids` document for an opt-in APFS root
+    /// installation. `rootVolumeUUID` is the single case-sensitive APFS volume
+    /// created inside the separate APFS root container.
+    func apfsDocument(
+      image: NativeOSPartitionPlan.ImageIDs, bootPartitionUUID: String,
+      rootPartitionUUID: String, rootVolumeUUID: String, encrypted: Bool
+    ) throws -> Data {
+      let boot = bootPartitionUUID.lowercased()
+      let root = rootPartitionUUID.lowercased()
+      let volume = rootVolumeUUID.lowercased()
+      guard bootUUID != image.bootUUID, espSerial != image.espSerial, boot != root,
+        UUID(uuidString: boot) != nil, UUID(uuidString: root) != nil,
+        UUID(uuidString: volume) != nil
+      else { throw NativeOSPartitionError.invalidMetadata }
+      let lines = [
+        "format=2",
+        "root_fstype=apfs",
+        "image_esp_serial=" + image.espSerial,
+        "esp_serial=" + espSerial,
+        "image_boot_uuid=" + image.bootUUID,
+        "image_root_uuid=" + image.rootUUID,
+        "boot_partuuid=" + boot,
+        "root_partuuid=" + root,
+        "boot_uuid=" + bootUUID,
+        "root_apfs_volume_uuid=" + volume,
+        "root_apfs_encrypted=" + (encrypted ? "1" : "0"),
       ]
       return Data((lines.joined(separator: "\n") + "\n").utf8)
     }

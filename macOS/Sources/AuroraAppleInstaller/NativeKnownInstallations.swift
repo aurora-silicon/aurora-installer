@@ -56,7 +56,10 @@
         guard !systems.isEmpty else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].type == "EFI",
-          members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem",
+          members[2].type == "Linux Filesystem",
+          members[3].type == "Linux Filesystem"
+            || (members[2].size <= RemovalLayout.maximumBoot
+              && isLinuxAPFSRoot(members[3], in: disk)),
           systems.contains(where: { members[1].name == espLabel(for: $0.label) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }
@@ -90,6 +93,23 @@
       return NativeKnownInstallation(
         sourceIdentifier: stub.identifier, offsetBytes: stub.offset, lengthBytes: stub.size,
         partial: true)
+    }
+
+    /// An experimental APFS Linux root container: a separate non-macOS APFS
+    /// container holding a single unroled volume (not a macOS or stub system).
+    static func isLinuxAPFSRoot(
+      _ partition: RemovalPartition, in disk: NativeCollectedDisk
+    ) -> Bool {
+      guard partition.type == "Apple_APFS",
+        partition.uuid != disk.snapshot.macOSStoreUUID,
+        let facts = disk.containers.first(where: { $0.storeUUID == partition.uuid }),
+        facts.systems.isEmpty,
+        let container = disk.snapshot.containers.first(where: { $0.storeUUID == partition.uuid }),
+        container.volumes.count == 1,
+        container.volumes[0].roles.isEmpty,
+        container.volumes[0].name == NativeOSPartitionsExecution.apfsRootVolumeName
+      else { return false }
+      return true
     }
 
     // These source-defined titles are ASCII. Match the existing FAT formatter's

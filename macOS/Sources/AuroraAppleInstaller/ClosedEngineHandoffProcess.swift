@@ -47,6 +47,8 @@
     private let developerStage2URL: URL?
     private let stubRecoveryPrefetchURL: URL?
     private let deferredPayloadStagingDirectory: URL?
+    private let rootFilesystem: RootFilesystemChoice
+    private let apfsRootEncrypted: Bool
 
     /// `restoreImage` is the app's signed decoder in its sealed
     /// Contents/Helpers; the helper receives a copy with the package.
@@ -67,7 +69,9 @@
       developerStage1URL: URL? = nil,
       developerStage2URL: URL? = nil,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      rootFilesystem: RootFilesystemChoice = .btrfs,
+      apfsRootEncrypted: Bool = false
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
@@ -76,6 +80,8 @@
       self.developerStage2URL = developerStage2URL
       self.stubRecoveryPrefetchURL = stubRecoveryPrefetchURL
       self.deferredPayloadStagingDirectory = deferredPayloadStagingDirectory
+      self.rootFilesystem = rootFilesystem
+      self.apfsRootEncrypted = rootFilesystem == .apfs ? apfsRootEncrypted : false
       self.assets = assets
       self.handoffDirectory = handoffDirectory
       self.submitter = submitter
@@ -101,6 +107,8 @@
             developerStage2URL: developerStage2URL,
             stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
             deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
+            rootFilesystem: rootFilesystem,
+            apfsRootEncrypted: apfsRootEncrypted,
             in: handoffDirectory
           )
         }
@@ -142,6 +150,8 @@
       developerStage2URL: URL?,
       stubRecoveryPrefetchURL: URL?,
       deferredPayloadStagingDirectory: URL?,
+      rootFilesystem: RootFilesystemChoice = .btrfs,
+      apfsRootEncrypted: Bool = false,
       in handoffDirectory: URL
     ) throws -> PreparedEngineHandoff {
       try validateBindings(invocation: invocation, assets: assets)
@@ -262,7 +272,8 @@
       try writePrivateJSON(
         EngineExecutionRequest(
           invocation: invocation, stubOverride: stubOverride,
-          developerInstallMode: developerInstallMode, developerStubName: developerStubName),
+          developerInstallMode: developerInstallMode, developerStubName: developerStubName,
+          rootFilesystem: rootFilesystem, apfsRootEncrypted: apfsRootEncrypted),
         to: requestURL
       )
       try writePrivateJSON(
@@ -668,10 +679,15 @@
     let stubOverride: StubOverrideChoice?
     let developerInstallMode: DeveloperInstallMode?
     let developerStubName: String?
+    /// Present only when the user explicitly opted into experimental APFS root
+    /// for a fresh installation; Btrfs requests keep their exact keys.
+    let rootFilesystem: RootFilesystemChoice?
+    let apfsRootEncrypted: Bool?
 
     init(
       invocation: ClosedEngineInvocation, stubOverride: StubOverrideChoice?,
-      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil
+      developerInstallMode: DeveloperInstallMode? = nil, developerStubName: String? = nil,
+      rootFilesystem: RootFilesystemChoice = .btrfs, apfsRootEncrypted: Bool = false
     ) {
       let plan = invocation.plan
       operation =
@@ -690,6 +706,15 @@
       self.stubOverride = operation == "install" ? stubOverride : nil
       self.developerInstallMode = operation == "install" ? developerInstallMode : nil
       self.developerStubName = operation == "install" ? developerStubName : nil
+      if operation == "install", ["free", "resize"].contains(plan.candidateKind),
+        rootFilesystem == .apfs
+      {
+        self.rootFilesystem = .apfs
+        self.apfsRootEncrypted = apfsRootEncrypted
+      } else {
+        self.rootFilesystem = nil
+        self.apfsRootEncrypted = nil
+      }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -708,6 +733,8 @@
       case stubOverride = "stub_override"
       case developerInstallMode = "developer_install_mode"
       case developerStubName = "developer_stub_name"
+      case rootFilesystem = "root_filesystem"
+      case apfsRootEncrypted = "apfs_root_encrypted"
     }
   }
 

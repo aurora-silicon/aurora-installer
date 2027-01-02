@@ -806,6 +806,7 @@
     /// startup selection for an installed system.
     func requestRestart() -> Bool
     func setEncryptLinuxDisk(_ encrypt: Bool)
+    func setRootFilesystem(_ choice: RootFilesystemChoice)
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws
@@ -887,6 +888,7 @@
       try await resumeInstallation(journal: journal, preparation: preparation, startedAt: startedAt)
     }
     public func cancelPayloadPrefetchOnQuit() { cancelPayloadPrefetch() }
+    public func setRootFilesystem(_ choice: RootFilesystemChoice) { _ = choice }
     public func preparePreservedReinstallPlan(
       progress _: @escaping @Sendable (AssetProgressUpdate) -> Void
     ) async throws -> PlanPreparationDisplay {

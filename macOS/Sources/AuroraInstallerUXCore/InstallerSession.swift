@@ -124,6 +124,7 @@
     public private(set) var shutdownMessage: String?
     public private(set) var restartMessage: String?
     public private(set) var encryptLinuxDisk = true
+    public private(set) var rootFilesystem: RootFilesystemChoice = .btrfs
     public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
     private let simulatesSharing: Bool
@@ -1025,6 +1026,18 @@
       case .planReview, .awaitingInstall:
         encryptLinuxDisk = value
         environment.setEncryptLinuxDisk(value)
+      default:
+        break
+      }
+    }
+
+    public func setRootFilesystem(_ value: RootFilesystemChoice) {
+      guard !isBusy && !isExecuting else { return }
+      switch phase {
+      case .planReview(let plan, _), .awaitingInstall(let plan, _, _):
+        guard !plan.preservesStage1, !plan.updatesBootLoader else { return }
+        rootFilesystem = value
+        environment.setRootFilesystem(value)
       default:
         break
       }
@@ -2138,6 +2151,8 @@
       refusedPlan = nil
       encryptLinuxDisk = allowsEncryption
       environment.setEncryptLinuxDisk(allowsEncryption)
+      rootFilesystem = .btrfs
+      environment.setRootFilesystem(.btrfs)
       bootMode = .dualBoot
       stopPrefetch()
     }

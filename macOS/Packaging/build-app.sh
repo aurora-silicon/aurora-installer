@@ -58,11 +58,12 @@ export AURORA_ENABLE_OMARCHY="${AURORA_ENABLE_OMARCHY-0}"
   || fail "AURORA_ENABLE_OMARCHY must be 0 or 1"
 
 # Local payload support is compiled only in an explicitly requested debug test
-# build. Release configuration always compiles it out.
+# build. Release configuration optimizes for size to stay within the 32 MiB
+# on-demand download budget and always compiles local payload support out.
 build_configuration=release
-# Empty outside local payload test builds; /bin/bash 3.2 (macOS) treats an
-# empty array as unbound under set -u, so it is expanded with ${a[@]+...}.
-swift_test_arguments=()
+# /bin/bash 3.2 (macOS) treats an empty array as unbound under set -u, so it is
+# expanded with ${a[@]+...}.
+swift_test_arguments=(-Xswiftc -Osize)
 if [[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]]; then
   [[ ${AURORA_DEVELOPER_BUILD:-0} == "1" ]] \
     || fail "local payload test builds require a sealed developer build"

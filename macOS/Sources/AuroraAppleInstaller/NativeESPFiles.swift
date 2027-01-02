@@ -380,6 +380,9 @@
         from: file.readEvidence("native-os-partition-baseline"))
       expected.partitions.append(contentsOf: parts.partitions)
       expected.partitions.sort { $0.offset < $1.offset }
+      if let apfsContainer = parts.apfsRootContainer {
+        expected.containers.append(apfsContainer)
+      }
       guard parts.plan == approved.planDigest, parts.partitions.count == 3,
         parts.layout.parts.count == 3,
         NativeESPLabelAdmission.matches(
@@ -400,9 +403,13 @@
         let saved = try JSONDecoder().decode(
           NativeRawImageReceipt.self,
           from: file.readEvidence("native-image-" + name))
+        let expectedVerification =
+          index == 1 && parts.apfsRoot != nil
+          ? NativeAPFSStageWriter.verificationMethod
+          : "source-sha256-write-flushed-v1"
         guard saved.partitionUUID == parts.partitions[index + 1].uuid.lowercased(),
           saved.partitionSizeBytes == parts.partitions[index + 1].size,
-          saved.verification == "source-sha256-write-flushed-v1"
+          saved.verification == expectedVerification
         else { throw NativeRawImageError.invalidTarget }
       }
       // The owner is resolved from this pass's layout, read again right after.
@@ -534,9 +541,17 @@
       }
       if let image = parts.layout.installIDs {
         let own = NativeInstallIDs(stubUUID: stub.uuid, planDigest: approved.planDigest)
-        let document = try own.document(
-          image: image, bootPartitionUUID: parts.partitions[1].uuid,
-          rootPartitionUUID: parts.partitions[2].uuid)
+        let document: Data
+        if let apfsRoot = parts.apfsRoot {
+          document = try own.apfsDocument(
+            image: image, bootPartitionUUID: parts.partitions[1].uuid,
+            rootPartitionUUID: parts.partitions[2].uuid,
+            rootVolumeUUID: apfsRoot.volumeUUID, encrypted: apfsRoot.encrypted)
+        } else {
+          document = try own.document(
+            image: image, bootPartitionUUID: parts.partitions[1].uuid,
+            rootPartitionUUID: parts.partitions[2].uuid)
+        }
         let identity: NativeStubFileIdentity
         if try file.containsEvidence(NativeInstallIDs.receiptName) {
           identity = try JSONDecoder().decode(

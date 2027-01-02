@@ -749,7 +749,7 @@
         let target = try plan.live(member, in: current)
         try record("removing-\(member.uuid)")
         do {
-          if plan.kind == .eraseToFreeSpace ? member.type == "Apple_APFS" : index == 0 {
+          if member.type == "Apple_APFS" {
             // Without a new name, current macOS deletes the physical store too.
             try disks.deleteContainer(target, disk: current.disk)
           } else {

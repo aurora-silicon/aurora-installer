@@ -188,11 +188,15 @@
         let image = try JSONDecoder().decode(
           NativeRawImageReceipt.self, from: file.readEvidence("native-image-" + name))
         let partition = target.partitions.partitions[index + 1]
+        let expectedVerification =
+          index == 1 && target.partitions.apfsRoot != nil
+          ? NativeAPFSStageWriter.verificationMethod
+          : "source-sha256-write-flushed-v1"
         guard image.partitionIdentifier == partition.identifier,
           image.partitionUUID == partition.uuid.lowercased(),
           image.partitionSizeBytes == partition.size,
           image.installedBytes > 0, image.installedBytes <= partition.size,
-          image.verification == "source-sha256-write-flushed-v1"
+          image.verification == expectedVerification
         else { throw NativeHandoffValidationError.invalidEvidence }
         if index == 0 {
           guard

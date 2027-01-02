@@ -113,7 +113,9 @@
           (expected["image"] as? String ?? expected["source"] as? String) == part.population,
           part.population == ["esp", "boot.img", "root.img"][index],
           part.verification == (index == 0 ? "copied-tree-sha256" : "raw-prefix-sha256")
-            || (index == 2 && part.verification == "source-sha256-write-flushed-v1"),
+            || (index == 2
+              && (part.verification == "source-sha256-write-flushed-v1"
+                || part.verification == NativeAPFSStageWriter.verificationMethod)),
           part.installedBytes > 0, part.installedBytes <= part.partitionSizeBytes,
           Self.uuid(part.partitionUuid), Self.partition(part.partitionIdentifier),
           Self.hash(part.contentSha256)
@@ -172,9 +174,15 @@
         .sorted { $0.offset < $1.offset }
       guard parts.count == 3 else { throw NativeHandoffValidationError.changedLayout }
       for (part, recorded) in zip(parts, installed.populatedPartitions) {
+        let expectedType =
+          recorded.name == "EFI"
+          ? "EFI"
+          : (recorded.name == "Root"
+            && recorded.verification == NativeAPFSStageWriter.verificationMethod
+            ? "Apple_APFS" : "Linux Filesystem")
         guard part.uuid.lowercased() == recorded.partitionUuid.lowercased(),
           part.size == recorded.partitionSizeBytes, part.end <= end,
-          part.type == (recorded.name == "EFI" ? "EFI" : "Linux Filesystem")
+          part.type == expectedType
         else {
           throw NativeHandoffValidationError.changedLayout
         }

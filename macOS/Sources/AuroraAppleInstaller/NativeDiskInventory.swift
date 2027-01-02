@@ -55,6 +55,8 @@
       guard Set(containers.map(\.storeUUID)).count == containers.count else {
         throw NativeInspectionError.invalidLayout
       }
+      let collected = NativeCollectedDisk(snapshot: snapshot, containers: containers)
+      let known = try NativeKnownInstallations.recognize(collected)
       var candidates = [EngineInstallCandidate]()
       func candidate(
         _ kind: String, _ source: String, _ offset: UInt64, _ length: UInt64,
@@ -85,6 +87,13 @@
         else { continue }
         guard facts.capacity == part.size, facts.free <= facts.capacity
         else { throw NativeInspectionError.invalidLayout }
+        // Never offer to shrink an APFS container that belongs to an existing
+        // Linux installation (such as an experimental APFS root container).
+        guard
+          !known.contains(where: {
+            $0.overlaps(offsetBytes: part.offset, lengthBytes: part.size)
+          })
+        else { continue }
         guard resizeEligible(diskSize: snapshot.diskSize, free: facts.free, systems: facts.systems)
         else { continue }
         guard facts.preferredMinimum > 0, facts.preferredMinimum <= facts.capacity else {
@@ -109,7 +118,9 @@
         guard stubs.count == 1, let stub = stubs.first, index + 3 < rows.count else { continue }
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].name == "EFI - OMARC",
-          members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem"
+          members[2].type == "Linux Filesystem",
+          members[3].type == "Linux Filesystem"
+            || NativeKnownInstallations.isLinuxAPFSRoot(members[3], in: collected)
         else { continue }
         let start =
           index > 0 && rows[index - 1].partition == nil ? rows[index - 1].offset : part.offset
@@ -133,8 +144,7 @@
             minimum: length >= bounds.recommended ? bounds.recommended : bounds.floor,
             identity: InstallerDigest.lengthPrefixedSHA256(fields).rawValue))
       }
-      let collected = NativeCollectedDisk(snapshot: snapshot, containers: containers)
-      for known in try NativeKnownInstallations.recognize(collected) {
+      for known in known {
         guard
           let preserved = try? NativePreservedInstallTarget.recognize(
             collected, sourceIdentifier: known.sourceIdentifier)

@@ -21,6 +21,7 @@
       2_300_000_000...2_700_000_000, 5_800_000_000...6_200_000_000,
     ]
     static let maximumESP: UInt64 = 1 << 30
+    static let maximumBoot: UInt64 = 4 << 30
 
     static func recognize(_ snapshot: RemovalSnapshot) throws -> RemovalLayout {
       let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
@@ -57,7 +58,17 @@
       func refuse(_ finding: String) -> RemovalFailure {
         RemovalFailure(message: RemovalText.refusal(finding, stranded: stranded, snapshot))
       }
-      let kinds = middle.map { classify($0, snapshot) }
+      var kinds = middle.map { classify($0, snapshot) }
+      // An experimental APFS Linux root container occupies slot 3 directly
+      // after [stub, esp, boot] as a single-volume unroled APFS container
+      // named "Aurora Linux". Standalone or user APFS data containers remain
+      // `.foreign` and are refused.
+      if kinds.count >= 4, kinds[0] == .stub, kinds[1] == .esp, kinds[2] == .linux,
+        middle[2].size <= maximumBoot,
+        kinds[3] == .foreign, isLinuxAPFSRoot(middle[3], snapshot)
+      {
+        kinds[3] = .linuxAPFS
+      }
       let others = zip(middle, kinds).filter { $0.1 == .otherSystem }.map(\.0)
       if !others.isEmpty { throw refuse(RemovalText.otherSystem(others, snapshot)) }
       let foreign = zip(middle, kinds).filter { $0.1 == .foreign }.map(\.0)
@@ -83,9 +94,13 @@
       let stubs = zip(installationParts, installationKinds).filter { $0.1 == .stub }.map(\.0)
       if stubs.count > 1 { throw refuse(RemovalText.several(stubs, snapshot)) }
       if stubs.isEmpty { throw refuse(RemovalText.partial(middle, snapshot)) }
+      let linuxTail = Array(installationKinds.dropFirst(2))
+      let validTail =
+        linuxTail.allSatisfy({ $0 == .linux })
+        || (linuxTail.count == 2 && linuxTail[0] == .linux && linuxTail[1] == .linuxAPFS)
       guard installationParts.count >= 2, installationParts.count <= 4,
         installationKinds[0] == .stub, installationKinds[1] == .esp,
-        installationKinds.dropFirst(2).allSatisfy({ $0 == .linux }),
+        validTail,
         installationParts[1].size <= maximumESP,
         zip(installationParts, installationParts.dropFirst()).allSatisfy({
           $1.offset - $0.end < memberGap
@@ -101,7 +116,17 @@
         macOS: macOS, target: growthEnd - macOS.offset)
     }
 
-    enum Kind: Equatable { case stub, esp, linux, otherSystem, foreign }
+    enum Kind: Equatable { case stub, esp, linux, linuxAPFS, otherSystem, foreign }
+
+    static func isLinuxAPFSRoot(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Bool {
+      guard part.type == "Apple_APFS", part.uuid != snapshot.macOSStoreUUID else { return false }
+      let containers = snapshot.containers.filter { $0.storeUUID == part.uuid }
+      guard containers.count == 1, containers[0].volumes.count == 1,
+        containers[0].volumes[0].roles.isEmpty,
+        containers[0].volumes[0].name == NativeOSPartitionsExecution.apfsRootVolumeName
+      else { return false }
+      return true
+    }
 
     static func classify(_ part: RemovalPartition, _ snapshot: RemovalSnapshot) -> Kind {
       switch part.type {

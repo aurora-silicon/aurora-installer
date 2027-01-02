@@ -119,61 +119,99 @@
   struct NativeOSPartitionPlatform: Sendable {
     var disks: NativeAPFSPlatform
     var command: @Sendable (String, [String], FileHandle) throws -> Void
+    var commandWithInput: @Sendable (String, [String], Data) throws -> Void
+
+    init(
+      disks: NativeAPFSPlatform,
+      command: @escaping @Sendable (String, [String], FileHandle) throws -> Void,
+      commandWithInput: (@Sendable (String, [String], Data) throws -> Void)? = nil
+    ) {
+      self.disks = disks
+      self.command = command
+      self.commandWithInput =
+        commandWithInput
+        ?? { executable, arguments, input in
+          let pipe = Pipe()
+          try pipe.fileHandleForWriting.write(contentsOf: input)
+          try pipe.fileHandleForWriting.close()
+          defer { try? pipe.fileHandleForReading.close() }
+          try command(executable, arguments, pipe.fileHandleForReading)
+        }
+    }
+
     static var live: Self {
-      Self(
+      let runCommand: @Sendable (String, [String], FileHandle, [Data]) throws -> Void = {
+        executable, arguments, inputHandle, secrets in
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
+        process.standardInput = inputHandle
+        // Keep the tool's own words for the log and the person: diskutil
+        // and newfs_msdos explain a refusal on standard error.
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+        let output = BoundedStandardErrorCollector(limit: 4_096)
+        let errors = BoundedStandardErrorCollector(limit: 16_384)
+        try output.start(reading: outputPipe.fileHandleForReading)
+        defer { output.cancel() }
+        try errors.start(reading: errorPipe.fileHandleForReading)
+        defer { errors.cancel() }
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        try Task.checkCancellation()
+        let change = DiskLayoutCache.shared.starting(executable, arguments)
+        defer { change?.finish() }
+        let log = InstallerProcessLog.begin(executable, arguments, secrets: secrets)
+        do { try process.run() } catch {
+          log?.failed("Couldn't start")
+          throw error
+        }
+        let deadline = DispatchTime.now() + .seconds(300)
+        while exited.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+          if Task.isCancelled || DispatchTime.now() >= deadline {
+            if process.isRunning { process.terminate() }
+            if exited.wait(timeout: .now() + .seconds(5)) == .timedOut, process.isRunning {
+              kill(process.processIdentifier, SIGKILL)
+              _ = exited.wait(timeout: .now() + .seconds(2))
+            }
+            log?.failed(Task.isCancelled ? "Stopped when the task was cancelled" : "Stopped")
+            try Task.checkCancellation()
+            throw NativeOSPartitionError.commandFailed
+          }
+        }
+        let failed = process.terminationReason != .exit || process.terminationStatus != 0
+        let captured = failed ? errors.finish() : (data: Data(), truncated: false)
+        log?.end(process, standardError: captured.data, truncated: captured.truncated)
+        guard failed else { return }
+        let formatting = executable.hasSuffix("/newfs_msdos")
+        throw NativeToolFailure(
+          action: formatting
+            ? "The new startup partition couldn't be formatted"
+            : "A new partition couldn't be created",
+          executable: executable, process: process, standardError: captured.data,
+          truncated: captured.truncated, standardOutput: output.finish().data, secrets: secrets)
+      }
+      return Self(
         disks: .live,
         command: { executable, arguments, lease in
-          let process = Process()
-          process.executableURL = URL(fileURLWithPath: executable)
-          process.arguments = arguments
-          process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
-          process.standardInput = lease
-          // Keep the tool's own words for the log and the person: diskutil
-          // and newfs_msdos explain a refusal on standard error.
-          let outputPipe = Pipe()
-          let errorPipe = Pipe()
-          process.standardOutput = outputPipe
-          process.standardError = errorPipe
-          let output = BoundedStandardErrorCollector(limit: 4_096)
-          let errors = BoundedStandardErrorCollector(limit: 16_384)
-          try output.start(reading: outputPipe.fileHandleForReading)
-          defer { output.cancel() }
-          try errors.start(reading: errorPipe.fileHandleForReading)
-          defer { errors.cancel() }
-          let exited = DispatchSemaphore(value: 0)
-          process.terminationHandler = { _ in exited.signal() }
-          try Task.checkCancellation()
-          let change = DiskLayoutCache.shared.starting(executable, arguments)
-          defer { change?.finish() }
-          let log = InstallerProcessLog.begin(executable, arguments)
-          do { try process.run() } catch {
-            log?.failed("Couldn't start")
-            throw error
-          }
-          let deadline = DispatchTime.now() + .seconds(300)
-          while exited.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
-            if Task.isCancelled || DispatchTime.now() >= deadline {
-              if process.isRunning { process.terminate() }
-              if exited.wait(timeout: .now() + .seconds(5)) == .timedOut, process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                _ = exited.wait(timeout: .now() + .seconds(2))
-              }
-              log?.failed(Task.isCancelled ? "Stopped when the task was cancelled" : "Stopped")
-              try Task.checkCancellation()
-              throw NativeOSPartitionError.commandFailed
+          try runCommand(executable, arguments, lease, [])
+        },
+        commandWithInput: { executable, arguments, input in
+          let pipe = Pipe()
+          try pipe.fileHandleForWriting.write(contentsOf: input)
+          try pipe.fileHandleForWriting.close()
+          defer { try? pipe.fileHandleForReading.close() }
+          var secrets = [Data]()
+          if !input.isEmpty {
+            secrets.append(input)
+            if input.last == 0x0A, input.count > 1 {
+              secrets.append(input.dropLast())
             }
           }
-          let failed = process.terminationReason != .exit || process.terminationStatus != 0
-          let captured = failed ? errors.finish() : (data: Data(), truncated: false)
-          log?.end(process, standardError: captured.data, truncated: captured.truncated)
-          guard failed else { return }
-          let formatting = executable.hasSuffix("/newfs_msdos")
-          throw NativeToolFailure(
-            action: formatting
-              ? "The new startup partition couldn't be formatted"
-              : "A new partition couldn't be created",
-            executable: executable, process: process, standardError: captured.data,
-            truncated: captured.truncated, standardOutput: output.finish().data)
+          try runCommand(executable, arguments, pipe.fileHandleForReading, secrets)
         })
     }
   }
@@ -211,12 +249,21 @@
   }
 
   struct NativeOSPartitionsExecution: NativeOSPartitionsExecuting {
+    struct APFSRootInfo: Codable, Equatable, Sendable {
+      let containerUUID: String
+      let volumeUUID: String
+      let volumeName: String
+      let encrypted: Bool
+    }
     struct Receipt: Codable {
       let plan: String
       let stubUUID: String
       let layout: NativeOSPartitionPlan
       let partitions: [RemovalPartition]
+      var apfsRoot: APFSRootInfo? = nil
+      var apfsRootContainer: RemovalContainer? = nil
     }
+    static let apfsRootVolumeName = "Aurora Linux"
     let package: ImportedEngineHandoffPackage
     let approved: ValidatedEnginePlan
     let layout: NativeOSPartitionPlan
@@ -282,18 +329,35 @@
       }
       var created = [RemovalPartition]()
       var expected = baseline
+      var apfsRootInfo: APFSRootInfo?
+      var apfsRootContainer: RemovalContainer?
       for (index, part) in layout.parts.enumerated() {
+        let isAPFSRoot = index == 2 && package.rootFilesystem == .apfs
+        let expectedType =
+          part.type == "EFI" ? "EFI" : (isAPFSRoot ? "Apple_APFS" : "Linux Filesystem")
         let receiptName = "native-os-partition-" + String(index)
         if try file.containsEvidence(receiptName) {
           let saved = try JSONDecoder().decode(
             RemovalPartition.self, from: file.readEvidence(receiptName))
           let offset = created.last?.end ?? stub.end
           guard saved.offset == offset, saved.size == part.bytes,
-            saved.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem"),
+            saved.type == expectedType,
             saved.end <= end, let live = current.partitions.first(where: { $0.uuid == saved.uuid }),
             NativeESPLabelAdmission.matches(live, saved: saved, label: part.fatLabel)
           else { throw NativeOSPartitionError.changedLayout }
           try platform.disks.verifyPartition(live, current.disk)
+          if isAPFSRoot {
+            let matching = current.containers.filter { $0.storeUUID == live.uuid }
+            guard matching.count == 1, let container = matching.first,
+              container.volumes.count == 1, let vol = container.volumes.first,
+              vol.roles.isEmpty, UUID(uuidString: vol.uuid) != nil
+            else { throw NativeOSPartitionError.changedLayout }
+            apfsRootInfo = APFSRootInfo(
+              containerUUID: container.uuid, volumeUUID: vol.uuid,
+              volumeName: vol.name, encrypted: package.apfsRootEncrypted)
+            apfsRootContainer = container
+            expected.containers.append(container)
+          }
           created.append(live)
           expected.partitions.append(live)
           expected.partitions.sort { $0.offset < $1.offset }
@@ -323,27 +387,77 @@
         // Resolve again after the snapshot and journal work, just before diskutil.
         try platform.disks.verifyPartition(predecessor, current.disk)
         try Task.checkCancellation()
+        let partitionTypeArg = isAPFSRoot ? "%Apple_APFS%" : "%" + part.type + "%"
         try platform.command(
           "/usr/sbin/diskutil",
           [
             "addPartition", predecessor.identifier,
-            "%" + part.type + "%", "%noformat%", String(part.bytes),
+            partitionTypeArg, "%noformat%", String(part.bytes),
           ], lease)
         var after = try platform.disks.snapshot()
         let known = Set(current.partitions.map(\.uuid))
         let added = after.partitions.filter { !known.contains($0.uuid) }
         guard added.count == 1, let new = added.first,
           new.offset == predecessor.end, new.size == part.bytes, new.end <= end,
-          new.type == (part.type == "EFI" ? "EFI" : "Linux Filesystem")
+          new.type == expectedType
         else { throw NativeOSPartitionError.changedLayout }
         var remainder = after
         remainder.partitions.removeAll { $0.uuid == new.uuid }
+        if isAPFSRoot {
+          remainder.containers.removeAll { $0.storeUUID == new.uuid }
+        }
         guard
           NativeUpdateVolumeAdmission.matches(
             remainder, recorded: current, stubStoreUUID: stub.uuid)
         else { throw NativeOSPartitionError.changedLayout }
         try platform.disks.verifyPartition(new, after.disk)
-        if let label = part.fatLabel {
+        if isAPFSRoot {
+          // Create a separate APFS container and one Case-sensitive APFS
+          // volume (optionally FileVault-encrypted with the owner's password).
+          try Task.checkCancellation()
+          try platform.command(
+            "/usr/sbin/diskutil", ["apfs", "createContainer", new.identifier], lease)
+          after = try DiskLayoutCache.fresh { try platform.disks.snapshot() }
+          let emptyContainers = after.containers.filter { $0.storeUUID == new.uuid }
+          guard emptyContainers.count == 1, let emptyContainer = emptyContainers.first,
+            let liveNew = after.partitions.first(where: { $0.uuid == new.uuid })
+          else { throw NativeOSPartitionError.changedLayout }
+          let reference = try platform.disks.containerReference(liveNew, emptyContainer)
+          let volumeName = Self.apfsRootVolumeName
+          if package.apfsRootEncrypted {
+            var passphraseInput = authorization.password
+            passphraseInput.append(0x0A)
+            try platform.commandWithInput(
+              "/usr/sbin/diskutil",
+              [
+                "apfs", "addVolume", reference, "Case-sensitive APFS", volumeName,
+                "-stdinpassphrase", "-nomount",
+              ],
+              passphraseInput)
+          } else {
+            try platform.command(
+              "/usr/sbin/diskutil",
+              ["apfs", "addVolume", reference, "Case-sensitive APFS", volumeName, "-nomount"],
+              lease)
+          }
+          after = try DiskLayoutCache.fresh { try platform.disks.snapshot() }
+          let populated = after.containers.filter { $0.storeUUID == new.uuid }
+          guard populated.count == 1, let container = populated.first,
+            container.volumes.count == 1, let vol = container.volumes.first,
+            vol.roles.isEmpty, UUID(uuidString: vol.uuid) != nil
+          else { throw NativeOSPartitionError.changedLayout }
+          remainder = after
+          remainder.partitions.removeAll { $0.uuid == new.uuid }
+          remainder.containers.removeAll { $0.storeUUID == new.uuid }
+          guard
+            NativeUpdateVolumeAdmission.matches(
+              remainder, recorded: current, stubStoreUUID: stub.uuid)
+          else { throw NativeOSPartitionError.changedLayout }
+          apfsRootInfo = APFSRootInfo(
+            containerUUID: container.uuid, volumeUUID: vol.uuid,
+            volumeName: vol.name, encrypted: package.apfsRootEncrypted)
+          apfsRootContainer = container
+        } else if let label = part.fatLabel {
           try Task.checkCancellation()
           var arguments = ["-F", "32", "-v", label]
           if layout.installIDs != nil {
@@ -401,7 +515,9 @@
         encode(
           Receipt(
             plan: approved.planDigest, stubUUID: stub.uuid,
-            layout: layout, partitions: created)), identifier: "native-os-partitions")
+            layout: layout, partitions: created,
+            apfsRoot: apfsRootInfo, apfsRootContainer: apfsRootContainer)),
+        identifier: "native-os-partitions")
     }
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {
