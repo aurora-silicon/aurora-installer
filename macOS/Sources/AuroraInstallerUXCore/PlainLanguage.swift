@@ -223,7 +223,7 @@
       "The installer stops this installation and lets you choose a system again. Its record and diagnostics are kept. The Linux partitions stay as this attempt left them, so Linux may not start until you install or reset it again."
     public static let startOverConfirmationAction = "Start over"
     public static let startOverFailed =
-      "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
+      "Couldn’t start over. If the installation is still running, let it finish."
     public static let cancel = "Cancel"
     /// From the restart page to the Partitions screen: install another
     /// system, reset one or erase one.

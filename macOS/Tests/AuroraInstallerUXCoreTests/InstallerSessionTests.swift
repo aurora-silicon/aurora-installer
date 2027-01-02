@@ -244,8 +244,13 @@
       XCTAssertEqual(refusing.startOverCount, 1)
       XCTAssertTrue(other.hasExecutionStarted)
       XCTAssertFalse(other.canStartOver)
-      XCTAssertNotNil(other.startOverMessage)
-      guard case .failed = other.phase else { return XCTFail("Expected the failure to remain") }
+      guard case .failed(let failure) = other.phase else {
+        return XCTFail("Expected the failure to remain")
+      }
+      XCTAssertTrue(failure.plainDetail.contains("couldn’t confirm whether disk changes started"))
+      let message = try XCTUnwrap(other.startOverMessage)
+      XCTAssertTrue(message.contains("Couldn’t start over"))
+      XCTAssertFalse(message.contains("The disk wasn’t changed."))
     }
 
     func testPriorBootInterruptedJobOffersStartOverAndRecoversCleanly() async throws {
@@ -921,6 +926,8 @@
       await second.waitUntilEntered()
 
       await first.release()
+      await waitUntil { environment.prefetchCompletedCount == 1 }
+      XCTAssertNotEqual(environment.payloadPrefetchState, .verified)
       try await Task.sleep(for: .milliseconds(50))
       XCTAssertNotEqual(session.prefetchState, .verified)
       session.setAcknowledged(true)
@@ -2327,6 +2334,40 @@
       XCTAssertEqual(environment.lastEncryptLinuxDisk, false)
     }
 
+    func testDelayedNetworkProgressUsesTheCurrentDownloadState() async {
+      let environment = MockInstallerEnvironment()
+      environment.payloadPrefetchRequired = true
+      environment.initialPrefetchState = .verifying
+      let gate = OperationGate()
+      environment.prefetchGate = gate
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      await gate.waitUntilEntered()
+      await waitUntil { session.prefetchState == .verifying }
+
+      // Change the live state before the main actor handles the earlier callback.
+      let prompt = PayloadPrefetchState.awaitingMeteredConfirmation(total: 4096)
+      environment.emitPrefetchState(.waitingForNetwork)
+      environment.payloadPrefetchState = prompt
+      await waitUntil { session.prefetchState != .verifying }
+      XCTAssertEqual(session.prefetchState, prompt)
+      XCTAssertTrue(session.canApproveMeteredPrefetch)
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      environment.emitPrefetchState(prompt)
+      environment.payloadPrefetchState = .waitingForNetwork
+      await waitUntil { session.prefetchState != prompt }
+      XCTAssertEqual(session.prefetchState, .waitingForNetwork)
+      XCTAssertFalse(session.canApproveMeteredPrefetch)
+      XCTAssertEqual(environment.prefetchApproveMeteredCount, 0)
+      XCTAssertFalse(session.canStartWithCurrentPrefetch(for: environment.plan))
+
+      await gate.release()
+      await waitUntil { session.prefetchState == .verified }
+    }
+
     func testParallelPayloadDownloadAllowsFreshInstallWhileDownloadingWithoutWaiting()
       async throws
     {
@@ -2689,7 +2730,12 @@
     private(set) var cancelsBeforePrepare = 0
     var prefetchFailure = false
     var initialPrefetchState: PayloadPrefetchState = .idle
-    var payloadPrefetchState: PayloadPrefetchState = .idle
+    private let prefetchStateLock = NSLock()
+    private var latestPrefetchState: PayloadPrefetchState = .idle
+    var payloadPrefetchState: PayloadPrefetchState {
+      get { prefetchStateLock.withLock { latestPrefetchState } }
+      set { prefetchStateLock.withLock { latestPrefetchState = newValue } }
+    }
 
     func preparePlan(
       auroraBytes: UInt64?,
@@ -2798,6 +2844,11 @@
     }
 
     private var prefetchProgress: (@Sendable (PayloadPrefetchState) -> Void)?
+    private var prefetchGeneration = 0
+    private var prefetchCompleted = 0
+    var prefetchCompletedCount: Int {
+      prefetchStateLock.withLock { prefetchCompleted }
+    }
 
     func emitPrefetchState(_ state: PayloadPrefetchState) {
       payloadPrefetchState = state
@@ -2807,13 +2858,21 @@
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
+      let (generation, gate, fails, initial) = prefetchStateLock.withLock {
+        prefetchGeneration += 1
+        return (prefetchGeneration, prefetchGate, prefetchFailure, initialPrefetchState)
+      }
       prefetchStartCount += 1
       prefetchProgress = progress
-      progress(initialPrefetchState)
-      let fails = prefetchFailure
-      await prefetchGate?.wait()
+      emitPrefetchState(initial)
+      await gate?.wait()
       if fails { throw PayloadPrefetchError.failed("retry") }
-      payloadPrefetchState = .verified
+      prefetchStateLock.withLock {
+        if prefetchGeneration == generation {
+          latestPrefetchState = .verified
+        }
+        prefetchCompleted += 1
+      }
       progress(.verified)
     }
 
@@ -2830,6 +2889,7 @@
 
     func cancelPayloadPrefetch() {
       prefetchCancelCount += 1
+      prefetchStateLock.withLock { prefetchGeneration += 1 }
     }
 
     private(set) var prefetchRestartCount = 0
