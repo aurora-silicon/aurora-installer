@@ -147,6 +147,98 @@
       }
     }
 
+    func testACustomStage2CompletesFreshAndStartedHandoffs() async throws {
+      for executeWindow in [false, true] {
+        for retry in [false, true] {
+          let fixture = try NativeRecoveryHandoffFixture()
+          defer { fixture.remove() }
+          try fixture.writeCustomStage2(
+            Data("a developer's stage two".utf8), executeWindow: executeWindow)
+          if retry {
+            let journal = try NativeRecoveryJournal(
+              url: fixture.journalURL, package: fixture.package, owner: geteuid())
+            try journal.beginHandoff()
+          }
+          let result = try await fixture.executor().execute(
+            package: fixture.package, journal: fixture.journalURL,
+            authorization: fixture.authorization(), requirement: "fixture")
+          XCTAssertEqual(
+            try AppleInstallerTrustCore().validateEngineTranscript(result).completion,
+            .awaitingRecovery)
+          XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
+        }
+      }
+    }
+
+    func testACustomStage2MustMatchTheImportedFileAndTheInstallationRecord() async throws {
+      let custom = Data("a developer's stage two".utf8)
+      let other = Data("somebody else's stage 2".utf8)
+      XCTAssertEqual(custom.count, other.count)
+      for executeWindow in [false, true] {
+        for fault in ["release", "changed", "missing", "replaced", "unrequested", "neighbour"] {
+          let fixture = try NativeRecoveryHandoffFixture()
+          defer { fixture.remove() }
+          let path = AuraStage1Format.stage2Path(executeWindow: executeWindow)
+          let release = try fixture.writeCustomStage2(custom, executeWindow: executeWindow)
+          let stage2 = fixture.esp.appendingPathComponent(path)
+          switch fault {
+          case "release": try release.write(to: stage2)
+          case "changed": try other.write(to: stage2)
+          case "missing": try FileManager.default.removeItem(at: stage2)
+          case "replaced":
+            // The ESP and the package agree, but not with the installation record.
+            try other.write(to: stage2)
+            try fixture.importCustomStage2(other)
+          case "unrequested": fixture.setCustomObjects(stage1: nil, stage2: nil)
+          default:
+            try Data("changed".utf8).write(
+              to: fixture.esp.appendingPathComponent("EFI/BOOT/BOOTAA64.EFI"))
+          }
+          do {
+            _ = try await fixture.executor().execute(
+              package: fixture.package, journal: fixture.journalURL,
+              authorization: fixture.authorization(), requirement: "fixture")
+            XCTFail("Accepted a custom Stage 2 fault: \(fault)")
+          } catch {
+            XCTAssertNotNil(error as? NativeHandoffValidationError, String(describing: error))
+          }
+          XCTAssertEqual(fixture.blessCalls, 0, fault)
+          XCTAssertEqual(try fixture.journalSnapshot().state, .started, fault)
+        }
+      }
+    }
+
+    func testACustomStage1LeavesTheSecureStage1OffTheESP() async throws {
+      let secure = String(NativeBootChain.secureStage1MachO.dropFirst(4))
+      for fault in [nil, "present", "unrequested"] {
+        // A release whose common Stage 1, and so its secure one, suits this Mac.
+        let fixture = try NativeRecoveryHandoffFixture(2)
+        defer { fixture.remove() }
+        try fixture.addPayloadMember(
+          NativeBootChain.secureStage1MachO, Data("release secure stage one".utf8))
+        if fault != "unrequested" {
+          fixture.setCustomObjects(
+            stage1: fixture.package.packageURL.appendingPathComponent(
+              MachOBootObject.customStage1FileName), stage2: nil)
+        }
+        if fault == "present" {
+          try Data("release secure stage one".utf8).write(
+            to: fixture.esp.appendingPathComponent(secure))
+        }
+        do {
+          _ = try await fixture.executor().execute(
+            package: fixture.package, journal: fixture.journalURL,
+            authorization: fixture.authorization(), requirement: "fixture")
+          XCTAssertNil(fault)
+          XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
+        } catch {
+          XCTAssertNotNil(fault, String(describing: error))
+          XCTAssertNotNil(error as? NativeHandoffValidationError, String(describing: error))
+          XCTAssertEqual(fixture.blessCalls, 0)
+        }
+      }
+    }
+
     func testHandoffIncludesCommonStage1OnlyForTheChosenOverride() throws {
       let fixture = try NativeRecoveryHandoffFixture(0)
       defer { fixture.remove() }
@@ -706,11 +798,56 @@
     /// evidence and its checkpoint counting it.
     func writeMachOInstallation(confined: Data) throws {
       let member = "esp/" + AuraStage1Format.confinedStage2Path
+      try addPayloadMember(member, confined)
+      try confined.write(to: esp.appendingPathComponent(AuraStage1Format.confinedStage2Path))
+      try writeBootMode(executeWindow: true)
+      try recordESPTree(executeWindow: true)
+    }
+
+    /// Developer mode's custom Stage 2 as an installation leaves it: the
+    /// helper's private copy, the file on the ESP in place of the release's,
+    /// and the evidence counting it. Returns the release's Stage 2.
+    @discardableResult
+    func writeCustomStage2(_ bytes: Data, executeWindow: Bool) throws -> Data {
+      if executeWindow {
+        try writeMachOInstallation(confined: Data("confined stage two".utf8))
+      } else {
+        try writeBootMode(executeWindow: false)
+      }
+      let url = esp.appendingPathComponent(
+        AuraStage1Format.stage2Path(executeWindow: executeWindow))
+      let release = try Data(contentsOf: url)
+      try bytes.write(to: url)
+      try importCustomStage2(bytes)
+      try recordESPTree(executeWindow: executeWindow, customStage2: bytes)
+      return release
+    }
+
+    func importCustomStage2(_ bytes: Data) throws {
+      let url = package.packageURL.appendingPathComponent(MachOBootObject.customStage2FileName)
+      try? FileManager.default.removeItem(at: url)
+      try bytes.write(to: url)
+      XCTAssertEqual(chmod(url.path, 0o400), 0)
+      setCustomObjects(stage1: nil, stage2: url)
+    }
+
+    func setCustomObjects(stage1: URL?, stage2: URL?) {
+      package = ImportedEngineHandoffPackage(
+        packageURL: package.packageURL, manifestURL: package.manifestURL,
+        requestURL: package.requestURL, identityURL: package.identityURL,
+        metadataURL: package.metadataURL, payloadURL: package.payloadURL,
+        customStage1URL: stage1, customStage2URL: stage2,
+        bindingDigest: package.bindingDigest, planDigest: package.planDigest,
+        deviceIdentifier: package.deviceIdentifier, storeIdentifier: package.storeIdentifier,
+        installationIntent: package.installationIntent)
+    }
+
+    func addPayloadMember(_ member: String, _ bytes: Data) throws {
       let work = root.appendingPathComponent("payload-work")
       let file = work.appendingPathComponent(member)
       try FileManager.default.createDirectory(
         at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try confined.write(to: file)
+      try bytes.write(to: file)
       XCTAssertEqual(chmod(package.payloadURL.path, 0o600), 0)
       let zip = Process()
       zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
@@ -720,19 +857,31 @@
       zip.waitUntilExit()
       XCTAssertEqual(zip.terminationStatus, 0)
       XCTAssertEqual(chmod(package.payloadURL.path, 0o400), 0)
-      try confined.write(to: esp.appendingPathComponent(AuraStage1Format.confinedStage2Path))
+    }
+
+    private func writeBootMode(executeWindow: Bool) throws {
       var config = vector["config"] as! [String: Any]
-      config["bootMode"] = "macho"
-      config["stage2Path"] = AuraStage1Format.confinedStage2Path
+      config["bootMode"] = executeWindow ? "macho" : "macho-standard"
+      config["stage2Path"] = AuraStage1Format.stage2Path(executeWindow: executeWindow)
       try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]).write(
         to: system.appendingPathComponent("Aurora/Recovery/InstallData/install-config.json"))
-      // The tree hash the handoff recomputes, over the layout a padded Stage 1 gets.
+    }
+
+    /// Records the tree hash the handoff recomputes in the evidence and its checkpoint.
+    private func recordESPTree(executeWindow: Bool, customStage2: Data? = nil) throws {
       let evidence = try NativeHandoffEvidence(
         snapshot: journalSnapshot(), metadata: Data((vector["metadata"] as! String).utf8))
       let names = Set(
         (vector["espFiles"] as! [String: String]).keys.map { "esp/" + $0 }
-          + ["esp/m1n1/boot-j700.bin", "esp/m1n1/boot.bin", "esp/aurora/stage1.bin", member])
-      let layout = try evidence.espLayout(members: names, firmware: "26.6.2", executeWindow: true)
+          + ["esp/m1n1/boot-j700.bin", "esp/m1n1/boot.bin", "esp/aurora/stage1.bin"]
+          + (executeWindow ? ["esp/" + AuraStage1Format.confinedStage2Path] : []))
+      var layout = try evidence.espLayout(
+        members: names, firmware: "26.6.2", executeWindow: executeWindow)
+      if customStage2 != nil {
+        let path = AuraStage1Format.stage2Path(executeWindow: executeWindow)
+        layout = layout.filter { $0.value != path }
+        layout[MachOBootObject.customStage2FileName] = path
+      }
       var tree = SHA256()
       var installed: UInt64 = 0
       for name in layout.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {

@@ -502,13 +502,24 @@
         $0.name.hasPrefix("esp/") && !$0.name.hasSuffix("/")
       }
       // Only a padded configuration names the confined Stage 2 (checked above).
-      let layout = try evidence.espLayout(
+      var layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
         overrideVersion: package.freshStubVersion,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
+      // Developer mode's custom Stage 1 keeps the release's secure Stage 1 off
+      // the ESP (`NativeESPPayloadPlan.useCustomStage1`).
+      if package.customStage1URL != nil {
+        layout[NativeBootChain.secureStage1MachO] = nil
+      }
+      // The helper's own copy, checked against the package manifest when the
+      // package was imported and each time it is opened again.
+      let customStage2 = try package.customStage2URL.map {
+        try privateBytes($0, maximum: Int(MachOBootObject.maximumCustomStage2Bytes))
+      }
       try await Self.verifyESP(
         archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
-        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) })
+        installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) },
+        customStage2: customStage2.map { (path: stage2Path, bytes: $0) })
       for (part, livePart) in zip(
         evidence.installed.populatedPartitions.dropFirst(), liveParts.dropFirst())
       {
@@ -551,7 +562,8 @@
 
     static func verifyESP(
       archive: IPSWArchive, espMembers: [IPSWArchiveMember], layout: [String: String],
-      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?
+      espTree: NativeHandoffFileTree, esp: NativeHandoffEvidence.Partition, installIDs: Data?,
+      customStage2: (path: String, bytes: Data)? = nil
     ) async throws {
       var treeHash = SHA256()
       var installedBytes: UInt64 = 0
@@ -563,6 +575,19 @@
         treeHash.update(data: Data(SHA256.hash(data: expected)))
         installedBytes += UInt64(expected.count)
       }
+      // Developer mode's custom Stage 2, in place of the release's file. The
+      // installation recorded it under its own name, which sorts before every
+      // "esp/" archive member.
+      if let customStage2 {
+        guard
+          try espTree.read(
+            customStage2.path, maximum: Int(MachOBootObject.maximumCustomStage2Bytes))
+            == customStage2.bytes
+        else {
+          throw NativeHandoffValidationError.changedContent
+        }
+        include(MachOBootObject.customStage2FileName, customStage2.bytes)
+      }
       for member in espMembers.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) })
       {
         guard let relative = layout[member.name] else {
@@ -573,6 +598,7 @@
           }
           continue
         }
+        if relative == customStage2?.path { continue }
         let expected = try await archive.read(member, maximumBytes: 64 << 20)
         guard try espTree.read(relative, maximum: 64 << 20) == expected else {
           throw NativeHandoffValidationError.changedContent
