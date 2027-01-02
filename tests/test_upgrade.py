@@ -3724,7 +3724,7 @@ class ProgressRetryTests(unittest.TestCase):
     def test_stale_progress_cannot_strand_new_state(self):
         progress.begin(self.upgrade, self.progress, self.first)
         original = self.progress.read_bytes()
-        self.upgrade.remove_state()  # Previous fixture left progress behind.
+        self.upgrade.remove_state(self.first)  # Previous fixture left progress behind.
         with self.assertRaisesRegex(ValueError, "previous progress"):
             progress.begin(self.upgrade, self.progress, self.second)
         self.assertFalse(self.record.exists())
@@ -3758,7 +3758,7 @@ class ProgressRetryTests(unittest.TestCase):
                 self.assertEqual(self.upgrade.load_state(), verified)
         archived = progress.archive(self.upgrade, self.progress)
         self.assertEqual(archived, progress.archive(self.upgrade, self.progress))
-        self.upgrade.remove_state()
+        self.upgrade.remove_state(verified)
         self.start_attempt()
         progress.begin(self.upgrade, self.progress, self.second)
         self.assertNotEqual(self.progress.read_bytes(), original)
