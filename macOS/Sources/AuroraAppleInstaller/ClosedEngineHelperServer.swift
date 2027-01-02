@@ -184,6 +184,8 @@
     private var installConfConsumed = false
     private var recoveryAccountTargets: [String: (CompletedRecoveryInstallation, Date)] = [:]
     private var removalPlan: (ticket: AuroraRemovalTicket, plan: AuroraRemovalPlan, expires: Date)?
+    private var paginationRetirementDeadline: Task<Void, Never>?
+    private var paginationRetirementGeneration: UInt64 = 0
 
     public init(
       workingDirectory: URL,
@@ -267,13 +269,45 @@
       NativeRecoveryTemplate.removeOrphanedStagingDirectories(in: workingDirectory)
     }
 
-    /// Called only after a successful completion reply has been sent. A
+    /// Called only after a successful completion reply has been sent;
+    /// `delivered` fires once the connection that carried it has closed. A
     /// replacement hold refuses new work until the helper unregisters.
-    func retireAfterCompletion() {
+    func retireAfterCompletion(delivered: HelperReplyDelivery = .immediate) {
+      paginationRetirementGeneration &+= 1
+      paginationRetirementDeadline?.cancel()
+      paginationRetirementDeadline = nil
       guard selfUninstaller.shouldRetire else { return }
       guard work.beginReplacement(token: UUID().uuidString) else { return }
       retirement.set()
-      selfUninstaller.uninstallAfterRemoval()
+      selfUninstaller.uninstallAfterRemoval(delivered: delivered)
+    }
+
+    /// Keeps the helper available while the app drains remaining paginated log
+    /// pages after a terminal status reply, while preserving bounded cleanup if
+    /// the client disconnects and never returns for the next page.
+    @discardableResult
+    func deferRetirementForLogPagination(
+      timeout: Duration = LaunchdHelperSelfUninstaller.defaultDeliveryDeadline
+    ) -> UInt64 {
+      guard selfUninstaller.shouldRetire, !isRetiring else {
+        return paginationRetirementGeneration
+      }
+      paginationRetirementGeneration &+= 1
+      let generation = paginationRetirementGeneration
+      paginationRetirementDeadline?.cancel()
+      paginationRetirementDeadline = Task.detached { [weak self] in
+        try? await Task.sleep(for: timeout, clock: .suspending)
+        guard !Task.isCancelled else { return }
+        await self?.retireIfPaginationDeadlineCurrent(generation: generation)
+      }
+      return generation
+    }
+
+    /// Checks inside the actor that an expired pagination timer has not been
+    /// superseded by a newer page extending the deadline before retiring.
+    func retireIfPaginationDeadlineCurrent(generation: UInt64) {
+      guard paginationRetirementGeneration == generation else { return }
+      retireAfterCompletion(delivered: .immediate)
     }
 
     public func recoveryAccount(
@@ -844,6 +878,7 @@
     private let retirement: PackageInstalledAppRetirement
     private let mayRetirePackageApps: Bool
     private let initiatingUID: UInt32?
+    private let delivery: HelperReplyDelivery
 
     /// - Parameter version: the helper's build version, or empty when it
     ///   carries none.
@@ -857,13 +892,15 @@
       server: ClosedEngineHelperServer, version: String = "",
       retirement: PackageInstalledAppRetirement = PackageInstalledAppRetirement(),
       mayRetirePackageApps: Bool = ClosedEngineXPCServiceEndpoint.installedBySMJobBless(),
-      initiatingUID: UInt32? = nil
+      initiatingUID: UInt32? = nil,
+      delivery: HelperReplyDelivery = HelperReplyDelivery()
     ) {
       self.server = server
       self.version = version
       self.retirement = retirement
       self.mayRetirePackageApps = mayRetirePackageApps
       self.initiatingUID = initiatingUID
+      self.delivery = delivery
     }
 
     public static func runsFromPrivilegedHelperTools(
@@ -980,6 +1017,7 @@
       password: Data, reply: @escaping @Sendable (Data?, NSError?) -> Void
     ) {
       let server = server
+      let delivery = delivery
       Task {
         do {
           guard ticket.isEmpty || UUID(uuidString: ticket) != nil,
@@ -992,7 +1030,7 @@
             ticketID: UUID(uuidString: ticket), confirmation: confirmation,
             authorization: authorization, erasing: erasing)
           reply(try JSONEncoder().encode(result), nil)
-          if result.completed { await server.retireAfterCompletion() }
+          if result.completed { await server.retireAfterCompletion(delivered: delivery) }
         } catch {
           let message =
             (error as? RemovalFailure)?.message
@@ -1102,7 +1140,12 @@
         reply(try JSONEncoder().encode(snapshot), nil)
         if snapshot.endsHelperWork {
           let server = server
-          Task { await server.retireAfterCompletion() }
+          if snapshot.log?.more == true {
+            Task { await server.deferRetirementForLogPagination() }
+          } else {
+            let delivery = delivery
+            Task { await server.retireAfterCompletion(delivered: delivery) }
+          }
         }
       } catch {
         reply(nil, InstallerJobXPCCodec.serviceError(error))
@@ -1322,8 +1365,13 @@
       connection.exportedInterface = NSXPCInterface(
         with: ClosedEngineXPCService.self
       )
+      // The app closes this connection once it has a reply; a retiring
+      // helper waits for that before it unregisters.
+      let delivery = HelperReplyDelivery()
+      connection.invalidationHandler = { delivery.fire() }
       connection.exportedObject = ClosedEngineXPCServiceEndpoint(
-        server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier)
+        server: server, version: helperVersion, initiatingUID: connection.effectiveUserIdentifier,
+        delivery: delivery)
       connection.activate()
       return true
     }
