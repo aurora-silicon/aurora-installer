@@ -29,8 +29,9 @@
         sensor        (--records DIR | --calibration FILE --seal FILE --trust FILE) --out FILE
         vendorfw      --unit UNIT.json --base-cpio OLD.cpio --base-manifest OLD.txt
                       --machine MACHINE --board BOARD --stub-url URL --work DIR --out DIR
-        bootables     [--catalog URL|FILE] [--arch arm64] [--id ID] [--plan <0|1>]
-                      [--filesystem <ext4|btrfs>] [--image-ref REF] [--out FILE]
+        bootables     [--catalog URL|FILE] [--arch arm64] [--apple-silicon <0|1>]
+                      [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
+                      [--image-ref REF] [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {
@@ -416,7 +417,8 @@
     private static func runBootables(_ args: [String]) async throws -> Data {
       let options = try parseOptions(
         args,
-        allowed: ["catalog", "arch", "id", "plan", "filesystem", "image-ref", "out"])
+        allowed: ["catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref", "out"]
+      )
       let catalog: BootablesCatalog
       if let source = options["catalog"], !source.isEmpty {
         if source.hasPrefix("http://") || source.hasPrefix("https://"),
@@ -450,7 +452,9 @@
         }
       } else {
         let arch = options["arch"] ?? "arm64"
-        let filtered = catalog.entries(forArchitecture: arch)
+        let requireAppleSilicon = options["apple-silicon"] != "0" && options["apple-silicon"] != "false"
+        let filtered = catalog.entries(
+          forArchitecture: arch, requireAppleSilicon: requireAppleSilicon)
         outputData = try encoder.encode(filtered) + Data("\n".utf8)
       }
 

@@ -19,10 +19,14 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
 1. **`BootablesCatalog` & `BootcInstallPlan`**
    (`macOS/Sources/AuroraAppleInstaller/Distributions/BootablesCatalog.swift`):
    - `Codable` / `Sendable` schema matching `https://bootables.org/v1/catalog.json`.
-   - `entries(forArchitecture:includeHidden:requirePassingCheck:)` filter
-     normalizing `arm64`/`aarch64` and `amd64`/`x86_64`.
-   - `BootcInstallPlan.from(entry:rootFilesystem:imageRefOverride:)` generating
-     a first-boot `bootc` plan with:
+   - `entries(forArchitecture:includeHidden:requirePassingCheck:requireAppleSilicon:)`
+     normalizing `arm64`/`aarch64` and `amd64`/`x86_64`, and filtering out
+     generic `arm64` images that lack Asahi or Aurora Silicon driver/boot-chain
+     markers (`aurora`, `aurora-silicon`, `asahi`, `apple-silicon`).
+   - `BootcInstallPlan.from(entry:rootFilesystem:imageRefOverride:)` refuses
+     generic `arm64` images without Asahi/Aurora support, and generates a
+     first-boot `bootc` plan with:
+     - `appleSiliconSupport`: `"aurora"` or `"asahi"`
      - `preserveAuroraESP: true`
      - `preserveVendorFirmware: true`
      - `updateBootBinOnBoot: true`
@@ -31,11 +35,14 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
 2. **`AuroraInstallerCLI bootables`**
    (`macOS/Sources/AuroraAppleInstaller/NativeInstallerCLI.swift`):
    ```sh
-   # List arm64 bootc images from the live Bootables catalog
+   # List only Apple Silicon (Aurora/Asahi) bootc images from Bootables (default)
    AuroraInstallerCLI bootables --arch arm64
 
-   # Generate a bootc first-boot plan for a specific entry
-   AuroraInstallerCLI bootables --id ohio --plan --filesystem ext4 \
+   # List all generic arm64 images (for inspection only — cannot boot on Macs)
+   AuroraInstallerCLI bootables --arch arm64 --apple-silicon 0
+
+   # Generate a bootc first-boot plan for an Aurora image
+   AuroraInstallerCLI bootables --id ohio --plan 1 --filesystem ext4 \
      --image-ref ghcr.io/tuna-os/ohio:aurora-experimental
    ```
 

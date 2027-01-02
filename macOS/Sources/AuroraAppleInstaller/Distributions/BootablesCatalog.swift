@@ -35,17 +35,23 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
 
   /// Filters catalog entries matching an architecture (`arm64`, `aarch64`, `amd64`).
   /// Note: Bootables listings use `arm64`, while OCI registries may report `aarch64`.
+  /// Generic `arm64` images cannot boot on Apple Silicon Macs without Asahi/Aurora
+  /// kernel, Mesa, firmware handoff, and Stage 2 boot-chain support; pass
+  /// `requireAppleSilicon: true` to keep only entries that declare Asahi/Aurora support.
   public func entries(
     forArchitecture arch: String = "arm64",
     includeHidden: Bool = false,
-    requirePassingCheck: Bool = false
+    requirePassingCheck: Bool = false,
+    requireAppleSilicon: Bool = false
   ) -> [BootablesEntry] {
     let wanted = Self.normalizedArchitectures(for: arch)
     return entries.filter { entry in
       if !includeHidden && entry.hidden == true { return false }
       if requirePassingCheck && entry.check?.ok != true { return false }
       let archs = entry.architectures ?? []
-      return archs.contains { wanted.contains($0.lowercased()) }
+      guard archs.contains(where: { wanted.contains($0.lowercased()) }) else { return false }
+      if requireAppleSilicon && entry.appleSiliconSupport == .none { return false }
+      return true
     }
   }
 
@@ -80,6 +86,7 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
   public let base: String?
   public let backend: String?
   public let architectures: [String]?
+  public let keywords: [String]?
   public let homepage: String?
   public let experimental: Bool?
   public let hidden: Bool?
@@ -100,6 +107,41 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
     guard let backend else { return false }
     return backend == "composefs" || backend == "ostree"
   }
+
+  /// Classifies Apple Silicon driver/boot-chain support declared by the entry
+  /// (and optional `imageRefOverride`). Generic `arm64` alone returns `.none`
+  /// because Apple Silicon Macs require the Aurora or Asahi kernel, GPU drivers,
+  /// vendor firmware loader, and Stage 2 boot chain.
+  public func appleSiliconSupport(imageRefOverride: String? = nil) -> AppleSiliconSupport {
+    let ref = (imageRefOverride ?? imageRef).lowercased()
+    let kw = Set((keywords ?? []).map { $0.lowercased() })
+    let tagLower = (tag ?? "").lowercased()
+    if ref.contains("aurora") || tagLower.contains("aurora") || kw.contains("aurora")
+      || kw.contains("aurora-silicon")
+    {
+      return .aurora
+    }
+    if ref.contains("asahi") || tagLower.contains("asahi") || kw.contains("asahi")
+      || kw.contains("apple-silicon")
+    {
+      return .asahi
+    }
+    return .none
+  }
+
+  public var appleSiliconSupport: AppleSiliconSupport {
+    appleSiliconSupport(imageRefOverride: nil)
+  }
+}
+
+/// Apple Silicon hardware support stack declared by a Bootables entry or image ref.
+public enum AppleSiliconSupport: String, Codable, Sendable, Equatable {
+  /// Aurora Silicon stack (kernel, Mesa AGX/Borealis, `vendorfw`, `update-aura`).
+  case aurora
+  /// Asahi Linux stack (kernel, Mesa, `asahi-fwextract`, `m1n1`/U-Boot).
+  case asahi
+  /// Generic `arm64` or non-ARM image without Apple Silicon drivers/boot chain.
+  case none
 }
 
 public struct BootablesSignature: Codable, Sendable, Equatable {
@@ -135,6 +177,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
   public let targetImageRef: String
   public let targetDigest: String?
   public let backend: String
+  public let appleSiliconSupport: AppleSiliconSupport
   public let rootFilesystem: String
   public let preserveAuroraESP: Bool
   public let preserveVendorFirmware: Bool
@@ -149,6 +192,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     targetImageRef: String,
     targetDigest: String? = nil,
     backend: String,
+    appleSiliconSupport: AppleSiliconSupport,
     rootFilesystem: String = "ext4",
     preserveAuroraESP: Bool = true,
     preserveVendorFirmware: Bool = true,
@@ -163,11 +207,15 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     guard backend == "composefs" || backend == "ostree" else {
       throw BootablesError.unsupportedBackend(backend)
     }
+    guard appleSiliconSupport != .none else {
+      throw BootablesError.missingAppleSiliconSupport(entryId)
+    }
     self.schemaVersion = schemaVersion
     self.entryId = entryId
     self.targetImageRef = targetImageRef
     self.targetDigest = targetDigest
     self.backend = backend
+    self.appleSiliconSupport = appleSiliconSupport
     self.rootFilesystem = rootFilesystem
     self.preserveAuroraESP = preserveAuroraESP
     self.preserveVendorFirmware = preserveVendorFirmware
@@ -187,11 +235,16 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
   ) throws -> BootcInstallPlan {
     let backend = entry.backend ?? "composefs"
     let chosenRef = imageRefOverride ?? entry.escapeHatch?.imageRef ?? entry.imageRef
+    let support = entry.appleSiliconSupport(imageRefOverride: imageRefOverride)
+    guard support != .none else {
+      throw BootablesError.missingAppleSiliconSupport(entry.id)
+    }
     return try BootcInstallPlan(
       entryId: entry.id,
       targetImageRef: chosenRef,
       targetDigest: entry.check?.digest,
       backend: backend,
+      appleSiliconSupport: support,
       rootFilesystem: rootFilesystem,
       preserveAuroraESP: true,
       preserveVendorFirmware: true,
@@ -208,6 +261,7 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
   case entryNotFound(String)
   case unsupportedFilesystem(String)
   case unsupportedBackend(String)
+  case missingAppleSiliconSupport(String)
 
   public var description: String {
     switch self {
@@ -219,6 +273,9 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
       return "unsupported root filesystem '\(fs)' for Apple Silicon bootc (use ext4 or btrfs)"
     case .unsupportedBackend(let backend):
       return "unsupported bootc backend '\(backend)' (expected composefs or ostree)"
+    case .missingAppleSiliconSupport(let id):
+      return
+        "bootables entry '\(id)' is generic arm64 and does not declare Asahi or Aurora Silicon driver/boot-chain support"
     }
   }
 }
