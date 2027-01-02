@@ -12,7 +12,7 @@ from .multitouch import MultitouchFWCollection
 from .kiwi import touchscreen_files
 from .kernel import KernelFWCollection
 from .isp import ISPFWCollection
-from .als import AlsFWCollection
+from .als import AlsCalibrationError, AlsFWCollection
 from .bluetooth_cal import BluetoothCalFWCollection
 from .display_cal import DisplayCalFWCollection
 from .audio_tuning import AudioTuningFWCollection
@@ -82,7 +82,7 @@ def main():
     try:
         update_firmware(args.source, args.dest)
     except (OSError, tarfile.TarError, ArchiveError, IM4PError, ASMediaError,
-            FWPackageBusy, FWPackageConflict) as e:
+            AlsCalibrationError, FWPackageBusy, FWPackageConflict) as e:
         print(f"asahi-fwextract: {e}", file=sys.stderr)
         sys.exit(1)
 
