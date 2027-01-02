@@ -426,6 +426,68 @@
       XCTAssertTrue(disk.operations.isEmpty)
     }
 
+    private func leftoverAuroraEFI() -> RemovalSnapshot {
+      F.snapshot(
+        macOSSize: 195_100_000_256,
+        [
+          .part(F.convergedInstall.esp, "EFI", 524_288_000, name: "EFI - AUROR"),
+          .free(364_000_001_024),
+        ])
+    }
+
+    func testLeftoverAuroraEFIIsRemovedAndMacOSReclaimsStrandedSpaceInOneStep() throws {
+      let snapshot = leftoverAuroraEFI()
+      let disk = FakeRemovalDisk(snapshot, install: nil)
+      disk.leftoverESPBins[F.convergedInstall.esp] = Data(
+        "aura stage 2 ##aura_ver##1.0.0b23.2\0".utf8)
+      let plan = try AuroraRemovalPlan(disks: disk)
+      let parts = snapshot.partitions.sorted { $0.offset < $1.offset }
+      XCTAssertEqual(plan.kind, .installation)
+      XCTAssertNil(plan.installation)
+      XCTAssertNil(plan.partial)
+      XCTAssertEqual(plan.leftoverEFI?.esp.uuid, F.convergedInstall.esp)
+      XCTAssertEqual(plan.leftoverEFI?.bootLoader.loader, .aura)
+      XCTAssertEqual(plan.members.map(\.uuid), [F.convergedInstall.esp])
+      XCTAssertEqual(plan.targetMacOSBytes, parts[parts.count - 1].offset - parts[1].offset)
+      XCTAssertEqual(plan.reclaimBytes, 524_288_000 + 364_000_001_024)
+      let ticket = plan.ticket(id: UUID())
+      XCTAssertEqual(ticket.confirmation, AuroraRemovalTicket.confirmation)
+      XCTAssertEqual(ticket.deletions.map(\.title), ["EFI partition “EFI - AUROR”"])
+      XCTAssertTrue(plan.summary.contains("leftover Aurora EFI partition"))
+
+      var phases = [String]()
+      try AuroraRemovalExecutor(disks: disk).execute(plan) { phases.append($0) }
+      XCTAssertEqual(disk.operations, ["erase:\(F.convergedInstall.esp)", "grow:\(F.mac)"])
+      XCTAssertEqual(phases.last, "complete")
+      XCTAssertEqual(disk.state.partitions.map(\.uuid), [F.isc, F.mac, F.recovery])
+      XCTAssertEqual(
+        disk.state.partitions.first { $0.uuid == F.mac }?.size, plan.targetMacOSBytes)
+    }
+
+    func testUnverifiedOrChangedLeftoverEFIIsRefusedWithoutTouchingTheDisk() throws {
+      // Missing or non-Aurora boot object is refused with the existing partial message.
+      for payload in [nil, Data("EFI\\Microsoft\\Boot\\bootmgfw.efi".utf8)] as [Data?] {
+        let disk = FakeRemovalDisk(leftoverAuroraEFI(), install: nil)
+        if let payload { disk.leftoverESPBins[F.convergedInstall.esp] = payload }
+        XCTAssertThrowsError(try AuroraRemovalPlan(disks: disk)) { error in
+          XCTAssertTrue(
+            (error as? RemovalFailure)?.message.contains("partly removed installation") == true,
+            "\(error)")
+        }
+        XCTAssertTrue(disk.operations.isEmpty)
+      }
+
+      // If the EFI partition's Stage 2 changes between review and execute, stop before erasing.
+      let disk = FakeRemovalDisk(leftoverAuroraEFI(), install: nil)
+      disk.leftoverESPBins[F.convergedInstall.esp] = Data(
+        "aura stage 2 ##aura_ver##1.0.0b23.2\0".utf8)
+      let plan = try AuroraRemovalPlan(disks: disk)
+      disk.leftoverESPBins[F.convergedInstall.esp] = Data(
+        "aura stage 2 ##aura_ver##1.0.0b23.4\0".utf8)
+      XCTAssertThrowsError(try AuroraRemovalExecutor(disks: disk).execute(plan) { _ in })
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
     /// An installation whose asahi files prove it never needs a journal.
     func testAnAsahiInstallIsNotTiedToANativeJournal() throws {
       let journals = FakeJournals([:], installers: [F.convergedInstall.stub: "unused"])

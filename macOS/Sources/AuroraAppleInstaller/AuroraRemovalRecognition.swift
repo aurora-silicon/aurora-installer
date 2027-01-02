@@ -12,6 +12,12 @@
     /// shows it created it; otherwise `refusal` says why nothing changes.
     case partialInstallation(
       stub: RemovalPartition, macOS: RemovalPartition, target: UInt64, refusal: String)
+    /// Only a single EFI partition between macOS and Apple Recovery, with no
+    /// startup container or Linux partitions left. Removed only when its FAT
+    /// filesystem carries an aura or m1n1 Stage 2 boot object; otherwise
+    /// `refusal` says why nothing changes.
+    case leftoverEFI(
+      esp: RemovalPartition, macOS: RemovalPartition, target: UInt64, refusal: String)
 
     static let minimumFreeSpace: UInt64 = 1 << 30
     static let memberGap: UInt64 = 16 << 20
@@ -74,6 +80,11 @@
         return .partialInstallation(
           stub: middle[0], macOS: macOS, target: recovery.offset - macOS.offset,
           refusal: refuse(RemovalText.shape(middle, snapshot)).message)
+      }
+      if kinds == [.esp], middle[0].size <= maximumESP {
+        return .leftoverEFI(
+          esp: middle[0], macOS: macOS, target: recovery.offset - macOS.offset,
+          refusal: refuse(RemovalText.partial(middle, snapshot)).message)
       }
       let boundary = kinds.dropFirst().firstIndex(of: .stub) ?? middle.count
       let preservedTail = boundary < middle.count && kinds[boundary...].allSatisfy { $0 == .stub }
@@ -145,6 +156,21 @@
   struct RemovalCreatedPartition: Codable, Equatable, Hashable, Sendable {
     let uuid: String
     let type: String
+  }
+
+  /// Proof that a lone leftover EFI partition belongs to Aurora or Asahi,
+  /// without requiring any remaining startup container or host journal.
+  struct RemovalLeftoverEFI: Codable, Equatable, Sendable {
+    let esp: RemovalPartition
+    let bootObject: SHA256Digest
+    let bootLoader: BootLoaderVersion
+
+    static func verify(esp: RemovalPartition, bootObject: Data?) -> Self? {
+      guard let bootObject, let bootLoader = BootLoaderVersion.find(in: bootObject) else {
+        return nil
+      }
+      return Self(esp: esp, bootObject: SHA256Digest(hashing: bootObject), bootLoader: bootLoader)
+    }
   }
 
   enum RemovalInstallerRecord: Codable, Equatable, Sendable {

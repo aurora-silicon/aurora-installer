@@ -294,6 +294,7 @@
   final class FakeRemovalDisk: RemovalDiskOperating, @unchecked Sendable {
     var state: RemovalSnapshot
     var files: RemovalInstallFiles?
+    var leftoverESPBins = [String: Data]()
     var startupState = RemovalStartup.macOS
     /// What each `setMacOSStartup` call leaves, in order; a thrown error
     /// is what bless reported.
@@ -338,6 +339,12 @@
         throw RemovalFailure(message: "disk0s4 couldn’t be read without mounting it.")
       }
       return RemovalEvidence(files: files)
+    }
+    func leftoverEFIEvidence(for esp: RemovalPartition, disk: String) throws -> RemovalLeftoverEFI?
+    {
+      evidenceReads += 1
+      if evidenceReads == 2 { afterPlanning?(self) }
+      return RemovalLeftoverEFI.verify(esp: esp, bootObject: leftoverESPBins[esp.uuid])
     }
     func startup(_ snapshot: RemovalSnapshot) throws -> RemovalStartup { startupState }
     func startupStores(_ snapshot: RemovalSnapshot) throws -> [String]? { startupStoreUUIDs }

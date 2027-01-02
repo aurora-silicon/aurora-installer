@@ -353,6 +353,19 @@
           stubBootObject: stub.1))
     }
 
+    func leftoverEFIEvidence(for esp: RemovalPartition, disk: String) throws -> RemovalLeftoverEFI?
+    {
+      let bootObject: Data? = try withEFIPartition(esp.identifier, uuid: esp.uuid) { info in
+        try string(info, "ParentWholeDisk") == disk && info["Content"] as? String == "EFI"
+      } read: { tree -> Data? in
+        if let standard = try tree.read(["m1n1", "boot.bin"], limit: 64 << 20) {
+          return standard
+        }
+        return try tree.read(["m1n1", "boot-ctxr.bin"], limit: 64 << 20)
+      }
+      return RemovalLeftoverEFI.verify(esp: esp, bootObject: bootObject)
+    }
+
     /// Reads an EFI partition in place when macOS already mounted it, otherwise
     /// straight from its raw device. It must be the one the approved snapshot
     /// names, by BSD identifier and UUID, before and after it is read.
