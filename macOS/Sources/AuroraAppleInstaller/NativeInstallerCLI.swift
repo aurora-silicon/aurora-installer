@@ -32,6 +32,9 @@
         bootables     [--catalog URL|FILE] [--arch arm64] [--apple-silicon <0|1>]
                       [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
                       [--image-ref REF] [--out FILE]
+                      or: bootables --oci-uri REF --plan 1 [--support <aurora|asahi>]
+                          [--filesystem <ext4|btrfs>] [--backend <composefs|ostree>]
+                          [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {
@@ -418,7 +421,8 @@
       let options = try parseOptions(
         args,
         allowed: [
-          "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref", "out",
+          "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref",
+          "oci-uri", "support", "backend", "out",
         ]
       )
       let planValue = options["plan"] ?? "0"
@@ -431,11 +435,57 @@
         throw UsageError("--apple-silicon expects 0 or 1")
       }
       let requireAppleSilicon = appleSiliconValue == "1" || appleSiliconValue == "true"
-      if wantPlan && (options["id"] ?? "").isEmpty {
-        throw UsageError("--plan 1 requires --id")
+      let ociURI = options["oci-uri"].flatMap { $0.isEmpty ? nil : $0 }
+      if options["oci-uri"] != nil && ociURI == nil {
+        throw UsageError("--oci-uri cannot be empty")
       }
-      if !wantPlan && (options["filesystem"] != nil || options["image-ref"] != nil) {
-        throw UsageError("--filesystem and --image-ref require --plan 1")
+      let selectedSupport: AppleSiliconSupport?
+      if let supportValue = options["support"] {
+        switch supportValue.lowercased() {
+        case "aurora": selectedSupport = .aurora
+        case "asahi": selectedSupport = .asahi
+        default: throw UsageError("--support expects aurora or asahi")
+        }
+      } else {
+        selectedSupport = nil
+      }
+      let hasCatalogID = !(options["id"] ?? "").isEmpty
+      if wantPlan {
+        if hasCatalogID && ociURI != nil {
+          throw UsageError("use either --id or --oci-uri, not both")
+        }
+        if !hasCatalogID && ociURI == nil {
+          throw UsageError("--plan 1 requires --id or --oci-uri")
+        }
+        if ociURI != nil && options["image-ref"] != nil {
+          throw UsageError("--image-ref requires --id")
+        }
+        if ociURI == nil && (options["support"] != nil || options["backend"] != nil) {
+          throw UsageError("--support and --backend require --oci-uri")
+        }
+        if ociURI != nil && options["catalog"] != nil {
+          throw UsageError("--catalog cannot be combined with --oci-uri")
+        }
+      } else if options["filesystem"] != nil || options["image-ref"] != nil
+        || options["oci-uri"] != nil || options["support"] != nil || options["backend"] != nil
+      {
+        throw UsageError(
+          "--filesystem, --image-ref, --oci-uri, --support and --backend require --plan 1")
+      }
+
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+      if let ociURI, wantPlan {
+        let plan = try BootcInstallPlan.from(
+          ociReference: ociURI,
+          rootFilesystem: options["filesystem"] ?? "ext4",
+          backend: options["backend"] ?? "composefs",
+          appleSiliconSupport: selectedSupport)
+        let outputData = try encoder.encode(plan) + Data("\n".utf8)
+        if let outPath = options["out"] {
+          try writeFile(outputData, to: URL(fileURLWithPath: outPath))
+        }
+        return outputData
       }
 
       let catalog: BootablesCatalog
@@ -457,9 +507,6 @@
       } else {
         catalog = try await BootablesCatalog.fetch()
       }
-
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
 
       let outputData: Data
       if let id = options["id"] {

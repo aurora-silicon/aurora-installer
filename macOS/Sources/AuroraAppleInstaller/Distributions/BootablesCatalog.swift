@@ -183,7 +183,7 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
     appleSiliconSupport(imageRefOverride: nil)
   }
 
-  private static func appleSiliconSupport(declaredInRef ref: String) -> AppleSiliconSupport {
+  static func appleSiliconSupport(declaredInRef ref: String) -> AppleSiliconSupport {
     let lower = ref.lowercased()
     let withoutDigest =
       lower.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first.map(
@@ -244,6 +244,98 @@ public struct BootablesEscapeHatch: Codable, Sendable, Equatable {
   public let imageRef: String?
   public let migrateLink: String?
   public let migratePlatforms: [String]?
+}
+
+/// A validated OCI image reference for a custom bootc target, for example
+/// `ghcr.io/tuna-os/bonito:gnome-asahi` or
+/// `oci://ghcr.io/tuna-os/bonito@sha256:...`.
+public struct BootcImageReference: Codable, Sendable, Equatable, CustomStringConvertible {
+  public let registry: String
+  public let repository: String
+  public let tag: String?
+  public let digest: String?
+
+  public var canonical: String {
+    var result = "\(registry)/\(repository)"
+    if let tag { result += ":\(tag)" }
+    if let digest { result += "@\(digest)" }
+    return result
+  }
+
+  public var description: String { canonical }
+
+  public var appleSiliconSupport: AppleSiliconSupport {
+    BootablesEntry.appleSiliconSupport(declaredInRef: canonical)
+  }
+
+  public init?(_ input: String) {
+    var raw = input
+    for prefix in ["oci://", "docker://"] where raw.hasPrefix(prefix) {
+      raw = String(raw.dropFirst(prefix.count))
+      break
+    }
+    guard !raw.isEmpty, raw.count <= 512, !raw.hasPrefix("-"), !raw.contains("://") else {
+      return nil
+    }
+    let atParts = raw.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+    guard atParts.count <= 2 else { return nil }
+    let locator = String(atParts[0])
+    var digestValue: String?
+    if atParts.count == 2 {
+      let candidate = String(atParts[1])
+      guard SHA256Digest(rawValue: candidate) != nil else { return nil }
+      digestValue = candidate
+    }
+    guard let slash = locator.lastIndex(of: "/") else { return nil }
+    var repoLocator = locator
+    var tagValue: String?
+    if let colon = locator.lastIndex(of: ":"), colon > slash {
+      let candidate = String(locator[locator.index(after: colon)...])
+      guard Self.isValidTag(candidate) else { return nil }
+      tagValue = candidate
+      repoLocator = String(locator[..<colon])
+    }
+    guard tagValue != nil || digestValue != nil,
+      let registrySlash = repoLocator.firstIndex(of: "/")
+    else { return nil }
+    let registry = String(repoLocator[..<registrySlash]).lowercased()
+    let repository = String(repoLocator[repoLocator.index(after: registrySlash)...])
+    guard Self.isValidRegistry(registry), Self.isValidRepository(repository) else { return nil }
+    self.registry = registry
+    self.repository = repository
+    self.tag = tagValue
+    self.digest = digestValue
+  }
+
+  private static func isValidRegistry(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 253 else { return false }
+    let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789.-:".utf8)
+    guard value.utf8.allSatisfy({ allowed.contains($0) }) else { return false }
+    guard value.contains(".") || value.contains(":") || value == "localhost" else { return false }
+    return !value.hasPrefix(".") && !value.hasSuffix(".") && !value.contains("..")
+  }
+
+  private static func isValidRepository(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 255, !value.hasPrefix("/"), !value.hasSuffix("/")
+    else { return false }
+    let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789._-/".utf8)
+    guard value.utf8.allSatisfy({ allowed.contains($0) }) else { return false }
+    let components = value.split(separator: "/", omittingEmptySubsequences: false)
+    return components.allSatisfy { component in
+      !component.isEmpty && component != "." && component != ".."
+    }
+  }
+
+  private static func isValidTag(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128 else { return false }
+    let bytes = Array(value.utf8)
+    let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-".utf8)
+    guard let first = bytes.first,
+      (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        || first == 95
+    else { return false }
+    return bytes.allSatisfy { allowed.contains($0) }
+  }
 }
 
 /// First-boot `bootc` deployment plan designed to run after Aurora Silicon's
@@ -400,6 +492,36 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       cosignIdentityRegexp: cosign.identityRegexp,
       cosignPublicKey: cosign.publicKey,
       experimental: entry.experimental ?? false
+    )
+  }
+
+  /// Builds a plan for a user-supplied OCI image reference that is not in a
+  /// catalog. The caller must still verify the image digest/signature before
+  /// installing it; catalog metadata is absent for custom references.
+  public static func from(
+    ociReference: String,
+    rootFilesystem: String = "ext4",
+    backend: String = "composefs",
+    appleSiliconSupport: AppleSiliconSupport? = nil
+  ) throws -> BootcInstallPlan {
+    guard let parsed = BootcImageReference(ociReference) else {
+      throw BootablesError.invalidImageReference(ociReference)
+    }
+    let support = appleSiliconSupport ?? parsed.appleSiliconSupport
+    guard support != .none else {
+      throw BootablesError.missingAppleSiliconSupport(parsed.canonical)
+    }
+    return try BootcInstallPlan(
+      entryId: "custom",
+      targetImageRef: parsed.canonical,
+      targetDigest: parsed.digest,
+      backend: backend,
+      appleSiliconSupport: support,
+      rootFilesystem: rootFilesystem,
+      preserveAuroraESP: true,
+      preserveVendorFirmware: true,
+      updateBootBinOnBoot: true,
+      experimental: false
     )
   }
 

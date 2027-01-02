@@ -465,6 +465,63 @@
       XCTAssertEqual(entry.hardware, ["apple", "aurora"])
     }
 
+    func testBootablesCustomOCIUriPlan() async throws {
+      let uriData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1",
+      ])
+      let uriPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: uriData)
+      XCTAssertEqual(uriPlan.entryId, "custom")
+      XCTAssertEqual(uriPlan.targetImageRef, "ghcr.io/tuna-os/bonito:gnome-asahi")
+      XCTAssertNil(uriPlan.targetDigest)
+      XCTAssertEqual(uriPlan.appleSiliconSupport, .asahi)
+      XCTAssertEqual(uriPlan.backend, "composefs")
+      XCTAssertTrue(uriPlan.preserveAuroraESP)
+      XCTAssertNil(uriPlan.cosignIssuer)
+      XCTAssertNil(uriPlan.cosignIdentityRegexp)
+      XCTAssertNil(uriPlan.cosignPublicKey)
+
+      let digest = "sha256:" + String(repeating: "d", count: 64)
+      let pinnedData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--oci-uri", "ghcr.io/tuna-os/aurora-demo@\(digest)", "--plan", "1",
+        "--support", "aurora", "--filesystem", "btrfs", "--backend", "ostree",
+      ])
+      let pinned = try JSONDecoder().decode(BootcInstallPlan.self, from: pinnedData)
+      XCTAssertEqual(pinned.targetImageRef, "ghcr.io/tuna-os/aurora-demo@\(digest)")
+      XCTAssertEqual(pinned.targetDigest, digest)
+      XCTAssertEqual(pinned.appleSiliconSupport, .aurora)
+      XCTAssertEqual(pinned.rootFilesystem, "btrfs")
+      XCTAssertEqual(pinned.backend, "ostree")
+
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar"))
+      XCTAssertNil(BootcImageReference("ghcr.io/Foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar:bad tag"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar@sha256:nothex"))
+      XCTAssertNil(BootcImageReference("https://ghcr.io/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("-ghcr.io/foo/bar:tag"))
+
+      await assertBootablesUsageError(["--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi"])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--id", "ohio",
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--support", "generic",
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--image-ref",
+        "ghcr.io/tuna-os/bonito:tag",
+      ])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--catalog",
+        "catalog.json",
+      ])
+      await assertBootablesError(
+        .missingAppleSiliconSupport("ghcr.io/tuna-os/bonito:latest"),
+        ["--oci-uri", "ghcr.io/tuna-os/bonito:latest", "--plan", "1"])
+      await assertBootablesError(
+        .invalidImageReference("http://ghcr.io/tuna-os/bonito:asahi"),
+        ["--oci-uri", "http://ghcr.io/tuna-os/bonito:asahi", "--plan", "1"])
+    }
+
     func testBootablesCLIPlanValidationAndOutputs() async throws {
       let fixture = try bootablesFixture()
       defer { try? FileManager.default.removeItem(at: fixture) }

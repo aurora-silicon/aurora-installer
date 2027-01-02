@@ -46,6 +46,11 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    - With `--image-ref`, `targetDigest` is taken only from an explicit
      `@sha256:...` in that reference (never inherited from another tag's catalog
      digest), and the override must stay on the catalog entry's repository.
+   - `BootcInstallPlan.from(ociReference:rootFilesystem:backend:appleSiliconSupport:)`
+     accepts a validated custom OCI reference (`oci://`, `docker://`, or a bare
+     registry/repository:tag or @sha256 digest) without requiring a catalog
+     entry. Custom plans have `entryId: "custom"` and no cosign metadata, so
+     the caller must verify the image digest/signature before installing.
 
 2. **`AuroraInstallerCLI bootables`**
    (`macOS/Sources/AuroraAppleInstaller/NativeInstallerCLI.swift`):
@@ -59,11 +64,33 @@ Aurora flavour (see [`making-a-flavour.md`](making-a-flavour.md)).
    # Generate a bootc first-boot plan for an Aurora image
    AuroraInstallerCLI bootables --id ohio --plan 1 --filesystem ext4 \
      --image-ref ghcr.io/tuna-os/ohio:aurora-experimental
+
+   # Plan a custom OCI image that is not in the catalog
+   AuroraInstallerCLI bootables --plan 1 --oci-uri \
+     oci://ghcr.io/tuna-os/bonito:gnome-asahi
+   AuroraInstallerCLI bootables --plan 1 --oci-uri \
+     ghcr.io/tuna-os/aurora-demo@sha256:<64-hex> --support aurora \
+     --filesystem btrfs --backend ostree
    ```
    `--plan` and `--apple-silicon` accept only `0`, `1`, `false` or `true`.
-   `--plan 1` requires `--id`; `--filesystem` and `--image-ref` require
-   `--plan 1`. Remote `--catalog` URLs must use `https://`; local files are
-   accepted for offline fixtures.
+   `--plan 1` requires either `--id` or `--oci-uri` (not both); `--filesystem`,
+   `--image-ref`, `--oci-uri`, `--support` and `--backend` require `--plan 1`.
+   `--support` accepts `aurora` or `asahi` and is needed when a custom OCI
+   reference has no Apple Silicon marker; `--backend` accepts `composefs`
+   (default) or `ostree`. Custom references skip catalog loading and never
+   inherit catalog digests or cosign metadata. Remote `--catalog` URLs must use
+   `https://`; local files are accepted for offline fixtures.
+
+## Installation model
+
+The installer does not need to run `bootc install` on the Mac. The intended
+backend prepares a root filesystem image from the selected OCI image (or the
+distribution's prebuilt raw payload), preserves Aurora's ESP/`vendorfw/` and
+Stage 2 boot chain, writes the root filesystem image to the Linux root
+partition, and writes the matching boot filesystem/kernel/initramfs and boot
+configuration. On Linux, `systemd-sysinstall` or a direct rootfs copy can fill
+the same role; the macOS side only needs the validated plan and the raw image
+payload.
 
 ## Security & Signing Notes
 
