@@ -285,21 +285,22 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
   private var systemName: String { RecoveryBranding.systemName }
 
   /// The finishing steps listed under the title.
-  private var checklistItems: [String] {
+  private func checklistItems(active: Bool) -> [String] {
+    let approval = active ? "Approved by your Mac" : "Approve on your Mac"
     if updating {
-      return ["Approved by your Mac", "Updating the startup software", "Restart"]
+      return [approval, "Updating the startup software", "Restart"]
     }
     if model.recoveryInterface {
       return ["Restoring the startup software", "Restart"]
     }
     return [
-      "Approved by your Mac", "Setting up " + systemName + " to start",
+      approval, "Setting up " + systemName + " to start",
       "Restart into " + systemName,
     ]
   }
 
   private func checklist(current: Int, active: Bool) -> NSView {
-    RecoveryChecklistCard(items: checklistItems, current: current, active: active)
+    RecoveryChecklistCard(items: checklistItems(active: active), current: current, active: active)
   }
 
   private func buildWelcome() {
@@ -311,8 +312,16 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
         ? "Use the saved recovery files to repair the startup software for “"
           + DestinationVolume.name + "”."
         : "The last step installs the startup software for “" + DestinationVolume.name
-          + "”. Your Mac then asks for a password to allow the new system to start."
+          + "”. Your Mac then asks for your Mac account password to allow the new system to start."
     stack.addArrangedSubview(lede(detail))
+    let actionName = updating ? "Update" : model.recoveryInterface ? "Restore" : "Continue"
+    let stepsHeading = AuroraStyle.label(
+      "Choose \(actionName) to run these steps in order:",
+      AuroraDesign.Typography.fieldLabel,
+      color: AuroraTheme.secondaryText,
+      width: AuroraDesign.Size.textWidth)
+    stack.addArrangedSubview(stepsHeading)
+    stack.setCustomSpacing(CGFloat(AuroraDesign.Space.s), after: stepsHeading)
     let stepsCard = checklist(current: 0, active: false)
     stack.addArrangedSubview(stepsCard)
     stepsCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -321,7 +330,15 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       let keys = RecoveryTextButton(
         title: "Startup Security Keys…", target: self, action: #selector(startupKeysPressed))
       keys.identifier = NSUserInterfaceItemIdentifier("startupKeys")
-      stack.addArrangedSubview(keys)
+      let hint = AuroraStyle.label(
+        "Optional advanced setting", AuroraDesign.Typography.detail,
+        color: AuroraTheme.tertiaryText)
+      let keysRow = NSStackView(views: [keys, hint])
+      keysRow.orientation = .horizontal
+      keysRow.alignment = .centerY
+      keysRow.spacing = CGFloat(AuroraDesign.Space.s)
+      keysRow.translatesAutoresizingMaskIntoConstraints = false
+      stack.addArrangedSubview(keysRow)
     }
     place(stack)
     clearInitialButtonFocus()

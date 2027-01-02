@@ -321,6 +321,74 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertFalse(labels(in: controller.view).contains { $0.hasSuffix(" up to start") })
   }
 
+  func testWelcomeStepsCardShowsNumberedStepsBeforeContinueAndProgressWhileRunning() throws {
+    let model = InstallerModel()
+    let (window, controller) = show(model)
+
+    XCTAssertTrue(
+      labels(in: controller.view).contains("Choose Continue to run these steps in order:"))
+    XCTAssertTrue(labels(in: controller.view).contains("Optional advanced setting"))
+
+    let welcomeCard = try XCTUnwrap(views(RecoveryChecklistCard.self, in: controller.view).first)
+    XCTAssertEqual(welcomeCard.rows.count, 3)
+    XCTAssertEqual(welcomeCard.rows.map(\.state), [.planned(1), .planned(2), .planned(3)])
+    XCTAssertEqual(welcomeCard.rows.map(\.stepNumberText), ["1", "2", "3"])
+    XCTAssertEqual(welcomeCard.rows.map(\.markSymbolName), [nil, nil, nil])
+    XCTAssertEqual(welcomeCard.rows.map(\.isSpinning), [false, false, false])
+    XCTAssertTrue(welcomeCard.rows.allSatisfy { $0.isAccessibilityElement() })
+    XCTAssertEqual(
+      welcomeCard.rows.map { $0.accessibilityLabel() },
+      ["Approve on your Mac", "Setting up Aurora to start", "Restart into Aurora"])
+    XCTAssertEqual(welcomeCard.rows.map(\.accessibilityStatus), ["Step 1", "Step 2", "Step 3"])
+    XCTAssertEqual(welcomeCard.rows[0].text, "Approve on your Mac")
+    XCTAssertFalse(
+      labels(in: controller.view).contains("Approved by your Mac"),
+      "the welcome page does not claim approval before Continue")
+
+    // Once approved and installing, the card switches to checkmark, spinner, and pending ring.
+    let (prompt, _) = try promptWithPassword(model, window, controller)
+    wait("the repeated check") { !model.checkingEnvironment }
+    try XCTUnwrap(button("Install", in: prompt.contentView)).performClick(nil)
+    wait("installation to start") { model.stage == .installing }
+
+    let activeCard = try XCTUnwrap(views(RecoveryChecklistCard.self, in: controller.view).first)
+    XCTAssertEqual(activeCard.rows.count, 3)
+    XCTAssertEqual(activeCard.rows.map(\.state), [.done, .current, .ahead])
+    XCTAssertEqual(activeCard.rows.map(\.stepNumberText), [nil, nil, nil])
+    XCTAssertEqual(
+      activeCard.rows.map(\.markSymbolName), ["checkmark.circle.fill", nil, "circle"])
+    XCTAssertEqual(activeCard.rows.map(\.isSpinning), [false, true, false])
+    XCTAssertEqual(
+      activeCard.rows.map(\.accessibilityStatus), ["Done", "In progress", "Not started"])
+    XCTAssertEqual(activeCard.rows[0].text, "Approved by your Mac")
+
+    // A completed card marks every step done.
+    let completed = RecoveryChecklistCard(
+      items: ["Approved by your Mac", "Setting up Aurora to start", "Restart into Aurora"],
+      current: 3, active: false)
+    XCTAssertEqual(completed.rows.map(\.state), [.done, .done, .done])
+    XCTAssertEqual(
+      completed.rows.map(\.markSymbolName),
+      ["checkmark.circle.fill", "checkmark.circle.fill", "checkmark.circle.fill"])
+    XCTAssertEqual(completed.rows.map(\.stepNumberText), [nil, nil, nil])
+    XCTAssertEqual(completed.rows.map(\.accessibilityStatus), ["Done", "Done", "Done"])
+  }
+
+  func testUpdateWelcomeStepsCardUsesUpdatePromptAndNumberedSteps() throws {
+    let model = InstallerModel()
+    model.stage1Update = Stage1Reenrollment(
+      mode: .macho, stage1SHA256: "", stage2Path: AuraStage1Format.confinedStage2Path)
+    let (_, controller) = show(model)
+
+    XCTAssertTrue(
+      labels(in: controller.view).contains("Choose Update to run these steps in order:"))
+    let card = try XCTUnwrap(views(RecoveryChecklistCard.self, in: controller.view).first)
+    XCTAssertEqual(card.rows.map(\.state), [.planned(1), .planned(2), .planned(3)])
+    XCTAssertEqual(card.rows.map(\.stepNumberText), ["1", "2", "3"])
+    XCTAssertEqual(
+      card.rows.map(\.text), ["Approve on your Mac", "Updating the startup software", "Restart"])
+  }
+
   func testLinkFocusRingHugsItsWordsAndPillsKeepTheirShape() {
     let bounds = NSRect(x: 0, y: 0, width: 160, height: 32)
     XCTAssertEqual(RecoveryStyledButton.focusRingRadius(role: .primary, bounds: bounds), 16)

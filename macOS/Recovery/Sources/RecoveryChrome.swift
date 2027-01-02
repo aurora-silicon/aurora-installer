@@ -407,13 +407,25 @@ final class RecoveryDivider: AuroraLayerView {
 }
 
 /// One step row inside a `RecoveryChecklistCard`: crisp checkmark / active
-/// indicator / waiting dot / muted ring at left and title beside it. Waiting
-/// rows never show a spinner.
+/// spinner / numbered pre-start step / muted ring at left and title beside it.
+/// Planned rows show step numbers so a pre-start card never reads as a radio
+/// choice, and never show a spinner.
 final class RecoveryChecklistRow: NSView {
-  enum State { case done, current, waiting, ahead }
+  enum State: Equatable {
+    case done
+    case current
+    case planned(Int)
+    case ahead
+  }
 
   private let mark = StepMark()
   private let label: NSTextField
+
+  var text: String { label.stringValue }
+  var accessibilityStatus: String? { accessibilityValue() as? String }
+  var markSymbolName: String? { mark.symbolName }
+  var stepNumberText: String? { mark.numberText }
+  var isSpinning: Bool { !mark.isSpinnerHidden }
 
   var state: State = .ahead {
     didSet { if state != oldValue { apply() } }
@@ -424,6 +436,10 @@ final class RecoveryChecklistRow: NSView {
     self.state = state
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
+    setAccessibilityElement(true)
+    setAccessibilityRole(.staticText)
+    setAccessibilityLabel(text)
+    label.setAccessibilityElement(false)
     addSubview(mark)
     addSubview(label)
     NSLayoutConstraint.activate([
@@ -445,38 +461,49 @@ final class RecoveryChecklistRow: NSView {
     case .done:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("Done")
+      setAccessibilityValue("Done")
     case .current:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklistCurrent)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("In progress")
-    case .waiting:
-      label.font = AuroraStyle.font(AuroraDesign.Typography.checklistCurrent)
+      setAccessibilityValue("In progress")
+    case .planned(let number):
+      label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.text
-      label.setAccessibilityValue("Next")
+      setAccessibilityValue("Step \(number)")
     case .ahead:
       label.font = AuroraStyle.font(AuroraDesign.Typography.checklist)
       label.textColor = AuroraTheme.secondaryText
-      label.setAccessibilityValue("Not started")
+      setAccessibilityValue("Not started")
     }
   }
 
   final class StepMark: NSView {
     var state: State = .ahead { didSet { update() } }
     private let icon = NSImageView()
+    private let numberLabel: NSTextField
     private let spinner = NSProgressIndicator()
+    private(set) var symbolName: String?
+
+    var numberText: String? { numberLabel.isHidden ? nil : numberLabel.stringValue }
+    var isSpinnerHidden: Bool { spinner.isHidden }
 
     override init(frame frameRect: NSRect) {
+      numberLabel = AuroraStyle.label(
+        "", AuroraDesign.TextStyle(size: 12, weight: .semibold, monospaced: true),
+        color: AuroraTheme.secondaryText, alignment: .center)
       super.init(frame: frameRect)
       translatesAutoresizingMaskIntoConstraints = false
       let side = CGFloat(AuroraDesign.Size.checklistDot)
       icon.translatesAutoresizingMaskIntoConstraints = false
       icon.imageScaling = .scaleProportionallyUpOrDown
+      numberLabel.maximumNumberOfLines = 1
+      numberLabel.setAccessibilityElement(false)
       spinner.style = .spinning
       spinner.controlSize = .small
       spinner.isIndeterminate = true
       spinner.translatesAutoresizingMaskIntoConstraints = false
       addSubview(icon)
+      addSubview(numberLabel)
       addSubview(spinner)
       NSLayoutConstraint.activate([
         widthAnchor.constraint(equalToConstant: side),
@@ -485,6 +512,8 @@ final class RecoveryChecklistRow: NSView {
         icon.centerYAnchor.constraint(equalTo: centerYAnchor),
         icon.widthAnchor.constraint(equalToConstant: side),
         icon.heightAnchor.constraint(equalToConstant: side),
+        numberLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+        numberLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         spinner.centerXAnchor.constraint(equalTo: centerXAnchor),
         spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
       ])
@@ -499,23 +528,30 @@ final class RecoveryChecklistRow: NSView {
       case .done:
         spinner.stopAnimation(nil)
         spinner.isHidden = true
+        numberLabel.isHidden = true
         icon.isHidden = false
+        symbolName = "checkmark.circle.fill"
         icon.image = AuroraStyle.symbol("checkmark.circle.fill", label: "Done")
         icon.contentTintColor = AuroraStyle.color(\.accent)
       case .current:
         icon.isHidden = true
+        numberLabel.isHidden = true
+        symbolName = nil
         spinner.isHidden = false
         spinner.startAnimation(nil)
-      case .waiting:
+      case .planned(let number):
         spinner.stopAnimation(nil)
         spinner.isHidden = true
-        icon.isHidden = false
-        icon.image = AuroraStyle.symbol("circle.inset.filled", label: "Next")
-        icon.contentTintColor = AuroraStyle.color(\.accent)
+        icon.isHidden = true
+        symbolName = nil
+        numberLabel.stringValue = String(number)
+        numberLabel.isHidden = false
       case .ahead:
         spinner.stopAnimation(nil)
         spinner.isHidden = true
+        numberLabel.isHidden = true
         icon.isHidden = false
+        symbolName = "circle"
         icon.image = AuroraStyle.symbol("circle", label: "Not started")
         icon.contentTintColor = AuroraStyle.color(\.pendingRing)
       }
@@ -526,6 +562,8 @@ final class RecoveryChecklistRow: NSView {
 /// Elevated card containing checklist rows separated by inset hairline dividers,
 /// matching Stage 1's redesigned InstallPanel step card.
 final class RecoveryChecklistCard: NSView {
+  private(set) var rows: [RecoveryChecklistRow] = []
+
   init(items: [String], current: Int, active: Bool = true) {
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
@@ -552,9 +590,18 @@ final class RecoveryChecklistCard: NSView {
         stack.addArrangedSubview(divContainer)
         divContainer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
       }
-      let rowState: RecoveryChecklistRow.State =
-        index < current ? .done : index == current ? (active ? .current : .waiting) : .ahead
+      let rowState: RecoveryChecklistRow.State
+      if index < current {
+        rowState = .done
+      } else if !active {
+        rowState = .planned(index + 1)
+      } else if index == current {
+        rowState = .current
+      } else {
+        rowState = .ahead
+      }
       let row = RecoveryChecklistRow(item, state: rowState)
+      rows.append(row)
       stack.addArrangedSubview(row)
       row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
