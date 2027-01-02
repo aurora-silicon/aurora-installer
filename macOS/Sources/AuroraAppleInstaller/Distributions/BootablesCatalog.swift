@@ -211,13 +211,13 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
 
   public var description: String {
     switch self {
-    case let .httpStatus(code):
+    case .httpStatus(let code):
       return "bootables catalog request failed with HTTP \(code)"
-    case let .entryNotFound(id):
+    case .entryNotFound(let id):
       return "bootables catalog entry '\(id)' not found"
-    case let .unsupportedFilesystem(fs):
+    case .unsupportedFilesystem(let fs):
       return "unsupported root filesystem '\(fs)' for Apple Silicon bootc (use ext4 or btrfs)"
-    case let .unsupportedBackend(backend):
+    case .unsupportedBackend(let backend):
       return "unsupported bootc backend '\(backend)' (expected composefs or ostree)"
     }
   }
