@@ -6,6 +6,29 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativeStubOverrideTests: XCTestCase {
+    func testDeveloperBuildPolicy() throws {
+      let environment = ProcessInfo.processInfo.environment
+      #if DEBUG
+        let developer = environment["AURORA_DEVELOPER_BUILD"] == "1"
+      #else
+        let developer = false
+      #endif
+      let compact = developer && environment["AURORA_COMPACT_STUB"] == "1"
+      XCTAssertEqual(
+        NativeInspectionPolicy.modernStubBytes, compact ? 4_499_439_616 : 5_999_951_872)
+      XCTAssertEqual(NativeDiskInventory.macOSReserveBytes, 38_000_000_000)
+      XCTAssertEqual(
+        InstallerAllocationRecommendation.maximumResizeDriftMarginBytes, 8_589_934_592)
+      let modern = try XCTUnwrap(
+        NativeStubOverride.boardPolicy(for: "apple,j700", hardware: nil))
+      XCTAssertEqual(modern.defaultStubBytes, compact ? 4_499_439_616 : 5_999_951_872)
+      XCTAssertEqual(modern.defaultStubSizeLabel, compact ? "4.5 GB" : "6.0 GB")
+      let legacy = BoardStubPolicy(
+        minimumVersion: "15.1", qualifiedChoices: [], defaultChoice: nil, edgeChoice: nil,
+        defaultStubBytes: 2_499_805_184)
+      XCTAssertEqual(legacy.defaultStubSizeLabel, "2.5 GB")
+    }
+
     func testHostShortfallDoesNotAdvertiseAnOlderOverrideAsDefault() throws {
       let board = "apple,j616s"
       let older = NativeInspectionHardware(

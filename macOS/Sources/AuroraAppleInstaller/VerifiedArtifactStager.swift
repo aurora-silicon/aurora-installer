@@ -128,7 +128,7 @@ public struct PinnedInstallerArtifact: Equatable, Sendable {
     }
   }
 
-  static func isSafeFileName(_ value: String) -> Bool {
+  public static func isSafeFileName(_ value: String) -> Bool {
     !value.isEmpty
       && value != "."
       && value != ".."
@@ -224,6 +224,7 @@ public enum ArtifactStageError: Error, Equatable, Sendable {
   case digestMismatch(expected: String, actual: String)
   case destinationConflict(String)
   case bundledArtifactMissing(String)
+  case networkDownloadNotAdmitted(String)
 }
 
 /// Stages pinned artifacts into a private directory, accepting bytes only when
@@ -271,14 +272,20 @@ public struct VerifiedArtifactStager: Sendable {
   private let bundledArtifactDirectory: URL?
   private let requiresBundledArtifacts: Bool
   private let localPayloadDirectory: URL?
+  private let verifiedLocalSource: (@Sendable (PinnedInstallerArtifact) -> URL?)?
 
-  public init() {
+  public init(verifiedLocalSource: (@Sendable (PinnedInstallerArtifact) -> URL?)? = nil) {
     downloaderForSlot = { ProgressReportingArtifactDownloader(slot: $0) }
     promoter = AtomicArtifactFilePromoter()
     bundledArtifactDirectory = Bundle.main.resourceURL?.appendingPathComponent("Artifacts")
     requiresBundledArtifacts =
       Bundle.main.object(forInfoDictionaryKey: "AuroraOfflineBundle") as? Bool == true
     localPayloadDirectory = InstallerLocalPayloadPolicy.directory()
+    #if DEBUG
+      self.verifiedLocalSource = geteuid() == 0 ? nil : verifiedLocalSource
+    #else
+      self.verifiedLocalSource = nil
+    #endif
   }
 
   init(downloaderForSlot: @escaping @Sendable (Int) -> any ArtifactDownloading) {
@@ -287,6 +294,7 @@ public struct VerifiedArtifactStager: Sendable {
     bundledArtifactDirectory = nil
     requiresBundledArtifacts = false
     localPayloadDirectory = nil
+    verifiedLocalSource = nil
   }
 
   init(
@@ -294,7 +302,8 @@ public struct VerifiedArtifactStager: Sendable {
     promoter: AtomicArtifactFilePromoter = AtomicArtifactFilePromoter(),
     bundledArtifactDirectory: URL? = nil,
     requiresBundledArtifacts: Bool = false,
-    localPayloadDirectory: URL? = nil
+    localPayloadDirectory: URL? = nil,
+    verifiedLocalSource: (@Sendable (PinnedInstallerArtifact) -> URL?)? = nil
   ) {
     downloaderForSlot = { _ in downloader }
     self.promoter = promoter
@@ -303,6 +312,7 @@ public struct VerifiedArtifactStager: Sendable {
     self.localPayloadDirectory = localPayloadDirectory.flatMap {
       InstallerLocalPayloadPolicy.directory(requested: $0)
     }
+    self.verifiedLocalSource = verifiedLocalSource
   }
 
   public func matches(_ artifact: PinnedInstallerArtifact, at fileURL: URL) -> Bool {
@@ -315,6 +325,14 @@ public struct VerifiedArtifactStager: Sendable {
   }
 
   private func localSource(for artifact: PinnedInstallerArtifact) -> URL? {
+    // Optional caller-supplied sources never override the offline contract.
+    // Authenticate before network admission and again after staging the copy.
+    if !requiresBundledArtifacts, artifact.role == "payload",
+      let saved = verifiedLocalSource?(artifact), matches(artifact, at: saved)
+    {
+      return saved
+    }
+
     guard let directory = localPayloadDirectory,
       artifact.role == "payload" || artifact.role == "metadata"
     else { return nil }
@@ -333,19 +351,18 @@ public struct VerifiedArtifactStager: Sendable {
   public func stage(
     _ artifact: PinnedInstallerArtifact,
     in stagingDirectory: URL,
+    allowNetworkDownload: Bool = true,
     progress: ArtifactStagingProgressHandler? = nil
   ) async throws -> StagedInstallerArtifact {
-    guard let log = InstallerDownloadLog.begin(artifact) else {
-      return try await stage(artifact, in: stagingDirectory, progress: progress, log: nil)
-    }
+    let log = InstallerDownloadLog.begin(artifact)
     do {
       let staged = try await stage(
-        artifact, in: stagingDirectory, progress: log.observing(progress), log: log)
-      // A reused or bundled file has already said so; this ends a download.
-      log.verified()
+        artifact, in: stagingDirectory, allowNetworkDownload: allowNetworkDownload,
+        progress: log?.observing(progress) ?? progress, log: log)
+      log?.verified()
       return staged
     } catch {
-      log.failed(error)
+      log?.failed(error)
       throw error
     }
   }
@@ -353,6 +370,7 @@ public struct VerifiedArtifactStager: Sendable {
   private func stage(
     _ artifact: PinnedInstallerArtifact,
     in stagingDirectory: URL,
+    allowNetworkDownload: Bool,
     progress: ArtifactStagingProgressHandler?,
     log: InstallerDownloadLog?
   ) async throws -> StagedInstallerArtifact {
@@ -407,6 +425,11 @@ public struct VerifiedArtifactStager: Sendable {
 
     guard !requiresBundledArtifacts else {
       throw ArtifactStageError.bundledArtifactMissing(artifact.fileName)
+    }
+    // A cache can change after prefetch's network/metered admission check.
+    // Do not silently start a transfer that the caller admitted as local-only.
+    guard allowNetworkDownload else {
+      throw ArtifactStageError.networkDownloadNotAdmitted(artifact.fileName)
     }
 
     guard !artifact.parts.isEmpty else {

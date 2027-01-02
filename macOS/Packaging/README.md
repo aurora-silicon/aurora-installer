@@ -50,6 +50,8 @@ Packaging/build-developer-pkg.sh "./test_build/Aurora Installer.app" ./test_buil
 
 Install the resulting local package and open Aurora Installer from Applications. For normal use, download the signed app from [the installer releases](https://github.com/aurora-silicon/aurora-installer/releases).
 
+The optional `AURORA_COMPACT_STUB` and `AURORA_KEEP_IMAGES` switches are independent, debug-only developer experiments. They require an explicit sealed developer build and ad-hoc signing; the packager refuses them with a distribution signing identity. Retained payloads, when enabled, are verified and stored in the desktop user's private `~/Library/Caches/AuroraInstaller-RetainedImages` directory; the retained-image code is compiled only into the desktop app, not the privileged helper. Existing Downloads archives are not migrated automatically. The former `AURORA_CUSTOM_CAPACITY_POLICY` experiment has been withdrawn: stock macOS reserves and resize margins are required for staging and full-copy fallback.
+
 Provide a directory containing the production-owned `release.json` and the exact
 32-byte `trust-root.ed25519.pub` named by that descriptor:
 

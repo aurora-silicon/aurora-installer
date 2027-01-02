@@ -156,7 +156,9 @@
     public let defaultStubBytes: UInt64
 
     public var defaultStubSizeLabel: String {
-      defaultStubBytes >= 5_000_000_000 ? "6.0 GB" : "2.5 GB"
+      String(
+        format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"),
+        Double(defaultStubBytes) / 1_000_000_000)
     }
   }
 
@@ -256,7 +258,7 @@
       let defaultVersion = defaultChoice?.version ?? defaultFloor
       let stubBytes: UInt64 =
         (try? NativeInspectionPolicy.Version.atLeast(defaultVersion, "26.0")) == true
-        ? 5_999_951_872 : 2_499_805_184
+        ? NativeInspectionPolicy.modernStubBytes : 2_499_805_184
       return BoardStubPolicy(
         minimumVersion: minimum, qualifiedChoices: qualifiedChoices,
         defaultChoice: defaultChoice, edgeChoice: edgeChoice,

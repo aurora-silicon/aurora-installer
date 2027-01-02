@@ -385,7 +385,7 @@
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { artifact, directory, _ in
+        stage: { artifact, directory, _, _ in
           attempts.append(directory)
           if attempts.values.count == 1 {
             try Data("left-behind part".utf8).write(
@@ -446,7 +446,7 @@
         makeFreeSpace: { _ in freeSpace },
         matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { item, work, progress in
+        stage: { item, work, _, progress in
           // Supply the missing part locally. Run the real checks and assembly.
           let kept = work.appendingPathComponent(item.parts[0].fileName)
           guard try Data(contentsOf: kept) == chunks[0] else {
@@ -500,7 +500,7 @@
       try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
       try Data("an older payload's part".utf8).write(to: other.appendingPathComponent("old"))
       let directories = RecordingBox<URL>()
-      let first = orchestrator { artifact, directory, _ in
+      let first = orchestrator { artifact, directory, _, _ in
         try chunks[0].write(to: directory.appendingPathComponent(artifact.parts[0].fileName))
         try Data("resume".utf8).write(
           to: directory.appendingPathComponent(artifact.parts[1].fileName + ".resume"))
@@ -526,7 +526,7 @@
         [".lock", artifact.parts[0].fileName, artifact.parts[1].fileName + ".resume"].sorted())
 
       let found = RecordingBox<[String]>()
-      let next = orchestrator { artifact, directory, _ in
+      let next = orchestrator { artifact, directory, _, _ in
         directories.append(directory)
         found.append(try FileManager.default.contentsOfDirectory(atPath: directory.path))
         let file = directory.appendingPathComponent(artifact.fileName)
@@ -550,7 +550,7 @@
         artifact: artifact, fileURL: root.appendingPathComponent(artifact.fileName),
         reusedExistingFile: false)
       let found = RecordingBox<[String]>()
-      let attempts = orchestrator { artifact, directory, _ in
+      let attempts = orchestrator { artifact, directory, _, _ in
         found.append(try FileManager.default.contentsOfDirectory(atPath: directory.path))
         if found.values.count == 1 {
           try chunks[0].write(to: directory.appendingPathComponent(artifact.parts[0].fileName))
@@ -593,13 +593,13 @@
           stage: stage
         )
       }
-      let windowA = orchestrator { _, directory, _ in
+      let windowA = orchestrator { _, directory, _, _ in
         try Data("part".utf8).write(to: directory.appendingPathComponent("part-1"))
         firstDirectory.append(directory)
         try await Task.sleep(for: .seconds(30))
         throw CancellationError()
       }
-      let windowB = orchestrator { artifact, directory, _ in
+      let windowB = orchestrator { artifact, directory, _, _ in
         let file = directory.appendingPathComponent(artifact.fileName)
         try data.write(to: file)
         return StagedInstallerArtifact(
@@ -633,7 +633,7 @@
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { _, directory, _ in
+        stage: { _, directory, _, _ in
           try Data("part".utf8).write(to: directory.appendingPathComponent("part-1"))
           directories.append(directory)
           try await Task.sleep(for: .seconds(30))
@@ -813,7 +813,8 @@
           required.append(value)
           return value
         },
-        stage: { artifact, directory, progress in
+        stage: { artifact, directory, allowNetworkDownload, progress in
+          XCTAssertTrue(allowNetworkDownload)
           stagedDirectories.append(directory)
           try await Task.sleep(for: .milliseconds(80))
           progress?(
@@ -869,7 +870,7 @@
           return VerifiedArtifactStager().matches(candidate, at: url)
         },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { _, _, _ in
+        stage: { _, _, _, _ in
           staged.append(1)
           throw PayloadPrefetchError.failed("must not download a hashed cache")
         }
@@ -902,7 +903,7 @@
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { artifact, directory, _ in
+        stage: { artifact, directory, _, _ in
           stagedNames.append(artifact.fileName)
           if artifact.fileName == "first.bin" {
             try await Task.sleep(for: .seconds(2))
@@ -963,7 +964,7 @@
         makeFreeSpace: { _ in MockFreeSpace(bytes: 8_000_000_000) },
         matchesPinned: { _, _ in false },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { artifact, directory, _ in
+        stage: { artifact, directory, _, _ in
           await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
               release.wait()
@@ -1012,7 +1013,7 @@
           return true
         },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { _, _, _ in throw CancellationError() }
+        stage: { _, _, _, _ in throw CancellationError() }
       )
       orchestrator.begin(
         payload: StagedInstallerArtifact(
@@ -1064,7 +1065,7 @@
         },
         matchesPinned: { _, _ in false },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        stage: { artifact, directory, _ in
+        stage: { artifact, directory, _, _ in
           let file = directory.appendingPathComponent(artifact.fileName)
           if artifact.fileName == "first.bin" {
             try firstData.write(to: file)
@@ -1126,7 +1127,7 @@
           hashes.append(true)
           return false
         },
-        requiredFreeBytes: { $0 }, stage: { _, _, _ in throw CancellationError() })
+        requiredFreeBytes: { $0 }, stage: { _, _, _, _ in throw CancellationError() })
       let watcher = Task {
         try await orchestrator.waitUntilVerified { state in
           if state == .idle { registered.signal() }

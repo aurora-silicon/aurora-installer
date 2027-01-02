@@ -29,6 +29,18 @@ let playgroundSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_PLAYGROUND"] == "1"
   ? [.define("AURORA_PLAYGROUND")] : []
 
+// Local, explicitly opted-in Developer Build only. Signed release builds retain
+// the upstream capacity policy; the APFS minimum and real staging checks remain.
+let compactStubSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+    && ProcessInfo.processInfo.environment["AURORA_COMPACT_STUB"] == "1"
+  ? [.define("AURORA_COMPACT_STUB", .when(configuration: .debug))] : []
+
+let archiveSettings: [SwiftSetting] =
+  ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+    && ProcessInfo.processInfo.environment["AURORA_KEEP_IMAGES"] == "1"
+  ? [.define("AURORA_KEEP_IMAGES", .when(configuration: .debug))] : []
+
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
   platforms: [
@@ -119,7 +131,7 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCore",
       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
       path: "Sources/AuroraAppleInstaller",
-      swiftSettings: localPayloadTestSettings + omarchySettings,
+      swiftSettings: localPayloadTestSettings + omarchySettings + compactStubSettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(
@@ -137,7 +149,7 @@ let package = Package(
         "RecoveryAccountCore",
       ],
       path: "Sources/AuroraAppleInstallerApp",
-      swiftSettings: flavourSettings + playgroundSettings
+      swiftSettings: flavourSettings + playgroundSettings + archiveSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerHelper",
@@ -156,7 +168,7 @@ let package = Package(
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
-      swiftSettings: localPayloadTestSettings
+      swiftSettings: localPayloadTestSettings + compactStubSettings
     ),
     .testTarget(
       name: "AuroraInstallerLifecycleTests",
@@ -167,7 +179,7 @@ let package = Package(
       name: "AuroraAppleInstallerAppTests",
       dependencies: ["AuroraAppleInstallerApp"],
       path: "Tests/AuroraAppleInstallerAppTests",
-      swiftSettings: flavourSettings + playgroundSettings
+      swiftSettings: flavourSettings + playgroundSettings + archiveSettings
     ),
     .testTarget(
       name: "AuroraInstallerUXCoreTests",

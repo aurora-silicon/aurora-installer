@@ -70,6 +70,23 @@ if [[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]]; then
   swift_test_arguments=(-Xswiftc -O -Xswiftc -gnone)
 fi
 
+# The retired capacity switch would remove the APFS full-copy reserve.
+[[ ${AURORA_CUSTOM_CAPACITY_POLICY:-0} != "1" ]] \
+  || fail "AURORA_CUSTOM_CAPACITY_POLICY is no longer supported; the macOS reserve is required"
+
+# Experimental compact-stub and retention policies are local debug
+# developer options only. Never package them using a distribution identity.
+for flag in AURORA_COMPACT_STUB AURORA_KEEP_IMAGES; do
+  if [[ ${!flag:-0} == "1" ]]; then
+    [[ ${AURORA_DEVELOPER_BUILD:-0} == "1" ]] \
+      || fail "$flag requires a sealed developer build"
+    [[ ${AURORA_APP_SIGNING_IDENTITY:--} == "-" ]] \
+      || fail "$flag is not allowed in signed distribution builds"
+    build_configuration=debug
+    swift_test_arguments=(-Xswiftc -O -Xswiftc -gnone)
+  fi
+done
+
 marketing_version="${AURORA_APP_VERSION:-0.2.0}"
 # The app replaces a helper that reports another build, so a developer build
 # defaults to its UTC build minute (YYMMDDHHMM): each one replaces the helper
@@ -553,7 +570,8 @@ codesign --force --sign "$signing_identity" \
   "$assembled_app"
 
 python3 "$script_directory/check-local-payload-policy.py" \
-  --expected "$([[ $build_configuration == debug ]] && echo enabled || echo disabled)" \
+  --expected "$([[ ${AURORA_LOCAL_PAYLOAD_TEST_BUILD:-0} == "1" ]] && echo enabled || echo disabled)" \
+  --retained "$([[ ${AURORA_KEEP_IMAGES:-0} == "1" ]] && echo enabled || echo disabled)" \
   "$assembled_app"
 
 codesign --verify --deep --strict --verbose=2 "$assembled_app"

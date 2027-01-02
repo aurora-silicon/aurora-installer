@@ -219,7 +219,8 @@ final class LiveNativeInspectionTests: XCTestCase {
       makeNetwork: { DisplayTestNetwork() }, makeKeepAwake: { DisplayTestKeepAwake() },
       makeFreeSpace: { _ in DisplayTestFreeSpace() }, matchesPinned: { _, _ in false },
       requiredFreeBytes: { $0 }, requiresNetwork: { _ in false },
-      stage: { artifact, directory, _ in
+      stage: { artifact, directory, allowNetworkDownload, _ in
+        XCTAssertFalse(allowNetworkDownload)
         let file = directory.appendingPathComponent(artifact.fileName)
         try data.write(to: file)
         await gate.wait()

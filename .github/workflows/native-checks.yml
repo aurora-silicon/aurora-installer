@@ -216,9 +216,13 @@ jobs:
           arguments=(--package-path "$PWD" --configuration debug)
           if [[ -n $NATIVE_TEST_FILTER ]]; then arguments+=(--filter "$NATIVE_TEST_FILTER"); fi
           xcodebuildmcp swift-package test "${arguments[@]}" 2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-debug.log"
-      - name: Run release Swift tests with local source opt-in ignored
+      - name: Run release Swift tests with developer opt-ins ignored
         env:
           AURORA_LOCAL_PAYLOAD_TEST_BUILD: '1'
+          AURORA_DEVELOPER_BUILD: '1'
+          AURORA_CUSTOM_CAPACITY_POLICY: '1'
+          AURORA_COMPACT_STUB: '1'
+          AURORA_KEEP_IMAGES: '1'
         run: |
           set -euo pipefail
           arguments=(--package-path "$PWD" --configuration release)
@@ -232,6 +236,45 @@ jobs:
           xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
             --filter 'VerifiedArtifactStagerTests.testLocal' \
             2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-local-payload.log"
+      - name: Verify retained images in an opted-in developer build
+        env:
+          AURORA_DEVELOPER_BUILD: '1'
+          AURORA_KEEP_IMAGES: '1'
+        run: |
+          set -euo pipefail
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
+            --filter 'RetainedImageCacheTests|testOptionalVerifiedSource' \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-retained-images.log"
+      - name: Verify private retained-image app and helper boundary
+        env:
+          AURORA_DEVELOPER_BUILD: '1'
+          AURORA_KEEP_IMAGES: '1'
+          AURORA_RECOVERY_TEMPLATE: ${{ runner.temp }}/installer-ci/recovery-template/Aurora Installer.app
+        run: |
+          set -euo pipefail
+          bash Packaging/build-app.sh "$RUNNER_TEMP/packaging-release" "$RUNNER_TEMP/retained-app" \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-retained-packaging.log"
+          python3 Packaging/check-local-payload-policy.py --expected disabled --retained enabled \
+            "$RUNNER_TEMP/retained-app/Aurora Installer.app"
+      - name: Verify the compact firmware stub policy
+        env:
+          AURORA_DEVELOPER_BUILD: '1'
+          AURORA_COMPACT_STUB: '1'
+        run: |
+          set -euo pipefail
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
+            --filter 'NativeStubOverrideTests.testDeveloperBuildPolicy|testCompactStubRequiresTheSameInstallationEvidence' \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-compact-stub.log"
+      - name: Verify developer switches require explicit developer opt-in
+        env:
+          AURORA_CUSTOM_CAPACITY_POLICY: '1'
+          AURORA_COMPACT_STUB: '1'
+          AURORA_KEEP_IMAGES: '1'
+        run: |
+          set -euo pipefail
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
+            --filter 'testDeveloperBuildPolicy|testRetainedImageIsUsedOnly' \
+            2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-developer-opt-out.log"
       - name: Test the explicit Omarchy opt-in
         env:
           AURORA_ENABLE_OMARCHY: '1'

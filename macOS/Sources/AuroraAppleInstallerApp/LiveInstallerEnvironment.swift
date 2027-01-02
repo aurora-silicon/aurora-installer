@@ -41,7 +41,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     inspectHost: @escaping @Sendable () throws -> AppleSiliconHostInspection = {
       try AppleSiliconHostInspector().inspect()
     },
-    prefetch: PayloadPrefetchOrchestrator = PayloadPrefetchOrchestrator(),
+    prefetch: PayloadPrefetchOrchestrator = InstallerPayloadPrefetch.make(),
     helperProbe: @escaping @Sendable () async -> HelperDisplay = {
       await InstallerHelperSetup.probeDisplay()
     },

@@ -89,6 +89,52 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     }
   }
 
+  func testPublicOptionalSourceIsDisabledInRelease() throws {
+    let data = Data("verified retained payload".utf8)
+    let artifact = try descriptor(data: data)
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let source = root.appendingPathComponent("source")
+    try data.write(to: source)
+    let stager = VerifiedArtifactStager(verifiedLocalSource: { _ in source })
+    #if DEBUG
+      XCTAssertEqual(stager.requiresNetwork(for: artifact), geteuid() == 0)
+    #else
+      XCTAssertTrue(stager.requiresNetwork(for: artifact))
+    #endif
+  }
+
+  func testOptionalVerifiedSourceRequiresFreshAdmissionAfterCorruption() async throws {
+    let data = Data("verified retained payload".utf8)
+    let artifact = try descriptor(data: data)
+    let root = temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let file = root.appendingPathComponent("saved")
+    try data.write(to: file)
+    let downloader = FixtureArtifactDownloader(data: data)
+    let stager = VerifiedArtifactStager(downloader: downloader, verifiedLocalSource: { _ in file })
+    XCTAssertFalse(stager.requiresNetwork(for: artifact))
+    let reused = try await stager.stage(
+      artifact, in: root.appendingPathComponent("reuse"), allowNetworkDownload: false)
+    XCTAssertEqual(try Data(contentsOf: reused.fileURL), data)
+    try Data(repeating: 0, count: data.count).write(to: file)
+    XCTAssertTrue(stager.requiresNetwork(for: artifact))
+    await assertThrows(
+      try await stager.stage(
+        artifact, in: root.appendingPathComponent("local"), allowNetworkDownload: false)
+    ) {
+      XCTAssertEqual($0 as? ArtifactStageError, .networkDownloadNotAdmitted(artifact.fileName))
+    }
+    let before = await downloader.downloadCount
+    XCTAssertEqual(before, 0)
+    let fetched = try await stager.stage(artifact, in: root.appendingPathComponent("download"))
+    XCTAssertEqual(try Data(contentsOf: fetched.fileURL), data)
+    let after = await downloader.downloadCount
+    XCTAssertEqual(after, 1)
+  }
+
   func testLocalPayloadBuildPolicy() {
     let requested = temporaryDirectory()
     // Derive the expectation independently of the feature's compiler flag.

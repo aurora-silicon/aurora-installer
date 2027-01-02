@@ -127,6 +127,9 @@
         return "A different copy of \(name) is already in the installer's staging folder."
       case ArtifactStageError.bundledArtifactMissing(let name):
         return "The offline installer is missing \(name). Download a complete copy."
+      case ArtifactStageError.networkDownloadNotAdmitted(let name):
+        return "The retained image \(name) is unavailable or no longer verified. "
+          + "Try again to download it."
       case let urlError as URLError:
         if SystemClockCheck.isCertificateDateError(urlError) {
           let formattedDate = SystemClockCheck.formattedLocalDate(now, timeZone: timeZone)
@@ -801,7 +804,7 @@
   public final class PayloadPrefetchOrchestrator: @unchecked Sendable {
     public typealias StageHandler =
       @Sendable (
-        PinnedInstallerArtifact, URL, ArtifactStagingProgressHandler?
+        PinnedInstallerArtifact, URL, Bool, ArtifactStagingProgressHandler?
       ) async throws -> StagedInstallerArtifact
 
     private let lock = NSLock()
@@ -828,17 +831,22 @@
     /// these are ever reclaimed.
     private var ownedWorkDirectories: [PrefetchWork] = []
 
-    public convenience init() {
+    public convenience init(
+      stager: VerifiedArtifactStager = VerifiedArtifactStager(),
+      didStage: @escaping @Sendable (StagedInstallerArtifact) throws -> Void = { _ in }
+    ) {
       self.init(
         makeNetwork: { NWInstallerNetworkPathObserver() },
         makeKeepAwake: { IOPMInstallerKeepAwake() },
         makeFreeSpace: { StagingVolumeFreeSpace(directory: $0) },
-        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        matchesPinned: { stager.matches($0, at: $1) },
         requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
-        requiresNetwork: { VerifiedArtifactStager().requiresNetwork(for: $0) },
-        stage: { artifact, directory, progress in
-          try await InstallerAssetPreparer().stagePayload(
-            artifact, in: directory, progress: progress)
+        requiresNetwork: { stager.requiresNetwork(for: $0) },
+        stage: { artifact, directory, allowNetworkDownload, progress in
+          let staged = try await stager.stage(
+            artifact, in: directory, allowNetworkDownload: allowNetworkDownload, progress: progress)
+          try didStage(staged)
+          return staged
         }
       )
     }
@@ -1020,13 +1028,14 @@
       }
 
       let initialMeteredApproved = self.lock.withLock { self.meteredApproved }
+      let needsNetwork = self.requiresNetwork(artifact)
       let controller = PayloadPrefetchController(
         network: self.makeNetwork(),
         freeSpace: self.makeFreeSpace(work),
         keepAwake: self.makeKeepAwake(),
         retainedBytes: { Self.regularFileBytes(in: work) },
         savedPartBytes: { Self.savedPartBytes(for: artifact, in: work) },
-        requiresNetwork: self.requiresNetwork(artifact),
+        requiresNetwork: needsNetwork,
         meteredApproved: initialMeteredApproved,
         onState: { [weak self] state in
           self?.publish(state, generation: generation)
@@ -1050,7 +1059,7 @@
         work: {
           do {
             try self.requireCurrent(generation)
-            let staged = try await self.stage(artifact, work) { event in
+            let staged = try await self.stage(artifact, work, needsNetwork) { event in
               Task {
                 await controller.reportDownload(
                   completed: event.bytesCompleted,

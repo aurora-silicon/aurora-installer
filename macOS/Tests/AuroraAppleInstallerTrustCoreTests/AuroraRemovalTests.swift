@@ -30,6 +30,25 @@
         plan.evidence?.stubBootLoader, BootLoaderVersion(loader: .m1n1, version: "v1.5.2"))
     }
 
+    func testCompactStubRequiresTheSameInstallationEvidence() throws {
+      let snapshot = F.snapshot(
+        macOSSize: 194_332_676_096,
+        [
+          .part(F.convergedInstall.stub, "Apple_APFS", NativeInspectionPolicy.compactStubBytes),
+          .part(F.convergedInstall.esp, "EFI", 524_288_000),
+          .part(F.convergedInstall.linux[0], "Linux Filesystem", 2_147_483_648),
+          .part(F.convergedInstall.linux[1], "Linux Filesystem", 256_798_965_760),
+        ], installs: [F.convergedInstall])
+      let disk = FakeRemovalDisk(snapshot, install: F.convergedInstall)
+      let plan = try AuroraRemovalPlan(disks: disk)
+      XCTAssertEqual(
+        plan.members.map(\.uuid),
+        [F.convergedInstall.stub, F.convergedInstall.esp] + F.convergedInstall.linux)
+      disk.files!.stubHasLibrary = true
+      XCTAssertThrowsError(try AuroraRemovalPlan(disks: disk))
+      XCTAssertTrue(disk.operations.isEmpty)
+    }
+
     func testANeoStubBootingAuraStage1IsRecognised() throws {
       let disk = FakeRemovalDisk(F.neoMacos26(), install: F.convergedInstall)
       disk.files!.stubBootObject = Self.auroraStage1(

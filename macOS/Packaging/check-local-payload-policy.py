@@ -6,9 +6,10 @@ import plistlib
 
 
 MARKER = b"/Users/Shared/AuroraInstallerTestPayloads"
+RETAINED_MARKER = b"AuroraInstaller-RetainedImages"
 
 
-def check(app, expected):
+def check(app, expected, retained="disabled"):
     with (app / "Contents/Info.plist").open("rb") as source:
         info = plistlib.load(source)
     executable = info["CFBundleExecutable"]
@@ -19,7 +20,19 @@ def check(app, expected):
     binaries = [binary, *sorted(helpers.iterdir())]
     if len(binaries) != 2 or any(p.is_symlink() or not p.is_file() for p in binaries):
         raise ValueError("expected the app and its regular-file helper")
-    present = [MARKER in p.read_bytes() for p in binaries]
+    contents = [p.read_bytes() for p in binaries]
+    present = [MARKER in content for content in contents]
+    retained_present = [RETAINED_MARKER in content for content in contents]
+    if retained_present[1]:
+        raise ValueError("privileged helper contains retained-image cache code")
+    if retained == "disabled" and retained_present[0]:
+        raise ValueError("non-opted-in application contains retained-image cache code")
+    if retained == "enabled":
+        if not retained_present[0] or info.get("AuroraDeveloperBuild") is not True:
+            raise ValueError("retained-image application lacks its compiled cache or developer identity")
+        release = app / "Contents/Resources/Release"
+        if not all((release / name).is_file() for name in ("catalog.json", "catalog.json.sig")):
+            raise ValueError("retained-image application must seal its signed catalog")
     if expected == "disabled" and any(present):
         raise ValueError("release application contains the test-only local payload source")
     if expected == "enabled":
@@ -34,6 +47,7 @@ def check(app, expected):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected", choices=("enabled", "disabled"), required=True)
+    parser.add_argument("--retained", choices=("enabled", "disabled"), default="disabled")
     parser.add_argument("app", type=Path)
     arguments = parser.parse_args()
-    check(arguments.app, arguments.expected)
+    check(arguments.app, arguments.expected, arguments.retained)
