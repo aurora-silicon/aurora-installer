@@ -1116,7 +1116,8 @@ class Upgrade:
             try:
                 check_external_power(growing=bool(self.grow_plan))
             except Stop as e:
-                raise Stop(f"{e} Do not restart. Keep the recovery record and backups in {self.backups}. "
+                raise Stop(f"{e} Do not restart. Keep the recovery record in {self.backups}. "
+                           "Check the original backup storage for images. "
                            f"Check recovery with `{self.cancel_command()}`.") from e
         return self.run_helper([self.tool, command, *self.args(), *more], **kw).returncode
 
@@ -1132,8 +1133,9 @@ class Upgrade:
         except (Stop, UnicodeError) as e:
             raise Stop(
                 f"Cannot read the default startup volume ({e}). Do not restart. "
-                f"Keep the recovery record in {self.state_path()}, backups in {self.backups}, "
-                f"and any firmware journal or startup restoration marker. "
+                f"Keep the recovery record in {self.state_path()} "
+                "and any firmware journal or startup restoration marker. "
+                "Check the original backup storage for images. "
                 f"Once the startup selection is readable, run `{self.cancel_command()}`."
             ) from e
 
@@ -1759,8 +1761,12 @@ class Upgrade:
         elif state.get("retired_policy"):
             # Compatibility with state written before durable rename intents.
             if self.run("policy-restore", "--commit"):
-                raise Stop("could not restore the old startup policy; do not restart; "
-                           f"the backups are in {self.backups}")
+                raise Stop(
+                    "could not restore the old startup policy; do not restart; "
+                    f"keep the recovery record in {self.state_path()}, "
+                    "check the original backup storage for images, "
+                    f"and run `{self.cancel_command()}`"
+                )
             state["retired_policy"] = False
             self.save_state(state)
 
@@ -1833,8 +1839,9 @@ class Upgrade:
         if self.run("rollback", "--commit"):
             raise Stop(
                 "Cannot confirm whether the old firmware was restored. Do not restart. "
-                f"Keep the recovery record in {self.state_path()}, backups in {self.backups}, "
-                f"and the firmware journal if present. Run `{self.cancel_command()}` to check and finish recovery."
+                f"Keep the recovery record in {self.state_path()} "
+                "and the firmware journal if present. Check the original backup storage for images. "
+                f"Run `{self.cancel_command()}` to check and finish recovery."
             )
 
     def upgrade(self):
@@ -1908,8 +1915,9 @@ class Upgrade:
                 except (OSError, UnicodeError) as e:
                     raise StartupSwitchUncertain(
                         f'Cannot confirm whether default startup volume was switched to "{self.fallback}" ({e}). '
-                        f'Do not restart. Keep the recovery record in {self.state_path()}, backups in {self.backups}, '
-                        f'and the firmware journal. Check the startup selection and run `{self.cancel_command()}`.'
+                        f'Do not restart. Keep the recovery record in {self.state_path()} '
+                        'and the firmware journal. Check the original backup storage for images. '
+                        f'Check the startup selection and run `{self.cancel_command()}`.'
                     ) from e
             # Do not claim a retirement already performed by another process.
             state["policy_action"] = "check"
@@ -1967,8 +1975,8 @@ class Upgrade:
         if self.rollback_needed(state) and self.run("rollback", "--commit"):
             raise Stop(
                 "Cannot confirm whether the old firmware was restored; keeping the current default "
-                f"startup volume selected. Do not restart. Keep the recovery record in {self.state_path()}, "
-                f"backups in {self.backups}, and the firmware journal if present. "
+                f"startup volume selected. Do not restart. Keep the recovery record in {self.state_path()} "
+                "and the firmware journal if present. Check the original backup storage for images. "
                 f"Run `{self.cancel_command()}` to check and finish recovery."
             )
         self.finish_rollback(state)

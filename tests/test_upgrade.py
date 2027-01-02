@@ -2364,6 +2364,46 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(env.events, [("bless-set", "Aurora")])
             self.assertFalse((env.backup_dir / f"{CONTAINER}-state.json").exists())
 
+    def test_cancel_failure_does_not_claim_backups_followed_a_copied_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.backup_dir = Path(tmp) / "Owner's backups"
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+            journal = env.journal.read_bytes()
+            default = env.default_vol
+
+            # A later invocation sees the same path but only a copy of the record.
+            original = Path(tmp) / "original"
+            env.backup_dir.rename(original)
+            env.backup_dir.mkdir()
+            record = env.backup_dir / f"{CONTAINER}-state.json"
+            saved = (original / record.name).read_bytes()
+            images = {p: p.read_bytes() for p in original.glob("*.img.zst")}
+            self.assertEqual(len(images), 2)
+            record.write_bytes(saved)
+            env.stub_rcs["rollback"] = 1
+            env.events.clear()
+            with self.assertRaises(UG.Stop) as ctx:
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [("stub", "rollback")])
+            self.assertEqual(env.default_vol, default)
+            self.assertEqual(env.journal.read_bytes(), journal)
+            self.assertEqual(list(env.backup_dir.iterdir()), [record])
+            self.assertEqual(json.loads(record.read_bytes())["container"], CONTAINER)
+            self.assertEqual((original / record.name).read_bytes(), saved)
+            self.assertEqual({p: p.read_bytes() for p in original.glob("*.img.zst")}, images)
+
+            message = str(ctx.exception)
+            self.assertNotIn(f"backups in {env.backup_dir}", message)
+            self.assertNotIn(f"backups are in {env.backup_dir}", message)
+            self.assertIn("Do not restart", message)
+            self.assertIn("keeping the current default startup volume", message)
+            self.assertIn("firmware journal if present", message)
+            self.assertIn("original backup storage", message)
+            self.assertIn(str(record), message)
+            command = ["sudo", "aurora-upgrade", "--cancel", "--backup-dir", str(env.backup_dir)]
+            self.assertIn(f"`{shlex.join(command)}`", message)
+
     def test_cancel_rollback_failure_keeps_fallback_selected_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp)
