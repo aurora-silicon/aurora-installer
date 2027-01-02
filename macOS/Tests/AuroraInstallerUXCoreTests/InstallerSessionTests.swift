@@ -1861,6 +1861,55 @@
       }
     }
 
+    func testHelperRefusalReleasesLatchOnlyWithPreAdmissionProof() async throws {
+      let rejected = EngineXPCSubmissionError.helperRejected(
+        domain: "com.example.helper.import", code: 42)
+
+      // Proven pre-admission helper failure unlocks the latch and confirms no disk changes.
+      let provenEnv = MockInstallerEnvironment()
+      provenEnv.executeResults = [.failure(InstallerInitialHelperFailure(rejected))]
+      let provenSession = await ready(provenEnv)
+      provenSession.presentInstallCredentials()
+      await provenSession.submit(try authorization())
+      guard case .failed(let provenFailure) = provenSession.phase else {
+        return XCTFail("Expected failure")
+      }
+      XCTAssertFalse(provenSession.hasExecutionStarted)
+      XCTAssertTrue(provenSession.canInspect)
+      XCTAssertTrue(provenFailure.plainDetail.contains("The disk wasn’t changed."))
+      XCTAssertEqual(
+        provenFailure.technicalDetail?.contains("com.example.helper.import"), true)
+      XCTAssertEqual(provenFailure.technicalDetail?.contains("42"), true)
+
+      // Control: bare helperRejected without pre-admission proof stays locked and cautious.
+      let unknownEnv = MockInstallerEnvironment()
+      unknownEnv.executeResults = [.failure(rejected)]
+      let unknownSession = await ready(unknownEnv)
+      unknownSession.presentInstallCredentials()
+      await unknownSession.submit(try authorization())
+      guard case .failed(let unknownFailure) = unknownSession.phase else {
+        return XCTFail("Expected failure")
+      }
+      XCTAssertTrue(unknownSession.hasExecutionStarted)
+      XCTAssertFalse(unknownSession.canInspect)
+      XCTAssertFalse(unknownFailure.plainDetail.contains("The disk wasn’t changed."))
+      XCTAssertTrue(unknownFailure.plainDetail.contains("Disk changes may have started."))
+
+      // Control: resume path with helper-verified failedBeforeDiskChanges also confirms disk unchanged.
+      let resumeEnv = MockInstallerEnvironment()
+      resumeEnv.pendingInstallation = true
+      resumeEnv.pendingInitialFailure = rejected
+      let resumeSession = InstallerSession(environment: resumeEnv)
+      await resumeSession.inspect()
+      guard case .failed(let resumeFailure) = resumeSession.phase else {
+        return XCTFail("Expected failure")
+      }
+      XCTAssertFalse(resumeSession.hasExecutionStarted)
+      XCTAssertTrue(resumeFailure.plainDetail.contains("The disk wasn’t changed."))
+      XCTAssertEqual(
+        resumeFailure.technicalDetail?.contains("com.example.helper.import"), true)
+    }
+
     func testEngineRefusalReleasesTheLatchOnlyWithJournalProof() async throws {
       for unchanged in [false, true] {
         let environment = MockInstallerEnvironment()

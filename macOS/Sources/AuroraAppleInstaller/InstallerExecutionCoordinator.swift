@@ -10,6 +10,18 @@
     }
   }
 
+  /// Helper-verified failure before any execution or disk mutation began, backed
+  /// by a root-owned `InstallerJobSnapshot` (`diskUnchanged == true`).
+  /// Bare transport or post-admission helper errors stay unwrapped so unknown
+  /// outcomes remain locked.
+  public struct InstallerInitialHelperFailure: Error, Equatable, Sendable {
+    public let underlying: EngineXPCSubmissionError
+
+    public init(_ underlying: EngineXPCSubmissionError) {
+      self.underlying = underlying
+    }
+  }
+
   public struct InstallerExecutionCoordinator: Sendable {
     private let processAdapter = ClosedEngineProcessAdapter()
 

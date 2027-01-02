@@ -653,7 +653,7 @@
       }
       do {
         let snapshot = try await observeJob(hint)
-        if let failure = snapshot.initialFailureWithoutDiskChanges {
+        if let failure = Self.initialFailureError(from: snapshot) {
           try context.store.clear(ifMatching: hint)
           throw failure
         }
@@ -672,6 +672,14 @@
     /// with that build's exact helper requirement; `otherBuild` admits it.
     /// The connection itself only ever talks to a helper that meets this
     /// build's requirement, whatever the hint says.
+    static func initialFailureError(from snapshot: InstallerJobSnapshot) -> (any Error)? {
+      guard let failure = snapshot.initialFailureWithoutDiskChanges else { return nil }
+      if case .helperRejected = failure {
+        return InstallerInitialHelperFailure(failure)
+      }
+      return failure
+    }
+
     static func admits(
       _ hint: PendingInstallerJob, machServiceName: String, helperCodeSigningRequirement: String,
       otherBuild: Bool
