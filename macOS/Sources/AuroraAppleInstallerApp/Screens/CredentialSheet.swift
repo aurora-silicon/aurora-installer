@@ -18,7 +18,7 @@ struct CredentialSheet: View {
   let onSubmit: (MachineOwnerAuthorization) -> Void
   /// Asks whether the helper is switched off, as the sheet appears.
   var onCheckHelper: () async -> Void = {}
-  /// The new system's name, shown when approving a fresh installation.
+  /// The new system's name, shown when approving a fresh installation or a Reset.
   var systemName: String?
   /// Words for a password that isn't about an installation.
   var copy: Copy?

@@ -64,9 +64,19 @@
       XCTAssertEqual(resetSheet.sheetTitle, "Reset Aurora Debian Testing")
       XCTAssertEqual(
         resetSheet.sheetDescription,
-        "Use a macOS administrator account. Your password approves erasing Linux on this installation."
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation and installing Debian Testing."
       )
       XCTAssertEqual(resetSheet.primaryTitle, "Reset")
+
+      let resetWithoutSystemSheet = CredentialSheet(
+        context: CredentialSheetContext(
+          kind: .install, bindingDigest: "digest", isReset: true,
+          installationName: "Aurora Debian Testing"),
+        isSimulation: false, onCancel: {}, onSubmit: { _ in })
+      XCTAssertEqual(
+        resetWithoutSystemSheet.sheetDescription,
+        "Use a macOS administrator account. Your password approves erasing Linux on this installation."
+      )
 
       let numberedResetSheet = CredentialSheet(
         context: CredentialSheetContext(
