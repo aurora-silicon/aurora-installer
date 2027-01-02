@@ -101,6 +101,7 @@
     static let startChoices = "windows/BCD"
     private static let storageFolder = "storage/"
     private static let halextFolder = "halext/"
+    private static let pepFolder = "pep/"
     private static let requiredStartFiles = [
       "start.cmd", "install.cmd", "driver.cmd", "certificate.reg", "winpeshl.ini",
     ]
@@ -152,6 +153,7 @@
         }
       }
       let halextKeys = start.keys.filter { $0.hasPrefix(Self.halextFolder) }
+      let pepKeys = start.keys.filter { $0.hasPrefix(Self.pepFolder) }
       guard let choices, !choices.isEmpty,
         Self.requiredStartFiles.allSatisfy({ start[$0]?.isEmpty == false }),
         Self.requiredSetupFiles.allSatisfy({ setup[$0]?.isEmpty == false }),
@@ -162,7 +164,10 @@
           || halextKeys.contains(where: {
             let lower = $0.lowercased()
             return lower.hasSuffix(".inf") || lower.hasSuffix(".dll")
-          })
+          }),
+        pepKeys.isEmpty
+          || (pepKeys.contains(where: { $0.lowercased().hasSuffix(".inf") })
+            && pepKeys.contains(where: { $0.lowercased().hasSuffix(".sys") }))
       else { throw WindowsSetupError.invalidPayload }
       self.contract = contract
       self.edition = edition
@@ -172,8 +177,8 @@
     }
 
     /// Files injected into Microsoft's `boot.wim` setup image: `X:\aurora\...`
-    /// (including required `storage/` and optional `halext/` driver files) plus
-    /// `X:\Windows\System32\winpeshl.ini`.
+    /// (including required `storage/` and optional `halext/` and `pep/` driver
+    /// files) plus `X:\Windows\System32\winpeshl.ini`.
     func bootImageAdditions() -> [String: Data] {
       var additions = [String: Data]()
       for (path, content) in start where path != "winpeshl.ini" {

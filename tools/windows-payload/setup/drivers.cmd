@@ -10,6 +10,9 @@ reg import certificate.reg >> %LOG% 2>&1
 rem This Mac's own firmware, which Aurora Installer put on its startup partition.
 if exist firmware.ps1 call :stage_firmware
 pnputil /add-driver C:\AuroraSetup\drivers\*.inf /subdirs /install >> %LOG% 2>&1
+if exist C:\AuroraSetup\drivers\AppleCpuFreqPep\Install-AppleCpuFreqPep.ps1 (
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\AuroraSetup\drivers\AppleCpuFreqPep\Install-AppleCpuFreqPep.ps1 -PackageDir C:\AuroraSetup\drivers\AppleCpuFreqPep >> %LOG% 2>&1
+)
 >> %LOG% echo [%DATE% %TIME%] Finished
 exit /b 0
 
