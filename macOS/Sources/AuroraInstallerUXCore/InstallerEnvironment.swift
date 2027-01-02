@@ -548,9 +548,6 @@
     /// Stages this release's Stage 1 for an existing installation, which
     /// Recovery then enrolls. Linux and its partitions stay as they are.
     case updateBootLoader
-    /// Starts the in-memory session helper after a reboot so a saved
-    /// installation can be loaded and resumed.
-    case startHelperToResume
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {
@@ -740,12 +737,10 @@
     /// as `.disabled`. Quick: a switched-off helper is not registered, so the
     /// connection fails at once.
     func probeHelperStatus() async -> HelperDisplay
-    /// Makes the privileged helper ready for the action just authorized,
-    /// installing or replacing it with these credentials when needed, and
-    /// turning a switched-off helper back on only when the person chose to.
-    /// Called before `execute`; it keeps no credential. Throws
-    /// `EngineXPCSubmissionError.machineOwnerCredentialsRejected` when the
-    /// credentials are wrong, and `InstallerHelperSetupError` otherwise.
+    /// Read a saved job after a restart with system approval only.
+    func startHelperWithDialog(reenablingSwitchedOff: Bool) async throws
+    /// Validate the owner for the requested operation. Any helper launch
+    /// uses the system dialog independently of that credential.
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws

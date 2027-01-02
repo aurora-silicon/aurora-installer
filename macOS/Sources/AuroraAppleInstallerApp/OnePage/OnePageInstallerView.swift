@@ -35,6 +35,7 @@ struct OnePageInstallerView: View {
   /// the bundle has no release descriptor to fetch from.
   let selection: AuroraInstallationSelection
   let startAtPlan: Bool
+  private var recoveryReminder: RecoveryReminder?
   let channel: ReleaseChannel?
   let onChannelAvailability: (Bool) -> Void
   let onSessionAvailable: (InstallerSession) -> Void
@@ -52,6 +53,7 @@ struct OnePageInstallerView: View {
     channel: ReleaseChannel?,
     selection: AuroraInstallationSelection = AuroraInstallationSelection(),
     startAtPlan: Bool = false,
+    recoveryReminder: RecoveryReminder? = nil,
     onChannelAvailability: @escaping (Bool) -> Void = { _ in },
     onSessionAvailable: @escaping (InstallerSession) -> Void = { _ in },
     onRemoveLinux: @escaping () -> Void = {},
@@ -68,6 +70,7 @@ struct OnePageInstallerView: View {
     self.device = MacHeaderDisplay.inspect(isSimulation: environment.isSimulation)
     self.selection = selection
     self.startAtPlan = startAtPlan
+    self.recoveryReminder = recoveryReminder
     self.channel = channel
     self.onChannelAvailability = onChannelAvailability
     self.onSessionAvailable = onSessionAvailable
@@ -102,7 +105,33 @@ struct OnePageInstallerView: View {
 
   var body: some View {
     Group {
-      if let account = session.recoveryAccount, let target = account.target {
+      if session.waitingForRecovery {
+        InstallerMessage(
+          symbol: "arrow.clockwise.circle",
+          headline: session.recoveryResumeHeadline,
+          lines: [
+            session.recoveryResumeMessage
+              ?? "Continue to check the installation. macOS may ask to start the installation service."
+          ]
+        ) {
+          EmptyView()
+        } actions: {
+          if let onChooseSystem {
+            Button(returnToStartLabel, action: onChooseSystem)
+              .auroraSecondaryButton()
+              .disabled(session.isBusy)
+          }
+          Button(session.recoveryResumeSwitchedOff ? "Turn on and continue" : "Continue…") {
+            Task {
+              if await session.resumeWaitingRecovery() { onChooseSystem?() }
+            }
+          }
+          .auroraPrimaryButton()
+          .keyboardShortcut(.defaultAction)
+          .disabled(session.isBusy)
+        }
+        .frame(maxHeight: .infinity)
+      } else if let account = session.recoveryAccount, let target = account.target {
         RecoveryHandoffView(
           volumeName: target.volumeName, session: session, selection: selection, device: device,
           onReinstall: preservedReinstallAction)
@@ -132,8 +161,10 @@ struct OnePageInstallerView: View {
     }
     .task {
       guard !rendersExistingSession else { return }
+      let reminder = recoveryReminder
       onSessionAvailable(session)
-      await recheck()
+      await session.inspect(recoveryReminder: reminder)
+      await session.refreshChannelAvailability()
     }
     .task {
       guard !rendersExistingSession else { return }
@@ -853,7 +884,7 @@ struct OnePageInstallerView: View {
           .keyboardShortcut(.defaultAction)
       } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
-          session.presentResumeHelperCredentials()
+          Task { await session.startHelperToResume() }
         }
         .auroraPrimaryButton()
         .disabled(!session.canStartHelperToResume)
