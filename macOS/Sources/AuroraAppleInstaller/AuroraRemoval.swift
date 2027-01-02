@@ -410,8 +410,13 @@
     var summary: String {
       if let erased {
         let first = startup == nil ? "" : "Erase first sets macOS as the startup disk. "
+        let size = members.reduce(UInt64(0)) { $0 + $1.size }
+        let space =
+          erased.freedBytes > size
+          ? "That space joins the free space next to it, for \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
+          : "Its space becomes \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into."
         return
-          "\(first)Erase permanently deletes “\(erased.name)” and everything stored in it. Its space becomes \(RemovalText.size(erased.freedBytes)) of unallocated free space that you can install into. macOS isn’t resized."
+          "\(first)Erase permanently deletes “\(erased.name)” (\(RemovalText.size(size))) and everything stored in it. \(space) macOS isn’t resized."
       }
       if let partial {
         let first = startup == nil ? "" : "Removal first sets macOS as the startup disk. "

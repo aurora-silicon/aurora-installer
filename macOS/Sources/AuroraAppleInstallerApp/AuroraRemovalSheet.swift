@@ -801,11 +801,17 @@ private struct RemovalSheetHeightCapReader: NSViewRepresentable {
               ? "1 partition" : "\(target.memberUUIDs.count) partitions", bytes: target.bytes)
         ],
         notes: [
-          "Its \(PlainLanguage.bytes(target.freedBytes)) is left free. macOS isn’t resized."
+          target.freedBytes > target.bytes
+            ? "Its \(PlainLanguage.bytes(target.bytes)) joins the free space next to it, for \(PlainLanguage.bytes(target.freedBytes)) free in all. macOS isn’t resized."
+            : "Its \(PlainLanguage.bytes(target.freedBytes)) is left free. macOS isn’t resized."
         ], erasedPartitionUUIDs: target.memberUUIDs, freedBytes: target.freedBytes)
+      let space =
+        target.freedBytes > target.bytes
+        ? "That space joins the free space next to it, for \(PlainLanguage.bytes(target.freedBytes)) of unallocated free space that you can install into."
+        : "Its space becomes \(PlainLanguage.bytes(target.freedBytes)) of unallocated free space that you can install into."
       return (
         ticket,
-        "Erase permanently deletes “\(target.name)” and everything stored in it. Its space becomes \(PlainLanguage.bytes(target.freedBytes)) of unallocated free space that you can install into. macOS isn’t resized."
+        "Erase permanently deletes “\(target.name)” (\(PlainLanguage.bytes(target.bytes))) and everything stored in it. \(space) macOS isn’t resized."
       )
     }
   }

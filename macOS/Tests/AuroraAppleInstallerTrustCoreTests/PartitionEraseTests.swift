@@ -416,7 +416,7 @@
         uuid: Fixture.uuid(601), size: 20 << 30, after: 1 << 30,
         volumes: [RemovalVolume(uuid: Fixture.uuid(611), name: "Archive", roles: [])])
       for (anchor, title, operation) in [
-        (windows, "Partition “BOOTCAMP”", "erase:\(windows)"),
+        (windows, "Data partition “BOOTCAMP” (Microsoft Basic Data)", "erase:\(windows)"),
         (data, "APFS container “Archive”", "container:\(data)"),
       ] {
         let disk = FakeRemovalDisk(fixture.disk.state, install: nil)
@@ -429,6 +429,97 @@
         try AuroraRemovalExecutor(disks: disk, collect: collect).execute(plan) { _ in }
         XCTAssertEqual(disk.operations, [operation])
       }
+    }
+
+    func testUnnamedWindowsPartitionNamesWindowsAndSummarySeparatesOwnSizeFromFreeSpace() throws {
+      let fixture = try Fixture.base()
+      let winSize: UInt64 = 40 << 30
+      let basicDataWithGap = fixture.add(
+        "Microsoft Basic Data", uuid: Fixture.uuid(511), size: winSize, name: "",
+        after: 6 << 30)
+      let otherSize: UInt64 = 12 << 30
+      let unnamedOther = fixture.add(
+        "FreeBSD UFS", uuid: Fixture.uuid(512), size: otherSize, name: "")
+      let sharedData = fixture.add(
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", uuid: Fixture.uuid(515), size: otherSize,
+        name: "SharedData")
+      let winRecovery = fixture.add(
+        "Windows Recovery", uuid: Fixture.uuid(516), size: 1 << 30, name: "")
+      let winReserved = fixture.add(
+        "Microsoft Reserved", uuid: Fixture.uuid(517), size: 16 << 20, name: "")
+
+      let disk = FakeRemovalDisk(fixture.disk.state, install: nil)
+      let collect = fixture.collector(disk)
+      let layout = try NativeDiskLayout(collect())
+
+      let dataRow = try XCTUnwrap(layout.regions.first { $0.uuid == basicDataWithGap })
+      XCTAssertEqual(dataRow.name, "Windows-compatible data")
+      let sharedRow = try XCTUnwrap(layout.regions.first { $0.uuid == sharedData })
+      XCTAssertEqual(sharedRow.name, "SharedData")
+      let recoveryRow = try XCTUnwrap(layout.regions.first { $0.uuid == winRecovery })
+      XCTAssertEqual(recoveryRow.name, "Windows")
+      let reservedRow = try XCTUnwrap(layout.regions.first { $0.uuid == winReserved })
+      XCTAssertEqual(reservedRow.name, "Windows")
+      let otherRow = try XCTUnwrap(layout.regions.first { $0.uuid == unnamedOther })
+      XCTAssertEqual(otherRow.name, "Other")
+
+      let dataPlan = try AuroraRemovalPlan(erasing: basicDataWithGap, disks: disk, collect: collect)
+      XCTAssertEqual(dataPlan.erased?.name, "Windows-compatible data")
+      let dataTicket = dataPlan.ticket(id: UUID())
+      XCTAssertEqual(
+        dataTicket.deletions.map(\.title), ["Data partition (Microsoft Basic Data)"])
+      XCTAssertEqual(dataTicket.deletions.map(\.bytes), [winSize])
+      let dataFreed = try XCTUnwrap(dataPlan.erased?.freedBytes)
+      XCTAssertGreaterThan(dataFreed, winSize)
+      XCTAssertTrue(
+        dataPlan.summary.contains("“Windows-compatible data” (\(RemovalText.size(winSize)))"),
+        dataPlan.summary)
+      XCTAssertTrue(
+        dataPlan.summary.contains(
+          "joins the free space next to it, for \(RemovalText.size(dataFreed)) of unallocated free space"
+        ),
+        dataPlan.summary)
+
+      // Named shared Basic Data preserves its volume name and stays distinct
+      // from Windows Reserved/Recovery partitions.
+      let sharedPlan = try AuroraRemovalPlan(erasing: sharedData, disks: disk, collect: collect)
+      XCTAssertEqual(sharedPlan.erased?.name, "SharedData")
+      XCTAssertEqual(
+        sharedPlan.ticket(id: UUID()).deletions.map(\.title),
+        ["Data partition “SharedData” (Microsoft Basic Data)"])
+      for winPart in [winRecovery, winReserved] {
+        let winPlan = try AuroraRemovalPlan(erasing: winPart, disks: disk, collect: collect)
+        XCTAssertEqual(winPlan.erased?.name, "Windows")
+        XCTAssertEqual(winPlan.ticket(id: UUID()).deletions.map(\.title), ["Windows partition"])
+      }
+
+      // Unnamed raw Basic Data GUID (lowercase) with no adjacent free space:
+      // summary names its own size and states it becomes that amount of free space.
+      let tightFixture = try Fixture.base()
+      let tightBasicData = tightFixture.add(
+        "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", uuid: Fixture.uuid(513), size: winSize, name: "")
+      tightFixture.add("FreeBSD UFS", uuid: Fixture.uuid(514), size: otherSize, name: "After")
+      let tightDisk = FakeRemovalDisk(tightFixture.disk.state, install: nil)
+      let tightCollect = tightFixture.collector(tightDisk)
+      let tightPlan = try AuroraRemovalPlan(
+        erasing: tightBasicData, disks: tightDisk, collect: tightCollect)
+      XCTAssertEqual(tightPlan.erased?.name, "Windows-compatible data")
+      XCTAssertEqual(
+        tightPlan.ticket(id: UUID()).deletions.map(\.title),
+        ["Data partition (Microsoft Basic Data)"])
+      XCTAssertEqual(tightPlan.erased?.freedBytes, winSize)
+      XCTAssertTrue(
+        tightPlan.summary.contains("“Windows-compatible data” (\(RemovalText.size(winSize)))"),
+        tightPlan.summary)
+      XCTAssertTrue(
+        tightPlan.summary.contains(
+          "Its space becomes \(RemovalText.size(winSize)) of unallocated free space"),
+        tightPlan.summary)
+
+      // Non-Windows unnamed partition keeps its generic fallback.
+      let otherPlan = try AuroraRemovalPlan(erasing: unnamedOther, disks: disk, collect: collect)
+      XCTAssertEqual(otherPlan.erased?.name, "Other")
+      XCTAssertEqual(otherPlan.ticket(id: UUID()).deletions.map(\.title), ["Partition"])
     }
 
     func testEraseProtectsTheRunningMacOSApplesPartitionsAndKeptBootChains() throws {

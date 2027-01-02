@@ -532,8 +532,16 @@
         return AuroraRemovalItem(
           title: "Linux partition\(named)", detail: part.identifier, bytes: part.size)
       default:
+        let title: String
+        if NativePartitionErase.isBasicDataPartitionType(part.type) {
+          title = "Data partition\(named) (Microsoft Basic Data)"
+        } else if NativePartitionErase.isWindowsPartitionType(part.type) {
+          title = "Windows partition\(named)"
+        } else {
+          title = "Partition\(named)"
+        }
         return AuroraRemovalItem(
-          title: "Partition\(named)", detail: "\(part.identifier) · \(part.type)", bytes: part.size)
+          title: title, detail: "\(part.identifier) · \(part.type)", bytes: part.size)
       }
     }
 
